@@ -2907,6 +2907,17 @@ impl Parser {
     /// so a non-partition parse error is reported unchanged and currently-
     /// passing SQL is never rewritten.
     fn rewrite_partition_syntax(sql: &str) -> Option<String> {
+        // A partition list after the key (`PARTITION BY RANGE (d) (PARTITION p0
+        // VALUES LESS THAN (10), …)`, `PARTITIONS n`): parse the table without
+        // the clause, so the statement reaches the executor, which refuses it
+        // with a message that says what to write instead (it was a syntax error).
+        if let Some(Ok(clause)) = super::partition::extract_partition_by(sql) {
+            if clause.mysql_style {
+                if let Some(head) = super::partition::partition_by_offset(sql).and_then(|at| sql.get(..at)) {
+                    return Some(head.trim_end().to_string());
+                }
+            }
+        }
         let after_of = Self::preprocess_partition_of(sql);
         let rewritten = Self::preprocess_strip_partition_by(&after_of);
         if rewritten != sql {

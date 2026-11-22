@@ -3375,6 +3375,10 @@ impl<'a> Catalog<'a> {
             }
             batch.delete(Self::partition_parent_key(table_name));
         }
+        // The partition key and bound records go with the table.
+        for key in super::partition_catalog::record_keys_of(table_name) {
+            batch.delete(key);
+        }
         let children = match self.storage.get(&Self::partition_children_key(table_name))? {
             Some(bytes) => {
                 batch.delete(Self::partition_children_key(table_name));
@@ -5780,6 +5784,12 @@ impl<'a> Catalog<'a> {
         }
         for cc in constraints.check_constraints.iter_mut() {
             cc.table_name = new.to_string();
+            // A partition's bound constraint names the partition.
+            if cc.name == crate::sql::partition::BOUND_CONSTRAINT_NAME {
+                if let Some(renamed) = crate::sql::partition::rename_in_bound_check(&cc.expression, new) {
+                    cc.expression = renamed;
+                }
+            }
         }
         if !constraints.foreign_keys.is_empty()
             || !constraints.unique_constraints.is_empty()
@@ -5839,6 +5849,17 @@ impl<'a> Catalog<'a> {
             put(batch, Self::partition_children_key(new), value)?;
             batch.delete(Self::partition_children_key(old));
         }
+        // The partition key and bound records move with the name.
+        for (from, to) in super::partition_catalog::record_keys_of(old)
+            .into_iter()
+            .zip(super::partition_catalog::record_keys_of(new))
+        {
+            if let Some(bytes) = self.storage.get(&from)? {
+                put(batch, to, bytes)?;
+                batch.delete(from);
+            }
+        }
+        super::partition_catalog::forget(self.storage);
         Ok(constraint_tables)
     }
 

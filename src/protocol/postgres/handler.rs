@@ -6882,6 +6882,10 @@ pub(crate) fn sqlstate_for_error(error: &Error) -> &'static str {
 
     match error {
         Error::ConstraintViolation(message) => {
+            // A row outside its partition, or with no partition to go to: 23514.
+            if crate::sql::partition::sqlstate_for_message(message) == Some("23514") {
+                return sqlstate::CHECK_VIOLATION;
+            }
             let lower = message.to_ascii_lowercase();
             // Checked first: real PostgreSQL reports an RLS policy violation as
             // 42501 insufficient_privilege, not a 235xx integrity code — and a
@@ -7174,6 +7178,15 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
 
     if message.contains(crate::error::APPLIED_PUBLICATION_FAILURE_MARKER) {
         return sqlstate::SYSTEM_ERROR; // 58000, before nested cause markers
+    }
+
+    // The refusals of partitioning DDL carry their own markers.
+    match crate::sql::partition::sqlstate_for_message(message) {
+        Some("42P17") => return sqlstate::INVALID_OBJECT_DEFINITION,
+        Some("0A000") => return sqlstate::FEATURE_NOT_SUPPORTED,
+        Some("42809") => return sqlstate::WRONG_OBJECT_TYPE,
+        Some("23514") => return sqlstate::CHECK_VIOLATION,
+        _ => {}
     }
 
     let lower = message.to_ascii_lowercase();

@@ -808,6 +808,12 @@ impl EmbeddedDatabase {
         if sql::temp_tables::is_temp_key(name) {
             return Err(Error::branch_schema_unsupported("CREATE TEMPORARY TABLE", view.name()));
         }
+        if original_sql.and_then(sql::partition::extract_partition_by).is_some() {
+            return Err(Error::branch_schema_unsupported(
+                "CREATE TABLE … PARTITION BY",
+                view.name(),
+            ));
+        }
         if original_sql.and_then(sql::Parser::extract_partition_of).is_some() {
             return Err(Error::branch_schema_unsupported(
                 "CREATE TABLE … PARTITION OF",

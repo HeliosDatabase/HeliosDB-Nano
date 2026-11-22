@@ -466,9 +466,10 @@ SELECT * FROM events WHERE day = '2024-03-01';      -- scans events_2024 only (s
 Rows written through the table are routed (23514 when no partition accepts the
 row), reads go through every partition, bounds are enforced on writes straight
 to a partition, `ATTACH` / `DETACH PARTITION` work, and a primary key or unique
-constraint must include the partition key. Not supported (0A000): expressions
-in the key, `CREATE INDEX` on the partitioned table (index each partition),
-foreign keys to or from it, MySQL-style partition lists. Hash partitions use
+constraint must include the partition key. `CREATE INDEX` on the table indexes
+every partition (index `i` is `p_i` on partition `p`), also those added later.
+Not supported (0A000): expressions in the key, foreign keys to or from it,
+MySQL-style partition lists. Hash partitions use
 HeliosDB's own hash, so rows are in different hash partitions than in
 PostgreSQL. Details, and how to convert a table from a database written before
 5.0: `docs/compatibility/partitioning.md`.

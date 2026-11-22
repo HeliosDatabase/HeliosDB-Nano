@@ -12,6 +12,6 @@ pub(crate) mod sql_text;
 pub use format::{CompressionType, DumpFormat, DumpMetadata as FormatMetadata, DUMP_MAGIC_NUMBER, DUMP_VERSION};
 pub use manager::{
     DatabaseInterface, DatabaseRestoreInterface, DirtyTracker, DumpManager, DumpMetadata, DumpMode, DumpOptions,
-    DumpOutputFormat, DumpReport, DumpType, IndexDump, IndexMetadata, RestoreOptions, RestoreReport, RestoreValidation,
-    SchemaObjects, SequenceDump, SqlDialect, SqlDumpOptions, ViewDump,
+    DumpOutputFormat, DumpReport, DumpType, IndexDump, IndexMetadata, PartitionDump, RestoreOptions, RestoreReport,
+    RestoreValidation, SchemaObjects, SequenceDump, SqlDialect, SqlDumpOptions, ViewDump,
 };

@@ -43,6 +43,7 @@ mod mv_incremental;
 mod mv_scheduler;
 mod mv_system_views;
 mod mvcc;
+pub mod partition_catalog;
 mod prefix_decode;
 pub(crate) mod vector_row;
 // Spec P5.1: the replication epoch as a stored value (`repl:epoch`), read by

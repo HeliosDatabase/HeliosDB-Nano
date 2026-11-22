@@ -1080,6 +1080,9 @@ impl Evaluator {
             // `nextval('seq')` / `currval('seq')` / `setval('seq', n)`.
             // Backed by the process-scoped sequence store in
             // `crate::sql::sequences`. Returns Int8 to match Postgres.
+            // The implicit bound constraint of a partition.
+            crate::sql::partition::CHECK_FUNCTION => crate::sql::partition::eval_partition_check(&arg_values),
+
             "nextval" | "pg_catalog.nextval" => {
                 let name = match arg_values.first() {
                     Some(Value::String(s)) => s.clone(),
@@ -1498,6 +1501,10 @@ impl Evaluator {
             // pg_get_expr(node_tree, oid[, prettify]): `pg_attrdef` now stores
             // the already-rendered default SQL in `adbin`, so return that first
             // argument verbatim (NULL when there is no node-tree text).
+            // `pg_get_partkeydef(oid)`: `RANGE (a, b)` for a partitioned table.
+            "pg_get_partkeydef" | "pg_catalog.pg_get_partkeydef" => {
+                crate::sql::partition::eval_partkeydef(arg_values.first())
+            }
             "pg_get_expr" => Ok(match arg_values.first() {
                 Some(Value::String(s)) if !s.is_empty() => Value::String(s.clone()),
                 _ => Value::Null,

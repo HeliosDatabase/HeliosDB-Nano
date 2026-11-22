@@ -878,6 +878,11 @@ impl<'a> Executor<'a> {
         // place, which is what a nested storage-less evaluation wants.
         let _seq_ns = self.storage.map(crate::sql::sequences::EngineScope::enter);
         let build_start = Instant::now();
+        // Partitions the predicates on the partition key exclude are not scanned.
+        let pruned = self
+            .storage
+            .and_then(|storage| crate::sql::partition_plan::prune_plan(plan, storage, &self.parameters));
+        let plan = pruned.as_ref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let build_elapsed = build_start.elapsed();
@@ -929,6 +934,10 @@ impl<'a> Executor<'a> {
         // open last. `None` (a storage-less executor) leaves any outer scope in
         // place, which is what a nested storage-less evaluation wants.
         let _seq_ns = self.storage.map(crate::sql::sequences::EngineScope::enter);
+        let pruned = self
+            .storage
+            .and_then(|storage| crate::sql::partition_plan::prune_plan(plan, storage, &self.parameters));
+        let plan = pruned.as_ref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let schema = operator.schema();

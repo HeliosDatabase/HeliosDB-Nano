@@ -4531,6 +4531,16 @@ impl<'a> Planner<'a> {
                 // Extract alias if present
                 let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
 
+                // A partitioned table is read through its partitions.
+                if let Some(catalog) = self.catalog {
+                    if let Some(append) = super::partition_plan::parent_scan(catalog.storage(), &table_name, &as_of)? {
+                        let known_as = table_alias
+                            .or_else(|| name.0.last().map(Self::normalize_ident))
+                            .unwrap_or_else(|| table_name.clone());
+                        return Self::stamp_derived_plan(append, &known_as, &[]);
+                    }
+                }
+
                 Ok(LogicalPlan::Scan {
                     table_name,
                     alias: table_alias,

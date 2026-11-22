@@ -440,7 +440,9 @@ fn what_is_refused_on_a_partitioned_table_is_refused_out_loud() {
     db.execute("CREATE TABLE pkp (id INT PRIMARY KEY) PARTITION BY RANGE (id)")
         .unwrap();
     for sql in [
-        "CREATE INDEX m_v ON m (v)",
+        // (CREATE INDEX on a partitioned table was refused here; it now indexes
+        // every partition: tests/partition_indexes.rs)
+        "CREATE UNIQUE INDEX m_v ON m (v)",
         "CREATE TABLE ref (id INT REFERENCES pkp (id))",
         "ALTER TABLE other ADD CONSTRAINT other_fk FOREIGN KEY (id) REFERENCES pkp (id)",
         "CREATE TABLE fkp (id INT REFERENCES other (id)) PARTITION BY RANGE (id)",

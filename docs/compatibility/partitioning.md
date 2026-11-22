@@ -60,6 +60,13 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   otherwise). `ALTER TABLE` on the partitioned table (`ADD` / `DROP` / `RENAME
   COLUMN`, `SET` / `DROP NOT NULL`, `ADD` / `DROP CONSTRAINT`) is applied to
   every partition.
+- **Indexes.** `CREATE INDEX` (and `CREATE UNIQUE INDEX`) on the partitioned
+  table creates the index on every partition, at every level, and partitions
+  created or attached later get it too. The index of partition `p` for index
+  `i` is named `p_i`. A unique index must include every partition key column
+  (0A000 otherwise); each partition enforces it. `DROP INDEX i` drops the
+  partitions' copies. Ordinary and vector indexes can also be created on a
+  single partition.
 - **Catalogs.** `pg_class.relkind` is `p` for a partitioned table,
   `relispartition` and `relpartbound` describe a partition, `pg_inherits` links
   them, `pg_partitioned_table` and `pg_get_partkeydef()` give the key. `psql`'s
@@ -80,8 +87,7 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   holds too.
 - **Not supported, refused with 0A000:** an expression, a collation or a
   non-default operator class semantics in the partition key (an operator class
-  name after a key column is accepted and ignored); `CREATE INDEX` on a
-  partitioned table (create the index on each partition); foreign keys declared
+  name after a key column is accepted and ignored); foreign keys declared
   on a partitioned table or referencing one; triggers on a partitioned table
   (create them on the partitions); attaching a table that is itself
   partitioned; creating or changing partitions on a branch; writing through a
@@ -89,8 +95,15 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
 - **`ONLY`** (`SELECT … FROM ONLY parent`) is not parsed.
 - **Row-level security** policies of a partitioned table are applied to reads
   of it *and* to reads of its partitions by name.
-- **Column changes** on a partitioned table are applied partition by partition
-  and then to the table; they are not one atomic write across all of them.
+- **Column changes and indexes** on a partitioned table are applied partition
+  by partition and then to the table; they are not one atomic write across all
+  of them. A statement that fails part-way (a unique index that one
+  partition's rows break) leaves the partitions it already changed changed;
+  correct the rows and run it again, it skips what is there.
+- **Partition indexes are found by name.** A partition renamed after it got
+  its copy of an index keeps the copy under the old name, and `DROP INDEX` on
+  the partitioned table's index then leaves that copy in place (drop it by its
+  own name). A detached partition keeps its copies.
 - An `UPDATE` that changes the partition key always stores the row again
   (delete and insert), also when it stays in its partition. `ON CONFLICT DO
   UPDATE` cannot move a row to another partition (23514).

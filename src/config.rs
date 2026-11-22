@@ -1221,18 +1221,12 @@ pub struct StorageConfig {
     ///
     /// Default: `Warn`.
     pub serializable_policy: SerializablePolicy,
-    /// v07.3: what to do with partitioning DDL (`CREATE TABLE … PARTITION BY`,
-    /// `CREATE TABLE … PARTITION OF`, `ALTER TABLE … ATTACH/DETACH PARTITION`,
-    /// `ALTER INDEX … ATTACH PARTITION`).
-    ///
-    /// Partitioning is accepted as SCHEMA ONLY: rows are not routed to
-    /// partitions, a parent does not read its partitions, and bounds are not
-    /// enforced (docs/compatibility/partitioning.md). Like
-    /// [`Self::serializable_policy`] there is no silent value:
-    ///
-    /// * `"warn"` (default) — accept the statement and say so: a PostgreSQL
-    ///   `WARNING` notice on the wire plus a server-log `WARN` line;
-    /// * `"error"` — refuse it with SQLSTATE 0A000; nothing is created.
+    /// Deprecated, without effect. Partitioning DDL used to be accepted as
+    /// schema only, and this setting chose between a warning and a refusal.
+    /// Partitioned tables now route, read and enforce their bounds
+    /// (docs/compatibility/partitioning.md), so there is nothing left to
+    /// choose. The key is still read, with a warning, so an existing
+    /// configuration file keeps loading; it will be removed.
     pub partition_policy: PartitionPolicy,
     /// Slow query log threshold in milliseconds (None to disable)
     ///
@@ -1992,14 +1986,14 @@ impl<'de> Deserialize<'de> for SerializablePolicy {
     }
 }
 
-/// v07.3: how partitioning DDL is answered (`storage.partition_policy`). See
-/// [`StorageConfig::partition_policy`].
+/// The values of the deprecated `storage.partition_policy`, which has no
+/// effect. See [`StorageConfig::partition_policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartitionPolicy {
-    /// Default. Accept the statement (schema only) and warn.
+    /// The former default. No effect.
     Warn,
-    /// Refuse the statement with SQLSTATE 0A000; nothing is created.
+    /// Formerly: refuse partitioning DDL. No effect.
     Error,
 }
 
@@ -2009,16 +2003,16 @@ impl<'de> Deserialize<'de> for PartitionPolicy {
         D: serde::Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
+        tracing::warn!(
+            "storage.partition_policy is deprecated and has no effect: partitioned tables route rows, are read \
+             through their partitions and enforce their bounds. Remove the setting"
+        );
         match raw.as_str() {
             "warn" => Ok(PartitionPolicy::Warn),
             "error" => Ok(PartitionPolicy::Error),
-            "silent" | "accept" | "off" => Err(serde::de::Error::custom(
-                "storage.partition_policy has no silent-accept value: partitioning is accepted as \
-                 schema only (rows are not routed), so it is always reported. Use \"warn\" (the \
-                 default) or \"error\"",
-            )),
             other => Err(serde::de::Error::custom(format!(
-                "invalid storage.partition_policy '{}': expected \"warn\" or \"error\"",
+                "invalid storage.partition_policy '{}': the setting is deprecated and has no effect; remove it \
+                 (\"warn\" and \"error\" are still read)",
                 other
             ))),
         }
@@ -3850,8 +3844,10 @@ redirect_uri = "http://localhost:8080/auth/v1/callback"
         assert_eq!(StorageConfig::default().partition_policy, PartitionPolicy::Warn);
         let config = Config::from_toml_str("[storage]\npartition_policy = \"error\"\n").expect("parse");
         assert_eq!(config.storage.partition_policy, PartitionPolicy::Error);
-        let err = Config::from_toml_str("[storage]\npartition_policy = \"accept\"\n").expect_err("no silence");
-        assert!(err.to_string().contains("silent-accept"), "{}", err);
+        // The setting has no effect any more, so there is no "silent-accept"
+        // value to explain: an unknown value is told the setting is deprecated.
+        let err = Config::from_toml_str("[storage]\npartition_policy = \"accept\"\n").expect_err("unknown value");
+        assert!(err.to_string().contains("deprecated"), "{}", err);
         let err = Config::from_toml_str("[storage]\npartition_policy = \"wran\"\n").expect_err("typo");
         assert!(err.to_string().contains("partition_policy"), "{}", err);
     }

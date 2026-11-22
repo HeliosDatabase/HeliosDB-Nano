@@ -320,6 +320,7 @@ mod branch_writes; // sprinter 6bc4a4040eb7 (B2): executor half of writes on a b
 mod copy_phase_stats;
 mod error;
 mod lock_census;
+mod partition_exec;
 mod sharded_lru;
 mod types;
 mod write_volume;
@@ -1539,12 +1540,6 @@ pub struct SessionNotice {
     /// Primary message text.
     pub message: String,
 }
-
-/// v07.3: the ONE wording of what partitioning DDL does here (the notice, the
-/// log line and the refusal).
-pub const PARTITIONING_IS_SCHEMA_ONLY: &str = "partitioning is accepted as schema only: rows are not routed to \
-     partitions, a partitioned table does not read its partitions, and partition bounds are not enforced \
-     (see docs/compatibility/partitioning.md)";
 
 /// #103: the ONE place the SERIALIZABLE-is-snapshot-isolation truth is worded.
 ///
@@ -6145,19 +6140,20 @@ impl EmbeddedDatabase {
     /// autocommit paths take it. The wire command tag ("ALTER TABLE" /
     /// "ALTER INDEX") is derived from the statement prefix by `get_command_tag`.
     fn try_handle_partition_attach_detach(&self, sql: &str) -> Result<Option<u64>> {
+        if let Some(rows) = self.partition_alter_statement(sql)? {
+            return Ok(Some(rows));
+        }
         if !sql::Parser::is_partition_attach_detach_statement(sql) {
             return Ok(None);
         }
-        // v07.3: `storage.partition_policy = "error"` refuses before anything
-        // happens; `"warn"` queues the WARNING notice.
-        self.admit_partition_ddl()?;
         let Some(statement) = sql::Parser::parse_partition_attach_detach(sql) else {
-            // A shape whose names this reader cannot split stays the
-            // schema-only no-op it always was (the notice says so).
-            return Ok(Some(0));
+            return Err(Error::sql_parse(
+                "ATTACH PARTITION / DETACH PARTITION: the table names cannot be read",
+            ));
         };
         if statement.is_index {
-            // `ALTER INDEX … ATTACH PARTITION`: indexes are not partitioned here.
+            // `ALTER INDEX … ATTACH PARTITION`: there are no partitioned indexes
+            // to attach to; pg_dump emits it after the indexes it created.
             return Ok(Some(0));
         }
         let catalog = self.storage.catalog();
@@ -6181,44 +6177,12 @@ impl EmbeddedDatabase {
                 statement.child.trim_matches('"')
             )));
         }
-        if statement.detach {
-            // The data-loss fix: unlink the child from the DROP cascade, in one
-            // DDL write group. ATTACH deliberately registers nothing (an
-            // attached table outside the cascade is the safe side).
-            let mut ddl = storage::DdlBatch::new(&self.storage);
-            if catalog.stage_partition_detach(&parent, &child, &mut ddl)? {
-                ddl.commit()?.wait_replicated();
-            }
-        }
-        Ok(Some(0))
-    }
-
-    /// v07.3: the one gate for partitioning DDL (`CREATE TABLE … PARTITION BY`,
-    /// `CREATE TABLE … PARTITION OF`, `ALTER TABLE … ATTACH/DETACH PARTITION`,
-    /// `ALTER INDEX … ATTACH PARTITION`). Partitioning is accepted as schema
-    /// only; `storage.partition_policy` decides whether that is refused
-    /// (0A000, nothing created) or accepted with a WARNING the PostgreSQL
-    /// listener delivers before the statement's CommandComplete.
-    fn admit_partition_ddl(&self) -> Result<()> {
-        match self.storage.config().storage.partition_policy {
-            crate::config::PartitionPolicy::Error => Err(Error::query_execution(format!(
-                "partitioning DDL {} (storage.partition_policy = \"error\"): {} Set \
-                 storage.partition_policy = \"warn\" to accept it as schema only",
-                crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER,
-                PARTITIONING_IS_SCHEMA_ONLY
-            ))),
-            crate::config::PartitionPolicy::Warn => {
-                tracing::warn!("{}", PARTITIONING_IS_SCHEMA_ONLY);
-                if let Some(state) = crate::session_scoped_state_tls() {
-                    state.push_notice(SessionNotice {
-                        severity: "WARNING".to_string(),
-                        code: "01000".to_string(),
-                        message: PARTITIONING_IS_SCHEMA_ONLY.to_string(),
-                    });
-                }
-                Ok(())
-            }
-        }
+        let rows = if statement.detach {
+            self.partition_detach(&parent, &child, sql)?
+        } else {
+            self.partition_attach(&parent, &child, sql)?
+        };
+        Ok(Some(rows))
     }
 
     /// v07.3: the notices the engine queued on `session_id`'s backend for the
@@ -9954,9 +9918,10 @@ impl EmbeddedDatabase {
     }
 
     fn execute_create_table_plan(&self, plan: &sql::LogicalPlan, original_sql: Option<&str>) -> Result<u64> {
-        if original_sql.is_some_and(sql::Parser::is_partition_create) {
-            self.admit_partition_ddl()?;
-        }
+        // A partitioned table or a partition: the plan with what the partition
+        // inherits, and the partition records to stage with the table.
+        let partition_create = self.partition_prepare_create(plan, original_sql)?;
+        let plan = partition_create.as_ref().map_or(plan, |create| &create.plan);
         let (name, columns, constraints, if_not_exists) = match plan {
             sql::LogicalPlan::CreateTable {
                 name,
@@ -10013,39 +9978,9 @@ impl EmbeddedDatabase {
             catalog.stage_identity_columns(name, &identity_cols, &mut ddl)?;
         }
 
-        // Round-3 PARTITION BY Stage-0: if this CREATE was a
-        // `… PARTITION OF parent` child, record the parent→child
-        // dependency so a later `DROP TABLE parent` cascades to its
-        // partition children (PostgreSQL parity). Re-derived from the
-        // ORIGINAL SQL exactly as the planner does (`extract_partition_of`
-        // + session-aware `resolve_partition_name`), and keyed on the
-        // SAME resolved names that key the catalog — so a schema-scoped
-        // `s.parent`/`s.child` resolves to the same qualified keys the
-        // tables are stored under. A plain, non-partition CREATE returns
-        // `None` here → no registry write (zero cost).
-        //
-        // Stage-0 semantics pinned here: DDL is non-transactional (ROLLBACK
-        // keeps both the child and its registry entry — consistent), and
-        // dump/restore flattens children to standalone CREATEs (a restored
-        // setup does not cascade-drop; Stage 1 owns the durable partition
-        // catalog).
-        if let Some(spec) = original_sql.and_then(sql::Parser::extract_partition_of) {
-            // Resolve the parent through the SAME session-aware
-            // resolution that produced the child's key `name`: a bare
-            // `parent` under `SET search_path TO s` registers under
-            // `s.parent` (the parent's real key), NOT the bare key.
-            // Without this the registry keys the child under bare
-            // `parent` while `DROP TABLE parent` resolves to `s.parent`,
-            // finds no children, skips the cascade and orphans them
-            // (foreign_key corpus fkpart6: the re-created child then
-            // collides with the survivor). Reuse the planner
-            // `resolve_table_ref` two-probe via `resolve_partition_name`
-            // — never a second resolution reimplementation.
-            let parent = sql::Planner::with_catalog(&catalog)
-                .with_current_schema(self.current_schema())
-                .with_search_path(self.current_search_path())
-                .resolve_partition_name(&spec.parent);
-            catalog.stage_partition_child(&parent, name, &mut ddl)?;
+        // The partition key and bound records, in the statement's one write group.
+        if let Some(create) = &partition_create {
+            self.partition_stage_create(create, name, &mut ddl)?;
         }
 
         // A list-less self-`REFERENCES` binds to the PRIMARY KEY this statement
@@ -10639,6 +10574,10 @@ impl EmbeddedDatabase {
         if let Some((count, _, _)) = self.try_handle_prepared_plan_with_params(&plan, &[], Some(txn))? {
             return Ok(count);
         }
+        // A statement on a partitioned table runs on its partitions.
+        if let Some(count) = self.partition_text_statement(&plan, txn, !skip_fast_paths)? {
+            return Ok(count);
+        }
 
         // `INSERT ... SELECT ... ON CONFLICT`: the source rows go through the
         // `INSERT ... VALUES` conflict arm below (v02.7).
@@ -10649,7 +10588,9 @@ impl EmbeddedDatabase {
 
         // Execute plan based on type
         match &plan {
-            sql::LogicalPlan::CreateTable { .. } => self.execute_create_table_plan(&plan, Some(sql)),
+            sql::LogicalPlan::CreateTable { .. } => self
+                .execute_create_table_plan(&plan, Some(sql))
+                .and_then(|rows| self.partition_after_create(&plan, Some(txn)).map(|()| rows)),
             // Sibling of the CreateTable arm above: the text family's CTAS
             // entry point (embedded `execute()` / `execute_batch`, the psql
             // simple-query path, all MySQL wire).
@@ -13257,6 +13198,7 @@ impl EmbeddedDatabase {
         let _ = storage.reap_expired_branches();
         // Sprinter 6bc4a4040eb7 (B4 fix pass): a history purge a crash stopped.
         let _ = storage.catalog().finish_pending_history_purges();
+        partition_exec::warn_at_open(&storage);
 
         // v3.60.0: register THIS database's sequence namespace once, here at
         // DB-open (a `Weak<StorageEngine>` downgrade — does not affect the move
@@ -13721,6 +13663,7 @@ impl EmbeddedDatabase {
                 let _ = storage.reap_expired_branches();
                 // Sprinter 6bc4a4040eb7 (B4 fix pass): a history purge a crash stopped.
                 let _ = storage.catalog().finish_pending_history_purges();
+                partition_exec::warn_at_open(&storage);
             }
         }
 
@@ -15331,7 +15274,9 @@ impl EmbeddedDatabase {
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
             || self.storage.fast_dml_requires_logical_wal()
+            || self.partition_involved(table_name)
         {
             return None;
         }
@@ -15916,7 +15861,7 @@ impl EmbeddedDatabase {
         if self.tenant_manager.should_apply_rls(table_name, "INSERT") {
             return None;
         }
-        if self.trigger_registry.has_triggers_for_table(table_name) {
+        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
             return None;
         }
 
@@ -16335,6 +16280,7 @@ impl EmbeddedDatabase {
             let _locks = lock_main_table_at_generation_or_return!(self, &spec.table_name, generation);
             if self.tenant_manager.should_apply_rls(&spec.table_name, "UPDATE")
                 || self.trigger_registry.has_triggers_for_table(&spec.table_name)
+                || self.partition_is_parent(&spec.table_name)
             {
                 return None;
             }
@@ -16346,6 +16292,7 @@ impl EmbeddedDatabase {
             let _locks = lock_main_table_at_generation_or_return!(self, &spec.table_name, generation);
             if self.tenant_manager.should_apply_rls(&spec.table_name, "DELETE")
                 || self.trigger_registry.has_triggers_for_table(&spec.table_name)
+                || self.partition_is_parent(&spec.table_name)
             {
                 return None;
             }
@@ -16437,6 +16384,7 @@ impl EmbeddedDatabase {
             || assignments.is_empty()
             || self.tenant_manager.should_apply_rls(table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
         {
             tracing::debug!(target: "helios::fastpath", reason = "param-update:returning-empty-rls-trigger", "fast-update bail");
             return None;
@@ -16634,6 +16582,7 @@ impl EmbeddedDatabase {
         if returning.is_some()
             || self.tenant_manager.should_apply_rls(table_name, "DELETE")
             || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
         {
             return None;
         }
@@ -16787,6 +16736,7 @@ impl EmbeddedDatabase {
             || assignments.is_empty()
             || self.tenant_manager.should_apply_rls(table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
         {
             return None;
         }
@@ -16816,6 +16766,7 @@ impl EmbeddedDatabase {
             || assignments.is_empty()
             || self.tenant_manager.should_apply_rls(table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
         {
             return None;
         }
@@ -16896,6 +16847,7 @@ impl EmbeddedDatabase {
             || self.tenant_manager.should_apply_rls(table_name, "DELETE")
             || self.has_effective_tenant_context()
             || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
         {
             return None;
         }
@@ -16929,6 +16881,7 @@ impl EmbeddedDatabase {
             || self.tenant_manager.should_apply_rls(table_name, "DELETE")
             || self.has_effective_tenant_context()
             || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
         {
             return None;
         }
@@ -18214,7 +18167,7 @@ impl EmbeddedDatabase {
         }
 
         // Check triggers — skip fast path if triggers exist
-        if self.trigger_registry.has_triggers_for_table(table_name) {
+        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
             return None;
         }
 
@@ -18311,7 +18264,7 @@ impl EmbeddedDatabase {
         if self.tenant_manager.should_apply_rls(table_name, "INSERT") {
             return None;
         }
-        if self.trigger_registry.has_triggers_for_table(table_name) {
+        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
             return None;
         }
 
@@ -18766,6 +18719,7 @@ impl EmbeddedDatabase {
     ) -> Option<Result<std::sync::Arc<FastLiteralUpdateSpec>>> {
         if self.tenant_manager.should_apply_rls(table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
         {
             tracing::debug!(target: "helios::fastpath", reason = "lit-update-spec:rls-or-trigger", "fast-update bail");
             return None;
@@ -18862,6 +18816,7 @@ impl EmbeddedDatabase {
         if self.tenant_manager.should_apply_rls(table_name, "DELETE")
             || self.has_effective_tenant_context()
             || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
         {
             return None;
         }
@@ -19275,7 +19230,7 @@ impl EmbeddedDatabase {
         if self.tenant_manager.should_apply_rls(table_name, "DELETE") || self.has_effective_tenant_context() {
             return None;
         }
-        if self.trigger_registry.has_triggers_for_table(table_name) {
+        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
             return None;
         }
         if self.storage.is_branch_active() {
@@ -19537,6 +19492,10 @@ impl EmbeddedDatabase {
             return Some(Ok(spec));
         }
 
+        // A partitioned table holds no rows of its own: the planner reads its partitions.
+        if self.partition_is_parent(table_name) {
+            return None;
+        }
         let catalog = self.storage.catalog();
         let (schema, layout) = storage::layout_epochs::collect_stamp(|| catalog.get_table_schema(table_name));
         let schema = match schema {
@@ -22900,6 +22859,10 @@ impl EmbeddedDatabase {
         if let sql::LogicalPlan::DropDatabase { name, if_exists } = plan {
             return self.handle_drop_database(name, *if_exists);
         }
+        // A statement on a partitioned table runs on its partitions.
+        if let Some(done) = self.partition_dml(plan, params, session_txn)? {
+            return Ok(done);
+        }
         // `INSERT ... SELECT ... ON CONFLICT` runs through the `INSERT ... VALUES`
         // conflict arm below (v02.7).
         let lowered_insert_select = self.lower_insert_select_conflict(plan, session_txn, params)?;
@@ -22923,7 +22886,9 @@ impl EmbeddedDatabase {
             // so a migration tool that binds server-side could not create or
             // alter a table at all.
             sql::LogicalPlan::CreateTable { .. } => {
-                Ok((self.execute_create_table_plan(plan, original_sql)?, Vec::new()))
+                let rows = self.execute_create_table_plan(plan, original_sql)?;
+                self.partition_after_create(plan, session_txn)?;
+                Ok((rows, Vec::new()))
             }
             sql::LogicalPlan::AlterColumnStorage {
                 table_name,
@@ -34704,6 +34669,9 @@ impl EmbeddedDatabase {
         table_name: &str,
         schema: &std::sync::Arc<Schema>,
     ) -> Result<Option<sql::LogicalExpr>> {
+        // A partition is read under the policies of its partitioned table.
+        let policy_table = self.partition_policy_table(table_name);
+        let table_name = policy_table.as_str();
         if !self.tenant_manager.should_apply_rls(table_name, "SELECT") {
             return Ok(None);
         }
