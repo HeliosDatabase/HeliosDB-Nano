@@ -181,7 +181,7 @@ fn only_reads_the_named_table_and_not_its_partitions() {
     );
     // the same table without ONLY, in the same statement, is read whole
     assert_eq!(
-        ints(&db, "SELECT (SELECT count(*) FROM ONLY m) + count(*) FROM m"),
+        ints(&db, "SELECT count(*) FROM m WHERE id NOT IN (SELECT id FROM ONLY m)"),
         vec![3]
     );
     assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![3]);
