@@ -1502,6 +1502,14 @@ impl EmbeddedDatabase {
             .map(|column| column.name.clone())
             .collect();
         self.alter_settle_statistics_targets(&mut st, &net_renames)?;
+        // The columns the statement leaves the table without: their comments go.
+        let removed_columns: Vec<String> = st
+            .base
+            .columns
+            .iter()
+            .filter(|column| !origins.iter().any(|origin| origin.as_ref() == Some(&column.name)))
+            .map(|column| column.name.clone())
+            .collect();
         // A live child retains its old schema. Freeze its rows as logical values
         // in this SAME group before moving sidecars away from those old names.
         // Without children, a representation-preserving rename stays metadata-only.
@@ -1698,6 +1706,7 @@ impl EmbeddedDatabase {
                 catalog.stage_column_statistics_targets(&table, targets, &mut ddl)?;
             }
         }
+        catalog.stage_column_comment_changes(&table, &net_renames, &removed_columns, &mut ddl)?;
         // Published after the schema and the constraints: the rewrite's snapshot, the
         // row cache once more, the indexes the statement retired and the ones it
         // registered hidden.

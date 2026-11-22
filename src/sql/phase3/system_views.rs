@@ -12,6 +12,9 @@
 #[path = "../../catalog_columns_scope_tests.rs"]
 mod catalog_columns_scope_tests;
 
+#[path = "comment_views.rs"]
+pub(crate) mod comment_views;
+
 use crate::storage::{art_index::ArtIndexType, StorageEngine};
 use crate::{Column, ColumnStorageMode, DataType, Error, Result, Schema, Tuple, Value};
 use std::collections::{HashMap, HashSet};
@@ -2715,7 +2718,7 @@ impl SystemViewRegistry {
                     sv_col("description", DataType::Text),
                 ],
             },
-            description: "PG-compat object descriptions (empty — Nano doesn't store COMMENT ON)".to_string(),
+            description: "The comments stored by COMMENT ON, by object id".to_string(),
         });
 
         self.register_view(SystemViewSchema {
@@ -4287,8 +4290,10 @@ impl SystemViewRegistry {
             // TenantManager hang off `EmbeddedDatabase`, not `StorageEngine`.
             // Populating them requires widening this signature (named follow-up),
             // NOT another wire-side fixed-shape copy.
-            "pg_proc" | "pg_description" | "pg_policies" | "pg_policy" | "pg_inherits" | "pg_publication"
-            | "pg_statistic_ext" => Ok(vec![]),
+            "pg_description" => comment_views::execute_pg_description(storage),
+            "pg_proc" | "pg_policies" | "pg_policy" | "pg_inherits" | "pg_publication" | "pg_statistic_ext" => {
+                Ok(vec![])
+            }
             // Empty for the reasons given at registration (HDB-011): no range
             // subtypes are registered, and enum types cannot be enumerated
             // from the catalog. A driver's `LEFT OUTER JOIN pg_range` / enum

@@ -318,6 +318,7 @@ pub mod ab_testing;
 mod alter_table;
 mod branch_schema; // sprinter 6bc4a4040eb7 (B3): schema DDL on a branch (the one gate)
 mod branch_writes; // sprinter 6bc4a4040eb7 (B2): executor half of writes on a branch
+mod comments; // COMMENT ON: stored, read back, carried by dumps
 mod copy_phase_stats;
 mod error;
 mod lock_census;
@@ -6024,65 +6025,10 @@ impl EmbeddedDatabase {
         Ok(Some((vec![row], Self::typed_result_schema(&column, DataType::Text))))
     }
 
-    /// `COMMENT ON <object> IS '…'` is accepted and not stored (GitHub #66).
-    ///
-    /// Dumps, migration tools and ORMs emit it beside the DDL it describes,
-    /// and a refusal stopped the script there. A comment changes no row and
-    /// no answer of a query; nothing reads it back yet (`pg_description` is
-    /// empty and there is no `obj_description()`), which the changelog says.
-    /// `COMMENT ON TABLE` and `COMMENT ON COLUMN` still check that their
-    /// target exists, as PostgreSQL does, unless `IF EXISTS` is given. The
-    /// forms the parser does not know (`INDEX`, `VIEW`, `FUNCTION`,
-    /// `SEQUENCE`, `CONSTRAINT`, `TYPE`, …) are accepted as written.
+    /// `COMMENT ON <object> IS '…'` stores the comment (`IS NULL` removes it):
+    /// see `comments`.
     fn try_handle_comment_statement(&self, sql: &str) -> Result<Option<u64>> {
-        let trimmed = sql.trim().trim_end_matches(';').trim_end();
-        let rest = match trimmed.get(..7) {
-            Some(word) if word.eq_ignore_ascii_case("COMMENT") => trimmed.get(7..).unwrap_or_default(),
-            _ => return Ok(None),
-        };
-        let on = rest.trim_start();
-        if rest.len() == on.len() || !on.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("ON ")) {
-            return Ok(None);
-        }
-        let Ok(sqlparser::ast::Statement::Comment {
-            object_type,
-            object_name,
-            if_exists: false,
-            ..
-        }) = sql::Parser::new().parse_one(trimmed)
-        else {
-            return Ok(Some(0));
-        };
-        let catalog = self.storage.catalog();
-        let planner = sql::Planner::with_catalog(&catalog)
-            .with_current_schema(self.current_schema())
-            .with_search_path(self.current_search_path());
-        match object_type {
-            sqlparser::ast::CommentObject::Table => {
-                catalog.get_table_schema(&planner.resolve_table_ref(&object_name))?;
-            }
-            sqlparser::ast::CommentObject::Column => {
-                let mut table = object_name.0.clone();
-                let column = table
-                    .pop()
-                    .ok_or_else(|| Error::query_execution("COMMENT ON COLUMN needs table.column"))?;
-                if table.is_empty() {
-                    return Err(Error::query_execution("COMMENT ON COLUMN needs table.column"));
-                }
-                let table = planner.resolve_table_ref(&sqlparser::ast::ObjectName(table));
-                let schema = catalog.get_table_schema(&table)?;
-                let wanted = if column.quote_style.is_some() {
-                    column.value.clone()
-                } else {
-                    column.value.to_lowercase()
-                };
-                if !schema.columns.iter().any(|known| known.name == wanted) {
-                    return Err(sql::scope::undefined_column(Some(&table), &wanted));
-                }
-            }
-            _ => {}
-        }
-        Ok(Some(0))
+        self.comment_statement(sql)
     }
 
     /// `CREATE TABLESPACE` is refused (0A000): see `utility_ddl`.
