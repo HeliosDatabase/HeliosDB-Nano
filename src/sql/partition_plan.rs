@@ -80,6 +80,21 @@ pub(crate) fn parent_scan(
     Ok(plan)
 }
 
+/// `TRUNCATE ONLY t`: refused for a partitioned table, whose rows are all in
+/// its partitions (SQLSTATE 42809).
+pub(crate) fn refuse_truncate_only(storage: Option<&StorageEngine>, table_name: &str) -> Result<()> {
+    let Some(storage) = storage else {
+        return Ok(());
+    };
+    if catalog::partitioned_table(storage, table_name)?.is_some() {
+        return Err(super::partition::wrong_object(format!(
+            "cannot truncate only a partitioned table: \"{}\". Leave out ONLY, or truncate its partitions",
+            table_name.rsplit('.').next().unwrap_or(table_name)
+        )));
+    }
+    Ok(())
+}
+
 /// What the nodes above a scan say about its rows.
 #[derive(Clone, Default)]
 struct Above<'p> {

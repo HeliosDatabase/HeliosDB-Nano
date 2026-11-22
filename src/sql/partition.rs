@@ -1751,10 +1751,200 @@ pub fn eval_partkeydef(arg: Option<&Value>) -> Result<Value> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// FROM ONLY
+// ---------------------------------------------------------------------------
+
+/// The table hint that stands for `ONLY` after [`rewrite_from_only`].
+pub const ONLY_HINT: &str = "__heliosdb_only";
+
+/// True when a table reference carries the hint [`rewrite_from_only`] writes:
+/// the table's own rows are read, not those of its partitions.
+pub fn is_only_hint(hints: &[sqlparser::ast::Expr]) -> bool {
+    hints
+        .iter()
+        .any(|hint| matches!(hint, sqlparser::ast::Expr::Identifier(ident) if ident.value == ONLY_HINT))
+}
+
+/// `… FROM ONLY t [[AS] alias] …` and `… JOIN ONLY t [[AS] alias] …` with the
+/// `ONLY` taken out and the reference marked by a table hint the grammar
+/// accepts, `t [[AS] alias] WITH (__heliosdb_only)`: the table keeps its name
+/// in the statement, and the planner reads the hint ([`is_only_hint`]).
+///
+/// `None` when the statement has no such reference, or has one this does not
+/// take: `DELETE FROM ONLY` (the hint would not reach a statement that
+/// writes), `ONLY (t)`, `ONLY t *`, a table function, an alias with a column
+/// list, `AS OF`. Those stay the syntax errors they are. Every other byte of
+/// the statement is kept as written.
+pub fn rewrite_from_only(sql: &str) -> Option<String> {
+    use sqlparser::keywords::{Keyword, RESERVED_FOR_TABLE_ALIAS};
+    use sqlparser::tokenizer::{Location, Token, Tokenizer};
+
+    if !sql.to_ascii_lowercase().contains("only") {
+        return None;
+    }
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql)
+        .with_unescape(false)
+        .tokenize_with_location()
+        .ok()?;
+    // Byte offset of a tokenizer location (1-based line, 1-based column in characters).
+    let mut line_starts = vec![0usize];
+    line_starts.extend(sql.match_indices('\n').map(|(at, _)| at + 1));
+    let offset = |location: Location| -> Option<usize> {
+        let line = usize::try_from(location.line).ok()?.checked_sub(1)?;
+        let column = usize::try_from(location.column).ok()?.checked_sub(1)?;
+        let start = *line_starts.get(line)?;
+        let within: usize = sql.get(start..)?.chars().take(column).map(char::len_utf8).sum();
+        Some(start + within)
+    };
+    let significant: Vec<&sqlparser::tokenizer::TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let keyword_at = |index: usize| match significant.get(index).map(|t| &t.token) {
+        Some(Token::Word(word)) if word.quote_style.is_none() => Some(word.keyword),
+        _ => None,
+    };
+    // A word that can be a table name or an alias: quoted, or not reserved there.
+    let name_at = |index: usize| match significant.get(index).map(|t| &t.token) {
+        Some(Token::Word(word)) => word.quote_style.is_some() || !RESERVED_FOR_TABLE_ALIAS.contains(&word.keyword),
+        _ => false,
+    };
+
+    // (start, end, replacement) in bytes of `sql`, in statement order.
+    let mut edits: Vec<(usize, usize, &str)> = Vec::new();
+    let mut at = 1usize;
+    while at < significant.len() {
+        let after_from_or_join = matches!(keyword_at(at - 1), Some(Keyword::FROM | Keyword::JOIN));
+        if keyword_at(at) != Some(Keyword::ONLY) || !after_from_or_join {
+            at += 1;
+            continue;
+        }
+        if at >= 2 && keyword_at(at - 1) == Some(Keyword::FROM) && keyword_at(at - 2) == Some(Keyword::DELETE) {
+            return None;
+        }
+        // The table name: words joined by periods.
+        let first = at + 1;
+        if !name_at(first) {
+            return None;
+        }
+        let mut last = first;
+        while matches!(significant.get(last + 1).map(|t| &t.token), Some(Token::Period)) {
+            if !matches!(significant.get(last + 2).map(|t| &t.token), Some(Token::Word(_))) {
+                return None;
+            }
+            last += 2;
+        }
+        // The alias, with or without AS.
+        if keyword_at(last + 1) == Some(Keyword::AS) {
+            if keyword_at(last + 2) == Some(Keyword::OF) || !name_at(last + 2) {
+                return None;
+            }
+            last += 2;
+        } else if name_at(last + 1) {
+            last += 1;
+        }
+        if matches!(
+            significant.get(last + 1).map(|t| &t.token),
+            Some(Token::LParen | Token::Mul)
+        ) {
+            return None;
+        }
+        let only_start = offset(significant.get(at)?.span.start)?;
+        let name_start = offset(significant.get(first)?.span.start)?;
+        let reference_end = offset(significant.get(last)?.span.end)?;
+        edits.push((only_start, name_start, ""));
+        edits.push((reference_end, reference_end, " WITH (__heliosdb_only)"));
+        at = last + 1;
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len() + edits.len() * 12);
+    let mut copied = 0usize;
+    for (start, end, replacement) in edits {
+        if start < copied || end < start {
+            return None;
+        }
+        out.push_str(sql.get(copied..start)?);
+        out.push_str(replacement);
+        copied = end;
+    }
+    out.push_str(sql.get(copied..)?);
+    Some(out)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_only_becomes_a_table_hint() {
+        assert_eq!(
+            rewrite_from_only("SELECT * FROM ONLY m").unwrap(),
+            "SELECT * FROM m WITH (__heliosdb_only)"
+        );
+        assert_eq!(
+            rewrite_from_only("select a from only s.m as x where x.a = 'ONLY'").unwrap(),
+            "select a from s.m as x WITH (__heliosdb_only) where x.a = 'ONLY'"
+        );
+        assert_eq!(
+            rewrite_from_only("SELECT 'é',\n x.a FROM \"M\" JOIN ONLY \"p 1\" x ON true ORDER BY 1").unwrap(),
+            "SELECT 'é',\n x.a FROM \"M\" JOIN \"p 1\" x WITH (__heliosdb_only) ON true ORDER BY 1"
+        );
+        assert_eq!(
+            rewrite_from_only("SELECT * FROM ONLY a WHERE id IN (SELECT id FROM ONLY b)").unwrap(),
+            "SELECT * FROM a WITH (__heliosdb_only) WHERE id IN (SELECT id FROM b WITH (__heliosdb_only))"
+        );
+        assert_eq!(
+            rewrite_from_only("INSERT INTO c SELECT * FROM ONLY m;").unwrap(),
+            "INSERT INTO c SELECT * FROM m WITH (__heliosdb_only);"
+        );
+        // what is not taken stays as written
+        for sql in [
+            "SELECT * FROM m",
+            "SELECT only FROM m",
+            "SELECT * FROM m FETCH FIRST 5 ROWS ONLY",
+            "DELETE FROM ONLY m",
+            "delete from only m where id = 1",
+            "SELECT * FROM ONLY (m)",
+            "SELECT * FROM ONLY m *",
+            "SELECT * FROM ONLY f(1)",
+            "SELECT * FROM ONLY m AS OF SCN 5",
+            "SELECT * FROM ONLY m AS x (a, b)",
+            "UPDATE ONLY m SET a = 1",
+        ] {
+            assert_eq!(rewrite_from_only(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_only_hint_is_recognized_in_a_parsed_statement() {
+        use sqlparser::ast::{SetExpr, Statement, TableFactor};
+        let sql = rewrite_from_only("SELECT * FROM ONLY m x").unwrap();
+        let statements = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &sql).unwrap();
+        let Statement::Query(query) = &statements[0] else {
+            panic!("not a query");
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("not a select");
+        };
+        let TableFactor::Table {
+            name,
+            alias,
+            with_hints,
+            ..
+        } = &select.from[0].relation
+        else {
+            panic!("not a table");
+        };
+        assert_eq!(name.to_string(), "m");
+        assert_eq!(alias.as_ref().unwrap().name.value, "x");
+        assert!(is_only_hint(with_hints));
+        assert!(!is_only_hint(&[]));
+    }
 
     fn key(strategy: PartitionStrategy, columns: &[&str]) -> PartitionKey {
         PartitionKey {

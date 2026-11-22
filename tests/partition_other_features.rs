@@ -155,3 +155,61 @@ fn a_policy_on_the_partitioned_table_filters_reads_and_refuses_writes_through_it
     db.tenant_manager.clear_current_context();
     assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![4]);
 }
+
+#[test]
+fn only_reads_the_named_table_and_not_its_partitions() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    range_table(&db);
+    db.execute("INSERT INTO m VALUES (1, 1), (2, 2), (11, 1)").unwrap();
+    // a partitioned table holds no rows of its own
+    assert_eq!(ints(&db, "SELECT count(*) FROM ONLY m"), vec![0]);
+    assert!(ints(&db, "SELECT id FROM ONLY m WHERE id = 1").is_empty());
+    assert!(ints(&db, "SELECT x.id FROM ONLY m AS x ORDER BY x.id").is_empty());
+    assert_eq!(
+        db.query_params("SELECT count(*) FROM ONLY m WHERE id > $1", &[Value::Int4(0)])
+            .unwrap()
+            .iter()
+            .map(|r| int(&r.values[0]))
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    // a partition, and an ordinary table, are read as without ONLY
+    assert_eq!(ints(&db, "SELECT id FROM ONLY m_1 ORDER BY id"), vec![1, 2]);
+    assert_eq!(
+        ints(&db, "SELECT m.id FROM m JOIN ONLY m_1 o ON o.id = m.id ORDER BY m.id"),
+        vec![1, 2]
+    );
+    // the same table without ONLY, in the same statement, is read whole
+    assert_eq!(
+        ints(&db, "SELECT (SELECT count(*) FROM ONLY m) + count(*) FROM m"),
+        vec![3]
+    );
+    assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![3]);
+
+    // a statement that writes does not take ONLY: refused, nothing written
+    assert!(db.execute("DELETE FROM ONLY m").is_err());
+    assert!(db.execute("UPDATE ONLY m SET v = 0").is_err());
+    let err = db.execute("TRUNCATE ONLY m").unwrap_err().to_string();
+    assert!(err.contains("cannot truncate only a partitioned table"), "{err}");
+    assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![3]);
+    db.execute("TRUNCATE ONLY m_1").unwrap();
+    assert_eq!(ints(&db, "SELECT id FROM m"), vec![11]);
+}
+
+#[test]
+fn only_reads_the_rows_a_converted_table_still_holds_itself() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE old (id INT NOT NULL, v INT)").unwrap();
+    db.execute("INSERT INTO old VALUES (1, 1), (11, 1)").unwrap();
+    db.execute("ALTER TABLE old PARTITION BY RANGE (id)").unwrap();
+    db.execute("CREATE TABLE old_1 PARTITION OF old FOR VALUES FROM (0) TO (10)")
+        .unwrap();
+    db.execute("CREATE TABLE old_2 PARTITION OF old FOR VALUES FROM (10) TO (20)")
+        .unwrap();
+    db.execute("INSERT INTO old VALUES (2, 2)").unwrap();
+    assert_eq!(ints(&db, "SELECT id FROM old ORDER BY id"), vec![1, 2, 11]);
+    assert_eq!(ints(&db, "SELECT id FROM ONLY old ORDER BY id"), vec![1, 11]);
+    db.execute("ALTER TABLE old REDISTRIBUTE").unwrap();
+    assert!(ints(&db, "SELECT id FROM ONLY old").is_empty());
+    assert_eq!(ints(&db, "SELECT id FROM old ORDER BY id"), vec![1, 2, 11]);
+}

@@ -2175,7 +2175,7 @@ impl<'a> Planner<'a> {
                     Ok(LogicalPlan::DropMulti { drops })
                 }
             }
-            Statement::Truncate { table_names, .. } => {
+            Statement::Truncate { table_names, only, .. } => {
                 if table_names.is_empty() {
                     return Err(Error::query_execution("TRUNCATE requires a table name"));
                 }
@@ -2189,9 +2189,11 @@ impl<'a> Planner<'a> {
                 // (bare `pk` under `SET search_path TO s` → `s.pk`) — it must
                 // route through the same choke point as DML/DROP, not a raw
                 // `to_string()` that leaves a bare key the schema owns.
-                Ok(LogicalPlan::Truncate {
-                    table_name: self.resolve_table_ref(&first_table.name),
-                })
+                let table_name = self.resolve_table_ref(&first_table.name);
+                if only {
+                    super::partition_plan::refuse_truncate_only(self.catalog.map(|c| c.storage()), &table_name)?;
+                }
+                Ok(LogicalPlan::Truncate { table_name })
             }
             Statement::Update {
                 table,
@@ -4324,7 +4326,13 @@ impl<'a> Planner<'a> {
     /// COLUMN aliases (`g(i)`) are NOT folded: they are RowDescription names.
     fn table_factor_to_plan_inner(&self, table_factor: &TableFactor) -> Result<LogicalPlan> {
         match table_factor {
-            TableFactor::Table { name, alias, args, .. } => {
+            TableFactor::Table {
+                name,
+                alias,
+                args,
+                with_hints,
+                ..
+            } => {
                 let table_name = self.resolve_table_ref(name);
 
                 // Check if this is a table-valued function call (e.g., generate_series(1, 10))
@@ -4531,8 +4539,8 @@ impl<'a> Planner<'a> {
                 // Extract alias if present
                 let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
 
-                // A partitioned table is read through its partitions.
-                if let Some(catalog) = self.catalog {
+                // A partitioned table is read through its partitions (`ONLY`: not).
+                if let Some(catalog) = self.catalog.filter(|_| !super::partition::is_only_hint(with_hints)) {
                     if let Some(append) = super::partition_plan::parent_scan(catalog.storage(), &table_name, &as_of)? {
                         let known_as = table_alias
                             .or_else(|| name.0.last().map(Self::normalize_ident))
