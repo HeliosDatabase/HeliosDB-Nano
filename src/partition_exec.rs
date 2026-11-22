@@ -1494,6 +1494,38 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
+    /// Is this `CREATE INDEX` on a partition the copy the partition already
+    /// has of an index of its partitioned table (same name, same column)? A
+    /// dump lists the copies next to the index they copy, so a restore creates
+    /// both, in either order: the second one is then already there.
+    fn partition_index_copy_exists(&self, plan: &LogicalPlan) -> Result<bool> {
+        let LogicalPlan::CreateIndex {
+            name,
+            table_name,
+            column_name,
+            ..
+        } = plan
+        else {
+            return Ok(false);
+        };
+        let Some(parent) = catalog::parent_of(&self.storage, table_name)? else {
+            return Ok(false);
+        };
+        let meta = self.storage.catalog();
+        let Some(existing) = meta.get_index_definition(name)? else {
+            return Ok(false);
+        };
+        if existing.table_name != *table_name || existing.column_name != *column_name {
+            return Ok(false);
+        }
+        let Some(copied) = name.strip_prefix(&format!("{}_", display_name(table_name))) else {
+            return Ok(false);
+        };
+        Ok(meta
+            .get_index_definition(copied)?
+            .is_some_and(|d| d.table_name == parent && d.column_name == *column_name))
+    }
+
     /// `DROP INDEX` of an index of a partitioned table: the partitions' copies
     /// go first.
     fn partition_drop_index(&self, name: &str, params: &[Value], txn: Option<&storage::Transaction>) -> Result<()> {

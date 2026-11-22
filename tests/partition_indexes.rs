@@ -185,3 +185,55 @@ fn the_indexes_of_a_partitioned_table_survive_a_restart() {
         .unwrap();
     assert_eq!(indexes(&db, "m_3"), vec!["m_3_m_id_u".to_string()]);
 }
+
+#[test]
+fn a_dump_restores_the_indexes_of_a_partitioned_table_in_both_formats() {
+    let src = EmbeddedDatabase::new_in_memory().unwrap();
+    src.execute("CREATE TABLE ev (id INT NOT NULL, v TEXT) PARTITION BY RANGE (id)")
+        .unwrap();
+    // one partition whose index copy sorts before the table's index, one after
+    src.execute("CREATE TABLE aa_first PARTITION OF ev FOR VALUES FROM (0) TO (10)")
+        .unwrap();
+    src.execute("CREATE TABLE zz_last PARTITION OF ev FOR VALUES FROM (10) TO (20)")
+        .unwrap();
+    src.execute("INSERT INTO ev VALUES (1, 'a'), (11, 'b')").unwrap();
+    src.execute("CREATE UNIQUE INDEX ev_id_u ON ev (id)").unwrap();
+    src.execute("CREATE INDEX ev_v ON ev (v)").unwrap();
+    let check = |db: &EmbeddedDatabase, how: &str| {
+        assert_eq!(
+            indexes(db, "ev"),
+            vec!["ev_id_u".to_string(), "ev_v".to_string()],
+            "{how}"
+        );
+        assert_eq!(
+            indexes(db, "aa_first"),
+            vec!["aa_first_ev_id_u".to_string(), "aa_first_ev_v".to_string()],
+            "{how}"
+        );
+        assert_eq!(
+            indexes(db, "zz_last"),
+            vec!["zz_last_ev_id_u".to_string(), "zz_last_ev_v".to_string()],
+            "{how}"
+        );
+        assert_eq!(ints(db, "SELECT id FROM ev ORDER BY id"), vec![1, 11], "{how}");
+        assert!(db.execute("INSERT INTO ev VALUES (11, 'dup')").is_err(), "{how}");
+        db.execute("INSERT INTO ev VALUES (12, 'c')").unwrap();
+        assert_eq!(ints(db, "SELECT id FROM zz_last ORDER BY id"), vec![11, 12], "{how}");
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    let sql_path = dir.path().join("dump.sql");
+    src.dump_sql(&sql_path).unwrap();
+    let script = std::fs::read_to_string(&sql_path).unwrap();
+    let from_sql = EmbeddedDatabase::new_in_memory().unwrap();
+    from_sql
+        .execute_sql_script(&script)
+        .unwrap_or_else(|e| panic!("sql restore failed: {e}\n----\n{script}"));
+    check(&from_sql, "sql dump");
+
+    let bin_path = dir.path().join("dump.heliodump");
+    src.dump_full(&bin_path).unwrap();
+    let mut from_binary = EmbeddedDatabase::new_in_memory().unwrap();
+    from_binary.restore_from_dump(&bin_path).unwrap();
+    check(&from_binary, "binary dump");
+}
