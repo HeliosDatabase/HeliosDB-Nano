@@ -40,6 +40,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+#[path = "alter_generated.rs"]
+mod generated;
 use crate::storage::alter_batch::{AlteredTable, ColumnMigration, RewriteLimit};
 use crate::storage::row_shape::{ColumnFill, RowShape};
 use crate::storage::{self, Catalog, DdlBatch, Transaction};
@@ -411,6 +413,10 @@ impl EmbeddedDatabase {
                 column_def.name, st.table
             )));
         }
+        // `GENERATED ALWAYS AS (expr) STORED`: every row's value is computed here.
+        if let Some(expr) = column_def.default.as_ref().and_then(crate::generated_columns::unwrap) {
+            return self.alter_add_generated_column(st, column_def, expr);
+        }
         let new_column = Column {
             name: column_def.name.clone(),
             data_type: column_def.data_type.clone(),
@@ -551,6 +557,7 @@ impl EmbeddedDatabase {
                 column_name
             )));
         }
+        Self::alter_refuse_generated_readers(st, column_name, "drop")?;
 
         // Refuse BEFORE anything changes: another table's foreign key depends on the
         // column and no CASCADE was given (PostgreSQL's rule, and the fail-closed one).
@@ -684,6 +691,7 @@ impl EmbeddedDatabase {
         let position = st.schema.columns.iter().position(|c| c.name == *old).ok_or_else(|| {
             Error::query_execution(format!("Column '{}' does not exist in table '{}'", old, st.table))
         })?;
+        Self::alter_refuse_generated_readers(st, old, "rename")?;
         let catalog = self.storage.catalog();
         let table = st.table.clone();
         // GH#34: an expression index keeps its key as SQL text over the column

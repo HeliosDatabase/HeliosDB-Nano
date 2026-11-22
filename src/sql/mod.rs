@@ -56,6 +56,7 @@ pub mod explain_webui;
 
 // Phase 3: SQL Extensions for branching, time-travel, and MVs
 pub mod phase3;
+pub(crate) mod pieces; // a statement in lexical pieces, for forms the grammar lacks
 
 pub use constraints::{
     CheckConstraint, ConstraintEnforcement, ConstraintOperation, ConstraintRef, DeferredConstraintTracker,

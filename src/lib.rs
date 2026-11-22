@@ -249,6 +249,7 @@ pub mod cli; // CLI module
 pub mod compute;
 pub mod crypto;
 mod fk_update;
+pub mod generated_columns; // GENERATED ALWAYS AS (expr) STORED
 pub mod git_integration; // Git workflow integration
 pub mod graph; // Native graph adjacency lists & traversal (RAG-native)
 pub mod multi_tenant; // Multi-tenant support
