@@ -42,8 +42,13 @@ use std::collections::{BTreeMap, HashMap};
 
 #[path = "alter_column.rs"]
 mod column_forms;
+#[path = "alter_fk_rows.rs"]
+mod fk_rows;
 #[path = "alter_generated.rs"]
 mod generated;
+#[path = "alter_staged.rs"]
+mod staged_rows;
+
 use crate::storage::alter_batch::{AlteredTable, ColumnMigration, RewriteLimit};
 use crate::storage::row_shape::{ColumnFill, RowShape};
 use crate::storage::{self, Catalog, DdlBatch, Transaction};
@@ -949,6 +954,8 @@ impl EmbeddedDatabase {
                     name, st.table, e
                 )));
             }
+            // The rows this transaction inserted (`alter_staged`).
+            self.alter_index_own_inserted_rows(st, &index_name, &name)?;
         }
         st.constraints_mut(&catalog)?
             .add_unique(sql::UniqueConstraint::new(name, table, resolved, false));
@@ -1169,7 +1176,9 @@ impl EmbeddedDatabase {
         };
         let body = serde_json::to_string(expression)
             .map_err(|e| Error::query_execution(format!("could not store CHECK constraint \"{}\": {}", name, e)))?;
-        let rows = self.alter_current_rows(st)?;
+        let mut rows = self.alter_current_rows(st)?;
+        // And the rows this transaction inserted (`alter_staged`).
+        rows.extend(self.alter_own_inserted_rows(st)?);
         if !rows.is_empty() {
             let probe = sql::TableConstraints {
                 foreign_keys: Vec::new(),
@@ -1318,6 +1327,8 @@ impl EmbeddedDatabase {
             fk = fk.deferrable(*initially_deferred);
         }
         fk = fk.with_enforcement(*enforcement);
+        // The rows the table holds must satisfy it (`alter_fk_rows`).
+        self.alter_validate_foreign_key_rows(st, &fk)?;
         st.constraints_mut(&catalog)?.add_foreign_key(fk.clone());
         st.constraints_changed = true;
         let storage = &self.storage;

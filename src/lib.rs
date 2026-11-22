@@ -10561,7 +10561,9 @@ impl EmbeddedDatabase {
         }
         // Spec R5.2: what a schema statement does over this transaction's own
         // staged rows. The params family asks the same two.
-        Self::refuse_constraint_over_staged_rows(&plan, Some(txn))?;
+        if !self.constraint_over_staged_inserts(&plan, Some(txn))? {
+            Self::refuse_constraint_over_staged_rows(&plan, Some(txn))?;
+        }
         if let Some(rows) = self.create_index_over_staged_rows(&plan, Some(txn))? {
             return Ok(rows);
         }
@@ -22790,7 +22792,9 @@ impl EmbeddedDatabase {
                 | sql::LogicalPlan::AlterTableAddForeignKey { .. }
         ) {
             let answered = self.with_params_ddl_txn(session_txn, |txn| {
-                Self::refuse_constraint_over_staged_rows(plan, txn)?;
+                if !self.constraint_over_staged_inserts(plan, txn)? {
+                    Self::refuse_constraint_over_staged_rows(plan, txn)?;
+                }
                 self.create_index_over_staged_rows(plan, txn)
             })?;
             if let Some(rows) = answered {
