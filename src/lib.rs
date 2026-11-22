@@ -323,6 +323,7 @@ mod error;
 mod lock_census;
 mod sharded_lru;
 mod types;
+mod utility_ddl; // REINDEX, CREATE DOMAIN, CREATE TABLESPACE
 mod write_volume;
 // `config` was originally private but the encryption / sync
 // benchmarks reference its `KeySource` enum directly.  Promoted
@@ -6084,11 +6085,9 @@ impl EmbeddedDatabase {
         Ok(Some(0))
     }
 
+    /// `CREATE TABLESPACE` is refused (0A000): see `utility_ddl`.
     fn try_handle_create_tablespace_statement(&self, sql: &str) -> Result<Option<u64>> {
-        if !sql::Parser::is_create_tablespace_statement(sql) {
-            return Ok(None);
-        }
-        Ok(Some(0))
+        Self::tablespace_statement(sql)
     }
 
     /// Round-2 pgrust-corpus compat: standard PostgreSQL `RESET name` /
@@ -6106,33 +6105,16 @@ impl EmbeddedDatabase {
         Ok(Some(0))
     }
 
-    /// Round-2 pgrust-corpus compat: PostgreSQL `REINDEX … name`. sqlparser
-    /// 0.53 has no REINDEX grammar, so it fails at the parse stage; this
-    /// accepts it as a no-op. Nano's index storage has no user-visible
-    /// rebuild need to satisfy, and PostgreSQL REINDEX is an idempotent,
-    /// safe-anytime maintenance command, so a success-returning no-op is a
-    /// faithful-enough surface (a real index rebuild would be a fast-follow,
-    /// not a blocker).
+    /// `REINDEX` rebuilds the named index, or the indexes of the named table,
+    /// from the table's rows: see `utility_ddl`.
     fn try_handle_reindex_statement(&self, sql: &str) -> Result<Option<u64>> {
-        if !sql::Parser::is_reindex_statement(sql) {
-            return Ok(None);
-        }
-        Ok(Some(0))
+        self.reindex_statement(sql)
     }
 
-    /// Round-2 pgrust-corpus compat: PostgreSQL `CREATE DOMAIN` / `DROP
-    /// DOMAIN`. sqlparser 0.53 has no DOMAIN object type, so both fail at
-    /// the parse stage; this accepts them as a parse-and-accept no-op so
-    /// dependent fixture loads proceed. Faithful base-type aliasing (so a
-    /// table can reference the domain as a column type) is intentionally
-    /// out of scope for this zero-regression pass -- it would touch the
-    /// type-resolution path -- and a table referencing an undefined domain
-    /// still fails on the unknown custom type exactly as before.
+    /// `CREATE DOMAIN` is refused (0A000); `DROP DOMAIN IF EXISTS` succeeds: see
+    /// `utility_ddl`.
     fn try_handle_domain_ddl_statement(&self, sql: &str) -> Result<Option<u64>> {
-        if !sql::Parser::is_domain_ddl_statement(sql) {
-            return Ok(None);
-        }
-        Ok(Some(0))
+        Self::domain_statement(sql)
     }
 
     /// Round-3 pgrust-corpus compat: PostgreSQL `ALTER TABLE … ATTACH/DETACH
