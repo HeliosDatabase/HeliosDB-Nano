@@ -2389,6 +2389,7 @@ impl Touched {
             | KeyClass::MetaDatabase
             | KeyClass::MetaEnumType
             | KeyClass::MetaIdentity
+            | KeyClass::MetaColumnOptions
             | KeyClass::MetaPartition
             | KeyClass::MetaSequence
             | KeyClass::MetaSeqState

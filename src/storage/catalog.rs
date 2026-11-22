@@ -2,6 +2,8 @@
 //!
 //! Handles table schemas, row IDs, and metadata storage in RocksDB.
 
+#[path = "catalog_column_options.rs"]
+mod column_options;
 use super::compression::{CompressionConfig, CompressionStats};
 use super::statistics::TableStatistics;
 use super::StorageEngine;
@@ -3284,6 +3286,7 @@ impl<'a> Catalog<'a> {
         batch.delete(Self::table_constraints_key(table_name));
         batch.delete(Self::table_statistics_key(table_name));
         batch.delete(Self::identity_key(table_name));
+        batch.delete(Self::column_options_key(table_name));
         batch.delete(super::index_snapshot::art_snapshot_key(table_name));
         batch.delete(super::index_snapshot::art_snapshot_marker_key(table_name));
 
@@ -5801,6 +5804,11 @@ impl<'a> Catalog<'a> {
                 .map_err(|e| Error::query_execution(format!("identity serialize: {e}")))?;
             put(batch, Self::identity_key(new), value)?;
             batch.delete(Self::identity_key(old));
+        }
+        // The columns' options (`SET STATISTICS`).
+        if let Some(options) = self.storage.get(&Self::column_options_key(old))? {
+            put(batch, Self::column_options_key(new), options)?;
+            batch.delete(Self::column_options_key(old));
         }
 
         // Partition registry — reverse link: `old` is itself a child of `parent`.

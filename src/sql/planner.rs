@@ -7968,14 +7968,9 @@ impl<'a> Planner<'a> {
                     new_table_name,
                 })
             }
-            AlterTableOperation::AlterColumn {
-                column_name,
-                op: sqlparser::ast::AlterColumnOperation::DropNotNull,
-            } => Ok(LogicalPlan::AlterTableAlterColumnNullability {
-                table_name,
-                column_name: column_name.value,
-                nullable: true,
-            }),
+            AlterTableOperation::AlterColumn { column_name, op } => {
+                super::alter_column_plan::plan_alter_column(self, table_name, &column_name, op)
+            }
             // ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY (KanttBan #5
             // against v3.27.0). drizzle-kit / Prisma / Flyway / Liquibase
             // all emit FKs as a separate ALTER TABLE step at the end of
@@ -8089,9 +8084,8 @@ impl<'a> Planner<'a> {
                 constraint_name: name.value,
                 if_exists,
             }),
-            _ => Err(Error::query_execution(format!(
-                "Unsupported ALTER TABLE operation: {operation:?}",
-            ))),
+            // No plan: SQLSTATE 0A000, the form in SQL words.
+            _ => Err(super::alter_column_plan::unsupported_operation(&operation)),
         }
     }
 
@@ -8191,7 +8185,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert SQL data type to internal DataType
-    fn sql_data_type_to_data_type(&self, data_type: &SqlDataType) -> Result<DataType> {
+    pub(crate) fn sql_data_type_to_data_type(&self, data_type: &SqlDataType) -> Result<DataType> {
         match data_type {
             SqlDataType::Boolean => Ok(DataType::Boolean),
             SqlDataType::SmallInt(_) | SqlDataType::Int2(_) => Ok(DataType::Int2),

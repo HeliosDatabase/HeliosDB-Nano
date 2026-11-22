@@ -498,7 +498,7 @@ longer for a 10,000-row `DELETE` (debug build).
   (`storage.version_retention`), and main as the parent: a branch keeps no history. The definitions are
   the current ones, so a column
   added since the anchor shows, NULL or padded. A table dropped since is gone, and one created since is
-  there, empty. An anchor before a `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN … SET STORAGE` or `RENAME
+  there, empty. An anchor before a `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN … SET STORAGE`, `ALTER COLUMN … TYPE` or `RENAME
   TO` of a table on main, or a `REFRESH` of a materialized view, is refused (`0A000`, naming it): the rows as
   they were then cannot be read now. That refuses the branch as a whole, for any table of the store, not just
   that one: a branch holds every table at its anchor or none. It goes on for later anchors too: one is refused

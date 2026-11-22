@@ -725,6 +725,8 @@ impl SystemViewRegistry {
                     sv_col("attgenerated", DataType::Text),
                     sv_col("atthasdef", DataType::Boolean),
                     sv_col("attcollation", DataType::Int4),
+                    // `ALTER COLUMN … SET STATISTICS n`; -1 is the default.
+                    sv_col("attstattarget", DataType::Int4),
                 ],
             },
             description: "Catalog of table columns and their attributes".to_string(),
@@ -4746,6 +4748,7 @@ impl SystemViewRegistry {
             // right rows. Empty / missing record → no identity cols
             // → every column gets attidentity = ''.
             let identity_cols = catalog.list_identity_columns(table_name).unwrap_or_default();
+            let statistics_targets = catalog.column_statistics_targets(table_name).unwrap_or_default();
 
             match catalog.get_table_schema(table_name) {
                 Ok(schema) => {
@@ -4773,6 +4776,7 @@ impl SystemViewRegistry {
                             Value::String(if is_generated { "s".into() } else { String::new() }),     // attgenerated
                             Value::Boolean(has_default),                                              // atthasdef
                             Value::Int4(0), // attcollation (default)
+                            Value::Int4(statistics_targets.get(&column.name).copied().unwrap_or(-1)), // attstattarget
                         ]);
                         results.push(tuple);
                     }
@@ -4811,6 +4815,7 @@ impl SystemViewRegistry {
                     Value::String(String::new()),       // attgenerated
                     Value::Boolean(false),              // atthasdef
                     Value::Int4(0),                     // attcollation
+                    Value::Int4(-1),                    // attstattarget
                 ]));
             }
         }

@@ -2918,6 +2918,7 @@ impl EmbeddedDatabase {
                 | sql::LogicalPlan::AlterTableSetSchema { .. }
                 | sql::LogicalPlan::AlterTableRenameColumn { .. }
                 | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+                | sql::LogicalPlan::AlterTableAlterColumn { .. }
                 | sql::LogicalPlan::AlterTableAddForeignKey { .. }
                 // ADD CONSTRAINT … UNIQUE changes what `ON CONFLICT (…)`
                 // resolves against (the target is validated at PLAN time), and
@@ -13034,7 +13035,8 @@ impl EmbeddedDatabase {
             sql::LogicalPlan::AlterTableAddColumn { .. }
             | sql::LogicalPlan::AlterTableDropColumn { .. }
             | sql::LogicalPlan::AlterTableRenameColumn { .. }
-            | sql::LogicalPlan::AlterTableAlterColumnNullability { .. } => {
+            | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | sql::LogicalPlan::AlterTableAlterColumn { .. } => {
                 self.execute_alter_statement(std::slice::from_ref(&plan), Some(txn))
             }
             sql::LogicalPlan::AlterTableRename {
@@ -18067,6 +18069,7 @@ impl EmbeddedDatabase {
             | sql::LogicalPlan::AlterTableDropColumn { .. }
             | sql::LogicalPlan::AlterTableRenameColumn { .. }
             | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | sql::LogicalPlan::AlterTableAlterColumn { .. }
             | sql::LogicalPlan::AlterTableAddUnique { .. }
             | sql::LogicalPlan::AlterTableAddPrimaryKey { .. }
             | sql::LogicalPlan::AlterTableAddCheck { .. }
@@ -22940,6 +22943,7 @@ impl EmbeddedDatabase {
             | sql::LogicalPlan::AlterTableDropColumn { .. }
             | sql::LogicalPlan::AlterTableRenameColumn { .. }
             | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | sql::LogicalPlan::AlterTableAlterColumn { .. }
             | sql::LogicalPlan::AlterTableAddUnique { .. }
             | sql::LogicalPlan::AlterTableAddPrimaryKey { .. }
             | sql::LogicalPlan::AlterTableAddCheck { .. }
@@ -35027,6 +35031,7 @@ impl EmbeddedDatabase {
             | sql::LogicalPlan::AlterTableDropColumn { .. }
             | sql::LogicalPlan::AlterTableRenameColumn { .. }
             | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | sql::LogicalPlan::AlterTableAlterColumn { .. }
             | sql::LogicalPlan::AlterTableRename { .. }
             | sql::LogicalPlan::AlterTableSetSchema { .. }
             | sql::LogicalPlan::AlterTableAddForeignKey { .. }
