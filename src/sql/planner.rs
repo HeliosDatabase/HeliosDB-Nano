@@ -8147,8 +8147,9 @@ impl<'a> Planner<'a> {
                 // `ColumnDef` carries no foreign key. Both callers recover it
                 // themselves — the CREATE TABLE column loop and the ALTER TABLE
                 // `AddColumn` arm (GH#27) — via `inline_reference_constraint`.
-                // (`CHECK` on a column is likewise recovered only by CREATE
-                // TABLE; on ADD COLUMN it is still dropped — a recorded gap.)
+                // (`CHECK` on a column is likewise recovered by both callers:
+                // the CREATE TABLE column loop, and the `AddColumn` arm, which
+                // plans it as an `ADD CHECK` clause of the same statement.)
                 _ => {}
             }
         }
