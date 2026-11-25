@@ -1722,6 +1722,11 @@ enum Commands {
 
     /// Check server status
     ///
+    /// A running server is asked through its admin socket (its version, role,
+    /// state, readiness, epoch, a standby's replication lag, its connection
+    /// count); when it cannot be asked the PID file and the data directory
+    /// answer. The report says which (`Source:`, `"source"` with --json).
+    ///
     /// Exit status: 0 running, 3 not running, 4 stale PID file (it names a
     /// process that is not the server).
     Status {
@@ -5045,14 +5050,23 @@ fn stop_server(options: &StopOptions) -> Result<i32> {
 /// running, 3 not running, 4 stale PID file.
 fn check_server_status(pid_file: &PathBuf, data_dir: Option<&std::path::Path>, json: bool) -> Result<i32> {
     let (code, state, pid) = process_status(pid_file, data_dir)?;
+    // A running server is asked through its admin socket; what it cannot be
+    // asked is read from the files, as before, and the answer says which.
+    let live = (code == 0).then(|| heliosdb_nano::admin::client::live_status(data_dir, pid));
     if json {
         let started = pid.filter(|_| code == 0).and_then(process_start_time);
+        let (server, server_unavailable) = live
+            .as_ref()
+            .map_or((serde_json::Value::Null, serde_json::Value::Null), |live| live.json());
         let mut object = serde_json::json!({
             "state": state,
             "running": code == 0,
             "pid": pid,
             "pid_file": pid_file,
             "started": started,
+            "source": live.as_ref().map_or("files", |live| live.source()),
+            "server": server,
+            "server_unavailable": server_unavailable,
         });
         if let (Some(dir), Some(map)) = (data_dir, object.as_object_mut()) {
             let identity = replication_identity_json(dir);
@@ -5069,6 +5083,9 @@ fn check_server_status(pid_file: &PathBuf, data_dir: Option<&std::path::Path>, j
                 println!("  PID file: {}", pid_file.display());
                 if let Some(start) = process_start_time(pid) {
                     println!("  Started: {start}");
+                }
+                for line in live.iter().flat_map(|live| live.lines()) {
+                    println!("{line}");
                 }
             }
             ("stale", Some(pid)) => {

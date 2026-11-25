@@ -35,6 +35,7 @@
 //! once authentication succeeded; `pg_stat_activity` shows both, so an
 //! operator sees who is administering.
 
+pub mod client;
 pub mod login;
 pub mod peer;
 mod session;
@@ -238,10 +239,9 @@ pub struct SessionInfo {
 fn refusal(session: &SessionInfo) -> Option<String> {
     let proved = session.auth.is_some_and(AuthKind::proves_identity);
     match session.listener {
-        Listener::Admin if !session.peer_verified => Some(format!(
-            "{}, but its peer was not verified",
-            session.listener.arrival()
-        )),
+        Listener::Admin if !session.peer_verified => {
+            Some(format!("{}, but its peer was not verified", session.listener.arrival()))
+        }
         Listener::Admin | Listener::Tls if !proved => Some(format!(
             "{} but was authenticated by trust (its role is only the name its client sent)",
             session.listener.arrival()
@@ -340,7 +340,10 @@ mod tests {
     #[test]
     fn the_admin_socket_with_a_verified_peer_and_a_superuser_is_an_admin_session() {
         for auth in [AuthKind::Peer, AuthKind::Scram, AuthKind::Password, AuthKind::Md5] {
-            assert!(is_admin_session(&info(Listener::Admin, Some(auth), true, true)), "{auth:?}");
+            assert!(
+                is_admin_session(&info(Listener::Admin, Some(auth), true, true)),
+                "{auth:?}"
+            );
         }
     }
 
@@ -349,16 +352,32 @@ mod tests {
         let plain = info(Listener::Admin, Some(AuthKind::Scram), true, false);
         let error = require_admin(&plain, "SWITCHOVER").unwrap_err().to_string();
         assert!(error.contains("role \"ops\" is not a superuser"), "{error}");
-        assert!(!is_admin_session(&info(Listener::Admin, Some(AuthKind::Peer), false, true)));
-        assert!(!is_admin_session(&info(Listener::Admin, Some(AuthKind::Trust), true, true)));
+        assert!(!is_admin_session(&info(
+            Listener::Admin,
+            Some(AuthKind::Peer),
+            false,
+            true
+        )));
+        assert!(!is_admin_session(&info(
+            Listener::Admin,
+            Some(AuthKind::Trust),
+            true,
+            true
+        )));
         assert!(!is_admin_session(&info(Listener::Admin, None, true, true)));
     }
 
     #[test]
     fn tls_with_scram_or_a_password_and_a_superuser_is_an_admin_session() {
         for auth in [AuthKind::Scram, AuthKind::Password, AuthKind::Md5] {
-            assert!(is_admin_session(&info(Listener::Tls, Some(auth), false, true)), "{auth:?}");
-            assert!(!is_admin_session(&info(Listener::Tls, Some(auth), false, false)), "{auth:?}");
+            assert!(
+                is_admin_session(&info(Listener::Tls, Some(auth), false, true)),
+                "{auth:?}"
+            );
+            assert!(
+                !is_admin_session(&info(Listener::Tls, Some(auth), false, false)),
+                "{auth:?}"
+            );
         }
     }
 
@@ -392,7 +411,10 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("permission denied to run SWITCHOVER CHECK"), "{text}");
         assert!(text.contains("TCP connection without TLS"), "{text}");
-        assert!(text.contains("admin socket") && text.contains("over TLS as a superuser"), "{text}");
+        assert!(
+            text.contains("admin socket") && text.contains("over TLS as a superuser"),
+            "{text}"
+        );
         assert!(is_admin_required_error(&error));
         assert!(!is_admin_required_error(&Error::query_execution("permission denied")));
     }
@@ -420,7 +442,10 @@ mod tests {
         });
         let refused = require_admin_for_statement("SET NODE ALIAS", |_| true).unwrap_err();
         assert!(is_admin_required_error(&refused), "{refused}");
-        assert!(refused.to_string().contains("permission denied to run SET NODE ALIAS"), "{refused}");
+        assert!(
+            refused.to_string().contains("permission denied to run SET NODE ALIAS"),
+            "{refused}"
+        );
 
         state.set_origin(SessionOrigin::mysql());
         assert!(require_admin_for_statement("SET NODE ALIAS", |_| true).is_err());
@@ -429,7 +454,10 @@ mod tests {
             auth: Some(AuthKind::Peer),
             ..SessionOrigin::admin_socket(true)
         });
-        assert!(require_admin_for_statement("SET NODE ALIAS", |_| false).is_ok(), "the built-in superuser");
+        assert!(
+            require_admin_for_statement("SET NODE ALIAS", |_| false).is_ok(),
+            "the built-in superuser"
+        );
         state.set_username("ops");
         assert!(require_admin_for_statement("SET NODE ALIAS", |_| false).is_err());
         assert!(require_admin_for_statement("SET NODE ALIAS", |role| role == "ops").is_ok());
