@@ -90,7 +90,8 @@ pub enum KeyClass {
     MetaEnumType,
     /// `meta:identity:{table}` — identity-column list.
     MetaIdentity,
-    /// `meta:partchild:{parent}` / `meta:partparent:{child}` — partition links.
+    /// `meta:partchild:{parent}` / `meta:partparent:{child}` — partition links;
+    /// `meta:partkey:{parent}` / `meta:partbound:{child}` — partition key and bound.
     MetaPartition,
     /// `meta:sequence:{seq}` — sequence definition.
     MetaSequence,
@@ -303,6 +304,10 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:partchild:", KeyClass::MetaPartition),
     // storage/catalog.rs:4254 `partition_parent_key`
     (b"meta:partparent:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `key_record_key`: a partitioned table's key
+    (b"meta:partkey:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `bound_record_key`: a partition's bound
+    (b"meta:partbound:", KeyClass::MetaPartition),
     // storage/catalog.rs:4424 `sequence_def_key`
     (b"meta:sequence:", KeyClass::MetaSequence),
     // storage/catalog.rs:4428 `sequence_state_key`
@@ -598,6 +603,8 @@ mod tests {
         (b"meta:identity:users", KeyClass::MetaIdentity, None),
         (b"meta:partchild:events", KeyClass::MetaPartition, None),
         (b"meta:partparent:events_2026", KeyClass::MetaPartition, None),
+        (b"meta:partkey:events", KeyClass::MetaPartition, None),
+        (b"meta:partbound:events_2026", KeyClass::MetaPartition, None),
         (b"meta:sequence:ids", KeyClass::MetaSequence, None),
         (b"meta:seqstate:ids", KeyClass::MetaSeqState, None),
         (b"meta:mv:totals", KeyClass::MetaMv, None),
