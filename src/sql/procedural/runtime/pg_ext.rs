@@ -63,6 +63,8 @@ pub(crate) struct PgState {
     handling: Vec<Caught>,
     table_columns: HashMap<String, Vec<String>>,
     savepoints: u64,
+    /// The routine's cursor variables.
+    pub(super) cursors: super::cursor_vars::CursorVars,
 }
 
 fn unsupported(message: impl Into<String>) -> Error {
@@ -139,7 +141,7 @@ pub(super) fn forget_record(ctx: &mut ExecutionContext<'_>, name: &str) {
 }
 
 /// Hand one statement text to the host with `params` bound to its `$n`.
-fn run_host(ctx: &mut ExecutionContext<'_>, sql: &str, params: Vec<Value>) -> Result<SqlOutcome> {
+pub(super) fn run_host(ctx: &mut ExecutionContext<'_>, sql: &str, params: Vec<Value>) -> Result<SqlOutcome> {
     host_channel::clear();
     let bound = !params.is_empty();
     if bound {
@@ -174,12 +176,18 @@ fn reads_only(sql: &str) -> bool {
         .is_some_and(|t| t.is_word(sql, "SELECT") || t.is_word(sql, "VALUES") || t.is_word(sql, "TABLE"))
 }
 
+/// A statement of the routine as it goes to the engine: `$name` the older
+/// way, then bare names as parameters. The text and the values of its `$n`.
+pub(super) fn bind_statement(ctx: &mut ExecutionContext<'_>, sql: &str) -> Result<(String, Vec<Value>)> {
+    let interpolated = ctx.interpolate(sql);
+    let uses_sigil = interpolated != sql;
+    bind_bare_names(ctx, &interpolated, uses_sigil)
+}
+
 /// Run a statement of the routine: `$name` the older way, then bare names
 /// bound as parameters.
 pub(super) fn run_sql(ctx: &mut ExecutionContext<'_>, sql: &str) -> Result<SqlOutcome> {
-    let interpolated = ctx.interpolate(sql);
-    let uses_sigil = interpolated != sql;
-    let (text, params) = bind_bare_names(ctx, &interpolated, uses_sigil)?;
+    let (text, params) = bind_statement(ctx, sql)?;
     if !reads_only(&text) {
         ctx.pg.writes += 1;
     }
@@ -446,9 +454,7 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
                             Some(_) if names.qualifiers.contains(&qualifier) => {
                                 problem = Some(Error::sql_state(
                                     "42702",
-                                    format!(
-                                        "\"{qualifier}\" is both a record variable and a table of the statement"
-                                    ),
+                                    format!("\"{qualifier}\" is both a record variable and a table of the statement"),
                                 ));
                                 None
                             }
@@ -539,7 +545,10 @@ pub(super) fn assign_into(
     if row.as_ref().is_some_and(|r| r.len() < names.len()) {
         return Err(Error::sql_state(
             "42601",
-            format!("INTO has {} targets but the query returns {width} column(s)", names.len()),
+            format!(
+                "INTO has {} targets but the query returns {width} column(s)",
+                names.len()
+            ),
         ));
     }
     let mut values = row.unwrap_or_default().into_iter();
@@ -649,9 +658,7 @@ pub(super) fn raise(
             _ => {
                 let code = match condition_sqlstate(&text.to_ascii_lowercase()) {
                     Some(code) => code.to_string(),
-                    None if text.len() == 5
-                        && text.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) =>
-                    {
+                    None if text.len() == 5 && text.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) => {
                         text
                     }
                     None => {

@@ -1,13 +1,13 @@
 ---
 name: heliosdb-nano-schema
-description: Define and inspect schema in HeliosDB-Nano. Covers CREATE/ALTER/DROP TABLE with PK/FK/UNIQUE/CHECK/DEFAULT constraints, regular and HNSW vector indexes, views, materialized views, stored procedures, and introspection through Postgres (`pg_class`, `information_schema`), SQLite (`sqlite_master`, `PRAGMA table_info`), and Nano-specific (`\d`, `\dt`, `\dS`, `\dmv`) surfaces. Also documents why `CREATE TRIGGER` succeeds but trigger bodies never run, what user-defined functions can and cannot do (scalar calls work, under the `$`-sigil rule), and the one rule that makes `CREATE PROCEDURE` + `CALL` actually work — read this before proposing a trigger or a user-defined function. Use this when the user asks "create a table", "add an index", "describe", "what columns does X have", or anything about triggers, functions, or stored procedures.
+description: Define and inspect schema in HeliosDB-Nano. Covers CREATE/ALTER/DROP TABLE with PK/FK/UNIQUE/CHECK/DEFAULT constraints, regular and HNSW vector indexes, views, materialized views, stored procedures, and introspection through Postgres (`pg_class`, `information_schema`), SQLite (`sqlite_master`, `PRAGMA table_info`), and Nano-specific (`\d`, `\dt`, `\dS`, `\dmv`) surfaces. Also documents why `CREATE TRIGGER` succeeds but trigger bodies never run, what user-defined functions can and cannot do (scalar calls work), and how `CREATE PROCEDURE` + `CALL` name their parameters (bare names in PL/pgSQL, the `$` sigil in `LANGUAGE sql`) — read this before proposing a trigger or a user-defined function. Use this when the user asks "create a table", "add an index", "describe", "what columns does X have", or anything about triggers, functions, or stored procedures.
 allowed-tools: Bash(heliosdb-nano *), Bash(psql *), Read
 ---
 
 # Schema (DDL & Introspection)
 
 ## When to use
-Any DDL operation: `CREATE`, `ALTER`, `DROP` against tables/indexes/views/functions; or asking the database what schema exists. Also read this before answering any trigger, function, or stored-procedure question — triggers are **not implemented** (Recipe 5) and user-defined functions are **callable only in scalar position, and only with `$`-sigil parameters** (Recipe 6). `CREATE TRIGGER` returning `OK` does not mean it works; `CREATE FUNCTION` does work for scalar calls but NOT for `SELECT * FROM f()`, overloading, `CALL f()` or catalog introspection. Stored procedures *do* work, under the same `$`-sigil rule.
+Any DDL operation: `CREATE`, `ALTER`, `DROP` against tables/indexes/views/functions; or asking the database what schema exists. Also read this before answering any trigger, function, or stored-procedure question — triggers are **not implemented** (Recipe 5) and user-defined functions are **callable only in scalar position** (Recipe 6; a `LANGUAGE sql` body needs `$`-sigil parameters, a PL/pgSQL body writes bare names). `CREATE TRIGGER` returning `OK` does not mean it works; `CREATE FUNCTION` does work for scalar calls but NOT for `SELECT * FROM f()`, overloading, `CALL f()` or catalog introspection. Stored procedures *do* work, with the same parameter spelling per language.
 
 ## Verbs
 
@@ -22,8 +22,8 @@ Any DDL operation: `CREATE`, `ALTER`, `DROP` against tables/indexes/views/functi
 | create view | SQL | `CREATE VIEW v AS SELECT …` |
 | create materialized view | SQL | `CREATE MATERIALIZED VIEW mv AS SELECT … WITH (auto_refresh = true)` |
 | create trigger | SQL | ⚠️ **registered, persisted, but the BODY never runs** — see "Triggers" below before writing any `CREATE TRIGGER` |
-| create function | SQL | ✅ scalar calls work — `CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT $1 * 2 $$ LANGUAGE sql` + `SELECT f(1)`. The `$` sigil is MANDATORY (a bare `x` is a column ref). No `SELECT * FROM f()`, no overloading, no `pg_proc` row. See Recipe 6 |
-| create procedure | SQL | ✅ works — `CREATE PROCEDURE p(a INT) LANGUAGE sql AS $$…$a…$$` + `CALL p(1)`. Either language (sql or plpgsql); params need the `$` sigil. See Recipe 6 |
+| create function | SQL | ✅ scalar calls work — `CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT $1 * 2 $$ LANGUAGE sql` + `SELECT f(1)`. In a `LANGUAGE sql` body the `$` sigil is required (a bare `x` is a column ref); a `LANGUAGE plpgsql` body uses bare names. No `SELECT * FROM f()`, no overloading, no `pg_proc` row. See Recipe 6 |
+| create procedure | SQL | ✅ works — `CREATE PROCEDURE p(a INT) LANGUAGE sql AS $$…$a…$$` + `CALL p(1)`. Either language: a `LANGUAGE sql` body needs the `$` sigil, a `LANGUAGE plpgsql` body writes bare names. See Recipe 6 |
 | list tables | REPL / SQL | `\dt` / `SELECT * FROM pg_tables` |
 | describe table | REPL / SQL | `\d t` / `PRAGMA table_info(t)` / `SELECT * FROM information_schema.columns WHERE table_name='t'` |
 | list materialized views | REPL | `\dmv` |
@@ -136,13 +136,14 @@ trigger just silently produces nothing. Use the application layer, an explicit s
 statement in the same transaction, or a `CREATE PROCEDURE` invoked with `CALL`.
 
 Procedures are a real escape hatch — they execute and their arguments bind, in either
-language, on every client path — with one rule: the body must reference parameters with a
-`$` sigil (`$p_id` or `$1`), never a bare name. See Recipe 6 for the working form, and for
+language, on every client path. A `LANGUAGE plpgsql` body names its parameters as PostgreSQL
+does (bare names); a `LANGUAGE sql` body must reference them with a `$` sigil (`$p_id` or
+`$1`). See Recipe 6 for the working form, and for
 the two things to know before recommending it: through 4.11.0 `CALL` was a **silent no-op**
 over the PostgreSQL extended protocol and the REST layer (fixed), and `CALL` inside an
 explicit `BEGIN` on the embedded API / REPL is refused with an error.
-A user-defined FUNCTION is a *partial* alternative: `SELECT f(x)` works in scalar position
-(under the `$`-sigil rule), but it cannot perform a side effect for you the way a procedure
+A user-defined FUNCTION is a *partial* alternative: `SELECT f(x)` works in scalar position,
+but it cannot perform a side effect for you the way a procedure
 body can, and `CALL f()` does not exist. See Recipe 6.
 
 What each form actually does today:
@@ -228,7 +229,7 @@ Registration IS durable since 4.20.0. (Documentation correction: releases throug
 claimed a registered trigger "survives exactly one restart". It survived none — WAL replay
 registered it into a registry the SQL executor never reads.)
 
-### Recipe 6: User-defined functions — scalar calls work, under the `$`-sigil rule
+### Recipe 6: User-defined functions — scalar calls work
 
 **A `CREATE FUNCTION` is a usable solution for SCALAR logic**, on every client path, and
 the definition survives a restart. It is NOT usable as a set-returning function, is not
@@ -246,35 +247,36 @@ SELECT id FROM posts WHERE dbl(id) = 2;    -- filters
 execute_params("SELECT dbl($1)", [21])     -- 42
 ```
 
-**THE `$` SIGIL IS MANDATORY** — the single rule that catches everyone. Reference a
-parameter as `$1` or `$name`. A bare `x` is a COLUMN reference and fails with
-`Column 'x' not found in schema`. This is deliberate (a variable must never silently
-shadow a column) and it applies to `LANGUAGE sql` and `LANGUAGE plpgsql` alike. So the
-PostgreSQL-idiomatic `AS $$ SELECT x * 2 $$` does NOT work; write `$$ SELECT $1 * 2 $$`.
+**IN A `LANGUAGE sql` BODY THE `$` SIGIL IS MANDATORY.** Reference a parameter as `$1` or
+`$name`. A bare `x` is a COLUMN reference there and fails with
+`Column 'x' not found in schema`, so `LANGUAGE sql AS $$ SELECT x * 2 $$` does NOT work;
+write `$$ SELECT $1 * 2 $$`.
 
-PL/pgSQL function bodies support a `DECLARE` section (no `:=` initialisers), SQL
-statements, `SELECT … INTO <var>`, nested blocks, and `RETURN <expr>`:
+**A `LANGUAGE plpgsql` body is written the PostgreSQL way (5.0).** Parameters and variables
+are bare names, bound as parameters of each statement (never written into its text). A name
+that is both a variable and a column of a table the statement reads is refused with `42702`
+(ambiguous): write `table.column`, or `function_name.variable` / `block_label.variable`.
+The `$name` / `$1` spelling keeps working. Supported: `DECLARE` with defaults, `:=`,
+`IF` / `CASE` / loops, `r RECORD` / `%ROWTYPE` / `%TYPE`, `SELECT … INTO [STRICT]`,
+`RETURNING … INTO`, `PERFORM`, `FOUND`, `GET DIAGNOSTICS n = ROW_COUNT`, `RAISE` (its
+SQLSTATE, DETAIL and HINT reach the client), `EXCEPTION WHEN …` blocks (the block is undone
+when it catches), `EXECUTE … [INTO] [USING]`, and cursor variables (`OPEN`,
+`FETCH … INTO`, `MOVE`, `CLOSE`, `FOR r IN cursor LOOP`):
 
 ```sql
 CREATE FUNCTION post_count(uid INTEGER) RETURNS INTEGER AS $$
 DECLARE cnt INTEGER;
 BEGIN
-    SELECT COUNT(*) INTO cnt FROM posts WHERE author_id = $uid;   -- $uid, not uid
-    RETURN $cnt;                                                  -- $cnt, not cnt
+    SELECT COUNT(*) INTO cnt FROM posts WHERE author_id = uid;
+    RETURN cnt;
 END;
 $$ LANGUAGE plpgsql;
 
 SELECT post_count(7);                      -- 2
 ```
 
-**Control flow inside a FUNCTION body is REFUSED, loudly.** `IF` / `CASE` / `LOOP` /
-`WHILE` / `FOR`, `:=` assignment, `DECLARE v INT := …`, `RAISE`, `EXIT` / `CONTINUE`,
-cursors, dynamic `EXECUTE`, `RETURN NEXT` / `RETURN QUERY` and `EXCEPTION` handlers all
-produce an error naming the construct. The reason: the procedural expression parser
-stores an expression's raw TEXT instead of parsing it, so an `IF` condition would never be
-true and the ELSE branch would always run. An error beats that wrong answer. Express the
-branch in SQL instead — `RETURN (SELECT CASE WHEN $1 > 0 THEN 1 ELSE 2 END)`.
-(PROCEDURE bodies are not gated, so an `IF` in a procedure still silently mis-branches.)
+**Refused inside a FUNCTION body, loudly:** `RETURN NEXT` / `RETURN QUERY` (set-returning
+functions), `CALL` and `PRINT` produce an error naming the construct.
 
 **Recursion** is bounded by `[session] udf_max_call_depth` in `config.toml` (default 32);
 a self-recursive body fails with an explicit depth-limit error.
@@ -309,17 +311,18 @@ CREATE FUNCTION g(x INT) RETURNS INT RETURN x * 2;   -- registers, but the store
 `pg_proc` still return zero rows with a function registered, so a function is invisible to
 ORM probes and catalog clients. `POST /rest/v1/rpc/<fn>` is still HTTP 501.
 
-#### Procedures DO work — in either language, with `$`-sigil parameters
+#### Procedures DO work — in either language
 
 Unlike functions, `CREATE PROCEDURE` + `CALL` genuinely executes, **and its arguments do
-bind** — in both `LANGUAGE sql` and `LANGUAGE plpgsql` bodies, subject to one rule. Syntax
+bind** — in both `LANGUAGE sql` and `LANGUAGE plpgsql` bodies. Syntax
 is Nano's own parser (`src/sql/parser.rs:1789`):
 `CREATE [OR REPLACE] PROCEDURE name(params) LANGUAGE lang AS $$body$$`.
 
-> **The rule — reference parameters and `DECLARE`d variables with a `$` sigil**, either by
-> name (`$p_id`) or positionally (`$1`). A bare name is always a column reference, in
-> either language. PostgreSQL resolves bare PL/pgSQL variable names; Nano deliberately
-> does not, so that a variable can never silently shadow a column of the same name.
+> **How a body names its parameters.** A `LANGUAGE plpgsql` body writes parameters and
+> `DECLARE`d variables by their bare names, as PostgreSQL does (see above: bound as
+> parameters, `42702` when a name is also a column of the statement's tables). A
+> `LANGUAGE sql` body must use the `$` sigil, by name (`$p_id`) or positionally (`$1`); a
+> bare name there is a column reference. The `$` spelling also keeps working in PL/pgSQL.
 
 > **Fixed since 4.11.0 — which client you use mattered, and it does not any more.** Nano
 > has two DML executor families. `db.execute()` — psql simple-query, the whole MySQL wire,
@@ -356,10 +359,9 @@ CREATE PROCEDURE log_pos(p_id INTEGER, p_op TEXT) LANGUAGE sql
     AS $$INSERT INTO audit_log VALUES ($1, $2)$$;
 CALL log_pos(7, 'seven');       -- OK → row (7, 'seven') is inserted
 
--- LANGUAGE plpgsql, same sigil, same result. NEW: through 4.10.2 a plpgsql body
--- substituted nothing at all, by any spelling.
+-- LANGUAGE plpgsql: bare names (the `$p_id` spelling works too).
 CREATE PROCEDURE log_pg(p_id INTEGER, p_op TEXT) LANGUAGE plpgsql
-    AS $$BEGIN INSERT INTO audit_log VALUES ($p_id, $p_op); END$$;
+    AS $$BEGIN INSERT INTO audit_log VALUES (p_id, p_op); END$$;
 CALL log_pg(7, 'seven');        -- OK → row (7, 'seven') is inserted
 ```
 
@@ -367,7 +369,7 @@ A zero-parameter body works too (`CREATE PROCEDURE touch() LANGUAGE sql AS $$INS
 audit_log VALUES (0, 'touch')$$;` → `CALL touch();`), and a body that simply never mentions
 its parameter succeeds while discarding the argument — silently, with no warning.
 
-Substitution is **literal-aware**: a `$`-token inside a `'string literal'`, an `E'…'`
+Substitution of the `$` spelling is **literal-aware**: a `$`-token inside a `'string literal'`, an `E'…'`
 escape string, a `"quoted identifier"`, a `--` or `/* … */` comment, or a `$tag$ … $tag$`
 block is data, not a placeholder. Names use longest-match, so `$p` never captures the
 prefix of `$p_id` and `$1` never captures the prefix of `$10`, in any declaration order.
@@ -377,14 +379,16 @@ placeholder is interpolated.
 What fails:
 
 ```sql
--- A bare name never works — in EITHER language. The `$` is required.
+-- A bare name does not work in a LANGUAGE sql body. The `$` is required there.
 CREATE PROCEDURE bad1(n INTEGER) LANGUAGE sql
     AS $$INSERT INTO audit_log VALUES (n, 'x')$$;
 CALL bad1(7);                   -- ERROR: Column 'n' not found in schema
 
-CREATE PROCEDURE bad2(n INTEGER) LANGUAGE plpgsql
-    AS $$BEGIN INSERT INTO audit_log VALUES (n, 'x'); END$$;
-CALL bad2(7);                   -- ERROR: Column 'n' not found in schema
+-- In PL/pgSQL, a name that is a variable AND a column of the statement's table is ambiguous.
+CREATE PROCEDURE bad2(id INTEGER) LANGUAGE plpgsql
+    AS $$BEGIN DELETE FROM audit_log WHERE id = 1; END$$;
+CALL bad2(7);                   -- ERROR 42702: column reference "id" is ambiguous
+                                --   (write audit_log.id, or bad2.id for the parameter)
 
 -- A placeholder naming nothing is left verbatim on purpose, so typos still fail loudly.
 CREATE PROCEDURE bad3(p_id INTEGER) LANGUAGE sql
@@ -459,8 +463,8 @@ DROP TRIGGER IF EXISTS posts_audit ON posts;   -- works; `ON <table>` is mandato
 - **`PRAGMA foreign_keys = ON;` is a no-op-with-ack** — Nano enforces FKs by default; the PRAGMA exists only for sqlite3 source compatibility.
 - **HNSW indexes require explicit `dim`** in `WITH (...)`. Mismatched embedding dimensions will fail at insert time, not at index creation.
 - **Trigger BODIES never execute** — row-level *and* statement-level, every timing, every event, every interface. `CREATE TRIGGER` returning `OK` only means it was registered and persisted. The sole exception is the `BEFORE INSERT … FOR EACH ROW` `NEW.<col> = <expr>` / `RETURN NULL` row rewrite. See Recipe 5; never rely on a trigger body for correctness.
-- **User-defined functions are SCALAR-only, and the `$` sigil is mandatory** — `SELECT f(x)` works in a `SELECT` list, a `WHERE` clause and through bound parameters, on the embedded API and both wires, and survives a restart. But `SELECT * FROM f()` fails as a missing table, `CALL f()` fails (`Procedure 'f' does not exist`), there is no `PERFORM`, no overloading, no non-`public` qualifier, and `pg_proc` / `information_schema.routines` stay empty. A body that writes `x` instead of `$1` fails with a column error. PL/pgSQL `IF`/loops/`:=` inside a FUNCTION body are refused with an explicit error. See Recipe 6.
-- **Procedures work in either language, but the `$` sigil is mandatory** — a *bare* parameter name fails with `Column 'n' not found in schema` in both `LANGUAGE sql` and `LANGUAGE plpgsql`, deliberately, so a variable can never shadow a column. (plpgsql binding is new; through 4.10.2 a plpgsql body substituted nothing at all.) An argument a body never mentions is silently discarded, and a `$`-token inside a string literal, comment or `$tag$…$tag$` block is data, not a placeholder. `CALL` now runs the body on every client path and reports 0 rows affected — through 4.11.0 it was a silent no-op (returning 1 row affected, and "succeeding" for a missing procedure) over the PG extended protocol and the REST layer. On the embedded API / REPL only, `CALL` inside an explicit `BEGIN` is refused with an error. See Recipe 6.
+- **User-defined functions are SCALAR-only; a `LANGUAGE sql` body needs the `$` sigil, a PL/pgSQL body uses bare names** — `SELECT f(x)` works in a `SELECT` list, a `WHERE` clause and through bound parameters, on the embedded API and both wires, and survives a restart. But `SELECT * FROM f()` fails as a missing table, `CALL f()` fails (`Procedure 'f' does not exist`), there is no `PERFORM`, no overloading, no non-`public` qualifier, and `pg_proc` / `information_schema.routines` stay empty. A `LANGUAGE sql` body that writes `x` instead of `$1` fails with a column error. `RETURN NEXT` / `RETURN QUERY` inside a FUNCTION body are refused with an explicit error. See Recipe 6.
+- **Procedures work in either language; they name parameters differently** — in a `LANGUAGE sql` body a *bare* parameter name fails with `Column 'n' not found in schema` (use `$n` / `$1`); in a `LANGUAGE plpgsql` body the bare name is the parameter, bound as a value, and a name that is also a column of the statement's tables is `42702` ambiguous. An argument a body never mentions is silently discarded, and a `$`-token inside a string literal, comment or `$tag$…$tag$` block is data, not a placeholder. `CALL` now runs the body on every client path and reports 0 rows affected — through 4.11.0 it was a silent no-op (returning 1 row affected, and "succeeding" for a missing procedure) over the PG extended protocol and the REST layer. On the embedded API / REPL only, `CALL` inside an explicit `BEGIN` is refused with an error. See Recipe 6.
 - **`information_schema.routines`, `information_schema.parameters` and `pg_proc` never report a user-defined routine** — so no ORM or catalog client can discover one. `pg_proc` is registered everywhere and returns zero rows. `routines` and `parameters` return zero rows over the PostgreSQL and MySQL wires, but on the embedded API / REPL / Python binding they are *unknown relations* and raise an error — they are not registered in the phase-3 view registry.
 - **Materialized view auto-refresh** competes for CPU with foreground queries. Tune `max_cpu_percent`.
 - **A table name cannot hold `:`** (`42602`, on `CREATE TABLE`, `RENAME TO`, `CREATE MATERIALIZED VIEW` and `CREATE SCHEMA`, since 4.42.0): a row's key ends the name with one, so `SELECT * FROM "we"` read the rows of `"we:ird"`. A store that already holds such a table keeps opening, and that table keeps that problem until it is renamed (`DROP TABLE "we"` also removes `"we:ird"`'s rows, as it always did). A restore of a dump of one stops at that table with an error, with the tables before it already restored.

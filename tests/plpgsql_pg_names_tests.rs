@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 //! PL/pgSQL written the PostgreSQL way: parameters and variables as bare
 //! names (bound as parameters, never written into the statement), the
 //! ambiguity error, qualified names, records, `SELECT … INTO [STRICT]`,
@@ -125,7 +131,11 @@ fn a_variable_is_data_never_statement_text() {
     db.execute_params("CALL remember($1)", &[Value::String(hostile.to_string())])
         .unwrap();
     assert_eq!(notes(&db), [format!("1:{hostile}!")]);
-    assert_eq!(int(&scalar(&db, "SELECT count(*) FROM acct")), 3, "the table is still there");
+    assert_eq!(
+        int(&scalar(&db, "SELECT count(*) FROM acct")),
+        3,
+        "the table is still there"
+    );
     // Also as a literal argument, quotes and all.
     db.execute("CALL remember('it''s; DELETE FROM acct')").unwrap();
     assert_eq!(int(&scalar(&db, "SELECT count(*) FROM acct")), 3);
@@ -143,7 +153,11 @@ fn a_name_that_is_a_variable_and_a_column_is_ambiguous() {
     let err = call_err(&db, "CALL clash(1)");
     assert_eq!(sqlstate(&err), "42702", "{err}");
     assert!(err.to_string().contains("\"id\" is ambiguous"), "{err}");
-    assert_eq!(int(&scalar(&db, "SELECT balance FROM acct WHERE id = 1")), 100, "nothing ran");
+    assert_eq!(
+        int(&scalar(&db, "SELECT balance FROM acct WHERE id = 1")),
+        100,
+        "nothing ran"
+    );
 
     // Qualified, both are reachable: table.column and routine.variable.
     db.execute(
@@ -263,7 +277,8 @@ fn records_hold_a_row_and_give_its_fields() {
 #[test]
 fn returning_into_takes_the_changed_row() {
     let db = db();
-    db.execute("CREATE TABLE ticket (id SERIAL PRIMARY KEY, title TEXT)").unwrap();
+    db.execute("CREATE TABLE ticket (id SERIAL PRIMARY KEY, title TEXT)")
+        .unwrap();
     db.execute(
         "CREATE PROCEDURE open_ticket(title TEXT) LANGUAGE plpgsql AS $$ \
          DECLARE new_id INT; old_balance INT; \
@@ -347,7 +362,9 @@ fn raise_formats_its_message_and_carries_its_sqlstate() {
     let e = call_err(&db, "CALL complain(2, 'zed')");
     assert_eq!(sqlstate(&e), "AB123");
     match &e {
-        Error::Raised { detail, hint, message, .. } => {
+        Error::Raised {
+            detail, hint, message, ..
+        } => {
             assert_eq!(message, "custom");
             assert_eq!(detail.as_deref(), Some("about zed"));
             assert_eq!(hint.as_deref(), Some("try again"));
@@ -355,11 +372,17 @@ fn raise_formats_its_message_and_carries_its_sqlstate() {
         other => panic!("{other:?}"),
     }
     let e = call_err(&db, "CALL complain(3, 'zed')");
-    assert_eq!((sqlstate(&e), e.to_string()), ("23505".to_string(), "duplicate zed".to_string()));
+    assert_eq!(
+        (sqlstate(&e), e.to_string()),
+        ("23505".to_string(), "duplicate zed".to_string())
+    );
     assert_eq!(sqlstate(&call_err(&db, "CALL complain(4, 'zed')")), "22012");
     assert_eq!(sqlstate(&call_err(&db, "CALL complain(5, 'zed')")), "23514");
     let e = call_err(&db, "CALL complain(6, 'zed')");
-    assert_eq!((sqlstate(&e), e.to_string()), ("P0001".to_string(), "short form zed".to_string()));
+    assert_eq!(
+        (sqlstate(&e), e.to_string()),
+        ("P0001".to_string(), "short form zed".to_string())
+    );
     assert_eq!(sqlstate(&call_err(&db, "CALL complain(7, 'zed')")), "42601");
     // A notice does not stop the routine.
     db.execute("CALL complain(0, 'zed')").unwrap();
@@ -408,7 +431,15 @@ fn an_exception_block_catches_and_undoes_its_own_statements() {
         db.execute(&format!("CALL guarded({kind})")).unwrap();
         notes(&db)
     };
-    assert_eq!(run(0), ["1:before the block", "2:inside, undone when caught", "3:inside, kept", "20:after the block"]);
+    assert_eq!(
+        run(0),
+        [
+            "1:before the block",
+            "2:inside, undone when caught",
+            "3:inside, kept",
+            "20:after the block"
+        ]
+    );
     assert_eq!(run(1), ["1:before the block", "10:unique:23505", "20:after the block"]);
     assert_eq!(run(2), ["1:before the block", "11:div:22012", "20:after the block"]);
     assert_eq!(run(3), ["1:before the block", "12:rows:P0002", "20:after the block"]);
@@ -442,7 +473,10 @@ fn others_catches_and_a_bare_raise_raises_again() {
     )
     .unwrap();
     let e = call_err(&db, "CALL note_and_fail()");
-    assert_eq!((sqlstate(&e), e.to_string()), ("ZZ007".to_string(), "inner 7".to_string()));
+    assert_eq!(
+        (sqlstate(&e), e.to_string()),
+        ("ZZ007".to_string(), "inner 7".to_string())
+    );
     db.execute("CREATE PROCEDURE lone_raise() LANGUAGE plpgsql AS $$ BEGIN RAISE; END $$")
         .unwrap();
     assert_eq!(sqlstate(&call_err(&db, "CALL lone_raise()")), "0Z002");
@@ -508,5 +542,9 @@ fn a_routine_inside_a_transaction_block_follows_the_block() {
     let e = call_err(&db, "CALL spend(2, 80)");
     assert_eq!(sqlstate(&e), "23514");
     assert_eq!(e.to_string(), "account 2 would go to -30");
-    assert_eq!(int(&scalar(&db, "SELECT balance FROM acct WHERE id = 2")), 50, "the failed CALL changed nothing");
+    assert_eq!(
+        int(&scalar(&db, "SELECT balance FROM acct WHERE id = 2")),
+        50,
+        "the failed CALL changed nothing"
+    );
 }

@@ -10,7 +10,8 @@ protocol), with the command tag `MERGE n`. The source may be a table, a subquery
 statement is atomic: a failure in any action undoes every action. A target row that a second source row
 would change raises `21000`. A view or materialized view as target is refused with `42809`. Each action
 is the ordinary INSERT, UPDATE or DELETE of one row, so constraints, foreign keys, defaults, serial
-columns, indexes and branches behave as for those statements.
+columns, indexes and branches behave as for those statements; a `SET` that would put NULL into a
+NOT NULL column is refused with `23502`.
 
 Not supported, refused with `0A000`: a subquery inside `ON`, a `WHEN` condition, a `SET` value or an
 `INSERT` value (compute it in the `USING` source); `SET (a, b) = (…)`; `INSERT … ROW`.

@@ -458,11 +458,14 @@ fn plpgsql_unknown_placeholder_still_fails_loudly() {
 }
 
 // ===========================================================================
-// C. The sigil policy, from the interpolation side. A bare name is a COLUMN.
+// C. Bare names. In a LANGUAGE sql body a bare name is a COLUMN; in a
+//    LANGUAGE plpgsql body it is the parameter, bound as a value.
 // ===========================================================================
 
+// Updated for 5.0: this test pinned "a bare name is refused in both languages";
+// PL/pgSQL bodies now resolve bare parameter names as PostgreSQL does.
 #[test]
-fn a_bare_parameter_name_is_still_a_column_reference_in_both_languages() {
+fn a_bare_parameter_name_is_a_column_in_sql_bodies_and_the_parameter_in_plpgsql() {
     let db = db();
     db.execute("CREATE TABLE pi_bare (n INTEGER, note TEXT)").unwrap();
 
@@ -474,16 +477,23 @@ fn a_bare_parameter_name_is_still_a_column_reference_in_both_languages() {
     )
     .expect("CREATE PROCEDURE must be accepted");
 
-    for call in ["CALL pi_bare_sql(7)", "CALL pi_bare_pg(7)"] {
-        let err = match db.execute(call) {
-            Ok(_) => panic!("`{call}` must not resolve a bare parameter name"),
-            Err(e) => e.to_string(),
-        };
-        assert!(
-            err.contains("not found in schema"),
-            "`{call}` must fail as a column reference, got: {err}"
-        );
-    }
-
+    let err = match db.execute("CALL pi_bare_sql(7)") {
+        Ok(_) => panic!("a LANGUAGE sql body must not resolve a bare parameter name"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("not found in schema"),
+        "the LANGUAGE sql body must fail as a column reference, got: {err}"
+    );
     assert_eq!(rows_in(&db, "pi_bare"), 0, "nothing may have been written");
+
+    db.execute("CALL pi_bare_pg(7)")
+        .expect("a PL/pgSQL body resolves a bare parameter name");
+    let rows = db.query("SELECT n FROM pi_bare", &[]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(
+        matches!(rows[0].values[0], Value::Int2(7) | Value::Int4(7) | Value::Int8(7)),
+        "{:?}",
+        rows[0].values
+    );
 }

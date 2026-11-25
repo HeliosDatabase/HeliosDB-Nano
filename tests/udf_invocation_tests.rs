@@ -298,25 +298,35 @@ fn plpgsql_control_flow_in_a_function_takes_the_right_branch() {
 }
 
 #[test]
-fn plpgsql_raise_and_exception_handlers_in_a_function_are_still_refused() {
+fn plpgsql_raise_and_exception_handlers_in_a_function_run() {
+    // Was `..._are_still_refused`: RAISE and EXCEPTION blocks run in a function body now.
     let db = db();
     db.execute(
         "CREATE FUNCTION fn_raisey(x INTEGER) RETURNS INTEGER AS $$ \
-         BEGIN IF $1 > 0 THEN RAISE NOTICE 'positive'; END IF; RETURN $1; END $$ LANGUAGE plpgsql",
+         BEGIN IF x > 0 THEN RAISE NOTICE 'positive'; END IF; RETURN x; END $$ LANGUAGE plpgsql",
     )
     .expect("CREATE FUNCTION must be accepted");
-    let err = err_of(&db, "SELECT fn_raisey(1)");
-    assert!(err.contains("was NOT executed"), "must be loud, got: {err}");
-    assert!(err.contains("RAISE"), "must name the construct, got: {err}");
+    assert_eq!(as_i64(&scalar(&db, "SELECT fn_raisey(1)")), 1);
 
     db.execute(
         "CREATE FUNCTION fn_catchy(x INTEGER) RETURNS INTEGER AS $$ \
-         BEGIN RETURN $1; EXCEPTION WHEN OTHERS THEN RETURN 0; END $$ LANGUAGE plpgsql",
+         BEGIN IF x < 0 THEN RAISE EXCEPTION 'negative: %', x; END IF; RETURN x; \
+         EXCEPTION WHEN OTHERS THEN RETURN 0; END $$ LANGUAGE plpgsql",
     )
     .expect("CREATE FUNCTION must be accepted");
-    let err = err_of(&db, "SELECT fn_catchy(1)");
-    assert!(err.contains("was NOT executed"), "must be loud, got: {err}");
-    assert!(err.contains("EXCEPTION handler"), "must name the construct, got: {err}");
+    assert_eq!(as_i64(&scalar(&db, "SELECT fn_catchy(5)")), 5);
+    assert_eq!(as_i64(&scalar(&db, "SELECT fn_catchy(-5)")), 0);
+
+    db.execute(
+        "CREATE FUNCTION fn_throwy(x INTEGER) RETURNS INTEGER AS $$ \
+         BEGIN RAISE EXCEPTION 'no good: %', x; END $$ LANGUAGE plpgsql",
+    )
+    .expect("CREATE FUNCTION must be accepted");
+    let err = err_of(&db, "SELECT fn_throwy(3)");
+    assert!(
+        err.contains("no good: 3"),
+        "the formatted message must reach the caller, got: {err}"
+    );
 }
 
 // ===========================================================================
@@ -799,33 +809,32 @@ fn procedure_with_no_parameters_executes() {
     assert_eq!(only_audit_row(&db), (0, "const".to_string()));
 }
 
+// Updated for 5.0: this test pinned "a bare name is refused in both languages";
+// PL/pgSQL bodies now resolve bare parameter names as PostgreSQL does.
 #[test]
-fn a_bare_parameter_name_still_fails_the_sigil_rule_in_both_languages() {
-    for (name, create) in [
-        (
-            "fn_p_bare_sql",
-            "CREATE PROCEDURE fn_p_bare_sql(n INTEGER) LANGUAGE sql AS $$INSERT INTO fn_audit VALUES (n, 'x')$$",
-        ),
-        (
-            "fn_p_bare_pg",
-            "CREATE PROCEDURE fn_p_bare_pg(n INTEGER) LANGUAGE plpgsql \
-             AS $$BEGIN INSERT INTO fn_audit VALUES (n, 'x'); END$$",
-        ),
-    ] {
-        let db = db();
-        proc_setup(&db);
-        db.execute(create).expect("CREATE PROCEDURE must be accepted");
+fn a_bare_parameter_name_fails_in_a_sql_body_and_resolves_in_a_plpgsql_body() {
+    let db = db();
+    proc_setup(&db);
+    db.execute("CREATE PROCEDURE fn_p_bare_sql(n INTEGER) LANGUAGE sql AS $$INSERT INTO fn_audit VALUES (n, 'x')$$")
+        .expect("CREATE PROCEDURE must be accepted");
+    let err = db
+        .execute("CALL fn_p_bare_sql(7)")
+        .expect_err("a LANGUAGE sql body must not resolve a bare parameter name")
+        .to_string();
+    assert!(
+        err.contains("not found in schema"),
+        "expected a column-resolution error, got: {err}"
+    );
+    assert_eq!(rows_in(&db, "fn_audit"), 0, "nothing may have been written");
 
-        let err = db
-            .execute(&format!("CALL {name}(7)"))
-            .expect_err("a bare parameter name must not resolve")
-            .to_string();
-        assert!(
-            err.contains("not found in schema"),
-            "expected a column-resolution error for {name}, got: {err}"
-        );
-        assert_eq!(rows_in(&db, "fn_audit"), 0, "nothing may have been written");
-    }
+    db.execute(
+        "CREATE PROCEDURE fn_p_bare_pg(n INTEGER) LANGUAGE plpgsql \
+         AS $$BEGIN INSERT INTO fn_audit VALUES (n, 'x'); END$$",
+    )
+    .expect("CREATE PROCEDURE must be accepted");
+    db.execute("CALL fn_p_bare_pg(7)")
+        .expect("a PL/pgSQL body resolves a bare parameter name");
+    assert_eq!(only_audit_row(&db), (7, "x".to_string()));
 }
 
 // `SELECT * FROM f()` runs a user-defined function as a row source (it used to

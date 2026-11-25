@@ -375,6 +375,18 @@ impl ProceduralParser {
         let is_constant = self.try_keyword("CONSTANT");
         self.skip_whitespace();
 
+        // `name [[NO] SCROLL] CURSOR [(arguments)] FOR query;`
+        if let Some(cursor) = self.try_parse_cursor_declaration()? {
+            return Ok(Some(VariableDeclaration {
+                name,
+                data_type: None,
+                default: None,
+                is_constant,
+                not_null: false,
+                cursor: Some(cursor),
+            }));
+        }
+
         // Parse data type (RECORD, %ROWTYPE and %TYPE name no scalar type)
         let data_type = if self.skip_untyped_declaration_type() {
             None
@@ -406,6 +418,7 @@ impl ProceduralParser {
             default,
             is_constant,
             not_null,
+            cursor: None,
         }))
     }
 
@@ -617,7 +630,12 @@ impl ProceduralParser {
         self.skip_whitespace();
 
         // Check if this is a query FOR or numeric FOR
-        if !reverse && (self.check_keyword("SELECT") || self.check_keyword("WITH") || self.peek_char() == Some('(')) {
+        if !reverse
+            && (self.check_keyword("SELECT")
+                || self.check_keyword("WITH")
+                || self.peek_char() == Some('(')
+                || self.for_source_is_not_a_range())
+        {
             // Query FOR
             let query = self.scan_fragment(Stops::keywords(&["LOOP"]));
             self.skip_whitespace();

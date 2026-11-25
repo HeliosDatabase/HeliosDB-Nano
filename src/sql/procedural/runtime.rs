@@ -8,6 +8,7 @@ use crate::sql::Evaluator;
 use crate::{DataType, Error, Result, Value};
 use std::collections::HashMap;
 
+mod cursor_vars; // cursor variables: OPEN, FETCH … INTO, MOVE, CLOSE, FOR … IN cursor
 mod pg_ext; // bare names bound as parameters, FOUND, records, RAISE, EXCEPTION
 pub(crate) use pg_ext::BLOCK_SAVEPOINT_PREFIX;
 
@@ -195,9 +196,9 @@ impl<'a> ExecutionContext<'a> {
     /// half lives in `FunctionRegistry::execute_sql_procedure`. Both go through
     /// `crate::sql::interpolate` — see that module before changing either.
     ///
-    /// The `$` sigil is mandatory: a bare identifier is left alone and reaches the
-    /// planner as a column reference, so a variable can never silently shadow a column.
-    /// Name lookup is exact-case, matching `VariableScope`.
+    /// Only the `$` spellings are replaced here: a bare identifier is left alone.
+    /// The names of variables written bare are bound as parameters afterwards
+    /// (`pg_ext::bind_statement`). Name lookup is exact-case, matching `VariableScope`.
     pub fn interpolate(&self, sql: &str) -> String {
         use crate::sql::interpolate::{interpolate_sql_placeholders, value_to_sql_literal, Placeholder};
 
@@ -234,7 +235,10 @@ impl ProceduralExecutor {
     /// any loop) instead of letting it silently end the routine.
     pub fn execute_routine(block: &ProceduralBlock, ctx: &mut ExecutionContext<'_>) -> Result<()> {
         pg_ext::begin_routine(ctx);
-        Self::execute_block(block, ctx)?;
+        let result = Self::execute_block(block, ctx);
+        // A cursor the routine left open ends with it.
+        cursor_vars::close_all(ctx);
+        result?;
         if ctx.exit_requested {
             return Err(Error::query_execution(match ctx.exit_label.as_deref() {
                 Some(label) => format!(
@@ -302,6 +306,9 @@ impl ProceduralExecutor {
                 },
             )?;
             pg_ext::forget_record(ctx, &decl.name);
+            if let Some(cursor) = &decl.cursor {
+                cursor_vars::declare(ctx, &decl.name, cursor);
+            }
         }
 
         if block.exception_handlers.is_empty() {
@@ -756,12 +763,7 @@ impl ProceduralExecutor {
                 // unless the routine itself concatenates it in.
                 let command = match Self::eval_expr(sql_expression, ctx, "EXECUTE")? {
                     Value::String(command) => command,
-                    Value::Null => {
-                        return Err(Error::sql_state(
-                            "22004",
-                            "query string argument of EXECUTE is null",
-                        ))
-                    }
+                    Value::Null => return Err(Error::sql_state("22004", "query string argument of EXECUTE is null")),
                     other => {
                         return Err(Error::sql_state(
                             "42804",
@@ -780,25 +782,19 @@ impl ProceduralExecutor {
                 }
             }
 
-            // Cursor operations require external cursor infrastructure
-            ProceduralStatement::OpenCursor { cursor_name, .. } => {
-                return Err(Error::query_execution(format!(
-                    "Cursor operations not supported in embedded mode: OPEN {}",
-                    cursor_name
-                )));
-            }
-            ProceduralStatement::FetchCursor { cursor_name, .. } => {
-                return Err(Error::query_execution(format!(
-                    "Cursor operations not supported in embedded mode: FETCH {}",
-                    cursor_name
-                )));
-            }
-            ProceduralStatement::CloseCursor { cursor_name } => {
-                return Err(Error::query_execution(format!(
-                    "Cursor operations not supported in embedded mode: CLOSE {}",
-                    cursor_name
-                )));
-            }
+            // Cursor variables: cursors of the session running the routine.
+            ProceduralStatement::OpenCursor {
+                cursor_name,
+                query,
+                arguments,
+            } => cursor_vars::open(ctx, cursor_name, query.as_deref(), arguments)?,
+            ProceduralStatement::FetchCursor {
+                cursor_name,
+                into_variables,
+                direction,
+                move_only,
+            } => cursor_vars::fetch(ctx, cursor_name, *direction, into_variables, *move_only)?,
+            ProceduralStatement::CloseCursor { cursor_name } => cursor_vars::close(ctx, cursor_name)?,
 
             // Set-returning function features require special result handling
             ProceduralStatement::ReturnNext { .. } => {
@@ -823,7 +819,10 @@ impl ProceduralExecutor {
                 // any other holds the row. A variable declared outside the loop keeps the last
                 // row's value afterwards (PostgreSQL); an undeclared one is
                 // local to the loop.
-                let outcome = pg_ext::run_sql(ctx, query)?;
+                let outcome = match cursor_vars::loop_rows(ctx, query)? {
+                    Some(rows_of_cursor) => rows_of_cursor,
+                    None => pg_ext::run_sql(ctx, query)?,
+                };
                 let columns = outcome.columns;
                 let rows = outcome.rows;
                 let mut looped = false;

@@ -343,17 +343,25 @@ automatically after `git clone`; install globally with
   RETURNS INT AS $$ SELECT $1 * 2 $$ LANGUAGE sql` + `SELECT dbl(21)`,
   in a select list / `WHERE` / with a `public.` qualifier / with bound
   parameters, on both DML families and both wires, and they survive a
-  restart. Same `$`-sigil rule as procedures; depth-bounded by
+  restart. `LANGUAGE sql` bodies need the `$` sigil (`$1` / `$name`);
+  `LANGUAGE plpgsql` bodies use bare names (see below); depth-bounded by
   `[session] udf_max_call_depth` (default 32). Still absent: `SELECT *
   FROM f()` (set-returning), overloading, `CALL f()` for a function,
   non-`public` qualifiers, `pg_proc` / `information_schema.routines`
-  population, and `/rest/v1/rpc/<fn>` (HTTP 501). PL/pgSQL FUNCTION
-  bodies support DECLARE + SQL + `SELECT … INTO` + `RETURN`; `IF`,
-  `CASE`, loops and `:=` inside a function body are refused with an
-  explicit error rather than silently mis-branching. Stored procedures
+  population, and `/rest/v1/rpc/<fn>` (HTTP 501). PL/pgSQL bodies
+  (functions and procedures) are written the PostgreSQL way: bare
+  parameter and variable names (bound as parameters; a name that is
+  also a column of the statement's tables is `42702` ambiguous —
+  qualify it as `table.col` or `routine.var`), `r RECORD` / `%ROWTYPE`
+  / `%TYPE`, `SELECT … INTO [STRICT]`, `RETURNING … INTO`, `FOUND`,
+  `GET DIAGNOSTICS n = ROW_COUNT`, `RAISE` (SQLSTATE, DETAIL, HINT
+  reach the client), `EXCEPTION WHEN …` blocks that undo the block,
+  `EXECUTE … USING`, and cursor variables (`OPEN`, `FETCH … INTO`,
+  `MOVE`, `CLOSE`, `FOR r IN cursor LOOP`). `RETURN NEXT` / `RETURN
+  QUERY` are refused. Stored procedures
   DO work: `CREATE PROCEDURE p(a INT) LANGUAGE sql AS $$… $a …$$` +
-  `CALL p(1)` — either language (sql or plpgsql), params need the `$`
-  sigil (`$a` or `$1`); a bare name is a column reference. `CALL` runs
+  `CALL p(1)` — in a `LANGUAGE sql` body params need the `$`
+  sigil (`$a` or `$1`) and a bare name is a column reference. `CALL` runs
   the body on every client path and reports 0 rows affected; through
   4.11.0 it was a silent no-op over the PG extended protocol and the
   REST layer (returned 1 row affected, ran nothing, and "succeeded" for

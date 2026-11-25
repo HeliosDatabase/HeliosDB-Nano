@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 //! `MERGE INTO` and SQL cursors as a PostgreSQL client sees them: the command
 //! tags, the row description of a `FETCH` and of `MERGE … RETURNING`, the
 //! SQLSTATE of each refusal, the simple and the extended protocol, and one
@@ -197,7 +203,10 @@ fn data(frames: &[Frame]) -> Vec<Vec<Option<String>>> {
 }
 
 fn first_column(frames: &[Frame]) -> Vec<String> {
-    data(frames).into_iter().map(|r| r[0].clone().unwrap_or_default()).collect()
+    data(frames)
+        .into_iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect()
 }
 
 /// The fields of the ErrorResponse, if the batch has one.
@@ -234,7 +243,9 @@ fn notices(frames: &[Frame]) -> Vec<BTreeMap<char, String>> {
 }
 
 fn code(frames: &[Frame]) -> String {
-    error(frames).map(|f| f[&'C'].clone()).unwrap_or_else(|| "-".to_string())
+    error(frames)
+        .map(|f| f[&'C'].clone())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 /// The transaction status byte of ReadyForQuery.
@@ -279,7 +290,12 @@ async fn merge_returning_is_described_and_sent_as_rows() {
     assert_eq!(columns(&frames).unwrap(), ["did", "id", "src"], "{:?}", error(&frames));
     let mut rows: Vec<String> = data(&frames)
         .into_iter()
-        .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join(","))
+        .map(|r| {
+            r.into_iter()
+                .map(Option::unwrap_or_default)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
         .collect();
     rows.sort();
     assert_eq!(rows, ["INSERT,4,D", "UPDATE,2,B", "UPDATE,3,C"]);
@@ -411,7 +427,8 @@ async fn hold_and_the_end_of_the_block_on_the_wire() {
     let (addr, _server) = serve(Arc::clone(&db)).await;
     let mut c = Raw::connect(addr).await;
     c.simple("BEGIN").await;
-    c.simple("DECLARE held CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id").await;
+    c.simple("DECLARE held CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id")
+        .await;
     c.simple("DECLARE plain CURSOR FOR SELECT id FROM t ORDER BY id").await;
     assert_eq!(tags(&c.simple("COMMIT").await), ["COMMIT"]);
     assert_eq!(first_column(&c.simple("FETCH held").await), ["1"]);
@@ -437,7 +454,8 @@ async fn two_connections_each_have_their_own_cursor_of_one_name() {
     let (addr, _server) = serve(Arc::clone(&db)).await;
     let mut a = Raw::connect(addr).await;
     let mut b = Raw::connect(addr).await;
-    a.simple("DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t WHERE id = 1").await;
+    a.simple("DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t WHERE id = 1")
+        .await;
     let frames = b
         .simple("DECLARE c CURSOR WITH HOLD FOR SELECT val FROM t WHERE id = 3")
         .await;
@@ -446,7 +464,9 @@ async fn two_connections_each_have_their_own_cursor_of_one_name() {
     assert_eq!(first_column(&b.simple("FETCH c").await), ["c"]);
     assert_eq!(first_column(&a.simple("SELECT count(*) FROM pg_cursors").await), ["1"]);
     a.simple("CLOSE c").await;
-    assert_eq!(tags(&b.simple("MOVE BACKWARD ALL IN c").await), ["MOVE 1"]);
+    // `b` stands on its one row, so nothing lies before it; the move puts it before the first row.
+    assert_eq!(tags(&b.simple("MOVE BACKWARD ALL IN c").await), ["MOVE 0"]);
+    assert_eq!(first_column(&b.simple("FETCH NEXT IN c").await), ["c"]);
     assert_eq!(db.open_cursor_count(), 1);
     // A connection that goes away takes its cursors with it.
     drop(b);

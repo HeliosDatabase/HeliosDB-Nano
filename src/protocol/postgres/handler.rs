@@ -7189,8 +7189,8 @@ fn message_names_a_column(lower: &str) -> bool {
 ///   `null value in column "…" … violates not-null constraint` and that arm
 ///   keys 23502 on it. Restating the two messages above in the same shape would
 ///   fold them in too — a separate item, since several tests pin their wording.
-/// * `Division by zero` matches no arm here and returns XX000;
-///   `sqlstate::DIVISION_BY_ZERO` (22012) exists with no caller.
+/// * `Division by zero` is answered as 22012, as PostgreSQL does (a routine's
+///   `WHEN division_by_zero` handler depends on it).
 fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     use crate::network::protocol::sqlstate;
 
@@ -7199,6 +7199,9 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     }
 
     let lower = message.to_ascii_lowercase();
+    if lower.starts_with("division by zero") {
+        return sqlstate::DIVISION_BY_ZERO; // 22012
+    }
     let not_found = lower.contains("not found") || lower.contains("does not exist") || lower.contains("doesn't exist");
 
     // GH#28: PostgreSQL's own wording for a postmaster-scoped parameter

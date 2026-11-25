@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 //! SQL cursors on the engine: `DECLARE … CURSOR`, every `FETCH` direction,
 //! `MOVE`, `CLOSE`, the transaction-block rule, `WITH HOLD`, the snapshot of
 //! `DECLARE`, the size limit, `pg_cursors`, and the per-session namespace —
@@ -117,11 +123,16 @@ fn with_hold_survives_commit_and_goes_with_the_rollback_of_its_transaction() {
         .unwrap();
     assert_eq!(fetch(&db, "FETCH held"), [1]);
     db.commit().unwrap();
-    assert_eq!(fetch(&db, "FETCH held"), [2], "a held cursor keeps its position over COMMIT");
+    assert_eq!(
+        fetch(&db, "FETCH held"),
+        [2],
+        "a held cursor keeps its position over COMMIT"
+    );
     assert_eq!(sqlstate(&db.query("FETCH plain", &[]).unwrap_err()), "34000");
 
     db.begin().unwrap();
-    db.execute("DECLARE doomed CURSOR WITH HOLD FOR SELECT id FROM t").unwrap();
+    db.execute("DECLARE doomed CURSOR WITH HOLD FOR SELECT id FROM t")
+        .unwrap();
     db.rollback().unwrap();
     assert_eq!(sqlstate(&db.query("FETCH doomed", &[]).unwrap_err()), "34000");
     // Cursors committed earlier are not touched by a later rollback.
@@ -176,11 +187,13 @@ fn names_errors_and_close() {
     assert_eq!(sqlstate(&db.execute("MOVE nope").unwrap_err()), "34000");
     assert_eq!(sqlstate(&db.execute("FETCH sideways FROM c").unwrap_err()), "42601");
     // Only a query can be a cursor's statement.
-    let err = db
-        .execute("DECLARE w CURSOR WITH HOLD FOR DELETE FROM t")
-        .unwrap_err();
+    let err = db.execute("DECLARE w CURSOR WITH HOLD FOR DELETE FROM t").unwrap_err();
     assert_eq!(sqlstate(&err), "42601", "{err}");
-    assert_eq!(db.query("SELECT id FROM t", &[]).unwrap().len(), 3, "nothing was deleted");
+    assert_eq!(
+        db.query("SELECT id FROM t", &[]).unwrap().len(),
+        3,
+        "nothing was deleted"
+    );
     // A failing query leaves no cursor behind.
     assert!(db
         .execute("DECLARE bad CURSOR WITH HOLD FOR SELECT nope FROM t")
@@ -207,7 +220,12 @@ fn a_no_scroll_cursor_cannot_go_back() {
     db.execute("DECLARE c NO SCROLL CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id")
         .unwrap();
     assert_eq!(fetch(&db, "FETCH 2 FROM c"), [1, 2]);
-    for sql in ["FETCH PRIOR FROM c", "FETCH FIRST FROM c", "FETCH BACKWARD ALL FROM c", "MOVE -1 FROM c"] {
+    for sql in [
+        "FETCH PRIOR FROM c",
+        "FETCH FIRST FROM c",
+        "FETCH BACKWARD ALL FROM c",
+        "MOVE -1 FROM c",
+    ] {
         let err = db.query(sql, &[]).unwrap_err();
         assert_eq!(sqlstate(&err), "55000", "{sql}: {err}");
     }
@@ -354,21 +372,26 @@ fn two_sessions_each_have_their_own_cursor_of_one_name() {
     assert_eq!((count, ids(&rows)), (1, vec![4]));
 
     // The end of a session's block ends that session's cursor only.
-    db.execute_for_session(a, "DECLARE c2 CURSOR FOR SELECT id FROM t").unwrap();
+    db.execute_for_session(a, "DECLARE c2 CURSOR FOR SELECT id FROM t")
+        .unwrap();
     db.commit_transaction_for_session(a).unwrap();
+    assert_eq!(sqlstate(&db.execute_for_session(a, "FETCH c2").unwrap_err()), "34000");
     assert_eq!(
-        sqlstate(&db.execute_for_session(a, "FETCH c2").unwrap_err()),
-        "34000"
+        db.execute_params_for_session(b, "MOVE BACKWARD ALL IN c", &[]).unwrap(),
+        1
     );
-    assert_eq!(db.execute_params_for_session(b, "MOVE BACKWARD ALL IN c", &[]).unwrap(), 1);
 
     // Outside a block the rule is the same for a session.
     let err = db
         .execute_for_session(a, "DECLARE c3 CURSOR FOR SELECT id FROM t")
         .unwrap_err();
     assert_eq!(sqlstate(&err), "25P01", "{err}");
-    db.execute_params_returning_for_session(a, "DECLARE c3 CURSOR WITH HOLD FOR SELECT id FROM t WHERE id = $1", &[Value::Int4(4)])
-        .unwrap();
+    db.execute_params_returning_for_session(
+        a,
+        "DECLARE c3 CURSOR WITH HOLD FOR SELECT id FROM t WHERE id = $1",
+        &[Value::Int4(4)],
+    )
+    .unwrap();
     assert_eq!(ids(&db.query_params_for_session(a, "FETCH c3", &[]).unwrap()), [4]);
 
     // A session that ends takes its cursors with it.

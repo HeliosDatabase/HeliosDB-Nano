@@ -109,6 +109,18 @@ pub struct VariableDeclaration {
     pub is_constant: bool,
     /// NOT NULL constraint
     pub not_null: bool,
+    /// `name CURSOR [(arguments)] FOR query`: the variable is a bound cursor.
+    #[serde(default)]
+    pub cursor: Option<CursorDeclaration>,
+}
+
+/// A bound cursor variable's declaration: `CURSOR [(arguments)] FOR query`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CursorDeclaration {
+    /// The names of the cursor's arguments, in order.
+    pub arguments: Vec<String>,
+    /// The query, as written.
+    pub query: String,
 }
 
 /// Procedural statement
@@ -234,14 +246,22 @@ pub enum ProceduralStatement {
         strict: bool,
     },
 
-    /// OPEN cursor
-    OpenCursor { cursor_name: String, query: Option<String> },
+    /// `OPEN cursor [(arguments)]` for a bound cursor variable, or
+    /// `OPEN cursor FOR query` for an unbound one.
+    OpenCursor {
+        cursor_name: String,
+        query: Option<String>,
+        /// The argument values of a bound cursor, in order.
+        arguments: Vec<PlExpr>,
+    },
 
-    /// FETCH from cursor
+    /// `FETCH [direction FROM] cursor INTO targets`, or `MOVE [direction FROM]
+    /// cursor` (`move_only`, no targets).
     FetchCursor {
         cursor_name: String,
         into_variables: Vec<String>,
         direction: FetchDirection,
+        move_only: bool,
     },
 
     /// CLOSE cursor
@@ -390,6 +410,7 @@ mod tests {
             default: None,
             is_constant: false,
             not_null: false,
+            cursor: None,
         });
         block.statements.push(ProceduralStatement::Null);
 
@@ -414,6 +435,7 @@ mod tests {
             default: None,
             is_constant: true,
             not_null: true,
+            cursor: None,
         };
 
         assert!(decl.is_constant);

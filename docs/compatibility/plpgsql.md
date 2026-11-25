@@ -47,7 +47,7 @@ ERROR:  PL/pgSQL control flow (`<KEYWORD>`) inside DO blocks is not yet
 Everything above concerns anonymous `DO` blocks. Named routines are a separate surface
 with separate — and more severe — limits.
 
-### `CREATE FUNCTION`: scalar calls work, under the `$`-sigil rule
+### `CREATE FUNCTION`: scalar calls work
 
 The function is registered, **persisted** (`meta:function:<name>`, reloaded into the
 registry at every open, so it survives a restart) and callable in scalar position:
@@ -67,10 +67,10 @@ In the `heliosdb-nano repl` shell a body can be typed over several lines or pipe
 the shell cuts its input at the semicolons outside quotes, dollar quotes and comments (the rule
 the PostgreSQL wire uses), so the `END;` inside `$$ ... $$` does not end the statement.
 
-**The `$` sigil is mandatory**, exactly as it is for procedure bodies: `$1` / `$name`.
-A bare parameter name is a column reference and fails with
-`Column 'x' not found in schema`. That is deliberate — a variable must never silently
-shadow a column — and it applies to `LANGUAGE sql` and `LANGUAGE plpgsql` alike.
+**In a `LANGUAGE sql` body the `$` sigil is required**: `$1` / `$name`. A bare parameter
+name there is a column reference and fails with `Column 'x' not found in schema`. A
+`LANGUAGE plpgsql` body writes parameters and variables by their bare names, as PostgreSQL
+does — see ["PL/pgSQL bodies"](#plpgsql-bodies-the-postgresql-way) below.
 
 Both DML executor families register and invoke: `db.execute()` (psql simple query, the
 whole MySQL wire, the REPL) and `db.execute_params()` (the PostgreSQL **extended**
@@ -87,29 +87,22 @@ and is unaffected; as with `CALL`, the body does not join the caller's transacti
 
 #### PL/pgSQL function bodies
 
-Supported: a `DECLARE` section without initialisers, SQL statements,
-`SELECT … INTO <var>`, nested `BEGIN … END` blocks, and `RETURN <expr>` (the expression is
-`$`-interpolated and then evaluated as SQL).
+A function body is PL/pgSQL as described under
+["PL/pgSQL bodies"](#plpgsql-bodies-the-postgresql-way): declarations with defaults, SQL
+statements, control flow, `RAISE`, `EXCEPTION` blocks, `EXECUTE` and cursor variables.
 
 ```sql
 CREATE FUNCTION post_count(uid INTEGER) RETURNS INTEGER AS $$
 DECLARE cnt INTEGER;
 BEGIN
-    SELECT COUNT(*) INTO cnt FROM posts WHERE author_id = $uid;
-    RETURN $cnt;
+    SELECT COUNT(*) INTO cnt FROM posts WHERE author_id = uid;
+    RETURN cnt;
 END;
 $$ LANGUAGE plpgsql;
 ```
 
-**REFUSED with an explicit error inside a function body**: `IF` / `CASE` / `LOOP` /
-`WHILE` / `FOR`, `:=` assignment, `DECLARE v INT := …`, `RAISE`, `EXIT` / `CONTINUE`,
-cursors, `EXECUTE` of dynamic SQL, `RETURN NEXT` / `RETURN QUERY` and `EXCEPTION`
-handlers. The reason is specific and worth knowing:
-`ProceduralParser::parse_expression` does not build an expression tree — it captures the
-expression's raw *source text*. An `IF <cond> THEN` would therefore evaluate to a string,
-never to `true`, and would silently take the ELSE branch. Refusing is strictly better than
-that wrong answer. (`CREATE PROCEDURE` bodies are deliberately NOT gated, so nothing that
-ships today breaks; the parser is the real fix — ROADMAP_V5 §2.9.)
+**REFUSED with an explicit error inside a function body**: `RETURN NEXT` / `RETURN QUERY`
+(set-returning functions), `CALL` and `PRINT`.
 
 #### Still not implemented
 
@@ -136,7 +129,8 @@ A registered function is still invisible to introspection: `information_schema.r
 
 Syntax is Nano's own: `CREATE [OR REPLACE] PROCEDURE name(params) LANGUAGE lang AS $$body$$`.
 `CALL` executes the body **and binds the call's arguments into it**, in **both**
-`LANGUAGE sql` and `LANGUAGE plpgsql` bodies, provided you follow one rule.
+`LANGUAGE sql` and `LANGUAGE plpgsql` bodies. The two languages name their parameters
+differently.
 
 > **Fixed since 4.11.0 — `CALL` used to run nothing over the extended protocol.** Nano has two
 > DML executor families. `db.execute()` (psql simple-query, the whole MySQL wire, the REPL, the
@@ -149,10 +143,11 @@ Syntax is Nano's own: `CREATE [OR REPLACE] PROCEDURE name(params) LANGUAGE lang 
 > from an extended-protocol driver or through `/rest/v1`, re-check that its work actually
 > happened.
 
-**The rule — reference parameters and `DECLARE`d variables with the `$` sigil**, by name
-(`$p_id`) or positionally (`$1`). A bare name is always a column reference. (PostgreSQL itself
-resolves bare PL/pgSQL variable names; Nano deliberately does not, so that a variable can never
-silently shadow a column.)
+**In a `LANGUAGE sql` body, reference parameters with the `$` sigil**, by name (`$p_id`) or
+positionally (`$1`); a bare name there is a column reference. **In a `LANGUAGE plpgsql` body,
+write the bare name**, as in PostgreSQL (see
+["PL/pgSQL bodies"](#plpgsql-bodies-the-postgresql-way)); the `$` spelling keeps working there
+too.
 
 ```sql
 CREATE TABLE audit (id INTEGER, op TEXT);
@@ -167,18 +162,16 @@ CREATE PROCEDURE log_pos(p_id INTEGER, p_op TEXT) LANGUAGE sql
     AS $$INSERT INTO audit VALUES ($1, $2)$$;
 CALL log_pos(7, 'seven');      -- OK → (7, 'seven') inserted
 
--- LANGUAGE plpgsql, same sigil, same result. (New: through 4.10.2 a plpgsql body
--- substituted nothing — `$p_id` errored `Invalid parameter placeholder` and `$1`
--- errored `Parameter $1 not provided`.)
+-- LANGUAGE plpgsql: the bare name (or, as before, `$p_id` / `$1`).
 CREATE PROCEDURE log_pg(p_id INTEGER) LANGUAGE plpgsql
-    AS $$BEGIN INSERT INTO audit VALUES ($p_id, 'x'); END$$;
+    AS $$BEGIN INSERT INTO audit VALUES (p_id, 'x'); END$$;
 CALL log_pg(7);                -- OK → (7, 'x') inserted
 ```
 
 A zero-parameter body works, and a body that never mentions its parameter succeeds while
 silently discarding the argument.
 
-Substitution is **literal-aware**: a `$`-token inside a `'string literal'`, an `E'…'` escape
+Substitution of the `$` spelling is **literal-aware**: a `$`-token inside a `'string literal'`, an `E'…'` escape
 string, a `"quoted identifier"`, a `--` or `/* … */` comment, or a `$tag$ … $tag$` block is
 data, not a placeholder, and is passed through untouched. Names use longest-match, so `$p` can
 never capture the prefix of `$p_id` and `$1` can never capture the prefix of `$10`, in any
@@ -189,32 +182,62 @@ verbatim on purpose, so a typo still fails loudly downstream.
 What fails:
 
 ```sql
--- A bare name fails in EITHER language — the `$` is required.
+-- A bare name fails in a LANGUAGE sql body — the `$` is required there.
 CREATE PROCEDURE bad1(n INTEGER) LANGUAGE sql AS $$INSERT INTO audit VALUES (n, 'x')$$;
 CALL bad1(7);   -- ERROR: Column 'n' not found in schema
 
-CREATE PROCEDURE bad2(n INTEGER) LANGUAGE plpgsql
-    AS $$BEGIN INSERT INTO audit VALUES (n, 'x'); END$$;
-CALL bad2(7);   -- ERROR: Column 'n' not found in schema
+-- In a PL/pgSQL body a name that is a variable AND a column of the statement's table
+-- is ambiguous, as in PostgreSQL.
+CREATE PROCEDURE bad2(id INTEGER) LANGUAGE plpgsql
+    AS $$BEGIN UPDATE audit SET op = 'x' WHERE id = 1; END$$;
+CALL bad2(7);   -- ERROR 42702: column reference "id" is ambiguous
 
 -- A placeholder that names nothing stays verbatim and reaches the planner.
 CREATE PROCEDURE bad3(p_id INTEGER) LANGUAGE sql AS $$INSERT INTO audit VALUES ($oops, 'x')$$;
 CALL bad3(7);   -- ERROR: Invalid parameter placeholder: $oops. Expected format: $1, $2, etc.
 ```
 
-**Why.** Both languages go through one shared scanner, `src/sql/interpolate.rs`. The
-`LANGUAGE sql` path calls it from `execute_sql_procedure` (`src/sql/functions.rs`) with the
-call's declared parameters and arguments; the `LANGUAGE plpgsql` path calls it from
-`ExecutionContext::interpolate` (`src/sql/procedural/runtime.rs`) with the procedural variable
-scope plus the call's arguments, immediately before each body statement is executed. Because
-the scanner matches only `$`-prefixed tokens, a bare `n` survives and reaches the planner as a
-column reference.
+**Why.** The `$` spelling goes through one shared scanner, `src/sql/interpolate.rs`, in both
+languages. Because the scanner matches only `$`-prefixed tokens, a bare `n` in a
+`LANGUAGE sql` body survives and reaches the planner as a column reference. A PL/pgSQL body
+then has its bare variable names bound as parameters of each statement.
 
-**Limitation — `:=` assignments.** The procedural expression parser does not evaluate
-expressions; it stores the raw expression TEXT. So a local assigned with `v := a + 1` holds the
-string `a + 1`, and `$v` interpolates that text quoted, not a computed value. Parameter
-references are the reliable case. `EXECUTE '<dynamic sql>'` is *not* interpolated, matching
-PostgreSQL.
+### PL/pgSQL bodies, the PostgreSQL way
+
+A `LANGUAGE plpgsql` body of a function or a procedure supports:
+
+- **Bare names.** A parameter or variable is written by its name in every expression and in
+  `SELECT`, `INSERT`, `UPDATE` and `DELETE` statements. Its value is bound as a parameter of
+  the statement (`$1`, `$2`, …) and never becomes part of the statement text, so a value such
+  as `'; DROP TABLE t; --` is data. A name that is both a variable and a column of a table the
+  statement reads is refused with `42702` (ambiguous), PostgreSQL's default: write
+  `table.column` for the column, `routine_name.variable` or `block_label.variable` for the
+  variable. A body that uses the `$name` / `$1` spelling keeps the older rule for its bare names
+  in that statement (a bare name is the column).
+- **Records.** `r RECORD`, `r table%ROWTYPE`, `x table.column%TYPE`, `r.field`,
+  `SELECT … INTO [STRICT] targets` (`P0002` for no row, `P0003` for more than one),
+  `INSERT / UPDATE / DELETE … RETURNING … INTO targets`, `FOR r IN query LOOP`, `PERFORM`.
+- **`FOUND`** (false until a statement sets it) and **`GET DIAGNOSTICS n = ROW_COUNT`**.
+- **`RAISE`**: `RAISE [level] 'format %', args [USING ERRCODE | MESSAGE | DETAIL | HINT = …]`,
+  `RAISE condition_name`, `RAISE SQLSTATE 'code'`, and a bare `RAISE` inside a handler. The
+  message, SQLSTATE, detail and hint reach the client; `NOTICE`, `WARNING` and `INFO` arrive as
+  notices.
+- **`EXCEPTION WHEN condition [OR …] THEN`** with condition names (`unique_violation`,
+  `no_data_found`, `too_many_rows`, `division_by_zero`, …), `SQLSTATE 'code'` and `OTHERS`;
+  `SQLSTATE` and `SQLERRM` inside the handler. A block that catches an error is undone to its
+  start.
+- **Dynamic SQL**: `EXECUTE command [INTO [STRICT] targets] [USING values]`; the `USING`
+  values are bound as `$1`, `$2`, … of the command.
+- **Cursor variables**: `c CURSOR [(arguments)] FOR query`, `c refcursor`, `OPEN c`,
+  `OPEN c(arguments)`, `OPEN c FOR query`, `FETCH [direction FROM] c INTO targets`, `MOVE`,
+  `CLOSE c`, and `FOR r IN c [(arguments)] LOOP`. An open cursor variable is a cursor of the
+  session (listed in `pg_cursors`, bounded by `[session] cursor_max_rows`).
+
+Limits: `GET DIAGNOSTICS` knows `ROW_COUNT` only; `RAISE … USING` knows `MESSAGE`, `DETAIL`,
+`HINT` and `ERRCODE`; `RETURNING … INTO STRICT`, `OPEN … FOR EXECUTE`, `FETCH` / `MOVE` by more
+than one row inside a routine, and `RETURN NEXT` / `RETURN QUERY` are refused with an explicit
+error. A bare variable is bound in queries and in `INSERT` / `UPDATE` / `DELETE`; in another
+statement kind write `$name`. A cursor a routine leaves open is closed when the routine ends.
 
 **Limitation — `CALL` inside an explicit transaction, embedded API and REPL only.** A procedure
 body runs by re-entering the executor, which re-takes the process-wide transaction lock; that

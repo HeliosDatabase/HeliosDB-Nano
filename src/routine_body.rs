@@ -42,7 +42,9 @@ fn block_savepoint(sql: &str) -> Option<(&'static str, String)> {
         return None;
     }
     let toks = sql_scan::tokens(sql);
-    let name = toks.last().filter(|t| t.text(sql).starts_with(BLOCK_SAVEPOINT_PREFIX))?;
+    let name = toks
+        .last()
+        .filter(|t| t.text(sql).starts_with(BLOCK_SAVEPOINT_PREFIX))?;
     let first = toks.first()?;
     let verb = if first.is_word(sql, "SAVEPOINT") {
         "SAVEPOINT"
@@ -79,6 +81,30 @@ impl EmbeddedDatabase {
             .statement_to_plan(statement)
     }
 
+    /// Run a cursor statement a routine issued for one of its cursor
+    /// variables, as the session the routine runs in. The routine is the
+    /// cursor's scope: it closes what it leaves open, so no transaction block
+    /// is asked for here.
+    fn run_routine_cursor_command(
+        &self,
+        command: crate::cursor::CursorCommand,
+        run_query: impl FnOnce(&str) -> Result<(Vec<crate::Tuple>, std::sync::Arc<crate::Schema>)>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let scoped = crate::session_scoped_state_tls().unwrap_or_else(|| std::sync::Arc::clone(&self.embedded_scoped));
+        let outcome = self.run_cursor_command(&scoped, true, command, run_query)?;
+        let count = outcome.count;
+        match outcome.rows {
+            Some((schema, rows)) => {
+                channel::report(count, schema.columns.iter().map(|c| c.name.clone()).collect());
+                Ok(values_of(rows))
+            }
+            None => {
+                channel::report(count, Vec::new());
+                Ok(Vec::new())
+            }
+        }
+    }
+
     /// Run one statement of a routine body inside the transaction the routine
     /// was called in.
     pub(crate) fn run_routine_body_statement(
@@ -95,6 +121,15 @@ impl EmbeddedDatabase {
                 _ => Self::savepoint_release(txn, &name)?,
             }
             return Ok(Vec::new());
+        }
+        // A cursor variable's statement: a cursor of the session running the routine.
+        if let Some(command) = crate::cursor::parse_cursor_command(trimmed)? {
+            return self.run_routine_cursor_command(command, |query| {
+                let plan = self.routine_plan(query)?;
+                let schema = plan.schema();
+                let rows = self.query_plan_with_params(&plan, &params, Some(txn))?;
+                Ok((rows, schema))
+            });
         }
         // `SET search_path = …` (and the other settings) in a body is a
         // statement: the planner has no arm for it, the setting interceptor does.
@@ -140,6 +175,15 @@ impl EmbeddedDatabase {
                 "25P01",
                 "no transaction to mark the start of an EXCEPTION block in",
             ));
+        }
+        if let Some(command) = crate::cursor::parse_cursor_command(trimmed)? {
+            return self.run_routine_cursor_command(command, |query| {
+                if params.is_empty() {
+                    self.query_with_schema(query)
+                } else {
+                    self.query_params_with_schema(query, &params)
+                }
+            });
         }
         match kind_of(trimmed) {
             Kind::Query => {

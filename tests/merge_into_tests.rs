@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 //! `MERGE INTO`, the SQL-standard statement: every WHEN arm, conditions, the
 //! second-change error, atomicity, RETURNING, constraints and foreign keys,
 //! defaults and serial columns, every source kind, bound parameters, a
@@ -209,7 +215,8 @@ fn a_late_failure_undoes_the_whole_statement() {
         .unwrap();
     db.execute("CREATE TABLE s (id INT, val TEXT)").unwrap();
     db.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')").unwrap();
-    db.execute("INSERT INTO s VALUES (1, 'A'), (5, 'E'), (2, 'bad')").unwrap();
+    db.execute("INSERT INTO s VALUES (1, 'A'), (5, 'E'), (2, 'bad')")
+        .unwrap();
     let sql = "MERGE INTO t USING s ON t.id = s.id \
                WHEN MATCHED THEN UPDATE SET val = s.val \
                WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.val)";
@@ -225,9 +232,11 @@ fn a_failed_merge_in_a_block_leaves_the_block_s_earlier_work_alone() {
     db.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)").unwrap();
     db.execute("CREATE TABLE s (id INT, val TEXT)").unwrap();
     db.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
-    db.execute("INSERT INTO s VALUES (7, 'x'), (1, 'A'), (1, 'AA')").unwrap();
+    db.execute("INSERT INTO s VALUES (7, 'x'), (1, 'A'), (1, 'AA')")
+        .unwrap();
     let txn = db.begin_transaction().unwrap();
     txn.execute("INSERT INTO t VALUES (9, 'mine')").unwrap();
+    txn.execute("SAVEPOINT before_merge").unwrap();
     let err = txn
         .execute(
             "MERGE INTO t USING s ON t.id = s.id \
@@ -236,13 +245,17 @@ fn a_failed_merge_in_a_block_leaves_the_block_s_earlier_work_alone() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("second time"), "{err}");
+    // As for any failed statement the block is aborted until the savepoint is
+    // rolled back to; the MERGE itself changed nothing.
+    assert!(txn.query("SELECT id FROM t", &[]).is_err());
+    txn.execute("ROLLBACK TO SAVEPOINT before_merge").unwrap();
     let seen: Vec<i64> = txn
         .query("SELECT id FROM t ORDER BY id", &[])
         .unwrap()
         .iter()
         .map(|r| int(&r.values[0]))
         .collect();
-    assert_eq!(seen, [1, 9], "the MERGE's insert of 7 and its update are undone");
+    assert_eq!(seen, [1, 9], "the MERGE's insert of 7 and its update changed nothing");
     txn.rollback().unwrap();
     assert_eq!(snapshot(&db, "t"), ["1:a"]);
 }
@@ -400,9 +413,7 @@ fn constraints_hold_as_for_insert_and_update() {
     );
     // NOT NULL and CHECK.
     assert!(db
-        .execute(
-            "MERGE INTO t USING (SELECT 1 AS id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = NULL"
-        )
+        .execute("MERGE INTO t USING (SELECT 1 AS id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = NULL")
         .is_err());
     assert!(db
         .execute("MERGE INTO t USING (SELECT 1 AS id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = -1")
@@ -417,7 +428,8 @@ fn constraints_hold_as_for_insert_and_update() {
 #[test]
 fn foreign_keys_hold_in_both_directions() {
     let db = db();
-    db.execute("CREATE TABLE parent (id INT PRIMARY KEY, val TEXT)").unwrap();
+    db.execute("CREATE TABLE parent (id INT PRIMARY KEY, val TEXT)")
+        .unwrap();
     db.execute("CREATE TABLE child (id INT PRIMARY KEY, parent_id INT REFERENCES parent(id), val TEXT)")
         .unwrap();
     db.execute("INSERT INTO parent VALUES (1, 'p1'), (2, 'p2')").unwrap();
@@ -543,9 +555,7 @@ fn bound_parameters_are_values_everywhere_they_appear() {
     let (n, out) = db.execute_params_returning(sql, &params).unwrap();
     assert_eq!(n, 2);
     assert_eq!(out.len(), 2);
-    assert!(out
-        .iter()
-        .all(|r| text(&r.values[2]) == "'; DROP TABLE t; --"));
+    assert!(out.iter().all(|r| text(&r.values[2]) == "'; DROP TABLE t; --"));
     assert_eq!(snapshot(&db, "t"), ["1:a", "2:b", "3:C'; DROP TABLE t; --", "4:ins"]);
 
     let n = db
@@ -573,7 +583,8 @@ fn a_target_without_a_primary_key_and_with_identical_rows() {
     db.execute("CREATE TABLE s (id INT, val TEXT)").unwrap();
     db.execute("INSERT INTO t VALUES (1, 'same'), (1, 'same'), (2, 'other'), (NULL, 'null')")
         .unwrap();
-    db.execute("INSERT INTO s VALUES (1, 'S1'), (3, 'S3'), (NULL, 'SN')").unwrap();
+    db.execute("INSERT INTO s VALUES (1, 'S1'), (3, 'S3'), (NULL, 'SN')")
+        .unwrap();
     let n = db
         .execute(
             "MERGE INTO t USING s ON t.id = s.id \
@@ -596,7 +607,10 @@ fn a_target_without_a_primary_key_and_with_identical_rows() {
         .execute("MERGE INTO t USING (SELECT 'S1' AS val) AS q ON t.val = q.val WHEN MATCHED THEN DELETE")
         .unwrap();
     assert_eq!(n, 2);
-    assert_eq!(rows(&db, "SELECT count(*) FROM t WHERE val = 'S1'")[0][0], Value::Int8(0));
+    assert_eq!(
+        rows(&db, "SELECT count(*) FROM t WHERE val = 'S1'")[0][0],
+        Value::Int8(0)
+    );
 }
 
 #[test]
@@ -615,10 +629,13 @@ fn a_non_equality_condition_joins_row_by_row() {
 #[test]
 fn keys_of_different_integer_widths_and_text_keys_match() {
     let db = db();
-    db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, code TEXT, val TEXT)").unwrap();
+    db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, code TEXT, val TEXT)")
+        .unwrap();
     db.execute("CREATE TABLE s (id SMALLINT, code TEXT, val TEXT)").unwrap();
-    db.execute("INSERT INTO t VALUES (1, 'k1', 'a'), (2, 'k2', 'b')").unwrap();
-    db.execute("INSERT INTO s VALUES (1, 'k1', 'A'), (2, 'kX', 'B')").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'k1', 'a'), (2, 'k2', 'b')")
+        .unwrap();
+    db.execute("INSERT INTO s VALUES (1, 'k1', 'A'), (2, 'kX', 'B')")
+        .unwrap();
     let n = db
         .execute(
             "MERGE INTO t USING s ON t.id = s.id AND s.code = t.code \
@@ -770,14 +787,16 @@ fn many_rows_merge_in_reasonable_time() {
                 format!("({id}, 'v{id}')")
             })
             .collect();
-        db.execute(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
+        db.execute(&format!("INSERT INTO t VALUES {}", values.join(",")))
+            .unwrap();
         let values: Vec<String> = (0..200)
             .map(|i| {
                 let id = chunk * 200 + i + 1000;
                 format!("({id}, 'n{id}')")
             })
             .collect();
-        db.execute(&format!("INSERT INTO s VALUES {}", values.join(","))).unwrap();
+        db.execute(&format!("INSERT INTO s VALUES {}", values.join(",")))
+            .unwrap();
     }
     let started = std::time::Instant::now();
     let n = db
@@ -789,7 +808,10 @@ fn many_rows_merge_in_reasonable_time() {
         .unwrap();
     assert_eq!(n, 2000);
     assert_eq!(rows(&db, "SELECT count(*) FROM t")[0][0], Value::Int8(3000));
-    assert_eq!(rows(&db, "SELECT count(*) FROM t WHERE val LIKE 'n%'")[0][0], Value::Int8(2000));
+    assert_eq!(
+        rows(&db, "SELECT count(*) FROM t WHERE val LIKE 'n%'")[0][0],
+        Value::Int8(2000)
+    );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(60),
         "2000 source rows against 2000 target rows took {:?}",

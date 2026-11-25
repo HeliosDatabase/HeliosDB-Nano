@@ -137,7 +137,7 @@ impl Cursor {
         };
         // Go to an absolute position; `target` may be 0 (before the first row)
         // or past the end.
-        let mut go = |cursor: &mut Self, target: usize, out: &mut Vec<usize>| -> Result<()> {
+        let go = |cursor: &mut Self, target: usize, out: &mut Vec<usize>| -> Result<()> {
             let target = target.min(after);
             // A cursor that scans forward only cannot return to, or re-read,
             // a row it has passed.
@@ -397,9 +397,7 @@ impl SessionCursors {
                     Value::Boolean(cursor.binary),
                     Value::Boolean(cursor.scrollable),
                     Value::Timestamp(
-                        chrono::DateTime::from_timestamp_micros(cursor.created_micros)
-                            .unwrap_or_default()
-                            .naive_utc(),
+                        chrono::DateTime::from_timestamp_micros(cursor.created_micros).unwrap_or_default(),
                     ),
                 ])
             })
@@ -575,10 +573,18 @@ fn parse_direction(toks: &[Tok], sql: &str, verb: &str) -> Result<Direction> {
             "FORWARD" | "BACKWARD" => {
                 let forward = word == "FORWARD";
                 if toks.len() == 2 && toks.get(1).is_some_and(|t| t.is_word(sql, "ALL")) {
-                    return Ok(if forward { Direction::ForwardAll } else { Direction::BackwardAll });
+                    return Ok(if forward {
+                        Direction::ForwardAll
+                    } else {
+                        Direction::BackwardAll
+                    });
                 }
                 let count = rest_count(1)?.unwrap_or(1);
-                Ok(if forward { Direction::Forward(count) } else { Direction::Backward(count) })
+                Ok(if forward {
+                    Direction::Forward(count)
+                } else {
+                    Direction::Backward(count)
+                })
             }
             _ => Err(bad()),
         };
@@ -737,11 +743,18 @@ impl CursorOutcome {
 /// Is this `DISCARD ALL`?
 pub(crate) fn is_discard_all(sql: &str) -> bool {
     let head = sql.trim_start();
-    if !head.as_bytes().get(..7).is_some_and(|w| w.eq_ignore_ascii_case(b"DISCARD")) {
+    if !head
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|w| w.eq_ignore_ascii_case(b"DISCARD"))
+    {
         return false;
     }
     let toks = sql_scan::tokens(sql_scan::statement_text(sql));
-    toks.len() == 2 && toks.get(1).is_some_and(|t| t.is_word(sql_scan::statement_text(sql), "ALL"))
+    toks.len() == 2
+        && toks
+            .get(1)
+            .is_some_and(|t| t.is_word(sql_scan::statement_text(sql), "ALL"))
 }
 
 impl EmbeddedDatabase {
@@ -795,10 +808,7 @@ impl EmbeddedDatabase {
                 if limit > 0 && rows.len() > limit {
                     return Err(Error::Raised {
                         sqlstate: "54000".to_string(),
-                        message: format!(
-                            "cursor \"{name}\" would hold {} rows; the limit is {limit}",
-                            rows.len()
-                        ),
+                        message: format!("cursor \"{name}\" would hold {} rows; the limit is {limit}", rows.len()),
                         detail: Some("A cursor keeps the whole result of its query from DECLARE on.".to_string()),
                         hint: Some(
                             "Narrow the query, page with LIMIT and OFFSET, or raise [session] cursor_max_rows."
@@ -906,7 +916,12 @@ impl EmbeddedDatabase {
         let scoped = self.session_cursor_scope(session_id)?;
         let in_block = self.session_in_transaction(session_id);
         let slot = self.session_txn_slot(session_id);
-        if let Some(txn) = slot.as_ref().map(|slot| slot.read()).as_deref().and_then(Option::as_ref) {
+        if let Some(txn) = slot
+            .as_ref()
+            .map(|slot| slot.read())
+            .as_deref()
+            .and_then(Option::as_ref)
+        {
             Self::refuse_if_transaction_failed(txn, sql)?;
         }
         let outcome = self.run_cursor_command(&scoped, in_block, command, |query| {
@@ -914,14 +929,22 @@ impl EmbeddedDatabase {
         });
         // A failed statement aborts the session's transaction block.
         if outcome.is_err() {
-            if let Some(txn) = slot.as_ref().map(|slot| slot.read()).as_deref().and_then(Option::as_ref) {
+            if let Some(txn) = slot
+                .as_ref()
+                .map(|slot| slot.read())
+                .as_deref()
+                .and_then(Option::as_ref)
+            {
                 txn.mark_sql_aborted();
             }
         }
         outcome.map(Some)
     }
 
-    fn session_cursor_scope(&self, session_id: crate::session::SessionId) -> Result<Arc<SessionScopedState>> {
+    pub(crate) fn session_cursor_scope(
+        &self,
+        session_id: crate::session::SessionId,
+    ) -> Result<Arc<SessionScopedState>> {
         let session = self.session_manager.get_session(session_id)?;
         let scoped = Arc::clone(&session.read().scoped);
         Ok(scoped)
@@ -1091,10 +1114,22 @@ mod tests {
         assert_eq!(fetch("FETCH ALL FROM c"), ("c".to_string(), Direction::ForwardAll));
         assert_eq!(fetch("FETCH FORWARD FROM c"), ("c".to_string(), Direction::Forward(1)));
         assert_eq!(fetch("FETCH FORWARD ALL c"), ("c".to_string(), Direction::ForwardAll));
-        assert_eq!(fetch("FETCH BACKWARD 3 FROM c"), ("c".to_string(), Direction::Backward(3)));
-        assert_eq!(fetch("FETCH BACKWARD ALL FROM c"), ("c".to_string(), Direction::BackwardAll));
-        assert_eq!(fetch("FETCH ABSOLUTE -1 FROM c"), ("c".to_string(), Direction::Absolute(-1)));
-        assert_eq!(fetch("FETCH RELATIVE 0 FROM c"), ("c".to_string(), Direction::Relative(0)));
+        assert_eq!(
+            fetch("FETCH BACKWARD 3 FROM c"),
+            ("c".to_string(), Direction::Backward(3))
+        );
+        assert_eq!(
+            fetch("FETCH BACKWARD ALL FROM c"),
+            ("c".to_string(), Direction::BackwardAll)
+        );
+        assert_eq!(
+            fetch("FETCH ABSOLUTE -1 FROM c"),
+            ("c".to_string(), Direction::Absolute(-1))
+        );
+        assert_eq!(
+            fetch("FETCH RELATIVE 0 FROM c"),
+            ("c".to_string(), Direction::Relative(0))
+        );
         assert_eq!(
             parse_cursor_command("MOVE LAST IN c").unwrap().unwrap(),
             CursorCommand::Move {
@@ -1102,7 +1137,10 @@ mod tests {
                 direction: Direction::Last
             }
         );
-        assert_eq!(parse_cursor_command("CLOSE ALL").unwrap().unwrap(), CursorCommand::CloseAll);
+        assert_eq!(
+            parse_cursor_command("CLOSE ALL").unwrap().unwrap(),
+            CursorCommand::CloseAll
+        );
         assert_eq!(
             parse_cursor_command("close c;").unwrap().unwrap(),
             CursorCommand::Close { name: "c".to_string() }
@@ -1188,7 +1226,10 @@ mod tests {
         cursors.at_transaction_end(false);
         assert!(!cursors.exists("plain2"));
         assert!(!cursors.exists("held2"));
-        assert!(cursors.exists("held"), "committed earlier: a later rollback does not drop it");
+        assert!(
+            cursors.exists("held"),
+            "committed earlier: a later rollback does not drop it"
+        );
         assert!(cursors.exists("older"));
         assert_eq!(cursors.len(), 2);
         let other = CursorIdentity {
@@ -1197,6 +1238,12 @@ mod tests {
         };
         let err = cursors.fetch("held", Direction::Next, &other).unwrap_err();
         assert_eq!(err.raised_sqlstate(), Some("42501"));
-        assert_eq!(cursors.fetch("nope", Direction::Next, &who).unwrap_err().raised_sqlstate(), Some("34000"));
+        assert_eq!(
+            cursors
+                .fetch("nope", Direction::Next, &who)
+                .unwrap_err()
+                .raised_sqlstate(),
+            Some("34000")
+        );
     }
 }

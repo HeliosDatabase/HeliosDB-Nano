@@ -96,7 +96,10 @@ pub(crate) fn is_merge_into(sql: &str) -> bool {
             _ => false,
         };
     }
-    if head.as_bytes().get(..4).is_some_and(|w| w.eq_ignore_ascii_case(b"WITH"))
+    if head
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|w| w.eq_ignore_ascii_case(b"WITH"))
         && head
             .as_bytes()
             .windows(5)
@@ -158,7 +161,10 @@ enum ActionSyntax {
     DoNothing,
     Delete,
     Update(Vec<(ast::Ident, Expr)>),
-    Insert { columns: Vec<ast::Ident>, values: Vec<Expr> },
+    Insert {
+        columns: Vec<ast::Ident>,
+        values: Vec<Expr>,
+    },
     InsertDefaults,
 }
 
@@ -200,7 +206,9 @@ fn parse(sql: &str) -> Result<MergeSyntax> {
     let sql = sql_scan::statement_text(sql);
     let toks = sql_scan::tokens(sql);
     let merge_at = leading_merge_token(sql, &toks).ok_or_else(|| syntax_error("not a MERGE INTO statement"))?;
-    let merge_tok = toks.get(merge_at).ok_or_else(|| syntax_error("empty MERGE statement"))?;
+    let merge_tok = toks
+        .get(merge_at)
+        .ok_or_else(|| syntax_error("empty MERGE statement"))?;
     let with_prefix = sql.get(..merge_tok.start).unwrap_or("").trim().to_string();
 
     // Statement-level keywords are the ones outside parentheses and outside
@@ -255,7 +263,11 @@ fn parse(sql: &str) -> Result<MergeSyntax> {
                 && toks.get(when + 3).is_some_and(|t| t.is_word(sql, "BY"))
                 && toks.get(when + 4).is_some_and(|t| t.is_word(sql, "SOURCE"));
             let end = b.map_or(a.end, |b| b.end);
-            let placeholder = if not && !by_source { "INSERT VALUES (NULL)" } else { "DELETE" };
+            let placeholder = if not && !by_source {
+                "INSERT VALUES (NULL)"
+            } else {
+                "DELETE"
+            };
             edits.push((a.start, end, placeholder));
             do_nothing.insert(this_clause);
         } else if a.is_word(sql, "INSERT")
@@ -778,7 +790,10 @@ impl EmbeddedDatabase {
                 if index >= n_target || binder.sides_used(value_side).0 {
                     continue;
                 }
-                let family = combined.columns.get(index).and_then(|c| column_key_family(&c.data_type));
+                let family = combined
+                    .columns
+                    .get(index)
+                    .and_then(|c| column_key_family(&c.data_type));
                 if family.is_some() {
                     equi.push((index, value_side.clone()));
                     break;
@@ -872,7 +887,15 @@ impl EmbeddedDatabase {
 
         let returning = match &syntax.returning {
             None => None,
-            Some(items) => Some(self.bind_merge_returning(items, &planner, &combined, n_target, n_source, &target_label, &source_label)?),
+            Some(items) => Some(self.bind_merge_returning(
+                items,
+                &planner,
+                &combined,
+                n_target,
+                n_source,
+                &target_label,
+                &source_label,
+            )?),
         };
 
         let pk = target_schema
@@ -946,7 +969,11 @@ impl EmbeddedDatabase {
                     }
                 }
                 ast::SelectItem::QualifiedWildcard(name, _) => {
-                    let label = name.0.last().map(crate::sql::Planner::normalize_ident).unwrap_or_default();
+                    let label = name
+                        .0
+                        .last()
+                        .map(crate::sql::Planner::normalize_ident)
+                        .unwrap_or_default();
                     let range = if label == target_label {
                         0..n_target
                     } else if !source_label.is_empty() && label == source_label {
@@ -970,7 +997,8 @@ impl EmbeddedDatabase {
                     let _ = ast::visit_expressions_mut(&mut expr, |e: &mut Expr| {
                         if let Expr::Function(function) = e {
                             let name = function.name.0.last().map(|i| i.value.to_ascii_lowercase());
-                            let no_args = matches!(&function.args, ast::FunctionArguments::List(list) if list.args.is_empty());
+                            let no_args =
+                                matches!(&function.args, ast::FunctionArguments::List(list) if list.args.is_empty());
                             if name.as_deref() == Some("merge_action") && no_args {
                                 *e = Expr::Identifier(ast::Ident::with_quote('"', ACTION_COLUMN));
                                 calls_action = true;
@@ -1094,7 +1122,12 @@ impl EmbeddedDatabase {
         let key_families: Vec<Option<KeyFamily>> = m
             .equi
             .iter()
-            .map(|(index, _)| m.combined.columns.get(*index).and_then(|c| column_key_family(&c.data_type)))
+            .map(|(index, _)| {
+                m.combined
+                    .columns
+                    .get(*index)
+                    .and_then(|c| column_key_family(&c.data_type))
+            })
             .collect();
         let index: Option<HashMap<Vec<Value>, Vec<usize>>> = if m.equi.is_empty() {
             None
@@ -1191,9 +1224,7 @@ impl EmbeddedDatabase {
                         sqlstate: "21000".to_string(),
                         message: "MERGE command cannot affect row a second time".to_string(),
                         detail: None,
-                        hint: Some(
-                            "Ensure that not more than one source row matches any one target row.".to_string(),
-                        ),
+                        hint: Some("Ensure that not more than one source row matches any one target row.".to_string()),
                     });
                 }
                 if let Some(applied) =
@@ -1333,6 +1364,21 @@ impl EmbeddedDatabase {
                         Some(expr) => LogicalExpr::Literal(evaluator.evaluate(expr, row)?),
                         None => self.merge_column_default(m, column)?,
                     };
+                    // The UPDATE this becomes does not look for a NULL in a
+                    // NOT NULL column (as for any UPDATE); MERGE does, as an
+                    // INSERT does.
+                    if matches!(&value, LogicalExpr::Literal(Value::Null))
+                        && m.target_schema.get_column(column).is_some_and(|c| !c.nullable)
+                    {
+                        return Err(Error::sql_state(
+                            "23502",
+                            format!(
+                                "null value in column \"{column}\" of relation \"{}\" {}",
+                                m.target,
+                                crate::error::NOT_NULL_VIOLATION_MARKER
+                            ),
+                        ));
+                    }
                     assignments.push((column.clone(), value));
                 }
                 (
@@ -1365,10 +1411,7 @@ impl EmbeddedDatabase {
         if affected == 0 {
             return Ok(None);
         }
-        Ok(Some(Applied {
-            row: rows.pop(),
-            label,
-        }))
+        Ok(Some(Applied { row: rows.pop(), label }))
     }
 
     /// Run the INSERT of a `WHEN NOT MATCHED` clause for one source row.
@@ -1401,7 +1444,9 @@ impl EmbeddedDatabase {
                 (columns.clone(), out)
             }
             Action::Update(_) | Action::Delete => {
-                return Err(Error::internal("MERGE: only INSERT is an action for an unmatched source row"))
+                return Err(Error::internal(
+                    "MERGE: only INSERT is an action for an unmatched source row",
+                ))
             }
         };
         let plan = LogicalPlan::Insert {
@@ -1461,9 +1506,15 @@ mod tests {
 
     #[test]
     fn merge_into_is_told_from_merge_branch() {
-        assert!(is_merge_into("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"));
-        assert!(is_merge_into("  -- c\n merge into t using s on true when matched then delete"));
-        assert!(is_merge_into("WITH s AS (SELECT 1 AS id) MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"));
+        assert!(is_merge_into(
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"
+        ));
+        assert!(is_merge_into(
+            "  -- c\n merge into t using s on true when matched then delete"
+        ));
+        assert!(is_merge_into(
+            "WITH s AS (SELECT 1 AS id) MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"
+        ));
         assert!(!is_merge_into("MERGE BRANCH dev INTO main"));
         assert!(!is_merge_into("MERGE DATABASE BRANCH dev INTO main"));
         assert!(!is_merge_into("MERGE BRANCH dev ABORT"));
@@ -1506,7 +1557,8 @@ mod tests {
 
     #[test]
     fn a_leading_with_is_kept_for_the_source() {
-        let m = parse("WITH s AS (SELECT 1 AS id) MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE").unwrap();
+        let m =
+            parse("WITH s AS (SELECT 1 AS id) MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE").unwrap();
         assert_eq!(m.with_prefix, "WITH s AS (SELECT 1 AS id)");
         assert_eq!(m.source_sql, "s");
     }

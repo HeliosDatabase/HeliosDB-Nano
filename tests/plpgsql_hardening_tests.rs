@@ -262,14 +262,15 @@ mod plpgsql_hardening_tests {
     #[test]
     fn test_function_in_select_scalar() {
         // A `LANGUAGE sql` function IS callable from a SELECT now. Both halves of
-        // the rule are asserted unconditionally: the `$` sigil is MANDATORY, so the
+        // the rule are asserted unconditionally: in a `LANGUAGE sql` body the `$`
+        // sigil is mandatory (PL/pgSQL bodies resolve bare names since 5.0), so the
         // bare-`x` body fails as a column reference, and the `$1` body computes.
         let db = new_db();
         db.execute("CREATE FUNCTION plp_double_bare(x INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT x * 2'")
             .expect("CREATE FUNCTION must be accepted");
         let err = db
             .query("SELECT plp_double_bare(5)", &[])
-            .expect_err("a bare parameter name must not resolve — the `$` sigil is mandatory")
+            .expect_err("a bare parameter name must not resolve in a LANGUAGE sql body")
             .to_string();
         assert!(
             !err.contains("Unknown scalar function"),
@@ -500,8 +501,9 @@ mod plpgsql_hardening_tests {
         // interpolation (`ProceduralExecutor::evaluate_return_value`). It used to be
         // handed to the evaluator as a string literal of its own SOURCE TEXT, because
         // `ProceduralParser::parse_expression` never built an expression tree — so a
-        // callable `RETURN x * 10` would have returned the string "x * 10". Both the
-        // sigil rule and the computed result are asserted unconditionally.
+        // callable `RETURN x * 10` would have returned the string "x * 10". Both
+        // spellings of the parameter compute (5.0: a PL/pgSQL body resolves the
+        // bare name; this test pinned its refusal before).
         let db = new_db();
         db.execute(
             "CREATE FUNCTION plp_ret_bare(x INTEGER) RETURNS INTEGER LANGUAGE plpgsql AS $$\
@@ -511,13 +513,13 @@ mod plpgsql_hardening_tests {
             $$",
         )
         .expect("CREATE FUNCTION must be accepted");
-        let err = db
+        let rows = db
             .query("SELECT plp_ret_bare(5)", &[])
-            .expect_err("a bare parameter name in RETURN must not resolve")
-            .to_string();
+            .expect("a bare parameter name in RETURN resolves");
+        let value = rows[0].get(0).unwrap();
         assert!(
-            !err.contains("Unknown scalar function"),
-            "the function RESOLVED; the failure must come from its RETURN expression: {err}"
+            matches!(value, Value::Int2(50) | Value::Int4(50) | Value::Int8(50)),
+            "expected 50, got {value:?}"
         );
 
         db.execute(

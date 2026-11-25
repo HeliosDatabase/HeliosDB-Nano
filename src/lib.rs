@@ -29182,6 +29182,12 @@ impl EmbeddedDatabase {
         params: &[Value],
         plan_override: Option<&PinnedPlan>,
     ) -> Result<Vec<Tuple>> {
+        // A MERGE with RETURNING answers rows, but it is a write: it runs as one.
+        if merge_into::is_merge_into(sql) {
+            return self
+                .execute_params_returning_for_session_expecting(session_id, sql, params, None)
+                .map(|(_, rows)| rows);
+        }
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
@@ -29577,6 +29583,12 @@ impl EmbeddedDatabase {
         params: &[Value],
         plan_override: Option<&PinnedPlan>,
     ) -> Result<Vec<Tuple>> {
+        // A MERGE with RETURNING answers rows, but it is a write: it runs as one.
+        if merge_into::is_merge_into(sql) {
+            return self
+                .execute_params_returning_expecting(sql, params, None)
+                .map(|(_, rows)| rows);
+        }
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active

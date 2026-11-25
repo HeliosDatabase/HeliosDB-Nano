@@ -78,8 +78,8 @@ statement about the two wire protocols only.
 
 A registered routine is invisible to every catalog client. `pg_proc` is empty for
 the same reason — see [`pg_catalog`](#pairs-with-pg_catalog) below. The function
-itself *is* callable (`SELECT f(x)` in scalar position, with `$`-sigil
-parameters); only its introspection is missing. See the `heliosdb-nano-schema`
+itself *is* callable (`SELECT f(x)` in scalar position); only its introspection
+is missing. See the `heliosdb-nano-schema`
 skill (Recipe 6) for the exact boundaries.
 
 ### Views and views-on-views
