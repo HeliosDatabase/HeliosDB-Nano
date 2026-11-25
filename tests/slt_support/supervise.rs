@@ -30,6 +30,9 @@ pub struct WorkerSpec {
     pub timeout_ms: u64,
     pub progress: PathBuf,
     pub out: PathBuf,
+    /// The worker writes the temporary store directories of its database here, one per
+    /// line, so that the parent removes them when the worker dies with them open.
+    pub store_dirs: PathBuf,
     /// Self-test only: make the worker die (`abort`) or stall (`hang`) at this line.
     pub fault: Option<(usize, String)>,
 }
@@ -73,6 +76,11 @@ fn worker(spec_path: &str) -> Result<(), String> {
     }
     let mut progress = std::fs::File::create(&spec.progress).map_err(|e| e.to_string())?;
     let mut engine = interface.open()?;
+    let dirs: Vec<String> = open_store_dirs()
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect();
+    std::fs::write(&spec.store_dirs, dirs.join("\n")).map_err(|e| e.to_string())?;
     let fault = spec.fault.clone();
     let mut on_record = |at: usize| {
         started.store(base.elapsed().as_millis() as u64, Ordering::SeqCst);
@@ -101,6 +109,18 @@ fn worker(spec_path: &str) -> Result<(), String> {
     let body = serde_json::to_string(&outcome).map_err(|e| e.to_string())?;
     std::fs::write(&spec.out, body).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// A temporary directory only its owner can enter, removed when the guard is dropped
+/// (also when a test panics).
+pub fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap_or_else(|e| panic!("temporary directory: {e}"))
 }
 
 /// Limits of one supervised file.
@@ -150,14 +170,16 @@ pub fn run_file(
         timeout_ms: limits.timeout.as_millis() as u64,
         progress: scratch.join(format!("{tag}.progress")),
         out: scratch.join(format!("{tag}.out.json")),
+        store_dirs: scratch.join(format!("{tag}.stores")),
         fault,
     };
     let stderr_path = scratch.join(format!("{tag}.stderr"));
-    let mut last_kind = "crashed".to_string();
+    let mut last_kind: String;
     loop {
         let _ = std::fs::remove_file(&spec.out);
         let _ = std::fs::remove_file(&spec.progress);
         let attempt = attempt(&spec, &spec_path, &stderr_path, limits.file_timeout);
+        remove_store_dirs(&spec.store_dirs);
         let detail = match attempt {
             Ok(outcome) => {
                 cleanup(&[&spec_path, &spec.progress, &spec.out, &stderr_path]);
@@ -212,6 +234,42 @@ pub fn run_file(
         detail: "file given up: too many records timed out or crashed, or the worker died outside a record".to_string(),
     });
     (outcome, incidents)
+}
+
+/// The `heliosdb-nano-*` temporary store directories this process has a file open in
+/// (Linux; empty elsewhere). RocksDB keeps its LOCK file open while a store is open.
+pub fn open_store_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let store = target.ancestors().find(|d| {
+            d.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("heliosdb-nano-"))
+        });
+        if let Some(dir) = store {
+            if !out.iter().any(|d: &PathBuf| d == dir) {
+                out.push(dir.to_path_buf());
+            }
+        }
+    }
+    out
+}
+
+/// Remove the store directories a worker listed: a worker that was killed, timed out or
+/// aborted could not remove them itself.
+pub fn remove_store_dirs(list: &Path) {
+    if let Ok(text) = std::fs::read_to_string(list) {
+        for dir in text.lines().filter(|l| l.contains("heliosdb-nano-")) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    let _ = std::fs::remove_file(list);
 }
 
 fn cleanup(paths: &[&PathBuf]) {

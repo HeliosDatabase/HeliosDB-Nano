@@ -85,6 +85,18 @@ pub struct ChildSpec {
     pub role: Role,
 }
 
+/// A temporary directory only its owner can enter, removed when the guard is dropped
+/// (also when a test panics).
+pub fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap_or_else(|e| panic!("temporary directory: {e}"))
+}
+
 /// End this process the way a crash does: SIGKILL, no destructor, no flush.
 fn die() -> ! {
     let _ = std::process::Command::new("kill")

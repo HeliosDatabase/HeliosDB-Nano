@@ -1,1 +1,11 @@
-{}
+{
+  "embedded": {
+    "basics": 425
+  },
+  "mysqlwire": {
+    "basics": 427
+  },
+  "pgwire": {
+    "basics": 426
+  }
+}

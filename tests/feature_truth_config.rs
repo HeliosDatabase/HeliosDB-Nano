@@ -35,7 +35,10 @@ use std::path::Path;
 
 /// Keys whose value is a table of the user's own names, or a value written as a table:
 /// the walk stops there and takes the key itself.
-const LEAVES: &[&str] = &[];
+const LEAVES: &[&str] = &[
+    // An enum written as a table (`{ Environment = "VAR" }`, `{ File = "…" }`, `{ Kms = … }`).
+    "encryption.key_source",
+];
 
 fn walk(prefix: &str, value: &serde_json::Value, out: &mut BTreeSet<String>) {
     match value {
@@ -151,6 +154,7 @@ fn the_key_walk_and_the_matchers_work() {
         "encryption.rotation_interval_days",
         "materialized_views.auto_refresh_default",
         "profile",
+        "encryption.key_source",
     ] {
         assert!(keys.contains(must), "{must} not found among {} keys", keys.len());
     }

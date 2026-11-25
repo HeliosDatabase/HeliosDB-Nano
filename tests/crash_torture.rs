@@ -58,7 +58,7 @@ fn the_workload_is_a_function_of_the_seed_and_keeps_the_sum() {
 }
 
 fn run_seeds(seeds: &[u64], plan: &Plan) -> Vec<IterationReport> {
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = harness::private_tempdir();
     let next = AtomicU64::new(0);
     let out = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -200,7 +200,7 @@ fn the_long_run_when_asked() {
         "CRASH_TORTURE_OUT_DIR",
         concat!(env!("CARGO_MANIFEST_DIR"), "/docs/correctness"),
     ));
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = harness::private_tempdir();
     let started = Instant::now();
     let next = AtomicU64::new(0);
     let report = Mutex::new(RunReport {

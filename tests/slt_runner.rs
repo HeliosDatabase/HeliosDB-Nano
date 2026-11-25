@@ -516,7 +516,7 @@ SELECT count(*) FROM t
 
 #[test]
 fn a_record_that_kills_the_worker_costs_one_record() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = supervise::private_tempdir();
     let file = dir.path().join("six.test");
     std::fs::write(&file, SIX).unwrap();
     // Line 7 is the second INSERT: the worker dies there, is started again without it,
@@ -547,7 +547,7 @@ fn a_record_that_kills_the_worker_costs_one_record() {
 
 #[test]
 fn a_record_that_never_answers_times_out_and_the_file_goes_on() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = supervise::private_tempdir();
     let file = dir.path().join("six.test");
     std::fs::write(&file, SIX).unwrap();
     let (out, incidents) = run_file(
@@ -575,7 +575,7 @@ fn a_record_that_never_answers_times_out_and_the_file_goes_on() {
 
 #[test]
 fn a_clean_file_needs_one_worker_and_reports_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = supervise::private_tempdir();
     let file = dir.path().join("six.test");
     std::fs::write(&file, SIX).unwrap();
     let (out, incidents) = run_file(&file, "six.test", Interface::Embedded, &limits(5_000), dir.path(), None);
@@ -593,6 +593,26 @@ fn a_clean_file_needs_one_worker_and_reports_nothing() {
     );
     assert_eq!(out.counts.failed, 1);
     assert!(out.classes.contains_key("script the runner cannot read"));
+}
+
+/// A worker that dies cannot remove the temporary store of its in-memory database; the
+/// parent removes the directories the worker listed.
+#[test]
+fn the_store_directory_of_a_dead_worker_is_removed() {
+    if cfg!(target_os = "linux") {
+        let db = heliosdb_nano::EmbeddedDatabase::new_in_memory().unwrap();
+        let found = supervise::open_store_dirs();
+        assert!(!found.is_empty(), "the open store is not found through /proc/self/fd");
+        drop(db);
+    }
+    let scratch = supervise::private_tempdir();
+    let store = scratch.path().join("heliosdb-nano-left-behind");
+    std::fs::create_dir_all(store.join("sub")).unwrap();
+    std::fs::write(store.join("sub/LOCK"), b"").unwrap();
+    let list = scratch.path().join("w.stores");
+    std::fs::write(&list, store.to_string_lossy().as_bytes()).unwrap();
+    supervise::remove_store_dirs(&list);
+    assert!(!store.exists() && !list.exists());
 }
 
 // ---------------------------------------------------------------------------
@@ -672,7 +692,7 @@ fn fixture_run(interface: Interface) {
     let root = fixture_root();
     let files = test_files(&root);
     assert!(files.len() >= 5, "the fixture corpus is missing");
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = supervise::private_tempdir();
     let limits = Limits {
         timeout: Duration::from_secs(30),
         file_timeout: Duration::from_secs(300),
@@ -807,7 +827,7 @@ fn the_public_corpus() {
         files.truncate(n);
     }
     let partial = files.len() != all;
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = supervise::private_tempdir();
     let started = std::time::Instant::now();
     let (outcomes, incidents) = run_corpus(&files, interface, &limits, jobs, scratch.path());
     let mut corpus = env_or("SLT_CORPUS_NAME", "SQL Logic Test corpus");

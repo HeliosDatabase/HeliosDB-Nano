@@ -49,7 +49,13 @@ SELECT 'prelude-done';
 
 /// Run `input` through the shell on an in-memory database; (stdout and stderr, finished).
 fn shell(input: &str) -> (String, bool) {
-    let directory = tempfile::tempdir().expect("dir");
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let directory = builder.tempdir().expect("dir");
     // The output goes to files: a pipe nobody reads would stall a talkative command.
     let out_path = directory.path().join("stdout.txt");
     let err_path = directory.path().join("stderr.txt");
