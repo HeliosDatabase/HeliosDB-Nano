@@ -1071,6 +1071,41 @@ fn parse_range_end(inner: &str, key: &PartitionKey, key_types: &[DataType]) -> R
     Ok(out)
 }
 
+/// True when `tail`, the text after a bound, is nothing but what a `CREATE
+/// TABLE` may still say there: an access method (`USING m`), storage
+/// parameters (`WITH (…)`) and a tablespace (`TABLESPACE t`). They are
+/// accepted and have no effect, as on any other table.
+fn only_table_options(tail: &str) -> bool {
+    fn skip_word(text: &str) -> Option<&str> {
+        let text = text.trim_start();
+        let end = text.find(char::is_whitespace).unwrap_or(text.len());
+        if end == 0 {
+            return None;
+        }
+        text.get(end..)
+    }
+    let mut rest = tail.trim();
+    if let Some(after) = strip_keyword(rest, "USING") {
+        match skip_word(after) {
+            Some(after) => rest = after.trim(),
+            None => return false,
+        }
+    }
+    if let Some(after) = strip_keyword(rest, "WITH") {
+        match take_parenthesized(after) {
+            Some((_, after)) => rest = after.trim(),
+            None => return false,
+        }
+    }
+    if let Some(after) = strip_keyword(rest, "TABLESPACE") {
+        match skip_word(after) {
+            Some(after) => rest = after.trim(),
+            None => return false,
+        }
+    }
+    rest.is_empty()
+}
+
 /// Parse and type the bound text of a partition (`FOR VALUES …` or `DEFAULT`)
 /// against its parent's key. Checks what depends on the bound alone: its kind
 /// matches the strategy, an IN list is not empty, MODULUS and REMAINDER are
@@ -1101,7 +1136,7 @@ pub fn parse_bound(text: &str, key: &PartitionKey, key_types: &[DataType]) -> Re
             strip_keyword(after, "TO").ok_or_else(|| Error::sql_parse("a range bound is FROM (…) TO (…)"))?;
         let (to_inner, tail) =
             take_parenthesized(after_to).ok_or_else(|| Error::sql_parse("TO needs a parenthesized value list"))?;
-        if !tail.trim().is_empty() {
+        if !only_table_options(tail) {
             return Err(Error::sql_parse(format!(
                 "unexpected text after the partition bound: {}",
                 tail.trim()
@@ -1122,7 +1157,7 @@ pub fn parse_bound(text: &str, key: &PartitionKey, key_types: &[DataType]) -> Re
         }
         let (inner, tail) =
             take_parenthesized(after_in).ok_or_else(|| Error::sql_parse("IN needs a parenthesized value list"))?;
-        if !tail.trim().is_empty() {
+        if !only_table_options(tail) {
             return Err(Error::sql_parse(format!(
                 "unexpected text after the partition bound: {}",
                 tail.trim()
@@ -1152,7 +1187,7 @@ pub fn parse_bound(text: &str, key: &PartitionKey, key_types: &[DataType]) -> Re
         }
         let (inner, tail) =
             take_parenthesized(after_with).ok_or_else(|| Error::sql_parse("WITH needs (MODULUS m, REMAINDER r)"))?;
-        if !tail.trim().is_empty() {
+        if !only_table_options(tail) {
             return Err(Error::sql_parse(format!(
                 "unexpected text after the partition bound: {}",
                 tail.trim()

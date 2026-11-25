@@ -251,3 +251,58 @@ fn attach_then_drop_parent_cascades_and_detach_keeps_the_table() {
     assert_eq!(count(&db, "a"), 2, "a detached table went with the parent");
     assert_eq!(count(&db, "m_1"), 1);
 }
+
+#[test]
+fn a_table_that_is_itself_partitioned_can_be_attached() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE top (id INT NOT NULL, region TEXT NOT NULL, v INT) PARTITION BY LIST (region)")
+        .unwrap();
+    db.execute("CREATE TABLE eu (id INT NOT NULL, region TEXT NOT NULL, v INT) PARTITION BY RANGE (id)")
+        .unwrap();
+    db.execute("CREATE TABLE eu_lo PARTITION OF eu FOR VALUES FROM (0) TO (100)")
+        .unwrap();
+    db.execute("CREATE TABLE eu_hi PARTITION OF eu FOR VALUES FROM (100) TO (200)")
+        .unwrap();
+    db.execute("INSERT INTO eu VALUES (1, 'eu', 1), (150, 'eu', 2), (2, 'us', 3)")
+        .unwrap();
+
+    // a row in one of its partitions is outside the bound: nothing is attached
+    let err = db
+        .execute("ALTER TABLE top ATTACH PARTITION eu FOR VALUES IN ('eu')")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("would be violated by some row"), "{err}");
+    assert_eq!(count(&db, "top"), 0);
+    db.execute("DELETE FROM eu WHERE region = 'us'").unwrap();
+    db.execute("ALTER TABLE top ATTACH PARTITION eu FOR VALUES IN ('eu')")
+        .unwrap();
+
+    // reads and routing go through both levels
+    assert_eq!(count(&db, "top"), 2);
+    db.execute("INSERT INTO top VALUES (160, 'eu', 4)").unwrap();
+    assert_eq!(count(&db, "eu_hi"), 2);
+    let rows = db
+        .query("SELECT v FROM top WHERE region = 'eu' AND id = 160", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(db.execute("INSERT INTO top VALUES (3, 'us', 5)").is_err());
+
+    // a write below the attached table is checked against every level above it
+    for sql in [
+        "INSERT INTO eu_hi VALUES (170, 'us', 5)",
+        "INSERT INTO eu VALUES (20, 'us', 5)",
+        "INSERT INTO eu_hi VALUES (20, 'eu', 5)",
+    ] {
+        let err = db.execute(sql).expect_err(sql).to_string();
+        assert!(err.contains("violates partition constraint"), "{sql}: {err}");
+    }
+    db.execute("INSERT INTO eu_hi VALUES (170, 'eu', 5)").unwrap();
+    assert_eq!(count(&db, "top"), 4);
+
+    // a table cannot become a partition of one of its own partitions
+    let err = db
+        .execute("ALTER TABLE eu ATTACH PARTITION top FOR VALUES FROM (500) TO (600)")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("partition of itself"), "{err}");
+}

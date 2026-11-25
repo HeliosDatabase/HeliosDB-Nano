@@ -90,14 +90,14 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   non-default operator class semantics in the partition key (an operator class
   name after a key column is accepted and ignored); foreign keys declared
   on a partitioned table or referencing one; triggers on a partitioned table
-  (create them on the partitions); attaching a table that is itself
-  partitioned; creating or changing partitions on a branch; writing through a
+  (create them on the partitions); creating or changing partitions on a branch; writing through a
   partitioned table that has a row-level security policy for that command.
 - **`ONLY`** is read in a query: `SELECT … FROM ONLY t` and `… JOIN ONLY t`
   read the named table and not its partitions, so a partitioned table gives no
   rows (or the rows it still holds itself, see the last section). `TRUNCATE
   ONLY` of a partitioned table is refused (42809), as in PostgreSQL. `UPDATE
-  ONLY`, `DELETE FROM ONLY`, `ONLY (t)` and `ONLY t *` are syntax errors.
+  ONLY`, `DELETE FROM ONLY`, `ONLY (t)` and `ONLY t *` are not supported and
+  fail with an error.
 - **Row-level security** policies of a partitioned table are applied to reads
   of it *and* to reads of its partitions by name.
 - **Column changes and indexes** on a partitioned table are applied partition

@@ -113,6 +113,49 @@ fn unique_index_key(options: &[IndexOption], column_name: &str) -> Option<Vec<St
         .or_else(|| Some(vec![column_name.to_string()]))
 }
 
+fn same_columns(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| y.eq_ignore_ascii_case(x)))
+}
+
+/// The keys a table enforces, as `(columns, is the primary key)`. A key is
+/// recorded with the table's constraints, or only on its columns (a key added
+/// by `ALTER TABLE … ADD PRIMARY KEY` is): both are read.
+fn table_keys(schema: &Schema, constraints: &sql::TableConstraints) -> Vec<(Vec<String>, bool)> {
+    let mut keys: Vec<(Vec<String>, bool)> = Vec::new();
+    match constraints.unique_constraints.iter().find(|u| u.is_primary_key) {
+        Some(primary) => keys.push((primary.columns.clone(), true)),
+        None => {
+            let flagged: Vec<String> = schema
+                .columns
+                .iter()
+                .filter(|c| c.primary_key)
+                .map(|c| c.name.clone())
+                .collect();
+            if !flagged.is_empty() {
+                keys.push((flagged, true));
+            }
+        }
+    }
+    let others = constraints
+        .unique_constraints
+        .iter()
+        .filter(|u| !u.is_primary_key)
+        .map(|u| u.columns.clone())
+        .chain(
+            schema
+                .columns
+                .iter()
+                .filter(|c| c.unique && !c.primary_key)
+                .map(|c| vec![c.name.clone()]),
+        );
+    for columns in others {
+        if !keys.iter().any(|(known, _)| same_columns(known, &columns)) {
+            keys.push((columns, false));
+        }
+    }
+    keys
+}
+
 fn plan_table_name(plan: &LogicalPlan) -> Option<String> {
     let value = serde_json::to_value(plan).ok()?;
     let (_, body) = value.as_object()?.iter().next()?;
@@ -434,18 +477,22 @@ impl EmbeddedDatabase {
             // The partition takes the parent's keys, defaults and checks.
             let parent_schema = meta.get_table_schema(&parent)?;
             let parent_constraints = meta.load_table_constraints(&parent)?;
-            let single_pk = |column: &str| {
-                parent_constraints
-                    .unique_constraints
-                    .iter()
-                    .any(|u| u.is_primary_key && u.columns.len() == 1 && u.columns.iter().any(|c| c == column))
+            let parent_keys = table_keys(&parent_schema, &parent_constraints);
+            let in_key = |column: &str, primary: bool, single: bool| {
+                parent_keys.iter().any(|(columns, is_primary)| {
+                    *is_primary == primary
+                        && (!single || columns.len() == 1)
+                        && columns.iter().any(|c| c.eq_ignore_ascii_case(column))
+                })
             };
             for column in new_columns.iter_mut() {
                 let Some(source) = parent_schema.columns.iter().find(|c| c.name == column.name) else {
                     continue;
                 };
-                column.primary_key = source.primary_key && single_pk(&source.name);
-                column.unique = source.unique && !column.primary_key;
+                // As a CREATE TABLE that declares the same keys marks them:
+                // every primary key column, and a column that is a key alone.
+                column.primary_key = in_key(&column.name, true, false);
+                column.unique = !column.primary_key && in_key(&column.name, false, true);
                 if column.default.is_none() {
                     if let Some(json) = &source.default_expr {
                         column.default = Some(serde_json::from_str::<LogicalExpr>(json).map_err(|e| {
@@ -458,30 +505,26 @@ impl EmbeddedDatabase {
                     }
                 }
             }
-            for unique in &parent_constraints.unique_constraints {
-                let covered_by_column = unique.columns.len() == 1
-                    && new_columns.iter().any(|c| {
-                        unique.columns.iter().any(|u| *u == c.name)
-                            && if unique.is_primary_key { c.primary_key } else { c.unique }
-                    });
-                if covered_by_column {
+            for (columns, primary) in &parent_keys {
+                if columns.len() == 1 {
+                    // Declared on the column above.
                     continue;
                 }
                 let constraint_name = format!(
                     "{}_{}_{}",
                     display_name(name),
-                    unique.columns.join("_"),
-                    if unique.is_primary_key { "pkey" } else { "key" }
+                    columns.join("_"),
+                    if *primary { "pkey" } else { "key" }
                 );
-                new_constraints.push(if unique.is_primary_key {
+                new_constraints.push(if *primary {
                     TableConstraint::PrimaryKey {
                         name: Some(constraint_name),
-                        columns: unique.columns.clone(),
+                        columns: columns.clone(),
                     }
                 } else {
                     TableConstraint::Unique {
                         name: Some(constraint_name),
-                        columns: unique.columns.clone(),
+                        columns: columns.clone(),
                     }
                 });
             }
@@ -540,10 +583,17 @@ impl EmbeddedDatabase {
                 }
                 key_columns.push(column.name.clone());
             }
+            // The columns marked as the primary key are one key together.
+            let primary: Vec<String> = new_columns
+                .iter()
+                .filter(|c| c.primary_key)
+                .map(|c| c.name.clone())
+                .collect();
+            if !primary.is_empty() {
+                Self::partition_refuse_unique_without_key(&key_columns, &primary, "PRIMARY KEY")?;
+            }
             for column in &new_columns {
-                if column.primary_key {
-                    Self::partition_refuse_unique_without_key(&key_columns, &[column.name.clone()], "PRIMARY KEY")?;
-                } else if column.unique {
+                if column.unique && !column.primary_key {
                     Self::partition_refuse_unique_without_key(&key_columns, &[column.name.clone()], "UNIQUE")?;
                 }
             }
@@ -628,12 +678,20 @@ impl EmbeddedDatabase {
                 display_name(child)
             )));
         }
-        if child == parent || catalog::partitioned_table(&self.storage, child)?.is_some() {
-            return Err(partition::unsupported(format!(
-                "attaching \"{}\", which is itself partitioned. Create it as a partition instead: CREATE TABLE … \
-                 PARTITION OF … PARTITION BY …",
-                display_name(child)
-            )));
+        // A table cannot become a partition of itself, at any distance.
+        let mut above = parent.to_string();
+        for _ in 0..64 {
+            if above == child {
+                return Err(partition::wrong_object(format!(
+                    "\"{}\" cannot become a partition of \"{}\": that would make it a partition of itself",
+                    display_name(child),
+                    display_name(parent)
+                )));
+            }
+            match catalog::parent_of(&self.storage, &above)? {
+                Some(next) => above = next,
+                None => break,
+            }
         }
         let parent_schema = meta.get_table_schema(parent)?;
         let child_schema = meta.get_table_schema(child)?;
@@ -658,17 +716,14 @@ impl EmbeddedDatabase {
             )));
         }
         let parent_constraints = meta.load_table_constraints(parent)?;
-        for unique in &parent_constraints.unique_constraints {
-            let has_same = constraints
-                .unique_constraints
-                .iter()
-                .any(|u| u.columns == unique.columns);
-            if !has_same {
+        let child_keys = table_keys(&child_schema, &constraints);
+        for (columns, primary) in table_keys(&parent_schema, &parent_constraints) {
+            if !child_keys.iter().any(|(known, _)| same_columns(known, &columns)) {
                 return Err(partition::unsupported(format!(
                     "attaching \"{}\": it needs a {} constraint on ({}) like the one of \"{}\"",
                     display_name(child),
-                    if unique.is_primary_key { "PRIMARY KEY" } else { "UNIQUE" },
-                    unique.columns.join(", "),
+                    if primary { "PRIMARY KEY" } else { "UNIQUE" },
+                    columns.join(", "),
                     display_name(parent)
                 )));
             }
@@ -679,22 +734,25 @@ impl EmbeddedDatabase {
             &bound,
             table.partitions.iter().map(|p| (display_name(&p.name), &p.bound)),
         )?;
-        // The rows the table already holds must fit the bound.
-        let (rows, schema) = self.partition_table_rows(child, None)?;
+        // The rows the table already holds (in its partitions, when it is
+        // itself partitioned) must fit the bound.
         let others: Vec<&PartitionBound> = table.partitions.iter().map(|p| &p.bound).collect();
-        for row in &rows {
-            let key = Self::partition_key_of_row(&table, &schema, row)?;
-            let fits = if bound.is_default() {
-                !others.iter().any(|b| b.contains(&key))
-            } else {
-                bound.contains(&key)
-            };
-            if !fits {
-                return Err(Error::constraint_violation(format!(
-                    "partition constraint of relation \"{}\" {}",
-                    display_name(child),
-                    partition::PARTITION_CONSTRAINT_VIOLATED_BY_ROW
-                )));
+        for holder in self.partition_row_holders(child)? {
+            let (rows, schema) = self.partition_table_rows(&holder, None)?;
+            for row in &rows {
+                let key = Self::partition_key_of_row(&table, &schema, row)?;
+                let fits = if bound.is_default() {
+                    !others.iter().any(|b| b.contains(&key))
+                } else {
+                    bound.contains(&key)
+                };
+                if !fits {
+                    return Err(Error::constraint_violation(format!(
+                        "partition constraint of relation \"{}\" {}",
+                        display_name(child),
+                        partition::PARTITION_CONSTRAINT_VIOLATED_BY_ROW
+                    )));
+                }
             }
         }
         self.partition_default_has_no_row_for(&table, &bound)?;
@@ -705,15 +763,52 @@ impl EmbeddedDatabase {
         let key_columns = catalog::ancestor_key_columns(&self.storage, parent, &table.key)?;
         constraints
             .check_constraints
-            .retain(|c| !partition::is_internal_constraint(&c.name));
+            .retain(|c| c.name != BOUND_CONSTRAINT_NAME);
         constraints.add_check(sql::CheckConstraint::new(
             BOUND_CONSTRAINT_NAME.to_string(),
             child.to_string(),
             serde_json::to_string(&partition::bound_check_expr(child, &key_columns)).unwrap_or_default(),
         ));
+        // The partitions below the attached table, at every level: their bound
+        // constraints now also have to see the key columns of the tables above it.
+        let mut below: Vec<(String, sql::TableConstraints)> = Vec::new();
+        let mut frontier = vec![child.to_string()];
+        while let Some(name) = frontier.pop() {
+            let Some(level) = catalog::partitioned_table(&self.storage, &name)? else {
+                continue;
+            };
+            let mut columns = catalog::ancestor_key_columns(&self.storage, &name, &level.key)?;
+            for column in &key_columns {
+                if !columns.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+                    columns.push(column.clone());
+                }
+            }
+            for partition in &level.partitions {
+                let mut theirs = meta.load_table_constraints(&partition.name)?;
+                theirs.check_constraints.retain(|c| c.name != BOUND_CONSTRAINT_NAME);
+                theirs.add_check(sql::CheckConstraint::new(
+                    BOUND_CONSTRAINT_NAME.to_string(),
+                    partition.name.clone(),
+                    serde_json::to_string(&partition::bound_check_expr(&partition.name, &columns)).unwrap_or_default(),
+                ));
+                below.push((partition.name.clone(), theirs));
+                frontier.push(partition.name.clone());
+            }
+        }
         let mut ddl = storage::DdlBatch::new(&self.storage);
+        // Every table whose records this statement writes, locked together: a
+        // constraint record is only written under its table's lock.
+        let scope = self.storage.table_locks().statement_scope();
+        ddl.hold_until_published(scope);
+        let mut written: Vec<&str> = vec![parent, child];
+        written.extend(below.iter().map(|(name, _)| name.as_str()));
+        let guard = self.storage.main_catalog_write(&written, "ALTER TABLE … ATTACH PARTITION")?;
+        ddl.hold_until_published(guard);
         catalog::stage_partition(parent, child, &bound.to_sql(), &mut ddl)?;
         meta.stage_table_constraints(child, &constraints, &mut ddl)?;
+        for (name, theirs) in &below {
+            meta.stage_table_constraints(name, theirs, &mut ddl)?;
+        }
         ddl.commit()?.wait_replicated();
         self.partition_after_ddl();
         Ok(0)
@@ -844,12 +939,20 @@ impl EmbeddedDatabase {
             key_columns.push(column.name.clone());
         }
         let mut constraints = meta.load_table_constraints(&name)?;
-        for unique in &constraints.unique_constraints {
+        for (columns, primary) in table_keys(&schema, &constraints) {
             Self::partition_refuse_unique_without_key(
                 &key_columns,
-                &unique.columns,
-                if unique.is_primary_key { "PRIMARY KEY" } else { "UNIQUE" },
+                &columns,
+                if primary { "PRIMARY KEY" } else { "UNIQUE" },
             )?;
+        }
+        for (_, definition) in meta.list_index_definitions()? {
+            if definition.table_name != name {
+                continue;
+            }
+            if let Some(columns) = unique_index_key(&definition.options, &definition.column_name) {
+                Self::partition_refuse_unique_without_key(&key_columns, &columns, "UNIQUE")?;
+            }
         }
         if !constraints.foreign_keys.is_empty() {
             return Err(partition::unsupported(format!(

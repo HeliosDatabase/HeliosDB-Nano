@@ -5829,7 +5829,8 @@ impl<'a> Catalog<'a> {
                 .map_err(|e| Error::query_execution(format!("partition-child serialize: {e}")))?;
             put(batch, Self::partition_children_key(&parent), value)?;
             batch.delete(Self::partition_parent_key(old));
-            let pv = bincode::serialize(new)
+            // The moved child's link still names its parent.
+            let pv = bincode::serialize(&parent)
                 .map_err(|e| Error::query_execution(format!("partition-parent serialize: {e}")))?;
             put(batch, Self::partition_parent_key(new), pv)?;
         }

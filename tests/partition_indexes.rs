@@ -29,19 +29,17 @@ fn ints(db: &EmbeddedDatabase, sql: &str) -> Vec<i64> {
         .collect()
 }
 
-/// The names of the indexes `pg_indexes` lists for `table`, sorted.
+/// The names of the indexes defined on `table`, sorted (`pg_indexes` does not
+/// list the unique ones under their own names).
 fn indexes(db: &EmbeddedDatabase, table: &str) -> Vec<String> {
     let mut names: Vec<String> = db
-        .query(
-            &format!("SELECT indexname FROM pg_indexes WHERE tablename = '{table}'"),
-            &[],
-        )
+        .storage
+        .catalog()
+        .list_index_definitions()
         .unwrap()
-        .iter()
-        .map(|r| match &r.values[0] {
-            Value::String(s) => s.clone(),
-            other => panic!("not a name: {other:?}"),
-        })
+        .into_iter()
+        .filter(|(_, definition)| definition.table_name == table)
+        .map(|(name, _)| name)
         .collect();
     names.sort();
     names
@@ -79,10 +77,7 @@ fn an_index_on_the_partitioned_table_is_on_every_partition_and_on_later_ones() {
         .unwrap();
     assert_eq!(indexes(&db, "m_3"), vec!["m_3_m_v".to_string()]);
     db.execute("INSERT INTO m VALUES (21, 'b')").unwrap();
-    assert_eq!(
-        ints(&db, "SELECT id FROM m WHERE v = 'b' ORDER BY id"),
-        vec![2, 11, 21]
-    );
+    assert_eq!(ints(&db, "SELECT id FROM m WHERE v = 'b' ORDER BY id"), vec![2, 11, 21]);
 
     // an attached table gets it too, and keeps it when it is detached
     db.execute("CREATE TABLE loose (id INT NOT NULL, v TEXT)").unwrap();
@@ -110,7 +105,10 @@ fn an_index_on_the_partitioned_table_is_on_every_partition_and_on_later_ones() {
 fn a_unique_index_must_include_the_partition_key_and_each_partition_enforces_it() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     range_table(&db);
-    let err = db.execute("CREATE UNIQUE INDEX m_v_u ON m (v)").unwrap_err().to_string();
+    let err = db
+        .execute("CREATE UNIQUE INDEX m_v_u ON m (v)")
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("partitioning feature not supported") && err.contains("must include all partitioning columns"),
         "{err}"

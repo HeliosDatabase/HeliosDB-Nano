@@ -10,6 +10,7 @@
     clippy::many_single_char_names
 )]
 
+use heliosdb_nano::storage::partition_catalog;
 use heliosdb_nano::{Config, EmbeddedDatabase, Value};
 
 fn text(v: &Value) -> String {
@@ -194,7 +195,18 @@ fn renaming_a_partition_or_a_parent_keeps_it_partitioned() {
     db.execute("ALTER TABLE m_1 RENAME TO m_first").unwrap();
     db.execute("INSERT INTO m VALUES (2)").unwrap();
     assert_eq!(rows(&db, "SELECT count(*) FROM m_first"), vec![vec!["2"]]);
-    assert!(db.execute("INSERT INTO m_first VALUES (50)").is_err());
+    // the partition's own records moved with its name
+    assert_eq!(
+        partition_catalog::parent_of(&db.storage, "m_first").unwrap(),
+        Some("m".to_string())
+    );
+    assert_eq!(partition_catalog::parent_of(&db.storage, "m_1").unwrap(), None);
+    let direct = db.execute("INSERT INTO m_first VALUES (50)");
+    assert!(
+        direct.is_err(),
+        "a renamed partition accepted a row outside its bound; its constraints: {:?}",
+        db.storage.catalog().load_table_constraints("m_first")
+    );
     db.execute("ALTER TABLE m RENAME TO measurements").unwrap();
     db.execute("INSERT INTO measurements VALUES (3)").unwrap();
     assert_eq!(rows(&db, "SELECT count(*) FROM measurements"), vec![vec!["3"]]);
