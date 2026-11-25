@@ -239,7 +239,7 @@ fn the_refusals_of_partitioning_ddl_have_their_sqlstates() {
         "0A000"
     );
     assert_eq!(code("CREATE TABLE u (id INT PRIMARY KEY, d INT) PARTITION BY RANGE (d)"), "0A000");
-    assert_eq!(code("CREATE INDEX m_v ON m (v)"), "0A000");
+    assert_eq!(code("CREATE UNIQUE INDEX m_v ON m (v)"), "0A000");
 }
 
 #[tokio::test]

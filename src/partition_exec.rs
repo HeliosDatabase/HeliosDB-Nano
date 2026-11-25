@@ -1104,15 +1104,25 @@ impl EmbeddedDatabase {
                     _ => self.partition_each_source(&table, plan, None, params, txn).map(Some),
                 }
             }
-            LogicalPlan::CreateIndex { .. } => {
-                if let Some(target) = plan_table_name(plan) {
-                    if catalog::partitioned_table(&self.storage, &target)?.is_some() {
-                        return Err(partition::unsupported(format!(
-                            "CREATE INDEX on partitioned table \"{}\". Create the index on each partition",
-                            display_name(&target)
-                        )));
-                    }
+            LogicalPlan::CreateIndex { table_name, .. } => {
+                // The copy a partition already has of an index of its table.
+                if self.partition_index_copy_exists(plan)? {
+                    return Ok(Some((0, Vec::new())));
                 }
+                if let Some(table) = catalog::partitioned_table(&self.storage, table_name)? {
+                    if self.storage.is_branch_active() {
+                        return Err(partition::unsupported(
+                            "CREATE INDEX on a partitioned table on a branch",
+                        ));
+                    }
+                    // The partitions first; the caller then creates the index
+                    // on the table itself.
+                    self.partition_create_index(&table, plan, params, txn)?;
+                }
+                Ok(None)
+            }
+            LogicalPlan::DropIndex { name, .. } => {
+                self.partition_drop_index(name, params, txn)?;
                 Ok(None)
             }
             LogicalPlan::AlterTableAddForeignKey { .. }
