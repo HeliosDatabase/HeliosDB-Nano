@@ -407,7 +407,7 @@ pub fn execute(storage: &StorageEngine, command: &RlsCommand) -> Result<()> {
             require_table(storage, table)?;
             require_owner(storage, table)?;
             let tables = store::read_tables(storage)?;
-            if !tables.get(table).is_some_and(|t| t.policy(name).is_some()) {
+            if tables.get(table).is_none_or(|t| t.policy(name).is_none()) {
                 return if *if_exists {
                     Ok(())
                 } else {

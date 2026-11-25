@@ -161,19 +161,25 @@ pub(crate) fn moved(storage: &StorageEngine, old: &str, new: &str) -> Result<()>
     Ok(())
 }
 
-/// The owner of `view` when it is read with its owner's rights: `Some(None)`
-/// for the bootstrap superuser, `None` for a view read with the reader's
-/// rights.
-fn owner_rights(storage: &StorageEngine, view: &ViewMetadata) -> Result<Option<Option<String>>> {
+/// Whose rights a view's tables are read with.
+enum Rights {
+    /// The reader's (`security_invoker = true`, the default).
+    Reader,
+    /// The view owner's; `None` is the bootstrap superuser.
+    Owner(Option<String>),
+}
+
+/// Whose rights `view` is read with.
+fn owner_rights(storage: &StorageEngine, view: &ViewMetadata) -> Result<Rights> {
     let Some(bytes) = storage.get(&view_key(&view.view_name))? else {
-        return Ok(None);
+        return Ok(Rights::Reader);
     };
     let record = decode(&view.view_name, &bytes)?;
     // A record of an earlier view of this name.
     if record.created_at != created_at(view) {
-        return Ok(None);
+        return Ok(Rights::Reader);
     }
-    Ok(Some(record.owner))
+    Ok(Rights::Owner(record.owner))
 }
 
 /// The planned body of `view`, marked to be read with the owner's rights when
@@ -181,12 +187,12 @@ fn owner_rights(storage: &StorageEngine, view: &ViewMetadata) -> Result<Option<O
 /// planner expands a view.
 pub fn expanded_body(storage: &StorageEngine, view: &ViewMetadata, body: LogicalPlan) -> Result<LogicalPlan> {
     Ok(match owner_rights(storage, view)? {
-        Some(owner) => LogicalPlan::ViewAsOwner {
+        Rights::Owner(owner) => LogicalPlan::ViewAsOwner {
             input: Box::new(body),
             view: view.view_name.clone(),
             owner,
         },
-        None => body,
+        Rights::Reader => body,
     })
 }
 
@@ -196,7 +202,7 @@ pub(crate) fn any_owner_rights_view(storage: &StorageEngine) -> Result<bool> {
     for (name, _) in storage.meta_blobs_with_prefix(VIEW_PREFIX)? {
         // A record whose view is gone, or was made again without the option,
         // is left for the next `DROP VIEW` of the name to remove.
-        if views.view_exists(&name)? && owner_rights(storage, &views.get_view(&name)?)?.is_some() {
+        if views.view_exists(&name)? && matches!(owner_rights(storage, &views.get_view(&name)?)?, Rights::Owner(_)) {
             return Ok(true);
         }
     }
@@ -230,7 +236,7 @@ pub fn dump_statements(storage: &StorageEngine) -> Result<Vec<(String, String)>>
             continue;
         }
         let view = views.get_view(&name)?;
-        if owner_rights(storage, &view)?.is_none() {
+        if matches!(owner_rights(storage, &view)?, Rights::Reader) {
             continue;
         }
         let quoted = sql_text::quote_table_name(&name);
