@@ -17861,6 +17861,7 @@ impl EmbeddedDatabase {
             table_name,
             column_name,
             index_type,
+            options,
             ..
         } = plan
         else {
@@ -17869,7 +17870,12 @@ impl EmbeddedDatabase {
         let Some(txn) = txn.filter(|txn| txn.has_staged_changes(table_name)) else {
             return Ok(None);
         };
-        let family = storage::index_family(index_type.as_deref());
+        // An expression index over a tree method is a tree index (`index_form`).
+        let family = if storage::index_form::is_tree_definition(index_type.as_deref(), options) {
+            Some(storage::IndexFamily::Art)
+        } else {
+            storage::index_family(index_type.as_deref())
+        };
         let vector = family == Some(storage::IndexFamily::Vector);
         if !vector && family != Some(storage::IndexFamily::Art) {
             return Ok(None);
@@ -18401,11 +18407,16 @@ impl EmbeddedDatabase {
         // This shared validator is also reached by multi-row `VALUES` INSERT and
         // COPY, so the fix covers those batch paths too (sweep finding #2).
         let mut unique_specs: Vec<Vec<usize>> = Vec::new();
-        for (_name, index_type, columns) in self.storage.art_indexes().list_table_indexes(table_name) {
+        for (name, index_type, columns) in self.storage.art_indexes().list_table_indexes(table_name) {
             if !matches!(
                 index_type,
                 crate::storage::art_index::ArtIndexType::PrimaryKey | crate::storage::art_index::ArtIndexType::Unique
             ) {
+                continue;
+            }
+            // A partial or expression UNIQUE index is not a column set: its own
+            // tree judges each row of the batch as the row is entered.
+            if self.storage.art_indexes().index_form(&name).is_some() {
                 continue;
             }
             let mut indexes = Vec::with_capacity(columns.len());
@@ -18436,7 +18447,9 @@ impl EmbeddedDatabase {
 
         let duplicate_key_slots = prepared.len().saturating_mul(unique_specs.len()).max(1);
         let mut seen = std::collections::HashSet::with_capacity(duplicate_key_slots);
+        let mut form_keys = storage::index_form::FormBatchKeys::for_table(&self.storage, table_name);
         for (_, tuple) in prepared {
+            form_keys.admit(schema, tuple)?;
             if check_existing_unique_indexes {
                 if let Err(e) = self
                     .storage
@@ -32814,6 +32827,16 @@ impl EmbeddedDatabase {
         let branch_view = self.storage.branch_view()?;
         if branch_view.is_none() {
             self.wait_out_holds_on_moved_keys(table_name, schema, old_tuple, new_tuple, index_unique_sets, active_txn)?;
+            // Partial and expression UNIQUE indexes: their keys are not column values.
+            storage::index_form::enforce_form_unique_on_update(
+                &self.storage,
+                table_name,
+                schema,
+                old_tuple,
+                new_tuple,
+                seen_table_keys,
+                active_txn,
+            )?;
         }
         // The row being updated, so no pass can report it as its own duplicate.
         // `new_tuple` carries the id on the UPDATE arms (it is a clone of the
