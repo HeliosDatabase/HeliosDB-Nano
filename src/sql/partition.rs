@@ -1828,32 +1828,50 @@ pub fn eval_partition_check(args: &[Value]) -> Result<Value> {
             named.push((name.as_str(), value));
         }
     }
-    let mut child = partition.clone();
+    let value_of = |column: &str| {
+        named
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(column))
+            .map(|(_, v)| (*v).clone())
+    };
+    if row_belongs_in(&engine, partition, value_of)? {
+        Ok(Value::Boolean(true))
+    } else {
+        Err(partition_constraint_error(partition))
+    }
+}
+
+/// Does a row belong in `partition` under the partitioning `engine` has now:
+/// does every level above it route the row's key to the level below? True
+/// for a table that is not a partition. `value_of` gives the row's value of a
+/// column; a key column it does not give is an error.
+pub fn row_belongs_in(
+    engine: &crate::storage::StorageEngine,
+    partition: &str,
+    value_of: impl Fn(&str) -> Option<Value>,
+) -> Result<bool> {
+    let mut child = partition.to_string();
     // Each level above the partition must route the row to the level below.
     for _ in 0..64 {
-        let Some(parent) = crate::storage::partition_catalog::parent_of(&engine, &child)? else {
-            return Ok(Value::Boolean(true));
+        let Some(parent) = crate::storage::partition_catalog::parent_of(engine, &child)? else {
+            return Ok(true);
         };
-        let Some(table) = crate::storage::partition_catalog::partitioned_table(&engine, &parent)? else {
-            return Ok(Value::Boolean(true));
+        let Some(table) = crate::storage::partition_catalog::partitioned_table(engine, &parent)? else {
+            return Ok(true);
         };
         let mut key = Vec::with_capacity(table.key.columns.len());
         for (column, data_type) in table.key.columns.iter().zip(table.key_types.iter()) {
-            let value = named
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(column))
-                .map(|(_, v)| *v)
-                .ok_or_else(|| {
-                    Error::query_execution(format!(
-                        "cannot verify the partition constraint of \"{partition}\": key column \"{column}\" is not \
-                         part of its constraint"
-                    ))
-                })?;
-            key.push(KeyDatum::from_value(value, data_type)?);
+            let value = value_of(column).ok_or_else(|| {
+                Error::query_execution(format!(
+                    "cannot verify the partition constraint of \"{partition}\": key column \"{column}\" is not \
+                     part of its constraint"
+                ))
+            })?;
+            key.push(KeyDatum::from_value(&value, data_type)?);
         }
         let target = route(table.partitions.iter().map(|p| &p.bound), &key).and_then(|i| table.partitions.get(i));
         if target.map(|p| p.name.as_str()) != Some(child.as_str()) {
-            return Err(partition_constraint_error(partition));
+            return Ok(false);
         }
         child = parent;
     }

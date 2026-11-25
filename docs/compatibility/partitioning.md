@@ -27,7 +27,8 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   timestamptz and uuid.
 - **Routing.** `INSERT` into the partitioned table through every route
   (`VALUES`, `INSERT … SELECT`, `ON CONFLICT`, `RETURNING`, parameters, prepared
-  statements, `COPY`, inside a transaction) stores each row in its partition. A
+  statements, `COPY`, inside a transaction, and the REST insert route) stores
+  each row in its partition. A
   row no partition accepts fails with SQLSTATE 23514, `no partition of relation
   "t" found for row`, with the key in the message. A statement that writes
   several partitions is all or nothing.
@@ -109,6 +110,16 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   its copy of an index keeps the copy under the old name, and `DROP INDEX` on
   the partitioned table's index then leaves that copy in place (drop it by its
   own name). A detached partition keeps its copies.
+- **`MERGE BRANCH`** copies a branch's rows partition by partition. When the
+  partitions changed on the target after the branch was made (a partition
+  added that claims rows the branch put in the `DEFAULT` partition, say), a
+  row that no longer belongs where the branch put it makes the merge fail
+  with 23514 before anything is merged; move or delete the row on the branch
+  and merge again. The check reads every row the branch holds in a
+  partition, so it can also refuse a row the branch did not change.
+- **REST.** The REST insert route goes through the same routing and bound
+  checks as `INSERT`; it does not return row ids for a partitioned table or a
+  partition (a request with `return_ids` is refused).
 - An `UPDATE` that changes the partition key always stores the row again
   (delete and insert), also when it stays in its partition. `ON CONFLICT DO
   UPDATE` cannot move a row to another partition (23514).

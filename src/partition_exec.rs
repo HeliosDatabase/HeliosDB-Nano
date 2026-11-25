@@ -1711,6 +1711,106 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
+    /// Rows given as values in the order of `schema`'s columns, inserted into
+    /// `table` (a partitioned table or a partition) through one `INSERT`
+    /// statement, so each row is routed to its partition, or checked against
+    /// the partition's bound, all or nothing. For the REST insert route, which
+    /// otherwise writes rows straight to a table's storage.
+    pub(crate) fn partition_insert_values(&self, table: &str, schema: &Schema, rows: Vec<Vec<Value>>) -> Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let columns: Vec<String> = schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
+        let mut params: Vec<Value> = Vec::with_capacity(rows.len() * columns.len());
+        let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.len() != columns.len() {
+                return Err(Error::query_execution(format!(
+                    "a row of {} values for the {} columns of \"{}\"",
+                    row.len(),
+                    columns.len(),
+                    display_name(table)
+                )));
+            }
+            let first = params.len();
+            let placeholders: Vec<String> = (1..=row.len()).map(|i| format!("${}", first + i)).collect();
+            tuples.push(format!("({})", placeholders.join(", ")));
+            params.extend(row);
+        }
+        let sql = format!(
+            "INSERT INTO {} ({}) VALUES {}",
+            crate::storage::dump::sql_text::quote_table_name(table),
+            columns.join(", "),
+            tuples.join(", ")
+        );
+        self.execute_params(&sql, &params)
+    }
+
+    /// Before `MERGE BRANCH source`: every row `source` holds in a partition
+    /// must still belong there under the partitions the tables have now (a
+    /// partition added, detached or dropped since the branch was made can
+    /// claim a row the branch put in another one). The merge copies rows
+    /// table by table and routes none, so a row that no longer belongs is
+    /// refused here (23514) and nothing is merged.
+    pub(crate) fn partition_check_merge(&self, source: &str) -> Result<()> {
+        if source.eq_ignore_ascii_case("main") {
+            // Main's rows are checked against the partitions as they are written.
+            return Ok(());
+        }
+        let tables = catalog::partitioned_tables(&self.storage)?;
+        let mut leaves: Vec<String> = Vec::new();
+        for table in &tables {
+            for partition in &table.partitions {
+                if catalog::partitioned_table(&self.storage, &partition.name)?.is_none() {
+                    leaves.push(partition.name.clone());
+                }
+            }
+        }
+        if leaves.is_empty() {
+            return Ok(());
+        }
+        // Read as a statement on the source branch: this thread's statement
+        // snapshot is the MERGE's own (on the target), which a session-level
+        // binding would not override. Holding the branch's drain, like any
+        // statement on it, until the reads are done.
+        let binding = Arc::new(self.storage.resolve_active_branch(source)?);
+        let hold = self.storage.enter_branch(&binding)?;
+        self.storage.validate_branch_binding(&binding)?;
+        let _on_source = crate::BranchStatementScope::install(
+            crate::StatementBranch {
+                engine_instance: self.storage.instance_id(),
+                binding: Some(binding),
+            },
+            hold,
+        );
+        let meta = self.storage.catalog();
+        for leaf in &leaves {
+            if !meta.table_exists(leaf)? {
+                continue;
+            }
+            let schema = meta.get_table_schema(leaf)?;
+            for row in self.storage.scan_table_branch_aware_with_schema(leaf, &schema)? {
+                let value_of = |column: &str| {
+                    schema
+                        .columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(column))
+                        .map(|i| row.values.get(i).cloned().unwrap_or(Value::Null))
+                };
+                if !partition::row_belongs_in(&self.storage, leaf, value_of)? {
+                    return Err(Error::constraint_violation(format!(
+                        "MERGE BRANCH {source}: a row of partition \"{}\" on the branch no longer belongs in it \
+                         (the partitions changed since the branch was made); {}. Move or delete the row on the \
+                         branch, then merge again",
+                        display_name(leaf),
+                        partition::PARTITION_CONSTRAINT_VIOLATED_BY_ROW
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// After a `CREATE TABLE`: a new partition gets the indexes of its
     /// partitioned table.
     pub(crate) fn partition_after_create(&self, plan: &LogicalPlan, txn: Option<&storage::Transaction>) -> Result<()> {

@@ -193,6 +193,7 @@ once the cause is gone.
 | `55000` | The branch was **created by an earlier release**, so its fork point is not recorded, and it changed rows. Recreate it from the current target, or copy its rows. A branch that changed no rows still merges |
 | `55000` | The branch wrote rows of a table whose definition comes from an ancestor branch that is not merged into the target, or that merged into a branch since dropped |
 | `23505` | A row the merge would put on the target has a PRIMARY KEY / UNIQUE key another target row holds. The message names the table, the constraint and the key |
+| `23514` | A row the branch holds in a partition no longer belongs there under the target's partitions (one added since the fork claims it, say). The message names the partition: move or delete the row on the branch. The check reads every row the branch holds in a partition, changed or not |
 | `55006` | An open transaction has staged writes on the source branch, or of one of the merge's tables on the target, `main` included: retry after it commits or rolls back |
 | `55006` | A statement on `main` has claimed a key a merged row holds and has not written its row yet: retry |
 | `55006` | Another merge has not finished and holds one of the tables, or a schema statement on one of the merge's tables is still running after the statement's 30 s budget: retry |

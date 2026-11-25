@@ -31280,6 +31280,7 @@ impl EmbeddedDatabase {
                 _ => None,
             })
             .unwrap_or(false);
+        self.partition_check_merge(source)?;
         let result = self.storage.merge_branch_with_fk_policy(
             source,
             target,
@@ -31304,6 +31305,7 @@ impl EmbeddedDatabase {
     /// key format SQL never writes, and merged 0 rows).
     pub fn merge_branch_into(&self, source: &str, target: &str) -> Result<storage::MergeResult> {
         self.refuse_write_on_physical_standby("merge_branch")?;
+        self.partition_check_merge(source)?;
         let result = self.storage.merge_branch_with_fk_policy(
             source,
             target,
