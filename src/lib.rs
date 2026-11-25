@@ -17580,6 +17580,9 @@ impl EmbeddedDatabase {
             return Ok(0);
         }
 
+        // A move cannot give a relation the name of a dictionary view.
+        sql::dict::reserved::refuse_reserved_name(&new_key)?;
+
         let is_table = catalog.get_table_schema(old_key).is_ok();
         let is_view = !is_table && self.storage.view_catalog().view_exists(old_key)?;
         if !is_table && !is_view {

@@ -40,11 +40,16 @@ fn bare_name(key: &str) -> &str {
 }
 
 /// Whether `key` (a resolved storage key) is a name the dictionary keeps: it
-/// starts with `hdb_`, or it is a system view or an alias of one, in any
+/// starts with `hdb_` or is in the schema `hdb`, or it is a system view or an alias of one, in any
 /// schema.
 pub fn is_reserved_relation_name(key: &str) -> bool {
     let bare = bare_name(key);
-    bare.starts_with(DICTIONARY_PREFIX) || super::is_dictionary_name(key) || super::is_dictionary_name(bare)
+    bare.starts_with(DICTIONARY_PREFIX)
+        || super::is_dictionary_name(key)
+        || super::is_dictionary_name(bare)
+        // `hdb.<x>` is the spelling of the view `hdb_<x>`: the schema `hdb` is
+        // the dictionary's, and no new relation goes into it.
+        || key.starts_with("hdb.")
 }
 
 /// Refuse to create or rename a relation to a reserved name.

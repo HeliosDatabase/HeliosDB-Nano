@@ -1940,8 +1940,13 @@ impl<'a> Planner<'a> {
         }
         // `hdb.<view>` is the schema-qualified spelling of the dictionary view
         // `hdb_<view>`.
+        // Only when `hdb_<view>` is a dictionary name: any other `hdb.<table>`
+        // stays a table of a user schema called `hdb`.
         if let Some(rest) = name.strip_prefix("hdb.") {
-            return Some(format!("hdb_{rest}"));
+            let canonical = format!("hdb_{rest}");
+            if super::dict::is_dictionary_name(&canonical) {
+                return Some(canonical);
+            }
         }
         None
     }

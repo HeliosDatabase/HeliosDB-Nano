@@ -14,6 +14,9 @@ There was no way to ask the database which system views it has, and each compati
   binary) is canonical, and `heliosdb_features` is its alias with the same columns. Statements
   that read `heliosdb_features` keep working.
 - `hdb.<view>` is the schema-qualified spelling of `hdb_<view>` (`SELECT * FROM hdb.dictionary`).
+  A table that an earlier release stored under a schema called `hdb` keeps being read under that
+  name; no new table can be created in, or moved into, that schema, or moved to the name of a
+  system view (`ALTER TABLE ... SET SCHEMA`).
 
 Tests: `tests/dict_core.rs`, `src/protocol/postgres/dict_core_wire_tests.rs`,
 `src/sql/dict/alias.rs`, `src/sql/dict/dictionary.rs`.
