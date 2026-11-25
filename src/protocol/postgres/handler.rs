@@ -2416,7 +2416,17 @@ where
                 self.send_failed_transaction_error().await
             };
         }
+        // Promoting this node is an administrator's act (`crate::admin`).
+        let denied = self.admin_denial("pg_promote()");
         let (column, answer) = match call {
+            Ok(call) if denied.is_some() => (
+                call.column,
+                Err(PgPromoteRefusal {
+                    code: crate::network::protocol::sqlstate::INSUFFICIENT_PRIVILEGE,
+                    message: denied.unwrap_or_default(),
+                    hint: None,
+                }),
+            ),
             Ok(call) => {
                 let column = call.column.clone();
                 (column, self.run_pg_promote(&call).await)
@@ -2474,9 +2484,8 @@ where
     /// node is the new primary's standby; every refusal before the target
     /// accepted is SQLSTATE 55000 naming why, with nothing changed. Once the
     /// target accepted, the session ends with FATAL 57P01 after its answer
-    /// (its startup described a primary). Review item 5: both forms need a
-    /// superuser session ([`Self::switchover_privilege`]), SQLSTATE 42501
-    /// otherwise.
+    /// (its startup described a primary). Both forms need an admin session
+    /// ([`Self::switchover_privilege`]), SQLSTATE 42501 otherwise.
     pub(super) async fn answer_switchover(
         &mut self,
         statement: std::result::Result<SwitchoverStatement, String>,
@@ -2528,35 +2537,11 @@ where
         }
     }
 
-    /// Spec R3b (review item 5): whether this session may run `SWITCHOVER`
-    /// (either form) — it swaps this node's role with a standby's and ends
-    /// every session. A superuser session: the built-in `postgres` /
-    /// `helios` roles (the wire's bootstrap users), or a role created with
-    /// `SUPERUSER` (its catalog record, catalog.rs HC4). `Err`: the 42501
-    /// message. Under `trust` authentication a session's name is whatever
-    /// the client sent, so the check refuses only a client that does not
-    /// claim a superuser's name; the message says so.
+    /// Whether this session may run `SWITCHOVER` (either form) — it swaps
+    /// this node's role with a standby's and ends every session: an admin
+    /// session (`crate::admin`, the one rule). `Err`: the 42501 message.
     fn switchover_privilege(&self) -> std::result::Result<(), String> {
-        let user = self.username.as_deref().unwrap_or_default();
-        if user == "postgres" || user == "helios" {
-            return Ok(());
-        }
-        let trust = if matches!(self.auth_manager.method(), AuthMethod::Trust) {
-            " (this listener authenticates with trust: a session's role is the name its client sent, so only a \
-             password, md5 or scram-sha-256 listener makes this a boundary)"
-        } else {
-            ""
-        };
-        match self.database.storage.catalog().get_role(user) {
-            Ok(Some(role)) if role.rolsuper => Ok(()),
-            Ok(_) => Err(format!(
-                "permission denied to run SWITCHOVER: role \"{user}\" is not a superuser — SWITCHOVER swaps this \
-                 node's role with a standby's and ends every session; connect as a superuser{trust}"
-            )),
-            Err(error) => Err(format!(
-                "permission denied to run SWITCHOVER: the role \"{user}\" cannot be read ({error}){trust}"
-            )),
-        }
+        self.admin_denial("SWITCHOVER").map_or(Ok(()), Err)
     }
 
     /// `SWITCHOVER CHECK`'s rows.
@@ -2928,6 +2913,9 @@ where
                 }
             }
             self.send_ready_for_query().await?;
+            return Ok(());
+        } else if self.answer_set_node_alias(trimmed).await? {
+            // `SET NODE ALIAS`: server control (`crate::admin`), not a parameter.
             return Ok(());
         } else if starts_with_icase(trimmed, "SET TRANSACTION ISOLATION LEVEL ")
             || starts_with_icase(trimmed, "SET SESSION CHARACTERISTICS")
