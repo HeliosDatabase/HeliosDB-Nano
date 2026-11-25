@@ -321,6 +321,14 @@ impl PgCatalog {
             // query", so Describe comes from the shared plan and Bind parameters
             // stay typed.
             return Ok(None);
+        } else if matchable.contains("pg_get_partkeydef") {
+            // psql's `\d` on a partitioned table: `pg_get_partkeydef('<oid>'::
+            // pg_catalog.oid)`, a cast the planner does not read. Any other
+            // call goes to the planner, which evaluates the function.
+            if let Some(answer) = self.psql_partition_query(&query_lower)? {
+                return Ok(Some(answer));
+            }
+            return Ok(None);
         } else if matchable.contains("pg_inherits") && !matchable.contains("regclass") {
             // A query on pg_inherits without a regclass cast is answered by
             // the system view, which lists every partition.

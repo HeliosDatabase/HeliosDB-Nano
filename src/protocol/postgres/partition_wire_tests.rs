@@ -11,6 +11,7 @@
 //! the catalog questions `psql \d` asks.
 
 use super::handler::{sqlstate_for_error, PgConnectionHandler};
+use super::messages::FrontendMessage;
 use crate::EmbeddedDatabase;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, DuplexStream};
@@ -107,7 +108,47 @@ fn simple<'a>(
     sql: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + 'a>> {
     Box::pin(async move {
-        handler.handle_single_query(sql).await.unwrap();
+        // Through the connection loop's own dispatch, which answers a failed
+        // statement with its ErrorResponse.
+        handler
+            .dispatch_message(FrontendMessage::Query { query: sql.into() })
+            .await
+            .unwrap();
+        drain(client).await
+    })
+}
+
+/// Parse, Bind (text parameters), Execute and Sync of one statement, and the
+/// reply.
+fn extended<'a>(
+    handler: &'a mut PgConnectionHandler<DuplexStream>,
+    client: &'a mut DuplexStream,
+    name: &'a str,
+    sql: &'a str,
+    params: Vec<Option<Vec<u8>>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + 'a>> {
+    Box::pin(async move {
+        for message in [
+            FrontendMessage::Parse {
+                statement_name: name.into(),
+                query: sql.into(),
+                param_types: vec![],
+            },
+            FrontendMessage::Bind {
+                portal_name: format!("p_{name}"),
+                statement_name: name.into(),
+                param_formats: vec![],
+                params,
+                result_formats: vec![],
+            },
+            FrontendMessage::Execute {
+                portal_name: format!("p_{name}"),
+                max_rows: 0,
+            },
+            FrontendMessage::Sync,
+        ] {
+            handler.dispatch_message(message).await.unwrap();
+        }
         drain(client).await
     })
 }
@@ -194,16 +235,7 @@ fn extended_protocol_routes_and_checks_bound_parameters() {
         ];
         let mut outcomes = Vec::new();
         for (name, sql, params) in cases {
-            handler
-                .handle_parse_extended(name.into(), sql.into(), vec![])
-                .await
-                .unwrap();
-            handler
-                .handle_bind_extended(format!("p_{name}"), name.into(), vec![], params, vec![])
-                .await
-                .unwrap();
-            handler.handle_execute_extended(format!("p_{name}"), 0).await.unwrap();
-            let out = drain(&mut client).await;
+            let out = extended(&mut handler, &mut client, name, sql, params).await;
             outcomes.push(errors(&out).first().map(|e| e.0.clone()));
         }
         assert_eq!(

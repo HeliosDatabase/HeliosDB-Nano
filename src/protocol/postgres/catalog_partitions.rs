@@ -1,4 +1,4 @@
-//! What `psql`'s `\d` asks `pg_inherits` about partitions.
+//! What `psql`'s `\d` asks `pg_inherits` and `pg_get_partkeydef` about partitions.
 //!
 //! `\d` on a partitioned table lists its partitions, and on a partition names
 //! the table it belongs to and its bound, with two queries that cast OIDs to
@@ -33,6 +33,18 @@ impl PgCatalog {
         let storage = &db.storage;
         let tables = storage.catalog().list_tables()?;
         let detach_pending = query_lower.contains("inhdetachpending");
+
+        // The partition key of a partitioned table:
+        //   SELECT pg_catalog.pg_get_partkeydef('<oid>'::pg_catalog.oid);
+        if query_lower.contains("pg_get_partkeydef('") && !query_lower.contains(" from ") {
+            let key = match oid_after(query_lower, "pg_get_partkeydef('").and_then(|i| tables.get(i)) {
+                Some(table) => partition_catalog::partitioned_table(storage, table)?.map(|t| t.key.definition()),
+                None => None,
+            };
+            let columns = vec![Column::new("pg_get_partkeydef", DataType::Text)];
+            let value = key.map_or(Value::Null, Value::String);
+            return Ok(Some((Schema::new(columns), vec![Tuple::new(vec![value])])));
+        }
 
         // The partitions of a partitioned table:
         //   SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending,
