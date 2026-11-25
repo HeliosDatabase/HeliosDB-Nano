@@ -834,6 +834,9 @@ pub enum LogicalPlan {
         /// entry), captured at plan time so the view body binds at CREATE, not
         /// per-reader. `None` = created under `public`.
         creator_schema: Option<String>,
+        /// `WITH (security_invoker = …)`; `None` when not given (the reader's
+        /// rights, as with `true`).
+        security_invoker: Option<bool>,
     },
 
     /// Drop a regular view
@@ -1435,6 +1438,21 @@ pub enum LogicalPlan {
     /// GH#40: `LISTEN` / `UNLISTEN` / `NOTIFY`. No output rows.
     /// APPEND-ONLY — see [`LogicalPlan::Noop`].
     Notification(crate::notify::NotifyCommand),
+
+    /// `CREATE` / `ALTER` / `DROP POLICY` and `ALTER TABLE … ROW LEVEL
+    /// SECURITY`. No output rows. APPEND-ONLY — see [`LogicalPlan::Noop`].
+    RowSecurity(crate::rls::RlsCommand),
+
+    /// The body of a view created `WITH (security_invoker = false)`: the
+    /// tables under it are read with the rights of the view's owner (`None`:
+    /// the bootstrap superuser). Made only where the planner expands such a
+    /// view; the row-level security rewrite replaces it by its filtered input
+    /// (`crate::rls::view`). APPEND-ONLY — see [`LogicalPlan::Noop`].
+    ViewAsOwner {
+        input: Box<LogicalPlan>,
+        view: String,
+        owner: Option<String>,
+    },
 }
 
 /// Function/Procedure parameter
@@ -2577,7 +2595,7 @@ impl LogicalPlan {
                     schema.clone()
                 }
             }
-            LogicalPlan::Filter { input, .. } => input.schema(),
+            LogicalPlan::Filter { input, .. } | LogicalPlan::ViewAsOwner { input, .. } => input.schema(),
             LogicalPlan::Project {
                 input,
                 exprs,
@@ -2994,6 +3012,7 @@ impl LogicalPlan {
             | LogicalPlan::AlterTableAddPrimaryKey { .. }
             | LogicalPlan::AlterTableAddCheck { .. }
             | LogicalPlan::Notification(_)
+            | LogicalPlan::RowSecurity(_)
             | LogicalPlan::Noop => {
                 // KanttBan #20 (v3.31.0): DDL — no output rows.
                 Arc::new(Schema { columns: vec![] })

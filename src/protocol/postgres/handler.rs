@@ -4291,7 +4291,13 @@ where
             Ok(r) => r,
             Err(e) => {
                 return self
-                    .send_error("ERROR", "XX000", &format!("COPY TO STDOUT failed: {e}"), None, None)
+                    .send_error(
+                        "ERROR",
+                        sqlstate_for_error(&e),
+                        &format!("COPY TO STDOUT failed: {e}"),
+                        None,
+                        None,
+                    )
                     .await;
             }
         };
@@ -4984,6 +4990,9 @@ where
             "GRANT".to_string()
         } else if starts_with_icase(trimmed, "REVOKE") {
             "REVOKE".to_string()
+        // 5.0: `CREATE POLICY`, `ALTER POLICY`, `DROP POLICY`.
+        } else if let Some(tag) = crate::rls::command::command_tag(trimmed) {
+            tag.to_string()
         } else if pg_is_call_statement(trimmed) {
             // PostgreSQL reports procedure invocation with the bare `CALL`
             // tag; the procedure body's affected-row count is not included.
@@ -7172,6 +7181,9 @@ fn message_names_a_column(lower: &str) -> bool {
 fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     use crate::network::protocol::sqlstate;
 
+    if let Some(code) = crate::rls::sqlstate_for_message(message) {
+        return code;
+    }
     if message.contains(crate::error::APPLIED_PUBLICATION_FAILURE_MARKER) {
         return sqlstate::SYSTEM_ERROR; // 58000, before nested cause markers
     }
