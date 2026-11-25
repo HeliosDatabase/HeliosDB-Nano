@@ -194,6 +194,24 @@ impl SchemaObjects {
     }
 }
 
+/// One statement that recreates a trigger, the function a trigger runs, or a
+/// trigger's disabled state.
+///
+/// Written after everything else and replayed last, so the restored rows do
+/// not fire the triggers. The SQL dump writes the statements as they are; the
+/// binary dump stores them as one `TRGS` section before the end marker, which
+/// is written only when the database has triggers (a build that does not
+/// know the section refuses such a file instead of restoring it without its
+/// triggers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerDump {
+    /// The statement, without a trailing `;`.
+    pub statement: String,
+    /// The statement is not PostgreSQL's spelling (an inline MySQL or SQLite
+    /// trigger body): a dump for PostgreSQL lists it instead of writing it.
+    pub inline_body: bool,
+}
+
 /// One `CREATE SEQUENCE` and its current position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SequenceDump {
@@ -342,6 +360,12 @@ pub trait DatabaseInterface: Send + Sync {
     fn get_schema_objects(&self) -> Result<SchemaObjects> {
         Ok(SchemaObjects::default())
     }
+
+    /// The statements that recreate the triggers and the functions they run,
+    /// in the order they are to be replayed. Defaulted to none.
+    fn get_trigger_statements(&self) -> Result<Vec<TriggerDump>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Database interface for restore operations
@@ -426,6 +450,20 @@ pub trait DatabaseRestoreInterface {
         }
         Err(Error::storage(
             "this restore target cannot recreate the dump's sequences, indexes and views",
+        ))
+    }
+
+    /// Recreate the dump's triggers and the functions they run. Called last,
+    /// after every row is in, so the restored rows do not fire them.
+    ///
+    /// Defaulted: an implementor that cannot do it says so instead of
+    /// restoring a database that silently lacks its triggers.
+    fn restore_trigger_statements(&mut self, statements: &[TriggerDump]) -> Result<()> {
+        if statements.is_empty() {
+            return Ok(());
+        }
+        Err(Error::storage(
+            "this restore target cannot recreate the dump's triggers",
         ))
     }
 }
@@ -698,6 +736,25 @@ impl DumpManager {
                     .push(line.trim_start_matches("-- NOT PORTABLE: ").to_string());
             }
         }
+        // Triggers and their functions: written last (phase 8).
+        let mut trigger_statements = db.get_trigger_statements()?;
+        if filtered && !trigger_statements.is_empty() {
+            objects
+                .not_carried
+                .push("triggers: not written by a dump restricted with --tables".to_string());
+            trigger_statements.clear();
+        }
+        if postgres {
+            trigger_statements.retain(|t| {
+                if t.inline_body {
+                    objects.not_carried.push(format!(
+                        "{} (an inline trigger body has no PostgreSQL spelling)",
+                        t.statement.lines().next().unwrap_or_default()
+                    ));
+                }
+                !t.inline_body
+            });
+        }
         for line in &objects.not_carried {
             writeln!(writer, "-- NOT CARRIED: {}", sql_text::sanitize_comment(line)).map_err(w)?;
         }
@@ -867,6 +924,15 @@ impl DumpManager {
             }
         }
 
+        // Phase 8 — triggers and the functions they run, after every row: the
+        // loaded rows do not fire them.
+        if !trigger_statements.is_empty() {
+            writeln!(writer, "\n-- Triggers").map_err(w)?;
+            for trigger in &trigger_statements {
+                writeln!(writer, "{};", trigger.statement).map_err(w)?;
+            }
+        }
+
         Ok(())
     }
 
@@ -943,6 +1009,8 @@ impl DumpManager {
         metadata.table_count = tables.len() as u32;
         // v10.12 (format v3): written as one SCHM section before ENDD.
         let objects = db.get_schema_objects()?;
+        // Triggers and their functions: one TRGS section, only when there are any.
+        let trigger_statements = db.get_trigger_statements()?;
 
         let mut total_rows = 0u64;
         let mut uncompressed_bytes = 0u64;
@@ -1045,6 +1113,20 @@ impl DumpManager {
                 .write_all(&objects_bytes)
                 .map_err(|e| Error::storage(format!("Failed to write schema objects: {}", e)))?;
             uncompressed_bytes += objects_bytes.len() as u64;
+        }
+        if !trigger_statements.is_empty() {
+            let bytes = bincode::serialize(&trigger_statements)
+                .map_err(|e| Error::storage(format!("Failed to serialize the triggers: {}", e)))?;
+            writer
+                .write_all(b"TRGS")
+                .map_err(|e| Error::storage(format!("Failed to write trigger marker: {}", e)))?;
+            writer
+                .write_all(&(bytes.len() as u32).to_le_bytes())
+                .map_err(|e| Error::storage(format!("Failed to write the triggers' length: {}", e)))?;
+            writer
+                .write_all(&bytes)
+                .map_err(|e| Error::storage(format!("Failed to write the triggers: {}", e)))?;
+            uncompressed_bytes += bytes.len() as u64;
         }
 
         metadata.total_rows = total_rows;
@@ -1398,6 +1480,8 @@ impl DumpManager {
         let mut restored_tables: Vec<String> = Vec::new();
         // Format v3's SCHM section; replayed after phase B.
         let mut schema_objects: Option<SchemaObjects> = None;
+        // The TRGS section; replayed last.
+        let mut trigger_statements: Vec<TriggerDump> = Vec::new();
 
         // Read tables until end marker
         loop {
@@ -1432,6 +1516,19 @@ impl DumpManager {
                         SchemaObjects::from_dump_bytes(&bytes)
                             .map_err(|e| Error::storage(format!("Failed to deserialize schema objects: {}", e)))?,
                     );
+                    continue;
+                }
+                b"TRGS" if version >= 3 => {
+                    let mut len_bytes = [0u8; 4];
+                    reader
+                        .read_exact(&mut len_bytes)
+                        .map_err(|e| Error::storage(format!("Failed to read the triggers' length: {}", e)))?;
+                    let mut bytes = vec![0u8; u32::from_le_bytes(len_bytes) as usize];
+                    reader
+                        .read_exact(&mut bytes)
+                        .map_err(|e| Error::storage(format!("Failed to read the triggers: {}", e)))?;
+                    trigger_statements = bincode::deserialize(&bytes)
+                        .map_err(|e| Error::storage(format!("Failed to deserialize the triggers: {}", e)))?;
                     continue;
                 }
                 _ => {
@@ -1586,6 +1683,8 @@ impl DumpManager {
         if let Some(objects) = &schema_objects {
             db.restore_schema_objects(objects)?;
         }
+        // The triggers, once every row is in: restored rows do not fire them.
+        db.restore_trigger_statements(&trigger_statements)?;
 
         // Phase C: validate the restored rows against the COMPLETE graph.
         // Every table is validated even after one fails, so an operator fixing

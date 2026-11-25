@@ -36,7 +36,9 @@ const DROP_CASCADE_PREFIX: &str = "__hdb_dropfn_z";
 
 /// `(function name, CASCADE given)` of a `DROP FUNCTION` plan's name.
 pub(crate) fn decode_drop_function(name: &str) -> (String, bool) {
-    match name.strip_prefix(DROP_CASCADE_PREFIX).and_then(unhex) {
+    // The planner keeps the quotes the encoded name was written with.
+    let bare = name.trim_matches('"');
+    match bare.strip_prefix(DROP_CASCADE_PREFIX).and_then(unhex) {
         Some(decoded) => (decoded, true),
         None => (name.to_string(), false),
     }
@@ -73,6 +75,30 @@ fn drop_function_cascade(sql: &str, toks: &[Tok<'_>]) -> Option<String> {
     ))
 }
 
+/// A trigger's name as it is stored: the last part of the parsed name,
+/// without quotes. (`CREATE TRIGGER "audit"` and `DROP TRIGGER audit` name the
+/// same trigger; the quotes used to be kept as part of the name.)
+pub(crate) fn trigger_name_of(name: &sqlparser::ast::ObjectName) -> String {
+    name.0
+        .last()
+        .map_or_else(|| name.to_string(), |ident| ident.value.clone())
+}
+
+/// A name as a statement spells it so that it reads back as the same name:
+/// bare when it is a plain lower-case identifier, quoted otherwise.
+pub(crate) fn plain_or_quoted(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .enumerate()
+            .all(|(i, c)| c == '_' || c.is_ascii_lowercase() || (i > 0 && c.is_ascii_digit()));
+    if plain {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
 /// What `CREATE TRIGGER` runs, unfolded from the planned function name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TriggerTarget {
@@ -80,6 +106,8 @@ pub(crate) struct TriggerTarget {
     pub args: Vec<String>,
     pub or_replace: bool,
     pub if_not_exists: bool,
+    /// The `WHEN` condition as it was written (without its parentheses).
+    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,7 +213,14 @@ fn encode_target(target: &TriggerTarget) -> String {
     if target.if_not_exists {
         flags.push('n');
     }
+    if target.when.is_some() {
+        flags.push('w');
+    }
     let mut out = format!("\"{TARGET_PREFIX}{flags}z{}", hex(&target.function));
+    if let Some(when) = &target.when {
+        out.push('z');
+        out.push_str(&hex(when));
+    }
     for arg in &target.args {
         out.push('z');
         out.push_str(&hex(arg));
@@ -200,12 +235,18 @@ pub(crate) fn decode_target(name: &str) -> Option<TriggerTarget> {
     let mut parts = rest.split('z');
     let flags = parts.next()?;
     let function = unhex(parts.next()?)?;
+    let when = if flags.contains('w') {
+        Some(unhex(parts.next()?)?)
+    } else {
+        None
+    };
     let args = parts.map(unhex).collect::<Option<Vec<_>>>()?;
     Some(TriggerTarget {
         function,
         args,
         or_replace: flags.contains('r'),
         if_not_exists: flags.contains('n'),
+        when,
     })
 }
 
@@ -249,6 +290,117 @@ pub fn is_inline_trigger(sql: &str) -> bool {
         Ok(Some(shape)) => shape.body.is_some(),
         _ => false,
     }
+}
+
+/// `text` after its leading whitespace and comments.
+fn skip_leading_comments(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    loop {
+        if rest.starts_with("--") {
+            rest = rest.find('\n').map_or("", |i| rest.get(i + 1..).unwrap_or(""));
+        } else if rest.starts_with("/*") {
+            rest = rest.find("*/").map_or("", |i| rest.get(i + 2..).unwrap_or(""));
+        } else {
+            return rest;
+        }
+        rest = rest.trim_start();
+    }
+}
+
+/// How a split inline body ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closer {
+    /// `BEGIN …; END`: the piece that is `END` alone.
+    End,
+    /// A MySQL `IF … THEN …; END IF` body: the `END IF` of the outermost `IF`,
+    /// which is this many levels open after the first piece.
+    EndIf(i32),
+}
+
+/// Statement-level `IF`s opened minus `END IF`s closed in `toks` from `from`:
+/// an `IF` counts where a statement can start (the start, or after `THEN` or
+/// `ELSE`), so the function `IF(…)` inside an expression does not.
+fn if_depth(toks: &[Tok<'_>], from: usize) -> i32 {
+    let mut depth = 0;
+    for (k, tok) in toks.iter().enumerate().skip(from) {
+        if !tok.is_word("IF") {
+            continue;
+        }
+        let previous = k.checked_sub(1).and_then(|p| toks.get(p)).filter(|_| k > from);
+        match previous {
+            None => depth += 1,
+            Some(p) if p.is_word("THEN") || p.is_word("ELSE") => depth += 1,
+            Some(p) if p.is_word("END") => depth -= 1,
+            Some(_) => {}
+        }
+    }
+    depth
+}
+
+/// Is `piece` the start of a `CREATE TRIGGER` with an inline body that a
+/// statement splitter cut at the first `;` of that body? Then: how it ends.
+fn opens_inline_block(piece: &str) -> Option<Closer> {
+    let head = skip_leading_comments(piece);
+    if !head.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("CREATE"))
+        || !head.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"TRIGGER"))
+    {
+        return None;
+    }
+    let toks = tokenize(head);
+    let Ok(Some(shape)) = create_trigger_shape(&toks) else {
+        return None;
+    };
+    let body = shape.body?;
+    let first = toks.get(body)?;
+    if first.is_word("BEGIN") {
+        // `BEGIN END`, an empty body, is complete as it stands.
+        let empty = toks.len() == body + 2 && toks.last().is_some_and(|t| t.is_word("END"));
+        return (!empty).then_some(Closer::End);
+    }
+    if first.is_word("IF") {
+        let depth = if_depth(&toks, body);
+        return (depth > 0).then_some(Closer::EndIf(depth));
+    }
+    None
+}
+
+/// Put back together the `CREATE TRIGGER` statements a statement splitter cut
+/// at the `;` inside their inline bodies: a `BEGIN …; …; END` body runs up to
+/// the piece that is `END` alone, a MySQL `IF … END IF` body up to the `END
+/// IF` that closes it. Every other statement is returned as it came.
+pub fn rejoin_inline_triggers(statements: Vec<String>) -> Vec<String> {
+    if statements.len() < 2 || !statements.iter().any(|s| opens_inline_block(s).is_some()) {
+        return statements;
+    }
+    let mut out = Vec::with_capacity(statements.len());
+    let mut pieces = statements.into_iter();
+    while let Some(statement) = pieces.next() {
+        let Some(closer) = opens_inline_block(&statement) else {
+            out.push(statement);
+            continue;
+        };
+        let mut joined = statement;
+        let mut open_ifs = match closer {
+            Closer::End => 0,
+            Closer::EndIf(depth) => depth,
+        };
+        for piece in pieces.by_ref() {
+            let closes = match closer {
+                Closer::End => piece.trim().eq_ignore_ascii_case("END"),
+                Closer::EndIf(_) => {
+                    open_ifs += if_depth(&tokenize(&piece), 0);
+                    open_ifs <= 0
+                }
+            };
+            joined.push_str(";\n");
+            joined.push_str(&piece);
+            if closes {
+                break;
+            }
+        }
+        out.push(joined);
+    }
+    out
 }
 
 struct Shape {
@@ -458,6 +610,7 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
         }
         head
     };
+    let when_source = shape.when.map(|(from, to)| text(from, to).trim().to_string());
     if let Some(execute) = shape.execute {
         // EXECUTE FUNCTION|PROCEDURE name[.name] ( literal, … )
         let mut k = execute + 1;
@@ -514,6 +667,7 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
             args,
             or_replace: shape.or_replace,
             if_not_exists: shape.if_not_exists.is_some(),
+            when: when_source,
         };
         let start = toks.get(execute).map_or(sql.len(), |t| t.start);
         return Ok(Cow::Owned(format!(
@@ -537,6 +691,7 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
         args: vec![dialect.to_string(), source, block],
         or_replace: shape.or_replace,
         if_not_exists: shape.if_not_exists.is_some(),
+        when: when_source,
     };
     let header_end = toks
         .get(shape.after_table.saturating_sub(1))
@@ -950,6 +1105,7 @@ mod tests {
         assert_eq!(target.function, "audit");
         assert_eq!(target.args, vec!["it's", "7", "-1"]);
         assert!(target.or_replace && !target.if_not_exists);
+        assert_eq!(target.when.as_deref(), Some("NEW.a > 0"));
     }
 
     #[test]
@@ -990,6 +1146,7 @@ mod tests {
             "CREATE TRIGGER  trg BEFORE DELETE ON t FOR EACH ROW WHEN (OLD.locked = 1) EXECUTE FUNCTION "
         );
         assert!(target.if_not_exists);
+        assert_eq!(target.when.as_deref(), Some("OLD.locked = 1"));
         assert_eq!(target.args[0], "sqlite");
         assert_eq!(target.args[2], "BEGIN\nRAISE EXCEPTION '%', 'locked';\nEND");
 
@@ -1052,6 +1209,41 @@ mod tests {
     }
 
     #[test]
+    fn a_split_inline_body_is_put_back_together_and_other_statements_stay_apart() {
+        let pieces = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let joined = rejoin_inline_triggers(pieces(&[
+            "CREATE TABLE u (a INT)",
+            "-- Triggers\nCREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE u SET a = CASE WHEN a > 1 THEN 1 ELSE 2 END",
+            "DELETE FROM v",
+            "END",
+            "CREATE TRIGGER h BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1",
+            "INSERT INTO t VALUES (1)",
+        ]));
+        assert_eq!(
+            joined,
+            pieces(&[
+                "CREATE TABLE u (a INT)",
+                "-- Triggers\nCREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE u SET a = CASE WHEN a > 1 THEN 1 ELSE 2 \
+                 END;\nDELETE FROM v;\nEND",
+                "CREATE TRIGGER h BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1",
+                "INSERT INTO t VALUES (1)",
+            ])
+        );
+        let nested = rejoin_inline_triggers(pieces(&[
+            "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW IF NEW.a < 0 THEN IF (NEW.b > IF(NEW.a, 1, 2)) THEN SET \
+             NEW.b = 0",
+            "END IF",
+            "SET NEW.a = 0",
+            "END IF",
+            "SELECT 1",
+        ]));
+        assert_eq!(nested.len(), 2, "{nested:?}");
+        assert!(nested[0].ends_with("SET NEW.a = 0;\nEND IF"), "{nested:?}");
+        let plain = pieces(&["BEGIN", "INSERT INTO t VALUES (1)", "END"]);
+        assert_eq!(rejoin_inline_triggers(plain.clone()), plain);
+    }
+
+    #[test]
     fn drop_function_cascade_is_folded_into_the_name() {
         let out = preprocess("DROP FUNCTION IF EXISTS public.Audit_Fn() CASCADE;")
             .unwrap()
@@ -1063,6 +1255,8 @@ mod tests {
             out.starts_with("DROP FUNCTION IF EXISTS \"") && out.ends_with("() CASCADE;"),
             "{out}"
         );
+        let quoted = format!("\"{}\"", &out[start..end]);
+        assert_eq!(decode_drop_function(&quoted), ("audit_fn".to_string(), true));
         assert_eq!(decode_drop_function("audit_fn"), ("audit_fn".to_string(), false));
         assert!(matches!(preprocess("DROP TABLE t CASCADE").unwrap(), Cow::Borrowed(_)));
     }

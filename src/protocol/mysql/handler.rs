@@ -939,10 +939,6 @@ fn decode_binary_param(payload: &mut Bytes, mysql_type: u8, unsigned: bool) -> R
 /// (`pg_split_sql_respecting_quotes`) already tracked both regions; only this
 /// one did not.
 fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
-    // A CREATE TRIGGER with an inline body (`BEGIN …; …; END`) is one statement.
-    if crate::sql::trigger_syntax::is_inline_trigger(sql) {
-        return vec![sql.trim().to_string()];
-    }
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut in_single_quote = false;
@@ -1000,7 +996,8 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
         statements.push(trimmed);
     }
 
-    statements
+    // A CREATE TRIGGER with an inline body (`BEGIN …; …; END`) is one statement.
+    crate::sql::trigger_syntax::rejoin_inline_triggers(statements)
 }
 
 /// Spec R5.1: a statement MySQL commits the open transaction for before it runs, and

@@ -9339,8 +9339,8 @@ impl<'a> Planner<'a> {
         exec_body: TriggerExecBody,
         characteristics: Option<ConstraintCharacteristics>,
     ) -> Result<LogicalPlan> {
-        // Convert trigger name
-        let trigger_name = name.to_string();
+        // Convert trigger name (a quoted name is the name without its quotes)
+        let trigger_name = crate::sql::trigger_syntax::trigger_name_of(&name);
 
         // Convert table name — the trigger's TARGET table is schema-resolved
         // through the session `search_path` (bare `t` under a non-`public`
@@ -9544,7 +9544,7 @@ impl<'a> Planner<'a> {
         }
 
         Ok(LogicalPlan::DropTrigger {
-            name: trigger_name.to_string(),
+            name: crate::sql::trigger_syntax::trigger_name_of(&trigger_name),
             // Resolve the trigger's target table through the session
             // `search_path`, matching how CREATE TRIGGER registered it.
             table_name: Some(self.resolve_table_ref(&table_name)),

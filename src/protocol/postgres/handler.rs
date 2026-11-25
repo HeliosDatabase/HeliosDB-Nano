@@ -5838,10 +5838,6 @@ fn single_value_to_pg_text(value: &Value, codec: Option<&super::codec::ColumnCod
 /// `Planner::repair_sqlparser_string` re-decodes exactly this mangling —
 /// but identifiers and `E'…'` literals did not.
 pub(crate) fn pg_split_sql_respecting_quotes(sql: &str) -> Vec<String> {
-    // A CREATE TRIGGER with an inline body (`BEGIN …; …; END`) is one statement.
-    if crate::sql::trigger_syntax::is_inline_trigger(sql) {
-        return vec![sql.trim().to_string()];
-    }
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut in_single_quote = false;
@@ -6021,7 +6017,8 @@ pub(crate) fn pg_split_sql_respecting_quotes(sql: &str) -> Vec<String> {
     if !trimmed.is_empty() && !pg_stmt_is_only_comment(&trimmed) {
         statements.push(trimmed);
     }
-    statements
+    // A CREATE TRIGGER with an inline body (`BEGIN …; …; END`) is one statement.
+    crate::sql::trigger_syntax::rejoin_inline_triggers(statements)
 }
 
 /// KanttBan #23 phase 2.7: return true if `stmt` (already trimmed)
