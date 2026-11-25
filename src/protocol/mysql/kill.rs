@@ -18,7 +18,7 @@ use super::vars::{strip_keyword, VarError};
 
 /// What ends one MySQL connection from another.
 #[derive(Debug)]
-pub(crate) struct KillSwitch {
+pub struct KillSwitch {
     engine_instance: u64,
     killed: AtomicBool,
     notify: tokio::sync::Notify,
@@ -50,7 +50,7 @@ fn registry() -> &'static DashMap<i32, Arc<KillSwitch>> {
 }
 
 /// Register the MySQL connection whose session has backend id `pid`.
-pub(crate) fn register(pid: i32, engine_instance: u64) -> Arc<KillSwitch> {
+pub fn register(pid: i32, engine_instance: u64) -> Arc<KillSwitch> {
     let switch = Arc::new(KillSwitch {
         engine_instance,
         killed: AtomicBool::new(false),
@@ -61,12 +61,12 @@ pub(crate) fn register(pid: i32, engine_instance: u64) -> Arc<KillSwitch> {
 }
 
 /// Forget a connection that ended.
-pub(crate) fn unregister(pid: i32) {
+pub fn unregister(pid: i32) {
     registry().remove(&pid);
 }
 
 /// The switch of the live MySQL connection `pid` of this engine.
-pub(crate) fn find(pid: i32, engine_instance: u64) -> Option<Arc<KillSwitch>> {
+pub fn find(pid: i32, engine_instance: u64) -> Option<Arc<KillSwitch>> {
     registry()
         .get(&pid)
         .map(|entry| Arc::clone(entry.value()))
@@ -75,13 +75,13 @@ pub(crate) fn find(pid: i32, engine_instance: u64) -> Option<Arc<KillSwitch>> {
 
 /// What a `KILL` statement asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KillTarget {
+pub enum KillTarget {
     Connection,
     Query,
 }
 
 /// Read `KILL [CONNECTION | QUERY] id`. `None`: not a `KILL` statement.
-pub(crate) fn parse_kill(sql: &str) -> Option<Result<(KillTarget, i64), VarError>> {
+pub fn parse_kill(sql: &str) -> Option<Result<(KillTarget, i64), VarError>> {
     let rest = strip_keyword(sql.trim().trim_end_matches(';').trim(), "KILL")?;
     let (target, id_text) = if let Some(rest) = strip_keyword(rest, "QUERY") {
         (KillTarget::Query, rest)

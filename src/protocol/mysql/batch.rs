@@ -11,7 +11,7 @@
 /// The statements of `sql`, in order, without their separators. Empty
 /// statements (a trailing `;`, `;;`, or a piece that is only comments) are
 /// left out.
-pub(crate) fn split_statements(sql: &str) -> Vec<&str> {
+pub fn split_statements(sql: &str) -> Vec<&str> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -84,7 +84,7 @@ fn keep<'a>(out: &mut Vec<&'a str>, sql: &'a str, from: usize, to: usize) {
 /// `/*!40101 SET NAMES utf8mb4 */`: MySQL runs it, and a dump's settings
 /// (`FOREIGN_KEY_CHECKS=0`, `SQL_MODE`, the saved `@OLD_...` values) depend on
 /// that. Other version comments keep being skipped as comments.
-pub(crate) fn versioned_set(statement: &str) -> Option<&str> {
+pub fn versioned_set(statement: &str) -> Option<&str> {
     let inner = statement.trim().strip_prefix("/*!")?.strip_suffix("*/")?;
     if inner.contains("*/") {
         return None;
@@ -96,7 +96,7 @@ pub(crate) fn versioned_set(statement: &str) -> Option<&str> {
 /// A statement on one line, for the statement log (`mysql_statements`): a
 /// backslash, a line feed and a carriage return are written `\\`, `\n` and
 /// `\r`, so one log line is one statement and the text can be read back.
-pub(crate) fn one_line(statement: &str) -> String {
+pub fn one_line(statement: &str) -> String {
     let mut out = String::with_capacity(statement.len());
     for ch in statement.chars() {
         match ch {
@@ -137,7 +137,7 @@ mod tests {
             split_statements("SELECT a #> '{x}' FROM t; SELECT 2"),
             ["SELECT a #> '{x}' FROM t", "SELECT 2"]
         );
-        assert!(split_statements(" ; /* only a comment */ ; ").is_empty());
+        assert_eq!(split_statements(" ; /* only a comment */ ; "), Vec::<&str>::new());
         assert_eq!(
             split_statements("/*!40014 SET FOREIGN_KEY_CHECKS=0 */; /*!40000 ALTER TABLE t DISABLE KEYS */;"),
             ["/*!40014 SET FOREIGN_KEY_CHECKS=0 */"]

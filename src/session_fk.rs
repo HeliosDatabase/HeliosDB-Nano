@@ -13,7 +13,7 @@ use crate::sql::SettingValue;
 use crate::{EmbeddedDatabase, FkValidationMode};
 
 /// The session value that turns foreign-key checking off (`false`).
-pub(crate) const FOREIGN_KEY_CHECKS: &str = "mysql.foreign_key_checks";
+pub const FOREIGN_KEY_CHECKS: &str = "mysql.foreign_key_checks";
 
 impl EmbeddedDatabase {
     /// The foreign-key mode for the statement running on this thread: off when

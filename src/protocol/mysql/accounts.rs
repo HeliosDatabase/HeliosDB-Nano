@@ -10,7 +10,7 @@ use super::vars::{is_single_literal, quote_literal, split_top_level, strip_keywo
 
 /// One account statement, as the role statements that carry it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AccountStatement {
+pub enum AccountStatement {
     /// `CREATE USER`: per account, its name and the password to give it.
     Create {
         if_not_exists: bool,
@@ -35,7 +35,7 @@ fn refused(operation: &str, account: &str, reason: &str) -> VarError {
 
 /// Read `'name'@'host'` (any quoting, host optional). `Ok(None)` is the
 /// session's own account (`CURRENT_USER`, `USER()`).
-pub(crate) fn parse_account(operation: &str, text: &str) -> Result<Option<String>, VarError> {
+pub fn parse_account(operation: &str, text: &str) -> Result<Option<String>, VarError> {
     let text = text.trim();
     let upper = text.to_ascii_uppercase();
     if matches!(upper.as_str(), "CURRENT_USER" | "CURRENT_USER()" | "USER()") {
@@ -144,16 +144,15 @@ fn split_account_clause(piece: &str) -> (&str, &str) {
 }
 
 /// Read an account statement. `None`: the statement is not one.
-pub(crate) fn parse_account_statement(sql: &str) -> Option<Result<AccountStatement, VarError>> {
+pub fn parse_account_statement(sql: &str) -> Option<Result<AccountStatement, VarError>> {
     let sql = sql.trim().trim_end_matches(';').trim();
     let (operation, rest) = if let Some(rest) = strip_keyword(sql, "CREATE").and_then(|r| strip_keyword(r, "USER")) {
         ("CREATE USER", rest)
     } else if let Some(rest) = strip_keyword(sql, "ALTER").and_then(|r| strip_keyword(r, "USER")) {
         ("ALTER USER", rest)
-    } else if let Some(rest) = strip_keyword(sql, "DROP").and_then(|r| strip_keyword(r, "USER")) {
-        ("DROP USER", rest)
     } else {
-        return None;
+        let rest = strip_keyword(sql, "DROP").and_then(|r| strip_keyword(r, "USER"))?;
+        ("DROP USER", rest)
     };
     Some(parse_body(operation, rest))
 }
@@ -224,7 +223,7 @@ fn parse_body(operation: &str, rest: &str) -> Result<AccountStatement, VarError>
 }
 
 /// `SET PASSWORD [FOR account] = 'text'` as an account statement.
-pub(crate) fn set_password_statement(account: Option<&str>, expr: &str) -> Result<AccountStatement, VarError> {
+pub fn set_password_statement(account: Option<&str>, expr: &str) -> Result<AccountStatement, VarError> {
     let name = match account {
         Some(text) => parse_account("SET PASSWORD", text)?,
         None => None,
@@ -243,12 +242,12 @@ pub(crate) fn set_password_statement(account: Option<&str>, expr: &str) -> Resul
 }
 
 /// `"name"`: a role name the engine keeps exactly as written.
-pub(crate) fn quote_role(name: &str) -> String {
+pub fn quote_role(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// The role statement that creates `name`.
-pub(crate) fn create_role_sql(name: &str, password: Option<&str>) -> String {
+pub fn create_role_sql(name: &str, password: Option<&str>) -> String {
     match password {
         Some(password) => format!(
             "CREATE ROLE {} LOGIN PASSWORD {}",
@@ -260,12 +259,12 @@ pub(crate) fn create_role_sql(name: &str, password: Option<&str>) -> String {
 }
 
 /// The role statement that sets `name`'s password.
-pub(crate) fn alter_role_password_sql(name: &str, password: &str) -> String {
+pub fn alter_role_password_sql(name: &str, password: &str) -> String {
     format!("ALTER ROLE {} PASSWORD {}", quote_role(name), quote_literal(password))
 }
 
 /// The role statement that drops `name`.
-pub(crate) fn drop_role_sql(name: &str) -> String {
+pub fn drop_role_sql(name: &str) -> String {
     format!("DROP ROLE {}", quote_role(name))
 }
 

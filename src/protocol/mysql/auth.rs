@@ -81,7 +81,7 @@ impl std::fmt::Debug for MysqlAuth {
         f.debug_struct("MysqlAuth")
             .field("method", &self.manager.method())
             .field("rsa", &self.rsa.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

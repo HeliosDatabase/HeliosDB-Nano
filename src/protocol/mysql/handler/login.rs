@@ -10,7 +10,7 @@ use crate::protocol::mysql::auth::{
     self, MysqlAuth, CACHING_SHA2_PASSWORD, FAST_AUTH_SUCCESS, MYSQL_CLEAR_PASSWORD, NEEDS_SECURE_TRANSPORT,
     PERFORM_FULL_AUTHENTICATION, REQUEST_PUBLIC_KEY,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// How a login attempt ended.
 enum LoginOutcome {
@@ -28,7 +28,7 @@ fn strip_terminator(mut bytes: Vec<u8>) -> Zeroizing<String> {
         bytes.pop();
     }
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    bytes.iter_mut().for_each(|b| *b = 0);
+    bytes.zeroize();
     Zeroizing::new(text)
 }
 

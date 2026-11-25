@@ -13,7 +13,7 @@ use crate::protocol::mysql::vars::{
 use crate::session::IsolationLevel;
 
 /// The session GUC that carries `foreign_key_checks = 0` to the engine.
-pub(crate) const FOREIGN_KEY_CHECKS_GUC: &str = "mysql.foreign_key_checks";
+pub const FOREIGN_KEY_CHECKS_GUC: &str = "mysql.foreign_key_checks";
 
 /// A transaction control statement of the MySQL wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

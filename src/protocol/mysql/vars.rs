@@ -26,7 +26,7 @@ use crate::Value;
 /// Why a `SET` or a variable read was refused: the MySQL error number, its
 /// SQLSTATE and the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VarError {
+pub struct VarError {
     pub code: u16,
     pub state: &'static str,
     pub message: String,
@@ -99,7 +99,7 @@ impl VarError {
 
 /// Which values a variable takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rule {
+pub enum Rule {
     /// `ON` / `OFF` (`1` / `0`, `TRUE` / `FALSE`).
     Bool,
     /// A boolean this server behaves as one value of: the other is refused.
@@ -128,7 +128,7 @@ pub(crate) enum Rule {
 
 /// One system variable.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct VarDef {
+pub struct VarDef {
     pub name: &'static str,
     pub default: &'static str,
     pub rule: Rule,
@@ -150,7 +150,7 @@ const fn v(name: &'static str, default: &'static str, rule: Rule, effect: &'stat
 const INT_ANY: Rule = Rule::Int { min: 0, max: i64::MAX };
 
 /// The SQL modes a fresh session reports: the ones this server behaves as.
-pub(crate) const DEFAULT_SQL_MODE: &str =
+pub const DEFAULT_SQL_MODE: &str =
     "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
 
 /// SQL modes that can be listed: the strict family (this server is always
@@ -197,7 +197,7 @@ const SQL_MODES_REFUSED: &[&str] = &[
 ];
 
 /// Every system variable the MySQL listener knows, sorted by name.
-pub(crate) static VARS: &[VarDef] = &[
+pub static VARS: &[VarDef] = &[
     v("auto_increment_increment", "1", Rule::IntFixed(1), "only 1: generated keys step by one"),
     v("auto_increment_offset", "1", Rule::IntFixed(1), "only 1: generated keys start at one"),
     v("autocommit", "ON", Rule::Bool, "OFF: the first statement that reads or writes a table opens a transaction that stays open until COMMIT or ROLLBACK"),
@@ -288,7 +288,7 @@ fn canonical_name(name: &str) -> &str {
 }
 
 /// The definition of `name` (lower case; old spellings included).
-pub(crate) fn find(name: &str) -> Option<&'static VarDef> {
+pub fn find(name: &str) -> Option<&'static VarDef> {
     let name = canonical_name(name);
     VARS.binary_search_by(|def| def.name.cmp(name))
         .ok()
@@ -297,7 +297,7 @@ pub(crate) fn find(name: &str) -> Option<&'static VarDef> {
 
 /// A value as written in a `SET`.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum RawValue {
+pub enum RawValue {
     /// `DEFAULT`.
     Default,
     /// `NULL`.
@@ -320,7 +320,7 @@ fn on_off(on: bool) -> String {
 
 /// A MySQL isolation level spelling (`READ-COMMITTED`, `read committed`, ...) in
 /// the `@@transaction_isolation` form.
-pub(crate) fn normalize_isolation(text: &str) -> Option<&'static str> {
+pub fn normalize_isolation(text: &str) -> Option<&'static str> {
     let folded: String = text
         .trim()
         .chars()
@@ -371,7 +371,7 @@ fn normalize_sql_mode(name: &str, text: &str) -> Result<String, VarError> {
 }
 
 /// Check `raw` against the variable's rule and return the text to store.
-pub(crate) fn normalize(def: &VarDef, raw: &RawValue) -> Result<String, VarError> {
+pub fn normalize(def: &VarDef, raw: &RawValue) -> Result<String, VarError> {
     let name = def.name;
     let text = match raw {
         RawValue::Default => {
@@ -484,7 +484,7 @@ pub(crate) fn normalize(def: &VarDef, raw: &RawValue) -> Result<String, VarError
 
 /// The variables one connection has set, and its user variables.
 #[derive(Debug, Default)]
-pub(crate) struct SessionVars {
+pub struct SessionVars {
     values: HashMap<&'static str, String>,
     user: HashMap<String, Value>,
 }
@@ -543,7 +543,7 @@ impl SessionVars {
 }
 
 /// How a stored value is sent as a `SELECT @@name` cell.
-pub(crate) fn select_value(def: &VarDef, stored: &str) -> Value {
+pub fn select_value(def: &VarDef, stored: &str) -> Value {
     match def.rule {
         Rule::Bool | Rule::BoolFixed(_) => Value::Int8(i64::from(stored == "ON")),
         Rule::Int { .. } | Rule::IntFixed(_) => stored.parse().map_or_else(|_| text_value(stored), Value::Int8),
@@ -577,7 +577,7 @@ fn text_value(text: &str) -> Value {
 }
 
 /// A value as a SQL literal the engine reads back as the same value.
-pub(crate) fn sql_literal(value: &Value) -> String {
+pub fn sql_literal(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_string(),
         Value::Boolean(b) => if *b { "1" } else { "0" }.to_string(),
@@ -593,7 +593,7 @@ pub(crate) fn sql_literal(value: &Value) -> String {
 }
 
 /// `'text'` with embedded quotes doubled.
-pub(crate) fn quote_literal(text: &str) -> String {
+pub fn quote_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('\'');
     for ch in text.chars() {
@@ -612,14 +612,14 @@ pub(crate) fn quote_literal(text: &str) -> String {
 
 /// Whose value a `SET` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Scope {
+pub enum Scope {
     Session,
     Global,
 }
 
 /// One thing a `SET` statement does.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Assignment {
+pub enum Assignment {
     /// `[GLOBAL | SESSION] name = expr` / `@@[scope.]name = expr`.
     System { scope: Scope, name: String, expr: String },
     /// `@name = expr` / `@name := expr`.
@@ -645,7 +645,7 @@ pub(crate) enum Assignment {
 
 /// Split `text` at the top-level occurrences of `separator`: outside quotes,
 /// backticks and parentheses.
-pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
+pub fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
@@ -681,7 +681,7 @@ pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
 }
 
 /// Strip a leading keyword (whole word, any case) and the space after it.
-pub(crate) fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+pub fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
     let head = text.get(..keyword.len())?;
     if !head.eq_ignore_ascii_case(keyword) {
         return None;
@@ -695,7 +695,7 @@ pub(crate) fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str>
 }
 
 /// The text of a quoted word or a bare one: `'utf8mb4'`, `utf8mb4`, `` `x` ``.
-pub(crate) fn unquote_word(text: &str) -> String {
+pub fn unquote_word(text: &str) -> String {
     let text = text.trim();
     let bytes = text.as_bytes();
     match (bytes.first(), bytes.last()) {
@@ -707,7 +707,7 @@ pub(crate) fn unquote_word(text: &str) -> String {
 }
 
 /// The contents of a MySQL string literal with its escapes resolved.
-pub(crate) fn unescape_literal(inner: &str, quote: char) -> String {
+pub fn unescape_literal(inner: &str, quote: char) -> String {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -733,7 +733,7 @@ pub(crate) fn unescape_literal(inner: &str, quote: char) -> String {
 }
 
 /// Is `text` one complete quoted literal (`'...'` or `"..."`)?
-pub(crate) fn is_single_literal(text: &str) -> bool {
+pub fn is_single_literal(text: &str) -> bool {
     let text = text.trim();
     let Some(open) = text.chars().next().filter(|c| *c == '\'' || *c == '"') else {
         return false;
@@ -824,7 +824,7 @@ fn find_assign(piece: &str) -> Option<(usize, usize)> {
 }
 
 /// Read the body of a `SET` statement (the text after `SET`).
-pub(crate) fn parse_set(body: &str) -> Result<Vec<Assignment>, VarError> {
+pub fn parse_set(body: &str) -> Result<Vec<Assignment>, VarError> {
     let body = body.trim().trim_end_matches(';').trim();
     if body.is_empty() {
         return Err(VarError::syntax("SET"));
@@ -955,14 +955,14 @@ pub(crate) fn parse_set(body: &str) -> Result<Vec<Assignment>, VarError> {
 
 /// A variable a statement names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RefKind {
+pub enum RefKind {
     System { global: bool, name: String },
     User { name: String },
 }
 
 /// One `@@name` or `@name` in a statement's code, as a byte range.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VarRef {
+pub struct VarRef {
     pub start: usize,
     pub end: usize,
     pub kind: RefKind,
@@ -979,7 +979,7 @@ fn is_name_byte(b: u8) -> bool {
 /// An `@` directly after a name, a quote or another `@` is not a variable
 /// (`'user'@'host'`, PostgreSQL's `@>` and `<@` operators, an e-mail address
 /// in an unquoted position).
-pub(crate) fn find_var_refs(sql: &str, view: &str) -> Vec<VarRef> {
+pub fn find_var_refs(sql: &str, view: &str) -> Vec<VarRef> {
     let bytes = view.as_bytes();
     let mut refs = Vec::new();
     let mut i = 0usize;
@@ -1080,7 +1080,7 @@ pub(crate) fn find_var_refs(sql: &str, view: &str) -> Vec<VarRef> {
 
 /// Is the text between `SELECT`/`,` and `,`/`FROM`/end exactly this reference:
 /// a select item of its own, which MySQL names after the variable?
-pub(crate) fn is_bare_select_item(view: &str, start: usize, end: usize) -> bool {
+pub fn is_bare_select_item(view: &str, start: usize, end: usize) -> bool {
     let before = view.get(..start).unwrap_or("").trim_end();
     let before_ok = before.ends_with(',')
         || (before.ends_with("SELECT")
@@ -1101,7 +1101,7 @@ pub(crate) fn is_bare_select_item(view: &str, start: usize, end: usize) -> bool 
 }
 
 /// `"name"` as an identifier the engine keeps verbatim.
-pub(crate) fn quote_alias(name: &str) -> String {
+pub fn quote_alias(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -1109,7 +1109,7 @@ pub(crate) fn quote_alias(name: &str) -> String {
 /// `SELECT @@a [AS x], @b [AS y] [LIMIT 1]`: `(index into refs, column name)`
 /// per item. `None` for anything else, which the engine runs after the
 /// variables are replaced by their values.
-pub(crate) fn variables_only_select(sql: &str, view: &str, refs: &[VarRef]) -> Option<Vec<(usize, String)>> {
+pub fn variables_only_select(sql: &str, view: &str, refs: &[VarRef]) -> Option<Vec<(usize, String)>> {
     let trimmed_view = view.trim_start();
     let offset = view.len() - trimmed_view.len();
     let rest_view = strip_keyword(trimmed_view, "SELECT")?;
@@ -1158,7 +1158,7 @@ pub(crate) fn variables_only_select(sql: &str, view: &str, refs: &[VarRef]) -> O
 
 /// A `LIKE` pattern (`%` and `_`, backslash escapes) matched without case,
 /// as `SHOW VARIABLES LIKE` matches names.
-pub(crate) fn like_match(value: &str, pattern: &str) -> bool {
+pub fn like_match(value: &str, pattern: &str) -> bool {
     fn step(value: &[char], pattern: &[char]) -> bool {
         match pattern.split_first() {
             None => value.is_empty(),
@@ -1180,7 +1180,7 @@ pub(crate) fn like_match(value: &str, pattern: &str) -> bool {
 
 /// The filter of `SHOW VARIABLES` / `SHOW STATUS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ShowFilter {
+pub enum ShowFilter {
     All,
     /// `LIKE 'pattern'`.
     Like(String),
@@ -1199,7 +1199,7 @@ impl ShowFilter {
 }
 
 /// Read the filter that follows `SHOW ... VARIABLES` / `STATUS`.
-pub(crate) fn parse_show_filter(rest: &str) -> Result<ShowFilter, VarError> {
+pub fn parse_show_filter(rest: &str) -> Result<ShowFilter, VarError> {
     let rest = rest.trim().trim_end_matches(';').trim();
     if rest.is_empty() {
         return Ok(ShowFilter::All);
@@ -1482,9 +1482,9 @@ mod tests {
         );
         assert_eq!(&sql[refs[0].start..refs[0].end], "@@session.sql_mode");
         // An account name and a PostgreSQL operator are not variables.
-        assert!(refs_of("CREATE USER 'u'@'localhost' IDENTIFIED BY 'p'").is_empty());
-        assert!(refs_of("SELECT a @@ b, c <@ d, e @> f FROM t").is_empty());
-        assert!(refs_of("SELECT v @@to_tsquery('x') FROM t").is_empty());
+        assert_eq!(refs_of("CREATE USER 'u'@'localhost' IDENTIFIED BY 'p'").len(), 0);
+        assert_eq!(refs_of("SELECT a @@ b, c <@ d, e @> f FROM t").len(), 0);
+        assert_eq!(refs_of("SELECT v @@to_tsquery('x') FROM t").len(), 0);
     }
 
     #[test]
