@@ -21885,6 +21885,17 @@ impl EmbeddedDatabase {
         if let Some(count) = self.try_handle_comment_statement(sql)? {
             return Ok(count);
         }
+        // REINDEX, CREATE/DROP DOMAIN and CREATE TABLESPACE have no grammar in the
+        // parser: answered here as `execute` answers them.
+        if let Some(count) = self.try_handle_reindex_statement(sql)? {
+            return Ok(count);
+        }
+        if let Some(count) = self.try_handle_domain_ddl_statement(sql)? {
+            return Ok(count);
+        }
+        if let Some(count) = self.try_handle_create_tablespace_statement(sql)? {
+            return Ok(count);
+        }
         if let Some((rows, _schema)) = self.try_handle_params_family_setting_statement(sql)? {
             return Ok(rows.len() as u64);
         }

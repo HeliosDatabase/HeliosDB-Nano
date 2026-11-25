@@ -81,6 +81,19 @@ The whole statement is ONE atomic write (4.42.0+): every clause, the rows any of
 - A prepared statement that was Described, whose result shape then changed (names or types), is refused at Execute with `0A000` `cached plan must not change result type`, with nothing having run, and `R = RevalidateCachedQuery` as PostgreSQL sends it, so asyncpg and pgjdbc prepare it again and retry: prepare it again, or Describe it again. A portal is bound by its own Describe, else by its statement's. One that was never Described runs under the new shape, unless its Bind gave one result format per column of the old width.
 - On a branch, `ADD COLUMN` still copies every row the branch sees into the branch (same rules for the value), and `MERGE BRANCH … INTO main` adds the column to main by missing value, rewriting no row of main. A `NOT NULL` column with no value merges if every row of main goes with the merge (the branch deleted or changed it), and is refused `23502` before anything lands if one stays.
 
+### Recipe 2b: The DDL migration tools emit
+```sql
+ALTER TABLE posts ALTER COLUMN status SET DEFAULT 'draft';        -- later INSERTs use it; rows that exist keep their values
+ALTER TABLE posts ALTER COLUMN title SET NOT NULL;                -- 23502 naming the column if a row holds NULL
+ALTER TABLE posts ALTER COLUMN views TYPE BIGINT USING views::BIGINT;  -- rewrites the rows in the statement's one write
+ALTER TABLE posts ADD COLUMN slug TEXT GENERATED ALWAYS AS (lower(title)) STORED;
+COMMENT ON TABLE posts IS 'blog posts';                            -- stored; pg_description, obj_description(), dumps carry it
+REINDEX TABLE posts;                                               -- rebuilds the indexes from the rows
+```
+- `ALTER COLUMN` forms: `SET DEFAULT`, `DROP DEFAULT`, `SET NOT NULL`, `DROP NOT NULL`, `TYPE … [USING …]`, `ADD GENERATED … AS IDENTITY`, `DROP IDENTITY`, `SET STATISTICS`. Any other form answers `0A000` and names itself. `TYPE` is refused (0A000) for a column a view, a generated column, a vector or expression index uses; an `AS OF` read before a type change is refused, as across a rename.
+- A generated column is `STORED` only (`VIRTUAL` is `0A000`): computed on INSERT and when an UPDATE sets a column it reads, `428C9` on a direct write, `42P17` for a non-immutable expression.
+- `CREATE DOMAIN` and `CREATE TABLESPACE` are refused (`0A000`): declare the base type and constraints on the column.
+
 ### Recipe 3: HNSW vector index for similarity search
 ```sql
 CREATE TABLE docs (

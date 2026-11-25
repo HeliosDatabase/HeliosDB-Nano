@@ -170,6 +170,11 @@ impl EmbeddedDatabase {
     /// Rebuild `only`, or every tree index of `table`, from the table's rows (see
     /// the module docs). Returns the indexes rebuilt.
     fn reindex_table(&self, table: &str, only: Option<&str>) -> Result<u64> {
+        // Asked before the lock too: the lock would wait for the very transaction
+        // that holds the rows (the caller's own, in a session), not answer.
+        if self.storage.has_uncommitted_writes_for_table(table) {
+            return Err(Error::ddl_over_staged_rows("REINDEX", table));
+        }
         let scope = self.storage.table_locks().statement_scope();
         scope.lock_exclusive(self.storage.statement_lock_level(), table, "REINDEX")?;
         // A transaction's staged rows are in the old trees and not in the table's
