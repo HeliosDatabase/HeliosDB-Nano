@@ -12,15 +12,15 @@ use crate::storage::StorageEngine;
 use crate::{Result, Tuple, Value};
 
 /// `pg_class`'s own id.
-pub(crate) const PG_CLASS_OID: i32 = 1259;
+pub const PG_CLASS_OID: i32 = 1259;
 /// `pg_namespace`'s own id.
-pub(crate) const PG_NAMESPACE_OID: i32 = 2615;
+pub const PG_NAMESPACE_OID: i32 = 2615;
 /// `pg_constraint`'s own id.
-pub(crate) const PG_CONSTRAINT_CLASS_OID: i32 = 2606;
+pub const PG_CONSTRAINT_CLASS_OID: i32 = 2606;
 
 /// One row of `pg_description`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Description {
+pub struct Description {
     pub objoid: i32,
     pub classoid: i32,
     pub objsubid: i32,
@@ -28,7 +28,7 @@ pub(crate) struct Description {
 }
 
 /// Every comment that has an object id.
-pub(crate) fn descriptions(storage: &StorageEngine) -> Result<Vec<Description>> {
+pub fn descriptions(storage: &StorageEngine) -> Result<Vec<Description>> {
     let catalog = storage.catalog();
     let comments = catalog.list_comments()?;
     if comments.is_empty() {
@@ -125,7 +125,7 @@ pub(crate) fn descriptions(storage: &StorageEngine) -> Result<Vec<Description>> 
 const PG_CONSTRAINT_CONRELID_POSITION: usize = 4;
 
 /// `pg_description`'s rows.
-pub(crate) fn execute_pg_description(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+pub fn execute_pg_description(storage: &StorageEngine) -> Result<Vec<Tuple>> {
     Ok(descriptions(storage)?
         .into_iter()
         .map(|row| {

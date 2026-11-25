@@ -5,7 +5,7 @@
 
 /// A lexical piece of a statement: where it is, at which parenthesis depth, and
 /// whether it is a bare word (a keyword or an unquoted identifier).
-pub(crate) struct Piece {
+pub struct Piece {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) depth: usize,
@@ -14,7 +14,7 @@ pub(crate) struct Piece {
 
 /// `sql` in pieces: words, quoted identifiers, string literals and single
 /// punctuation characters. Comments were removed by the parser before this runs.
-pub(crate) fn pieces(sql: &str) -> Vec<Piece> {
+pub fn pieces(sql: &str) -> Vec<Piece> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
     let mut depth = 0usize;

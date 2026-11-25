@@ -250,9 +250,7 @@ fn comment_sql(comment: &StoredComment) -> String {
 
 /// Every stored comment as a `COMMENT ON` statement, tables before their
 /// columns, for a dump; each with the table it belongs to, if it belongs to one.
-pub(crate) fn comment_dump_entries(
-    storage: &crate::storage::StorageEngine,
-) -> Result<Vec<crate::storage::dump::CommentDump>> {
+pub fn comment_dump_entries(storage: &crate::storage::StorageEngine) -> Result<Vec<crate::storage::dump::CommentDump>> {
     let mut comments = storage.catalog().list_comments()?;
     let rank = |kind: &str| match kind {
         "schema" => 0,
@@ -284,7 +282,7 @@ pub(crate) fn comment_dump_entries(
 
 /// `obj_description(oid [, catalog])`, `col_description(table oid, column number)`
 /// and `shobj_description(oid, catalog)`: the stored comment, or NULL.
-pub(crate) fn description_function(function: &str, args: &[Value]) -> Result<Value> {
+pub fn description_function(function: &str, args: &[Value]) -> Result<Value> {
     use crate::sql::phase3::system_views::comment_views::{
         descriptions, PG_CLASS_OID, PG_CONSTRAINT_CLASS_OID, PG_NAMESPACE_OID,
     };

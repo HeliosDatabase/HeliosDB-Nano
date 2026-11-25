@@ -36,7 +36,7 @@ const UNSUPPORTED_MARKER: &str = "helios_alter_column_unsupported";
 
 /// The refusal of an `ALTER TABLE` form that has no plan: SQLSTATE 0A000, the
 /// form in SQL words.
-pub(crate) fn unsupported_form(form: &str) -> Error {
+pub fn unsupported_form(form: &str) -> Error {
     let mut words: String = form.split_whitespace().collect::<Vec<_>>().join(" ");
     if words.chars().count() > 120 {
         words = words.chars().take(120).collect::<String>() + "…";
@@ -45,7 +45,7 @@ pub(crate) fn unsupported_form(form: &str) -> Error {
 }
 
 /// The refusal of a parsed `ALTER TABLE` operation that has no plan.
-pub(crate) fn unsupported_operation(operation: &AlterTableOperation) -> Error {
+pub fn unsupported_operation(operation: &AlterTableOperation) -> Error {
     unsupported_form(&operation.to_string())
 }
 
@@ -56,7 +56,7 @@ fn marker_argument<'t>(text: &'t str, marker: &str) -> Option<&'t str> {
 }
 
 /// One `ALTER [COLUMN] column <operation>` clause as a plan.
-pub(crate) fn plan_alter_column(
+pub fn plan_alter_column(
     planner: &Planner<'_>,
     table_name: String,
     column: &Ident,
@@ -118,7 +118,7 @@ pub(crate) fn plan_alter_column(
 /// Rewrite the `ALTER [COLUMN] c <form>` clauses of one `ALTER TABLE` statement
 /// whose form sqlparser cannot read (see the module docs). `None` when `sql` is
 /// not an `ALTER TABLE` statement or holds no such clause.
-pub(crate) fn rewrite_unparsed_forms(sql: &str) -> Option<String> {
+pub fn rewrite_unparsed_forms(sql: &str) -> Option<String> {
     let pieces = pieces(sql);
     let text = |piece: &Piece| sql.get(piece.start..piece.end).unwrap_or_default();
     let is = |index: usize, keyword: &str| {

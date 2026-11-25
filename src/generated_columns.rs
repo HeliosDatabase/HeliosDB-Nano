@@ -148,7 +148,9 @@ pub(crate) fn columns_read(expr: &LogicalExpr, out: &mut Vec<String>) {
         }
         LogicalExpr::InList { expr, list, .. } => {
             columns_read(expr, out);
-            list.iter().for_each(|item| columns_read(item, out));
+            for item in list {
+                columns_read(item, out);
+            }
         }
         LogicalExpr::ArraySubscript { array, index } => {
             columns_read(array, out);
