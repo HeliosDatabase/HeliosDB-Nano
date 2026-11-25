@@ -8,6 +8,9 @@
 //!   `ALTER … OWNER TO`.
 //! * [`functions`]: `has_table_privilege` and its siblings.
 //! * [`mysql`]: the MySQL wording of a refusal.
+//! * [`request`]: who an HTTP request runs as, and what a role may reach there.
+//! * `utility`: the statements that never become a plan (a setting that
+//!   reaches every connection, `COMMENT ON`).
 //!
 //! The gate is one function ([`gate::check_plan`]) called from every place a
 //! plan is about to run, before any row policy is applied:
@@ -26,7 +29,9 @@ pub mod functions;
 pub mod gate;
 pub mod mysql;
 pub mod ownership;
+pub mod request;
 pub mod statement;
+mod utility;
 pub(crate) mod views;
 
 pub use access::{Principal, SessionAccess};
@@ -51,6 +56,10 @@ const SUPERUSER_ONLY_UTILITIES: [&[&str]; 12] = [
     &["ALTER", "TABLESPACE"],
     &["CREATE", "DOMAIN"],
 ];
+
+/// The verbs of the statements that can be answered without a plan (the
+/// primary-key and single-row paths, the result caches).
+const ROW_VERBS: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "DELETE"];
 
 fn leading_words(sql: &str, count: usize) -> Vec<String> {
     sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -138,14 +147,51 @@ impl EmbeddedDatabase {
         if crate::sql::Parser::is_partition_attach_detach_statement(sql) {
             return Err(gate::denied_to("attach or detach a partition: must be superuser"));
         }
+        utility::check(self, &gate, &stripped)?;
         match self.parameterized_plan_stamped(sql) {
             Ok(stamped) => gate.statement(&stamped.plan),
             Err(error) if gate::is_permission_error(&error) => Err(error),
+            // A statement that reads or writes rows is planned to be checked.
+            // The paths that answer one without planning read its text with
+            // parsers of their own, and none of them may run a spelling the
+            // planner did not accept: the role gets the planner's error.
+            Err(error) if words.first().is_some_and(|word| ROW_VERBS.contains(&word.as_str())) => Err(error),
             // Not a statement the planner plans on its own (several statements,
             // a session command, a syntax error): whatever runs it plans it,
             // and that plan is checked where it runs.
             Err(_) => Ok(()),
         }
+    }
+
+    /// [`Self::privilege_precheck`] for a statement of `session_id` on a route
+    /// that resolves bare names along the session's own `search_path`: the
+    /// plan that is checked has to name the relations the statement will
+    /// reach. The route installs the same search path itself, later.
+    pub(crate) fn privilege_precheck_on_search_path(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+    ) -> Result<()> {
+        if access::nothing_to_check() {
+            return Ok(());
+        }
+        let _search_path = if crate::SESSION_SCHEMA_OVERRIDE_ACTIVE.with(std::cell::Cell::get) {
+            None
+        } else {
+            self.session_schema_override_guard(session_id)
+        };
+        self.privilege_precheck(sql)
+    }
+
+    /// [`Self::privilege_precheck`] as the role of `session_id`, for a
+    /// statement a listener runs outside its session's own entry points.
+    pub(crate) fn privilege_precheck_for_session(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+    ) -> Result<()> {
+        let _identity = self.session_statement_context_guard(session_id)?;
+        self.privilege_precheck_on_search_path(session_id, sql)
     }
 
     /// Create the session of a network connection. Until a role is published
@@ -179,12 +225,10 @@ impl EmbeddedDatabase {
             },
         )
         .map_err(|error| refusal(&format!("the privileges cannot be read ({error})")))?;
-        if gate.has_object_privilege(catalog::DATABASE, database, "CONNECT") {
+        if gate.has_object_privilege(catalog::DATABASE, &catalog::database_key(database), "CONNECT") {
             Ok(())
         } else {
-            Err(refusal(&format!(
-                "role \"{role}\" does not have the CONNECT privilege"
-            )))
+            Err(refusal(&format!("role \"{role}\" does not have the CONNECT privilege")))
         }
     }
 }

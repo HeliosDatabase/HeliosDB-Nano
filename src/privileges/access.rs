@@ -10,6 +10,10 @@
 //!   needs a privilege.
 //! * [`Principal::Role`]: a named role. Checked.
 //!
+//! The login of a wire connection is its session's; an HTTP request has no
+//! session, and its login is the account the HTTP listener authenticated
+//! ([`super::request`]).
+//!
 //! The session's own half of this state ([`SessionAccess`]) lives on
 //! `SessionScopedState`, which every statement entry point already installs as
 //! a thread-local, so the planner, the executor and the expression evaluator
@@ -191,7 +195,15 @@ pub fn login_principal(storage: &StorageEngine, access: Option<&SessionAccess>) 
             Principal::Role { name, operator }
         }
         None if access.is_some_and(SessionAccess::is_network) => Principal::Anonymous,
-        None => Principal::Unrestricted,
+        // An HTTP request has no session: the account its listener
+        // authenticated is the login, classified for each statement.
+        None => match super::request::account() {
+            Some(name) => {
+                let operator = !names_a_role(storage, &name);
+                Principal::Role { name, operator }
+            }
+            None => Principal::Unrestricted,
+        },
     }
 }
 
@@ -222,7 +234,7 @@ pub fn current_principal(storage: &StorageEngine) -> Principal {
 /// statement is unrestricted and no catalog needs to be read. The cheap first
 /// question every entry point asks.
 pub fn nothing_to_check() -> bool {
-    if !crate::session_login_user_is(None) {
+    if !crate::session_login_user_is(None) || super::request::account_is_set() {
         return false;
     }
     // Borrowed, not cloned: this runs per statement and per sequence call.
@@ -243,7 +255,15 @@ pub fn current_user_name() -> String {
             return role.to_string();
         }
     }
-    crate::session_login_user_tls().map_or_else(|| "heliosdb".to_string(), |login| login.to_string())
+    login_name()
+}
+
+/// The login name: a session's, else the account of the HTTP request being
+/// served, else the service user.
+fn login_name() -> String {
+    crate::session_login_user_tls()
+        .or_else(super::request::account)
+        .map_or_else(|| "heliosdb".to_string(), |login| login.to_string())
 }
 
 /// What `session_user` and `current_setting('session_authorization')` answer.
@@ -252,11 +272,17 @@ pub fn session_user_name() -> String {
     if let Some(authorization) = scoped.as_ref().and_then(|state| state.access().authorization()) {
         return authorization.to_string();
     }
-    crate::session_login_user_tls().map_or_else(|| "heliosdb".to_string(), |login| login.to_string())
+    login_name()
 }
 
-/// True while the running statement's role differs from its login: the shared
-/// result cache, which tags entries by login, is bypassed.
+/// True while the running statement's role is not its session's login (`SET
+/// ROLE`, `SET SESSION AUTHORIZATION`, the account of an HTTP request): the
+/// shared result cache, which tags entries by session login, is bypassed.
 pub fn role_override_active() -> bool {
-    crate::SESSION_SCOPED_STATE.with(|slot| slot.borrow().as_ref().is_some_and(|state| state.access().is_overridden()))
+    super::request::account_is_set()
+        || crate::SESSION_SCOPED_STATE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|state| state.access().is_overridden())
+        })
 }

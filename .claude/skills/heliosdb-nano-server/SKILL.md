@@ -306,12 +306,16 @@ heliosdb> \user add reportreader    -- CREATE ROLE "reportreader"
 heliosdb> \user remove olduser      -- DROP ROLE "olduser"
 ```
 **A role made this way (or with `CREATE ROLE ... PASSWORD`) is a catalog record, not a login.** It
-does not become a connectable account, and no privilege is enforced from it (`GRANT` records
-privileges; it does not restrict a connection). `\password <name>` changes nothing: it prints where
+does not become a connectable account by being created. Its grants count, though: since 5.0 a
+session whose login is a role in the catalog runs only what the role was granted (`GRANT` /
+`REVOKE` are enforced on every route; `postgres`, a `SUPERUSER` role, the account given at start
+and the embedded API are not restricted; see `docs/compatibility/privileges.md`).
+`\password <name>` changes nothing: it prints where
 the accounts a server accepts come from, which is the server's own authentication settings
 (`heliosdb-nano start --auth ... --password ...` seeds the admin account; see Recipe 1).
 
-`GRANT ... ON ALL TABLES IN SCHEMA` is not accepted by the planner; grant on a named table.
+`GRANT ... ON ALL TABLES IN SCHEMA` grants on the tables that exist at that moment; a table
+created later needs its own grant (`ALTER DEFAULT PRIVILEGES` is refused with `0A000`).
 
 ### Recipe 7: systemd unit (template — not pre-baked)
 ```ini

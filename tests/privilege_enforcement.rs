@@ -8,7 +8,13 @@
 //! (`execute_params_for_session` / `query_params_for_session`). A check that
 //! landed on one route only cannot pass.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 use heliosdb_nano::session::{IsolationLevel, SessionId};
 use heliosdb_nano::{EmbeddedDatabase, Error, Value};
@@ -24,7 +30,11 @@ fn login(db: &EmbeddedDatabase, role: &str) -> SessionId {
 }
 
 /// The statement routes that return a row count.
-const WRITE_ROUTES: [&str; 3] = ["execute_for_session", "execute_in_session", "execute_params_for_session"];
+const WRITE_ROUTES: [&str; 3] = [
+    "execute_for_session",
+    "execute_in_session",
+    "execute_params_for_session",
+];
 /// The statement routes that return rows.
 const READ_ROUTES: [&str; 3] = [
     "query_with_columns_for_session",
@@ -43,7 +53,9 @@ fn write(db: &EmbeddedDatabase, session: SessionId, route: &str, sql: &str) -> R
 
 fn read(db: &EmbeddedDatabase, session: SessionId, route: &str, sql: &str) -> Result<usize, Error> {
     match route {
-        "query_with_columns_for_session" => db.query_with_columns_for_session(session, sql).map(|(rows, _)| rows.len()),
+        "query_with_columns_for_session" => db
+            .query_with_columns_for_session(session, sql)
+            .map(|(rows, _)| rows.len()),
         "query_in_session" => db.query_in_session(session, sql, &[]).map(|rows| rows.len()),
         "query_params_for_session" => db.query_params_for_session(session, sql, &[]).map(|rows| rows.len()),
         other => panic!("unknown read route {other}"),
@@ -66,8 +78,10 @@ fn setup() -> EmbeddedDatabase {
     let db = db();
     db.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer TEXT, total INT)")
         .unwrap();
-    db.execute("INSERT INTO orders VALUES (1, 'ann', 10), (2, 'bob', 20)").unwrap();
-    db.execute("CREATE TABLE secrets (id INT PRIMARY KEY, body TEXT)").unwrap();
+    db.execute("INSERT INTO orders VALUES (1, 'ann', 10), (2, 'bob', 20)")
+        .unwrap();
+    db.execute("CREATE TABLE secrets (id INT PRIMARY KEY, body TEXT)")
+        .unwrap();
     db.execute("INSERT INTO secrets VALUES (1, 'classified')").unwrap();
     db.execute("CREATE ROLE reader LOGIN").unwrap();
     db
@@ -82,11 +96,7 @@ fn a_role_without_a_grant_reads_nothing_on_any_route() {
     let db = setup();
     let reader = login(&db, "reader");
     for route in READ_ROUTES {
-        assert_denied(
-            read(&db, reader, route, "SELECT * FROM orders"),
-            "table orders",
-            route,
-        );
+        assert_denied(read(&db, reader, route, "SELECT * FROM orders"), "table orders", route);
         assert_denied(
             read(&db, reader, route, "SELECT id FROM orders WHERE id = 1"),
             "table orders",
@@ -160,7 +170,11 @@ fn each_write_privilege_admits_its_own_statement_only() {
                 if statement == allowed {
                     result.unwrap_or_else(|e| panic!("{route}: {privilege} must admit `{statement}`: {e}"));
                 } else {
-                    assert_denied(result, "table orders", &format!("{route}: {privilege} vs `{statement}`"));
+                    assert_denied(
+                        result,
+                        "table orders",
+                        &format!("{route}: {privilege} vs `{statement}`"),
+                    );
                 }
             }
         }
@@ -235,7 +249,11 @@ fn a_forbidden_table_is_refused_wherever_the_statement_hides_it() {
     ];
     for route in READ_ROUTES {
         for sql in hidden {
-            assert_denied(read(&db, reader, route, sql), "table secrets", &format!("{route}: {sql}"));
+            assert_denied(
+                read(&db, reader, route, sql),
+                "table secrets",
+                &format!("{route}: {sql}"),
+            );
         }
     }
     for route in WRITE_ROUTES {
@@ -286,8 +304,16 @@ fn a_grant_to_public_reaches_every_role() {
     for role in ["reader", "other"] {
         let session = login(&db, role);
         for route in READ_ROUTES {
-            assert_eq!(read(&db, session, route, "SELECT * FROM orders").unwrap(), 2, "{role} {route}");
-            assert_denied(read(&db, session, route, "SELECT * FROM secrets"), "table secrets", route);
+            assert_eq!(
+                read(&db, session, route, "SELECT * FROM orders").unwrap(),
+                2,
+                "{role} {route}"
+            );
+            assert_denied(
+                read(&db, session, route, "SELECT * FROM secrets"),
+                "table secrets",
+                route,
+            );
         }
     }
     db.execute("REVOKE SELECT ON orders FROM PUBLIC").unwrap();
@@ -306,7 +332,11 @@ fn a_superuser_role_and_the_bootstrap_roles_are_not_checked() {
     for role in ["boss", "postgres", "helios"] {
         let session = login(&db, role);
         for route in READ_ROUTES {
-            assert_eq!(read(&db, session, route, "SELECT * FROM secrets").unwrap(), 1, "{role} {route}");
+            assert_eq!(
+                read(&db, session, route, "SELECT * FROM secrets").unwrap(),
+                1,
+                "{role} {route}"
+            );
         }
         write(&db, session, WRITE_ROUTES[0], "UPDATE orders SET total = total + 1").unwrap();
     }
@@ -326,10 +356,18 @@ fn the_embedded_api_is_unrestricted() {
     let db = setup();
     // No session, no role: the application owns the process.
     assert_eq!(db.query("SELECT * FROM secrets", &[]).unwrap().len(), 1);
-    assert_eq!(db.query_params("SELECT * FROM secrets WHERE id = $1", &[Value::Int4(1)]).unwrap().len(), 1);
+    assert_eq!(
+        db.query_params("SELECT * FROM secrets WHERE id = $1", &[Value::Int4(1)])
+            .unwrap()
+            .len(),
+        1
+    );
     db.execute("INSERT INTO secrets VALUES (2, 'more')").unwrap();
-    db.execute_params("UPDATE secrets SET body = $1 WHERE id = 2", &[Value::String("x".into())])
-        .unwrap();
+    db.execute_params(
+        "UPDATE secrets SET body = $1 WHERE id = 2",
+        &[Value::String("x".into())],
+    )
+    .unwrap();
     db.execute("DROP TABLE secrets").unwrap();
 }
 
@@ -341,7 +379,9 @@ fn a_network_session_without_a_role_is_refused() {
     let anonymous = db.create_network_session("listener").unwrap();
     for route in READ_ROUTES {
         // Even a table PUBLIC may read: nobody is asking.
-        let error = read(&db, anonymous, route, "SELECT * FROM orders").unwrap_err().to_string();
+        let error = read(&db, anonymous, route, "SELECT * FROM orders")
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("permission denied for table orders") && error.contains("no authenticated role"),
             "{route}: {error}"
@@ -414,7 +454,10 @@ fn revoke_takes_effect_on_the_next_statement_of_an_open_session() {
         // path are all warm by the time the grant is taken away.
         for _ in 0..6 {
             assert_eq!(read(&db, reader, route, "SELECT * FROM orders").unwrap(), 2);
-            assert_eq!(read(&db, reader, route, "SELECT total FROM orders WHERE id = 1").unwrap(), 1);
+            assert_eq!(
+                read(&db, reader, route, "SELECT total FROM orders WHERE id = 1").unwrap(),
+                1
+            );
         }
     }
     for route in WRITE_ROUTES {
@@ -457,7 +500,11 @@ fn a_cached_answer_is_not_served_to_a_role_that_may_not_ask() {
                 read(&db, trusted, route, sql).unwrap();
                 db.query(sql, &[]).unwrap();
             }
-            assert_denied(read(&db, reader, route, sql), "table secrets", &format!("{route}: {sql}"));
+            assert_denied(
+                read(&db, reader, route, sql),
+                "table secrets",
+                &format!("{route}: {sql}"),
+            );
             // And the refusal did not poison the cache for those who may.
             assert_eq!(read(&db, trusted, route, sql).unwrap(), 1, "{route}: {sql}");
         }
@@ -472,8 +519,14 @@ fn a_parameterised_statement_is_checked_each_time_it_runs() {
     let select = "SELECT total FROM orders WHERE id = $1";
     let insert = "INSERT INTO orders VALUES ($1, 'p', 1)";
     for n in 0..4 {
-        assert_eq!(db.query_params_for_session(reader, select, &[Value::Int4(1)]).unwrap().len(), 1);
-        db.execute_params_for_session(reader, insert, &[Value::Int4(100 + n)]).unwrap();
+        assert_eq!(
+            db.query_params_for_session(reader, select, &[Value::Int4(1)])
+                .unwrap()
+                .len(),
+            1
+        );
+        db.execute_params_for_session(reader, insert, &[Value::Int4(100 + n)])
+            .unwrap();
     }
     db.execute("REVOKE ALL ON orders FROM reader").unwrap();
     assert_denied(
@@ -496,7 +549,10 @@ fn a_sql_prepared_statement_loses_access_after_revoke() {
     db.execute_for_session(reader, "PREPARE by_id (INT) AS SELECT total FROM orders WHERE id = $1")
         .unwrap();
     assert_eq!(
-        db.query_with_columns_for_session(reader, "EXECUTE by_id(1)").unwrap().0.len(),
+        db.query_with_columns_for_session(reader, "EXECUTE by_id(1)")
+            .unwrap()
+            .0
+            .len(),
         1
     );
     db.execute("REVOKE SELECT ON orders FROM reader").unwrap();
@@ -534,7 +590,8 @@ fn a_transaction_is_checked_statement_by_statement() {
 #[test]
 fn a_view_is_read_with_the_callers_right_on_the_view_and_the_owners_on_its_tables() {
     let db = setup();
-    db.execute("CREATE VIEW order_totals AS SELECT id, total FROM orders").unwrap();
+    db.execute("CREATE VIEW order_totals AS SELECT id, total FROM orders")
+        .unwrap();
     let reader = login(&db, "reader");
     for route in READ_ROUTES {
         assert_denied(
@@ -547,7 +604,11 @@ fn a_view_is_read_with_the_callers_right_on_the_view_and_the_owners_on_its_table
     for route in READ_ROUTES {
         // The caller holds nothing on `orders`; the view's owner does.
         for _ in 0..3 {
-            assert_eq!(read(&db, reader, route, "SELECT * FROM order_totals").unwrap(), 2, "{route}");
+            assert_eq!(
+                read(&db, reader, route, "SELECT * FROM order_totals").unwrap(),
+                2,
+                "{route}"
+            );
         }
         assert_eq!(
             read(&db, reader, route, "SELECT v.total FROM order_totals v WHERE v.id = 1").unwrap(),
@@ -580,8 +641,10 @@ fn a_view_does_not_lend_rights_its_owner_does_not_have() {
         .unwrap();
     db.execute_for_session(author, "CREATE VIEW mine AS SELECT id FROM orders")
         .unwrap();
-    db.execute_for_session(author, "GRANT SELECT ON peek TO reader").unwrap();
-    db.execute_for_session(author, "GRANT SELECT ON mine TO reader").unwrap();
+    db.execute_for_session(author, "GRANT SELECT ON peek TO reader")
+        .unwrap();
+    db.execute_for_session(author, "GRANT SELECT ON mine TO reader")
+        .unwrap();
     let reader = login(&db, "reader");
     for route in READ_ROUTES {
         assert_eq!(read(&db, reader, route, "SELECT * FROM mine").unwrap(), 2, "{route}");
@@ -598,7 +661,8 @@ fn a_view_does_not_lend_rights_its_owner_does_not_have() {
 #[test]
 fn a_view_over_a_view_checks_each_owner_in_turn() {
     let db = setup();
-    db.execute("CREATE VIEW inner_v AS SELECT id, total FROM orders").unwrap();
+    db.execute("CREATE VIEW inner_v AS SELECT id, total FROM orders")
+        .unwrap();
     db.execute("CREATE VIEW outer_v AS SELECT id FROM inner_v").unwrap();
     db.execute("GRANT SELECT ON outer_v TO reader").unwrap();
     let reader = login(&db, "reader");
@@ -617,7 +681,8 @@ fn grants_and_owners_survive_a_restart() {
     let dir = TempDir::new().unwrap();
     {
         let db = EmbeddedDatabase::new(dir.path()).unwrap();
-        db.execute("CREATE TABLE orders (id INT PRIMARY KEY, total INT)").unwrap();
+        db.execute("CREATE TABLE orders (id INT PRIMARY KEY, total INT)")
+            .unwrap();
         db.execute("INSERT INTO orders VALUES (1, 10)").unwrap();
         db.execute("CREATE TABLE secrets (id INT PRIMARY KEY)").unwrap();
         db.execute("CREATE ROLE reader LOGIN").unwrap();
@@ -632,7 +697,11 @@ fn grants_and_owners_survive_a_restart() {
     let reader = login(&db, "reader");
     for route in READ_ROUTES {
         assert_eq!(read(&db, reader, route, "SELECT * FROM orders").unwrap(), 1, "{route}");
-        assert_denied(read(&db, reader, route, "SELECT * FROM secrets"), "table secrets", route);
+        assert_denied(
+            read(&db, reader, route, "SELECT * FROM secrets"),
+            "table secrets",
+            route,
+        );
         assert_denied(read(&db, reader, route, "SELECT * FROM made"), "table made", route);
     }
     // The creator still owns what it created.
@@ -648,9 +717,7 @@ fn recorded_grants_of_an_earlier_release_take_effect_unchanged() {
     let db = setup();
     db.execute("GRANT SELECT ON orders TO reader").unwrap();
     let (rows, _) = db
-        .query_with_columns(
-            "SELECT grantee, table_name, privilege_type FROM information_schema.table_privileges",
-        )
+        .query_with_columns("SELECT grantee, table_name, privilege_type FROM information_schema.table_privileges")
         .unwrap();
     assert_eq!(rows.len(), 1, "the grant is visible where it always was");
     let reader = login(&db, "reader");
@@ -666,4 +733,100 @@ fn recorded_grants_of_an_earlier_release_take_effect_unchanged() {
         .unwrap_err()
         .to_string()
         .contains("must be owner of table secrets"));
+}
+
+// ---------------------------------------------------------------------------
+// Statements the fast paths read with their own parsers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_statement_written_unusually_is_checked_like_any_other() {
+    // The single-row INSERT and the primary-key UPDATE / DELETE / SELECT are
+    // answered by paths that read the statement text themselves. Whatever
+    // spelling they accept, the role's privileges decide first.
+    let spellings = [
+        "INSERT INTO secrets VALUES (2, 'x')",
+        "insert into secrets values (2, 'x');",
+        "INSERT INTO secrets (id, body) VALUES (2, 'x')",
+        "INSERT INTO \"secrets\" VALUES (2, 'x')",
+        "INSERT INTO secrets VALUES (2, 'a\\')",
+        "INSERT INTO secrets VALUES (2, \"x\")",
+        "INSERT INTO secrets VALUES (+2, 'x')",
+        "INSERT INTO secrets VALUES (2, 'x'\n)",
+        "INSERT INTO secrets VALUES (2, 'x') ;",
+        "INSERT INTO secrets VALUES (2 , 'it''s')",
+        "INSERT INTO secrets(id,body)VALUES(2,'x')",
+        "INSERT INTO public.secrets VALUES (2, 'x')",
+        "INSERT  INTO  secrets  VALUES  (2,'x')",
+        "INSERT INTO secrets VALUES (2, 'x'), (3, 'y')",
+        "UPDATE secrets SET body = 'changed' WHERE id = 1",
+        "update secrets set body='changed' where id=1;",
+        "UPDATE \"secrets\" SET body = 'changed' WHERE \"id\" = 1",
+        "UPDATE secrets SET body = 'changed' WHERE id = '1'",
+        "UPDATE public.secrets SET body = 'changed' WHERE id = 1",
+        "DELETE FROM secrets WHERE id = 1",
+        "delete from secrets where id=1;",
+        "DELETE FROM \"secrets\" WHERE id = 1",
+        "DELETE FROM public.secrets WHERE id = 1",
+        "DELETE FROM secrets WHERE id = 1 ;",
+    ];
+    for route in WRITE_ROUTES {
+        let db = setup();
+        let reader = login(&db, "reader");
+        for sql in spellings {
+            let result = write(&db, reader, route, sql);
+            assert!(
+                result.is_err(),
+                "{route}: `{sql}` ran for a role that holds nothing on the table"
+            );
+            let rows = db.query("SELECT id, body FROM secrets ORDER BY id", &[]).unwrap();
+            assert_eq!(rows.len(), 1, "{route}: `{sql}` changed the row count");
+            assert_eq!(
+                rows[0].values[1],
+                Value::String("classified".into()),
+                "{route}: `{sql}` changed the row"
+            );
+        }
+    }
+    // The same inside a transaction, where another set of fast paths applies.
+    let db = setup();
+    let reader = login(&db, "reader");
+    db.begin_transaction_for_session(reader).unwrap();
+    for sql in spellings {
+        assert!(
+            write(&db, reader, WRITE_ROUTES[0], sql).is_err(),
+            "in a transaction: `{sql}` ran for a role that holds nothing on the table"
+        );
+        let _ = db.rollback_transaction_for_session(reader);
+        db.begin_transaction_for_session(reader).unwrap();
+    }
+    let _ = db.rollback_transaction_for_session(reader);
+    assert_eq!(db.query("SELECT * FROM secrets", &[]).unwrap().len(), 1);
+
+    let reads = [
+        "SELECT body FROM secrets WHERE id = 1",
+        "select body from secrets where id=1;",
+        "SELECT body FROM \"secrets\" WHERE \"id\" = 1",
+        "SELECT body FROM public.secrets WHERE id = 1",
+        "SELECT * FROM secrets WHERE id = 1 ;",
+        "SELECT body FROM secrets WHERE id = '1'",
+    ];
+    let db = setup();
+    db.execute("CREATE ROLE trusted LOGIN").unwrap();
+    db.execute("GRANT SELECT ON secrets TO trusted").unwrap();
+    let trusted = login(&db, "trusted");
+    let reader = login(&db, "reader");
+    for route in READ_ROUTES {
+        for sql in reads {
+            // Warm whatever the spelling warms, as a role that may read.
+            for _ in 0..3 {
+                let _ = read(&db, trusted, route, sql);
+                let _ = db.query(sql, &[]);
+            }
+            assert!(
+                read(&db, reader, route, sql).is_err(),
+                "{route}: `{sql}` answered a role that holds nothing on the table"
+            );
+        }
+    }
 }

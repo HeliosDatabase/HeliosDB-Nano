@@ -2243,8 +2243,7 @@ async fn wire_check_constraints_expose_the_clause() {
 // These cover the paths the embedded suite CANNOT reach: the catalog
 // interceptor's psql `\du` response, the command tags, and the SET intercept.
 //
-// None of this is enforcement. HeliosDB stores and reports roles and grants;
-// it checks no privilege anywhere.
+// Enforcement of what these record has its own suites (`tests/privilege_*.rs`).
 // ---------------------------------------------------------------------------
 
 /// SQLSTATE codes carried by every ErrorResponse in a byte stream.

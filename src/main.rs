@@ -8846,6 +8846,8 @@ async fn run_http_listener_with_replication(
         }
     }
 
+    // Privileges: a role that is not a superuser reaches the SQL endpoints only.
+    let role_gate_db = std::sync::Arc::clone(&db);
     let app = api_server
         .into_router()
         // `ApiServer` already serves `/health`; only `/` is additional.
@@ -8890,6 +8892,7 @@ async fn run_http_listener_with_replication(
     // only the side-effect-free health route and CORS preflight. Because the MCP
     // mount is inside the same router, `/mcp*` cannot be reached without satisfying
     // the wire policy, and a real request still passes MCP's own bearer check.
+    let app = heliosdb_nano::privileges::request::attach_role_gate(app, role_gate_db);
     let app = heliosdb_nano::api::attach_http_auth_with_replication(app, http_auth, replication);
 
     // Attach peer connection info so the auth layer can rate-limit per peer.

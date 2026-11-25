@@ -707,9 +707,7 @@ pub fn current_value(name: &str) -> Option<String> {
                     .unwrap_or_default(),
             )
         }
-        "session_authorization" => {
-            return Some(crate::privileges::access::session_user_name())
-        }
+        "session_authorization" => return Some(crate::privileges::access::session_user_name()),
         "search_path" => {
             let mut path = crate::session_search_path_tls();
             return Some(if path.is_empty() {

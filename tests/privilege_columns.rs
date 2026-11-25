@@ -5,7 +5,13 @@
 //! or writes. `SELECT *` reads every column. A column the gate cannot
 //! attribute to a table is refused, never waved through.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 use heliosdb_nano::session::{IsolationLevel, SessionId};
 use heliosdb_nano::{EmbeddedDatabase, Error, Value};
@@ -20,7 +26,8 @@ fn rows(db: &EmbeddedDatabase, session: SessionId, params: bool, sql: &str) -> R
     if params {
         db.query_params_for_session(session, sql, &[]).map(|rows| rows.len())
     } else {
-        db.query_with_columns_for_session(session, sql).map(|(rows, _)| rows.len())
+        db.query_with_columns_for_session(session, sql)
+            .map(|(rows, _)| rows.len())
     }
 }
 
@@ -64,7 +71,10 @@ fn a_column_grant_allows_only_that_column() {
     let clerk = login(&db, "clerk");
     for params in [false, true] {
         assert_eq!(rows(&db, clerk, params, "SELECT id, name FROM people").unwrap(), 2);
-        assert_eq!(rows(&db, clerk, params, "SELECT name FROM people WHERE id = 1").unwrap(), 1);
+        assert_eq!(
+            rows(&db, clerk, params, "SELECT name FROM people WHERE id = 1").unwrap(),
+            1
+        );
         assert_eq!(
             rows(&db, clerk, params, "SELECT p.name FROM people AS p ORDER BY p.id").unwrap(),
             2
@@ -76,7 +86,10 @@ fn a_column_grant_allows_only_that_column() {
         );
 
         assert_denied(rows(&db, clerk, params, "SELECT * FROM people"), "SELECT *");
-        assert_denied(rows(&db, clerk, params, "SELECT salary FROM people"), "an ungranted column");
+        assert_denied(
+            rows(&db, clerk, params, "SELECT salary FROM people"),
+            "an ungranted column",
+        );
         assert_denied(
             rows(&db, clerk, params, "SELECT name FROM people WHERE salary > 150"),
             "an ungranted column in WHERE",
@@ -90,7 +103,12 @@ fn a_column_grant_allows_only_that_column() {
             "an ungranted column in an aggregate",
         );
         assert_denied(
-            rows(&db, clerk, params, "SELECT name FROM people GROUP BY name HAVING max(salary) > 1"),
+            rows(
+                &db,
+                clerk,
+                params,
+                "SELECT name FROM people GROUP BY name HAVING max(salary) > 1",
+            ),
             "an ungranted column in HAVING",
         );
         assert_denied(
@@ -112,7 +130,12 @@ fn a_column_grant_allows_only_that_column() {
             "an ungranted column in CASE",
         );
         assert_denied(
-            rows(&db, clerk, params, "SELECT d.name FROM (SELECT name, salary FROM people) AS d"),
+            rows(
+                &db,
+                clerk,
+                params,
+                "SELECT d.name FROM (SELECT name, salary FROM people) AS d",
+            ),
             "an ungranted column inside a derived table",
         );
         assert_denied(
@@ -125,7 +148,12 @@ fn a_column_grant_allows_only_that_column() {
             "an ungranted column inside a CTE",
         );
         assert_denied(
-            rows(&db, clerk, params, "SELECT 1 WHERE EXISTS (SELECT 1 FROM people WHERE salary > 0)"),
+            rows(
+                &db,
+                clerk,
+                params,
+                "SELECT 1 WHERE EXISTS (SELECT 1 FROM people WHERE salary > 0)",
+            ),
             "an ungranted column inside a subquery",
         );
     }
@@ -176,7 +204,13 @@ fn insert_and_update_column_grants_cover_the_columns_written() {
     db.execute("GRANT UPDATE (note) ON people TO clerk").unwrap();
     let clerk = login(&db, "clerk");
     for (n, params) in [false, true].into_iter().enumerate() {
-        run(&db, clerk, params, &format!("INSERT INTO people (id, name) VALUES ({}, 'x')", 10 + n)).unwrap();
+        run(
+            &db,
+            clerk,
+            params,
+            &format!("INSERT INTO people (id, name) VALUES ({}, 'x')", 10 + n),
+        )
+        .unwrap();
         assert_denied(
             run(&db, clerk, params, "INSERT INTO people VALUES (20, 'y', 1, 'n')"),
             "INSERT with no column list writes every column",
@@ -253,7 +287,10 @@ fn column_grants_add_up_across_grants_and_a_table_grant_covers_all() {
     db.execute("GRANT SELECT (name) ON people TO PUBLIC").unwrap();
     let clerk = login(&db, "clerk");
     assert_eq!(rows(&db, clerk, false, "SELECT id, name FROM people").unwrap(), 2);
-    assert_denied(rows(&db, clerk, false, "SELECT id, salary FROM people"), "still ungranted");
+    assert_denied(
+        rows(&db, clerk, false, "SELECT id, salary FROM people"),
+        "still ungranted",
+    );
     db.execute("GRANT SELECT ON people TO clerk").unwrap();
     assert_eq!(rows(&db, clerk, false, "SELECT * FROM people").unwrap(), 2);
 }
@@ -268,20 +305,35 @@ fn revoking_a_column_grant_takes_the_column_away() {
     }
     db.execute("REVOKE SELECT (name) ON people FROM clerk").unwrap();
     for params in [false, true] {
-        assert_denied(rows(&db, clerk, params, "SELECT id, name FROM people"), "after the column REVOKE");
+        assert_denied(
+            rows(&db, clerk, params, "SELECT id, name FROM people"),
+            "after the column REVOKE",
+        );
         assert_eq!(rows(&db, clerk, params, "SELECT id FROM people").unwrap(), 2);
     }
     // A table-level REVOKE removes the column grants of that privilege too.
     db.execute("REVOKE SELECT ON people FROM clerk").unwrap();
-    assert_denied(rows(&db, clerk, false, "SELECT id FROM people"), "after the table REVOKE");
+    assert_denied(
+        rows(&db, clerk, false, "SELECT id FROM people"),
+        "after the table REVOKE",
+    );
 }
 
 #[test]
 fn a_column_grant_must_name_real_columns_and_a_column_privilege() {
     let db = setup();
-    let unknown = db.execute("GRANT SELECT (nope) ON people TO clerk").unwrap_err().to_string();
-    assert!(unknown.contains("nope") && unknown.contains("does not exist"), "{unknown}");
-    let wrong = db.execute("GRANT DELETE (id) ON people TO clerk").unwrap_err().to_string();
+    let unknown = db
+        .execute("GRANT SELECT (nope) ON people TO clerk")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unknown.contains("nope") && unknown.contains("does not exist"),
+        "{unknown}"
+    );
+    let wrong = db
+        .execute("GRANT DELETE (id) ON people TO clerk")
+        .unwrap_err()
+        .to_string();
     assert!(wrong.contains("cannot be granted on columns"), "{wrong}");
 }
 
@@ -290,7 +342,8 @@ fn dropping_or_renaming_a_column_keeps_its_grants_in_step() {
     let db = setup();
     db.execute("GRANT SELECT (id, name, note) ON people TO clerk").unwrap();
     let clerk = login(&db, "clerk");
-    db.execute("ALTER TABLE people RENAME COLUMN name TO full_name").unwrap();
+    db.execute("ALTER TABLE people RENAME COLUMN name TO full_name")
+        .unwrap();
     assert_eq!(rows(&db, clerk, false, "SELECT id, full_name FROM people").unwrap(), 2);
     db.execute("ALTER TABLE people DROP COLUMN note").unwrap();
     db.execute("ALTER TABLE people ADD COLUMN note TEXT").unwrap();

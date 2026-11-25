@@ -781,9 +781,9 @@ impl Evaluator {
     /// no session identity at all: the embedded `query()` / `execute()` funnels,
     /// the REPL and every engine-internal evaluation.
     ///
-    /// This is identity REPORTING. Nano enforces no SQL privileges on it, and
-    /// `SET ROLE` / `SET SESSION AUTHORIZATION` stay refused (0A000) rather than
-    /// letting a session rewrite what these functions answer.
+    /// After `SET ROLE` / `SET SESSION AUTHORIZATION` the answer is the role the
+    /// session switched to: the role its statements are checked as
+    /// (`crate::privileges::access`).
     fn session_identity() -> String {
         crate::privileges::access::current_user_name()
     }

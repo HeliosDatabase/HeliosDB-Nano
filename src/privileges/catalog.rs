@@ -55,7 +55,15 @@ pub const PUBLIC: &str = "public";
 /// Privileges defined for each grantable object kind, in `ALL` expansion order.
 pub fn privileges_of(kind: &str) -> &'static [&'static str] {
     match kind {
-        TABLE => &["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"],
+        TABLE => &[
+            "SELECT",
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "TRUNCATE",
+            "REFERENCES",
+            "TRIGGER",
+        ],
         SEQUENCE => &["USAGE", "SELECT", "UPDATE"],
         SCHEMA => &["USAGE", "CREATE"],
         FUNCTION => &["EXECUTE"],
@@ -75,6 +83,18 @@ pub fn default_public_privileges(kind: &str, object: &str) -> &'static [&'static
         DATABASE => &["CONNECT", "TEMPORARY"],
         SCHEMA if object == PUBLIC => &["USAGE"],
         _ => &[],
+    }
+}
+
+/// The key a database's grants and owner are recorded under. The database a
+/// server opens answers to two names (`heliosdb`, and `postgres` for the
+/// clients that assume it): one object, whichever name a statement wrote.
+pub fn database_key(name: &str) -> String {
+    let lower = name.trim().trim_matches('"').to_ascii_lowercase();
+    if crate::EmbeddedDatabase::RESERVED_DATABASE_NAMES.contains(&lower.as_str()) {
+        super::gate::DATABASE_NAME.to_string()
+    } else {
+        lower
     }
 }
 
@@ -99,6 +119,41 @@ pub fn routine_names(storage: &StorageEngine) -> Result<HashSet<String>> {
         }
     }
     Ok(names)
+}
+
+/// For each member, the roles granted directly to it, sorted. Read from the
+/// catalog each time (the role listings ask once per listing).
+pub fn roles_granted_to_each_member(catalog: &Catalog<'_>) -> Result<HashMap<String, Vec<String>>> {
+    let mut granted: HashMap<String, Vec<String>> = HashMap::new();
+    for record in catalog.list_acls()? {
+        if record.object_type == MEMBER {
+            granted.entry(record.grantee).or_default().push(record.object_name);
+        }
+    }
+    for roles in granted.values_mut() {
+        roles.sort();
+    }
+    Ok(granted)
+}
+
+/// Names as a text array literal (`{a,b}`); a name that is not a plain
+/// lower-case identifier is double-quoted.
+pub fn name_array_literal(names: &[String]) -> String {
+    let quoted: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let plain = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if plain {
+                name.clone()
+            } else {
+                format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+            }
+        })
+        .collect();
+    format!("{{{}}}", quoted.join(","))
 }
 
 /// One role's membership in another.

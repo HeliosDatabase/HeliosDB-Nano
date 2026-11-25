@@ -1963,8 +1963,10 @@ impl<'a> Planner<'a> {
         Ok(plan)
     }
 
-    /// [`Self::statement_to_plan`] without the privilege check.
-    fn statement_to_plan_unchecked(&self, statement: Statement) -> Result<LogicalPlan> {
+    /// [`Self::statement_to_plan`] without the privilege check: for a statement
+    /// that is planned to learn its shape and is not run (the body of a view
+    /// being created, which is checked each time the view is read).
+    pub(crate) fn statement_to_plan_unchecked(&self, statement: Statement) -> Result<LogicalPlan> {
         match statement {
             Statement::Query(query) => self.top_level_query_to_plan(*query),
             Statement::Insert(insert) => {

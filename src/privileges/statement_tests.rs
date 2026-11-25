@@ -1,7 +1,13 @@
 //! The access-control statement parser, on its own: what it takes, what it
 //! leaves to the SQL parser, and what it refuses.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 use super::*;
 
@@ -84,14 +90,26 @@ fn every_object_kind_is_named_by_its_keyword() {
         AccessStatement::Grant(spec) => spec.target,
         other => panic!("{sql}: {other:?}"),
     };
-    assert_eq!(target("GRANT USAGE ON SEQUENCE s.Ticket_No TO r"), objects("sequence", &["ticket_no"]));
-    assert_eq!(target("GRANT USAGE, CREATE ON SCHEMA a, b TO r"), objects("schema", &["a", "b"]));
-    assert_eq!(target("GRANT CONNECT, TEMP ON DATABASE app TO r"), objects("database", &["app"]));
+    assert_eq!(
+        target("GRANT USAGE ON SEQUENCE s.Ticket_No TO r"),
+        objects("sequence", &["ticket_no"])
+    );
+    assert_eq!(
+        target("GRANT USAGE, CREATE ON SCHEMA a, b TO r"),
+        objects("schema", &["a", "b"])
+    );
+    assert_eq!(
+        target("GRANT CONNECT, TEMP ON DATABASE app TO r"),
+        objects("database", &["app"])
+    );
     assert_eq!(
         target("GRANT EXECUTE ON FUNCTION public.Dbl(int, text), one() TO r"),
         objects("function", &["dbl", "one"])
     );
-    assert_eq!(target("GRANT EXECUTE ON PROCEDURE log_it TO r"), objects("function", &["log_it"]));
+    assert_eq!(
+        target("GRANT EXECUTE ON PROCEDURE log_it TO r"),
+        objects("function", &["log_it"])
+    );
     assert_eq!(
         target("GRANT SELECT ON ALL TABLES IN SCHEMA public, sales TO r"),
         GrantTarget::AllInSchema {
@@ -180,9 +198,18 @@ fn a_grant_without_on_is_a_role_grant() {
 
 #[test]
 fn set_and_reset_role_and_session_authorization() {
-    assert_eq!(parsed("SET ROLE app"), AccessStatement::SetRole(Some("app".to_string())));
-    assert_eq!(parsed("set session role \"App\";"), AccessStatement::SetRole(Some("App".to_string())));
-    assert_eq!(parsed("SET ROLE 'app'"), AccessStatement::SetRole(Some("app".to_string())));
+    assert_eq!(
+        parsed("SET ROLE app"),
+        AccessStatement::SetRole(Some("app".to_string()))
+    );
+    assert_eq!(
+        parsed("set session role \"App\";"),
+        AccessStatement::SetRole(Some("App".to_string()))
+    );
+    assert_eq!(
+        parsed("SET ROLE 'app'"),
+        AccessStatement::SetRole(Some("app".to_string()))
+    );
     assert_eq!(parsed("SET ROLE NONE"), AccessStatement::SetRole(None));
     assert_eq!(parsed("RESET ROLE"), AccessStatement::SetRole(None));
     assert_eq!(
@@ -197,9 +224,44 @@ fn set_and_reset_role_and_session_authorization() {
         parsed("RESET SESSION AUTHORIZATION"),
         AccessStatement::SetSessionAuthorization(None)
     );
+    // Both are parameters as well, with the parameter spellings.
+    for sql in [
+        "SET ROLE TO app",
+        "SET role = app",
+        "SET SESSION role TO 'app'",
+        "SET ROLE = \"app\"",
+    ] {
+        assert_eq!(parsed(sql), AccessStatement::SetRole(Some("app".to_string())), "{sql}");
+    }
+    for sql in ["SET ROLE TO NONE", "SET role = DEFAULT", "SET ROLE DEFAULT"] {
+        assert_eq!(parsed(sql), AccessStatement::SetRole(None), "{sql}");
+    }
+    for sql in [
+        "SET session_authorization TO app",
+        "SET session_authorization = 'app'",
+        "SET SESSION SESSION AUTHORIZATION app",
+    ] {
+        assert_eq!(
+            parsed(sql),
+            AccessStatement::SetSessionAuthorization(Some("app".to_string())),
+            "{sql}"
+        );
+    }
+    for sql in ["SET session_authorization TO DEFAULT", "RESET session_authorization"] {
+        assert_eq!(parsed(sql), AccessStatement::SetSessionAuthorization(None), "{sql}");
+    }
+    // A role really named `none` is written quoted.
+    assert_eq!(
+        parsed("SET ROLE \"none\""),
+        AccessStatement::SetRole(Some("none".to_string()))
+    );
+    assert!(parse("SET ROLE", &Upper).is_err(), "SET ROLE names a role");
     for sql in ["SET LOCAL ROLE app", "SET LOCAL SESSION AUTHORIZATION app"] {
         let error = parse(sql, &Upper).unwrap_err().to_string();
-        assert!(error.contains(crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER), "{sql}: {error}");
+        assert!(
+            error.contains(crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER),
+            "{sql}: {error}"
+        );
     }
 }
 
@@ -216,7 +278,12 @@ fn alter_owner_and_rename_role() {
     );
     for (sql, kind, word, name) in [
         ("ALTER VIEW v OWNER TO app", "table", "view", "V"),
-        ("ALTER MATERIALIZED VIEW mv OWNER TO app", "table", "materialized view", "MV"),
+        (
+            "ALTER MATERIALIZED VIEW mv OWNER TO app",
+            "table",
+            "materialized view",
+            "MV",
+        ),
         ("ALTER SEQUENCE s OWNER TO app", "sequence", "sequence", "s"),
         ("ALTER SCHEMA s OWNER TO app", "schema", "schema", "s"),
         ("ALTER FUNCTION f(int) OWNER TO app", "function", "function", "f"),
@@ -282,7 +349,10 @@ fn what_is_recognised_but_not_implemented_is_refused_by_name() {
         "GRANT ALL ON TABLESPACE fast TO app",
     ] {
         let error = parse(sql, &Upper).unwrap_err().to_string();
-        assert!(error.contains(crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER), "{sql}: {error}");
+        assert!(
+            error.contains(crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER),
+            "{sql}: {error}"
+        );
         assert!(is_access_statement(sql), "{sql}");
     }
 }
@@ -315,7 +385,10 @@ fn security_definer_is_refused_on_a_routine_definition_only() {
     for sql in refused {
         let error = refuse_security_definer(sql).unwrap_err().to_string();
         assert!(error.contains("SECURITY DEFINER"), "{sql}: {error}");
-        assert!(error.contains(crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER), "{sql}: {error}");
+        assert!(
+            error.contains(crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER),
+            "{sql}: {error}"
+        );
     }
     let allowed = [
         "CREATE FUNCTION f() RETURNS INT SECURITY INVOKER AS $$ SELECT 1 $$ LANGUAGE sql",

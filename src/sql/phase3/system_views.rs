@@ -2344,8 +2344,7 @@ impl SystemViewRegistry {
             schema: Schema {
                 columns: crate::sql::acl_views::pg_user_columns(),
             },
-            description: "Login roles from the persisted role catalog (attributes are recorded, NOT enforced)"
-                .to_string(),
+            description: "Login roles from the persisted role catalog".to_string(),
         });
 
         // pg_roles — PG's authoritative role list (different shape from
@@ -2356,14 +2355,13 @@ impl SystemViewRegistry {
         // HC4: these rows used to be two FABRICATED all-privilege superusers.
         // They are now the two virtual built-ins (kept for compatibility, and
         // as meaningless as before) PLUS every persisted role with its REAL
-        // attribute bits. The bits describe what CREATE ROLE asked for; NOTHING
-        // enforces them.
+        // attribute bits, which `crate::privileges` enforces.
         self.register_view(SystemViewSchema {
             name: "pg_roles".to_string(),
             schema: Schema {
                 columns: crate::sql::acl_views::pg_roles_columns(),
             },
-            description: "Persisted role catalog (attributes are recorded, NOT enforced)".to_string(),
+            description: "Persisted role catalog".to_string(),
         });
 
         // pg_authid — `pg_roles`'s twin. Previously it existed ONLY in the dead
@@ -2375,7 +2373,7 @@ impl SystemViewRegistry {
             schema: Schema {
                 columns: crate::sql::acl_views::pg_authid_columns(),
             },
-            description: "Persisted role catalog; rolpassword is always masked (NOT enforced)".to_string(),
+            description: "Persisted role catalog; rolpassword is always masked".to_string(),
         });
 
         // ---- information_schema privilege / role views (HC4) ---------------
@@ -2383,20 +2381,20 @@ impl SystemViewRegistry {
         // `table_privileges` and `role_table_grants` are POPULATED from stored
         // GRANT records. The remaining eight are registered shape-correct and
         // EMPTY, deliberately and for stated reasons:
-        //   * column_privileges / role_column_grants — column-level grants are
-        //     rejected at plan time, so there are none to report;
+        //   * column_privileges / role_column_grants — column grants are
+        //     stored and enforced, and not surfaced in these views yet;
         //   * usage_privileges / role_usage_grants / role_routine_grants — no
         //     sequence/routine grant surface in these views yet;
         //   * applicable_roles / enabled_roles /
-        //     administrable_role_authorizations — role MEMBERSHIP is rejected
-        //     at plan time and there is no session identity, so an empty set is
-        //     the truthful answer.
+        //     administrable_role_authorizations — role membership is stored
+        //     and enforced, and not surfaced in these views yet.
+        // `docs/compatibility/information_schema.md` lists them as empty.
         // Registering them here also closes a route divergence: they answered
         // (empty) on the PG wire and were UNKNOWN RELATIONS on the embedded /
         // REPL / Python routes.
         //
-        // *** A ROW IN table_privileges MEANS "SOMEBODY RAN GRANT". IT DOES NOT
-        // MEAN ACCESS IS RESTRICTED — nothing in this build enforces it. ***
+        // A row in table_privileges is a stored GRANT, which
+        // `crate::privileges` enforces.
         for name in [
             "information_schema.table_privileges",
             "information_schema.role_table_grants",
@@ -2411,7 +2409,7 @@ impl SystemViewRegistry {
                 schema: Schema {
                     columns: crate::sql::acl_views::table_privileges_columns(),
                 },
-                description: "SQL-standard privilege view over stored GRANTs (recorded, NOT enforced)".to_string(),
+                description: "SQL-standard privilege view over stored GRANTs".to_string(),
             });
         }
         for name in [
@@ -2428,7 +2426,7 @@ impl SystemViewRegistry {
                         sv_col("is_grantable", DataType::Text),
                     ],
                 },
-                description: "Role-membership view — always empty (HeliosDB has no role membership)".to_string(),
+                description: "Role-membership view (always empty: memberships are not surfaced here yet)".to_string(),
             });
         }
 
@@ -4239,16 +4237,15 @@ impl SystemViewRegistry {
             "pg_namespace" => Self::execute_pg_namespace(storage),
             // HC4: role/privilege views are built by `sql::acl_views`, the
             // single row-builder shared with the PG-wire surface. They report
-            // the persisted role/ACL catalog. They do NOT report enforcement —
-            // this build enforces no SQL privilege anywhere.
+            // the persisted role/ACL catalog, which `crate::privileges`
+            // enforces.
             "pg_user" => crate::sql::acl_views::pg_user_rows(&storage.catalog()),
             "pg_roles" => crate::sql::acl_views::pg_roles_rows(&storage.catalog()),
             "pg_authid" => crate::sql::acl_views::pg_authid_rows(&storage.catalog()),
             "information_schema.table_privileges" => crate::sql::acl_views::table_privileges_rows(&storage.catalog()),
             "information_schema.role_table_grants" => crate::sql::acl_views::role_table_grants_rows(&storage.catalog()),
-            // Empty BY CONSTRUCTION, each for a reason stated at registration:
-            // column-level grants and role membership are both rejected at plan
-            // time, and there is no session identity to filter by.
+            // Empty, each for the reason stated at registration: what they
+            // would report is stored and enforced, and not surfaced here yet.
             "information_schema.column_privileges"
             | "information_schema.role_column_grants"
             | "information_schema.usage_privileges"

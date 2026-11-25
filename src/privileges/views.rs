@@ -34,7 +34,7 @@ fn registry() -> &'static Registry {
 const PRUNE_AT: usize = 4096;
 
 /// Record that every scan in `body` was planned while expanding `view`.
-pub(crate) fn mark_expansion(view: &str, body: &LogicalPlan) {
+pub fn mark_expansion(view: &str, body: &LogicalPlan) {
     let mut schemas: Vec<Arc<Schema>> = Vec::new();
     collect_scan_schemas(body, &mut schemas);
     if schemas.is_empty() {
@@ -60,7 +60,7 @@ pub(crate) fn mark_expansion(view: &str, body: &LogicalPlan) {
 
 /// The views a scan was planned through, innermost first; `None` for a scan
 /// the statement wrote itself.
-pub(crate) fn chain_of(schema: &Arc<Schema>) -> Option<Vec<String>> {
+pub fn chain_of(schema: &Arc<Schema>) -> Option<Vec<String>> {
     let key = Arc::as_ptr(schema) as usize;
     let entries = registry().lock();
     let (weak, chain) = entries.get(&key)?;
@@ -79,7 +79,7 @@ fn collect_scan_schemas(plan: &LogicalPlan, out: &mut Vec<Arc<Schema>>) {
 
 /// Visit every plan node of a query, including the subqueries inside its
 /// expressions.
-pub(crate) fn for_each_node(plan: &LogicalPlan, visit: &mut dyn FnMut(&LogicalPlan)) {
+pub fn for_each_node(plan: &LogicalPlan, visit: &mut dyn FnMut(&LogicalPlan)) {
     visit(plan);
     let mut exprs: Vec<&LogicalExpr> = Vec::new();
     let mut children: Vec<&LogicalPlan> = Vec::new();
@@ -115,9 +115,7 @@ pub(crate) fn for_each_node(plan: &LogicalPlan, visit: &mut dyn FnMut(&LogicalPl
             children.push(right);
             exprs.extend(on.iter());
         }
-        LogicalPlan::Sort {
-            input, exprs: keys, ..
-        } => {
+        LogicalPlan::Sort { input, exprs: keys, .. } => {
             children.push(input);
             exprs.extend(keys.iter());
         }
@@ -146,7 +144,7 @@ pub(crate) fn for_each_node(plan: &LogicalPlan, visit: &mut dyn FnMut(&LogicalPl
 }
 
 /// Visit the subquery plans directly inside an expression.
-pub(crate) fn for_each_subquery(expr: &LogicalExpr, visit: &mut dyn FnMut(&LogicalPlan)) {
+pub fn for_each_subquery(expr: &LogicalExpr, visit: &mut dyn FnMut(&LogicalPlan)) {
     match expr {
         LogicalExpr::Column { .. }
         | LogicalExpr::Literal(_)

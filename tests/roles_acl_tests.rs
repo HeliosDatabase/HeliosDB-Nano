@@ -771,8 +771,7 @@ fn grant_negative_matrix() {
             stored_grants(&db, "app", "orders").is_empty(),
             "a schema grant and a column grant are not table grants"
         );
-        run(&db, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO app", params_family)
-            .expect("ALL TABLES IN SCHEMA");
+        run(&db, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO app", params_family).expect("ALL TABLES IN SCHEMA");
         assert_eq!(
             stored_grants(&db, "app", "orders"),
             vec![("SELECT".to_string(), "NO".to_string())],

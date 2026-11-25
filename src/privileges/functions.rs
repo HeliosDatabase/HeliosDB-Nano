@@ -103,7 +103,13 @@ fn object_answer(gate: &Gate<'_>, kind: &str, object: &str, privilege: &str, gra
     gate.snapshot().object_grant(kind, object, privilege, gate.identities()) == Some(true)
 }
 
-fn relation_answer(gate: &Gate<'_>, relation: &str, privilege: &str, columns: &RequiredColumns, grantable: bool) -> bool {
+fn relation_answer(
+    gate: &Gate<'_>,
+    relation: &str,
+    privilege: &str,
+    columns: &RequiredColumns,
+    grantable: bool,
+) -> bool {
     if gate.is_superuser() || gate.owns(TABLE, relation) {
         return true;
     }
@@ -160,7 +166,11 @@ pub fn evaluate(name: &str, args: &[Value]) -> Result<Value> {
     let object = object_key(first);
     let mut answer = false;
     for (privilege, grantable) in privilege_words(last) {
-        let privilege = if privilege == "TEMP" { "TEMPORARY".to_string() } else { privilege };
+        let privilege = if privilege == "TEMP" {
+            "TEMPORARY".to_string()
+        } else {
+            privilege
+        };
         let kind = match name {
             "has_schema_privilege" => SCHEMA,
             "has_sequence_privilege" => SEQUENCE,
@@ -174,7 +184,9 @@ pub fn evaluate(name: &str, args: &[Value]) -> Result<Value> {
             )));
         }
         answer |= match name {
-            "has_table_privilege" => relation_answer(&gate, &object, &privilege, &RequiredColumns::TableWide, grantable),
+            "has_table_privilege" => {
+                relation_answer(&gate, &object, &privilege, &RequiredColumns::TableWide, grantable)
+            }
             "has_any_column_privilege" => {
                 relation_answer(&gate, &object, &privilege, &RequiredColumns::AnyColumn, grantable)
             }
@@ -187,6 +199,9 @@ pub fn evaluate(name: &str, args: &[Value]) -> Result<Value> {
             "has_function_privilege" => {
                 let bare = object.split('(').next().unwrap_or(&object);
                 object_answer(&gate, kind, &gate::routine_key(bare), &privilege, grantable)
+            }
+            "has_database_privilege" => {
+                object_answer(&gate, kind, &super::catalog::database_key(first), &privilege, grantable)
             }
             _ => object_answer(&gate, kind, &object, &privilege, grantable),
         };

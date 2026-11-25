@@ -37,16 +37,32 @@ pub const DATABASE_NAME: &str = "heliosdb";
 
 /// True if the error is one of this gate's refusals.
 pub fn is_permission_error(error: &Error) -> bool {
+    // These kinds quote what the user wrote (a statement, a value); a refusal
+    // never travels in one of them.
+    if matches!(
+        error,
+        Error::SqlParse(_) | Error::ConstraintViolation(_) | Error::TypeConversion(_)
+    ) {
+        return false;
+    }
     let message = error.to_string();
     message.contains(PERMISSION_DENIED) || message.contains(MUST_BE_OWNER)
 }
 
+/// The text of one of this gate's refusals, without the error kind's prefix.
+pub fn refusal_text(error: &Error) -> String {
+    let message = error.to_string();
+    let start = [PERMISSION_DENIED, MUST_BE_OWNER]
+        .iter()
+        .filter_map(|marker| message.find(marker))
+        .min()
+        .unwrap_or(0);
+    message.get(start..).unwrap_or(&message).to_string()
+}
+
 /// `permission denied for <kind> <object>`.
 pub fn denied(kind_word: &str, object: &str) -> Error {
-    Error::query_execution(format!(
-        "{PERMISSION_DENIED} for {kind_word} {}",
-        display_name(object)
-    ))
+    Error::query_execution(format!("{PERMISSION_DENIED} for {kind_word} {}", display_name(object)))
 }
 
 /// `must be owner of <kind> <object>`.
@@ -262,7 +278,7 @@ impl<'a> Gate<'a> {
 
     /// Ownership of a relation that exists; a missing relation is left for the
     /// statement itself to report.
-    fn require_relation_owner(&self, relation: &str) -> Result<()> {
+    pub(crate) fn require_relation_owner(&self, relation: &str) -> Result<()> {
         if self.superuser || is_temp_relation(relation) || !relation_exists(self.storage, relation) {
             return Ok(());
         }
@@ -550,7 +566,10 @@ impl<'a> Gate<'a> {
                 Some(table) => self.require_relation_owner(table),
                 None => {
                     let triggers = self.storage.catalog().load_all_triggers()?;
-                    for trigger in triggers.iter().filter(|trigger| trigger.name.eq_ignore_ascii_case(name)) {
+                    for trigger in triggers
+                        .iter()
+                        .filter(|trigger| trigger.name.eq_ignore_ascii_case(name))
+                    {
                         self.require_relation_owner(&trigger.table_name)?;
                     }
                     Ok(())
@@ -583,7 +602,8 @@ impl<'a> Gate<'a> {
             P::DropEnumType { name, .. } => Err(not_owner("type", name)),
             P::CreateSchema { name, .. } => {
                 // IF NOT EXISTS on a schema the role already owns is a no-op.
-                let already_own = self.storage.catalog().schema_exists(name).unwrap_or(false) && self.owns(SCHEMA, name);
+                let already_own =
+                    self.storage.catalog().schema_exists(name).unwrap_or(false) && self.owns(SCHEMA, name);
                 if already_own || self.has_object_privilege(DATABASE, DATABASE_NAME, "CREATE") {
                     Ok(())
                 } else {
@@ -604,7 +624,7 @@ impl<'a> Gate<'a> {
                     Err(denied_to("create database"))
                 }
             }
-            P::DropDatabase { name, .. } => self.require_owner(DATABASE, name, "database"),
+            P::DropDatabase { name, .. } => self.require_owner(DATABASE, &catalog::database_key(name), "database"),
             P::CreateExtension { .. } => self.require_superuser("create extension"),
             P::DropExtension { .. } => self.require_superuser("drop extension"),
 
@@ -692,7 +712,7 @@ impl<'a> Gate<'a> {
     }
 
     /// Ownership of a non-relation object, when it exists.
-    fn require_existing_owner(&self, kind: &str, object: &str, kind_word: &str) -> Result<()> {
+    pub(crate) fn require_existing_owner(&self, kind: &str, object: &str, kind_word: &str) -> Result<()> {
         let exists = match kind {
             SEQUENCE => self.storage.catalog().sequence_exists(object).unwrap_or(true),
             FUNCTION => self.is_routine(object),
@@ -773,11 +793,13 @@ pub(crate) fn relation_columns(storage: &StorageEngine, relation: &str) -> Optio
     if let Ok(schema) = storage.catalog().get_table_schema(relation) {
         return Some(schema.columns.iter().map(|c| c.name.to_ascii_lowercase()).collect());
     }
-    storage
-        .view_catalog()
-        .get_view(relation)
-        .ok()
-        .map(|view| view.schema.columns.iter().map(|c| c.name.to_ascii_lowercase()).collect())
+    storage.view_catalog().get_view(relation).ok().map(|view| {
+        view.schema
+            .columns
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect()
+    })
 }
 
 fn primary_key_columns(storage: &StorageEngine, relation: &str) -> Option<Vec<String>> {
@@ -1047,9 +1069,7 @@ impl<'g, 'a> Walk<'g, 'a> {
     fn routine(&mut self, name: &str, kind_word: &str) {
         let key = routine_key(name);
         if self.gate.is_routine(&key) {
-            let result = self
-                .gate
-                .require_object_privilege(FUNCTION, &key, "EXECUTE", kind_word);
+            let result = self.gate.require_object_privilege(FUNCTION, &key, "EXECUTE", kind_word);
             self.refuse(result);
         }
     }

@@ -6,7 +6,13 @@
 //! `REVOKE … CASCADE`, `ALTER … OWNER TO`, and what happens to owners and
 //! grants when a table is dropped, re-created or renamed.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 use heliosdb_nano::session::{IsolationLevel, SessionId};
 use heliosdb_nano::{EmbeddedDatabase, Error, Value};
@@ -25,7 +31,8 @@ fn run(db: &EmbeddedDatabase, session: SessionId, params: bool, sql: &str) -> Re
 }
 
 fn count(db: &EmbeddedDatabase, session: SessionId, sql: &str) -> Result<usize, Error> {
-    db.query_with_columns_for_session(session, sql).map(|(rows, _)| rows.len())
+    db.query_with_columns_for_session(session, sql)
+        .map(|(rows, _)| rows.len())
 }
 
 fn assert_error<T: std::fmt::Debug>(result: Result<T, Error>, expected: &str, context: &str) {
@@ -218,7 +225,11 @@ fn revoke_restrict_refuses_dependent_grants_and_cascade_removes_them() {
         "dependent privileges exist",
         "REVOKE … RESTRICT",
     );
-    assert_eq!(count(&db, other, "SELECT * FROM made").unwrap(), 0, "nothing was revoked");
+    assert_eq!(
+        count(&db, other, "SELECT * FROM made").unwrap(),
+        0,
+        "nothing was revoked"
+    );
     assert_eq!(count(&db, third, "SELECT * FROM made").unwrap(), 0);
 
     // A role that is not the grantor of a grant cannot take it away.
@@ -247,7 +258,11 @@ fn revoke_grant_option_for_keeps_the_privilege() {
     run(&db, maker, false, "CREATE TABLE made (id INT PRIMARY KEY)").unwrap();
     run(&db, maker, false, "GRANT SELECT ON made TO other WITH GRANT OPTION").unwrap();
     run(&db, maker, false, "REVOKE GRANT OPTION FOR SELECT ON made FROM other").unwrap();
-    assert_eq!(count(&db, other, "SELECT * FROM made").unwrap(), 0, "the privilege stays");
+    assert_eq!(
+        count(&db, other, "SELECT * FROM made").unwrap(),
+        0,
+        "the privilege stays"
+    );
     assert_error(
         run(&db, other, false, "GRANT SELECT ON made TO third"),
         "permission denied for table made",
@@ -319,7 +334,8 @@ fn a_recreated_table_does_not_inherit_the_grants_of_the_dropped_one() {
         run(&db, maker, params, "GRANT SELECT (id) ON made TO PUBLIC").unwrap();
         run(&db, maker, params, "DROP TABLE made").unwrap();
         // Re-created by somebody else entirely.
-        db.execute("CREATE TABLE made (id INT PRIMARY KEY, secret TEXT)").unwrap();
+        db.execute("CREATE TABLE made (id INT PRIMARY KEY, secret TEXT)")
+            .unwrap();
         for session in [maker, other] {
             assert_error(
                 count(&db, session, "SELECT id FROM made"),
@@ -378,7 +394,8 @@ fn truncate_needs_the_truncate_privilege_or_ownership() {
 fn a_foreign_key_needs_references_on_the_parent() {
     for params in [false, true] {
         let db = setup();
-        db.execute("CREATE TABLE parent (id INT PRIMARY KEY, code TEXT UNIQUE)").unwrap();
+        db.execute("CREATE TABLE parent (id INT PRIMARY KEY, code TEXT UNIQUE)")
+            .unwrap();
         let maker = login(&db, "maker");
         assert_error(
             run(
@@ -390,7 +407,10 @@ fn a_foreign_key_needs_references_on_the_parent() {
             "permission denied for table parent",
             "CREATE TABLE with a foreign key, without REFERENCES",
         );
-        assert!(db.query("SELECT * FROM child", &[]).is_err(), "the child was not created");
+        assert!(
+            db.query("SELECT * FROM child", &[]).is_err(),
+            "the child was not created"
+        );
 
         // SELECT is not REFERENCES.
         db.execute("GRANT SELECT ON parent TO maker").unwrap();
@@ -480,4 +500,67 @@ fn ddl_through_the_embedded_api_stays_unrestricted() {
     // The application that owns the process is not a role.
     db.execute("ALTER TABLE made ADD COLUMN v INT").unwrap();
     db.execute("DROP TABLE made").unwrap();
+}
+
+#[test]
+fn alter_owner_reaches_sequences_schemas_views_and_routines() {
+    for params in [false, true] {
+        let db = setup();
+        let admin = |sql: &str| {
+            let result = if params {
+                db.execute_params(sql, &[])
+            } else {
+                db.execute(sql)
+            };
+            result.unwrap_or_else(|e| panic!("params={params} `{sql}`: {e}"));
+        };
+        admin("CREATE TABLE base (id INT PRIMARY KEY)");
+        admin("CREATE SEQUENCE ticket_seq");
+        admin("CREATE SCHEMA depot");
+        admin("CREATE VIEW base_v AS SELECT id FROM base");
+        admin("CREATE MATERIALIZED VIEW base_mv AS SELECT id FROM base");
+        admin("CREATE FUNCTION twice(x INT) RETURNS INT AS $$ SELECT $1 * 2 $$ LANGUAGE sql");
+        let maker = login(&db, "maker");
+        let other = login(&db, "other");
+        let owned = [
+            (
+                "ALTER SEQUENCE ticket_seq OWNER TO maker",
+                "DROP SEQUENCE ticket_seq",
+                "sequence ticket_seq",
+            ),
+            ("ALTER SCHEMA depot OWNER TO maker", "DROP SCHEMA depot", "schema depot"),
+            ("ALTER VIEW base_v OWNER TO maker", "DROP VIEW base_v", "view base_v"),
+            (
+                "ALTER MATERIALIZED VIEW base_mv OWNER TO maker",
+                "DROP MATERIALIZED VIEW base_mv",
+                "materialized view base_mv",
+            ),
+            (
+                "ALTER FUNCTION twice(INT) OWNER TO maker",
+                "DROP FUNCTION twice",
+                "function twice",
+            ),
+        ];
+        for (_, drop, what) in owned {
+            assert_error(
+                run(&db, maker, params, drop),
+                &format!("must be owner of {what}"),
+                &format!("params={params}: before the hand-over"),
+            );
+        }
+        for (alter, drop, what) in owned {
+            assert_error(
+                run(&db, maker, params, alter),
+                &format!("must be owner of {what}"),
+                &format!("params={params}: a role taking what it does not own"),
+            );
+            admin(alter);
+            assert_error(
+                run(&db, other, params, drop),
+                &format!("must be owner of {what}"),
+                &format!("params={params}: a third role after the hand-over"),
+            );
+            run(&db, maker, params, drop).unwrap_or_else(|e| panic!("params={params} `{drop}` by its new owner: {e}"));
+        }
+    }
 }

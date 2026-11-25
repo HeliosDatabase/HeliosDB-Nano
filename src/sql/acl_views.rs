@@ -238,14 +238,16 @@ pub fn psql_du_columns() -> Vec<Column> {
     ]
 }
 
-/// `\du` rows. `memberof` is always the empty array literal `{}`: role
-/// membership (`CREATE ROLE … IN ROLE`, `GRANT <role> TO <role>`) is rejected
-/// at plan time in this slice, so no role can be a member of another and `{}`
-/// is the truthful answer rather than a placeholder.
+/// `\du` rows. `memberof` lists the roles granted directly to the role
+/// (`GRANT <role> TO <role>`), as a text array literal.
 pub fn psql_du_rows(catalog: &Catalog<'_>) -> Result<Vec<Tuple>> {
+    let granted = crate::privileges::catalog::roles_granted_to_each_member(catalog)?;
     Ok(all_roles(catalog)?
         .into_iter()
         .map(|role| {
+            let member_of = crate::privileges::catalog::name_array_literal(
+                granted.get(&role.name).map(Vec::as_slice).unwrap_or_default(),
+            );
             Tuple::new(vec![
                 Value::String(role.name),
                 bool_value(role.rolsuper),
@@ -255,7 +257,7 @@ pub fn psql_du_rows(catalog: &Catalog<'_>) -> Result<Vec<Tuple>> {
                 bool_value(role.rolcanlogin),
                 Value::Int4(role.rolconnlimit as i32),
                 opt_text(&role.rolvaliduntil),
-                Value::String("{}".to_string()),
+                Value::String(member_of),
                 bool_value(role.rolreplication),
                 bool_value(role.rolbypassrls),
             ])
@@ -282,7 +284,7 @@ pub fn table_privileges_columns() -> Vec<Column> {
 /// puts those in `usage_privileges`, which this slice leaves shape-correct and
 /// empty rather than mixing object kinds into a table view.
 ///
-/// The rows describe stored intent. They do not describe enforced access.
+/// The rows are the stored grants, which `crate::privileges` enforces.
 pub fn table_privileges_rows(catalog: &Catalog<'_>) -> Result<Vec<Tuple>> {
     let mut rows = Vec::new();
     for acl in catalog.list_acls()? {
@@ -308,11 +310,9 @@ pub fn table_privileges_rows(catalog: &Catalog<'_>) -> Result<Vec<Tuple>> {
 /// `information_schema.role_table_grants`.
 ///
 /// PostgreSQL defines this as `table_privileges` restricted to grants where
-/// the CURRENT role is grantor or grantee. HeliosDB has no session identity
-/// yet (`current_user` is a hardcoded literal — see ROADMAP_V5's session
-/// identity follow-up), so there is nothing to filter by and this mirrors
-/// `table_privileges` exactly. That is a documented over-report, not a
-/// silent one.
+/// the CURRENT role is grantor or grantee. It is not filtered to the current
+/// role yet and mirrors `table_privileges` exactly. That is a documented
+/// over-report, not a silent one.
 pub fn role_table_grants_rows(catalog: &Catalog<'_>) -> Result<Vec<Tuple>> {
     table_privileges_rows(catalog)
 }

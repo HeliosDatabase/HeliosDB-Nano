@@ -3,7 +3,13 @@
 //! `SET SESSION AUTHORIZATION`, `ALTER ROLE … RENAME TO`, and who may create,
 //! alter and drop roles.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 use heliosdb_nano::session::{IsolationLevel, SessionId};
 use heliosdb_nano::{EmbeddedDatabase, Error, Value};
@@ -25,7 +31,8 @@ fn count(db: &EmbeddedDatabase, session: SessionId, params: bool, sql: &str) -> 
     if params {
         db.query_params_for_session(session, sql, &[]).map(|rows| rows.len())
     } else {
-        db.query_with_columns_for_session(session, sql).map(|(rows, _)| rows.len())
+        db.query_with_columns_for_session(session, sql)
+            .map(|(rows, _)| rows.len())
     }
 }
 
@@ -113,7 +120,11 @@ fn membership_is_transitive_and_survives_a_restart() {
     let ann = login(&db, "ann");
     let ben = login(&db, "ben");
     for params in [false, true] {
-        assert_eq!(count(&db, ann, params, "SELECT * FROM docs").unwrap(), 1, "ann, through staff");
+        assert_eq!(
+            count(&db, ann, params, "SELECT * FROM docs").unwrap(),
+            1,
+            "ann, through staff"
+        );
         assert_error(
             count(&db, ben, params, "SELECT * FROM docs"),
             "permission denied for table docs",
@@ -161,7 +172,11 @@ fn a_membership_cycle_is_refused() {
         "is a member of role",
         "a grant that closes a cycle",
     );
-    assert_error(db.execute("GRANT staff TO staff"), "is a member of role", "a role granted to itself");
+    assert_error(
+        db.execute("GRANT staff TO staff"),
+        "is a member of role",
+        "a role granted to itself",
+    );
     assert_error(
         db.execute("GRANT nobody_here TO ann"),
         "role \"nobody_here\" does not exist",
@@ -231,7 +246,11 @@ fn set_role_switches_to_a_role_the_session_may_become_and_only_those() {
     assert_eq!(scalar(&db, ann, "SELECT current_user"), "ann");
     db.execute_for_session(ann, "SET ROLE readers").unwrap();
     assert_eq!(scalar(&db, ann, "SELECT current_user"), "readers");
-    assert_eq!(scalar(&db, ann, "SELECT session_user"), "ann", "session_user is the login");
+    assert_eq!(
+        scalar(&db, ann, "SELECT session_user"),
+        "ann",
+        "session_user is the login"
+    );
     assert_eq!(scalar(&db, ann, "SELECT current_role"), "readers");
     assert_eq!(count(&db, ann, false, "SELECT * FROM docs").unwrap(), 1);
 
@@ -436,9 +455,14 @@ fn a_renamed_role_keeps_its_grants_and_memberships() {
     );
     let anna = login(&db, "anna");
     for params in [false, true] {
-        assert_eq!(count(&db, anna, params, "SELECT * FROM docs").unwrap(), 1, "through viewers");
+        assert_eq!(
+            count(&db, anna, params, "SELECT * FROM docs").unwrap(),
+            1,
+            "through viewers"
+        );
     }
-    db.execute_for_session(anna, "INSERT INTO docs VALUES (2, 'two')").unwrap();
+    db.execute_for_session(anna, "INSERT INTO docs VALUES (2, 'two')")
+        .unwrap();
     let (rows, _) = db
         .query_with_columns("SELECT rolname FROM pg_roles WHERE rolname IN ('ann', 'anna', 'readers', 'viewers')")
         .unwrap();
@@ -458,14 +482,19 @@ fn drop_role_refuses_while_the_role_owns_or_holds_something() {
     let db = setup();
     db.execute("GRANT CREATE ON SCHEMA public TO ann").unwrap();
     let ann = login(&db, "ann");
-    db.execute_for_session(ann, "CREATE TABLE anns (id INT PRIMARY KEY)").unwrap();
+    db.execute_for_session(ann, "CREATE TABLE anns (id INT PRIMARY KEY)")
+        .unwrap();
     db.execute("REVOKE CREATE ON SCHEMA public FROM ann").unwrap();
     assert_error(db.execute("DROP ROLE ann"), "some objects depend on it", "an owner");
     db.execute("ALTER TABLE anns OWNER TO postgres").unwrap();
     // A membership alone does not block the drop: it goes with the role.
     db.execute("GRANT readers TO ann").unwrap();
     db.execute("DROP ROLE ann").unwrap();
-    assert_error(db.execute("DROP ROLE readers"), "some objects depend on it", "a grantee");
+    assert_error(
+        db.execute("DROP ROLE readers"),
+        "some objects depend on it",
+        "a grantee",
+    );
     db.execute("REVOKE SELECT ON docs FROM readers").unwrap();
     db.execute("DROP ROLE readers").unwrap();
     // A role re-created under the name starts with nothing.

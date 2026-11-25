@@ -17,8 +17,8 @@ use super::access::{
     current_principal, login_principal, session_principal, Principal, BOOTSTRAP_SUPERUSER, SERVICE_GRANTOR,
 };
 use super::catalog::{
-    self, column_object, kind_object, privileges_of, Snapshot, COLUMN, COLUMN_PRIVILEGES, DATABASE, FUNCTION,
-    MEMBER, NODEFAULT, PUBLIC, SCHEMA, SEQUENCE, TABLE,
+    self, column_object, kind_object, privileges_of, Snapshot, COLUMN, COLUMN_PRIVILEGES, DATABASE, FUNCTION, MEMBER,
+    NODEFAULT, PUBLIC, SCHEMA, SEQUENCE, TABLE,
 };
 use super::gate::{self, denied_to, Gate};
 
@@ -160,8 +160,8 @@ enum Token {
 }
 
 /// Split a statement into words, quoted names and punctuation. `None` for
-/// text that holds anything else (an operator, `@`, `*`): such a statement is
-/// not one of ours.
+/// text that holds anything else (an operator other than `=`, `@`, `*`): such
+/// a statement is not one of ours.
 fn tokenize(sql: &str) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut chars = sql.chars().peekable();
@@ -208,7 +208,7 @@ fn tokenize(sql: &str) -> Option<Vec<Token>> {
                 }
             }
             tokens.push(Token::Word(value));
-        } else if matches!(c, '(' | ')' | ',' | '.' | ';' | '[' | ']') {
+        } else if matches!(c, '(' | ')' | ',' | '.' | ';' | '[' | ']' | '=') {
             tokens.push(Token::Punct(c));
             chars.next();
         } else {
@@ -401,7 +401,10 @@ impl Cursor {
         if self.at_end() {
             Ok(())
         } else {
-            Err(syntax(format!("unexpected text at the end of the statement{}", self.found())))
+            Err(syntax(format!(
+                "unexpected text at the end of the statement{}",
+                self.found()
+            )))
         }
     }
 }
@@ -458,7 +461,10 @@ fn privilege_list(cursor: &mut Cursor) -> Result<Option<Vec<PrivilegeSpec>>> {
         if cursor.eat_punct('(') {
             columns = cursor.ident_list()?;
             if !cursor.eat_punct(')') {
-                return Err(syntax(format!("expected \")\" after the column list{}", cursor.found())));
+                return Err(syntax(format!(
+                    "expected \")\" after the column list{}",
+                    cursor.found()
+                )));
             }
         }
         privileges.push(PrivilegeSpec { name, columns });
@@ -505,9 +511,17 @@ fn grant_target(cursor: &mut Cursor, resolver: &dyn Resolver) -> Result<GrantTar
         DATABASE
     } else if cursor.eat_kw("FUNCTION") || cursor.eat_kw("PROCEDURE") || cursor.eat_kw("ROUTINE") {
         FUNCTION
-    } else if ["DOMAIN", "LANGUAGE", "TYPE", "TABLESPACE", "PARAMETER", "FOREIGN", "LARGE"]
-        .iter()
-        .any(|word| cursor.is_kw(word))
+    } else if [
+        "DOMAIN",
+        "LANGUAGE",
+        "TYPE",
+        "TABLESPACE",
+        "PARAMETER",
+        "FOREIGN",
+        "LARGE",
+    ]
+    .iter()
+    .any(|word| cursor.is_kw(word))
     {
         let word = match cursor.peek() {
             Some(Token::Word(word)) => word.to_ascii_uppercase(),
@@ -530,6 +544,7 @@ fn grant_target(cursor: &mut Cursor, resolver: &dyn Resolver) -> Result<GrantTar
                 name
             }
             SEQUENCE => cursor.last_name_part()?,
+            DATABASE => catalog::database_key(&cursor.ident()?),
             _ => cursor.ident()?,
         };
         names.push(name);
@@ -571,17 +586,18 @@ fn parse_grant(cursor: &mut Cursor, resolver: &dyn Resolver) -> Result<AccessSta
     let roles = cursor.role_list()?;
     cursor.expect_kw("TO")?;
     let members = cursor.role_list()?;
-    let mut admin_option = false;
-    if cursor.eat_kw("WITH") {
+    let admin_option = if cursor.eat_kw("WITH") {
         cursor.expect_kw("ADMIN")?;
-        admin_option = if cursor.eat_kw("OPTION") || cursor.eat_kw("TRUE") {
+        if cursor.eat_kw("OPTION") || cursor.eat_kw("TRUE") {
             true
         } else if cursor.eat_kw("FALSE") {
             false
         } else {
             return Err(syntax(format!("expected OPTION after WITH ADMIN{}", cursor.found())));
-        };
-    }
+        }
+    } else {
+        false
+    };
     let granted_by = granted_by(cursor)?;
     cursor.expect_end()?;
     Ok(AccessStatement::GrantRole {
@@ -635,54 +651,41 @@ fn parse_revoke(cursor: &mut Cursor, resolver: &dyn Resolver) -> Result<AccessSt
 
 fn parse_set(cursor: &mut Cursor) -> Result<Option<AccessStatement>> {
     let local = cursor.eat_kw("LOCAL");
-    if !local {
-        cursor.eat_kw("SESSION");
-    }
-    let refuse_local = |what: &str| {
-        Error::query_execution(format!(
-            "SET LOCAL {what} {}",
-            crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER
-        ))
+    let session = !local && cursor.eat_kw("SESSION");
+    // `SET ROLE`, `SET SESSION AUTHORIZATION` (whose SESSION may be the one
+    // just read), and the parameter spelling `SET session_authorization`.
+    let authorization = if cursor.eat_kw("ROLE") {
+        false
+    } else if (session && cursor.eat_kw("AUTHORIZATION"))
+        || cursor.eat_kws(&["SESSION", "AUTHORIZATION"])
+        || cursor.eat_kw("SESSION_AUTHORIZATION")
+    {
+        true
+    } else {
+        return Ok(None);
     };
-    // `SET SESSION AUTHORIZATION` — the SESSION above was its first word.
-    if cursor.is_kw("AUTHORIZATION") && !local {
-        cursor.position += 1;
-        let target = if cursor.eat_kw("DEFAULT") {
-            None
-        } else {
-            Some(cursor.ident()?)
-        };
-        cursor.expect_end()?;
-        return Ok(Some(AccessStatement::SetSessionAuthorization(target)));
+    if local {
+        return Err(Error::query_execution(format!(
+            "SET LOCAL {} {}",
+            if authorization { "SESSION AUTHORIZATION" } else { "ROLE" },
+            crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER
+        )));
     }
-    if cursor.eat_kws(&["SESSION", "AUTHORIZATION"]) {
-        if local {
-            return Err(refuse_local("SESSION AUTHORIZATION"));
-        }
-        let target = if cursor.eat_kw("DEFAULT") {
-            None
-        } else {
-            Some(cursor.ident()?)
-        };
-        cursor.expect_end()?;
-        return Ok(Some(AccessStatement::SetSessionAuthorization(target)));
+    // Both are parameters too: `SET role TO app`, `SET role = app`.
+    if !cursor.eat_kw("TO") {
+        cursor.eat_punct('=');
     }
-    if cursor.eat_kw("ROLE") {
-        if local {
-            return Err(refuse_local("ROLE"));
-        }
-        if cursor.at_end() || cursor.is_kw("TO") {
-            return Ok(None);
-        }
-        let target = if cursor.eat_kw("NONE") {
-            None
-        } else {
-            Some(cursor.ident()?)
-        };
-        cursor.expect_end()?;
-        return Ok(Some(AccessStatement::SetRole(target)));
-    }
-    Ok(None)
+    let target = if cursor.eat_kw("NONE") || cursor.eat_kw("DEFAULT") {
+        None
+    } else {
+        Some(cursor.ident()?)
+    };
+    cursor.expect_end()?;
+    Ok(Some(if authorization {
+        AccessStatement::SetSessionAuthorization(target)
+    } else {
+        AccessStatement::SetRole(target)
+    }))
 }
 
 fn parse_alter(cursor: &mut Cursor, resolver: &dyn Resolver) -> Result<Option<AccessStatement>> {
@@ -740,6 +743,7 @@ fn parse_alter(cursor: &mut Cursor, resolver: &dyn Resolver) -> Result<Option<Ac
             gate::routine_key(&name)
         }
         _ => match cursor.last_name_part() {
+            Ok(name) if kind == DATABASE => catalog::database_key(&name),
             Ok(name) => name,
             Err(_) => return Ok(None),
         },
@@ -781,7 +785,9 @@ pub(crate) fn parse(sql: &str, resolver: &dyn Resolver) -> Result<Option<AccessS
         "RESET" => {
             if cursor.eat_kw("ROLE") && cursor.at_end() {
                 Ok(Some(AccessStatement::SetRole(None)))
-            } else if cursor.eat_kws(&["SESSION", "AUTHORIZATION"]) && cursor.at_end() {
+            } else if (cursor.eat_kws(&["SESSION", "AUTHORIZATION"]) || cursor.eat_kw("SESSION_AUTHORIZATION"))
+                && cursor.at_end()
+            {
                 Ok(Some(AccessStatement::SetSessionAuthorization(None)))
             } else {
                 Ok(None)
@@ -1106,9 +1112,12 @@ fn held_grants(
             continue;
         }
         let about = match record.object_type.as_str() {
-            COLUMN if kind == TABLE => record.object_name.split_once(catalog::SEP).is_some_and(|(table, column)| {
-                table == object && (columns.is_empty() || columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
-            }),
+            COLUMN if kind == TABLE => record
+                .object_name
+                .split_once(catalog::SEP)
+                .is_some_and(|(table, column)| {
+                    table == object && (columns.is_empty() || columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
+                }),
             other => other == kind && record.object_name == object && columns.is_empty(),
         };
         if !about {
@@ -1293,7 +1302,8 @@ fn may_administer(gate: Option<&Gate<'_>>, role: &str) -> bool {
     if gate.snapshot().role_is_superuser(role) {
         return false;
     }
-    gate.snapshot().role(name).is_some_and(|record| record.rolcreaterole) || gate.snapshot().has_admin_option(name, role)
+    gate.snapshot().role(name).is_some_and(|record| record.rolcreaterole)
+        || gate.snapshot().has_admin_option(name, role)
 }
 
 fn exec_grant_role(
@@ -1377,7 +1387,27 @@ fn session_access() -> Result<std::sync::Arc<crate::session::scoped::SessionScop
         .ok_or_else(|| Error::query_execution("SET ROLE requires a session: this statement ran outside one"))
 }
 
+/// An HTTP request is one statement with no session behind it: there is
+/// nothing a role switch could last for, and the state it would land on is
+/// shared with every other request. Returning to the login is already true.
+fn role_switch_in_request(what: &str, target: Option<&str>) -> Option<Result<()>> {
+    if !super::request::in_request() {
+        return None;
+    }
+    Some(match target {
+        None => Ok(()),
+        Some(_) => Err(Error::query_execution(format!(
+            "{what} on an HTTP request {} (a request keeps no session; switch roles on a PostgreSQL or MySQL \
+             connection)",
+            crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER
+        ))),
+    })
+}
+
 fn exec_set_role(storage: &StorageEngine, target: Option<&str>) -> Result<()> {
+    if let Some(answer) = role_switch_in_request("SET ROLE", target) {
+        return answer;
+    }
     let state = session_access()?;
     let Some(role) = target else {
         state.access().set_role(None);
@@ -1405,6 +1435,9 @@ fn exec_set_role(storage: &StorageEngine, target: Option<&str>) -> Result<()> {
 }
 
 fn exec_set_authorization(storage: &StorageEngine, target: Option<&str>) -> Result<()> {
+    if let Some(answer) = role_switch_in_request("SET SESSION AUTHORIZATION", target) {
+        return answer;
+    }
     let state = session_access()?;
     let Some(role) = target else {
         state.access().set_authorization(None);
@@ -1507,7 +1540,10 @@ fn exec_rename_role(storage: &StorageEngine, name: &str, new_name: &str) -> Resu
 /// clause itself: text inside a string, a quoted name or a `$$` body is not it.
 pub(crate) fn refuse_security_definer(sql: &str) -> Result<()> {
     let head = sql.trim_start();
-    let starts = |prefix: &str| head.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix));
+    let starts = |prefix: &str| {
+        head.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
     if !(starts("CREATE") || starts("ALTER")) {
         return Ok(());
     }
@@ -1552,7 +1588,9 @@ pub(crate) fn refuse_security_definer(sql: &str) -> Result<()> {
                 }
                 if is_tag {
                     let rest: String = chars.by_ref().collect();
-                    let after = rest.find(&tag).map_or("", |end| rest.get(end + tag.len()..).unwrap_or(""));
+                    let after = rest
+                        .find(&tag)
+                        .map_or("", |end| rest.get(end + tag.len()..).unwrap_or(""));
                     if words_name_a_routine(&words) {
                         return refuse_security_definer_tail(&words, after);
                     }

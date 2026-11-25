@@ -35,7 +35,10 @@ pub fn call_tool_streaming(
 ) -> (mpsc::UnboundedReceiver<ProgressEvent>, JoinHandle<ToolOutcome>) {
     let (sink, rx) = ChannelProgressSink::channel();
     let sink_arc: Arc<dyn ProgressSink> = Arc::new(sink);
+    // Privileges: the tool runs as the account of the request that called it.
+    let request = crate::privileges::request::carry();
     let handle = tokio::task::spawn_blocking(move || {
+        let _request = request.enter();
         progress::set_sink(sink_arc);
         // Sync call — `emit` calls inside the handler reach our
         // channel via the thread-local.

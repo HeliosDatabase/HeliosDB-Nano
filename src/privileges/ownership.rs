@@ -111,7 +111,9 @@ fn collect(storage: &StorageEngine, plan: &LogicalPlan, pending: &mut Pending) {
         P::AlterTableSetSchema {
             table_name, new_schema, ..
         } => {
-            let bare = table_name.rsplit_once('.').map_or(table_name.as_str(), |(_, bare)| bare);
+            let bare = table_name
+                .rsplit_once('.')
+                .map_or(table_name.as_str(), |(_, bare)| bare);
             let moved = if new_schema == catalog::PUBLIC {
                 bare.to_string()
             } else {
@@ -120,7 +122,9 @@ fn collect(storage: &StorageEngine, plan: &LogicalPlan, pending: &mut Pending) {
             pending.renames.push((table_name.clone(), vec![moved]));
         }
         P::AlterTableDropColumn {
-            table_name, column_name, ..
+            table_name,
+            column_name,
+            ..
         } => pending
             .column_drops
             .push((table_name.clone(), column_name.to_ascii_lowercase())),

@@ -4119,6 +4119,11 @@ impl EmbeddedDatabase {
         &self,
         sql: &str,
     ) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        // Privileges: `SET ROLE` and `SET session_authorization`, in their
+        // parameter spellings too, are statements and not settings.
+        if crate::privileges::statement::is_access_statement(sql) {
+            return Ok(None);
+        }
         let Some(statement) = Self::parse_db_setting_statement(sql) else {
             // GH#47: `SELECT set_config(…)` is a SET that answers with a row.
             return self.try_handle_set_config(sql, None);
@@ -6104,7 +6109,9 @@ impl EmbeddedDatabase {
     /// / `try_handle_trace_*`, so a `RESET` of a real session setting still
     /// performs its actual reset before ever reaching here.
     fn try_handle_reset_statement(&self, sql: &str) -> Result<Option<u64>> {
-        if !sql::Parser::is_reset_statement(sql) {
+        // Privileges: `RESET ROLE` / `RESET SESSION AUTHORIZATION` are planned
+        // and run, never acknowledged here.
+        if !sql::Parser::is_reset_statement(sql) || crate::privileges::statement::is_access_statement(sql) {
             return Ok(None);
         }
         Ok(Some(0))
@@ -10372,7 +10379,11 @@ impl EmbeddedDatabase {
         offload_statement(|| {
             let _routine_engine = sql::sequences::EngineScope::enter(&self.storage);
             sql::udf_bridge::with_caller_transaction(self.storage.instance_id(), Some(txn), || {
-                // Privileges: the body admits its plan once it has one.
+                // Privileges: the body's single-row paths read `sql` themselves,
+                // so its text is checked first (a routine's statement and a
+                // transaction handle's arrive here without an entry point);
+                // the body admits its plan once it has one.
+                self.privilege_precheck(sql)?;
                 crate::privileges::ownership::run_admitted(&self.storage, None, || {
                     self.execute_in_transaction_inner_body(sql, txn, skip_fast_paths)
                 })
@@ -10486,7 +10497,12 @@ impl EmbeddedDatabase {
         }
 
         // Check if this is a Phase 3 branching statement (before trying to parse with sqlparser)
-        let plan = if sql::Parser::is_create_branch(sql) {
+        // Privileges: GRANT / REVOKE / SET ROLE / ALTER … OWNER TO, ahead of the
+        // pre-parses below (two of them would claim an `ALTER SEQUENCE` or
+        // `ALTER MATERIALIZED VIEW … OWNER TO`).
+        let plan = if let Some(plan) = self.try_plan_access_statement(sql)? {
+            plan
+        } else if sql::Parser::is_create_branch(sql) {
             // Parse CREATE DATABASE BRANCH statement
             let (branch_name, parent, as_of_clause, with_options, if_not_exists) =
                 sql::Parser::parse_create_branch_sql(sql)?;
@@ -10591,9 +10607,6 @@ impl EmbeddedDatabase {
             plan
         } else if let Some(plan) = Self::try_parse_ha_command(sql)? {
             // HA Switchover commands (ha-tier1 feature)
-            plan
-        } else if let Some(plan) = self.try_plan_access_statement(sql)? {
-            // GRANT / REVOKE / SET ROLE / ALTER … OWNER TO.
             plan
         } else {
             // Regular SQL - parse with cache
@@ -21524,14 +21537,16 @@ impl EmbeddedDatabase {
         // for and the executor runs: `REFRESH`, `DROP` and `ALTER MATERIALIZED VIEW`,
         // `ALTER SEQUENCE`. Sent over the extended protocol (or REST), each failed to
         // parse. Not cached (rare DDL).
-        if let Some(plan) = Self::try_preparse_executor_ddl(sql)? {
+        // GRANT / REVOKE / SET ROLE / ALTER … OWNER TO. Not cached. Ahead of
+        // the pre-parse below, which would claim an `ALTER SEQUENCE` or
+        // `ALTER MATERIALIZED VIEW … OWNER TO`.
+        if let Some(plan) = self.try_plan_access_statement(sql)? {
             return Ok(StampedPlan {
                 plan: std::sync::Arc::new(plan),
                 layout: storage::LayoutStamp::empty(),
             });
         }
-        // GRANT / REVOKE / SET ROLE / ALTER … OWNER TO. Not cached.
-        if let Some(plan) = self.try_plan_access_statement(sql)? {
+        if let Some(plan) = Self::try_preparse_executor_ddl(sql)? {
             return Ok(StampedPlan {
                 plan: std::sync::Arc::new(plan),
                 layout: storage::LayoutStamp::empty(),
@@ -25539,7 +25554,7 @@ impl EmbeddedDatabase {
         let _identity_override = self.session_statement_context_guard(session_id).ok()?;
         // Privileges: a refused statement is not served from the cache; the
         // uncached path reports the refusal.
-        self.privilege_precheck(sql).ok()?;
+        self.privilege_precheck_on_search_path(session_id, sql).ok()?;
         // sprinter d03de7fc3b22: this fast path answers the PostgreSQL
         // simple-query handler WITHOUT entering `query_with_schema_for_session`,
         // so it is the one read route that reaches no `max_qps` charge site —
@@ -28457,7 +28472,7 @@ impl EmbeddedDatabase {
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
         // Privileges: checked here, before any fast path or cache answers.
-        self.privilege_precheck(sql)?;
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -28594,7 +28609,7 @@ impl EmbeddedDatabase {
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
         // Privileges: checked here, before any fast path or cache answers.
-        self.privilege_precheck(sql)?;
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -28730,7 +28745,7 @@ impl EmbeddedDatabase {
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
         // Privileges: checked here, before any fast path or cache answers.
-        self.privilege_precheck(sql)?;
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -28896,7 +28911,7 @@ impl EmbeddedDatabase {
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
         // Privileges: checked here, before any fast path or cache answers.
-        self.privilege_precheck(sql)?;
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -29053,7 +29068,7 @@ impl EmbeddedDatabase {
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
         // Privileges: checked here, before any fast path or cache answers.
-        self.privilege_precheck(sql)?;
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -29190,7 +29205,7 @@ impl EmbeddedDatabase {
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
         // Privileges: checked here, before any fast path or cache answers.
-        self.privilege_precheck(sql)?;
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -29341,7 +29356,7 @@ impl EmbeddedDatabase {
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
         // Privileges: checked here, before any fast path or cache answers.
-        self.privilege_precheck(sql)?;
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a

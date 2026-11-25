@@ -21,4 +21,14 @@ told. `VACUUM`, `REINDEX`, `CHECKPOINT`, branch statements, `CREATE EXTENSION`
 and partition attach and detach need a superuser. A grant on a type, domain,
 language or tablespace is refused with SQLSTATE `0A000`.
 
+A setting whose value every connection shares is for superusers too: `SET` or
+`RESET` of `fk_validation`, `fk_validation_source`, `foreign_key_checks` or a
+server-level parameter by another role is refused with `permission denied to
+set parameter "name"` (until now any connection could switch foreign-key
+checking off for all of them). A setting of the session itself is unaffected.
+`COMMENT ON` needs the owner of the table, view, column, index, sequence,
+schema or routine it describes. A bare table name is checked where the
+session's `search_path` resolves it. `heliosdb` and `postgres` name one
+database: a grant or revoke under either name holds under both.
+
 Tests: `tests/privilege_objects.rs`.

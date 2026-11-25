@@ -2,7 +2,13 @@
 //! schemas, databases. Also `GRANT … ON ALL TABLES IN SCHEMA`, the
 //! `has_*_privilege` functions, and the statements that are refused outright.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 use heliosdb_nano::session::{IsolationLevel, SessionId};
 use heliosdb_nano::{EmbeddedDatabase, Error, Value};
@@ -23,7 +29,8 @@ fn count(db: &EmbeddedDatabase, session: SessionId, params: bool, sql: &str) -> 
     if params {
         db.query_params_for_session(session, sql, &[]).map(|rows| rows.len())
     } else {
-        db.query_with_columns_for_session(session, sql).map(|(rows, _)| rows.len())
+        db.query_with_columns_for_session(session, sql)
+            .map(|(rows, _)| rows.len())
     }
 }
 
@@ -102,12 +109,18 @@ fn sequence_functions_need_the_sequence_privileges() {
 fn a_sequence_used_as_an_insert_value_is_checked_for_the_inserting_role() {
     let db = setup();
     db.execute("CREATE SEQUENCE ticket_no").unwrap();
-    db.execute("CREATE TABLE tickets (no INT PRIMARY KEY, what TEXT)").unwrap();
+    db.execute("CREATE TABLE tickets (no INT PRIMARY KEY, what TEXT)")
+        .unwrap();
     db.execute("GRANT INSERT ON tickets TO app").unwrap();
     let app = login(&db, "app");
     for params in [false, true] {
         assert_error(
-            run(&db, app, params, "INSERT INTO tickets VALUES (nextval('ticket_no'), 'x')"),
+            run(
+                &db,
+                app,
+                params,
+                "INSERT INTO tickets VALUES (nextval('ticket_no'), 'x')",
+            ),
             "permission denied for sequence ticket_no",
             "INSERT … nextval without USAGE",
         );
@@ -115,7 +128,13 @@ fn a_sequence_used_as_an_insert_value_is_checked_for_the_inserting_role() {
     assert_eq!(answer(&db, "SELECT count(*) FROM tickets"), Value::Int8(0));
     db.execute("GRANT USAGE ON SEQUENCE ticket_no TO app").unwrap();
     for params in [false, true] {
-        run(&db, app, params, "INSERT INTO tickets VALUES (nextval('ticket_no'), 'x')").unwrap();
+        run(
+            &db,
+            app,
+            params,
+            "INSERT INTO tickets VALUES (nextval('ticket_no'), 'x')",
+        )
+        .unwrap();
     }
     assert_eq!(answer(&db, "SELECT count(*) FROM tickets"), Value::Int8(2));
 }
@@ -190,7 +209,8 @@ fn execute_is_publics_by_default_and_can_be_taken_away() {
 #[test]
 fn a_routine_runs_with_the_callers_rights() {
     let db = setup();
-    db.execute("CREATE TABLE audit (id INT PRIMARY KEY, what TEXT)").unwrap();
+    db.execute("CREATE TABLE audit (id INT PRIMARY KEY, what TEXT)")
+        .unwrap();
     db.execute("CREATE PROCEDURE log_one() LANGUAGE sql AS $$INSERT INTO audit VALUES (1, 'called')$$")
         .unwrap();
     let app = login(&db, "app");
@@ -317,7 +337,8 @@ fn grant_on_all_tables_in_schema_names_every_table_there() {
     db.execute("CREATE SCHEMA sales").unwrap();
     db.execute("CREATE TABLE sales.c (id INT PRIMARY KEY)").unwrap();
     db.execute("GRANT USAGE ON SCHEMA sales TO app").unwrap();
-    db.execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO app").unwrap();
+    db.execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO app")
+        .unwrap();
     let app = login(&db, "app");
     for table in ["a", "b"] {
         assert_eq!(count(&db, app, false, &format!("SELECT * FROM {table}")).unwrap(), 0);
@@ -334,7 +355,8 @@ fn grant_on_all_tables_in_schema_names_every_table_there() {
         "permission denied for table later",
         "a table created after the grant",
     );
-    db.execute("REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM app").unwrap();
+    db.execute("REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM app")
+        .unwrap();
     assert_error(
         count(&db, app, false, "SELECT * FROM a"),
         "permission denied for table a",
@@ -367,7 +389,10 @@ fn the_has_privilege_functions_answer_what_the_gate_would() {
         ("SELECT has_table_privilege('app', 'public.t', 'SELECT')", true),
         ("SELECT has_table_privilege('app', 't', 'INSERT')", false),
         ("SELECT has_table_privilege('app', 't', 'INSERT, SELECT')", true),
-        ("SELECT has_table_privilege('app', 't', 'SELECT WITH GRANT OPTION')", true),
+        (
+            "SELECT has_table_privilege('app', 't', 'SELECT WITH GRANT OPTION')",
+            true,
+        ),
         ("SELECT has_table_privilege('other', 't', 'SELECT')", false),
         ("SELECT has_table_privilege('postgres', 't', 'DELETE')", true),
         ("SELECT has_sequence_privilege('app', 's', 'USAGE')", true),
@@ -422,8 +447,14 @@ fn what_is_not_implemented_says_so() {
     }
     for (sql, expected) in [
         ("GRANT USAGE ON t TO app", "privilege USAGE is not valid for a table"),
-        ("GRANT SELECT ON SCHEMA public TO app", "privilege SELECT is not valid for a schema"),
-        ("GRANT SELECT ON t TO nobody_here", "role \"nobody_here\" does not exist"),
+        (
+            "GRANT SELECT ON SCHEMA public TO app",
+            "privilege SELECT is not valid for a schema",
+        ),
+        (
+            "GRANT SELECT ON t TO nobody_here",
+            "role \"nobody_here\" does not exist",
+        ),
         ("GRANT SELECT ON nothing_here TO app", "does not exist"),
     ] {
         assert_error(db.execute(sql), expected, sql);
@@ -451,4 +482,156 @@ fn utilities_that_never_plan_are_for_superusers() {
         "permission denied to create database",
         "CREATE DATABASE without CREATEDB",
     );
+}
+
+#[test]
+fn a_comment_needs_the_owner_of_what_it_describes() {
+    let db = setup();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)").unwrap();
+    db.execute("GRANT ALL ON t TO app").unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO app").unwrap();
+    let app = login(&db, "app");
+    for params in [false, true] {
+        assert_error(
+            run(&db, app, params, "COMMENT ON TABLE t IS 'mine now'"),
+            "must be owner of table t",
+            "a comment on another role's table",
+        );
+        assert_error(
+            run(&db, app, params, "COMMENT ON COLUMN t.v IS 'mine now'"),
+            "must be owner of table t",
+            "a comment on a column of another role's table",
+        );
+    }
+    run(&db, app, false, "CREATE TABLE own (id INT PRIMARY KEY, v TEXT)").unwrap();
+    for params in [false, true] {
+        run(&db, app, params, "COMMENT ON TABLE own IS 'ours'").unwrap();
+        run(&db, app, params, "COMMENT ON COLUMN own.v IS 'ours'").unwrap();
+    }
+    // The embedded API and a superuser comment on anything.
+    db.execute("COMMENT ON TABLE t IS 'fine'").unwrap();
+    let boss = login(&db, "postgres");
+    run(&db, boss, false, "COMMENT ON TABLE t IS 'fine'").unwrap();
+}
+
+#[test]
+fn settings_that_reach_every_connection_are_for_superusers() {
+    let db = setup();
+    db.execute("CREATE TABLE parent (id INT PRIMARY KEY)").unwrap();
+    db.execute("CREATE TABLE child (id INT PRIMARY KEY, p INT REFERENCES parent(id))")
+        .unwrap();
+    db.execute("GRANT ALL ON child TO app").unwrap();
+    db.execute("GRANT ALL ON parent TO app").unwrap();
+    let app = login(&db, "app");
+    for sql in [
+        "SET fk_validation = off",
+        "SET helios.fk_validation = off",
+        "SET foreign_key_checks = 0",
+        "SET fk_validation_source = proxy",
+        "RESET fk_validation",
+        "RESET foreign_key_checks",
+    ] {
+        for params in [false, true] {
+            assert_error(
+                run(&db, app, params, sql),
+                "permission denied to set parameter",
+                &format!("params={params} `{sql}`"),
+            );
+        }
+    }
+    // The check the role tried to switch off still holds, for it and for
+    // everybody else.
+    assert!(run(&db, app, false, "INSERT INTO child VALUES (1, 99)").is_err());
+    assert!(db.execute("INSERT INTO child VALUES (1, 99)").is_err());
+    // A superuser, and the embedded API, still set it.
+    let boss = login(&db, "postgres");
+    run(&db, boss, false, "SET fk_validation = off").unwrap();
+    run(&db, boss, false, "RESET fk_validation").unwrap();
+    db.execute("SET fk_validation = off").unwrap();
+    db.execute("RESET fk_validation").unwrap();
+    // A setting of the session itself stays every role's own business.
+    run(&db, app, false, "SET statement_timeout = 0").unwrap();
+    run(&db, app, false, "SET search_path TO public").unwrap();
+}
+
+#[test]
+fn a_bare_name_is_checked_where_the_search_path_resolves_it() {
+    for params in [false, true] {
+        let db = setup();
+        db.execute("CREATE TABLE things (id INT PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO things VALUES (1)").unwrap();
+        db.execute("CREATE SCHEMA depot").unwrap();
+        db.execute("CREATE TABLE depot.things (id INT PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO depot.things VALUES (1), (2)").unwrap();
+        db.execute("GRANT USAGE ON SCHEMA depot TO app, other").unwrap();
+        // `app` may read the schema's table only, `other` the public one only.
+        db.execute("GRANT SELECT ON depot.things TO app").unwrap();
+        db.execute("GRANT SELECT ON things TO other").unwrap();
+        let app = login(&db, "app");
+        let other = login(&db, "other");
+        assert_error(
+            count(&db, app, params, "SELECT * FROM things"),
+            "permission denied for table things",
+            "the public table, before SET search_path",
+        );
+        assert_eq!(count(&db, other, params, "SELECT * FROM things").unwrap(), 1);
+        for session in [app, other] {
+            run(&db, session, false, "SET search_path TO depot").unwrap();
+        }
+        // Repeated: the plan and result caches are warm by the last round.
+        for round in 0..3 {
+            assert_eq!(
+                count(&db, app, params, "SELECT * FROM things").unwrap(),
+                2,
+                "params={params} round {round}: the name resolves to depot.things, which the role may read"
+            );
+            assert_eq!(
+                count(&db, app, params, "SELECT id FROM things WHERE id = 2").unwrap(),
+                1
+            );
+            assert_error(
+                count(&db, other, params, "SELECT * FROM things"),
+                "permission denied for table things",
+                "the name resolves to depot.things, which the role may not read",
+            );
+            assert_error(
+                count(&db, other, params, "SELECT id FROM things WHERE id = 2"),
+                "permission denied for table things",
+                "the primary-key read of depot.things",
+            );
+        }
+    }
+}
+
+#[test]
+fn the_database_is_one_object_under_either_of_its_names() {
+    for (granted_as, revoked_as) in [("postgres", "heliosdb"), ("heliosdb", "postgres")] {
+        let db = setup();
+        let app = login(&db, "app");
+        assert_error(
+            run(&db, app, false, "CREATE SCHEMA mine"),
+            "permission denied for database",
+            "before the grant",
+        );
+        db.execute(&format!("GRANT CREATE ON DATABASE {granted_as} TO app"))
+            .unwrap();
+        for name in ["postgres", "heliosdb"] {
+            assert_eq!(
+                answer(
+                    &db,
+                    &format!("SELECT has_database_privilege('app', '{name}', 'CREATE')")
+                ),
+                Value::Boolean(true),
+                "granted as {granted_as}, asked as {name}"
+            );
+        }
+        run(&db, app, false, "CREATE SCHEMA mine").unwrap_or_else(|e| panic!("granted as {granted_as}: {e}"));
+        db.execute(&format!("REVOKE CREATE ON DATABASE {revoked_as} FROM app"))
+            .unwrap();
+        assert_error(
+            run(&db, app, false, "CREATE SCHEMA mine2"),
+            "permission denied for database",
+            &format!("granted as {granted_as}, revoked as {revoked_as}"),
+        );
+    }
 }

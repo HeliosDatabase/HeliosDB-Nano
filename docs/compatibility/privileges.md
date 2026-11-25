@@ -13,6 +13,7 @@ what is not implemented.
 | A session whose login is `postgres` or `helios` | A superuser. |
 | A session whose login names no role in the catalog: the account given at start, any other name on a `trust` listener, the MySQL client's `root` | The server's own account: a superuser. |
 | A network connection with no authenticated role | Nobody is asking: refused for everything that needs a privilege. |
+| A request to the HTTP API | The account it authenticated as (HTTP Basic), by the same rules as a session's login. See "The HTTP API" below. |
 
 A login is matched against the catalog on its first statement. Dropping a role
 does not turn its open sessions into the server's account: they keep being
@@ -44,7 +45,7 @@ on what was granted to the roles it is in), then grants to `PUBLIC`.
 | Sequence | `USAGE` `SELECT` `UPDATE` | `nextval` needs `USAGE` or `UPDATE`, `currval` `USAGE` or `SELECT`, `setval` `UPDATE`. A serial or identity column fills itself without a sequence privilege. |
 | Function, procedure | `EXECUTE` | `PUBLIC` holds it by default, as in PostgreSQL; revoke it from `PUBLIC` to restrict a routine. A routine runs with the rights of the role that calls it. |
 | Schema | `USAGE` `CREATE` | `USAGE` is needed to reach anything in the schema, `CREATE` to create in it. `PUBLIC` holds `USAGE` on `public` by default and does not hold `CREATE`. |
-| Database | `CONNECT` `CREATE` `TEMPORARY` | `PUBLIC` holds `CONNECT` and `TEMPORARY` by default. `CREATE` allows `CREATE SCHEMA`. `CONNECT` is checked when a PostgreSQL-wire connection starts. |
+| Database | `CONNECT` `CREATE` `TEMPORARY` | `PUBLIC` holds `CONNECT` and `TEMPORARY` by default. `CREATE` allows `CREATE SCHEMA`. `CONNECT` is checked when a PostgreSQL-wire connection starts. `heliosdb` and `postgres` name the same database: a grant under one name holds under the other. |
 
 Ownership: the role that creates a table, view, sequence, schema or routine
 owns it. `ALTER`, `DROP`, `CREATE INDEX`, `REFRESH MATERIALIZED VIEW` need the
@@ -72,6 +73,37 @@ option on the role. `CREATE DATABASE` needs `CREATEDB`. Branch statements,
 `CREATE EXTENSION`, `VACUUM`, `REINDEX`, `CHECKPOINT` and partition attach and
 detach need a superuser.
 
+## Settings and comments
+
+A setting whose value every connection shares is for superusers: the
+foreign-key validation switches (`fk_validation`, `fk_validation_source`,
+`foreign_key_checks`) and the server-level parameters (`default_compression`,
+`time_travel_enabled`, the `mv_*` and `smfi_*` parameters, …). `SET` or `RESET`
+of one by another role is refused with `permission denied to set parameter
+"name"`. A setting of the session itself (`search_path`, `statement_timeout`,
+`application_name`, …) is every role's own business.
+
+`COMMENT ON` a table, view, column, index, sequence, schema, function or
+procedure needs its owner.
+
+## The HTTP API
+
+A request is checked as the account it authenticated as with HTTP Basic (the
+same accounts as the PostgreSQL listener): a role in the catalog holds what it
+was granted, `postgres`, a superuser role and an account that names no role
+keep full access. A refused statement answers `403` with the message above.
+
+Only the SQL endpoints run everything they do through the statement check:
+`POST /v1/branches/{branch}/query`, `POST /v1/branches/{branch}/execute` and
+`/rest/v1/{table}`. A role that is not a superuser reaches those (and
+`/version`, `/docs`, `/openapi.json`) and nothing else; every other endpoint,
+the MCP endpoint included, answers `403` for it.
+
+On a listener that asks for no credential (`trust`), a request that names a
+role in a Basic header is checked as that role, and a request that names
+nobody is the server's own account. As on the wires, privileges are a boundary
+only where the listener authenticates.
+
 ## Errors
 
 SQLSTATE `42501`, with PostgreSQL's wording: `permission denied for table t`,
@@ -87,7 +119,8 @@ for a schema, 1370 for a routine or a sequence, 1227 otherwise.
 `has_database_privilege` and `pg_has_role` answer from the same check a
 statement gets, with or without a role as first argument.
 `information_schema.table_privileges` lists table grants with their grantor;
-`\du` and `pg_roles` list roles and their attributes.
+`\du` and `pg_roles` list roles and their attributes, and `\du` the roles each
+role is a member of.
 
 ## Not implemented
 
@@ -102,9 +135,13 @@ statement gets, with or without a role as first argument.
   `GRANT role TO member`.
 - `pg_tables.tableowner`, `pg_class.relowner`, `information_schema.column_privileges`
   and the other grant views beside `table_privileges` do not report recorded
-  owners, column grants, routine grants or memberships yet.
-- The REST API and the MCP endpoint run their statements as the server's own
-  account.
+  owners, column grants, routine grants or memberships yet (`\du` lists
+  memberships; the `has_*_privilege` functions and `pg_has_role` answer the
+  rest).
+- A role binding for the MCP endpoint: its bearer token is the server's own
+  credential, and a role that is not a superuser is refused there.
+- `SET ROLE` on an HTTP request: refused with `0A000` (a request keeps no
+  session).
 
 ## Upgrading from 4.x
 

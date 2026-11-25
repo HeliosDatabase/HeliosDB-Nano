@@ -1970,6 +1970,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             };
         }
 
+        // Privileges: `SET ROLE` runs on this session (it switches, or is
+        // refused); never the blanket acknowledgement below.
+        if starts_with_icase(trimmed, "SET ") && crate::privileges::statement::is_access_statement(trimmed) {
+            return self.execute_dml(trimmed).await;
+        }
+
         // ---- SET (session variables) — acknowledge silently ----
         if starts_with_icase(trimmed, "SET ") {
             return self.send_ok(0, 0).await;
@@ -2664,8 +2670,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             // `GRANT USAGE ON *.*` baseline plus one line per recorded grant
             // for this user and for the `public` pseudo-role.
             //
-            // Still not an enforcement claim — HeliosDB checks no privilege on
-            // any path. These lines describe what GRANT recorded, nothing more.
+            // These lines describe what GRANT recorded, which
+            // `crate::privileges` enforces.
             let user = self.username.clone().unwrap_or_else(|| "root".to_string());
             // Scope the catalog borrow so it ends before the `&mut self` send.
             let lines = {

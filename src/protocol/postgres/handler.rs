@@ -3043,8 +3043,19 @@ where
                 // stay on the process-wide storage engine; the generic ack below
                 // would drop them. `bulk_load_mode` no longer reaches here — the
                 // session-scoped arm above claims both of its spellings.
-                if let Err(e) = self.database.execute(trimmed) {
-                    self.send_error("ERROR", "22023", &e.to_string(), None, None).await?;
+                // Privileges: they reach every connection, so this session's
+                // role is asked first.
+                let outcome = self
+                    .database
+                    .privilege_precheck_for_session(self.session_id, trimmed)
+                    .and_then(|()| self.database.execute(trimmed));
+                if let Err(e) = outcome {
+                    let state = if crate::privileges::gate::is_permission_error(&e) {
+                        "42501"
+                    } else {
+                        "22023"
+                    };
+                    self.send_error("ERROR", state, &e.to_string(), None, None).await?;
                     return Ok(());
                 }
             }
@@ -3094,7 +3105,7 @@ where
                     .join(" ")
                     .to_ascii_lowercase()
                     .as_str(),
-                "role" | "session authorization"
+                "role" | "session authorization" | "session_authorization"
             )
         {
             // `RESET ROLE` / `RESET SESSION AUTHORIZATION`: back to the role
@@ -4075,6 +4086,17 @@ where
             return self.handle_copy_to_stdout(&copy).await;
         }
 
+        // Privileges: INSERT is asked before the client is told to send rows
+        // (the same check the load makes; with no rows it changes nothing).
+        if let Some(Err(e)) =
+            self.database
+                .copy_bulk_insert_for_session(self.session_id, &copy.table, &copy.columns, &[])
+        {
+            if crate::privileges::gate::is_permission_error(&e) {
+                return self.send_error("ERROR", "42501", &e.to_string(), None, None).await;
+            }
+        }
+
         // Ready to receive: text format (overall_format = 0).
         let ncols = copy.columns.len();
         self.send_message(BackendMessage::CopyInResponse {
@@ -4313,8 +4335,14 @@ where
         let (rows, schema) = match self.database.query_with_schema_for_session(self.session_id, &sql) {
             Ok(r) => r,
             Err(e) => {
+                // Privileges: a refusal keeps its own SQLSTATE.
+                let code = if crate::privileges::gate::is_permission_error(&e) {
+                    "42501"
+                } else {
+                    "XX000"
+                };
                 return self
-                    .send_error("ERROR", "XX000", &format!("COPY TO STDOUT failed: {e}"), None, None)
+                    .send_error("ERROR", code, &format!("COPY TO STDOUT failed: {e}"), None, None)
                     .await;
             }
         };
@@ -5366,6 +5394,10 @@ where
         let rest = trimmed.trim_end_matches(';').trim();
         if !starts_with_icase(rest, "SET ") {
             return None;
+        }
+        // The parameter spellings too (`SET role = x`, `SET session_authorization TO x`).
+        if crate::privileges::statement::is_access_statement(rest) {
+            return Some(SetRoleTarget);
         }
         // "SET ".len() == 4 (ASCII).
         let mut tail = rest.get(4..)?.trim_start();
