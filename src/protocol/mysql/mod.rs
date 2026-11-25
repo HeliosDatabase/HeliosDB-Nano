@@ -22,6 +22,9 @@ pub mod server;
 pub mod ssl;
 pub mod translator;
 
+#[cfg(test)]
+mod partition_error_tests;
+
 #[cfg(unix)]
 pub use handler::handle_mysql_connection_unix;
 pub use handler::{handle_mysql_connection, MySqlError, MySqlHandler};

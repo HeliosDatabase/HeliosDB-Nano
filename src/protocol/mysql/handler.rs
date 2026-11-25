@@ -4187,7 +4187,7 @@ fn value_to_mysql_string(v: &Value) -> String {
 // ============================================================================
 
 /// Map an error message to the appropriate MySQL error code and SQL state.
-fn map_error_code(err_msg: &str) -> (u16, &'static str) {
+pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
     if err_msg.contains(crate::error::APPLIED_PUBLICATION_FAILURE_MARKER) {
         return (1105, "HY000"); // applied rows: system error, before nested causes
     }
@@ -4208,6 +4208,10 @@ fn map_error_code(err_msg: &str) -> (u16, &'static str) {
     // reported before).
     if err_msg.contains(crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER) {
         return (1235, "0A000"); // ER_NOT_SUPPORTED_YET
+    }
+    // The refusals and violations of partitioning carry their own markers.
+    if let Some(code) = crate::sql::partition::mysql_error_for_message(err_msg) {
+        return code;
     }
     // sprinter 6bc4a4040eb7 (B4): a table name a row's key cannot hold, and an anchor
     // whose rows cannot be read.

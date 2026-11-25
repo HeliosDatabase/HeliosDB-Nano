@@ -76,6 +76,22 @@ pub fn sqlstate_for_message(message: &str) -> Option<&'static str> {
     }
 }
 
+/// The MySQL error number and SQLSTATE of an error message produced by this
+/// module, for the errors MySQL has a number for: a refused feature is
+/// `ER_NOT_SUPPORTED_YET`, a row without a partition
+/// `ER_NO_PARTITION_FOR_GIVEN_VALUE`, a row outside its partition's bound
+/// `ER_CHECK_CONSTRAINT_VIOLATED`, a statement on a table that is not
+/// partitioned `ER_PARTITION_MGMT_ON_NONPARTITIONED`.
+pub fn mysql_error_for_message(message: &str) -> Option<(u16, &'static str)> {
+    match sqlstate_for_message(message)? {
+        "0A000" => Some((1235, "0A000")),
+        "23514" if message.contains(NO_PARTITION_FOUND) => Some((1526, "HY000")),
+        "23514" => Some((3819, "HY000")),
+        "42809" => Some((1505, "HY000")),
+        _ => None,
+    }
+}
+
 /// An explicit refusal of a partitioning feature (SQLSTATE 0A000).
 pub fn unsupported(what: impl std::fmt::Display) -> Error {
     Error::query_execution(format!("{UNSUPPORTED_PARTITIONING_MARKER} {what}"))
