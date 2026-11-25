@@ -3571,8 +3571,9 @@ async fn start_server(
                     return;
                 }
             };
-            // Permissive mode so non-root clients can connect
-            let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o777));
+            // `[server] mysql_socket_mode` (0770 unless set): this socket has
+            // no login, so its mode decides who may use it.
+            let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(mysql_socket_mode));
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
@@ -3664,14 +3665,11 @@ async fn start_server(
                     return;
                 }
             };
-            // EXPLICIT mode rather than whatever the process umask happens to
-            // be (sprinter dfc3d6f2c341). 0o777 is PostgreSQL's own default
-            // for `unix_socket_permissions` — the socket is the local
-            // equivalent of a listening port and authentication still applies —
-            // so this pins the documented default in place, it does not
-            // tighten or loosen anything. There is no config knob for it yet;
-            // add one here if a deployment needs 0o770 with a socket group.
-            let _ = std::fs::set_permissions(&sock_path, std::os::unix::fs::PermissionsExt::from_mode(0o777));
+            // An explicit mode rather than whatever the process umask happens
+            // to be: `[server] pg_socket_mode`, 0770 unless set (the server's
+            // user and group; 0777 is PostgreSQL's own default and lets every
+            // local user connect). Authentication applies either way.
+            let _ = std::fs::set_permissions(&sock_path, std::os::unix::fs::PermissionsExt::from_mode(pg_socket_mode));
             let conn_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2_000_000));
             loop {
                 match listener.accept().await {
