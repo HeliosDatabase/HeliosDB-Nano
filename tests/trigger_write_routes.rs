@@ -247,16 +247,17 @@ fn a_procedures_writes_fire_triggers() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn a_transaction_on_the_handle_fires_triggers_and_rolls_their_writes_back() {
     let db = db_with_audited_items();
     let txn = db.begin_transaction().unwrap();
-    txn.execute("INSERT INTO items VALUES (1, 10, 'x')", &[]).unwrap();
+    txn.execute("INSERT INTO items VALUES (1, 10, 'x')").unwrap();
     txn.rollback().unwrap();
     assert!(rows(&db, "SELECT id FROM items").is_empty());
     assert!(log_lines(&db).is_empty());
 
     let txn = db.begin_transaction().unwrap();
-    txn.execute("INSERT INTO items VALUES (2, 20, 'x')", &[]).unwrap();
+    txn.execute("INSERT INTO items VALUES (2, 20, 'x')").unwrap();
     txn.commit().unwrap();
     assert_eq!(rows(&db, "SELECT id, note FROM items"), vec!["2|insert"]);
     assert_eq!(log_lines(&db), vec!["I 2 20"]);

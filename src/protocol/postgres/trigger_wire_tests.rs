@@ -174,8 +174,26 @@ async fn the_extended_protocol_fires_triggers_with_bound_parameters() {
     );
 }
 
-#[tokio::test]
-async fn trigger_errors_carry_their_sqlstate() {
+/// Dedicated 16 MiB thread: the handler's futures are large in a debug build,
+/// and a chain of nested firings on top of them exceeds the 2 MiB default
+/// test-thread stack before the nesting limit is reached.
+#[test]
+fn trigger_errors_carry_their_sqlstate() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(trigger_errors_carry_their_sqlstate_body());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn trigger_errors_carry_their_sqlstate_body() {
     let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
     let (mut handler, mut client) = connect(&db);
     audited(&mut handler, &mut client).await;
@@ -240,5 +258,40 @@ async fn an_inline_body_with_semicolons_is_one_statement_on_the_simple_protocol(
     )
     .await;
     setup(&mut handler, &mut client, "INSERT INTO items VALUES (1, 1)").await;
+    assert_eq!(count(&db, "log"), 2);
+}
+
+/// One frontend frame: type byte, length, payload.
+fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend_from_slice(&(i32::try_from(payload.len() + 4).unwrap()).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// `COPY … FROM STDIN` into a table with triggers leaves the bulk path and
+/// fires them for every row; a row the trigger refuses fails the whole COPY.
+#[tokio::test]
+async fn copy_from_stdin_fires_the_triggers_of_its_table() {
+    use tokio::io::AsyncWriteExt;
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let (mut handler, mut client) = connect(&db);
+    audited(&mut handler, &mut client).await;
+
+    client.write_all(&frame(b'd', b"1\t5\n2\t7\n")).await.unwrap();
+    client.write_all(&frame(b'c', b"")).await.unwrap();
+    let out = query(&mut handler, &mut client, "COPY items FROM STDIN").await;
+    assert!(error(&out).is_none(), "{:?}", error(&out));
+    assert_eq!(count(&db, "items"), 2);
+    assert_eq!(count(&db, "log"), 2, "one audit row per copied row");
+
+    // The second row is refused by the trigger: nothing of this COPY stays.
+    client.write_all(&frame(b'd', b"3\t1\n4\t-1\n")).await.unwrap();
+    client.write_all(&frame(b'c', b"")).await.unwrap();
+    let out = query(&mut handler, &mut client, "COPY items FROM STDIN").await;
+    let (code, message) = error(&out).expect("the trigger's exception");
+    assert_eq!(code, "P0001", "{message}");
+    assert!(message.contains("qty -1 is negative"), "{message}");
+    assert_eq!(count(&db, "items"), 2);
     assert_eq!(count(&db, "log"), 2);
 }
