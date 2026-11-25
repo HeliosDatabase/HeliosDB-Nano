@@ -6,7 +6,13 @@
 //! time so a test can assert each step of an exchange.
 
 #![allow(dead_code)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 use heliosdb_nano::protocol::mysql::{MySqlHandler, MysqlAuth};
 use heliosdb_nano::protocol::postgres::timeouts::ConnectionTimeouts;
@@ -192,7 +198,11 @@ impl Answer {
         match self {
             Self::Rows { rows, .. } => rows
                 .iter()
-                .map(|row| row.iter().map(|c| c.clone().unwrap_or_else(|| "NULL".to_string())).collect())
+                .map(|row| {
+                    row.iter()
+                        .map(|c| c.clone().unwrap_or_else(|| "NULL".to_string()))
+                        .collect()
+                })
                 .collect(),
             other => panic!("expected a result set, got {other:?}"),
         }
@@ -245,8 +255,14 @@ pub enum FullAuth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Login {
     /// Accepted; `fast` says the server took the scramble (no password was sent).
-    Accepted { fast: bool },
-    Refused { code: u16, state: String, message: String },
+    Accepted {
+        fast: bool,
+    },
+    Refused {
+        code: u16,
+        state: String,
+        message: String,
+    },
 }
 
 impl Login {
@@ -570,7 +586,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// The rows of a query, NULL as `"NULL"`.
     pub async fn rows(&mut self, sql: &str) -> Vec<Vec<String>> {
         let answer = self.query(sql).await;
-        assert!(matches!(answer, Answer::Rows { .. }), "a result set for `{sql}`, got {answer:?}");
+        assert!(
+            matches!(answer, Answer::Rows { .. }),
+            "a result set for `{sql}`, got {answer:?}"
+        );
         answer.rows()
     }
 
@@ -633,7 +652,9 @@ pub async fn trust_session(db: &Arc<EmbeddedDatabase>, caps: u32) -> Client<Dupl
 
 pub async fn trust_session_as(db: &Arc<EmbeddedDatabase>, caps: u32, user: &str) -> Client<DuplexStream> {
     let mut client = open(db, None, false).await;
-    client.send_handshake_response(caps, user, &[], None, Some(NATIVE)).await;
+    client
+        .send_handshake_response(caps, user, &[], None, Some(NATIVE))
+        .await;
     let ok = client.read_packet().await;
     assert_eq!(ok[0], 0x00, "login on a trust listener, got {ok:?}");
     client

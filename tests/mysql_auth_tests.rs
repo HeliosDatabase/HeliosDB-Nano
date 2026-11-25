@@ -8,7 +8,13 @@
 //! authentication. The client in `mysql_wire_client` computes the plugin's
 //! public formulas itself.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 mod mysql_wire_client;
 
@@ -46,7 +52,11 @@ async fn a_password_logs_in_on_a_secure_transport_and_the_session_is_that_user()
     assert_eq!(c.greeting.nonce.len(), 20);
 
     let login = c.login_sha2(CAPS, ADMIN.0, ADMIN.1, FullAuth::Cleartext).await;
-    assert_eq!(login, Login::Accepted { fast: false }, "the first login is a full authentication");
+    assert_eq!(
+        login,
+        Login::Accepted { fast: false },
+        "the first login is a full authentication"
+    );
     assert_eq!(c.scalar("SELECT current_user").await, "admin");
     assert_eq!(auth.full_verifications(), 1);
 }
@@ -75,7 +85,10 @@ async fn a_wrong_password_and_an_unknown_user_are_refused_alike_after_the_same_w
         assert_eq!((code, state.as_str()), (1045, "28000"), "{user}");
         // One key derivation each, whether the account exists or not.
         assert_eq!(auth.full_verifications() - before, 1, "{user}");
-        assert!(c.try_read_packet().await.is_none(), "the connection ends with the refusal");
+        assert!(
+            c.try_read_packet().await.is_none(),
+            "the connection ends with the refusal"
+        );
         seen.push(message.replace(user, "<user>"));
     }
     assert_eq!(seen[0], seen[1], "one message for both");
@@ -95,7 +108,8 @@ async fn plain_tcp_logs_in_through_the_rsa_public_key_exchange() {
 
     // A password longer than the scramble it is XOR-ed with.
     let long = "a-password-that-is-longer-than-the-twenty-bytes-of-the-scramble";
-    db.execute(&format!("CREATE ROLE longpw LOGIN PASSWORD '{long}'")).unwrap();
+    db.execute(&format!("CREATE ROLE longpw LOGIN PASSWORD '{long}'"))
+        .unwrap();
     let mut c = open(&db, Some(Arc::clone(&auth)), false).await;
     assert!(c.login_sha2(CAPS, "longpw", long, FullAuth::PublicKey).await.accepted());
 
@@ -139,13 +153,19 @@ async fn the_fast_path_follows_a_full_authentication_and_ends_with_the_password(
     assert_eq!(auth.full_verifications(), 1);
     // A wrong scramble is not taken from the cache: it falls to a full check.
     let mut c = open(&db, Some(Arc::clone(&auth)), false).await;
-    assert_eq!(refusal(&c.login_sha2(CAPS, "app", "two", FullAuth::PublicKey).await).0, 1045);
+    assert_eq!(
+        refusal(&c.login_sha2(CAPS, "app", "two", FullAuth::PublicKey).await).0,
+        1045
+    );
 
     // The password changes: the old one stops working at once, the new one
     // needs a full authentication again.
     db.execute("ALTER ROLE app PASSWORD 'two'").unwrap();
     let mut c = open(&db, Some(Arc::clone(&auth)), false).await;
-    assert_eq!(refusal(&c.login_sha2(CAPS, "app", "one", FullAuth::PublicKey).await).0, 1045);
+    assert_eq!(
+        refusal(&c.login_sha2(CAPS, "app", "one", FullAuth::PublicKey).await).0,
+        1045
+    );
     let mut c = open(&db, Some(Arc::clone(&auth)), false).await;
     assert_eq!(
         c.login_sha2(CAPS, "app", "two", FullAuth::PublicKey).await,
@@ -155,7 +175,10 @@ async fn the_fast_path_follows_a_full_authentication_and_ends_with_the_password(
     // The role is dropped: nothing cached logs it in.
     db.execute("DROP ROLE app").unwrap();
     let mut c = open(&db, Some(Arc::clone(&auth)), false).await;
-    assert_eq!(refusal(&c.login_sha2(CAPS, "app", "two", FullAuth::PublicKey).await).0, 1045);
+    assert_eq!(
+        refusal(&c.login_sha2(CAPS, "app", "two", FullAuth::PublicKey).await).0,
+        1045
+    );
 }
 
 #[tokio::test]
@@ -184,15 +207,18 @@ async fn mysql_clear_password_is_taken_on_a_secure_transport_only() {
     clear.push(0);
 
     let mut c = open(&db, Some(Arc::clone(&auth)), true).await;
-    c.send_handshake_response(CAPS, ADMIN.0, &clear, None, Some(CLEAR)).await;
+    c.send_handshake_response(CAPS, ADMIN.0, &clear, None, Some(CLEAR))
+        .await;
     assert_eq!(c.read_packet().await[0], 0x00, "accepted on a secure transport");
 
     let mut c = open(&db, Some(Arc::clone(&auth)), true).await;
-    c.send_handshake_response(CAPS, ADMIN.0, b"wrong\0", None, Some(CLEAR)).await;
+    c.send_handshake_response(CAPS, ADMIN.0, b"wrong\0", None, Some(CLEAR))
+        .await;
     assert_eq!(decode_err(&c.read_packet().await).err_code(), Some(1045));
 
     let mut c = open(&db, Some(Arc::clone(&auth)), false).await;
-    c.send_handshake_response(CAPS, ADMIN.0, &clear, None, Some(CLEAR)).await;
+    c.send_handshake_response(CAPS, ADMIN.0, &clear, None, Some(CLEAR))
+        .await;
     let refused = decode_err(&c.read_packet().await);
     assert_eq!(refused.err_code(), Some(1045));
     assert!(refused.message().contains("TLS"), "{}", refused.message());
@@ -227,7 +253,10 @@ async fn a_role_with_login_and_a_password_logs_in_and_others_do_not() {
     db.execute("CREATE ROLE grouponly PASSWORD 'g-pass'").unwrap();
 
     let mut c = open(&db, Some(Arc::clone(&auth)), true).await;
-    assert!(c.login_sha2(CAPS, "reporter", "r-pass", FullAuth::Cleartext).await.accepted());
+    assert!(c
+        .login_sha2(CAPS, "reporter", "r-pass", FullAuth::Cleartext)
+        .await
+        .accepted());
     assert_eq!(c.scalar("SELECT current_user").await, "reporter");
     assert_eq!(c.scalar("SELECT session_user").await, "reporter");
 
@@ -243,7 +272,10 @@ async fn create_alter_and_drop_user_act_on_the_roles() {
     let db = test_db();
     let auth = scram_auth(&[ADMIN]);
     let mut admin = open(&db, Some(Arc::clone(&auth)), true).await;
-    assert!(admin.login_sha2(CAPS, ADMIN.0, ADMIN.1, FullAuth::Cleartext).await.accepted());
+    assert!(admin
+        .login_sha2(CAPS, ADMIN.0, ADMIN.1, FullAuth::Cleartext)
+        .await
+        .accepted());
 
     admin.ok("CREATE USER 'wp'@'%' IDENTIFIED BY 'wp-pass'").await;
     let (rows, _) = db
@@ -252,20 +284,34 @@ async fn create_alter_and_drop_user_act_on_the_roles() {
     assert_eq!(rows.len(), 1, "CREATE USER made a role");
 
     let mut wp = open(&db, Some(Arc::clone(&auth)), true).await;
-    assert!(wp.login_sha2(CAPS, "wp", "wp-pass", FullAuth::Cleartext).await.accepted());
+    assert!(wp
+        .login_sha2(CAPS, "wp", "wp-pass", FullAuth::Cleartext)
+        .await
+        .accepted());
     assert_eq!(wp.scalar("SELECT current_user").await, "wp");
 
     // The same name again is refused; IF NOT EXISTS leaves the account as it is.
-    assert_eq!(admin.err("CREATE USER 'wp'@'localhost' IDENTIFIED BY 'x'").await.0, 1396);
-    admin.ok("CREATE USER IF NOT EXISTS 'wp'@'%' IDENTIFIED BY 'ignored'").await;
+    assert_eq!(
+        admin.err("CREATE USER 'wp'@'localhost' IDENTIFIED BY 'x'").await.0,
+        1396
+    );
+    admin
+        .ok("CREATE USER IF NOT EXISTS 'wp'@'%' IDENTIFIED BY 'ignored'")
+        .await;
     let mut again = open(&db, Some(Arc::clone(&auth)), true).await;
-    assert!(again.login_sha2(CAPS, "wp", "wp-pass", FullAuth::Cleartext).await.accepted());
+    assert!(again
+        .login_sha2(CAPS, "wp", "wp-pass", FullAuth::Cleartext)
+        .await
+        .accepted());
 
     // A host this server cannot bind an account to is refused, not dropped.
     let (code, message) = admin.err("CREATE USER 'app'@'10.0.0.%' IDENTIFIED BY 'p'").await;
     assert_eq!(code, 1396);
     assert!(message.contains("'%' or 'localhost'"), "{message}");
-    assert_eq!(admin.err("CREATE USER 'app'@'%' IDENTIFIED BY 'p' REQUIRE SSL").await.0, 1396);
+    assert_eq!(
+        admin.err("CREATE USER 'app'@'%' IDENTIFIED BY 'p' REQUIRE SSL").await.0,
+        1396
+    );
     let (rows, _) = db
         .query_with_columns("SELECT rolname FROM pg_roles WHERE rolname = 'app'")
         .unwrap();
@@ -274,7 +320,10 @@ async fn create_alter_and_drop_user_act_on_the_roles() {
     // ALTER USER and SET PASSWORD change the password both wires check.
     admin.ok("ALTER USER 'wp'@'%' IDENTIFIED BY 'second'").await;
     let mut c = open(&db, Some(Arc::clone(&auth)), true).await;
-    assert_eq!(refusal(&c.login_sha2(CAPS, "wp", "wp-pass", FullAuth::Cleartext).await).0, 1045);
+    assert_eq!(
+        refusal(&c.login_sha2(CAPS, "wp", "wp-pass", FullAuth::Cleartext).await).0,
+        1045
+    );
     let mut c = open(&db, Some(Arc::clone(&auth)), true).await;
     assert!(c.login_sha2(CAPS, "wp", "second", FullAuth::Cleartext).await.accepted());
 
@@ -291,7 +340,10 @@ async fn create_alter_and_drop_user_act_on_the_roles() {
 
     admin.ok("DROP USER 'wp'@'%'").await;
     let mut c = open(&db, Some(Arc::clone(&auth)), true).await;
-    assert_eq!(refusal(&c.login_sha2(CAPS, "wp", "fourth", FullAuth::Cleartext).await).0, 1045);
+    assert_eq!(
+        refusal(&c.login_sha2(CAPS, "wp", "fourth", FullAuth::Cleartext).await).0,
+        1045
+    );
     assert_eq!(admin.err("DROP USER 'wp'@'%'").await.0, 1396);
     admin.ok("DROP USER IF EXISTS 'wp'@'%'").await;
 }
@@ -308,16 +360,31 @@ async fn change_user_authenticates_again_and_starts_a_new_session() {
     db.execute("CREATE TABLE cu (a INT PRIMARY KEY)").unwrap();
 
     let mut c = open(&db, Some(Arc::clone(&auth)), true).await;
-    assert!(c.login_sha2(CAPS, ADMIN.0, ADMIN.1, FullAuth::Cleartext).await.accepted());
+    assert!(c
+        .login_sha2(CAPS, ADMIN.0, ADMIN.1, FullAuth::Cleartext)
+        .await
+        .accepted());
     c.ok("SET @carried = 5").await;
     c.ok("SET autocommit = 0").await;
     c.ok("INSERT INTO cu VALUES (1)").await;
 
     assert!(c.change_user("app", "app-pass", FullAuth::Cleartext).await.accepted());
     assert_eq!(c.scalar("SELECT current_user").await, "app");
-    assert_eq!(c.scalar("SELECT @carried").await, "NULL", "user variables do not survive");
-    assert_eq!(c.scalar("SELECT @@autocommit").await, "1", "session variables do not survive");
-    assert_eq!(c.scalar("SELECT COUNT(*) FROM cu").await, "0", "the open transaction was rolled back");
+    assert_eq!(
+        c.scalar("SELECT @carried").await,
+        "NULL",
+        "user variables do not survive"
+    );
+    assert_eq!(
+        c.scalar("SELECT @@autocommit").await,
+        "1",
+        "session variables do not survive"
+    );
+    assert_eq!(
+        c.scalar("SELECT COUNT(*) FROM cu").await,
+        "0",
+        "the open transaction was rolled back"
+    );
 
     // A wrong password ends the connection: it does not stay logged in as before.
     let refused = c.change_user(ADMIN.0, "wrong", FullAuth::Cleartext).await;
@@ -331,7 +398,10 @@ async fn change_user_on_plain_tcp_uses_the_public_key_exchange() {
     let auth = scram_auth(&[ADMIN]);
     db.execute("CREATE ROLE app LOGIN PASSWORD 'app-pass'").unwrap();
     let mut c = open(&db, Some(Arc::clone(&auth)), false).await;
-    assert!(c.login_sha2(CAPS, ADMIN.0, ADMIN.1, FullAuth::PublicKey).await.accepted());
+    assert!(c
+        .login_sha2(CAPS, ADMIN.0, ADMIN.1, FullAuth::PublicKey)
+        .await
+        .accepted());
     assert!(c.change_user("app", "app-pass", FullAuth::PublicKey).await.accepted());
     assert_eq!(c.scalar("SELECT current_user").await, "app");
 }
@@ -344,8 +414,14 @@ async fn change_user_on_plain_tcp_uses_the_public_key_exchange() {
 async fn a_trust_listener_greets_and_accepts_as_before() {
     let db = test_db();
     let mut c = open(&db, None, false).await;
-    assert_eq!(c.greeting.plugin, NATIVE, "the plugin a trust listener has always named");
-    assert_eq!(c.greeting.raw.len(), c.greeting.server_version.len() + 1 + 1 + 4 + 9 + 2 + 1 + 2 + 2 + 1 + 10 + 13 + NATIVE.len() + 1);
+    assert_eq!(
+        c.greeting.plugin, NATIVE,
+        "the plugin a trust listener has always named"
+    );
+    assert_eq!(
+        c.greeting.raw.len(),
+        c.greeting.server_version.len() + 1 + 1 + 4 + 9 + 2 + 1 + 2 + 2 + 1 + 10 + 13 + NATIVE.len() + 1
+    );
     // Any name, no password, no plugin negotiation: the pre-authentication client.
     c.send_handshake_response(CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION, "anyone", &[], None, None)
         .await;
@@ -445,7 +521,10 @@ async fn the_tcp_listener_authenticates_over_plain_tcp_and_over_tls() {
     let mut plain = Client::greet(connect(addr).await).await;
     assert_eq!(plain.greeting.plugin, CACHING_SHA2);
     let announced = plain.greeting.connection_id;
-    assert!(plain.login_sha2(CAPS, ADMIN.0, ADMIN.1, FullAuth::PublicKey).await.accepted());
+    assert!(plain
+        .login_sha2(CAPS, ADMIN.0, ADMIN.1, FullAuth::PublicKey)
+        .await
+        .accepted());
     assert_eq!(plain.scalar("SELECT CONNECTION_ID()").await, announced.to_string());
 
     // Plain TCP, the password as it is: refused, and not because it was wrong.

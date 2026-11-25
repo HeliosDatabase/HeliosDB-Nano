@@ -19,8 +19,13 @@ pub(super) enum ShowKind {
     Index,
     Columns,
     CreateTable,
-    Variables { global: bool, filter: String },
-    Status { filter: String },
+    Variables {
+        global: bool,
+        filter: String,
+    },
+    Status {
+        filter: String,
+    },
     Warnings,
     Errors,
     Collation,
@@ -237,7 +242,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 state.request_cancel_now();
                 if pid == self.backend_pid {
                     // MySQL: killing your own connection ends it with this error.
-                    self.send_error(1317, "70100", "Query execution was interrupted").await?;
+                    self.send_error(1317, "70100", "Query execution was interrupted")
+                        .await?;
                     return Err(MySqlError::ConnectionClosed);
                 }
             }
@@ -337,10 +343,16 @@ mod tests {
     #[test]
     fn show_is_classified_by_its_leading_keywords() {
         assert_eq!(classify_show("SHOW DATABASES"), ShowKind::Databases);
-        assert_eq!(classify_show("show full tables from heliosdb like 'wp_%'"), ShowKind::Tables);
+        assert_eq!(
+            classify_show("show full tables from heliosdb like 'wp_%'"),
+            ShowKind::Tables
+        );
         assert_eq!(classify_show("SHOW TABLE STATUS LIKE 'x'"), ShowKind::TableStatus);
         // A table whose name holds another SHOW keyword.
-        assert_eq!(classify_show("SHOW COLUMNS FROM wp_woocommerce_api_keys"), ShowKind::Columns);
+        assert_eq!(
+            classify_show("SHOW COLUMNS FROM wp_woocommerce_api_keys"),
+            ShowKind::Columns
+        );
         assert_eq!(classify_show("SHOW FULL COLUMNS FROM `my_tables`"), ShowKind::Columns);
         assert_eq!(classify_show("SHOW INDEX FROM databases"), ShowKind::Index);
         assert_eq!(classify_show("SHOW CREATE TABLE variables"), ShowKind::CreateTable);

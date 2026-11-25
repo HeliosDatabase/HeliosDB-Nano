@@ -107,7 +107,10 @@ mod tests {
     #[test]
     fn kill_is_read_in_its_three_forms() {
         assert_eq!(parse_kill("KILL 7").unwrap().unwrap(), (KillTarget::Connection, 7));
-        assert_eq!(parse_kill("kill connection 8;").unwrap().unwrap(), (KillTarget::Connection, 8));
+        assert_eq!(
+            parse_kill("kill connection 8;").unwrap().unwrap(),
+            (KillTarget::Connection, 8)
+        );
         assert_eq!(parse_kill("KILL QUERY 9").unwrap().unwrap(), (KillTarget::Query, 9));
         assert_eq!(parse_kill("KILL QUERY x").unwrap().unwrap_err().code, 1064);
         assert!(parse_kill("KILLER 1").is_none());

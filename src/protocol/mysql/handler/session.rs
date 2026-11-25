@@ -164,7 +164,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     }
 
     /// Open an engine transaction with this session's characteristics.
-    pub(super) fn begin_engine_transaction(&mut self, read_only: Option<bool>) -> std::result::Result<(), crate::Error> {
+    pub(super) fn begin_engine_transaction(
+        &mut self,
+        read_only: Option<bool>,
+    ) -> std::result::Result<(), crate::Error> {
         let session_level = self
             .vars
             .get_named("transaction_isolation")
@@ -500,7 +503,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 }
                 if let Some(level) = isolation {
                     // Dirty reads do not exist here: the nearest level is used.
-                    let level = if level == "READ-UNCOMMITTED" { "READ-COMMITTED" } else { level };
+                    let level = if level == "READ-UNCOMMITTED" {
+                        "READ-COMMITTED"
+                    } else {
+                        level
+                    };
                     self.next_txn_isolation = Some(level.to_string());
                 }
                 if read_only.is_some() {
@@ -631,7 +638,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     /// `Ok(None)`: the statement was answered here (a SELECT of variables
     /// only). `Ok(Some(sql))`: run this text, in which every variable is
     /// replaced by its value. `Err`: the refusal to send.
-    pub(super) async fn resolve_variables(&mut self, sql: &str) -> Result<std::result::Result<Option<String>, VarError>> {
+    pub(super) async fn resolve_variables(
+        &mut self,
+        sql: &str,
+    ) -> Result<std::result::Result<Option<String>, VarError>> {
         let mut text = sql.to_string();
         // `SELECT @a := expr`: assignments are carried out left to right, each
         // one replaced by the value it assigned.
@@ -661,7 +671,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 .first()
                 .map_or(tail_view.len(), |piece| piece.len());
             let expr_end = expr_start + expr_len;
-            let expr = text.get(expr_start..expr_end).unwrap_or("").trim_end_matches(';').to_string();
+            let expr = text
+                .get(expr_start..expr_end)
+                .unwrap_or("")
+                .trim_end_matches(';')
+                .to_string();
             let value = match self.eval_expression(&expr) {
                 Ok(value) => value,
                 Err(e) => return Ok(Err(e)),
@@ -776,10 +790,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let live = crate::session::scoped::snapshot_live_backends(self.database.storage.instance_id()).len();
         let auth = self.auth.as_ref();
         let status: Vec<(&str, String)> = vec![
-            (
-                "Aborted_connects",
-                auth.map_or(0, |a| a.failed_logins()).to_string(),
-            ),
+            ("Aborted_connects", auth.map_or(0, |a| a.failed_logins()).to_string()),
             ("Questions", self.questions.to_string()),
             ("Ssl_cipher", String::new()),
             ("Ssl_kx_group", self.ssl_kx_group_value()),
@@ -817,7 +828,10 @@ mod tests {
     #[test]
     fn transaction_control_is_classified_in_mysql_spellings() {
         assert_eq!(classify("begin"), Some(Ok(TxnStatement::Begin { read_only: None })));
-        assert_eq!(classify("BEGIN WORK;"), Some(Ok(TxnStatement::Begin { read_only: None })));
+        assert_eq!(
+            classify("BEGIN WORK;"),
+            Some(Ok(TxnStatement::Begin { read_only: None }))
+        );
         assert_eq!(
             classify("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"),
             Some(Ok(TxnStatement::Begin { read_only: Some(true) }))
@@ -826,8 +840,14 @@ mod tests {
             classify("start transaction read write"),
             Some(Ok(TxnStatement::Begin { read_only: Some(false) }))
         );
-        assert_eq!(classify("COMMIT /* done */"), Some(Ok(TxnStatement::Commit { chain: false })));
-        assert_eq!(classify("COMMIT WORK AND CHAIN"), Some(Ok(TxnStatement::Commit { chain: true })));
+        assert_eq!(
+            classify("COMMIT /* done */"),
+            Some(Ok(TxnStatement::Commit { chain: false }))
+        );
+        assert_eq!(
+            classify("COMMIT WORK AND CHAIN"),
+            Some(Ok(TxnStatement::Commit { chain: true }))
+        );
         assert_eq!(
             classify("ROLLBACK AND NO CHAIN NO RELEASE"),
             Some(Ok(TxnStatement::Rollback { chain: false }))
@@ -837,7 +857,13 @@ mod tests {
         assert_eq!(classify("SELECT 1"), None);
         assert_eq!(classify("COMMIT RELEASE").unwrap().unwrap_err().code, 1235);
         assert_eq!(classify("BEGIN NOT ATOMIC").unwrap().unwrap_err().code, 1064);
-        assert_eq!(classify("START TRANSACTION ISOLATION LEVEL X").unwrap().unwrap_err().code, 1064);
+        assert_eq!(
+            classify("START TRANSACTION ISOLATION LEVEL X")
+                .unwrap()
+                .unwrap_err()
+                .code,
+            1064
+        );
     }
 
     #[test]

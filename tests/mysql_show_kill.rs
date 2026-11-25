@@ -6,7 +6,13 @@
 //! statement is now run by the engine. `SHOW DATABASES` listed one fixed name
 //! and `SHOW PROCESSLIST` only the asking connection; `KILL` did not exist.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 mod mysql_wire_client;
 
@@ -20,7 +26,10 @@ async fn the_engines_show_statements_are_run() {
     let mut c = trust_session(&db, CAPS).await;
 
     let branches = c.query("SHOW BRANCHES").await;
-    assert!(matches!(branches, Answer::Rows { .. }), "SHOW BRANCHES returns rows, got {branches:?}");
+    assert!(
+        matches!(branches, Answer::Rows { .. }),
+        "SHOW BRANCHES returns rows, got {branches:?}"
+    );
     assert!(
         branches.rows().iter().any(|row| row.iter().any(|cell| cell == "main")),
         "the main branch is listed: {branches:?}"
@@ -31,7 +40,10 @@ async fn the_engines_show_statements_are_run() {
 
     // The engine's answer or the engine's error: never an empty OK.
     let topology = c.query("SHOW TOPOLOGY").await;
-    assert!(!topology.is_ok(), "SHOW TOPOLOGY is run by the engine, got {topology:?}");
+    assert!(
+        !topology.is_ok(),
+        "SHOW TOPOLOGY is run by the engine, got {topology:?}"
+    );
     match db.query_with_columns("SHOW TOPOLOGY") {
         Ok((rows, columns)) => {
             assert_eq!(topology.columns(), columns);
@@ -68,7 +80,12 @@ async fn show_databases_lists_the_databases_that_exist() {
     };
     let before = expected(&db);
     assert!(!before.is_empty());
-    let listed: Vec<String> = c.rows("SHOW DATABASES").await.into_iter().map(|row| row[0].clone()).collect();
+    let listed: Vec<String> = c
+        .rows("SHOW DATABASES")
+        .await
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
     assert_eq!(listed, before);
 
     db.execute("CREATE DATABASE shop_db").unwrap();
@@ -92,7 +109,10 @@ async fn show_processlist_lists_the_live_sessions() {
     assert_eq!(a.scalar("SELECT CONNECTION_ID()").await, a_id.to_string());
 
     let answer = a.query("SHOW FULL PROCESSLIST").await;
-    assert_eq!(answer.columns(), ["Id", "User", "Host", "db", "Command", "Time", "State", "Info"]);
+    assert_eq!(
+        answer.columns(),
+        ["Id", "User", "Host", "db", "Command", "Time", "State", "Info"]
+    );
     let rows = answer.rows();
     let row_of = |id: u32| {
         rows.iter()
@@ -135,10 +155,19 @@ async fn kill_query_interrupts_the_statement_and_keeps_the_connection() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let started = Instant::now();
-    killer.ok(&format!("KILL QUERY {}", waiter.greeting.connection_id)).await;
+    killer
+        .ok(&format!("KILL QUERY {}", waiter.greeting.connection_id))
+        .await;
     let answer = waiter.read_answer().await;
-    assert_eq!(answer.err_code(), Some(1317), "the waiting statement was interrupted: {answer:?}");
-    assert!(started.elapsed() < Duration::from_secs(15), "long before its lock timeout");
+    assert_eq!(
+        answer.err_code(),
+        Some(1317),
+        "the waiting statement was interrupted: {answer:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "long before its lock timeout"
+    );
 
     // The connection lives on, and so does the holder's transaction.
     assert_eq!(waiter.scalar("SELECT 1 + 1").await, "2");
@@ -146,7 +175,9 @@ async fn kill_query_interrupts_the_statement_and_keeps_the_connection() {
     assert_eq!(waiter.scalar("SELECT b FROM kq WHERE a = 1").await, "1");
 
     // A KILL QUERY that finds nothing running does nothing to the next statement.
-    killer.ok(&format!("KILL QUERY {}", waiter.greeting.connection_id)).await;
+    killer
+        .ok(&format!("KILL QUERY {}", waiter.greeting.connection_id))
+        .await;
     assert_eq!(waiter.affected("UPDATE kq SET b = 3 WHERE a = 1").await, 1);
 }
 
@@ -176,7 +207,12 @@ async fn kill_connection_ends_the_other_session() {
     assert!(closed);
     let mut gone = false;
     for _ in 0..50 {
-        if !killer.rows("SHOW PROCESSLIST").await.iter().any(|row| row[0] == id.to_string()) {
+        if !killer
+            .rows("SHOW PROCESSLIST")
+            .await
+            .iter()
+            .any(|row| row[0] == id.to_string())
+        {
             gone = true;
             break;
         }
@@ -204,7 +240,8 @@ async fn only_the_owner_or_a_superuser_may_kill_when_logins_are_authenticated() 
     let auth = scram_auth(&[("admin", "admin-secret")]);
     db.execute("CREATE ROLE ann LOGIN PASSWORD 'ann-pass'").unwrap();
     db.execute("CREATE ROLE ben LOGIN PASSWORD 'ben-pass'").unwrap();
-    db.execute("CREATE ROLE boss SUPERUSER LOGIN PASSWORD 'boss-pass'").unwrap();
+    db.execute("CREATE ROLE boss SUPERUSER LOGIN PASSWORD 'boss-pass'")
+        .unwrap();
     let login = |user: &'static str, password: &'static str| {
         let db = Arc::clone(&db);
         let auth = Arc::clone(&auth);

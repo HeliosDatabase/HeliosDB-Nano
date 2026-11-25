@@ -30,9 +30,9 @@ pub mod ssl;
 pub mod translator;
 pub(crate) mod vars;
 
+pub use auth::MysqlAuth;
 #[cfg(unix)]
 pub use handler::handle_mysql_connection_unix;
-pub use auth::MysqlAuth;
 #[cfg(unix)]
 pub use handler::handle_mysql_connection_unix_with_auth;
 pub use handler::{handle_mysql_connection, MySqlError, MySqlHandler};

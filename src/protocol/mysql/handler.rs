@@ -1334,7 +1334,10 @@ impl ReservedSession {
 
     /// The id the handshake announces for this connection.
     pub(crate) fn connection_id(&self, fallback: u32) -> u32 {
-        u32::try_from(self.backend_pid).ok().filter(|id| *id != 0).unwrap_or(fallback)
+        u32::try_from(self.backend_pid)
+            .ok()
+            .filter(|id| *id != 0)
+            .unwrap_or(fallback)
     }
 
     fn take(mut self) -> Option<(crate::session::SessionId, i32)> {
@@ -3785,8 +3788,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // binary-protocol clients receive protocol-correct rows.
         let exec_view = super::translator::code_view(trimmed);
         let exec_calls = find_session_calls(&exec_view);
-        let has_variables =
-            exec_view.contains('@') && !super::vars::find_var_refs(trimmed, &exec_view).is_empty();
+        let has_variables = exec_view.contains('@') && !super::vars::find_var_refs(trimmed, &exec_view).is_empty();
         let needs_text_dispatch = !is_row_returning
             || !exec_calls.is_empty()
             || has_variables

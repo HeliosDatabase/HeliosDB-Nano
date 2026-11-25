@@ -147,10 +147,7 @@ const fn v(name: &'static str, default: &'static str, rule: Rule, effect: &'stat
     }
 }
 
-const INT_ANY: Rule = Rule::Int {
-    min: 0,
-    max: i64::MAX,
-};
+const INT_ANY: Rule = Rule::Int { min: 0, max: i64::MAX };
 
 /// The SQL modes a fresh session reports: the ones this server behaves as.
 pub(crate) const DEFAULT_SQL_MODE: &str =
@@ -327,7 +324,13 @@ pub(crate) fn normalize_isolation(text: &str) -> Option<&'static str> {
     let folded: String = text
         .trim()
         .chars()
-        .map(|c| if c == '-' || c == '_' { ' ' } else { c.to_ascii_uppercase() })
+        .map(|c| {
+            if c == '-' || c == '_' {
+                ' '
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
         .collect();
     let words: Vec<&str> = folded.split_whitespace().collect();
     match words.as_slice() {
@@ -546,10 +549,14 @@ pub(crate) fn select_value(def: &VarDef, stored: &str) -> Value {
         Rule::Int { .. } | Rule::IntFixed(_) => stored.parse().map_or_else(|_| text_value(stored), Value::Int8),
         _ => match def.name {
             // Read-only variables that are numbers or booleans.
-            "last_insert_id" | "identity" | "lower_case_table_names" | "max_allowed_packet" | "net_buffer_length"
-            | "protocol_version" | "pseudo_thread_id" | "query_cache_size" => {
-                stored.parse().map_or_else(|_| text_value(stored), Value::Int8)
-            }
+            "last_insert_id"
+            | "identity"
+            | "lower_case_table_names"
+            | "max_allowed_packet"
+            | "net_buffer_length"
+            | "protocol_version"
+            | "pseudo_thread_id"
+            | "query_cache_size" => stored.parse().map_or_else(|_| text_value(stored), Value::Int8),
             "performance_schema" => Value::Int8(i64::from(stored == "ON")),
             // Unsigned 64-bit: the default is above the signed range, and is
             // still a number where a statement computes with it.
@@ -863,7 +870,10 @@ pub(crate) fn parse_set(body: &str) -> Result<Vec<Assignment>, VarError> {
             }
             None => {
                 let rest = rest.trim_start();
-                let rest = rest.strip_prefix(":=").or_else(|| rest.strip_prefix('=')).ok_or_else(|| VarError::syntax(body))?;
+                let rest = rest
+                    .strip_prefix(":=")
+                    .or_else(|| rest.strip_prefix('='))
+                    .ok_or_else(|| VarError::syntax(body))?;
                 (None, rest)
             }
         };
@@ -994,7 +1004,10 @@ pub(crate) fn find_var_refs(sql: &str, view: &str) -> Vec<VarRef> {
                 j += 1;
             }
             let text = view.get(name_start..j).unwrap_or("").to_ascii_lowercase();
-            let starts_like_a_name = text.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
+            let starts_like_a_name = text
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
             if !starts_like_a_name {
                 i += 2;
                 continue;
@@ -1126,9 +1139,7 @@ pub(crate) fn variables_only_select(sql: &str, view: &str, refs: &[VarRef]) -> O
             sql.get(var.start..var.end)?.to_string()
         } else {
             let alias = strip_keyword(tail_sql, "AS").unwrap_or(tail_sql).trim();
-            let plain = alias
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+            let plain = alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
             let quoted = alias.len() >= 2
                 && matches!(alias.as_bytes().first(), Some(b'\'' | b'"' | b'`'))
                 && alias.as_bytes().first() == alias.as_bytes().last()
@@ -1212,7 +1223,12 @@ pub(crate) fn parse_show_filter(rest: &str) -> Result<ShowFilter, VarError> {
             .all(|w| matches!(*w, "VARIABLE_NAME" | "OR" | "IN" | "LIKE"));
         let has_like = words.contains(&"LIKE");
         let literals = literals_of(condition);
-        if !only_known || literals.is_empty() || (has_like && literals.len() != 1) || view.contains('!') || view.contains('<') {
+        if !only_known
+            || literals.is_empty()
+            || (has_like && literals.len() != 1)
+            || view.contains('!')
+            || view.contains('<')
+        {
             return Err(VarError::not_supported("SHOW ... WHERE with this condition"));
         }
         return Ok(match (has_like, literals.into_iter().next()) {
@@ -1280,7 +1296,11 @@ mod tests {
                 .lines()
                 .find(|line| line.starts_with(&format!("| `{}` |", def.name)))
                 .unwrap_or_else(|| panic!("docs/compatibility/mysql.md has no row for {}", def.name));
-            assert!(row.contains(def.effect), "the row of {} says something else: {row}", def.name);
+            assert!(
+                row.contains(def.effect),
+                "the row of {} says something else: {row}",
+                def.name
+            );
         }
     }
 
@@ -1296,11 +1316,19 @@ mod tests {
             "NO_AUTO_VALUE_ON_ZERO"
         );
         assert_eq!(normalize(sql_mode, &RawValue::Text(String::new())).unwrap(), "");
-        assert_eq!(normalize(sql_mode, &RawValue::Text("NOT_A_MODE".into())).unwrap_err().code, 1231);
+        assert_eq!(
+            normalize(sql_mode, &RawValue::Text("NOT_A_MODE".into()))
+                .unwrap_err()
+                .code,
+            1231
+        );
 
         let tz = find("time_zone").unwrap();
         assert_eq!(normalize(tz, &RawValue::Text("+00:00".into())).unwrap(), "+00:00");
-        assert_eq!(normalize(tz, &RawValue::Text("Europe/Madrid".into())).unwrap_err().code, 1231);
+        assert_eq!(
+            normalize(tz, &RawValue::Text("Europe/Madrid".into())).unwrap_err().code,
+            1231
+        );
 
         let cs = find("character_set_client").unwrap();
         assert_eq!(normalize(cs, &RawValue::Text("UTF8".into())).unwrap(), "utf8");
@@ -1310,11 +1338,29 @@ mod tests {
 
         let auto_null = find("sql_auto_is_null").unwrap();
         assert_eq!(normalize(auto_null, &RawValue::Text("0".into())).unwrap(), "OFF");
-        assert_eq!(normalize(auto_null, &RawValue::Text("1".into())).unwrap_err().code, 1231);
+        assert_eq!(
+            normalize(auto_null, &RawValue::Text("1".into())).unwrap_err().code,
+            1231
+        );
 
-        assert_eq!(normalize(find("version").unwrap(), &RawValue::Text("9".into())).unwrap_err().code, 1238);
-        assert_eq!(normalize(find("wait_timeout").unwrap(), &RawValue::Text("x".into())).unwrap_err().code, 1232);
-        assert_eq!(normalize(find("wait_timeout").unwrap(), &RawValue::Text("0".into())).unwrap_err().code, 1231);
+        assert_eq!(
+            normalize(find("version").unwrap(), &RawValue::Text("9".into()))
+                .unwrap_err()
+                .code,
+            1238
+        );
+        assert_eq!(
+            normalize(find("wait_timeout").unwrap(), &RawValue::Text("x".into()))
+                .unwrap_err()
+                .code,
+            1232
+        );
+        assert_eq!(
+            normalize(find("wait_timeout").unwrap(), &RawValue::Text("0".into()))
+                .unwrap_err()
+                .code,
+            1231
+        );
     }
 
     #[test]
@@ -1450,7 +1496,12 @@ mod tests {
         let names: Vec<&str> = items.iter().map(|(_, n)| n.as_str()).collect();
         assert_eq!(names, ["auto_increment_increment", "@@version", "v"]);
 
-        for other in ["SELECT @@version, 1", "SELECT @@version FROM t", "SELECT CONCAT(@@version, 'x')", "INSERT INTO t VALUES (@x)"] {
+        for other in [
+            "SELECT @@version, 1",
+            "SELECT @@version FROM t",
+            "SELECT CONCAT(@@version, 'x')",
+            "INSERT INTO t VALUES (@x)",
+        ] {
             let view = code_view(other);
             let refs = find_var_refs(other, &view);
             assert!(variables_only_select(other, &view, &refs).is_none(), "{other}");
@@ -1470,7 +1521,10 @@ mod tests {
     #[test]
     fn show_filters_are_read() {
         assert_eq!(parse_show_filter("").unwrap(), ShowFilter::All);
-        assert_eq!(parse_show_filter("LIKE 'sql\\_mode'").unwrap(), ShowFilter::Like("sql_mode".into()));
+        assert_eq!(
+            parse_show_filter("LIKE 'sql\\_mode'").unwrap(),
+            ShowFilter::Like("sql_mode".into())
+        );
         assert_eq!(
             parse_show_filter("WHERE Variable_name = 'a' OR variable_name='b'").unwrap(),
             ShowFilter::Names(vec!["a".into(), "b".into()])

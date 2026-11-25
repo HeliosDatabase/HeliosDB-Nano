@@ -118,10 +118,10 @@ mod tests {
     fn a_batch_is_split_at_its_separators_only() {
         assert_eq!(split_statements("SELECT 1"), ["SELECT 1"]);
         assert_eq!(split_statements("SELECT 1;"), ["SELECT 1"]);
-        assert_eq!(split_statements("SET NAMES utf8mb4; INSERT INTO t VALUES (1);;"), [
-            "SET NAMES utf8mb4",
-            "INSERT INTO t VALUES (1)"
-        ]);
+        assert_eq!(
+            split_statements("SET NAMES utf8mb4; INSERT INTO t VALUES (1);;"),
+            ["SET NAMES utf8mb4", "INSERT INTO t VALUES (1)"]
+        );
         assert_eq!(
             split_statements("INSERT INTO t VALUES ('a;b', \"c;d\", 'it\\'s;', 'x'';'); SELECT `a;b` FROM t"),
             [
@@ -133,14 +133,15 @@ mod tests {
             split_statements("SELECT 1 /* ; */; -- two; three\nSELECT 2; # four;\nSELECT 3"),
             ["SELECT 1 /* ; */", "-- two; three\nSELECT 2", "# four;\nSELECT 3"]
         );
-        assert_eq!(split_statements("SELECT a #> '{x}' FROM t; SELECT 2"), [
-            "SELECT a #> '{x}' FROM t",
-            "SELECT 2"
-        ]);
+        assert_eq!(
+            split_statements("SELECT a #> '{x}' FROM t; SELECT 2"),
+            ["SELECT a #> '{x}' FROM t", "SELECT 2"]
+        );
         assert!(split_statements(" ; /* only a comment */ ; ").is_empty());
-        assert_eq!(split_statements("/*!40014 SET FOREIGN_KEY_CHECKS=0 */; /*!40000 ALTER TABLE t DISABLE KEYS */;"), [
-            "/*!40014 SET FOREIGN_KEY_CHECKS=0 */"
-        ]);
+        assert_eq!(
+            split_statements("/*!40014 SET FOREIGN_KEY_CHECKS=0 */; /*!40000 ALTER TABLE t DISABLE KEYS */;"),
+            ["/*!40014 SET FOREIGN_KEY_CHECKS=0 */"]
+        );
         // An unterminated literal is one statement to the end, never a panic.
         assert_eq!(split_statements("SELECT 'a; SELECT 2"), ["SELECT 'a; SELECT 2"]);
     }
@@ -148,7 +149,10 @@ mod tests {
     #[test]
     fn the_statement_log_keeps_one_statement_on_one_line() {
         assert_eq!(one_line("SELECT 1"), "SELECT 1");
-        assert_eq!(one_line("SELECT a\n\tFROM t\r\nWHERE b LIKE '\\_x'"), "SELECT a\\n\tFROM t\\r\\nWHERE b LIKE '\\\\_x'");
+        assert_eq!(
+            one_line("SELECT a\n\tFROM t\r\nWHERE b LIKE '\\_x'"),
+            "SELECT a\\n\tFROM t\\r\\nWHERE b LIKE '\\\\_x'"
+        );
     }
 
     #[test]
@@ -157,7 +161,10 @@ mod tests {
             versioned_set("/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */"),
             Some("SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0")
         );
-        assert_eq!(versioned_set("/*!50503 SET NAMES utf8mb4 */"), Some("SET NAMES utf8mb4"));
+        assert_eq!(
+            versioned_set("/*!50503 SET NAMES utf8mb4 */"),
+            Some("SET NAMES utf8mb4")
+        );
         assert_eq!(versioned_set("/*!40000 ALTER TABLE `t` DISABLE KEYS */"), None);
         assert_eq!(versioned_set("/* SET x = 1 */"), None);
         assert_eq!(versioned_set("/*!40101 SET a=1 */ SELECT 1 /* x */"), None);

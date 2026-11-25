@@ -1744,7 +1744,12 @@ fn mysql_login<S: Read + Write>(stream: &mut S, user: &str, password: &str, publ
     fn write_packet<S: Write>(stream: &mut S, seq: u8, payload: &[u8]) {
         let len = payload.len();
         stream
-            .write_all(&[(len & 0xFF) as u8, ((len >> 8) & 0xFF) as u8, ((len >> 16) & 0xFF) as u8, seq])
+            .write_all(&[
+                (len & 0xFF) as u8,
+                ((len >> 8) & 0xFF) as u8,
+                ((len >> 16) & 0xFF) as u8,
+                seq,
+            ])
             .expect("write header");
         stream.write_all(payload).expect("write payload");
         stream.flush().expect("flush");
@@ -1758,7 +1763,11 @@ fn mysql_login<S: Read + Write>(stream: &mut S, user: &str, password: &str, publ
     pos += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
     nonce.extend_from_slice(&greeting[pos..pos + 12]);
     pos += 13;
-    let plugin_end = pos + greeting[pos..].iter().position(|b| *b == 0).unwrap_or(greeting.len() - pos);
+    let plugin_end = pos
+        + greeting[pos..]
+            .iter()
+            .position(|b| *b == 0)
+            .unwrap_or(greeting.len() - pos);
     let plugin = String::from_utf8_lossy(&greeting[pos..plugin_end]).into_owned();
 
     let scramble: Vec<u8> = if password.is_empty() {

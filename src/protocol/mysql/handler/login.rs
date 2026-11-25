@@ -16,7 +16,9 @@ use zeroize::Zeroizing;
 enum LoginOutcome {
     Accepted,
     /// Wrong password or no such account: one answer for both.
-    Denied { used_password: bool },
+    Denied {
+        used_password: bool,
+    },
     /// The password could not be exchanged safely on this transport.
     NeedsSecureTransport,
 }

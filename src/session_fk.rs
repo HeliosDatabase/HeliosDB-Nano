@@ -19,7 +19,10 @@ impl EmbeddedDatabase {
     /// The foreign-key mode for the statement running on this thread: off when
     /// its session turned the checks off, the server-wide mode otherwise.
     pub(crate) fn session_fk_mode(&self) -> FkValidationMode {
-        if matches!(crate::session_guc_tls(FOREIGN_KEY_CHECKS), Some(SettingValue::Boolean(false))) {
+        if matches!(
+            crate::session_guc_tls(FOREIGN_KEY_CHECKS),
+            Some(SettingValue::Boolean(false))
+        ) {
             return FkValidationMode::Off;
         }
         *self.fk_validation_mode.read()

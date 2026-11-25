@@ -223,7 +223,11 @@ impl MysqlAuth {
 
     /// The credential `user` logs in with: the server's own account of that
     /// name, else the SQL role's. Read for every name.
-    fn credentials(&self, database: &EmbeddedDatabase, user: &str) -> (Option<ScramCredentials>, Option<ScramCredentials>) {
+    fn credentials(
+        &self,
+        database: &EmbeddedDatabase,
+        user: &str,
+    ) -> (Option<ScramCredentials>, Option<ScramCredentials>) {
         let role = database
             .storage
             .catalog()
@@ -232,7 +236,10 @@ impl MysqlAuth {
             .flatten()
             .as_ref()
             .and_then(role_login_credentials);
-        let stored = self.manager.password_store().and_then(|store| store.get_credentials(user));
+        let stored = self
+            .manager
+            .password_store()
+            .and_then(|store| store.get_credentials(user));
         (stored, role)
     }
 
@@ -281,7 +288,8 @@ impl MysqlAuth {
         hasher.update(nonce);
         let mask = hasher.finalize();
         let candidate: Vec<u8> = scramble.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect();
-        let matches: bool = scramble.len() == 32 && bool::from(Sha256::digest(&candidate).as_slice().ct_eq(&double_sha));
+        let matches: bool =
+            scramble.len() == 32 && bool::from(Sha256::digest(&candidate).as_slice().ct_eq(&double_sha));
 
         let (stored, role) = self.credentials(database, user);
         let current_verifier = stored.or(role).map(|credentials| credentials.to_verifier());
@@ -425,7 +433,10 @@ mod tests {
         let sealed = rsa_encrypt_password(auth.public_key_pem().unwrap(), "pw", &[1u8; 20]).unwrap();
         assert_eq!(auth.decrypt_password(&sealed, &[1u8; 20]).unwrap().as_str(), "pw");
 
-        let refused = MysqlAuth::for_manager_with_rsa_key(manager, "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n");
+        let refused = MysqlAuth::for_manager_with_rsa_key(
+            manager,
+            "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+        );
         assert!(refused.unwrap_err().to_string().contains("PKCS#8"));
     }
 
@@ -445,7 +456,11 @@ mod tests {
         assert!(!auth.fast_path(&db, "nobody", &scramble, &nonce));
 
         // The password changes: the cached entry is dropped, not honoured.
-        auth.manager.password_store().unwrap().update_password("app", "new").unwrap();
+        auth.manager
+            .password_store()
+            .unwrap()
+            .update_password("app", "new")
+            .unwrap();
         assert!(!auth.fast_path(&db, "app", &scramble, &nonce));
         assert!(auth.fast.lock().is_empty());
     }

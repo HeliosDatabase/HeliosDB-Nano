@@ -6,7 +6,7 @@
 //! are not bound to a host: the host part must be `%` or `localhost` (or be
 //! left out), and anything else is refused rather than dropped.
 
-use super::vars::{is_single_literal, split_top_level, strip_keyword, unquote_word, quote_literal, VarError};
+use super::vars::{is_single_literal, quote_literal, split_top_level, strip_keyword, unquote_word, VarError};
 
 /// One account statement, as the role statements that carry it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +98,11 @@ fn parse_identified(operation: &str, account: &str, clause: &str) -> Result<Opti
                 plugin.to_ascii_lowercase().as_str(),
                 "caching_sha2_password" | "mysql_native_password" | "sha256_password"
             ) {
-                return Err(refused(operation, account, &format!("unknown authentication plugin '{plugin}'")));
+                return Err(refused(
+                    operation,
+                    account,
+                    &format!("unknown authentication plugin '{plugin}'"),
+                ));
             }
             after_with.get(plugin_end..).unwrap_or("").trim_start()
         }
@@ -121,10 +125,18 @@ fn parse_identified(operation: &str, account: &str, clause: &str) -> Result<Opti
 fn split_account_clause(piece: &str) -> (&str, &str) {
     let view = super::translator::code_view(piece);
     match view.find("IDENTIFIED").or_else(|| {
-        ["REQUIRE", "WITH", "PASSWORD", "ACCOUNT", "DEFAULT", "COMMENT", "ATTRIBUTE"]
-            .iter()
-            .filter_map(|keyword| view.find(keyword))
-            .min()
+        [
+            "REQUIRE",
+            "WITH",
+            "PASSWORD",
+            "ACCOUNT",
+            "DEFAULT",
+            "COMMENT",
+            "ATTRIBUTE",
+        ]
+        .iter()
+        .filter_map(|keyword| view.find(keyword))
+        .min()
     }) {
         Some(at) => (piece.get(..at).unwrap_or(piece), piece.get(at..).unwrap_or("")),
         None => (piece, ""),
@@ -238,7 +250,11 @@ pub(crate) fn quote_role(name: &str) -> String {
 /// The role statement that creates `name`.
 pub(crate) fn create_role_sql(name: &str, password: Option<&str>) -> String {
     match password {
-        Some(password) => format!("CREATE ROLE {} LOGIN PASSWORD {}", quote_role(name), quote_literal(password)),
+        Some(password) => format!(
+            "CREATE ROLE {} LOGIN PASSWORD {}",
+            quote_role(name),
+            quote_literal(password)
+        ),
         None => format!("CREATE ROLE {} LOGIN", quote_role(name)),
     }
 }
@@ -272,7 +288,8 @@ mod tests {
             }
         );
         assert_eq!(
-            parse("create user if not exists `a b`@localhost identified with caching_sha2_password by 'p,q', c").unwrap(),
+            parse("create user if not exists `a b`@localhost identified with caching_sha2_password by 'p,q', c")
+                .unwrap(),
             AccountStatement::Create {
                 if_not_exists: true,
                 accounts: vec![("a b".into(), Some("p,q".into())), ("c".into(), None)]
@@ -338,7 +355,10 @@ mod tests {
 
     #[test]
     fn role_statements_quote_names_and_passwords() {
-        assert_eq!(create_role_sql("a\"b", Some("p'q")), "CREATE ROLE \"a\"\"b\" LOGIN PASSWORD 'p''q'");
+        assert_eq!(
+            create_role_sql("a\"b", Some("p'q")),
+            "CREATE ROLE \"a\"\"b\" LOGIN PASSWORD 'p''q'"
+        );
         assert_eq!(alter_role_password_sql("App", "x"), "ALTER ROLE \"App\" PASSWORD 'x'");
         assert_eq!(drop_role_sql("app"), "DROP ROLE \"app\"");
     }

@@ -19,7 +19,13 @@
 //! the marks of the fixture from what this server answers (MySQL's own answer,
 //! which every line keeps, is never changed) instead of failing.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::many_single_char_names)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 
 mod mysql_wire_client;
 
@@ -111,8 +117,13 @@ async fn wordpress_core_corpus_replays() {
     // a container network (the RSA public-key exchange).
     let auth = scram_auth(&[("admin", "admin-secret")]);
     let mut admin = open(&db, Some(Arc::clone(&auth)), false).await;
-    assert!(admin.login_sha2(CAPS, "admin", "admin-secret", FullAuth::PublicKey).await.accepted());
-    admin.ok("CREATE USER 'wordpress'@'%' IDENTIFIED BY 'wp-db-password'").await;
+    assert!(admin
+        .login_sha2(CAPS, "admin", "admin-secret", FullAuth::PublicKey)
+        .await
+        .accepted());
+    admin
+        .ok("CREATE USER 'wordpress'@'%' IDENTIFIED BY 'wp-db-password'")
+        .await;
 
     let mut wp = open(&db, Some(auth), false).await;
     wp.send_handshake_response(
