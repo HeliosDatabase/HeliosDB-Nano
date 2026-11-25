@@ -34,7 +34,7 @@ use crate::sql::trigger_exec::{
     self, InlineTriggerBody, NestingGuard, TriggerCall, TriggerExecInfo, TriggerOp, TriggerReturn,
     INLINE_TRIGGER_FUNCTION, RECORD_NOT_ASSIGNED_MARKER, TRIGGER_ROUTE_MARKER, TRIGGER_UNSUPPORTED_MARKER,
 };
-use crate::sql::trigger_syntax::{decode_drop_function, TriggerTarget, ANY_TABLE};
+use crate::sql::trigger_syntax::{decode_drop_function, plain_or_quoted, TriggerTarget, ANY_TABLE};
 use crate::sql::triggers::{FiringTrigger, TableTriggers, TriggerDefinition, TriggerRowContext};
 use crate::{storage, EmbeddedDatabase, Error, Result, Schema, SessionNotice, Tuple, Value};
 use std::cell::RefCell;
@@ -149,6 +149,31 @@ fn route_error(table: &str, why: &str) -> Error {
          written. Write the rows with INSERT, UPDATE or DELETE, or disable the triggers first (ALTER TABLE {table} \
          DISABLE TRIGGER ALL)"
     ))
+}
+
+/// Refuse a write of a route that holds only the storage engine (no database
+/// handle, so no trigger machinery) into a table that has an enabled trigger
+/// for `op`: the catalog's records decide. Such a route never fires a trigger.
+pub(crate) fn refuse_storage_route_past_triggers(
+    storage: &storage::StorageEngine,
+    table: &str,
+    op: TriggerOp,
+    route: &str,
+) -> Result<()> {
+    let catalog = storage.catalog();
+    for (recorded_table, trigger, _) in catalog.load_all_trigger_exec()? {
+        if recorded_table != table {
+            continue;
+        }
+        if let Some(definition) = catalog.load_trigger(&recorded_table, &trigger)? {
+            let any_update =
+                op == TriggerOp::Update && definition.events.iter().any(|e| matches!(e, TriggerEvent::Update(_)));
+            if definition.enabled && (fires(&definition, op, &[]) || any_update) {
+                return Err(route_error(table, route));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parsed trigger function bodies, by body text (a pure function of it).
@@ -671,6 +696,7 @@ impl EmbeddedDatabase {
             }
         }
 
+        let when_source = target.when.clone().filter(|_| when_condition.is_some());
         let info = if target.function == INLINE_TRIGGER_FUNCTION {
             let mut args = target.args.into_iter();
             let (Some(dialect), Some(source), Some(block)) = (args.next(), args.next(), args.next()) else {
@@ -681,6 +707,7 @@ impl EmbeddedDatabase {
                 function: None,
                 args: Vec::new(),
                 inline: Some(InlineTriggerBody { dialect, source, block }),
+                when_source,
             }
         } else {
             let function = target.function.to_lowercase();
@@ -695,6 +722,7 @@ impl EmbeddedDatabase {
                 function: Some(function),
                 args: target.args,
                 inline: None,
+                when_source,
             }
         };
 
@@ -938,6 +966,19 @@ impl EmbeddedDatabase {
             }
             Err(e) => tracing::warn!("failed to restore what the triggers run: {}", e),
         }
+        let converted = self.convert_legacy_triggers();
+        if !converted.is_empty() {
+            let list: Vec<String> = converted
+                .iter()
+                .map(|(table, trigger, function)| format!("{trigger} on {table} (runs {function}())"))
+                .collect();
+            tracing::warn!(
+                "{} trigger(s) created by an older build were converted: the row rewrite each one stored is what \
+                 exactly one function of this database does, and the trigger now runs that function: {}",
+                converted.len(),
+                list.join("; ")
+            );
+        }
         let legacy = self.legacy_triggers();
         if !legacy.is_empty() {
             let list: Vec<String> = legacy
@@ -961,6 +1002,269 @@ impl EmbeddedDatabase {
                 list.join("; ")
             );
         }
+    }
+
+    /// Convert the triggers of an older build whose function can be
+    /// identified; returns them as `(table, trigger, function)`.
+    ///
+    /// An older build stored, for a BEFORE INSERT row trigger, the row rewrite
+    /// it had compiled from the function, and not the function's name. Such a
+    /// trigger is converted when exactly one function of the database compiles
+    /// to that same rewrite today: the trigger then does what it did, by
+    /// running the function. Not converted, and left exactly as it was: a
+    /// trigger whose function was replaced or dropped since (no function gives
+    /// its rewrite), one whose rewrite two functions give, one with further
+    /// events or a WHEN condition (the stored rewrite never covered those), and
+    /// every trigger on a physical standby (it follows its primary).
+    fn convert_legacy_triggers(&self) -> Vec<(String, String, String)> {
+        let registry = &self.trigger_registry;
+        if self.storage.is_physical_standby() || !registry.has_any_row_mutation() {
+            return Vec::new();
+        }
+        let catalog = self.storage.catalog();
+        let mut converted = Vec::new();
+        let mut definitions = registry.list_all_triggers().unwrap_or_default();
+        definitions.sort_by(|a, b| (&a.table_name, &a.name).cmp(&(&b.table_name, &b.name)));
+        for definition in definitions {
+            let (table, name) = (&definition.table_name, &definition.name);
+            if registry.exec_info(table, name).is_some()
+                || definition.timing != TriggerTiming::Before
+                || definition.for_each != TriggerFor::Row
+                || !matches!(definition.events.as_slice(), [TriggerEvent::Insert])
+                || definition.when_condition.is_some()
+                || !definition.enabled
+            {
+                continue;
+            }
+            let Ok(Some(recipe)) = catalog.load_trigger_row_mutation(table, name) else {
+                continue;
+            };
+            let Some(function) = self.function_of_recipe(&definition, &recipe) else {
+                continue;
+            };
+            let info = TriggerExecInfo {
+                function: Some(function.clone()),
+                args: Vec::new(),
+                inline: None,
+                when_source: None,
+            };
+            let mut ddl = storage::DdlBatch::new(&self.storage);
+            if let Err(e) = storage::Catalog::stage_trigger_exec(table, name, &info, &mut ddl) {
+                tracing::warn!("trigger '{}' on '{}' was not converted: {}", name, table, e);
+                continue;
+            }
+            match ddl.commit() {
+                Ok(write) => {
+                    write.wait_replicated();
+                    registry.drop_row_mutation(table, name);
+                    registry.register_exec(table, name, info);
+                    converted.push((table.clone(), name.clone(), function));
+                }
+                // A database that cannot be written (opened read-only) keeps the trigger as it is.
+                Err(e) => tracing::debug!("trigger '{}' on '{}' was not converted: {}", name, table, e),
+            }
+        }
+        converted
+    }
+
+    /// The one function whose body compiles to `recipe`, if there is exactly one.
+    fn function_of_recipe(
+        &self,
+        definition: &TriggerDefinition,
+        recipe: &crate::sql::triggers::TriggerRowMutation,
+    ) -> Option<String> {
+        let image = |assignments: &[(String, crate::sql::LogicalExpr)], returns_null: bool| {
+            serde_json::to_string(&(assignments, returns_null)).ok()
+        };
+        let wanted = image(&recipe.assignments, recipe.returns_null)?;
+        let mut names = self.function_registry.list_functions();
+        names.sort();
+        let mut found: Option<String> = None;
+        for name in names {
+            let Some(function) = self.function_registry.get_function(&name) else {
+                continue;
+            };
+            if !function.language.eq_ignore_ascii_case("plpgsql")
+                || !function.params.is_empty()
+                || trigger_exec::prepare_block(&function.body).is_err()
+            {
+                continue;
+            }
+            let Some(candidate) = self.build_trigger_row_mutation(&name, &definition.events) else {
+                continue;
+            };
+            if image(&candidate.assignments, candidate.returns_null).as_deref() == Some(wanted.as_str()) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(name.to_lowercase());
+            }
+        }
+        found
+    }
+
+    // ---------------------------------------------------------------- dumps
+
+    /// The statements that recreate the triggers and the functions they run
+    /// (functions first), and one line for each trigger a dump cannot carry.
+    pub(crate) fn trigger_dump(&self) -> Result<(Vec<crate::storage::dump::TriggerDump>, Vec<String>)> {
+        use crate::storage::dump::sql_text::quote_table_name;
+        use crate::storage::dump::TriggerDump;
+
+        let registry = &self.trigger_registry;
+        let mut definitions = registry.list_all_triggers()?;
+        definitions.sort_by(|a, b| (&a.table_name, &a.name).cmp(&(&b.table_name, &b.name)));
+        let mut not_carried = Vec::new();
+        let mut functions: std::collections::BTreeMap<String, std::result::Result<String, String>> =
+            std::collections::BTreeMap::new();
+        let mut triggers = Vec::new();
+        for definition in &definitions {
+            let (table, name) = (&definition.table_name, &definition.name);
+            let Some(exec) = registry.exec_info(table, name) else {
+                not_carried.push(format!(
+                    "trigger {name} on {table}: created by an older build that did not record its function; \
+                     re-create it after the restore"
+                ));
+                continue;
+            };
+            if let Some(function) = &exec.function {
+                let ddl = functions
+                    .entry(function.clone())
+                    .or_insert_with(|| self.trigger_function_ddl(function));
+                if let Err(reason) = ddl {
+                    not_carried.push(format!("trigger {name} on {table}: {reason}"));
+                    continue;
+                }
+            }
+            match Self::trigger_ddl(definition, &exec) {
+                Ok(statement) => triggers.push(TriggerDump {
+                    statement,
+                    inline_body: exec.inline.is_some(),
+                }),
+                Err(reason) => {
+                    not_carried.push(format!("trigger {name} on {table}: {reason}"));
+                    continue;
+                }
+            }
+            if !definition.enabled {
+                triggers.push(TriggerDump {
+                    statement: format!(
+                        "ALTER TABLE {} DISABLE TRIGGER {}",
+                        quote_table_name(table),
+                        plain_or_quoted(name)
+                    ),
+                    inline_body: exec.inline.is_some(),
+                });
+            }
+        }
+        let mut statements: Vec<TriggerDump> = functions
+            .into_values()
+            .filter_map(std::result::Result::ok)
+            .map(|statement| TriggerDump {
+                statement,
+                inline_body: false,
+            })
+            .collect();
+        statements.extend(triggers);
+        Ok((statements, not_carried))
+    }
+
+    /// `CREATE OR REPLACE FUNCTION f() RETURNS TRIGGER …` for a function a
+    /// trigger runs, or why a dump cannot carry it.
+    fn trigger_function_ddl(&self, function: &str) -> std::result::Result<String, String> {
+        let Some(stored) = self.function_registry.get_function(function) else {
+            return Err(format!("its function {function}() does not exist"));
+        };
+        if !stored.params.is_empty() {
+            return Err(format!("its function {function}() is declared with parameters"));
+        }
+        if !stored.language.eq_ignore_ascii_case("plpgsql") {
+            return Err(format!(
+                "its function {function}() is written in LANGUAGE {}",
+                stored.language
+            ));
+        }
+        let mut tag = "$$".to_string();
+        let mut n = 0usize;
+        while stored.body.contains(&tag) {
+            n += 1;
+            tag = format!("$trigger_fn{n}$");
+        }
+        // CREATE FUNCTION keeps the quotes of a quoted name as part of the name,
+        // so only a plain name reads back as the function the trigger records.
+        if plain_or_quoted(function) != function {
+            return Err(format!(
+                "the name of its function \"{function}\" is not a plain lower-case identifier"
+            ));
+        }
+        Ok(format!(
+            "CREATE OR REPLACE FUNCTION {function}() RETURNS TRIGGER AS {tag}{}{tag} LANGUAGE plpgsql",
+            stored.body
+        ))
+    }
+
+    /// `CREATE TRIGGER …` as this build reads it back, or why a dump cannot
+    /// carry the trigger.
+    fn trigger_ddl(definition: &TriggerDefinition, exec: &TriggerExecInfo) -> std::result::Result<String, String> {
+        use crate::storage::dump::sql_text::{quote_ident, quote_table_name};
+        let timing = match definition.timing {
+            TriggerTiming::Before => "BEFORE",
+            TriggerTiming::After => "AFTER",
+            TriggerTiming::InsteadOf => return Err("INSTEAD OF triggers are not carried".to_string()),
+        };
+        let events: Vec<String> = definition
+            .events
+            .iter()
+            .map(|event| match event {
+                TriggerEvent::Insert => "INSERT".to_string(),
+                TriggerEvent::Delete => "DELETE".to_string(),
+                TriggerEvent::Truncate => "TRUNCATE".to_string(),
+                TriggerEvent::Update(None) => "UPDATE".to_string(),
+                TriggerEvent::Update(Some(columns)) => format!(
+                    "UPDATE OF {}",
+                    columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")
+                ),
+            })
+            .collect();
+        let mut out = format!(
+            "CREATE TRIGGER {} {timing} {} ON {} FOR EACH {}",
+            plain_or_quoted(&definition.name),
+            events.join(" OR "),
+            quote_table_name(&definition.table_name),
+            if definition.for_each == TriggerFor::Row {
+                "ROW"
+            } else {
+                "STATEMENT"
+            }
+        );
+        if definition.when_condition.is_some() {
+            let Some(when) = &exec.when_source else {
+                return Err("its WHEN condition was not recorded as text".to_string());
+            };
+            out.push_str(" WHEN (");
+            out.push_str(when);
+            out.push(')');
+        }
+        match (&exec.inline, &exec.function) {
+            (Some(inline), _) => {
+                out.push(' ');
+                out.push_str(inline.source.trim().trim_end_matches(';').trim_end());
+            }
+            (None, Some(function)) => {
+                let args: Vec<String> = exec
+                    .args
+                    .iter()
+                    .map(|arg| format!("'{}'", arg.replace('\'', "''")))
+                    .collect();
+                out.push_str(" EXECUTE FUNCTION ");
+                out.push_str(&plain_or_quoted(function));
+                out.push('(');
+                out.push_str(&args.join(", "));
+                out.push(')');
+            }
+            (None, None) => return Err("what it runs was not recorded".to_string()),
+        }
+        Ok(out)
     }
 
     /// Triggers without a record of what they run, as `(table, trigger, has a
@@ -1081,6 +1385,49 @@ mod tests {
         assert!(!db.table_fires_triggers("watched"));
     }
 
+    /// The storage-level query adapter writes rows without a database handle:
+    /// it is refused for a table with an enabled insert trigger, and only then.
+    #[test]
+    fn the_storage_level_adapter_does_not_write_past_a_trigger() {
+        use crate::protocols::{LiteQueryExecutorAdapter, QueryExecutorAdapter};
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE plain (id INT PRIMARY KEY, note TEXT)",
+            "CREATE TABLE watched (id INT PRIMARY KEY, note TEXT)",
+            "CREATE TABLE deleted_only (id INT PRIMARY KEY, note TEXT)",
+            "CREATE FUNCTION stamp() RETURNS TRIGGER AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql",
+            "CREATE FUNCTION gone() RETURNS TRIGGER AS $$ BEGIN RETURN OLD; END $$ LANGUAGE plpgsql",
+            "CREATE TRIGGER watched_stamp BEFORE INSERT ON watched FOR EACH ROW EXECUTE FUNCTION stamp()",
+            "CREATE TRIGGER deleted_only_gone BEFORE DELETE ON deleted_only FOR EACH ROW EXECUTE FUNCTION gone()",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        let adapter = LiteQueryExecutorAdapter::new(Arc::clone(&db.storage));
+        adapter.execute_query("INSERT INTO plain VALUES (1, 'a')").unwrap();
+        adapter
+            .execute_query("INSERT INTO deleted_only VALUES (1, 'a')")
+            .unwrap();
+        let err = adapter
+            .execute_query("INSERT INTO watched VALUES (1, 'a')")
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains(TRIGGER_ROUTE_MARKER), "{err}");
+        assert_eq!(trigger_exec::sqlstate_for_message(&err), Some("0A000"));
+        let err = adapter
+            .execute_query("INSERT INTO watched SELECT id, note FROM plain")
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains(TRIGGER_ROUTE_MARKER), "{err}");
+        assert!(db.query("SELECT * FROM watched", &[]).unwrap().is_empty());
+
+        // Disabled, the trigger no longer stands in the way.
+        db.execute("ALTER TABLE watched DISABLE TRIGGER ALL").unwrap();
+        adapter.execute_query("INSERT INTO watched VALUES (1, 'a')").unwrap();
+        assert_eq!(db.query("SELECT * FROM watched", &[]).unwrap().len(), 1);
+    }
+
     /// A write route with no statement around it does not write past a trigger.
     #[test]
     fn a_route_without_a_statement_is_refused_for_a_table_with_a_trigger() {
@@ -1136,10 +1483,12 @@ mod tests {
             .collect()
     }
 
-    /// Triggers created before the upgrade behave exactly as before it, also
-    /// after a restart, are listed, and run their function once re-created.
+    /// Triggers created before the upgrade: one whose function can be
+    /// identified is converted and runs it; the others behave exactly as
+    /// before, also after a restart, are listed, and run their function once
+    /// re-created.
     #[test]
-    fn triggers_from_an_older_build_keep_their_behaviour_until_recreated() {
+    fn triggers_from_an_older_build_are_converted_or_keep_their_behaviour() {
         let dir = std::env::temp_dir().join(format!(
             "nano_trigger_legacy_{}",
             std::time::SystemTime::now()
@@ -1166,37 +1515,71 @@ mod tests {
                     ("old_t".to_string(), "old_before".to_string(), true),
                 ]
             );
+            // The older build compiled the rewrite once: replacing the function
+            // afterwards did not change the trigger, and no function gives the
+            // stored rewrite any more.
+            db.execute("CREATE OR REPLACE FUNCTION old_stamp() RETURNS TRIGGER AS $$ BEGIN NEW.note = 'function'; RETURN NEW; END $$ LANGUAGE plpgsql")
+                .unwrap();
         }
+        {
+            // Not identifiable: both triggers stay exactly as they were.
+            let db = EmbeddedDatabase::new(&dir).unwrap();
+            assert_eq!(db.legacy_triggers().len(), 2, "still listed after the restart");
+            db.execute("INSERT INTO old_t VALUES (1, 'x')").unwrap();
+            db.execute_params("INSERT INTO old_t VALUES (2, 'x')", &[]).unwrap();
+            assert_eq!(
+                notes(&db),
+                vec![Value::String("recipe".into()), Value::String("recipe".into())],
+                "the row rewrite still applies on both families"
+            );
+            assert!(
+                db.query("SELECT * FROM old_log", &[]).unwrap().is_empty(),
+                "the AFTER trigger did not fire before the upgrade and does not fire now"
+            );
+            // Two functions that give the stored rewrite: still not identified.
+            db.execute("CREATE OR REPLACE FUNCTION old_stamp() RETURNS TRIGGER AS $$ BEGIN NEW.note = 'recipe'; RETURN NEW; END $$ LANGUAGE plpgsql")
+                .unwrap();
+            db.execute("CREATE FUNCTION old_twin() RETURNS TRIGGER AS $$ BEGIN NEW.note = 'recipe'; RETURN NEW; END $$ LANGUAGE plpgsql")
+                .unwrap();
+        }
+        {
+            let db = EmbeddedDatabase::new(&dir).unwrap();
+            assert_eq!(db.legacy_triggers().len(), 2, "two candidate functions: not converted");
+            db.execute("DROP FUNCTION old_twin").unwrap();
+        }
+        // Exactly one function gives the stored rewrite: the trigger is
+        // converted, durably, and runs that function from now on.
         let db = EmbeddedDatabase::new(&dir).unwrap();
-        assert_eq!(db.legacy_triggers().len(), 2, "still listed after the restart");
-        db.execute("INSERT INTO old_t VALUES (1, 'x')").unwrap();
-        db.execute_params("INSERT INTO old_t VALUES (2, 'x')", &[]).unwrap();
         assert_eq!(
-            notes(&db),
-            vec![Value::String("recipe".into()), Value::String("recipe".into())],
-            "the row rewrite still applies on both families"
+            db.legacy_triggers(),
+            vec![("old_t".to_string(), "old_after".to_string(), false)]
         );
-        assert!(
-            db.query("SELECT * FROM old_log", &[]).unwrap().is_empty(),
-            "the AFTER trigger did not fire before the upgrade and does not fire now"
+        assert_eq!(
+            db.trigger_registry
+                .exec_info("old_t", "old_before")
+                .and_then(|info| info.function.clone()),
+            Some("old_stamp".to_string())
         );
-        // Replacing the function does not change a trigger that never recorded it.
-        db.execute("CREATE OR REPLACE FUNCTION old_stamp() RETURNS TRIGGER AS $$ BEGIN NEW.note = 'function'; RETURN NEW; END $$ LANGUAGE plpgsql")
-            .unwrap();
         db.execute("INSERT INTO old_t VALUES (3, 'x')").unwrap();
         assert_eq!(notes(&db).last(), Some(&Value::String("recipe".into())));
+        db.execute("CREATE OR REPLACE FUNCTION old_stamp() RETURNS TRIGGER AS $$ BEGIN NEW.note = 'function'; RETURN NEW; END $$ LANGUAGE plpgsql")
+            .unwrap();
+        db.execute("INSERT INTO old_t VALUES (4, 'x')").unwrap();
+        assert_eq!(notes(&db).last(), Some(&Value::String("function".into())));
+        let err = db.execute("DROP FUNCTION old_stamp").unwrap_err().to_string();
+        assert!(err.contains(TRIGGER_DEPENDS_MARKER), "{err}");
+        drop(db);
 
-        // Re-created, each one runs its function.
-        db.execute(
-            "CREATE OR REPLACE TRIGGER old_before BEFORE INSERT ON old_t FOR EACH ROW EXECUTE FUNCTION old_stamp()",
-        )
-        .unwrap();
+        let db = EmbeddedDatabase::new(&dir).unwrap();
+        assert!(db.trigger_registry.exec_info("old_t", "old_before").is_some());
+        assert!(!db.trigger_registry.has_any_row_mutation(), "the recipe is gone");
+        // The trigger that cannot be converted runs its function once re-created.
         db.execute(
             "CREATE OR REPLACE TRIGGER old_after AFTER INSERT ON old_t FOR EACH ROW EXECUTE FUNCTION old_audit()",
         )
         .unwrap();
         assert!(db.legacy_triggers().is_empty());
-        db.execute("INSERT INTO old_t VALUES (4, 'x')").unwrap();
+        db.execute("INSERT INTO old_t VALUES (5, 'x')").unwrap();
         assert_eq!(notes(&db).last(), Some(&Value::String("function".into())));
         assert_eq!(db.query("SELECT * FROM old_log", &[]).unwrap().len(), 1);
         drop(db);
@@ -1212,6 +1595,7 @@ mod tests {
             vec![TriggerEvent::Update(Some(vec!["a".to_string()])), TriggerEvent::Delete],
             TriggerFor::Row,
             None,
+            vec![],
             vec![],
         );
         assert!(fires(&definition, TriggerOp::Update, &["A".to_string()]));

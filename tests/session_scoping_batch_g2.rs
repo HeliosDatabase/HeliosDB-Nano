@@ -923,10 +923,9 @@ fn charged(db: &EmbeddedDatabase, tenant_id: TenantId) -> usize {
 /// -> `execute` -> `execute_in_transaction_inner`) really ARE tautological now —
 /// they reach the site exactly once — so they are deliberately not tested here.
 ///
-/// The nesting mechanism is `CALL` and not a TRIGGER because trigger BODIES are
-/// not executed by this engine at all: `Planner::create_trigger_to_plan` emits
-/// `let body = vec![]` (`src/sql/planner.rs`), so a trigger would have proved
-/// nothing. It is also load-bearing that a tenant context is active:
+/// The nesting mechanism is `CALL` (when this test was written trigger functions
+/// did not run; they do now, and a trigger would nest the same way). It is also
+/// load-bearing that a tenant context is active:
 /// `try_autocommit_fast_insert` bails when one is set, which is what guarantees
 /// the body's INSERT reaches the charge site rather than a fast path that skips
 /// it.

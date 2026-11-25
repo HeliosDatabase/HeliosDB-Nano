@@ -81,6 +81,9 @@ pub struct TriggerExecInfo {
     pub args: Vec<String>,
     /// The inline body of a MySQL or SQLite form trigger.
     pub inline: Option<InlineTriggerBody>,
+    /// The `WHEN` condition as it was written, for the catalogs and for dumps
+    /// (the condition that is evaluated is the parsed one in the definition).
+    pub when_source: Option<String>,
 }
 
 /// An inline trigger body, kept as written and as translated.

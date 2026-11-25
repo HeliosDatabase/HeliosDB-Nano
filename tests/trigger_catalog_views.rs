@@ -75,9 +75,10 @@ fn information_schema_triggers_has_one_row_per_trigger_and_event() {
         "SELECT action_condition FROM information_schema.triggers WHERE trigger_name = 'b_audit' AND \
          event_manipulation = 'INSERT'",
     );
-    assert!(
-        condition[0].contains("qty"),
-        "the WHEN condition is shown: {condition:?}"
+    assert_eq!(
+        condition,
+        vec!["NEW.qty > 0"],
+        "the WHEN condition is shown as it was written"
     );
     assert_eq!(
         rows(

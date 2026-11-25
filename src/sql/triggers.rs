@@ -522,6 +522,11 @@ impl TriggerRegistry {
         Ok(())
     }
 
+    /// Does any trigger of this database have a rewrite recipe? One atomic load.
+    pub fn has_any_row_mutation(&self) -> bool {
+        self.row_mutation_count.load(AtomicOrdering::Acquire) != 0
+    }
+
     /// Register a BEFORE-row NEW-mutation recipe for a trigger.
     pub fn register_row_mutation(&self, table_name: &str, trigger_name: &str, mutation: TriggerRowMutation) {
         if let Ok(mut guard) = self.row_mutations.write() {
@@ -2081,8 +2086,8 @@ mod tests {
     }
 
     // =======================================================================
-    // apply_before_row_mutations — the ONE trigger mechanism that has an
-    // observable effect today. Trigger BODIES are still never executed; these
+    // apply_before_row_mutations — the row rewrite a trigger of an older
+    // build keeps (a trigger with a recorded function runs it instead). These
     // tests pin the gating (`enabled`, `WHEN`) and the firing ORDER of the
     // `NEW.<col> = <expr>` / `RETURN NULL` rewrite, all of which the pre-4.20
     // implementation ignored outright.

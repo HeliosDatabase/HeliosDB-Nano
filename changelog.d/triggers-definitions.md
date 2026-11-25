@@ -18,9 +18,10 @@ What happens now:
 - Definition, function, arguments, `WHEN` condition, column list and enabled state survive a restart and
   follow `ALTER TABLE … RENAME` and `DROP TABLE`.
 
-Existing databases: a trigger created by an older build has no function recorded. It behaves exactly as
-before the upgrade (a `BEFORE INSERT` row rewrite keeps rewriting, any other trigger does not fire), and
-all such triggers are listed in one warning when the database is opened. Re-create each one with
-`CREATE OR REPLACE TRIGGER … EXECUTE FUNCTION …` to make it run its function.
+Existing databases: a trigger created by an older build has no function recorded. Unless its function
+can be identified when the database is opened (see the entry on converting older triggers), it behaves
+exactly as before the upgrade (a `BEFORE INSERT` row rewrite keeps rewriting, any other trigger does not
+fire), and all such triggers are listed in one warning when the database is opened. Re-create each one
+with `CREATE OR REPLACE TRIGGER … EXECUTE FUNCTION …` to make it run its function.
 
 Tests: `tests/trigger_ddl_lifecycle.rs`.

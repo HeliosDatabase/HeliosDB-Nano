@@ -1711,11 +1711,10 @@ pub struct EmbeddedDatabase {
     /// repopulates at open. (`StorageEngine::trigger_registry` is a separate,
     /// executor-invisible instance that only WAL replay writes to.)
     ///
-    /// Trigger BODIES are still never executed: `Planner::create_trigger_to_plan`
-    /// always produces an empty body, and the DML executor closures discard the
-    /// row context. The only mechanism with an observable effect is the
-    /// BEFORE-INSERT `NEW.<col> = <expr>` / `RETURN NULL` row rewrite applied by
-    /// `apply_before_insert_row_hook` — see `tests/trigger_row_mutation_tests.rs`.
+    /// A trigger runs the function recorded beside its definition
+    /// (`trigger_runtime`). A trigger of an older build that has no such record
+    /// keeps the BEFORE-INSERT `NEW.<col> = <expr>` / `RETURN NULL` row rewrite
+    /// applied by `apply_before_insert_row_hook`.
     pub trigger_registry: std::sync::Arc<sql::TriggerRegistry>,
     /// Function registry for stored functions and procedures
     pub function_registry: std::sync::Arc<sql::FunctionRegistry>,
@@ -8283,17 +8282,14 @@ impl EmbeddedDatabase {
     //
     // READ THIS BEFORE EXTENDING ANYTHING TRIGGER-SHAPED.
     //
-    // Trigger BODIES ARE STILL NOT EXECUTED. `Planner::create_trigger_to_plan`
-    // hardcodes an empty `body`, so `TriggerRegistry::execute_triggers`' loop
-    // over `trigger_def.body` never iterates. Nothing here changes that; wiring
-    // real body execution is blocked on user-defined functions being callable
-    // and on the non-reentrant `current_transaction` mutex story documented at
-    // the params-family catch-all.
+    // A trigger runs its function: which fire, when and on which transaction
+    // is `trigger_runtime`. The definition's `body` stays empty (the function
+    // is looked up by name when the trigger fires).
     //
-    // What DOES have an effect is the BEFORE-row rewrite recipe
-    // (`TriggerRowMutation`): a textual resolution of the trigger function's
-    // `NEW.<col> = <expr>` / `RETURN NULL` body, applied to the NEW tuple by
-    // `apply_before_insert_row_hook`.
+    // The BEFORE-row rewrite recipe (`TriggerRowMutation`), a textual
+    // resolution of a trigger function's `NEW.<col> = <expr>` / `RETURN NULL`
+    // body applied to the NEW tuple by `apply_before_insert_row_hook`, remains
+    // for triggers of an older build that recorded no function.
     //
     // These helpers exist because `CREATE TRIGGER` / `DROP TRIGGER` used to be
     // handled ONLY in `execute_in_transaction_inner`. Sent over the PostgreSQL
@@ -12535,7 +12531,7 @@ impl EmbeddedDatabase {
                     table_name,
                     sql::trigger_exec::TriggerOp::Delete,
                     &[],
-                    &schema,
+                    &schema_arc,
                     Some(txn),
                 )?;
 

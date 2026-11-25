@@ -110,7 +110,10 @@ fn action_statement(info: Option<&TriggerExecInfo>) -> Value {
     }
 }
 
-fn condition(definition: &TriggerDefinition) -> Value {
+fn condition(definition: &TriggerDefinition, info: Option<&TriggerExecInfo>) -> Value {
+    if let Some(written) = info.and_then(|i| i.when_source.as_ref()) {
+        return Value::String(written.clone());
+    }
     match &definition.when_condition {
         None => Value::Null,
         Some(expr) => {
@@ -175,7 +178,7 @@ pub fn information_schema_triggers_rows(catalog: &Catalog<'_>) -> Result<Vec<Tup
                 Value::String(schema.clone()),
                 Value::String(table.clone()),
                 Value::Int4(i32::try_from(order).unwrap_or(i32::MAX)),
-                condition(definition),
+                condition(definition, info.as_ref()),
                 action_statement(info.as_ref()),
                 Value::String(
                     if definition.for_each == TriggerFor::Row {
@@ -233,7 +236,7 @@ pub fn pg_trigger_rows(catalog: &Catalog<'_>) -> Result<Vec<Tuple>> {
             Value::Boolean(false),
             Value::Int2(i16::try_from(args.len()).unwrap_or(i16::MAX)),
             Value::String(args.join("\u{0}")),
-            condition(&definition),
+            condition(&definition, info.as_ref()),
             Value::String(split(&definition.table_name).1),
             function.map_or(Value::Null, Value::String),
         ]));

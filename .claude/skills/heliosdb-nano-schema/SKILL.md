@@ -221,12 +221,19 @@ Limits to know before proposing one:
 - A foreign-key action fires the child table's row triggers, not its statement triggers.
 - A table with a trigger does not use the single-row fast paths or the bulk `COPY` path;
   expect ordinary statement speed on such a table. Tables without a trigger are unaffected.
-- A dump does not carry triggers; it lists each one as not carried. Re-create them after a
-  restore.
-- A trigger created by a build before 5.0 has no function recorded. It keeps its old
-  behaviour exactly (a `BEFORE INSERT` row trigger made only of `NEW.col = …` assignments
-  still rewrites the row; any other trigger does not fire) and the server names it in a
-  warning at open. `CREATE OR REPLACE TRIGGER … EXECUTE FUNCTION …` makes it run.
+- A dump (SQL text and binary) carries the triggers, the functions they run and their
+  enabled state, and restores them after the rows: restored rows do not fire them. Listed as
+  not carried: a trigger whose function is declared with parameters or is not PL/pgSQL, and
+  a trigger from before 5.0 that was not converted (next point). A dump for PostgreSQL lists
+  inline MySQL/SQLite bodies instead of writing them. A binary dump of a database with
+  triggers is not readable by a build before 5.0 (it refuses the file).
+- A trigger created by a build before 5.0 has no function recorded. When the database is
+  opened, a `BEFORE INSERT` row trigger (that event only, no `WHEN`) whose stored row rewrite
+  is what exactly one function of the database does is converted: it runs that function from
+  then on. Every other such trigger keeps its old behaviour exactly (the row rewrite still
+  applies; a trigger without one does not fire). The server names both kinds in a warning at
+  open. `CREATE OR REPLACE TRIGGER … EXECUTE FUNCTION …` makes any of them run.
+- `CREATE TRIGGER "Name"` stores the name without its quotes (it used to keep them).
 
 ### Recipe 6: User-defined functions — scalar calls work, under the `$`-sigil rule
 
@@ -458,7 +465,7 @@ DROP TRIGGER IF EXISTS posts_audit ON posts;   -- `ON <table>` may be left out w
 - **FK violations inside a single transaction** were fixed in v3.22.1 — older versions could see phantom violations during cascading deletes.
 - **`PRAGMA foreign_keys = ON;` is a no-op-with-ack** — Nano enforces FKs by default; the PRAGMA exists only for sqlite3 source compatibility.
 - **HNSW indexes require explicit `dim`** in `WITH (...)`. Mismatched embedding dimensions will fail at insert time, not at index creation.
-- **Triggers run, with limits** — `INSTEAD OF`, constraint/deferrable triggers and `REFERENCING` are refused at `CREATE TRIGGER`; local variables in a trigger function need the `$name` form; a table with a trigger leaves the fast paths; a trigger created before 5.0 keeps its old behaviour until re-created. See Recipe 5.
+- **Triggers run, with limits** — `INSTEAD OF`, constraint/deferrable triggers and `REFERENCING` are refused at `CREATE TRIGGER`; local variables in a trigger function need the `$name` form; a table with a trigger leaves the fast paths; a trigger created before 5.0 is converted when its function can be identified and otherwise keeps its old behaviour until re-created. See Recipe 5.
 - **User-defined functions are SCALAR-only, and the `$` sigil is mandatory** — `SELECT f(x)` works in a `SELECT` list, a `WHERE` clause and through bound parameters, on the embedded API and both wires, and survives a restart. But `SELECT * FROM f()` fails as a missing table, `CALL f()` fails (`Procedure 'f' does not exist`), there is no `PERFORM`, no overloading, no non-`public` qualifier, and `pg_proc` / `information_schema.routines` stay empty. A body that writes `x` instead of `$1` fails with a column error. PL/pgSQL `IF`/loops/`:=` inside a FUNCTION body are refused with an explicit error. See Recipe 6.
 - **Procedures work in either language, but the `$` sigil is mandatory** — a *bare* parameter name fails with `Column 'n' not found in schema` in both `LANGUAGE sql` and `LANGUAGE plpgsql`, deliberately, so a variable can never shadow a column. (plpgsql binding is new; through 4.10.2 a plpgsql body substituted nothing at all.) An argument a body never mentions is silently discarded, and a `$`-token inside a string literal, comment or `$tag$…$tag$` block is data, not a placeholder. `CALL` now runs the body on every client path and reports 0 rows affected — through 4.11.0 it was a silent no-op (returning 1 row affected, and "succeeding" for a missing procedure) over the PG extended protocol and the REST layer. On the embedded API / REPL only, `CALL` inside an explicit `BEGIN` is refused with an error. See Recipe 6.
 - **`information_schema.routines`, `information_schema.parameters` and `pg_proc` never report a user-defined routine** — so no ORM or catalog client can discover one. `pg_proc` is registered everywhere and returns zero rows. `routines` and `parameters` return zero rows over the PostgreSQL and MySQL wires, but on the embedded API / REPL / Python binding they are *unknown relations* and raise an error — they are not registered in the phase-3 view registry.
