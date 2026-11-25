@@ -75,7 +75,7 @@ impl Drop for Propagating {
 }
 
 /// What a `CREATE TABLE` adds to the partition catalog.
-pub(crate) struct PartitionCreate {
+pub struct PartitionCreate {
     /// The statement's plan with the partition's inherited definitions and
     /// the implicit constraint.
     pub(crate) plan: LogicalPlan,
@@ -237,7 +237,7 @@ fn expr_mentions_default(expr: &LogicalExpr) -> bool {
 }
 
 /// At open: name the tables an operator has to look at. Reads only.
-pub(crate) fn warn_at_open(storage: &storage::StorageEngine) {
+pub fn warn_at_open(storage: &storage::StorageEngine) {
     if let Ok(tables) = catalog::schema_only_parents(storage) {
         if !tables.is_empty() {
             tracing::warn!(
@@ -443,9 +443,7 @@ impl EmbeddedDatabase {
         }
         let mut new_columns = columns.clone();
         let mut new_constraints = constraints.clone();
-        let mut partition_of = None;
-
-        if let Some(spec) = &spec {
+        let partition_of = if let Some(spec) = &spec {
             let parent = self.partition_planner_name(&spec.parent);
             let Some(table) = catalog::partitioned_table(&self.storage, &parent)? else {
                 return Err(partition::wrong_object(format!(
@@ -549,11 +547,12 @@ impl EmbeddedDatabase {
                 name: Some(BOUND_CONSTRAINT_NAME.to_string()),
                 expression: partition::bound_check_expr(name, &key_columns),
             });
-            partition_of = Some((parent, bound.to_sql()));
-        }
+            Some((parent, bound.to_sql()))
+        } else {
+            None
+        };
 
-        let mut key_record = None;
-        if let Some(clause) = by_clause {
+        let key_record = if let Some(clause) = by_clause {
             if clause.mysql_style {
                 return Err(partition::unsupported(
                     "a partition list inside CREATE TABLE (PARTITION p VALUES LESS THAN …, PARTITIONS n). Create the \
@@ -594,7 +593,11 @@ impl EmbeddedDatabase {
             }
             for column in &new_columns {
                 if column.unique && !column.primary_key {
-                    Self::partition_refuse_unique_without_key(&key_columns, &[column.name.clone()], "UNIQUE")?;
+                    Self::partition_refuse_unique_without_key(
+                        &key_columns,
+                        std::slice::from_ref(&column.name),
+                        "UNIQUE",
+                    )?;
                 }
             }
             for constraint in &new_constraints {
@@ -615,14 +618,16 @@ impl EmbeddedDatabase {
                 name: Some(PARENT_CONSTRAINT_NAME.to_string()),
                 expression: LogicalExpr::Literal(Value::Boolean(true)),
             });
-            key_record = Some(PartitionKeyRecord {
+            Some(PartitionKeyRecord {
                 key: PartitionKey {
                     strategy: clause.strategy,
                     columns: key_columns,
                 },
                 unrouted_rows: false,
-            });
-        }
+            })
+        } else {
+            None
+        };
 
         Ok(Some(PartitionCreate {
             plan: LogicalPlan::CreateTable {
@@ -802,7 +807,9 @@ impl EmbeddedDatabase {
         ddl.hold_until_published(scope);
         let mut written: Vec<&str> = vec![parent, child];
         written.extend(below.iter().map(|(name, _)| name.as_str()));
-        let guard = self.storage.main_catalog_write(&written, "ALTER TABLE … ATTACH PARTITION")?;
+        let guard = self
+            .storage
+            .main_catalog_write(&written, "ALTER TABLE … ATTACH PARTITION")?;
         ddl.hold_until_published(guard);
         catalog::stage_partition(parent, child, &bound.to_sql(), &mut ddl)?;
         meta.stage_table_constraints(child, &constraints, &mut ddl)?;

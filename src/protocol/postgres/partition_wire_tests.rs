@@ -23,7 +23,7 @@ fn test_handler(db: Arc<EmbeddedDatabase>) -> (PgConnectionHandler<DuplexStream>
 
 async fn drain(client: &mut DuplexStream) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; 65536];
     loop {
         match tokio::time::timeout(std::time::Duration::from_millis(50), client.read(&mut buf)).await {
             Ok(Ok(0)) => break,
@@ -209,7 +209,7 @@ fn simple_protocol_routes_reads_and_reports_23514() {
 
         // inside a transaction block
         let out = simple(&mut handler, &mut client, "BEGIN").await;
-        assert!(errors(&out).is_empty());
+        assert_eq!(errors(&out), Vec::<(String, String)>::new());
         simple(&mut handler, &mut client, "INSERT INTO m VALUES (2, 't'), (13, 't')").await;
         simple(&mut handler, &mut client, "ROLLBACK").await;
         let out = simple(&mut handler, &mut client, "SELECT count(*) FROM m").await;
@@ -253,7 +253,7 @@ fn extended_protocol_routes_and_checks_bound_parameters() {
             })
             .collect();
         assert_eq!(got, vec![14, 16]);
-        assert!(db.query("SELECT id FROM m_1", &[]).unwrap().is_empty());
+        assert_eq!(db.query("SELECT id FROM m_1", &[]).unwrap().len(), 0);
 
         // a select through the parent with the key bound at execution
         handler

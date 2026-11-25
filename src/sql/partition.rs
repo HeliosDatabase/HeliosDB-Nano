@@ -618,16 +618,18 @@ fn xxh64_merge(hash: u64, lane: u64) -> u64 {
 /// XXH64 (the 64-bit xxHash) of `bytes` with `seed`, written out here so that
 /// the function cannot change with a dependency.
 pub fn xxh64(bytes: &[u8], seed: u64) -> u64 {
-    let mut stripes = bytes.chunks_exact(32);
-    let mut hash = if bytes.len() >= 32 {
+    let (stripes, tail) = bytes.as_chunks::<32>();
+    let mut hash = if stripes.is_empty() {
+        seed.wrapping_add(XXH_PRIME_5)
+    } else {
         let mut lanes = [
             seed.wrapping_add(XXH_PRIME_1).wrapping_add(XXH_PRIME_2),
             seed.wrapping_add(XXH_PRIME_2),
             seed,
             seed.wrapping_sub(XXH_PRIME_1),
         ];
-        for stripe in stripes.by_ref() {
-            for (lane, word) in lanes.iter_mut().zip(stripe.chunks_exact(8)) {
+        for stripe in stripes {
+            for (lane, word) in lanes.iter_mut().zip(stripe.as_chunks::<8>().0) {
                 *lane = xxh64_round(*lane, little_endian(word));
             }
         }
@@ -641,25 +643,23 @@ pub fn xxh64(bytes: &[u8], seed: u64) -> u64 {
             hash = xxh64_merge(hash, lane);
         }
         hash
-    } else {
-        seed.wrapping_add(XXH_PRIME_5)
     };
     hash = hash.wrapping_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-    let mut words = stripes.remainder().chunks_exact(8);
-    for word in words.by_ref() {
+    let (words, tail) = tail.as_chunks::<8>();
+    for word in words {
         hash = (hash ^ xxh64_round(0, little_endian(word)))
             .rotate_left(27)
             .wrapping_mul(XXH_PRIME_1)
             .wrapping_add(XXH_PRIME_4);
     }
-    let mut halves = words.remainder().chunks_exact(4);
-    for half in halves.by_ref() {
+    let (halves, tail) = tail.as_chunks::<4>();
+    for half in halves {
         hash = (hash ^ little_endian(half).wrapping_mul(XXH_PRIME_1))
             .rotate_left(23)
             .wrapping_mul(XXH_PRIME_2)
             .wrapping_add(XXH_PRIME_3);
     }
-    for byte in halves.remainder() {
+    for byte in tail {
         hash = (hash ^ u64::from(*byte).wrapping_mul(XXH_PRIME_5))
             .rotate_left(11)
             .wrapping_mul(XXH_PRIME_1);
@@ -2028,7 +2028,13 @@ pub fn rewrite_from_only(sql: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
 mod tests {
     use super::*;
 

@@ -125,6 +125,8 @@ pub fn forget(engine: &StorageEngine) {
     caches().write().remove(&engine.instance_id());
 }
 
+/// `None`: nothing cached; `Some(None)`: cached as "not one".
+#[allow(clippy::option_option)]
 fn cached<T: Clone>(
     engine: &StorageEngine,
     name: &str,
