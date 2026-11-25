@@ -1,11 +1,16 @@
 //! Reads through a partitioned table: the plan of a scan of the table (one
-//! scan per partition that holds rows, appended), and the pass that removes
-//! the partitions a predicate on the partition key excludes.
+//! scan per partition that holds rows, appended), and the pass that brings
+//! that plan up to date and removes the partitions a predicate on the
+//! partition key excludes.
 //!
 //! The planner replaces a reference to a partitioned table by
-//! [`parent_scan`]. [`prune_plan`] runs when a plan is executed, with the
-//! statement's parameters bound, so `WHERE k = $1` prunes like `WHERE k = 5`;
-//! `EXPLAIN` shows the plan after it.
+//! [`parent_scan`]. Every scan in it carries an alias that names the
+//! partitioned table, so the plan says which table it reads however long it
+//! is kept (a prepared statement, a materialized view). [`prune_plan`] runs
+//! when a plan is executed, with the statement's parameters bound: it reads
+//! the table's partitions as they are then (a partition added since the plan
+//! was made is scanned, one that is gone is not), and `WHERE k = $1` prunes
+//! like `WHERE k = 5`. `EXPLAIN` shows the plan after it.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -13,9 +18,9 @@ use std::sync::Arc;
 
 use super::logical_plan::{AsOfClause, LogicalExpr, LogicalPlan};
 use super::partition::{prune, PartitionBound, RelationNames};
-use crate::storage::partition_catalog as catalog;
+use crate::storage::partition_catalog::{self as catalog, PartitionedTable};
 use crate::storage::StorageEngine;
-use crate::{Result, Value};
+use crate::{Result, Schema, Value};
 
 thread_local! {
     static LAST_PRUNING: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -34,6 +39,48 @@ pub fn reset_last_pruning() {
     LAST_PRUNING.with(|c| c.set(None));
 }
 
+/// Prefix of the alias every scan of a partitioned table's scan carries; the
+/// table's catalog key follows it.
+const PARTITIONS_OF: &str = "__heliosdb_partitions_of:";
+
+/// `UNION ALL` of `plans` in order, as a balanced tree: a table with a
+/// thousand partitions is ten levels deep, not a thousand.
+fn append(mut plans: Vec<LogicalPlan>) -> Option<LogicalPlan> {
+    match plans.len() {
+        0 => None,
+        1 => plans.pop(),
+        n => {
+            let right = plans.split_off(n / 2);
+            Some(LogicalPlan::Union {
+                left: Box::new(append(plans)?),
+                right: Box::new(append(right)?),
+                all: true,
+            })
+        }
+    }
+}
+
+/// The tables that hold the rows of `table`, in order: its own storage while
+/// it still holds rows, then the partitions at every level that hold rows.
+/// Never empty: a table without partitions answers with its own (empty)
+/// storage, which gives the columns.
+fn row_holders(storage: &StorageEngine, table: &PartitionedTable) -> Result<Vec<String>> {
+    let mut sources: Vec<String> = Vec::new();
+    if table.unrouted_rows {
+        sources.push(table.name.clone());
+    }
+    sources.extend(catalog::leaves(storage, &table.name)?);
+    if storage.is_branch_active() {
+        // A partition added on main after the branch forked is not a table there.
+        let meta = storage.catalog();
+        sources.retain(|s| meta.table_exists(s).unwrap_or(false));
+    }
+    if sources.is_empty() {
+        sources.push(table.name.clone());
+    }
+    Ok(sources)
+}
+
 /// The plan that reads partitioned table `table_name`: an append (UNION ALL)
 /// of one scan per table that holds its rows. `None` when `table_name` is not
 /// a partitioned table.
@@ -45,39 +92,19 @@ pub(crate) fn parent_scan(
     let Some(table) = catalog::partitioned_table(storage, table_name)? else {
         return Ok(None);
     };
-    let mut sources: Vec<String> = Vec::new();
-    if table.unrouted_rows {
-        sources.push(table.name.clone());
-    }
-    sources.extend(catalog::leaves(storage, table_name)?);
     let meta = storage.catalog();
-    if storage.is_branch_active() {
-        // A partition added on main after the branch forked is not a table there.
-        sources.retain(|s| meta.table_exists(s).unwrap_or(false));
-    }
-    if sources.is_empty() {
-        // No partition yet: the table's own (empty) storage gives the columns.
-        sources.push(table.name.clone());
-    }
-    let mut plan: Option<LogicalPlan> = None;
-    for source in sources {
-        let scan = LogicalPlan::Scan {
+    let alias = format!("{PARTITIONS_OF}{}", table.name);
+    let mut scans = Vec::new();
+    for source in row_holders(storage, &table)? {
+        scans.push(LogicalPlan::Scan {
             schema: Arc::new(meta.get_table_schema(&source)?),
             table_name: source,
-            alias: None,
+            alias: Some(alias.clone()),
             projection: None,
             as_of: as_of.clone(),
-        };
-        plan = Some(match plan {
-            None => scan,
-            Some(left) => LogicalPlan::Union {
-                left: Box::new(left),
-                right: Box::new(scan),
-                all: true,
-            },
         });
     }
-    Ok(plan)
+    Ok(append(scans))
 }
 
 /// `TRUNCATE ONLY t`: refused for a partitioned table, whose rows are all in
@@ -153,12 +180,29 @@ fn append_leaves<'p>(plan: &'p LogicalPlan, out: &mut Vec<Leaf<'p>>) -> bool {
     }
 }
 
-/// The partitioned table at the top of the hierarchy `table` belongs to, and
-/// the `(partition, partitioned table)` links from `table` up to it.
-fn chain_to_root(storage: &StorageEngine, table: &str) -> Result<Option<(String, Vec<(String, String)>)>> {
+/// The partitioned table whose scan these leaves are: every one of them
+/// carries its mark.
+fn marked_root<'p>(leaves: &[Leaf<'p>]) -> Option<&'p str> {
+    let mut root: Option<&'p str> = None;
+    for leaf in leaves {
+        let named = leaf.alias?.strip_prefix(PARTITIONS_OF)?;
+        match root {
+            None => root = Some(named),
+            Some(r) if r == named => {}
+            Some(_) => return None,
+        }
+    }
+    root
+}
+
+/// The `(partition, partitioned table)` links from `table` up to `root`.
+fn links_to_root(storage: &StorageEngine, table: &str, root: &str) -> Result<Vec<(String, String)>> {
     let mut links = Vec::new();
     let mut current = table.to_string();
     for _ in 0..64 {
+        if current == root {
+            break;
+        }
         match catalog::parent_of(storage, &current)? {
             Some(parent) => {
                 links.push((current, parent.clone()));
@@ -167,63 +211,139 @@ fn chain_to_root(storage: &StorageEngine, table: &str) -> Result<Option<(String,
             None => break,
         }
     }
-    if links.is_empty() && catalog::partitioned_table(storage, table)?.is_none() {
-        return Ok(None);
-    }
-    Ok(Some((current, links)))
+    Ok(links)
 }
 
-/// Remove from an append of partition scans the partitions its predicates
-/// exclude. `None`: `plan` is not such an append, or nothing can be removed.
-fn prune_append<'p>(
-    plan: &'p LogicalPlan,
+/// `template`, a leaf of the scan of a partitioned table, as the same leaf
+/// over `source`, another table that holds rows of that table (the tables
+/// have the same columns in the same order).
+fn leaf_over(template: &LogicalPlan, source: &str) -> Option<LogicalPlan> {
+    fn schema_over(schema: &Arc<Schema>, from: &str, source: &str) -> Arc<Schema> {
+        let mut schema = (**schema).clone();
+        for column in schema.columns.iter_mut() {
+            if column.source_table_name.as_deref() == Some(from) {
+                column.source_table_name = Some(source.to_string());
+            }
+            if column.source_table.as_deref() == Some(from) {
+                column.source_table = Some(source.to_string());
+            }
+        }
+        Arc::new(schema)
+    }
+    match template {
+        LogicalPlan::Scan {
+            table_name,
+            alias,
+            schema,
+            projection,
+            as_of,
+        } => Some(LogicalPlan::Scan {
+            schema: schema_over(schema, table_name, source),
+            table_name: source.to_string(),
+            alias: alias.clone(),
+            projection: projection.clone(),
+            as_of: as_of.clone(),
+        }),
+        LogicalPlan::FilteredScan {
+            table_name,
+            alias,
+            schema,
+            projection,
+            predicate,
+            as_of,
+        } => Some(LogicalPlan::FilteredScan {
+            schema: schema_over(schema, table_name, source),
+            table_name: source.to_string(),
+            alias: alias.clone(),
+            projection: projection.clone(),
+            predicate: predicate.clone(),
+            as_of: as_of.clone(),
+        }),
+        LogicalPlan::Filter { input, predicate } => Some(LogicalPlan::Filter {
+            input: Box::new(leaf_over(input, source)?),
+            predicate: predicate.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// `plan`, a leaf of the scan of a partitioned table, without its mark: the
+/// form in which it is executed.
+fn unmarked(plan: LogicalPlan) -> LogicalPlan {
+    match plan {
+        LogicalPlan::Scan {
+            table_name,
+            schema,
+            projection,
+            as_of,
+            ..
+        } => LogicalPlan::Scan {
+            table_name,
+            alias: None,
+            schema,
+            projection,
+            as_of,
+        },
+        LogicalPlan::FilteredScan {
+            table_name,
+            schema,
+            projection,
+            predicate,
+            as_of,
+            ..
+        } => LogicalPlan::FilteredScan {
+            table_name,
+            alias: None,
+            schema,
+            projection,
+            predicate,
+            as_of,
+        },
+        LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
+            input: Box::new(unmarked(*input)),
+            predicate,
+        },
+        other => other,
+    }
+}
+
+/// The scan of partitioned table `root` that `leaves` were planned as, as it
+/// is executed: one leaf per table that holds its rows now, without the
+/// partitions the predicates exclude, and without the marks (so the result is
+/// not brought up to date a second time). `None`: `root` is no longer a
+/// partitioned table and the plan stays as it is.
+fn current_scan<'p>(
+    leaves: &[Leaf<'p>],
+    root: &str,
     above: &Above<'p>,
     storage: &StorageEngine,
     params: &[Value],
 ) -> Result<Option<LogicalPlan>> {
-    let mut leaves = Vec::new();
-    if !append_leaves(plan, &mut leaves) || leaves.is_empty() {
-        return Ok(None);
-    }
-    // Every leaf must belong to one partitioned table: only then do the
-    // predicates above the append name its columns.
-    let mut root: Option<String> = None;
-    let mut chains = Vec::with_capacity(leaves.len());
-    for leaf in &leaves {
-        let Some((leaf_root, links)) = chain_to_root(storage, leaf.table)? else {
-            return Ok(None);
-        };
-        match &root {
-            None => root = Some(leaf_root),
-            Some(r) if *r == leaf_root => {}
-            Some(_) => return Ok(None),
-        }
-        chains.push(links);
-    }
-    let Some(root) = root else {
+    let Some(table) = catalog::partitioned_table(storage, root)? else {
+        // No longer a partitioned table: the plan reads what it names.
         return Ok(None);
     };
-    if leaves.len() == 1 && chains.first().is_some_and(Vec::is_empty) {
-        // A scan of the table's own storage alone.
+    let Some(template) = leaves.first() else {
         return Ok(None);
-    }
+    };
+    let sources = row_holders(storage, &table)?;
+    let planned: HashMap<&str, &Leaf<'p>> = leaves.iter().map(|leaf| (leaf.table, leaf)).collect();
 
     let mut verdicts: HashMap<(String, usize), Vec<bool>> = HashMap::new();
-    let mut keep = Vec::with_capacity(leaves.len());
-    for (index, (leaf, links)) in leaves.iter().zip(chains.iter()).enumerate() {
+    let mut keep = Vec::with_capacity(sources.len());
+    for (index, source) in sources.iter().enumerate() {
+        // The leaf the plan has for this table, else the first one stands in.
+        let leaf = planned.get(source.as_str()).copied().unwrap_or(template);
         let mut predicates = above.predicates.clone();
         predicates.extend(leaf.predicates.iter().copied());
         let mut kept = true;
         if !predicates.is_empty() {
             let mut names = above.names.clone();
-            names.push(root.clone());
-            names.push(leaf.table.to_string());
-            if let Some(alias) = leaf.alias {
-                names.push(alias.clone());
-            }
+            names.push(table.name.clone());
+            names.push(source.clone());
             let names = RelationNames::new(names);
-            for (child, parent) in links {
-                let Some(table) = catalog::partitioned_table(storage, parent)? else {
+            for (child, parent) in links_to_root(storage, source, &table.name)? {
+                let Some(level) = catalog::partitioned_table(storage, &parent)? else {
                     continue;
                 };
                 // Leaves with predicates of their own are judged one by one.
@@ -234,13 +354,13 @@ fn prune_append<'p>(
                 let verdict = match verdicts.get(&cache_key) {
                     Some(v) => v.clone(),
                     None => {
-                        let bounds: Vec<&PartitionBound> = table.partitions.iter().map(|p| &p.bound).collect();
-                        let v = prune(&table.key, &table.key_types, &bounds, &predicates, &names, params);
+                        let bounds: Vec<&PartitionBound> = level.partitions.iter().map(|p| &p.bound).collect();
+                        let v = prune(&level.key, &level.key_types, &bounds, &predicates, &names, params);
                         verdicts.insert(cache_key, v.clone());
                         v
                     }
                 };
-                let position = table.partitions.iter().position(|p| p.name == *child);
+                let position = level.partitions.iter().position(|p| p.name == child);
                 if position.and_then(|i| verdict.get(i)).copied() == Some(false) {
                     kept = false;
                     break;
@@ -250,36 +370,29 @@ fn prune_append<'p>(
         keep.push(kept);
     }
     let scanned = keep.iter().filter(|k| **k).count();
-    LAST_PRUNING.with(|c| c.set(Some((leaves.len(), scanned))));
-    if scanned == leaves.len() {
-        return Ok(None);
-    }
-    let mut rebuilt: Option<LogicalPlan> = None;
-    for (leaf, kept) in leaves.iter().zip(keep.iter()) {
+    LAST_PRUNING.with(|c| c.set(Some((sources.len(), scanned))));
+    let mut plans = Vec::with_capacity(scanned);
+    for (source, kept) in sources.iter().zip(keep.iter()) {
         if !kept {
             continue;
         }
-        rebuilt = Some(match rebuilt {
-            None => leaf.plan.clone(),
-            Some(left) => LogicalPlan::Union {
-                left: Box::new(left),
-                right: Box::new(leaf.plan.clone()),
-                all: true,
-            },
-        });
+        let plan = match planned.get(source.as_str()) {
+            Some(leaf) => leaf.plan.clone(),
+            None => leaf_over(template.plan, source).ok_or_else(|| {
+                crate::Error::internal("the scan of a partitioned table has a leaf that is not a scan")
+            })?,
+        };
+        plans.push(unmarked(plan));
     }
-    Ok(Some(match rebuilt {
+    Ok(Some(match append(plans) {
         Some(plan) => plan,
         // Every partition is excluded: no row, with the table's columns.
-        None => match leaves.first() {
-            Some(first) => LogicalPlan::Limit {
-                input: Box::new(first.plan.clone()),
-                limit: 0,
-                offset: 0,
-                limit_param: None,
-                offset_param: None,
-            },
-            None => return Ok(None),
+        None => LogicalPlan::Limit {
+            input: Box::new(unmarked(template.plan.clone())),
+            limit: 0,
+            offset: 0,
+            limit_param: None,
+            offset_param: None,
         },
     }))
 }
@@ -295,18 +408,25 @@ fn passes_columns_through(exprs: &[LogicalExpr], aliases: &[String]) -> bool {
         })
 }
 
-fn has_append(plan: &LogicalPlan) -> bool {
+/// Does `plan` scan a partitioned table anywhere?
+fn has_partition_scan(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::Union { .. } => true,
+        LogicalPlan::Scan { alias, .. } | LogicalPlan::FilteredScan { alias, .. } => {
+            alias.as_deref().is_some_and(|a| a.starts_with(PARTITIONS_OF))
+        }
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Explain { input, .. } => has_append(input),
+        | LogicalPlan::Explain { input, .. } => has_partition_scan(input),
         LogicalPlan::Join { left, right, .. }
+        | LogicalPlan::Union { left, right, .. }
         | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => has_append(left) || has_append(right),
+        | LogicalPlan::Except { left, right, .. } => has_partition_scan(left) || has_partition_scan(right),
+        LogicalPlan::With { ctes, query, .. } => {
+            has_partition_scan(query) || ctes.iter().any(|(_, cte, _)| has_partition_scan(cte))
+        }
         _ => false,
     }
 }
@@ -318,6 +438,17 @@ fn rewrite<'p>(
     params: &[Value],
 ) -> Result<Option<LogicalPlan>> {
     let fresh: Above<'p> = Above::default();
+    // The scan of a partitioned table: one scan, or an append of scans.
+    let mut leaves = Vec::new();
+    if append_leaves(plan, &mut leaves) {
+        if let Some(root) = marked_root(&leaves) {
+            return current_scan(&leaves, root, above, storage, params);
+        }
+        if !matches!(plan, LogicalPlan::Union { .. }) {
+            // A scan of an ordinary table.
+            return Ok(None);
+        }
+    }
     Ok(match plan {
         LogicalPlan::Filter { input, predicate } => {
             let mut next = above.clone();
@@ -354,15 +485,6 @@ fn rewrite<'p>(
             })
         }
         LogicalPlan::Union { left, right, all } => {
-            if *all {
-                if let Some(pruned) = prune_append(plan, above, storage, params)? {
-                    return Ok(Some(pruned));
-                }
-                let mut probe = Vec::new();
-                if append_leaves(plan, &mut probe) {
-                    return Ok(None);
-                }
-            }
             let l = rewrite(left, &fresh, storage, params)?;
             let r = rewrite(right, &fresh, storage, params)?;
             if l.is_none() && r.is_none() {
@@ -453,6 +575,29 @@ fn rewrite<'p>(
             limit_param: *limit_param,
             offset_param: *offset_param,
         }),
+        LogicalPlan::With { ctes, query, recursive } => {
+            let main = rewrite(query, &fresh, storage, params)?;
+            let mut changed = main.is_some();
+            let mut new_ctes = Vec::with_capacity(ctes.len());
+            for (name, cte, columns) in ctes {
+                let new = rewrite(cte, &fresh, storage, params)?;
+                changed |= new.is_some();
+                new_ctes.push((
+                    name.clone(),
+                    Box::new(new.unwrap_or_else(|| (**cte).clone())),
+                    columns.clone(),
+                ));
+            }
+            if changed {
+                Some(LogicalPlan::With {
+                    ctes: new_ctes,
+                    query: Box::new(main.unwrap_or_else(|| (**query).clone())),
+                    recursive: *recursive,
+                })
+            } else {
+                None
+            }
+        }
         LogicalPlan::Explain { input, options } => {
             rewrite(input, &fresh, storage, params)?.map(|new| LogicalPlan::Explain {
                 input: Box::new(new),
@@ -463,12 +608,46 @@ fn rewrite<'p>(
     })
 }
 
-/// `plan` without the partitions its predicates on the partition key exclude,
+/// For the executor, when it is about to run `plan`: if `plan` is the scan of
+/// a partitioned table as the planner wrote it, that scan over the partitions
+/// the table has now. This is what keeps a plan that was stored (a
+/// materialized view's, a prepared statement's) right after a partition is
+/// added or dropped, on every way into the executor. `None` for any other
+/// plan, and for a scan [`prune_plan`] already went over.
+pub(crate) fn current_partition_scan(
+    plan: &LogicalPlan,
+    storage: &StorageEngine,
+    params: &[Value],
+) -> Result<Option<LogicalPlan>> {
+    fn first_leaf_is_marked(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::Scan { alias, .. } | LogicalPlan::FilteredScan { alias, .. } => {
+                alias.as_deref().is_some_and(|a| a.starts_with(PARTITIONS_OF))
+            }
+            LogicalPlan::Union { left, all: true, .. } => first_leaf_is_marked(left),
+            _ => false,
+        }
+    }
+    if !first_leaf_is_marked(plan) {
+        return Ok(None);
+    }
+    let mut leaves = Vec::new();
+    if !append_leaves(plan, &mut leaves) {
+        return Ok(None);
+    }
+    match marked_root(&leaves) {
+        Some(root) => current_scan(&leaves, root, &Above::default(), storage, params),
+        None => Ok(None),
+    }
+}
+
+/// `plan` with every scan of a partitioned table over the partitions the
+/// table has now, without those its predicates on the partition key exclude,
 /// with `params` bound. `None` when the plan stays as it is (always, for a
-/// plan that appends nothing). An error while reading the partition catalog
-/// leaves the plan unpruned.
+/// plan that scans no partitioned table). An error while reading the
+/// partition catalog leaves the plan as it is.
 pub(crate) fn prune_plan(plan: &LogicalPlan, storage: &StorageEngine, params: &[Value]) -> Option<LogicalPlan> {
-    if !has_append(plan) {
+    if !has_partition_scan(plan) {
         return None;
     }
     rewrite(plan, &Above::default(), storage, params).ok().flatten()

@@ -79,10 +79,17 @@ impl SelectionPushdownRule {
             // aggregate call, and a DISTINCT / DISTINCT ON projection, are
             // left alone as well. The filter then runs above the projection,
             // on its output.
+            // A subquery in the predicate of a derived table (a partitioned
+            // table is read as one) stays above it too: a correlated
+            // reference inside it (`EXISTS (… WHERE s.id = q.id)`) names the
+            // alias, which the qualifier strip above does not reach and which
+            // names nothing below; the subquery would then find no outer row
+            // and answer false for every row.
             if distinct
                 || distinct_on.is_some()
                 || exprs.iter().any(Self::contains_window_call)
                 || Self::predicate_names_aggregate_alias(&filter_pred, &exprs, &aliases)
+                || (source_alias.is_some() && Self::contains_subquery(&filter_pred))
             {
                 return Ok(None);
             }
@@ -141,6 +148,15 @@ impl SelectionPushdownRule {
             LogicalExpr::Column { table, name }
         });
         hit
+    }
+
+    /// Is there a subquery (`EXISTS`, `IN (SELECT …)`, a scalar subquery)
+    /// anywhere inside `expr`?
+    fn contains_subquery(expr: &LogicalExpr) -> bool {
+        match expr {
+            LogicalExpr::Exists { .. } | LogicalExpr::InSubquery { .. } | LogicalExpr::ScalarSubquery { .. } => true,
+            other => Self::walk_children_any(other, Self::contains_subquery),
+        }
     }
 
     /// Is there a window call anywhere inside `expr`?

@@ -3794,6 +3794,13 @@ impl<'a> Executor<'a> {
                 storage.refuse_main_catalog_write_on_branch(statement)?;
             }
         }
+        // The scan of a partitioned table, over the partitions it has now.
+        if let Some(storage) = self.storage {
+            if let Some(current) = crate::sql::partition_plan::current_partition_scan(plan, storage, &self.parameters)?
+            {
+                return self.plan_to_operator(&current);
+            }
+        }
         let operator = self.plan_to_operator_inner(plan)?;
         match plan {
             LogicalPlan::Project {
