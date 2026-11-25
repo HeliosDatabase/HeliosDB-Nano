@@ -32,7 +32,8 @@ use crate::sql::logical_plan::{TriggerEvent, TriggerFor, TriggerTiming, TriggerT
 use crate::sql::procedural::ProceduralBlock;
 use crate::sql::trigger_exec::{
     self, InlineTriggerBody, NestingGuard, TriggerCall, TriggerExecInfo, TriggerOp, TriggerReturn,
-    INLINE_TRIGGER_FUNCTION, RECORD_NOT_ASSIGNED_MARKER, TRIGGER_ROUTE_MARKER, TRIGGER_UNSUPPORTED_MARKER,
+    INLINE_TRIGGER_FUNCTION, RECORD_NOT_ASSIGNED_MARKER, TRIGGER_FUNCTION_MISSING_MARKER, TRIGGER_ROUTE_MARKER,
+    TRIGGER_UNSUPPORTED_MARKER,
 };
 use crate::sql::trigger_syntax::{decode_drop_function, plain_or_quoted, TriggerTarget, ANY_TABLE};
 use crate::sql::triggers::{FiringTrigger, TableTriggers, TriggerDefinition, TriggerRowContext};
@@ -620,7 +621,7 @@ impl EmbeddedDatabase {
         let Some(function) = self.function_registry.get_function(name) else {
             self.function_registry.function_exists_checked(name)?;
             return Err(Error::query_execution(format!(
-                "function {name}() does not exist (trigger \"{trigger}\" runs it)"
+                "function {name}{TRIGGER_FUNCTION_MISSING_MARKER} (trigger \"{trigger}\" runs it)"
             )));
         };
         Self::require_trigger_language(&function.language, name)?;
@@ -712,7 +713,9 @@ impl EmbeddedDatabase {
         } else {
             let function = target.function.to_lowercase();
             if !self.function_registry.function_exists_checked(&function)? {
-                return Err(Error::query_execution(format!("function {function}() does not exist")));
+                return Err(Error::query_execution(format!(
+                    "function {function}{TRIGGER_FUNCTION_MISSING_MARKER}"
+                )));
             }
             if let Some(stored) = self.function_registry.get_function(&function) {
                 Self::require_trigger_language(&stored.language, &function)?;

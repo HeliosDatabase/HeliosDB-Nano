@@ -54,6 +54,10 @@ const MAX_TRIGGER_STACK_BYTES: usize = 5 * 1024 * 1024 / 8;
 /// Marks the nesting-limit error (SQLSTATE 54001).
 pub const TRIGGER_NESTING_MARKER: &str = "trigger nesting is too deep";
 
+/// Marks a trigger whose function does not exist (SQLSTATE 42883): at
+/// `CREATE TRIGGER`, or when it fires after the function was dropped.
+pub const TRIGGER_FUNCTION_MISSING_MARKER: &str = "() does not exist";
+
 /// Marks a trigger form this build refuses (SQLSTATE 0A000).
 pub const TRIGGER_UNSUPPORTED_MARKER: &str = "trigger form is not supported";
 
@@ -707,6 +711,9 @@ pub fn sqlstate_for_message(message: &str) -> Option<&'static str> {
     }
     if message.contains(TRIGGER_NESTING_MARKER) {
         return Some("54001");
+    }
+    if message.contains(TRIGGER_FUNCTION_MISSING_MARKER) {
+        return Some("42883");
     }
     if message.contains(TRIGGER_UNSUPPORTED_MARKER) || message.contains(TRIGGER_ROUTE_MARKER) {
         return Some("0A000");
