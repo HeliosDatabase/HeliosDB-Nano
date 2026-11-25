@@ -90,21 +90,36 @@ impl EmbeddedDatabase {
                 committed,
                 in_transaction,
             }
-        } else if let Some(txn) = st.txn.filter(|txn| txn.has_staged_changes(parent)) {
-            // The transaction has changed the referenced table: its key index
-            // holds the transaction's rows with the committed ones, so both
-            // views are read from the rows.
-            let schema = self.storage.catalog().get_table_schema(parent)?;
-            let committed_parents = self.storage.scan_table(parent)?;
-            let shape = self.storage.row_shape(parent, schema.columns.len())?;
-            let seen = txn.merge_with_write_set_shaped(parent, committed_parents.clone(), &shape)?;
-            ParentKeys::Sets {
-                committed: key_set(&schema, &fk.references_columns, &committed_parents),
-                in_transaction: key_set(&schema, &fk.references_columns, &seen),
-                schema,
-            }
         } else {
-            ParentKeys::Probe
+            let staged_parent = st.txn.filter(|txn| txn.has_staged_changes(parent));
+            let has_key_index = match fk.references_columns.as_slice() {
+                [column] => self.storage.art_indexes().find_column_index(parent, column).is_some(),
+                _ => false,
+            };
+            if has_key_index && staged_parent.is_none() {
+                ParentKeys::Probe
+            } else {
+                // The transaction has changed the referenced table (its key index
+                // then holds the transaction's rows with the committed ones), or
+                // no index answers for the key: both views are read from the rows,
+                // once.
+                let schema = self.storage.catalog().get_table_schema(parent)?;
+                let committed_parents = self.storage.scan_table(parent)?;
+                let committed = key_set(&schema, &fk.references_columns, &committed_parents);
+                let in_transaction = match staged_parent {
+                    Some(txn) => {
+                        let shape = self.storage.row_shape(parent, schema.columns.len())?;
+                        let seen = txn.merge_with_write_set_shaped(parent, committed_parents, &shape)?;
+                        key_set(&schema, &fk.references_columns, &seen)
+                    }
+                    None => committed.clone(),
+                };
+                ParentKeys::Sets {
+                    schema,
+                    committed,
+                    in_transaction,
+                }
+            }
         };
 
         let rows = committed_rows
