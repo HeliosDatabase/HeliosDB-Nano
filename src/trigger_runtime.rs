@@ -54,7 +54,7 @@ struct GateInner {
 }
 
 /// A table's triggers for one statement.
-pub(crate) struct TriggerGate {
+pub struct TriggerGate {
     inner: Arc<GateInner>,
     /// A BEFORE ROW trigger fires for this statement.
     pub(crate) before_row: bool,
@@ -154,7 +154,7 @@ fn route_error(table: &str, why: &str) -> Error {
 /// Refuse a write of a route that holds only the storage engine (no database
 /// handle, so no trigger machinery) into a table that has an enabled trigger
 /// for `op`: the catalog's records decide. Such a route never fires a trigger.
-pub(crate) fn refuse_storage_route_past_triggers(
+pub fn refuse_storage_route_past_triggers(
     storage: &storage::StorageEngine,
     table: &str,
     op: TriggerOp,
@@ -792,6 +792,7 @@ impl EmbeddedDatabase {
 
     /// The table `DROP TRIGGER name` (no `ON`) means: `Ok(None)` when no
     /// table has the trigger and IF EXISTS was given.
+    #[allow(clippy::option_option)] // outer: a table was found; inner: the statement's own `ON table`
     pub(crate) fn trigger_drop_table(
         &self,
         name: &str,
@@ -1409,18 +1410,16 @@ mod tests {
             .unwrap();
         let err = adapter
             .execute_query("INSERT INTO watched VALUES (1, 'a')")
-            .err()
-            .expect("refused")
+            .expect_err("refused")
             .to_string();
         assert!(err.contains(TRIGGER_ROUTE_MARKER), "{err}");
         assert_eq!(trigger_exec::sqlstate_for_message(&err), Some("0A000"));
         let err = adapter
             .execute_query("INSERT INTO watched SELECT id, note FROM plain")
-            .err()
-            .expect("refused")
+            .expect_err("refused")
             .to_string();
         assert!(err.contains(TRIGGER_ROUTE_MARKER), "{err}");
-        assert!(db.query("SELECT * FROM watched", &[]).unwrap().is_empty());
+        assert_eq!(db.query("SELECT * FROM watched", &[]).unwrap().len(), 0);
 
         // Disabled, the trigger no longer stands in the way.
         db.execute("ALTER TABLE watched DISABLE TRIGGER ALL").unwrap();
@@ -1578,7 +1577,7 @@ mod tests {
             "CREATE OR REPLACE TRIGGER old_after AFTER INSERT ON old_t FOR EACH ROW EXECUTE FUNCTION old_audit()",
         )
         .unwrap();
-        assert!(db.legacy_triggers().is_empty());
+        assert_eq!(db.legacy_triggers().len(), 0);
         db.execute("INSERT INTO old_t VALUES (5, 'x')").unwrap();
         assert_eq!(notes(&db).last(), Some(&Value::String("function".into())));
         assert_eq!(db.query("SELECT * FROM old_log", &[]).unwrap().len(), 1);

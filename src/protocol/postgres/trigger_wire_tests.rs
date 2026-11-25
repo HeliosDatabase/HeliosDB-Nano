@@ -23,7 +23,7 @@ fn connect(db: &Arc<EmbeddedDatabase>) -> (PgConnectionHandler<DuplexStream>, Du
 
 async fn drain(client: &mut DuplexStream) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; 65536];
     while let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(50), client.read(&mut buf)).await {
         if n == 0 {
             break;

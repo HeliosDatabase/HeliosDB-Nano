@@ -196,8 +196,8 @@ mod tests {
             .await
             .expect_err("the trigger's exception");
         assert!(message.contains("qty -1 is negative"), "{message}");
-        assert!(texts(&state, "SELECT id FROM items").is_empty());
-        assert!(texts(&state, "SELECT line FROM log").is_empty());
+        assert_eq!(texts(&state, "SELECT id FROM items").len(), 0);
+        assert_eq!(texts(&state, "SELECT line FROM log").len(), 0);
     }
 
     /// Row ids cannot be reported for a table with triggers: said, not left out.
@@ -209,7 +209,7 @@ mod tests {
             .expect_err("row ids of a table with triggers");
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(message.contains("return_ids"), "{message}");
-        assert!(texts(&state, "SELECT id FROM items").is_empty());
+        assert_eq!(texts(&state, "SELECT id FROM items").len(), 0);
 
         // A table without a trigger keeps the storage route and its row ids.
         let (status, body) = insert_data(
