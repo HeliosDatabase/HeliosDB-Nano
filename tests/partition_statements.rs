@@ -60,7 +60,11 @@ fn table() -> EmbeddedDatabase {
 
 /// The rows of `m` are in the partition their id belongs to, and nowhere else.
 fn placed(db: &EmbeddedDatabase, what: &str) {
-    assert_eq!(ints(db, "SELECT count(*) FROM ONLY m"), vec![0], "{what}: a row in the table itself");
+    assert_eq!(
+        ints(db, "SELECT count(*) FROM ONLY m"),
+        vec![0],
+        "{what}: a row in the table itself"
+    );
     assert_eq!(
         ints(db, "SELECT count(*) FROM m_1 WHERE id < 0 OR id >= 10"),
         vec![0],
@@ -134,7 +138,10 @@ fn inserts_in_their_other_spellings() {
     placed(&db, "INSERT … SELECT from the table itself");
 
     // a source that crosses the partitions, with a row no partition accepts
-    let err = db.execute("INSERT INTO m SELECT id + 8, v FROM m").unwrap_err().to_string();
+    let err = db
+        .execute("INSERT INTO m SELECT id + 8, v FROM m")
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("no partition of relation"), "{err}");
     assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![6]);
     placed(&db, "INSERT … SELECT refused");
@@ -170,8 +177,14 @@ fn inserts_in_their_other_spellings() {
          (id, v) VALUES (src.id, src.v)",
     ) {
         Ok(_) => {
-            assert_eq!(ints(&db, "SELECT id FROM m ORDER BY id"), vec![1, 2, 5, 6, 7, 11, 12, 15]);
-            assert_eq!(texts(&db, "SELECT v FROM m WHERE id IN (5, 15) ORDER BY id"), vec!["s5", "s15"]);
+            assert_eq!(
+                ints(&db, "SELECT id FROM m ORDER BY id"),
+                vec![1, 2, 5, 6, 7, 11, 12, 15]
+            );
+            assert_eq!(
+                texts(&db, "SELECT v FROM m WHERE id IN (5, 15) ORDER BY id"),
+                vec!["s5", "s15"]
+            );
             assert_eq!(texts(&db, "SELECT v FROM m WHERE id = 12"), vec!["s12"]);
         }
         Err(_) => assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![6]),
@@ -237,8 +250,14 @@ fn reads_in_their_other_shapes() {
         ints(&db, "SELECT id / 10 AS bucket FROM m GROUP BY id / 10 ORDER BY bucket"),
         vec![0, 1]
     );
-    assert_eq!(ints(&db, "SELECT id FROM m WHERE id = 1 OR id = 12 ORDER BY id"), vec![1, 12]);
-    assert_eq!(ints(&db, "SELECT id FROM m WHERE NOT (id < 10) ORDER BY id"), vec![11, 12]);
+    assert_eq!(
+        ints(&db, "SELECT id FROM m WHERE id = 1 OR id = 12 ORDER BY id"),
+        vec![1, 12]
+    );
+    assert_eq!(
+        ints(&db, "SELECT id FROM m WHERE NOT (id < 10) ORDER BY id"),
+        vec![11, 12]
+    );
     assert_eq!(ints(&db, "SELECT id FROM m WHERE id <> 11 ORDER BY id"), vec![1, 2, 12]);
     assert_eq!(ints(&db, "SELECT id FROM m WHERE id + 0 = 11"), vec![11]);
     assert_eq!(ints(&db, "SELECT id FROM m WHERE 11 = id"), vec![11]);
@@ -248,26 +267,41 @@ fn reads_in_their_other_shapes() {
         vec![2, 12]
     );
     assert_eq!(
-        ints(&db, "SELECT id FROM m WHERE EXISTS (SELECT 1 FROM src WHERE src.id = m.id) ORDER BY id"),
+        ints(
+            &db,
+            "SELECT id FROM m WHERE EXISTS (SELECT 1 FROM src WHERE src.id = m.id) ORDER BY id"
+        ),
         vec![2, 12]
     );
     assert_eq!(
-        ints(&db, "SELECT x.id FROM m x WHERE NOT EXISTS (SELECT 1 FROM src WHERE src.id = x.id) ORDER BY 1"),
+        ints(
+            &db,
+            "SELECT x.id FROM m x WHERE NOT EXISTS (SELECT 1 FROM src WHERE src.id = x.id) ORDER BY 1"
+        ),
         vec![1, 11]
     );
     assert_eq!(
-        ints(&db, "SELECT id FROM m WHERE (SELECT count(*) FROM src WHERE src.id = m.id) > 0 ORDER BY id"),
+        ints(
+            &db,
+            "SELECT id FROM m WHERE (SELECT count(*) FROM src WHERE src.id = m.id) > 0 ORDER BY id"
+        ),
         vec![2, 12]
     );
     // the same over a derived table of ordinary tables, which is how the
     // partitioned table is read
     assert_eq!(
-        ints(&db, "SELECT id FROM (SELECT id, v FROM m_1 UNION ALL SELECT id, v FROM m_2) q \
-             WHERE EXISTS (SELECT 1 FROM src WHERE src.id = q.id) ORDER BY id"),
+        ints(
+            &db,
+            "SELECT id FROM (SELECT id, v FROM m_1 UNION ALL SELECT id, v FROM m_2) q \
+             WHERE EXISTS (SELECT 1 FROM src WHERE src.id = q.id) ORDER BY id"
+        ),
         vec![2, 12]
     );
     assert_eq!(
-        ints(&db, "WITH c AS (SELECT id FROM m WHERE id > 1) SELECT id FROM c ORDER BY id"),
+        ints(
+            &db,
+            "WITH c AS (SELECT id FROM m WHERE id > 1) SELECT id FROM c ORDER BY id"
+        ),
         vec![2, 11, 12]
     );
     assert_eq!(
@@ -278,7 +312,10 @@ fn reads_in_their_other_shapes() {
         ints(&db, "SELECT id FROM m UNION ALL SELECT id FROM src ORDER BY 1").len(),
         8
     );
-    assert_eq!(ints(&db, "SELECT id FROM src WHERE id NOT IN (SELECT id FROM m) ORDER BY id"), vec![5, 15]);
+    assert_eq!(
+        ints(&db, "SELECT id FROM src WHERE id NOT IN (SELECT id FROM m) ORDER BY id"),
+        vec![5, 15]
+    );
 
     // a view and a copy of the table keep up with its partitions
     db.execute("CREATE VIEW mv AS SELECT id FROM m WHERE id >= 10").unwrap();

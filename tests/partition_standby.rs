@@ -203,13 +203,27 @@ fn a_standby_follows_partitioned_tables_as_they_change() {
     assert_eq!(int(&standby.both("SELECT count(*) FROM h")[0][0]), 4);
     standby.both("SELECT count(*) FROM h_0");
     standby.both("SELECT v FROM m WHERE id = 11");
-    let kinds = standby.both("SELECT relname, relkind, relispartition FROM pg_class WHERE relname IN ('m', 'm_1', 'm_2') ORDER BY relname");
+    let kinds = standby.both(
+        "SELECT relname, relkind, relispartition FROM pg_class WHERE relname IN ('m', 'm_1', 'm_2') ORDER BY relname",
+    );
     assert_eq!(
         kinds,
         vec![
-            vec![Value::String("m".into()), Value::String("p".into()), Value::Boolean(false)],
-            vec![Value::String("m_1".into()), Value::String("r".into()), Value::Boolean(true)],
-            vec![Value::String("m_2".into()), Value::String("r".into()), Value::Boolean(true)],
+            vec![
+                Value::String("m".into()),
+                Value::String("p".into()),
+                Value::Boolean(false)
+            ],
+            vec![
+                Value::String("m_1".into()),
+                Value::String("r".into()),
+                Value::Boolean(true)
+            ],
+            vec![
+                Value::String("m_2".into()),
+                Value::String("r".into()),
+                Value::Boolean(true)
+            ],
         ]
     );
     standby.both("SELECT count(*) FROM pg_inherits");
