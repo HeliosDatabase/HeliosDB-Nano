@@ -18,8 +18,8 @@
 //!
 //! # Hash partitions
 //!
-//! [`partition_hash`] is FNV-1a (64-bit) over a canonical byte encoding of the
-//! key values, finished with the 64-bit avalanche step of MurmurHash3. It
+//! [`partition_hash`] is XXH64 (seed 0) over a canonical byte encoding of the
+//! key values. It
 //! depends on nothing but the key values: not on the platform, the build or
 //! the column order of the table. It is NOT PostgreSQL's hash, so rows land in
 //! different hash partitions than they do in PostgreSQL.
@@ -569,29 +569,112 @@ fn encode_datum(datum: &KeyDatum, out: &mut Vec<u8>) {
     }
 }
 
-/// The hash that assigns a row to a HASH partition: the partition with
-/// `partition_hash(key) % modulus == remainder`.
-///
-/// FNV-1a, 64-bit (offset basis `0xcbf29ce484222325`, prime `0x100000001b3`),
-/// over the concatenated canonical encodings of the key values (see
-/// `encode_datum`), then MurmurHash3's 64-bit finalizer. Stable across
-/// versions and platforms; fixed vectors are pinned in the tests of this module.
-pub fn partition_hash(values: &[KeyDatum]) -> u64 {
+const XXH_PRIME_1: u64 = 0x9E37_79B1_85EB_CA87;
+const XXH_PRIME_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const XXH_PRIME_3: u64 = 0x1656_67B1_9E37_79F9;
+const XXH_PRIME_4: u64 = 0x85EB_CA77_C2B2_AE63;
+const XXH_PRIME_5: u64 = 0x27D4_EB2F_1656_67C5;
+
+/// The seed of [`partition_hash`]. Part of the function: never changed.
+pub const PARTITION_HASH_SEED: u64 = 0;
+
+/// Up to eight bytes read as a little-endian integer.
+fn little_endian(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .take(8)
+        .rev()
+        .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte))
+}
+
+fn xxh64_round(acc: u64, input: u64) -> u64 {
+    acc.wrapping_add(input.wrapping_mul(XXH_PRIME_2))
+        .rotate_left(31)
+        .wrapping_mul(XXH_PRIME_1)
+}
+
+fn xxh64_merge(hash: u64, lane: u64) -> u64 {
+    (hash ^ xxh64_round(0, lane))
+        .wrapping_mul(XXH_PRIME_1)
+        .wrapping_add(XXH_PRIME_4)
+}
+
+/// XXH64 (the 64-bit xxHash) of `bytes` with `seed`, written out here so that
+/// the function cannot change with a dependency.
+pub fn xxh64(bytes: &[u8], seed: u64) -> u64 {
+    let mut stripes = bytes.chunks_exact(32);
+    let mut hash = if bytes.len() >= 32 {
+        let mut lanes = [
+            seed.wrapping_add(XXH_PRIME_1).wrapping_add(XXH_PRIME_2),
+            seed.wrapping_add(XXH_PRIME_2),
+            seed,
+            seed.wrapping_sub(XXH_PRIME_1),
+        ];
+        for stripe in stripes.by_ref() {
+            for (lane, word) in lanes.iter_mut().zip(stripe.chunks_exact(8)) {
+                *lane = xxh64_round(*lane, little_endian(word));
+            }
+        }
+        let [a, b, c, d] = lanes;
+        let mut hash = a
+            .rotate_left(1)
+            .wrapping_add(b.rotate_left(7))
+            .wrapping_add(c.rotate_left(12))
+            .wrapping_add(d.rotate_left(18));
+        for lane in lanes {
+            hash = xxh64_merge(hash, lane);
+        }
+        hash
+    } else {
+        seed.wrapping_add(XXH_PRIME_5)
+    };
+    hash = hash.wrapping_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    let mut words = stripes.remainder().chunks_exact(8);
+    for word in words.by_ref() {
+        hash = (hash ^ xxh64_round(0, little_endian(word)))
+            .rotate_left(27)
+            .wrapping_mul(XXH_PRIME_1)
+            .wrapping_add(XXH_PRIME_4);
+    }
+    let mut halves = words.remainder().chunks_exact(4);
+    for half in halves.by_ref() {
+        hash = (hash ^ little_endian(half).wrapping_mul(XXH_PRIME_1))
+            .rotate_left(23)
+            .wrapping_mul(XXH_PRIME_2)
+            .wrapping_add(XXH_PRIME_3);
+    }
+    for byte in halves.remainder() {
+        hash = (hash ^ u64::from(*byte).wrapping_mul(XXH_PRIME_5))
+            .rotate_left(11)
+            .wrapping_mul(XXH_PRIME_1);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(XXH_PRIME_2);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(XXH_PRIME_3);
+    hash ^= hash >> 32;
+    hash
+}
+
+/// The canonical byte form of a key: the encodings of its values, one after
+/// the other (see `encode_datum`; every variable-length value carries its
+/// length, so `('ab', 'c')` and `('a', 'bc')` differ).
+pub fn partition_key_bytes(values: &[KeyDatum]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(values.len() * 9);
     for value in values {
         encode_datum(value, &mut bytes);
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    hash ^= hash >> 33;
-    hash
+    bytes
+}
+
+/// The hash that assigns a row to a HASH partition: the partition with
+/// `partition_hash(key) % modulus == remainder`.
+///
+/// XXH64 with seed 0 over the canonical byte form of the key
+/// ([`partition_key_bytes`]). Stable across versions and platforms; fixed
+/// vectors are pinned in the tests of this module.
+pub fn partition_hash(values: &[KeyDatum]) -> u64 {
+    xxh64(&partition_key_bytes(values), PARTITION_HASH_SEED)
 }
 
 // ---------------------------------------------------------------------------
@@ -2149,22 +2232,42 @@ mod tests {
     #[test]
     fn partition_hash_fixed_vectors() {
         let vectors: Vec<(Vec<KeyDatum>, u64)> = vec![
-            (vec![], 0xefd0_1f60_ba99_2926),
-            (vec![KeyDatum::Null], 0xb903_4ad3_7056_f5fb),
-            (vec![KeyDatum::Int(0)], 0x909b_22dd_58ba_8db2),
-            (vec![KeyDatum::Int(1)], 0x4c3d_bdf2_0344_ad2e),
-            (vec![KeyDatum::Int(-1)], 0x10a3_47ea_d0a7_0972),
-            (vec![KeyDatum::Int(42)], 0x9a4b_ed21_3baf_55c2),
-            (vec![KeyDatum::Int(i64::MAX)], 0xaa9d_717b_b20d_8569),
-            (vec![KeyDatum::Text(String::new())], 0xa70c_235e_d608_b1e5),
-            (vec![KeyDatum::Text("helios".into())], 0x8402_8d6f_f1cd_7f25),
-            (vec![KeyDatum::Bool(true)], 0xa346_aada_d078_8d4e),
-            (vec![KeyDatum::Date(738_521)], 0xb43d_579b_93b0_2533),
-            (vec![KeyDatum::Timestamp(1_700_000_000_000_000)], 0x2cdb_5bc3_5cb3_4a17),
-            (vec![KeyDatum::Uuid([7u8; 16])], 0xa9cd_8ab0_c06c_a59e),
+            (vec![], 0xef46_db37_51d8_e999),
+            (vec![KeyDatum::Null], 0xe934_a84a_db05_2768),
+            (vec![KeyDatum::Int(0)], 0xef03_f80c_2f2a_1026),
+            (vec![KeyDatum::Int(1)], 0x8518_9b32_d04a_4015),
+            (vec![KeyDatum::Int(-1)], 0x0c72_a2d6_abb7_c8ff),
+            (vec![KeyDatum::Int(42)], 0xdfa2_9505_dcc1_9f67),
+            (vec![KeyDatum::Int(i64::MAX)], 0x779d_0dfc_eaa0_3758),
+            (vec![KeyDatum::Text(String::new())], 0xad14_a64e_34a3_1898),
+            (vec![KeyDatum::Text("helios".into())], 0xf73b_928f_8d5b_f83e),
+            (vec![KeyDatum::Bool(true)], 0x52fc_4823_a13c_997a),
+            (vec![KeyDatum::Float(1.5)], 0x91ef_f94b_3cdc_c65d),
+            (
+                vec![KeyDatum::Numeric(rust_decimal::Decimal::new(150, 2))],
+                0x1f87_6936_40d9_9a81,
+            ),
+            (vec![KeyDatum::Bytes(vec![0xde, 0xad, 0xbe, 0xef])], 0xa5de_a36f_5fe1_5e5f),
+            (vec![KeyDatum::Date(738_521)], 0x0c19_e585_5c6f_0ba3),
+            (vec![KeyDatum::Timestamp(1_700_000_000_000_000)], 0xc792_7987_a5f3_4add),
+            (vec![KeyDatum::Time(3_600_000_000)], 0x4f84_f346_4da2_3b67),
+            (vec![KeyDatum::Uuid([7u8; 16])], 0xf698_4f19_f384_0b56),
             (
                 vec![KeyDatum::Int(1), KeyDatum::Text("a".into())],
-                0xb2a1_698c_cfdf_513d,
+                0x1ee1_f53b_80eb_8656,
+            ),
+            (
+                vec![KeyDatum::Text("ab".into()), KeyDatum::Text("c".into())],
+                0x3591_f15a_d0af_d6bc,
+            ),
+            (
+                vec![KeyDatum::Text("a".into()), KeyDatum::Text("bc".into())],
+                0xa1d6_c081_c332_f4ea,
+            ),
+            // longer than one 32-byte stripe
+            (
+                vec![KeyDatum::Text("the quick brown fox jumps over the lazy dog".into())],
+                0x9733_eccf_bab2_986c,
             ),
         ];
         for (values, expected) in &vectors {
@@ -2175,6 +2278,18 @@ mod tests {
                 partition_hash(values)
             );
         }
+    }
+
+    /// The published XXH64 reference values (seed 0).
+    #[test]
+    fn xxh64_matches_the_reference_values() {
+        assert_eq!(xxh64(b"", 0), 0xef46_db37_51d8_e999);
+        assert_eq!(xxh64(b"a", 0), 0xd24e_c4f1_a98c_6e5b);
+        assert_eq!(xxh64(b"abc", 0), 0x44bc_2cf5_ad77_0999);
+        assert_eq!(
+            xxh64(b"Nobody inspects the spammish repetition", 0),
+            0xfbce_a83c_8a37_8bf1
+        );
     }
 
     #[test]

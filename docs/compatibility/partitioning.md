@@ -119,9 +119,9 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
 ## The hash of HASH partitions
 
 A row goes to the partition with `partition_hash(key) % modulus = remainder`.
-`partition_hash` is FNV-1a (64-bit, offset basis `0xcbf29ce484222325`, prime
-`0x100000001b3`) over the concatenated encodings of the key values, followed by
-MurmurHash3's 64-bit finalizer. Each value is encoded as one tag byte and:
+`partition_hash` is XXH64 (the 64-bit xxHash) with seed 0 over the canonical
+byte form of the key: the encodings of the key values one after the other, in
+key order. Each value is encoded as one tag byte and:
 
 | type | tag | encoding |
 |------|-----|----------|
@@ -137,8 +137,18 @@ MurmurHash3's 64-bit finalizer. Each value is encoded as one tag byte and:
 | time | `09` | 8 bytes big-endian: microseconds since midnight |
 | uuid | `0a` | the 16 bytes |
 
-The function does not depend on the platform, the build or the release; fixed
-vectors pin it in the test suite.
+Text is hashed as its stored bytes: no case folding and no collation. Every
+variable-length value carries its length, so the keys `('ab', 'c')` and
+`('a', 'bc')` hash differently. The function does not depend on the platform,
+the build or the release; fixed vectors pin it in the test suite, among them:
+
+| key | `partition_hash` |
+|-----|------------------|
+| `(1)` integer | `0x85189b32d04a4015` |
+| `(42)` integer | `0xdfa29505dcc19f67` |
+| `('helios')` text | `0xf73b928f8d5bf83e` |
+| `(NULL)` | `0xe934a84adb052768` |
+| `(1, 'a')` | `0x1ee1f53b80eb8656` |
 
 ## Databases written by a release before 5.0
 
