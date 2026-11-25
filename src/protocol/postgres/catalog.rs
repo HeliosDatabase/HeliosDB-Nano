@@ -1415,21 +1415,21 @@ impl PgCatalog {
                 let partitioned = crate::storage::partition_catalog::key_record(storage, name)?.is_some();
                 let is_partition = crate::storage::partition_catalog::parent_of(storage, name)?.is_some();
                 rows.push(Tuple::new(vec![
-                    Value::Int2(0),                                           // relchecks
+                    Value::Int2(0),                                            // relchecks
                     Value::String(if partitioned { "p" } else { "r" }.into()), // relkind
-                    Value::Boolean(has_index),                                // relhasindex
-                    Value::Boolean(false),                                    // relhasrules
-                    Value::Boolean(false),                                    // relhastriggers
-                    Value::Boolean(false),                                    // relrowsecurity
-                    Value::Boolean(false),                                    // relforcerowsecurity
-                    Value::Boolean(false),                                    // relhasoids
-                    Value::Boolean(is_partition),                             // relispartition
-                    Value::String(String::new()), // (literal '' from psql query)
-                    Value::Int4(0),               // reltablespace = pg_default
-                    Value::String(String::new()), // CASE reloftype → ''
-                    Value::String("p".into()),    // relpersistence = permanent
-                    Value::String("d".into()),    // relreplident = default
-                    Value::String("heap".into()), // am.amname
+                    Value::Boolean(has_index),                                 // relhasindex
+                    Value::Boolean(false),                                     // relhasrules
+                    Value::Boolean(false),                                     // relhastriggers
+                    Value::Boolean(false),                                     // relrowsecurity
+                    Value::Boolean(false),                                     // relforcerowsecurity
+                    Value::Boolean(false),                                     // relhasoids
+                    Value::Boolean(is_partition),                              // relispartition
+                    Value::String(String::new()),                              // (literal '' from psql query)
+                    Value::Int4(0),                                            // reltablespace = pg_default
+                    Value::String(String::new()),                              // CASE reloftype → ''
+                    Value::String("p".into()),                                 // relpersistence = permanent
+                    Value::String("d".into()),                                 // relreplident = default
+                    Value::String("heap".into()),                              // am.amname
                 ]));
             }
             return Ok(Some((schema, rows)));

@@ -109,10 +109,7 @@ fn nearest_neighbours_through_a_partitioned_table_with_a_vector_index_per_partit
     let rows = db
         .query_params("SELECT id FROM items_hi ORDER BY vec <-> $1 LIMIT 2", &q)
         .unwrap();
-    assert_eq!(
-        rows.iter().map(|r| int(&r.values[0])).collect::<Vec<_>>(),
-        vec![15, 12]
-    );
+    assert_eq!(rows.iter().map(|r| int(&r.values[0])).collect::<Vec<_>>(), vec![15, 12]);
 }
 
 #[test]

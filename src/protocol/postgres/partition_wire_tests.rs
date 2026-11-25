@@ -99,109 +99,142 @@ fn partitioned_db() -> Arc<EmbeddedDatabase> {
     db
 }
 
-async fn simple(handler: &mut PgConnectionHandler<DuplexStream>, client: &mut DuplexStream, sql: &str) -> Vec<u8> {
-    handler.handle_single_query(sql).await.unwrap();
-    drain(client).await
+/// One simple query and its reply. Boxed: the handler's futures are large, and
+/// an `async fn`'s state is part of its caller's.
+fn simple<'a>(
+    handler: &'a mut PgConnectionHandler<DuplexStream>,
+    client: &'a mut DuplexStream,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + 'a>> {
+    Box::pin(async move {
+        handler.handle_single_query(sql).await.unwrap();
+        drain(client).await
+    })
 }
 
-#[tokio::test]
-async fn simple_protocol_routes_reads_and_reports_23514() {
-    let db = partitioned_db();
-    let (mut handler, mut client) = test_handler(Arc::clone(&db));
-    let out = simple(&mut handler, &mut client, "INSERT INTO m VALUES (1, 'a'), (11, 'b')").await;
-    assert!(errors(&out).is_empty(), "{:?}", errors(&out));
-    let out = simple(&mut handler, &mut client, "SELECT id, v FROM m ORDER BY id").await;
-    assert_eq!(rows(&out), vec![vec!["1", "a"], vec!["11", "b"]]);
-    let out = simple(&mut handler, &mut client, "SELECT id FROM m_2").await;
-    assert_eq!(rows(&out), vec![vec!["11"]]);
-
-    // no partition for the row
-    let out = simple(&mut handler, &mut client, "INSERT INTO m VALUES (99, 'x')").await;
-    let got = errors(&out);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, "23514");
-    assert!(got[0].1.contains("no partition of relation \"m\" found for row"), "{got:?}");
-    assert!(got[0].1.contains("(id) = (99)"), "{got:?}");
-    // a row outside the bound of the partition it is written to
-    let out = simple(&mut handler, &mut client, "INSERT INTO m_1 VALUES (99, 'x')").await;
-    let got = errors(&out);
-    assert_eq!(got[0].0, "23514", "{got:?}");
-    assert!(got[0].1.contains("violates partition constraint"), "{got:?}");
-    // an update of the key to a value no partition holds
-    let out = simple(&mut handler, &mut client, "UPDATE m SET id = 500 WHERE id = 1").await;
-    assert_eq!(errors(&out)[0].0, "23514");
-    // and one that moves the row
-    let out = simple(&mut handler, &mut client, "UPDATE m SET id = 12 WHERE id = 1").await;
-    assert!(errors(&out).is_empty(), "{:?}", errors(&out));
-    let out = simple(&mut handler, &mut client, "SELECT id FROM m_2 ORDER BY id").await;
-    assert_eq!(rows(&out), vec![vec!["11"], vec!["12"]]);
-
-    // inside a transaction block
-    let out = simple(&mut handler, &mut client, "BEGIN").await;
-    assert!(errors(&out).is_empty());
-    simple(&mut handler, &mut client, "INSERT INTO m VALUES (2, 't'), (13, 't')").await;
-    simple(&mut handler, &mut client, "ROLLBACK").await;
-    let out = simple(&mut handler, &mut client, "SELECT count(*) FROM m").await;
-    assert_eq!(rows(&out), vec![vec!["2"]]);
-}
-
-#[tokio::test]
-async fn extended_protocol_routes_and_checks_bound_parameters() {
-    let db = partitioned_db();
-    let (mut handler, mut client) = test_handler(Arc::clone(&db));
-    let run = |name: &'static str, sql: &'static str, params: Vec<&'static str>| {
-        let params: Vec<Option<Vec<u8>>> = params.into_iter().map(|p| Some(p.as_bytes().to_vec())).collect();
-        (name, sql, params)
-    };
-    let cases = vec![
-        run("i1", "INSERT INTO m (id, v) VALUES ($1, $2)", vec!["3", "p"]),
-        run("i2", "INSERT INTO m (id, v) VALUES ($1, $2)", vec!["14", "p"]),
-        run("i3", "INSERT INTO m (id, v) VALUES ($1, $2)", vec!["99", "p"]),
-        run("i4", "INSERT INTO m_1 (id, v) VALUES ($1, $2)", vec!["15", "p"]),
-        run("u1", "UPDATE m SET id = $1 WHERE id = $2", vec!["16", "3"]),
-    ];
-    let mut outcomes = Vec::new();
-    for (name, sql, params) in cases {
-        handler
-            .handle_parse_extended(name.into(), sql.into(), vec![])
-            .await
-            .unwrap();
-        handler
-            .handle_bind_extended(format!("p_{name}"), name.into(), vec![], params, vec![])
-            .await
-            .unwrap();
-        handler.handle_execute_extended(format!("p_{name}"), 0).await.unwrap();
-        let out = drain(&mut client).await;
-        outcomes.push(errors(&out).first().map(|e| e.0.clone()));
-    }
-    assert_eq!(
-        outcomes,
-        vec![None, None, Some("23514".to_string()), Some("23514".to_string()), None]
-    );
-    let got: Vec<i64> = db
-        .query("SELECT id FROM m_2 ORDER BY id", &[])
-        .unwrap()
-        .iter()
-        .map(|r| match r.values[0] {
-            crate::Value::Int4(i) => i64::from(i),
-            crate::Value::Int8(i) => i,
-            ref other => panic!("{other:?}"),
+/// Run a wire test on a thread with a 16 MiB stack: a statement on a
+/// partitioned table runs statements on its partitions inside it, which in a
+/// debug build needs more than a test thread's 2 MiB.
+fn on_a_large_stack<F: std::future::Future<Output = ()>>(body: impl FnOnce() -> F + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(body());
         })
-        .collect();
-    assert_eq!(got, vec![14, 16]);
-    assert!(db.query("SELECT id FROM m_1", &[]).unwrap().is_empty());
+        .expect("thread")
+        .join()
+        .expect("the wire test panicked");
+}
 
-    // a select through the parent with the key bound at execution
-    handler
-        .handle_parse_extended("s1".into(), "SELECT v FROM m WHERE id = $1".into(), vec![])
-        .await
-        .unwrap();
-    handler
-        .handle_bind_extended("ps1".into(), "s1".into(), vec![], vec![Some(b"14".to_vec())], vec![])
-        .await
-        .unwrap();
-    handler.handle_execute_extended("ps1".into(), 0).await.unwrap();
-    assert_eq!(rows(&drain(&mut client).await), vec![vec!["p"]]);
+#[test]
+fn simple_protocol_routes_reads_and_reports_23514() {
+    on_a_large_stack(|| async {
+        let db = partitioned_db();
+        let (mut handler, mut client) = test_handler(Arc::clone(&db));
+        let out = simple(&mut handler, &mut client, "INSERT INTO m VALUES (1, 'a'), (11, 'b')").await;
+        assert!(errors(&out).is_empty(), "{:?}", errors(&out));
+        let out = simple(&mut handler, &mut client, "SELECT id, v FROM m ORDER BY id").await;
+        assert_eq!(rows(&out), vec![vec!["1", "a"], vec!["11", "b"]]);
+        let out = simple(&mut handler, &mut client, "SELECT id FROM m_2").await;
+        assert_eq!(rows(&out), vec![vec!["11"]]);
+
+        // no partition for the row
+        let out = simple(&mut handler, &mut client, "INSERT INTO m VALUES (99, 'x')").await;
+        let got = errors(&out);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "23514");
+        assert!(
+            got[0].1.contains("no partition of relation \"m\" found for row"),
+            "{got:?}"
+        );
+        assert!(got[0].1.contains("(id) = (99)"), "{got:?}");
+        // a row outside the bound of the partition it is written to
+        let out = simple(&mut handler, &mut client, "INSERT INTO m_1 VALUES (99, 'x')").await;
+        let got = errors(&out);
+        assert_eq!(got[0].0, "23514", "{got:?}");
+        assert!(got[0].1.contains("violates partition constraint"), "{got:?}");
+        // an update of the key to a value no partition holds
+        let out = simple(&mut handler, &mut client, "UPDATE m SET id = 500 WHERE id = 1").await;
+        assert_eq!(errors(&out)[0].0, "23514");
+        // and one that moves the row
+        let out = simple(&mut handler, &mut client, "UPDATE m SET id = 12 WHERE id = 1").await;
+        assert!(errors(&out).is_empty(), "{:?}", errors(&out));
+        let out = simple(&mut handler, &mut client, "SELECT id FROM m_2 ORDER BY id").await;
+        assert_eq!(rows(&out), vec![vec!["11"], vec!["12"]]);
+
+        // inside a transaction block
+        let out = simple(&mut handler, &mut client, "BEGIN").await;
+        assert!(errors(&out).is_empty());
+        simple(&mut handler, &mut client, "INSERT INTO m VALUES (2, 't'), (13, 't')").await;
+        simple(&mut handler, &mut client, "ROLLBACK").await;
+        let out = simple(&mut handler, &mut client, "SELECT count(*) FROM m").await;
+        assert_eq!(rows(&out), vec![vec!["2"]]);
+    });
+}
+
+#[test]
+fn extended_protocol_routes_and_checks_bound_parameters() {
+    on_a_large_stack(|| async {
+        let db = partitioned_db();
+        let (mut handler, mut client) = test_handler(Arc::clone(&db));
+        let run = |name: &'static str, sql: &'static str, params: Vec<&'static str>| {
+            let params: Vec<Option<Vec<u8>>> = params.into_iter().map(|p| Some(p.as_bytes().to_vec())).collect();
+            (name, sql, params)
+        };
+        let cases = vec![
+            run("i1", "INSERT INTO m (id, v) VALUES ($1, $2)", vec!["3", "p"]),
+            run("i2", "INSERT INTO m (id, v) VALUES ($1, $2)", vec!["14", "p"]),
+            run("i3", "INSERT INTO m (id, v) VALUES ($1, $2)", vec!["99", "p"]),
+            run("i4", "INSERT INTO m_1 (id, v) VALUES ($1, $2)", vec!["15", "p"]),
+            run("u1", "UPDATE m SET id = $1 WHERE id = $2", vec!["16", "3"]),
+        ];
+        let mut outcomes = Vec::new();
+        for (name, sql, params) in cases {
+            handler
+                .handle_parse_extended(name.into(), sql.into(), vec![])
+                .await
+                .unwrap();
+            handler
+                .handle_bind_extended(format!("p_{name}"), name.into(), vec![], params, vec![])
+                .await
+                .unwrap();
+            handler.handle_execute_extended(format!("p_{name}"), 0).await.unwrap();
+            let out = drain(&mut client).await;
+            outcomes.push(errors(&out).first().map(|e| e.0.clone()));
+        }
+        assert_eq!(
+            outcomes,
+            vec![None, None, Some("23514".to_string()), Some("23514".to_string()), None]
+        );
+        let got: Vec<i64> = db
+            .query("SELECT id FROM m_2 ORDER BY id", &[])
+            .unwrap()
+            .iter()
+            .map(|r| match r.values[0] {
+                crate::Value::Int4(i) => i64::from(i),
+                crate::Value::Int8(i) => i,
+                ref other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(got, vec![14, 16]);
+        assert!(db.query("SELECT id FROM m_1", &[]).unwrap().is_empty());
+
+        // a select through the parent with the key bound at execution
+        handler
+            .handle_parse_extended("s1".into(), "SELECT v FROM m WHERE id = $1".into(), vec![])
+            .await
+            .unwrap();
+        handler
+            .handle_bind_extended("ps1".into(), "s1".into(), vec![], vec![Some(b"14".to_vec())], vec![])
+            .await
+            .unwrap();
+        handler.handle_execute_extended("ps1".into(), 0).await.unwrap();
+        assert_eq!(rows(&drain(&mut client).await), vec![vec!["p"]]);
+    });
 }
 
 #[test]
@@ -210,8 +243,14 @@ fn the_refusals_of_partitioning_ddl_have_their_sqlstates() {
     db.execute("CREATE TABLE plain (id INT NOT NULL, v TEXT)").unwrap();
     let code = |sql: &str| -> &'static str { sqlstate_for_error(&db.execute(sql).expect_err(sql)) };
     // 42P17: a bound that collides or is empty
-    assert_eq!(code("CREATE TABLE m_x PARTITION OF m FOR VALUES FROM (5) TO (15)"), "42P17");
-    assert_eq!(code("CREATE TABLE m_x PARTITION OF m FOR VALUES FROM (30) TO (30)"), "42P17");
+    assert_eq!(
+        code("CREATE TABLE m_x PARTITION OF m FOR VALUES FROM (5) TO (15)"),
+        "42P17"
+    );
+    assert_eq!(
+        code("CREATE TABLE m_x PARTITION OF m FOR VALUES FROM (30) TO (30)"),
+        "42P17"
+    );
     db.execute("CREATE TABLE m_d PARTITION OF m DEFAULT").unwrap();
     assert_eq!(code("CREATE TABLE m_d2 PARTITION OF m DEFAULT"), "42P17");
     db.execute("CREATE TABLE h (k INT) PARTITION BY HASH (k)").unwrap();
@@ -226,11 +265,20 @@ fn the_refusals_of_partitioning_ddl_have_their_sqlstates() {
         "23514"
     );
     db.execute("INSERT INTO m VALUES (40, 'in default')").unwrap();
-    assert_eq!(code("CREATE TABLE m_40 PARTITION OF m FOR VALUES FROM (40) TO (50)"), "23514");
+    assert_eq!(
+        code("CREATE TABLE m_40 PARTITION OF m FOR VALUES FROM (40) TO (50)"),
+        "23514"
+    );
     assert_eq!(code("INSERT INTO m_1 VALUES (40, 'x')"), "23514");
     // 42809: the wrong kind of table
-    assert_eq!(code("CREATE TABLE p_1 PARTITION OF plain FOR VALUES FROM (0) TO (1)"), "42809");
-    assert_eq!(code("ALTER TABLE plain ATTACH PARTITION m_1 FOR VALUES FROM (0) TO (1)"), "42809");
+    assert_eq!(
+        code("CREATE TABLE p_1 PARTITION OF plain FOR VALUES FROM (0) TO (1)"),
+        "42809"
+    );
+    assert_eq!(
+        code("ALTER TABLE plain ATTACH PARTITION m_1 FOR VALUES FROM (0) TO (1)"),
+        "42809"
+    );
     assert_eq!(code("ALTER TABLE m_1 ADD COLUMN extra INT"), "42809");
     // 0A000: what is not supported, said so
     assert_eq!(code("CREATE TABLE e (a INT) PARTITION BY RANGE ((a + 1))"), "0A000");
@@ -238,135 +286,142 @@ fn the_refusals_of_partitioning_ddl_have_their_sqlstates() {
         code("CREATE TABLE my (d INT) PARTITION BY RANGE (d) (PARTITION p0 VALUES LESS THAN (10))"),
         "0A000"
     );
-    assert_eq!(code("CREATE TABLE u (id INT PRIMARY KEY, d INT) PARTITION BY RANGE (d)"), "0A000");
+    assert_eq!(
+        code("CREATE TABLE u (id INT PRIMARY KEY, d INT) PARTITION BY RANGE (d)"),
+        "0A000"
+    );
     assert_eq!(code("CREATE UNIQUE INDEX m_v ON m (v)"), "0A000");
 }
 
-#[tokio::test]
-async fn copy_into_a_partitioned_table_is_routed_and_checked() {
-    let db = partitioned_db();
-    let columns = vec!["id".to_string(), "v".to_string()];
-    let row = |id: &str| vec![Some(id.to_string()), Some("c".to_string())];
-    // The typed COPY batch path writes straight to one table's storage: it
-    // steps aside for a partitioned table and for a partition.
-    assert!(db.copy_bulk_insert("m", &columns, &[row("1")]).is_none());
-    assert!(db.copy_bulk_insert("m_1", &columns, &[row("1")]).is_none());
-    // What the handler then runs: the rows as INSERT statements.
-    let good = super::copy::build_insert_sql("m", &columns, &[row("1"), row("11"), row("2")]).unwrap();
-    db.execute(&good).unwrap();
-    assert_eq!(db.query("SELECT id FROM m_1", &[]).unwrap().len(), 2);
-    assert_eq!(db.query("SELECT id FROM m_2", &[]).unwrap().len(), 1);
-    let stray = super::copy::build_insert_sql("m", &columns, &[row("3"), row("99")]).unwrap();
-    assert_eq!(sqlstate_for_error(&db.execute(&stray).unwrap_err()), "23514");
-    let outside = super::copy::build_insert_sql("m_1", &columns, &[row("15")]).unwrap();
-    assert_eq!(sqlstate_for_error(&db.execute(&outside).unwrap_err()), "23514");
-    assert_eq!(db.query("SELECT id FROM m", &[]).unwrap().len(), 3);
+#[test]
+fn copy_into_a_partitioned_table_is_routed_and_checked() {
+    on_a_large_stack(|| async {
+        let db = partitioned_db();
+        let columns = vec!["id".to_string(), "v".to_string()];
+        let row = |id: &str| vec![Some(id.to_string()), Some("c".to_string())];
+        // The typed COPY batch path writes straight to one table's storage: it
+        // steps aside for a partitioned table and for a partition.
+        assert!(db.copy_bulk_insert("m", &columns, &[row("1")]).is_none());
+        assert!(db.copy_bulk_insert("m_1", &columns, &[row("1")]).is_none());
+        // What the handler then runs: the rows as INSERT statements.
+        let good = super::copy::build_insert_sql("m", &columns, &[row("1"), row("11"), row("2")]).unwrap();
+        db.execute(&good).unwrap();
+        assert_eq!(db.query("SELECT id FROM m_1", &[]).unwrap().len(), 2);
+        assert_eq!(db.query("SELECT id FROM m_2", &[]).unwrap().len(), 1);
+        let stray = super::copy::build_insert_sql("m", &columns, &[row("3"), row("99")]).unwrap();
+        assert_eq!(sqlstate_for_error(&db.execute(&stray).unwrap_err()), "23514");
+        let outside = super::copy::build_insert_sql("m_1", &columns, &[row("15")]).unwrap();
+        assert_eq!(sqlstate_for_error(&db.execute(&outside).unwrap_err()), "23514");
+        assert_eq!(db.query("SELECT id FROM m", &[]).unwrap().len(), 3);
 
-    // COPY … FROM STDIN through the handler
-    let (mut handler, mut client) = test_handler(Arc::clone(&db));
-    let out = simple(&mut handler, &mut client, "COPY m TO STDOUT").await;
-    assert!(errors(&out).is_empty(), "{:?}", errors(&out));
-    let copied = messages(&out).into_iter().filter(|(t, _)| *t == b'd').count();
-    assert_eq!(copied, 3, "COPY TO of the parent writes the rows of its partitions");
+        // COPY … FROM STDIN through the handler
+        let (mut handler, mut client) = test_handler(Arc::clone(&db));
+        let out = simple(&mut handler, &mut client, "COPY m TO STDOUT").await;
+        assert!(errors(&out).is_empty(), "{:?}", errors(&out));
+        let copied = messages(&out).into_iter().filter(|(t, _)| *t == b'd').count();
+        assert_eq!(copied, 3, "COPY TO of the parent writes the rows of its partitions");
+    });
 }
 
-#[tokio::test]
-async fn psql_describe_sees_partitioned_tables_and_partitions() {
-    let db = partitioned_db();
-    db.execute("CREATE TABLE m_d PARTITION OF m DEFAULT").unwrap();
-    db.execute("CREATE TABLE plain (id INT)").unwrap();
-    let tables = db.storage.catalog().list_tables().unwrap();
-    let oid = |name: &str| 16384 + tables.iter().position(|t| t == name).unwrap();
-    let (mut handler, mut client) = test_handler(Arc::clone(&db));
+#[test]
+fn psql_describe_sees_partitioned_tables_and_partitions() {
+    on_a_large_stack(|| async {
+        let db = partitioned_db();
+        db.execute("CREATE TABLE m_d PARTITION OF m DEFAULT").unwrap();
+        db.execute("CREATE TABLE plain (id INT)").unwrap();
+        let tables = db.storage.catalog().list_tables().unwrap();
+        let oid = |name: &str| 16384 + tables.iter().position(|t| t == name).unwrap();
+        let (mut handler, mut client) = test_handler(Arc::clone(&db));
 
-    // psql's `\d <table>` header query
-    let describe = |oid: usize| {
-        format!(
-            "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, \
-             c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, \
-             CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, \
-             c.relpersistence, c.relreplident, am.amname \
-             FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) \
-             LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) WHERE c.oid = '{oid}';"
+        // psql's `\d <table>` header query
+        let describe = |oid: usize| {
+            format!(
+                "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, \
+                 c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, \
+                 CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, \
+                 c.relpersistence, c.relreplident, am.amname \
+                 FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) \
+                 LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) WHERE c.oid = '{oid}';"
+            )
+        };
+        let out = simple(&mut handler, &mut client, &describe(oid("m"))).await;
+        let got = rows(&out);
+        assert_eq!((got[0][1].as_str(), got[0][8].as_str()), ("p", "f"), "{got:?}");
+        let out = simple(&mut handler, &mut client, &describe(oid("m_1"))).await;
+        let got = rows(&out);
+        assert_eq!((got[0][1].as_str(), got[0][8].as_str()), ("r", "t"), "{got:?}");
+        let out = simple(&mut handler, &mut client, &describe(oid("plain"))).await;
+        let got = rows(&out);
+        assert_eq!((got[0][1].as_str(), got[0][8].as_str()), ("r", "f"), "{got:?}");
+
+        // the partition key of a partitioned table
+        let out = simple(
+            &mut handler,
+            &mut client,
+            &format!("SELECT pg_catalog.pg_get_partkeydef('{}'::pg_catalog.oid);", oid("m")),
         )
-    };
-    let out = simple(&mut handler, &mut client, &describe(oid("m"))).await;
-    let got = rows(&out);
-    assert_eq!((got[0][1].as_str(), got[0][8].as_str()), ("p", "f"), "{got:?}");
-    let out = simple(&mut handler, &mut client, &describe(oid("m_1"))).await;
-    let got = rows(&out);
-    assert_eq!((got[0][1].as_str(), got[0][8].as_str()), ("r", "t"), "{got:?}");
-    let out = simple(&mut handler, &mut client, &describe(oid("plain"))).await;
-    let got = rows(&out);
-    assert_eq!((got[0][1].as_str(), got[0][8].as_str()), ("r", "f"), "{got:?}");
+        .await;
+        assert_eq!(rows(&out), vec![vec!["RANGE (id)"]], "{:?}", errors(&out));
 
-    // the partition key of a partitioned table
-    let out = simple(
-        &mut handler,
-        &mut client,
-        &format!("SELECT pg_catalog.pg_get_partkeydef('{}'::pg_catalog.oid);", oid("m")),
-    )
-    .await;
-    assert_eq!(rows(&out), vec![vec!["RANGE (id)"]], "{:?}", errors(&out));
+        // its partitions, DEFAULT last
+        let out = simple(
+            &mut handler,
+            &mut client,
+            &format!(
+                "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, \
+                 pg_catalog.pg_get_expr(c.relpartbound, c.oid) \
+                 FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i \
+                 WHERE c.oid = i.inhrelid AND i.inhparent = '{}' \
+                 ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', \
+                 c.oid::pg_catalog.regclass::pg_catalog.text;",
+                oid("m")
+            ),
+        )
+        .await;
+        assert_eq!(
+            rows(&out),
+            vec![
+                vec!["m_1", "r", "f", "FOR VALUES FROM (0) TO (10)"],
+                vec!["m_2", "r", "f", "FOR VALUES FROM (10) TO (20)"],
+                vec!["m_d", "r", "f", "DEFAULT"],
+            ],
+            "{:?}",
+            errors(&out)
+        );
 
-    // its partitions, DEFAULT last
-    let out = simple(
-        &mut handler,
-        &mut client,
-        &format!(
-            "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, \
-             pg_catalog.pg_get_expr(c.relpartbound, c.oid) \
-             FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i \
-             WHERE c.oid = i.inhrelid AND i.inhparent = '{}' \
-             ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', \
-             c.oid::pg_catalog.regclass::pg_catalog.text;",
-            oid("m")
-        ),
-    )
-    .await;
-    assert_eq!(
-        rows(&out),
-        vec![
-            vec!["m_1", "r", "f", "FOR VALUES FROM (0) TO (10)"],
-            vec!["m_2", "r", "f", "FOR VALUES FROM (10) TO (20)"],
-            vec!["m_d", "r", "f", "DEFAULT"],
-        ],
-        "{:?}",
-        errors(&out)
-    );
+        // the table and the bound of a partition
+        let out = simple(
+            &mut handler,
+            &mut client,
+            &format!(
+                "SELECT inhparent::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), inhdetachpending \
+                 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_inherits i ON c.oid = inhrelid WHERE c.oid = '{}';",
+                oid("m_2")
+            ),
+        )
+        .await;
+        assert_eq!(
+            rows(&out),
+            vec![vec!["m", "FOR VALUES FROM (10) TO (20)", "f"]],
+            "{:?}",
+            errors(&out)
+        );
+        // a plain table has no partitions and belongs to none
+        let out = simple(
+            &mut handler,
+            &mut client,
+            &format!(
+                "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, \
+                 pg_catalog.pg_get_expr(c.relpartbound, c.oid) FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i \
+                 WHERE c.oid = i.inhrelid AND i.inhparent = '{}' ORDER BY 1;",
+                oid("plain")
+            ),
+        )
+        .await;
+        assert!(rows(&out).is_empty() && errors(&out).is_empty(), "{:?}", errors(&out));
 
-    // the table and the bound of a partition
-    let out = simple(
-        &mut handler,
-        &mut client,
-        &format!(
-            "SELECT inhparent::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), inhdetachpending \
-             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_inherits i ON c.oid = inhrelid WHERE c.oid = '{}';",
-            oid("m_2")
-        ),
-    )
-    .await;
-    assert_eq!(
-        rows(&out),
-        vec![vec!["m", "FOR VALUES FROM (10) TO (20)", "f"]],
-        "{:?}",
-        errors(&out)
-    );
-    // a plain table has no partitions and belongs to none
-    let out = simple(
-        &mut handler,
-        &mut client,
-        &format!(
-            "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, \
-             pg_catalog.pg_get_expr(c.relpartbound, c.oid) FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i \
-             WHERE c.oid = i.inhrelid AND i.inhparent = '{}' ORDER BY 1;",
-            oid("plain")
-        ),
-    )
-    .await;
-    assert!(rows(&out).is_empty() && errors(&out).is_empty(), "{:?}", errors(&out));
-
-    // a direct query on pg_inherits lists every partition
-    let out = simple(&mut handler, &mut client, "SELECT count(*) FROM pg_inherits").await;
-    assert_eq!(rows(&out), vec![vec!["3"]], "{:?}", errors(&out));
+        // a direct query on pg_inherits lists every partition
+        let out = simple(&mut handler, &mut client, "SELECT count(*) FROM pg_inherits").await;
+        assert_eq!(rows(&out), vec![vec!["3"]], "{:?}", errors(&out));
+    });
 }

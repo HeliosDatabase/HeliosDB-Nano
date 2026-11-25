@@ -2298,7 +2298,10 @@ mod tests {
                 vec![KeyDatum::Numeric(rust_decimal::Decimal::new(150, 2))],
                 0x1f87_6936_40d9_9a81,
             ),
-            (vec![KeyDatum::Bytes(vec![0xde, 0xad, 0xbe, 0xef])], 0xa5de_a36f_5fe1_5e5f),
+            (
+                vec![KeyDatum::Bytes(vec![0xde, 0xad, 0xbe, 0xef])],
+                0xa5de_a36f_5fe1_5e5f,
+            ),
             (vec![KeyDatum::Date(738_521)], 0x0c19_e585_5c6f_0ba3),
             (vec![KeyDatum::Timestamp(1_700_000_000_000_000)], 0xc792_7987_a5f3_4add),
             (vec![KeyDatum::Time(3_600_000_000)], 0x4f84_f346_4da2_3b67),
