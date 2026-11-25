@@ -308,6 +308,13 @@ impl Parser {
         // intent from the ORIGINAL text (`extract_ctas_with_no_data`).
         processed_sql = Self::preprocess_ctas_with_data(&processed_sql);
 
+        // `FROM ONLY t` / `JOIN ONLY t`: the grammar reads `ONLY` as the table
+        // and `t` as its alias. Take the `ONLY` out and mark the reference, so
+        // the planner reads the named table without its partitions.
+        if let Some(marked) = super::partition::rewrite_from_only(&processed_sql) {
+            processed_sql = marked;
+        }
+
         // Attempt the normal parse first. Only if it fails do we apply the
         // Stage-0 partitioning rewrites (strip a parent `PARTITION BY …` clause,
         // rewrite a child `PARTITION OF …` to an empty-column CREATE) or the
@@ -336,7 +343,6 @@ impl Parser {
                     .or_else(|| Self::rewrite_delete_returning(&processed_sql))
                     .or_else(|| Self::rewrite_drop_index_on(&processed_sql))
                     .or_else(|| Self::rewrite_replace_into(&processed_sql))
-                    .or_else(|| super::partition::rewrite_from_only(&processed_sql))
                     .map(|s| (s, false))
                     .or_else(|| Self::rewrite_fk_default_referenced_columns(&processed_sql).map(|s| (s, true)));
                 match rewritten {

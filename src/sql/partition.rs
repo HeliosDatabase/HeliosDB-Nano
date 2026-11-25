@@ -1879,7 +1879,7 @@ pub fn rewrite_from_only(sql: &str) -> Option<String> {
     use sqlparser::keywords::{Keyword, RESERVED_FOR_TABLE_ALIAS};
     use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
-    if !sql.to_ascii_lowercase().contains("only") {
+    if !sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"only")) {
         return None;
     }
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
@@ -1925,7 +1925,7 @@ pub fn rewrite_from_only(sql: &str) -> Option<String> {
         }
         // The table name: words joined by periods.
         let first = at + 1;
-        if !name_at(first) {
+        if !name_at(first) || keyword_at(first) == Some(Keyword::AS) {
             return None;
         }
         let mut last = first;
