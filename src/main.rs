@@ -639,6 +639,9 @@ struct ConnectionPolicyArgs {
     tcp_keepalives_interval: Option<String>,
     tcp_keepalives_count: Option<u32>,
     max_connections_warn_percent: Option<u8>,
+    admin_socket: Option<String>,
+    pg_socket_mode: Option<String>,
+    mysql_socket_mode: Option<String>,
 }
 
 impl ConnectionPolicyArgs {
@@ -668,6 +671,15 @@ impl ConnectionPolicyArgs {
         if let Some(v) = self.max_connections_warn_percent {
             server.max_connections_warn_percent = v;
         }
+        if let Some(v) = &self.admin_socket {
+            server.admin_socket = Some(v.clone());
+        }
+        if let Some(v) = &self.pg_socket_mode {
+            server.pg_socket_mode = v.clone();
+        }
+        if let Some(v) = &self.mysql_socket_mode {
+            server.mysql_socket_mode = v.clone();
+        }
     }
 
     /// Forward ONLY the flags that were given to the daemon re-exec, so the
@@ -696,6 +708,9 @@ impl ConnectionPolicyArgs {
             "--max-connections-warn-percent",
             self.max_connections_warn_percent.map(|v| v.to_string()),
         );
+        push("--admin-socket", self.admin_socket.clone());
+        push("--pg-socket-mode", self.pg_socket_mode.clone());
+        push("--mysql-socket-mode", self.mysql_socket_mode.clone());
     }
 }
 
@@ -1571,6 +1586,30 @@ enum Commands {
         #[arg(long)]
         pg_socket_dir: Option<PathBuf>,
 
+        /// Permissions of the PostgreSQL Unix socket, octal (`[server]
+        /// pg_socket_mode`; this flag wins). Default 0770: the server's user
+        /// and group. 0777 lets every local user connect; authentication
+        /// applies either way.
+        #[arg(long, value_name = "MODE")]
+        pg_socket_mode: Option<String>,
+
+        /// Permissions of the MySQL Unix socket, octal (`[server]
+        /// mysql_socket_mode`; this flag wins). Default 0770. That socket has
+        /// no login, so its mode is what decides who may use it.
+        #[arg(long, value_name = "MODE")]
+        mysql_socket_mode: Option<String>,
+
+        /// The admin socket: a Unix socket through which the operating-system
+        /// user that runs the server administers it (`[server] admin_socket`;
+        /// this flag wins). Default: `.s.hdb.admin` inside the data directory
+        /// (none with --memory). A path puts it there instead; `off` disables
+        /// it. The file is created with mode 0600; a peer that is neither the
+        /// server's user nor root is disconnected; the server's user logs in
+        /// as role `postgres` without a password, any other role with the
+        /// server's password method.
+        #[arg(long, value_name = "PATH|off")]
+        admin_socket: Option<String>,
+
         /// Maximum concurrent client connections PER LISTENER (the PostgreSQL
         /// TCP, PostgreSQL Unix-socket, MySQL TCP and MySQL Unix-socket
         /// listeners each get their own limit of this size). Default 100
@@ -1989,6 +2028,9 @@ async fn run(cli: Cli) -> Result<()> {
             tcp_keepalives_interval,
             tcp_keepalives_count,
             max_connections_warn_percent,
+            admin_socket,
+            pg_socket_mode,
+            mysql_socket_mode,
         } => {
             // Validate that either --data-dir or --memory is specified
             if !memory && data_dir.is_none() {
@@ -2269,6 +2311,9 @@ async fn run(cli: Cli) -> Result<()> {
                 tcp_keepalives_interval,
                 tcp_keepalives_count,
                 max_connections_warn_percent,
+                admin_socket,
+                pg_socket_mode,
+                mysql_socket_mode,
             };
             // GH#29 (c7, M3): `[performance]` overrides, same precedence.
             let performance_args = PerformanceArgs { join_memory_limit_mb };
@@ -2733,6 +2778,10 @@ async fn start_server(
     // makes `[server] max_connections` live: it used to be read by nothing.
     policy_args.apply_to(&mut db_config.server);
     db_config.server.validate_connection_policy()?;
+    let pg_socket_mode = db_config.server.pg_socket_mode_bits()?;
+    let mysql_socket_mode = db_config.server.mysql_socket_mode_bits()?;
+    let admin_socket_setting =
+        heliosdb_nano::admin::socket::AdminSocketSetting::parse(db_config.server.admin_socket.as_deref());
     // Spec P2.2: the replication port's TLS is resolved and its files loaded
     // now, so a missing or unreadable certificate refuses the start before
     // the database opens.
@@ -3699,6 +3748,46 @@ async fn start_server(
         ));
     }
 
+    // The admin socket (`heliosdb_nano::admin`): the same handler, database
+    // and credentials as the PostgreSQL listener, reachable by the server's
+    // own user only. The default one lives in the data directory and is
+    // bound once the store is there (a standby may still be copying it); a
+    // refusal of the default one is reported and the server goes on, a
+    // refusal of a socket asked for by path refuses the start.
+    let admin_socket_path = admin_socket_setting.resolve((!memory_mode).then_some(data_dir.as_path()));
+    #[cfg(unix)]
+    let admin_socket = match admin_socket_path {
+        Some(path) => {
+            let in_data_dir = path.parent() == std::path::absolute(&data_dir).ok().as_deref();
+            let serving = heliosdb_nano::admin::socket::AdminServing {
+                database: serving_db_rx.clone(),
+                auth: Arc::clone(&auth_manager),
+                timeouts: connection_policy.clone(),
+            };
+            let store_dir = (in_data_dir && !memory_mode).then(|| data_dir.clone());
+            match heliosdb_nano::admin::socket::start(path, store_dir, serving) {
+                Ok(socket) => {
+                    info!("Admin socket at {}", socket.path().display());
+                    println!("    admin (UDS): {}", socket.path().display());
+                    Some(socket)
+                }
+                Err(error) if admin_socket_setting.is_explicit() => return Err(error),
+                Err(error) => {
+                    tracing::error!("{error}");
+                    eprintln!("    admin socket: {error}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    #[cfg(not(unix))]
+    if let Some(path) = admin_socket_path {
+        if admin_socket_setting.is_explicit() {
+            return Err(heliosdb_nano::admin::socket::unsupported(&path));
+        }
+    }
+
     // Daemon parents must observe completion of this child's startup, not
     // merely a successful TCP connect to a prebound socket or another process.
     if let Some(path) = std::env::var_os("HELIOSDB_NANO_READY_FILE") {
@@ -4071,6 +4160,10 @@ async fn start_server(
     for handle in [mysql_handle, mysql_unix_handle, pg_unix_handle].into_iter().flatten() {
         handle.abort();
         let _ = handle.await;
+    }
+    #[cfg(unix)]
+    if let Some(socket) = admin_socket {
+        socket.shutdown().await;
     }
     #[cfg(feature = "ha-tier1")]
     let server_result = {

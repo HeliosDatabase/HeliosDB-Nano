@@ -452,6 +452,9 @@ enum StartupError {
     /// / 53300 here (`InitProcess`), which every pooler understands as "retry
     /// later" rather than "this backend is broken".
     TooManyConnections(String),
+    /// The admin socket refused a login it will not take without a password
+    /// (`crate::admin::login`): SQLSTATE 28000, the bare message.
+    InvalidAuthorization(String),
 }
 
 impl StartupError {
@@ -487,6 +490,11 @@ impl StartupError {
                 crate::network::protocol::sqlstate::TOO_MANY_CONNECTIONS,
                 wire_message,
             ),
+            Self::InvalidAuthorization(wire_message) => (
+                Error::authentication(wire_message.clone()),
+                crate::network::protocol::sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                wire_message,
+            ),
         }
     }
 }
@@ -498,6 +506,11 @@ impl From<Error> for StartupError {
 }
 
 type StartupResult<T> = std::result::Result<T, StartupError>;
+
+// The admin socket's login and the gate of the server-control statements.
+mod admin_gate;
+#[cfg(unix)]
+pub use admin_gate::handle_connection_admin;
 
 /// PostgreSQL connection handler
 ///
@@ -584,6 +597,9 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     /// its current message cycle is over (at the next ReadyForQuery), or at
     /// the deadline if the cycle does not end by then.
     terminating: Option<PendingTermination>,
+    /// The listener this connection arrived on and how it logged in
+    /// (`crate::admin`): what decides whether it may administer the server.
+    admin: crate::admin::SessionOrigin,
 }
 
 /// Spec P5.2 §1: a termination this session sends once its message cycle is
@@ -711,6 +727,7 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
             .expect("wire session creation is infallible");
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
+            admin: crate::admin::SessionOrigin::tcp(false),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -748,6 +765,7 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
             .expect("wire session creation is infallible");
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
+            admin: crate::admin::SessionOrigin::new(crate::admin::Listener::Unix),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -849,6 +867,7 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
             .expect("wire session creation is infallible");
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
+            admin: crate::admin::SessionOrigin::tcp(matches!(stream, SecureConnection::Tls(_))),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -887,6 +906,7 @@ where
     #[cfg(test)]
     pub(super) fn new_for_tests(database: Arc<EmbeddedDatabase>, stream: S) -> Self {
         let mut handler = Self {
+            admin: crate::admin::SessionOrigin::tcp(false),
             stream,
             policy: ConnectionPolicy::embedded_default(&database),
             idle_guc_overridden: false,
@@ -1493,8 +1513,14 @@ where
                 .or_else(|| params.get("user"))
                 .cloned();
 
+            // The admin socket's own login (`crate::admin::login`): the
+            // server's user as the built-in superuser needs no password, and
+            // nothing on that socket is trusted.
+            let peer_login = self.admin_socket_login().await?;
+
             // Send authentication request
             match self.auth_manager.method() {
+                _ if peer_login => {}
                 AuthMethod::Trust => {
                     self.authenticated = true;
                     self.send_auth_ok().await?;
@@ -1578,6 +1604,7 @@ where
             // the name is chosen by the client and is now cloned per statement.
             self.database
                 .set_session_login_user(self.session_id, self.username.clone())?;
+            self.publish_origin();
 
             // sprinter f4f5d450e816: the startup packet is where EVERY driver
             // sends `application_name` (psycopg, JDBC, node-postgres and sqlx
@@ -2729,6 +2756,7 @@ where
         self.transaction_status = TransactionStatus::Idle;
         self.implicit_transaction = false;
         self.attach_notify_mailbox();
+        self.publish_origin();
         // Spec P5.2 §8.A: the store is let go of (both handles above were
         // replaced): the promotion stops counting this session as a holder.
         if let Some(ticket) = &self.session_ticket {
@@ -6888,6 +6916,10 @@ pub(crate) fn sqlstate_for_error(error: &Error) -> &'static str {
     if error.is_applied_publication_failure() {
         return sqlstate::SYSTEM_ERROR; // 58000
     }
+    // A server-control statement outside an admin session (`crate::admin`).
+    if crate::admin::is_admin_required_error(error) {
+        return sqlstate::INSUFFICIENT_PRIVILEGE; // 42501
+    }
 
     match error {
         Error::ConstraintViolation(message) => {
@@ -7849,6 +7881,7 @@ mod failed_transaction_state_tests {
         let (stream, client) = tokio::io::duplex(4096);
         (
             PgConnectionHandler {
+                admin: crate::admin::SessionOrigin::tcp(false),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,
@@ -7997,6 +8030,7 @@ mod show_branches_wire_tests {
         let (stream, client) = tokio::io::duplex(4096);
         (
             PgConnectionHandler {
+                admin: crate::admin::SessionOrigin::tcp(false),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,
@@ -8658,6 +8692,7 @@ mod md5_auth_wire_tests {
         let (stream, client) = tokio::io::duplex(4096);
         (
             PgConnectionHandler {
+                admin: crate::admin::SessionOrigin::tcp(false),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,

@@ -1319,6 +1319,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let session_id = database
             .create_wire_session("mysql_wire")
             .expect("wire session creation is infallible");
+        // This listener has no login: its sessions are never an
+        // administrator's (`crate::admin`).
+        let _ = database.set_session_origin(session_id, crate::admin::SessionOrigin::mysql());
         Self {
             database,
             stream,
