@@ -8,6 +8,8 @@ What happens now:
 
 - The value is computed on INSERT (`VALUES`, `DEFAULT VALUES`, `INSERT … SELECT`) and again whenever an UPDATE
   or an `ON CONFLICT DO UPDATE` assigns a column the expression reads.
+- On INSERT the stored value is computed from the row as it is stored: after its defaults are filled, so a
+  column with a `DEFAULT now()` or `DEFAULT random()` that a generated column reads gives one consistent row.
 - A direct write is refused with 428C9, except `DEFAULT`.
 - The expression may not hold a subquery, an aggregate or window function, a parameter, a function that is not
   immutable (`now()`, `random()`, …), or a reference to another generated column or to a column the table does
@@ -29,6 +31,9 @@ Limits, each an explicit error:
   the key a value.
 - A column a generated column reads cannot be dropped or renamed until the generated column is dropped;
   `ALTER COLUMN … TYPE` of a generated column, or of a column one reads, is refused (0A000).
+- An UPDATE (or `ON CONFLICT DO UPDATE`) that sets a column a generated column reads to a value that differs
+  each time it is evaluated (`now()`, `random()`, a sequence) is refused (0A000): compute the value first and
+  give it to the statement.
 - `INSERT … SELECT` into a table with a generated column needs the query's output columns to have distinct
   names (0A000 otherwise).
 

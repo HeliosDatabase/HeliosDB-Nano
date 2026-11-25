@@ -692,6 +692,21 @@ pub(crate) fn rewrite_assignments(
         if !touched {
             continue;
         }
+        // The assigned value goes into the generation expression too: one that
+        // differs each time it is evaluated would be drawn twice.
+        for name in &read {
+            let Some((target, value)) = assigned.iter().find(|(target, _)| target.eq_ignore_ascii_case(name)) else {
+                continue;
+            };
+            if let Some(function) = first_unrepeatable_function(value) {
+                return Err(Error::query_execution(format!(
+                    "an UPDATE of \"{table}\" that sets \"{target}\", which the generated column \"{}\" reads, to a \
+                     value of {function}() {UNSUPPORTED_STATEMENT_KIND_MARKER}: the value differs each time it is \
+                     evaluated; compute it first and give it to the statement",
+                    column.name
+                )));
+            }
+        }
         let value = substitute(expr, &|name| {
             assigned
                 .iter()
@@ -863,6 +878,88 @@ pub(crate) fn finish_update_assignments(
         Some(schema) => rewrite_assignments(&schema, table, assignments),
         None => Ok(assignments),
     }
+}
+
+/// A function in `expr` whose value differs from one evaluation to the next (the
+/// clock, `random()`, a sequence): its name. The plan-time rewrites put a value
+/// expression into the generation expression as well as into the row, so such a
+/// value would be drawn twice.
+fn first_unrepeatable_function(expr: &LogicalExpr) -> Option<String> {
+    let each = first_unrepeatable_function;
+    match expr {
+        LogicalExpr::ScalarFunction { fun, args } => {
+            let call = LogicalExpr::ScalarFunction {
+                fun: fun.clone(),
+                args: Vec::new(),
+            };
+            if is_stable_only(fun) || !crate::sql::default_volatility::default_is_stable(&call) {
+                return Some(fun.clone());
+            }
+            args.iter().find_map(each)
+        }
+        LogicalExpr::BinaryExpr { left, right, .. } => each(left).or_else(|| each(right)),
+        LogicalExpr::UnaryExpr { expr, .. }
+        | LogicalExpr::Cast { expr, .. }
+        | LogicalExpr::IsNull { expr, .. }
+        | LogicalExpr::InSet { expr, .. } => each(expr),
+        LogicalExpr::Case {
+            expr,
+            when_then,
+            else_result,
+        } => expr
+            .as_deref()
+            .and_then(each)
+            .or_else(|| {
+                when_then
+                    .iter()
+                    .find_map(|(when, then)| each(when).or_else(|| each(then)))
+            })
+            .or_else(|| else_result.as_deref().and_then(each)),
+        LogicalExpr::Between { expr, low, high, .. } => each(expr).or_else(|| each(low)).or_else(|| each(high)),
+        LogicalExpr::InList { expr, list, .. } => each(expr).or_else(|| list.iter().find_map(each)),
+        LogicalExpr::ArraySubscript { array, index } => each(array).or_else(|| each(index)),
+        LogicalExpr::Tuple { items } => items.iter().find_map(each),
+        _ => None,
+    }
+}
+
+/// The generated columns of a row that is about to be inserted, computed from the
+/// row itself: after its defaults are filled and a BEFORE trigger has changed it,
+/// before its constraints are checked. This is the value that is stored. The
+/// plan-time value ([`rewrite_insert`]) was computed from the statement's value
+/// expressions, so a column given `random()` or a clock default was drawn once
+/// for the row and once more for the generated column; computed here, the
+/// generated column follows the value the row holds. A table with no generated
+/// column is left alone.
+pub(crate) fn recompute_row(schema: &Schema, tuple: &mut crate::Tuple) -> Result<()> {
+    let any = schema.columns.iter().any(|column| {
+        column
+            .default_expr
+            .as_deref()
+            .is_some_and(|json| json.contains(GENERATED_STORED_FN))
+    });
+    if !any {
+        return Ok(());
+    }
+    let generated = generated_columns(schema);
+    if generated.is_empty() {
+        return Ok(());
+    }
+    let evaluator = crate::sql::Evaluator::new(std::sync::Arc::new(schema.clone()));
+    let mut computed = Vec::with_capacity(generated.len());
+    for (position, column, expr) in generated {
+        let cast = LogicalExpr::Cast {
+            expr: Box::new(expr),
+            data_type: column.data_type.clone(),
+        };
+        computed.push((position, evaluator.evaluate(&cast, tuple)?));
+    }
+    for (position, value) in computed {
+        if let Some(slot) = tuple.values.get_mut(position) {
+            *slot = value;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

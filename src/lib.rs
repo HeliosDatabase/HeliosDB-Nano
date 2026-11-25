@@ -8862,6 +8862,7 @@ impl EmbeddedDatabase {
                 return Ok(None);
             }
         }
+        generated_columns::recompute_row(schema, &mut tuple)?;
 
         // NOT NULL over the row as it will actually be stored, so a rewrite (or
         // a DEFAULT expression evaluating to NULL) cannot smuggle a NULL into a
@@ -10874,6 +10875,7 @@ impl EmbeddedDatabase {
                                 continue;
                             }
                         }
+                        generated_columns::recompute_row(&schema, &mut tuple)?;
 
                         // Validate CHECK constraints
                         let table_constraints = catalog.load_table_constraints(table_name)?;
@@ -23076,6 +23078,7 @@ impl EmbeddedDatabase {
                             continue;
                         }
                     }
+                    generated_columns::recompute_row(&schema, &mut tuple)?;
 
                     self.validate_check_constraints(&table_constraints, &schema, &tuple.values)?;
 
@@ -24025,10 +24028,13 @@ impl EmbeddedDatabase {
                         let old_tuple = tuple.clone();
                         let mut tuple = tuple;
                         for (col_name, value_expr) in assignments {
+                            // Every SET expression reads the row as it was before
+                            // the statement (as the text family's arm does), so
+                            // `SET a = a + 1, b = a` gives `b` the old `a`.
                             let bound = self.materialize_scalar_subqueries_for_row(
-                                value_expr, &tuple, &schema, table_name, params, active_txn,
+                                value_expr, &old_tuple, &schema, table_name, params, active_txn,
                             )?;
-                            let mut new_value = evaluator.evaluate(&bound, &tuple)?;
+                            let mut new_value = evaluator.evaluate(&bound, &old_tuple)?;
                             let col_index = evaluator
                                 .schema()
                                 .get_column_index(col_name)

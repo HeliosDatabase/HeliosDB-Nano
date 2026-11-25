@@ -461,3 +461,112 @@ async fn over_the_wire() {
     assert_eq!(code, "0A000", "{message}");
     task.abort();
 }
+
+/// A column the generated column reads may get a value that differs each time it
+/// is evaluated (`random()`, a clock default). The stored generated value is the
+/// one computed from the value the row holds, never from another draw: an INSERT
+/// stores a consistent row, and an UPDATE to such a value is refused in words
+/// that name the generated column.
+#[test]
+fn a_volatile_source_value_never_leaves_an_inconsistent_row() {
+    const STALE: &str = "SELECT id, x, twice FROM draws WHERE twice IS DISTINCT FROM x * 2 ORDER BY id";
+    for family in FAMILIES {
+        let db = setup(&[
+            "CREATE TABLE draws (id INT PRIMARY KEY, x DOUBLE PRECISION DEFAULT random(), \
+             twice DOUBLE PRECISION GENERATED ALWAYS AS (x * 2) STORED)",
+            "INSERT INTO draws (id, x) VALUES (100, 0.25)",
+            "CREATE TABLE stamps (id INT PRIMARY KEY, at TIMESTAMP DEFAULT now(), \
+             shown TEXT GENERATED ALWAYS AS (CAST(at AS TEXT)) STORED)",
+        ]);
+        for statement in [
+            "INSERT INTO draws (id) VALUES (1)",
+            "INSERT INTO draws (id, x) VALUES (2, DEFAULT)",
+            "INSERT INTO draws (id, x) VALUES (3, random())",
+            "INSERT INTO draws (id, x) VALUES (4, random()), (5, random())",
+        ] {
+            ok(&db, family, statement);
+            assert!(text_rows(&db, STALE).is_empty(), "{family:?}: {statement}");
+        }
+        assert_eq!(text_rows(&db, "SELECT count(*) FROM draws"), vec![vec!["6"]]);
+        // Five different draws, not one value five times.
+        let mut draws: Vec<String> = text_rows(&db, "SELECT x FROM draws WHERE id < 100")
+            .into_iter()
+            .flatten()
+            .collect();
+        draws.sort();
+        draws.dedup();
+        assert_eq!(draws.len(), 5, "{family:?}: {draws:?}");
+
+        // The clock default: the generated column shows the time the row holds.
+        for id in 1..=3 {
+            ok(&db, family, &format!("INSERT INTO stamps (id) VALUES ({id})"));
+        }
+        assert!(
+            text_rows(
+                &db,
+                "SELECT id FROM stamps WHERE at IS NULL OR shown IS DISTINCT FROM CAST(at AS TEXT)"
+            )
+            .is_empty(),
+            "{family:?}"
+        );
+
+        // INSERT … SELECT that leaves the column to its default: a consistent row,
+        // or a refusal, never a stale value.
+        if let Err(e) = run(&db, family, "INSERT INTO draws (id) SELECT 7") {
+            assert!(e.to_string().contains("generated"), "{family:?}: {e}");
+        }
+        assert!(text_rows(&db, STALE).is_empty(), "{family:?}: INSERT … SELECT");
+
+        // An UPDATE assigns at plan time: a value that would be drawn twice is refused.
+        for statement in [
+            "UPDATE draws SET x = random() WHERE id = 100",
+            "INSERT INTO draws (id, x) VALUES (100, 0.5) ON CONFLICT (id) DO UPDATE SET x = random()",
+        ] {
+            let message = refused(&db, family, statement);
+            assert!(
+                message.contains("generated column \"twice\"") && message.contains("is not supported"),
+                "{family:?}: {statement}: {message}"
+            );
+            assert_eq!(
+                text_rows(
+                    &db,
+                    "SELECT count(*) FROM draws WHERE id = 100 AND x = 0.25 AND twice = 0.5"
+                ),
+                vec![vec!["1"]],
+                "{family:?}: {statement}"
+            );
+        }
+        // A fixed value is an ordinary update.
+        ok(&db, family, "UPDATE draws SET x = 1.5 WHERE id = 100");
+        assert_eq!(
+            text_rows(
+                &db,
+                "SELECT count(*) FROM draws WHERE id = 100 AND x = 1.5 AND twice = 3"
+            ),
+            vec![vec!["1"]]
+        );
+    }
+}
+
+/// Every `SET` expression of an UPDATE reads the row as it was before the
+/// statement, in both statement families: `SET a = a + 1, b = a` gives `b` the old
+/// `a`, as PostgreSQL does.
+#[test]
+fn every_set_expression_reads_the_row_before_the_update() {
+    for family in FAMILIES {
+        let db = setup(&["CREATE TABLE pair (id INT PRIMARY KEY, a INT, b INT)"]);
+        ok(&db, family, "INSERT INTO pair VALUES (1, 10, 0)");
+        ok(&db, family, "UPDATE pair SET a = a + 1, b = a WHERE id = 1");
+        assert_eq!(
+            text_rows(&db, "SELECT a, b FROM pair"),
+            vec![vec!["11", "10"]],
+            "{family:?}"
+        );
+        ok(&db, family, "UPDATE pair SET b = a + 1, a = b WHERE id = 1");
+        assert_eq!(
+            text_rows(&db, "SELECT a, b FROM pair"),
+            vec![vec!["10", "12"]],
+            "{family:?}"
+        );
+    }
+}
