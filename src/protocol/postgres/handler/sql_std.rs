@@ -1,6 +1,7 @@
 //! The wire side of the statements PostgreSQL defines and the generic paths
-//! do not answer with the right tag or row description: `MERGE INTO` and the
-//! cursor statements (`DECLARE … CURSOR`, `FETCH`, `MOVE`, `CLOSE`).
+//! do not answer with the right tag or row description: `MERGE INTO`, the
+//! cursor statements (`DECLARE … CURSOR`, `FETCH`, `MOVE`, `CLOSE`), and on
+//! the simple protocol SQL `PREPARE` and `EXECUTE`.
 
 use super::PgConnectionHandler;
 use crate::protocol::postgres::messages::BackendMessage;
@@ -12,6 +13,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     /// Is this a statement this module answers on the simple protocol?
     pub(super) fn is_sql_std_statement(query: &str) -> bool {
         crate::merge_into::is_merge_into(query) || crate::cursor::is_cursor_statement(query)
+    }
+
+    /// Is this SQL `PREPARE name …` or `EXECUTE name …`, which the simple
+    /// protocol answers here?
+    pub(super) fn is_sql_prepared_statement(query: &str) -> bool {
+        crate::sql_prepared::is_sql_prepare(query) || crate::sql_prepared::is_sql_execute(query)
+    }
+
+    /// The session's `pg_prepared_statements` lists the statements this
+    /// connection prepares with Parse: tell the statement store which session
+    /// that is, once.
+    pub(in crate::protocol::postgres) fn attach_prepared_listing(&self) {
+        if !self.prepared_statements.listing_attached() {
+            if let Ok(scoped) = self.database.session_cursor_scope(self.session_id) {
+                self.prepared_statements.attach_listing(scoped);
+            }
+        }
+    }
+
+    /// Simple protocol, SQL `PREPARE` and `EXECUTE`: `PREPARE` answers with
+    /// its own tag; `EXECUTE` answers as the prepared statement does, with
+    /// its rows and its command tag.
+    pub(super) async fn handle_sql_prepared_simple(&mut self, query: &str) -> Result<()> {
+        let db = std::sync::Arc::clone(&self.database);
+        let sid = self.session_id;
+        if crate::sql_prepared::is_sql_prepare(query) {
+            super::run_guarded(|| db.execute_for_session(sid, query))?;
+            self.send_command_complete("PREPARE").await?;
+            return self.send_ready_for_query().await;
+        }
+        let shape = super::run_guarded(|| db.sql_execute_shape_for_session(sid, query))?;
+        let (tag, rows) = if shape.reads {
+            let (rows, _) = super::run_guarded(|| db.query_with_schema_for_session(sid, query))?;
+            (format!("SELECT {}", rows.len()), rows)
+        } else {
+            let (affected, rows) = super::run_guarded(|| db.execute_returning_for_session(sid, query))?;
+            let tag = match &shape.source {
+                Some(source) => self.get_command_tag(source, affected),
+                None => "EXECUTE".to_string(),
+            };
+            (tag, rows)
+        };
+        if !shape.schema.columns.is_empty() {
+            let plan = crate::protocol::postgres::codec::wire_plan(&shape.schema, &[]);
+            let fields = crate::protocol::postgres::codec::field_descriptions(&shape.schema, &plan);
+            self.send_message(BackendMessage::RowDescription { fields }).await?;
+            self.send_data_rows_direct(&rows, &plan).await?;
+        }
+        self.send_command_complete(&tag).await?;
+        self.send_ready_for_query().await
     }
 
     /// Simple protocol: run the statement, send its rows (if it returns any)

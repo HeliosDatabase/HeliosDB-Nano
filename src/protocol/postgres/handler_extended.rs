@@ -18,6 +18,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         param_types: Vec<i32>,
     ) -> Result<()> {
         tracing::debug!("Parse statement '{}': {}", statement_name, query);
+        self.attach_prepared_listing();
 
         // KanttBan #23 (v3.31.1 phase 2.2): rewrite PG's empty
         // `SELECT FROM …` projection shorthand before parsing.
@@ -597,7 +598,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         // legacy statements) the substituted text is still rebuilt per
         // Execute because the catalog handlers extract WHERE filters from
         // the query text, which depends on the bound values.
-        if self.execute_sql_std_extended(&statement, &portal, &param_values).await? {
+        if self
+            .execute_sql_std_extended(&statement, &portal, &param_values)
+            .await?
+        {
             return Ok(());
         }
 

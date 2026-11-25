@@ -324,6 +324,7 @@ mod lock_census;
 mod merge_into; // MERGE INTO, the SQL-standard statement
 mod routine_body; // one statement of a routine body, run for its interpreter
 mod sharded_lru;
+mod sql_prepared; // SQL PREPARE / EXECUTE as a client sees them, and pg_prepared_statements
 mod types;
 mod write_volume;
 // `config` was originally private but the encryption / sync
@@ -4252,6 +4253,7 @@ impl EmbeddedDatabase {
         self.prepared_fast_selects
             .write()
             .retain(|(owner, _), _| *owner != backend);
+        self.note_sql_deallocated_all(backend);
     }
 
     /// A prepared body cannot dispatch another SQL prepared utility or change
@@ -4291,15 +4293,16 @@ impl EmbeddedDatabase {
         match plan {
             sql::LogicalPlan::Prepare {
                 name,
+                param_types,
                 statement,
                 source_sql,
-                ..
             } => {
                 if !outer_params.is_empty() {
                     return Err(Error::query_execution("PREPARE does not accept outer bind parameters"));
                 }
                 Self::validate_sql_prepared_body(statement)?;
                 self.store_parsed_prepared_statement(name, statement, source_sql);
+                self.note_sql_prepared_as_planned(name, source_sql, param_types);
                 Ok(Some((0, Vec::new(), Self::empty_result_schema())))
             }
             sql::LogicalPlan::Execute { name, parameters } => {
@@ -4364,6 +4367,7 @@ impl EmbeddedDatabase {
                 self.prepared_statement_sql
                     .write()
                     .insert(self.prepared_statement_key(&name), statement_sql.to_string());
+                self.note_sql_prepared(&name, statement_sql, Some(rest));
                 return Ok(Some((Vec::new(), Self::empty_result_schema())));
             }
             let plan = (*self.parameterized_plan_cached(statement_sql)?).clone();
@@ -4374,6 +4378,7 @@ impl EmbeddedDatabase {
             self.prepared_statement_sql
                 .write()
                 .insert(self.prepared_statement_key(&name), statement_sql.to_string());
+            self.note_sql_prepared(&name, statement_sql, Some(rest));
             return Ok(Some((Vec::new(), Self::empty_result_schema())));
         }
 
@@ -4562,6 +4567,7 @@ impl EmbeddedDatabase {
             .write()
             .remove(&self.prepared_statement_key(name))
             .is_some();
+        self.note_sql_deallocated(name);
         removed_plan || removed_sql || removed_fast
     }
 
@@ -5534,7 +5540,7 @@ impl EmbeddedDatabase {
 
     /// What makes a statement's result unfit for the result cache
     /// ([`Self::query_is_non_deterministic`]): text it contains in any ASCII case.
-    const NON_DETERMINISTIC_MARKERS: [&[u8]; 30] = [
+    const NON_DETERMINISTIC_MARKERS: [&[u8]; 32] = [
         // GH#40: `pg_notify` sends a notification on every call.
         b"PG_NOTIFY".as_slice(),
         // GH#47: a setting is written, and read, on every call.
@@ -5577,6 +5583,7 @@ impl EmbeddedDatabase {
         b"APPLICATION_NAME".as_slice(),
         b"PG_STAT_ACTIVITY".as_slice(),
         b"PG_CURSORS".as_slice(),
+        b"PG_PREPARED_STATEMENTS".as_slice(),
         // sprinter 6bc4a4040eb7 (B1): `current_setting('heliosdb.branch')`
         // is the SESSION's branch. A branch session never touches the cache
         // (`result_cache_bypassed`), so this is belt-and-braces: no row that

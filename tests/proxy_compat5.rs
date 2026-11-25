@@ -10,8 +10,8 @@
 //!    4.42.1): runs.
 //! 2. A statement that starts with a block comment returns its rows: runs.
 //! 3. The type of an array parameter in `ParameterDescription`: open (`pgwire-rest`).
-//! 4. Session restore: `set_config` and `DISCARD ALL` run; SQL-level `PREPARE` / `EXECUTE`,
-//!    `pg_prepared_statements` (`sql-std`) and the `RESET` command tag (`pgwire-rest`) are open.
+//! 4. Session restore: `set_config`, `DISCARD ALL`, SQL-level `PREPARE` / `EXECUTE` and
+//!    `pg_prepared_statements` run; the `RESET` command tag (`pgwire-rest`) is open.
 //! 5. Fenced promotion: `pg_promote()` and `SWITCHOVER TO` exist and fence (tests in
 //!    `tests/physical_*.rs`); a stand-alone fence or demote of a running node is owned by
 //!    `ha-online` and gets its tests there.
@@ -252,7 +252,6 @@ async fn item4_set_config_and_discard_all() {
 }
 
 #[tokio::test]
-#[ignore = "5.0 package sql-std: EXECUTE returns no rows; PREPARE answers OK 0; no pg_prepared_statements"]
 async fn item4_sql_prepare_execute() {
     let port = server().await;
     let client = connect(port).await;

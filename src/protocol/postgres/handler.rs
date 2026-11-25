@@ -3390,6 +3390,7 @@ where
                     self.abort_implicit_block();
                     self.transaction_status = TransactionStatus::Idle;
                     self.prepared_statements.clear_all()?;
+                    self.database.discard_sql_prepared_for_session(self.session_id);
                     // Spec 03: PostgreSQL documents `DISCARD ALL` as equivalent
                     // to a sequence that includes `SELECT pg_advisory_unlock_all()`.
                     // Without this a pooled connection recycled after a failed
@@ -3426,6 +3427,7 @@ where
                 }
                 "PLANS" => {
                     self.prepared_statements.clear_all()?;
+                    self.database.discard_sql_prepared_for_session(self.session_id);
                 }
                 // Nano has no session-scoped temp tables or sequence caches to
                 // drop; accept and ack for client compatibility.
@@ -3561,6 +3563,9 @@ where
 
         if Self::is_sql_std_statement(trimmed) {
             return self.handle_sql_std_simple(query).await;
+        }
+        if Self::is_sql_prepared_statement(trimmed) {
+            return self.handle_sql_prepared_simple(query).await;
         }
 
         // Execute query through database

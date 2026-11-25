@@ -494,6 +494,8 @@ pub struct SessionScopedState {
     notices: parking_lot::Mutex<Vec<crate::SessionNotice>>,
     /// The SQL cursors this session has open (`DECLARE … CURSOR`), by name.
     cursors: crate::cursor::SessionCursors,
+    /// What `pg_prepared_statements` lists for this session.
+    prepared: crate::sql_prepared::SessionPrepared,
 }
 
 /// v07.3: a process-wide count of queued statement notices, so the listener's
@@ -557,6 +559,7 @@ impl SessionScopedState {
             cancel_secret: AtomicI64::new(CANCEL_NOT_ARMED),
             notices: parking_lot::Mutex::new(Vec::new()),
             cursors: crate::cursor::SessionCursors::new(engine_instance),
+            prepared: crate::sql_prepared::SessionPrepared::default(),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
         state
@@ -603,6 +606,7 @@ impl SessionScopedState {
             cancel_secret: AtomicI64::new(CANCEL_NOT_ARMED),
             notices: parking_lot::Mutex::new(Vec::new()),
             cursors: crate::cursor::SessionCursors::new(engine_instance),
+            prepared: crate::sql_prepared::SessionPrepared::default(),
         })
     }
 
@@ -632,6 +636,11 @@ impl SessionScopedState {
     /// The session's open SQL cursors.
     pub(crate) fn cursors(&self) -> &crate::cursor::SessionCursors {
         &self.cursors
+    }
+
+    /// The session's prepared statements, as `pg_prepared_statements` lists them.
+    pub(crate) fn prepared(&self) -> &crate::sql_prepared::SessionPrepared {
+        &self.prepared
     }
 
     /// `pg_backend_pid()`.
