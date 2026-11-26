@@ -33,7 +33,9 @@ const UTILITY_STATEMENTS: &[&str] = &[
     "CREATE TABLESPACE ts LOCATION '/tmp/x'",
     "RESET ALL",
     "RESET search_path",
-    "ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (100)",
+    // `c2`, not `c`: attaching a table that is a partition already is an error
+    // since 5.0 (ATTACH used to be a no-op).
+    "ALTER TABLE p ATTACH PARTITION c2 FOR VALUES FROM (100) TO (200)",
     "ALTER TABLE p DETACH PARTITION c",
 ];
 
@@ -44,6 +46,7 @@ fn setup() -> EmbeddedDatabase {
         .unwrap();
     db.execute("CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (100)")
         .unwrap();
+    db.execute("CREATE TABLE c2 (id INT, label TEXT)").unwrap();
     db
 }
 
@@ -133,6 +136,9 @@ fn utility_statement_inside_transaction_then_commit_persists_the_writes() {
 #[test]
 fn utility_statement_outside_a_transaction_still_succeeds() {
     let db = setup();
+    // A second database for the bare entry point: ATTACH and DETACH change the
+    // table now, so the same statement twice on one database is an error.
+    let plain = setup();
     let s = db.create_wire_session("u").unwrap();
     for stmt in UTILITY_STATEMENTS {
         db.execute_for_session(s, stmt)
@@ -141,7 +147,8 @@ fn utility_statement_outside_a_transaction_still_succeeds() {
             !db.session_in_transaction(s),
             "`{stmt}` must not open a transaction on its own"
         );
-        db.execute(stmt)
+        plain
+            .execute(stmt)
             .unwrap_or_else(|e| panic!("`{stmt}` through execute() must succeed, got: {e}"));
     }
     db.destroy_session(s).unwrap();
