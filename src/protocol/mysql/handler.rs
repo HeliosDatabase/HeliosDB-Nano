@@ -1019,6 +1019,17 @@ fn causes_implicit_commit(sql: &str) -> bool {
     false
 }
 
+/// `SET NODE ALIAS …` (only a build with `ha-tier1` has the statement).
+#[cfg(feature = "ha-tier1")]
+fn is_set_node_alias(sql: &str) -> bool {
+    crate::sql::Parser::is_set_node_alias(sql)
+}
+
+#[cfg(not(feature = "ha-tier1"))]
+fn is_set_node_alias(_sql: &str) -> bool {
+    false
+}
+
 #[inline]
 fn starts_with_icase(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len()
@@ -1970,7 +1981,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         }
 
         // ---- SET (session variables) — acknowledge silently ----
-        if starts_with_icase(trimmed, "SET ") {
+        // `SET NODE ALIAS` is a server-control statement, not a session
+        // variable: it goes to the engine, which refuses a session that may
+        // not administer (this listener's sessions never may).
+        if starts_with_icase(trimmed, "SET ") && !is_set_node_alias(trimmed) {
             return self.send_ok(0, 0).await;
         }
 

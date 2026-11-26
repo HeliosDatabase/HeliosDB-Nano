@@ -392,10 +392,10 @@ async fn the_mysql_wire_refuses_switchover() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// REVIEW: fails, see report. `SET NODE ALIAS` on the MySQL wire is answered
-/// OK by that listener's blanket `SET` acknowledgement: it never reaches the
-/// engine (nor the admin rule) and does nothing, yet the client is told it
-/// succeeded. A session that may not administer must get the 42501 refusal.
+/// `SET NODE ALIAS` on the MySQL wire used to be answered OK by that
+/// listener's blanket `SET` acknowledgement: it never reached the engine (nor
+/// the admin rule), yet the client was told it succeeded. It now reaches the
+/// engine, which gives a session that may not administer the 42501 refusal.
 #[tokio::test]
 async fn the_mysql_wire_refuses_set_node_alias() {
     let failures = mysql_refusals(&["SET NODE ALIAS 'spare' FOR 'no-such-node'"]).await;
