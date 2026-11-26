@@ -79,8 +79,8 @@ fn protect(db: &EmbeddedDatabase) {
 /// executed after it: the prepared primary-key fast path must not hand back a
 /// row the policy hides.
 ///
-/// REVIEW: fails, see report (the fast-select spec captured at PREPARE is used
-/// at EXECUTE without asking row-level security again; alice gets [3]).
+/// REVIEW: failed before d4b77340 (the fast-select spec captured at PREPARE was
+/// used at EXECUTE without asking row-level security again; alice got [3]).
 #[test]
 fn a_statement_prepared_before_the_policy_is_filtered_when_executed() {
     let db = db();
@@ -123,7 +123,8 @@ fn a_statement_prepared_after_the_policy_is_filtered() {
 /// refused (42501) or return exactly the rows alice owns; it must never
 /// return bob's row 3, whose title is the text 'alice'.
 ///
-/// REVIEW: fails, see report (alice reads [1, 3]: bob's row 3, not her row 2).
+/// REVIEW: failed before 5b6ff943 (alice read [1, 3]: bob's row 3, not her row
+/// 2). The read is now refused with 42501.
 #[test]
 fn a_union_all_whose_branches_put_the_column_in_different_positions_is_not_mis_filtered() {
     let db = db();
@@ -269,7 +270,7 @@ fn policies_die_with_the_table_and_follow_a_rename() {
 /// show more: a restore that loses the view's owner and gives the view to the
 /// restoring superuser widens it to every row.
 ///
-/// REVIEW: fails, see report.
+/// REVIEW: failed before 3ecc53e6 (bob read [1, 2, 3, 4]).
 #[test]
 fn a_restored_owner_rights_view_does_not_show_more_rows() {
     let src = db();
