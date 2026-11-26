@@ -20,7 +20,8 @@ Now each connection has its own variables:
   checked and no referential action runs, and `DROP TABLE` of a table that
   others reference succeeds (the foreign keys that named it are removed with
   it). With the checks on, that `DROP TABLE` is error 3730.
-- `sql_safe_updates`, `sql_select_limit`, `max_execution_time` (the statement timeout), `wait_timeout` (the idle limit
+- `sql_safe_updates`, `sql_select_limit` (only a LIMIT outside every
+  parenthesis is the statement's own), `max_execution_time` (the statement timeout), `wait_timeout` (the idle limit
   of the connection) and `innodb_lock_wait_timeout` take effect.
 - `sql_mode`, `time_zone`, `NAMES` and the character-set variables accept what
   this server is (strict, UTC, UTF-8) and refuse the rest with error 1231:
@@ -37,4 +38,4 @@ Now each connection has its own variables:
 - A statement cancelled by `KILL QUERY` is error 1317; one that ran past
   `max_execution_time` is error 3024. `CONNECTION_ID()` answers.
 
-Tests: `tests/mysql_session_vars.rs`, `tests/mysql_session_review_fixes.rs`.
+Tests: `tests/mysql_session_vars.rs`, `tests/mysql_session_review_fixes.rs`, `tests/mysql_select_limit_nested.rs`.

@@ -2340,7 +2340,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let is_select = starts_with_icase(trimmed, "SELECT")
             || starts_with_icase(trimmed, "WITH")
             || starts_with_icase(trimmed, "VALUES")
-            || starts_with_icase(trimmed, "TABLE ");
+            || starts_with_icase(trimmed, "TABLE ")
+            // `(SELECT ...) UNION (SELECT ...)`: a parenthesised query returns rows.
+            || trimmed.starts_with('(');
 
         // `autocommit = 0`: this statement opens the transaction it runs in,
         // unless it is one MySQL runs by itself.
@@ -3779,7 +3781,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let is_row_returning = starts_with_icase(trimmed, "SELECT")
             || starts_with_icase(trimmed, "WITH")
             || starts_with_icase(trimmed, "VALUES")
-            || starts_with_icase(trimmed, "TABLE ");
+            || starts_with_icase(trimmed, "TABLE ")
+            // `(SELECT ...) UNION (SELECT ...)`: a parenthesised query returns rows.
+            || trimmed.starts_with('(');
 
         // Statements the text dispatcher intercepts before reaching the
         // engine (SHOW / SET / BEGIN / @@vars / FOUND_ROWS() / …) keep the

@@ -158,7 +158,7 @@ values that describe what this server is are stored; any other is error 1231),
 | `sql_quote_show_create` | `ON` | stored | no effect in Nano: SHOW CREATE TABLE always quotes names |
 | `sql_require_primary_key` | `OFF` | one value | only OFF |
 | `sql_safe_updates` | `OFF` | effect | ON: an UPDATE or DELETE without WHERE and without LIMIT is refused (error 1175) |
-| `sql_select_limit` | `18446744073709551615` | effect | a SELECT without its own LIMIT returns at most this many rows |
+| `sql_select_limit` | `18446744073709551615` | effect | a SELECT without its own LIMIT returns at most this many rows; only a LIMIT outside every parenthesis is the statement's own, one inside a derived table, subquery or CTE is not |
 | `sql_warnings` | `OFF` | stored | no effect in Nano: stored and read back |
 | `ssl_kx_group` | (empty) | read only | read only: the TLS key-exchange group of this connection |
 | `system_time_zone` | `UTC` | read only | read only |

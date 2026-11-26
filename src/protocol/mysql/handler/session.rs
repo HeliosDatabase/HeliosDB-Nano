@@ -100,6 +100,35 @@ pub(super) fn view_has_word(view: &str, word: &str) -> bool {
         .any(|w| w == word)
 }
 
+/// Does the code of a statement hold `word` as a whole word outside every
+/// parenthesis? A LIMIT inside a derived table, a subquery or a CTE belongs to
+/// that query, not to the statement.
+pub(super) fn view_has_top_level_word(view: &str, word: &str) -> bool {
+    let mut depth = 0usize;
+    let mut current = String::new();
+    let mut found = false;
+    let mut finish = |current: &mut String, depth: usize| {
+        if depth == 0 && current == word {
+            found = true;
+        }
+        current.clear();
+    };
+    for c in view.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            current.push(c);
+            continue;
+        }
+        finish(&mut current, depth);
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    finish(&mut current, depth);
+    found
+}
+
 /// The first keyword of a statement's code.
 fn first_word(view: &str) -> &str {
     view.trim_start()
@@ -274,9 +303,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         None
     }
 
-    /// `sql_select_limit` for a SELECT that has no LIMIT of its own.
+    /// `sql_select_limit` for a SELECT that has no LIMIT of its own: a LIMIT inside
+    /// a subquery or derived table is not the statement's own.
     pub(super) fn select_row_limit(&self, view: &str) -> Option<usize> {
-        if !self.vars.is_set("sql_select_limit") || view_has_word(view, "LIMIT") {
+        if !self.vars.is_set("sql_select_limit") || view_has_top_level_word(view, "LIMIT") {
             return None;
         }
         let limit: u64 = self.vars.get_named("sql_select_limit")?.parse().ok()?;
