@@ -8,7 +8,8 @@
 //! the role that created the view, whoever reads it.
 //!
 //! ```text
-//! meta:viewsec:{view}   -> ViewSecurity   (only for security_invoker = false)
+//! meta:viewsec:{view}   -> ViewSecurity   (security_invoker = false, or an owner set by
+//!                                          ALTER VIEW … OWNER TO)
 //! ```
 //!
 //! The record names the view by its name and by the moment it was created, so
@@ -29,6 +30,9 @@ use crate::sql::LogicalPlan;
 use crate::storage::{StorageEngine, ViewMetadata};
 use crate::{Error, Result};
 
+/// Part of the refusal of `ALTER … OWNER TO` on a table (SQLSTATE 0A000).
+pub const OWNER_OF_A_VIEW_ONLY: &str = "only the owner of a view can be changed";
+
 /// Key family of the owner-rights views.
 pub const VIEW_PREFIX: &str = "meta:viewsec:";
 
@@ -42,6 +46,11 @@ struct ViewSecurity {
     owner: Option<String>,
     /// When the view this record is about was created, in nanoseconds.
     created_at: i64,
+    /// The view is read with the reader's rights: the record only names its
+    /// owner. Absent in the records of earlier builds, which are all of
+    /// owner-rights views.
+    #[serde(default)]
+    reader_rights: bool,
 }
 
 fn view_key(view: &str) -> Vec<u8> {
@@ -109,33 +118,114 @@ pub fn security_invoker_option(options: &sqlparser::ast::CreateTableOptions) -> 
     Ok(found)
 }
 
+/// The record of `view` as it is now, if it has one.
+fn current_record(storage: &StorageEngine, view: &ViewMetadata) -> Result<Option<ViewSecurity>> {
+    let Some(bytes) = storage.get(&view_key(&view.view_name))? else {
+        return Ok(None);
+    };
+    let record = decode(&view.view_name, &bytes)?;
+    // A record of an earlier view of this name.
+    Ok((record.created_at == created_at(view)).then_some(record))
+}
+
+/// The owner a view's record names; `None` inside is the bootstrap superuser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedOwner(Option<String>);
+
+/// The recorded owner of the view `view`, read before a `CREATE OR REPLACE`
+/// replaces it: `None` when there is no such view or it has no record.
+pub(crate) fn recorded_owner(storage: &StorageEngine, view: &str) -> Result<Option<RecordedOwner>> {
+    let views = storage.view_catalog();
+    if !views.view_exists(view)? {
+        return Ok(None);
+    }
+    Ok(current_record(storage, &views.get_view(view)?)?.map(|record| RecordedOwner(record.owner)))
+}
+
 /// Record whose rights the view just created is read with. `stored_at` is the
 /// creation time of the definition the statement wrote: when the stored view
 /// has another one, `IF NOT EXISTS` kept the view that was there, and so is
-/// its record kept.
+/// its record kept. `prior_owner` is [`recorded_owner`] of the view the
+/// statement replaced.
 pub(crate) fn record_created(
     storage: &StorageEngine,
     view: &str,
     security_invoker: Option<bool>,
     stored_at: chrono::DateTime<chrono::Utc>,
+    prior_owner: Option<RecordedOwner>,
 ) -> Result<()> {
     let stored = storage.view_catalog().get_view(view)?;
     if stored.created_at != stored_at {
         return Ok(());
     }
+    // As in PostgreSQL, a view keeps its owner when it is replaced. Nano does
+    // not check who may replace a view, so only a superuser keeps another
+    // role's ownership; anyone else who replaces a view becomes its owner,
+    // and never reads through it with another role's rights.
+    let kept = prior_owner.filter(|_| store::session_is_superuser(storage));
+    let (owner, reader_rights) = match (security_invoker == Some(false), kept) {
+        (true, Some(RecordedOwner(owner))) => (owner, false),
+        (true, None) => (store::creating_role(), false),
+        (false, Some(RecordedOwner(Some(owner)))) => (Some(owner), true),
+        // The reader's rights and no owner to keep: no record.
+        (false, _) => (None, true),
+    };
     let key = view_key(view);
-    if security_invoker == Some(false) {
+    if !reader_rights || owner.is_some() {
         let record = ViewSecurity {
-            owner: store::creating_role(),
+            owner,
             created_at: created_at(&stored),
+            reader_rights,
         };
         storage.put(&key, &encode(&record)?)?;
         storage.bump_schema_generation();
     } else if storage.get(&key)?.is_some() {
-        // CREATE OR REPLACE without the option: the reader's rights again.
+        // CREATE OR REPLACE without the option and no owner to keep: the
+        // reader's rights again.
         storage.delete(&key)?;
         storage.bump_schema_generation();
     }
+    Ok(())
+}
+
+/// `ALTER VIEW view OWNER TO role` (also spelled `ALTER TABLE`). `owner` is
+/// `None` for the bootstrap superuser. Only a superuser changes a view's
+/// owner: Nano has no role membership, and the owner of an owner-rights view
+/// decides which rows every reader of it sees.
+pub(crate) fn change_owner(storage: &StorageEngine, view: &str, owner: Option<String>) -> Result<()> {
+    let views = storage.view_catalog();
+    if !views.view_exists(view)? {
+        if storage.catalog().table_exists(view)? || storage.mv_catalog().view_exists(view).unwrap_or(false) {
+            return Err(Error::query_execution(format!(
+                "changing the owner of \"{view}\" is not supported: {OWNER_OF_A_VIEW_ONLY}"
+            )));
+        }
+        return Err(Error::query_execution(format!("relation \"{view}\" does not exist")));
+    }
+    if !store::session_is_superuser(storage) {
+        // "row-level security" in the text is what makes this SQLSTATE 42501.
+        return Err(Error::ConstraintViolation(format!(
+            "must be superuser to change the owner of view \"{view}\": its owner decides the row-level security of its readers"
+        )));
+    }
+    let stored = views.get_view(view)?;
+    let reader_rights = current_record(storage, &stored)?.is_none_or(|record| record.reader_rights);
+    let key = view_key(view);
+    if reader_rights && owner.is_none() {
+        // The reader's rights and the bootstrap superuser: nothing to record.
+        if storage.get(&key)?.is_some() {
+            storage.delete(&key)?;
+            storage.bump_schema_generation();
+        }
+        return Ok(());
+    }
+    let record = ViewSecurity {
+        owner,
+        created_at: created_at(&stored),
+        reader_rights,
+    };
+    storage.put(&key, &encode(&record)?)?;
+    storage.bump_schema_generation();
     Ok(())
 }
 
@@ -171,15 +261,10 @@ enum Rights {
 
 /// Whose rights `view` is read with.
 fn owner_rights(storage: &StorageEngine, view: &ViewMetadata) -> Result<Rights> {
-    let Some(bytes) = storage.get(&view_key(&view.view_name))? else {
-        return Ok(Rights::Reader);
-    };
-    let record = decode(&view.view_name, &bytes)?;
-    // A record of an earlier view of this name.
-    if record.created_at != created_at(view) {
-        return Ok(Rights::Reader);
-    }
-    Ok(Rights::Owner(record.owner))
+    Ok(match current_record(storage, view)? {
+        Some(record) if !record.reader_rights => Rights::Owner(record.owner),
+        _ => Rights::Reader,
+    })
 }
 
 /// The planned body of `view`, marked to be read with the owner's rights when
@@ -218,10 +303,14 @@ pub(crate) fn not_rewritten(view: &str) -> Error {
     ))
 }
 
-/// The statements a dump carries for the views read with their owner's
-/// rights: each view again, with the option. They run after the views were
-/// restored as written, and replace them.
-pub fn dump_statements(storage: &StorageEngine) -> Result<Vec<(String, String)>> {
+/// The statements a dump carries for the views with a record, per view: its
+/// owner (`ALTER VIEW … OWNER TO`), then, for a view read with its owner's
+/// rights, the view again with the option. They run after the views were
+/// restored as written (with the reader's rights). The owner comes first:
+/// the replacing `CREATE OR REPLACE` keeps it, so a restore that cannot set
+/// it (the role does not exist there, or the restoring role is not a
+/// superuser) fails before the view reads with any rights but the reader's.
+pub fn dump_statements(storage: &StorageEngine) -> Result<Vec<(String, Vec<String>)>> {
     use crate::storage::dump::{sql_text, ViewDump};
     let views = storage.view_catalog();
     let mut out = Vec::new();
@@ -236,10 +325,23 @@ pub fn dump_statements(storage: &StorageEngine) -> Result<Vec<(String, String)>>
             continue;
         }
         let view = views.get_view(&name)?;
-        if matches!(owner_rights(storage, &view)?, Rights::Reader) {
+        let Some(record) = current_record(storage, &view)? else {
+            continue;
+        };
+        let quoted = sql_text::quote_table_name(&name);
+        let mut statements = Vec::new();
+        if let Some(owner) = &record.owner {
+            statements.push(format!(
+                "ALTER VIEW {quoted} OWNER TO {};",
+                super::dump::quote_ident(owner)
+            ));
+        }
+        if record.reader_rights {
+            if !statements.is_empty() {
+                out.push((name, statements));
+            }
             continue;
         }
-        let quoted = sql_text::quote_table_name(&name);
         let plain = sql_text::view_ddl(&ViewDump {
             name: name.clone(),
             query_sql: view.query_sql,
@@ -247,10 +349,10 @@ pub fn dump_statements(storage: &StorageEngine) -> Result<Vec<(String, String)>>
         let body = plain
             .strip_prefix(&format!("CREATE VIEW {quoted} AS "))
             .ok_or_else(|| Error::storage(format!("the definition of view \"{name}\" cannot be written to a dump")))?;
-        out.push((
-            name,
-            format!("CREATE OR REPLACE VIEW {quoted} WITH (security_invoker = false) AS {body}"),
+        statements.push(format!(
+            "CREATE OR REPLACE VIEW {quoted} WITH (security_invoker = false) AS {body}"
         ));
+        out.push((name, statements));
     }
     Ok(out)
 }
@@ -298,6 +400,7 @@ mod tests {
         let record = ViewSecurity {
             owner: Some("alice".to_string()),
             created_at: 42,
+            reader_rights: false,
         };
         let mut bytes = encode(&record).unwrap();
         assert_eq!(decode("v", &bytes).unwrap(), record);

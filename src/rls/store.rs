@@ -527,6 +527,15 @@ pub(crate) fn creating_role() -> Option<String> {
     (!is_bootstrap_superuser(&role)).then(|| role.to_string())
 }
 
+/// Is the statement on this thread run by a superuser? No session (the
+/// embedded API, a script, a restore) is the bootstrap superuser.
+pub(crate) fn session_is_superuser(storage: &StorageEngine) -> bool {
+    let Some(role) = crate::session_login_user_tls() else {
+        return true;
+    };
+    is_bootstrap_superuser(&role) || matches!(storage.catalog().get_role(&role), Ok(Some(record)) if record.rolsuper)
+}
+
 /// Stage the deletion of everything this module stores for `table`, in the
 /// batch that drops the table. Best effort, like the drop's other cleanups: a
 /// record left behind names a table id that no longer exists, applies to

@@ -6,7 +6,7 @@ use super::store;
 use crate::storage::StorageEngine;
 use crate::Result;
 
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 

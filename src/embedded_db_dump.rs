@@ -449,11 +449,11 @@ impl DatabaseInterface for EmbeddedDatabase {
             }
         }
 
-        // Views read with their owner's rights: created again with the option.
-        for (view, statement) in crate::rls::view::dump_statements(&self.storage)? {
+        // Views with a recorded owner, and views read with their owner's rights.
+        for (view, statements) in crate::rls::view::dump_statements(&self.storage)? {
             objects.row_security.push(crate::storage::dump::RowSecurityDump {
                 table: view,
-                statements: vec![statement],
+                statements,
             });
         }
 

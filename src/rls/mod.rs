@@ -53,7 +53,7 @@ pub fn sqlstate_for_message(message: &str) -> Option<&'static str> {
     if message.starts_with(decide::INFINITE_RECURSION) {
         return Some("42P17");
     }
-    if message.contains(UNSUPPORTED_MARKER) {
+    if message.contains(UNSUPPORTED_MARKER) || message.contains(view::OWNER_OF_A_VIEW_ONLY) {
         return Some("0A000");
     }
     None

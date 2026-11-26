@@ -13,7 +13,6 @@
 
 use heliosdb_nano::session::{IsolationLevel, SessionId};
 use heliosdb_nano::{EmbeddedDatabase, Value};
-use tempfile::TempDir;
 
 fn int(v: &Value) -> i64 {
     match v {
@@ -374,7 +373,10 @@ fn a_materialized_view_over_an_owner_rights_view_is_refused() {
 
 #[test]
 fn the_owners_rights_survive_a_restart() {
-    let dir = TempDir::new().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("rls_view_owner")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
     {
         let db = EmbeddedDatabase::new(dir.path()).unwrap();
         seed(&db);
@@ -393,7 +395,11 @@ fn the_owners_rights_survive_a_restart() {
 #[test]
 fn a_dump_carries_the_option() {
     let src = db();
-    let dir = TempDir::new().unwrap();
+    // Under the target directory (mode 0700, removed when the test ends).
+    let dir = tempfile::Builder::new()
+        .prefix("rls_view_owner")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
 
     let sql_path = dir.path().join("dump.sql");
     src.dump_sql(&sql_path).unwrap();
@@ -403,6 +409,14 @@ fn a_dump_carries_the_option() {
         "{script}"
     );
     assert!(!script.contains("VIEW \"my_docs\" WITH"), "{script}");
+    // The owner goes with the view, before the option, as pg_dump writes it.
+    let owner_at = script.find("ALTER VIEW \"eng_docs\" OWNER TO \"curator\";");
+    let option_at = script.find("CREATE OR REPLACE VIEW \"eng_docs\" WITH (security_invoker = false)");
+    assert!(
+        owner_at.is_some() && option_at.is_some() && owner_at < option_at,
+        "{script}"
+    );
+    assert!(!script.contains("ALTER VIEW \"every_doc\" OWNER"), "{script}");
     let restored = EmbeddedDatabase::new_in_memory().unwrap();
     for role in ["alice", "bob", "curator"] {
         restored.execute(&format!("CREATE ROLE {role} LOGIN")).unwrap();
@@ -411,9 +425,11 @@ fn a_dump_carries_the_option() {
         .execute_sql_script(&script)
         .unwrap_or_else(|e| panic!("sql restore failed: {e}\n----\n{script}"));
     let alice = session(&restored, "alice");
-    // The restoring role owns the restored views: here the bootstrap superuser.
+    // Each restored view keeps its owner: every_doc the bootstrap superuser,
+    // eng_docs curator. (Before: the restoring role owned both, and eng_docs
+    // showed alice every row.)
     assert_eq!(ids(&restored, alice, "SELECT id FROM every_doc"), vec![1, 2, 3, 4, 5]);
-    assert_eq!(ids(&restored, alice, "SELECT id FROM eng_docs"), vec![1, 2, 3, 4, 5]);
+    assert_eq!(ids(&restored, alice, "SELECT id FROM eng_docs"), vec![1, 3, 5]);
     assert_eq!(ids(&restored, alice, "SELECT id FROM my_docs"), vec![1, 2]);
 
     let binary_path = dir.path().join("dump.heliodump");
@@ -425,6 +441,7 @@ fn a_dump_carries_the_option() {
     restored.restore_from_dump(&binary_path).unwrap();
     let alice = session(&restored, "alice");
     assert_eq!(ids(&restored, alice, "SELECT id FROM every_doc"), vec![1, 2, 3, 4, 5]);
+    assert_eq!(ids(&restored, alice, "SELECT id FROM eng_docs"), vec![1, 3, 5]);
     assert_eq!(ids(&restored, alice, "SELECT id FROM my_docs"), vec![1, 2]);
 }
 

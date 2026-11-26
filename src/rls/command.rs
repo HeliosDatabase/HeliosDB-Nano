@@ -1,5 +1,6 @@
-//! The statements: `CREATE POLICY`, `ALTER POLICY`, `DROP POLICY` and
-//! `ALTER TABLE … ENABLE | DISABLE | FORCE | NO FORCE ROW LEVEL SECURITY`.
+//! The statements: `CREATE POLICY`, `ALTER POLICY`, `DROP POLICY`,
+//! `ALTER TABLE … ENABLE | DISABLE | FORCE | NO FORCE ROW LEVEL SECURITY`, and
+//! `ALTER VIEW … OWNER TO` (the owner decides the rows of an owner-rights view).
 //!
 //! The planner turns the parsed statement into an [`RlsCommand`]; the executor
 //! runs it against the storage engine. Only the table's owner or a superuser
@@ -15,6 +16,19 @@ use super::store;
 use crate::sql::{LogicalPlan, Planner};
 use crate::storage::StorageEngine;
 use crate::{Error, Result};
+
+/// `ALTER VIEW v OWNER TO r` in the spelling the SQL parser reads
+/// (`ALTER TABLE`, which PostgreSQL accepts for a view too). Tried only for a
+/// statement that did not parse; `None` for any other text.
+pub fn rewrite_alter_view_owner(sql: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static OWNER: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    let owner = OWNER
+        .get_or_init(|| regex::Regex::new(r"(?is)^\s*ALTER\s+VIEW\s+(.+?\s+OWNER\s+TO\s+.+)$").ok())
+        .as_ref()?;
+    let rest = owner.captures(sql)?.get(1)?.as_str();
+    Some(format!("ALTER TABLE {rest}"))
+}
 
 /// The rule name `FORCE ROW LEVEL SECURITY` is carried under through the SQL
 /// parser, which has no grammar for it (see [`rewrite_force_syntax`]).
@@ -59,6 +73,9 @@ pub enum RlsCommand {
     },
     /// `ALTER TABLE … ROW LEVEL SECURITY` switches, in the order written.
     TableSwitches { table: String, switches: Vec<Switch> },
+    /// `ALTER VIEW … OWNER TO role` (or `ALTER TABLE`, which PostgreSQL also
+    /// accepts for a view).
+    ViewOwner { view: String, role: String },
 }
 
 impl RlsCommand {
@@ -68,7 +85,7 @@ impl RlsCommand {
             RlsCommand::CreatePolicy { .. } => "CREATE POLICY",
             RlsCommand::RenamePolicy { .. } | RlsCommand::AlterPolicy { .. } => "ALTER POLICY",
             RlsCommand::DropPolicy { .. } => "DROP POLICY",
-            RlsCommand::TableSwitches { .. } => "ALTER TABLE",
+            RlsCommand::TableSwitches { .. } | RlsCommand::ViewOwner { .. } => "ALTER TABLE",
         }
     }
 }
@@ -135,6 +152,16 @@ pub fn switch_of(operation: &AlterTableOperation) -> Option<Switch> {
 /// none is. A statement mixing a switch with another action is refused: the
 /// two are not applied as one change.
 pub fn plan_table_switches(table: &str, operations: &[AlterTableOperation]) -> Result<Option<LogicalPlan>> {
+    if let [AlterTableOperation::OwnerTo { new_owner }] = operations {
+        let role = match new_owner {
+            Owner::Ident(ident) => Planner::normalize_ident(ident),
+            Owner::CurrentRole | Owner::CurrentUser | Owner::SessionUser => CURRENT_ROLE.to_string(),
+        };
+        return Ok(Some(LogicalPlan::RowSecurity(RlsCommand::ViewOwner {
+            view: table.to_string(),
+            role,
+        })));
+    }
     let switches: Vec<Switch> = operations.iter().filter_map(switch_of).collect();
     if switches.is_empty() {
         return Ok(None);
@@ -275,16 +302,11 @@ fn require_table(storage: &StorageEngine, table: &str) -> Result<()> {
 /// Only the table's owner or a superuser changes its row-level security.
 /// (The merge point with the privilege gate's ownership check.)
 fn require_owner(storage: &StorageEngine, table: &str) -> Result<()> {
-    let Some(role) = crate::session_login_user_tls() else {
-        return Ok(());
-    };
-    if store::is_bootstrap_superuser(&role) {
+    if store::session_is_superuser(storage) {
         return Ok(());
     }
-    if matches!(storage.catalog().get_role(&role), Ok(Some(record)) if record.rolsuper) {
-        return Ok(());
-    }
-    if store::table_owner(storage, table)?.as_deref() == Some(&*role) {
+    let role = crate::session_login_user_tls();
+    if store::table_owner(storage, table)?.as_deref() == role.as_deref() {
         return Ok(());
     }
     // "row-level security" in the text is what makes this SQLSTATE 42501.
@@ -430,6 +452,14 @@ pub fn execute(storage: &StorageEngine, command: &RlsCommand) -> Result<()> {
                 }
             }
             store::write_table_security(storage, table, security)
+        }
+        RlsCommand::ViewOwner { view, role } => {
+            let role = resolve_roles(storage, vec![role.clone()])?
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::query_execution(format!("role \"{role}\" does not exist")))?;
+            let owner = (!store::is_bootstrap_superuser(&role)).then_some(role);
+            super::view::change_owner(storage, view, owner)
         }
     }
 }

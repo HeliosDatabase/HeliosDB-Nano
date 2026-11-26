@@ -1502,9 +1502,11 @@ fn handle_create_view(
     // Store the view
     let stored_at = metadata.created_at;
     let view_catalog = storage.view_catalog();
+    // 5.0: a replaced view keeps its recorded owner.
+    let prior_owner = crate::rls::view::recorded_owner(storage, name)?;
     view_catalog.create_view(metadata, if_not_exists, or_replace)?;
     // 5.0: whose rights the view is read with (`security_invoker`).
-    crate::rls::view::record_created(storage, name, security_invoker, stored_at)?;
+    crate::rls::view::record_created(storage, name, security_invoker, stored_at, prior_owner)?;
 
     tracing::info!("Successfully created view '{}'", name);
 
