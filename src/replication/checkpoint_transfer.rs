@@ -281,9 +281,13 @@ pub fn is_foreign_file_name(name: &str) -> bool {
 }
 
 /// [`is_foreign_file_name`], and the entry at `path` is a regular file (not
-/// a directory, not a symbolic link).
+/// a directory, not a symbolic link) — or the running server's admin socket,
+/// the one entry of a data directory that is not a regular file and still
+/// belongs there (`crate::admin::socket`): passed over like a user's file.
 fn is_foreign_file(name: &str, path: &Path) -> bool {
-    is_foreign_file_name(name) && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+    is_foreign_file_name(name)
+        && fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() || crate::admin::is_admin_socket_entry(name, &metadata))
 }
 
 fn valid_identity(value: &str) -> bool {

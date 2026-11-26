@@ -211,6 +211,11 @@ pub struct BackendSnapshot {
     pub client_addr: Option<String>,
     pub client_port: Option<i32>,
     pub backend_start: i64,
+    /// The listener the session arrived on (`admin`, `unix`, `tcp`, `tls`,
+    /// `mysql`), `None` for a backend no listener accepted.
+    pub listener: Option<&'static str>,
+    /// How it logged in (`peer`, `scram`, `password`, `md5`, `trust`).
+    pub auth_method: Option<&'static str>,
 }
 
 /// Snapshot the live backends of ONE open database, ordered by pid so the view
@@ -372,6 +377,10 @@ pub struct SessionScopedState {
     /// The login identity (`pg_stat_activity.usename`), republished by
     /// `Session::set_login` after authentication.
     username: parking_lot::RwLock<String>,
+    /// The listener this session arrived on and how it logged in
+    /// (`crate::admin`): `None` for the embedded funnels, which no listener
+    /// accepted and which the admin rule does not restrict.
+    origin: parking_lot::RwLock<Option<crate::admin::SessionOrigin>>,
     /// Peer address, when the listener knows one (`None` on the embedded
     /// funnels and over an in-memory duplex stream).
     client_addr: parking_lot::RwLock<Option<String>>,
@@ -535,6 +544,7 @@ impl SessionScopedState {
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
             username: parking_lot::RwLock::new(String::new()),
+            origin: parking_lot::RwLock::new(None),
             client_addr: parking_lot::RwLock::new(None),
             client_port: AtomicI32::new(0),
             seq_currval: parking_lot::RwLock::new(HashMap::new()),
@@ -580,6 +590,8 @@ impl SessionScopedState {
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
             username: parking_lot::RwLock::new(String::new()),
+            // An HTTP request or an MCP call: never an administrator's session.
+            origin: parking_lot::RwLock::new(Some(crate::admin::SessionOrigin::request())),
             client_addr: parking_lot::RwLock::new(None),
             client_port: AtomicI32::new(0),
             seq_currval: parking_lot::RwLock::new(HashMap::new()),
@@ -930,6 +942,16 @@ impl SessionScopedState {
         slot.push_str(name);
     }
 
+    /// Publish the listener this session arrived on and how it logged in.
+    pub fn set_origin(&self, origin: crate::admin::SessionOrigin) {
+        *self.origin.write() = Some(origin);
+    }
+
+    /// Where this session came from; `None` for the embedded funnels.
+    pub fn origin(&self) -> Option<crate::admin::SessionOrigin> {
+        *self.origin.read()
+    }
+
     /// Stamp the peer address a listener accepted the connection from.
     pub fn set_client_address(&self, addr: Option<&str>, port: i32) {
         *self.client_addr.write() = addr.map(str::to_string);
@@ -1099,6 +1121,7 @@ impl SessionScopedState {
     /// One row of `pg_stat_activity`.
     pub fn snapshot(&self) -> BackendSnapshot {
         let port = self.client_port.load(Ordering::Relaxed);
+        let origin = self.origin();
         BackendSnapshot {
             pid: self.backend_pid,
             username: self.username.read().clone(),
@@ -1106,6 +1129,10 @@ impl SessionScopedState {
             client_addr: self.client_addr.read().clone(),
             client_port: (port != 0).then_some(port),
             backend_start: self.backend_start,
+            listener: origin.map(|origin| origin.listener.as_str()),
+            auth_method: origin
+                .and_then(|origin| origin.auth)
+                .map(crate::admin::AuthKind::as_str),
         }
     }
 }

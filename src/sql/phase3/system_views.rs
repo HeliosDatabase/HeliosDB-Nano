@@ -2964,6 +2964,11 @@ impl SystemViewRegistry {
                     sv_col("state_change", DataType::Timestamp),
                     sv_col("state", DataType::Text),
                     sv_col("query", DataType::Text),
+                    // Who is administering: the listener the session arrived
+                    // on and how it logged in (`crate::admin`). After
+                    // PostgreSQL's columns, so positions before them hold.
+                    sv_col("listener", DataType::Text),
+                    sv_col("auth_method", DataType::Text),
                 ],
             },
             description: "One row per live backend (connection), joinable on pg_backend_pid()".to_string(),
@@ -4189,6 +4194,11 @@ impl SystemViewRegistry {
                         Value::Null
                     },
                     Value::Null, // query
+                    // Shown for every backend, like `usename`: who is on the
+                    // admin path is what an operator reads this view for.
+                    b.listener.map_or(Value::Null, |name| Value::String(name.to_string())),
+                    b.auth_method
+                        .map_or(Value::Null, |name| Value::String(name.to_string())),
                 ])
             })
             .collect()

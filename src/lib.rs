@@ -241,6 +241,7 @@
 #![allow(unused_variables)]
 
 // Public modules
+pub mod admin; // Who may administer a running server: the admin socket and the one rule
 pub mod advisory_lock; // PostgreSQL pg_advisory_lock family (process-global lock table)
 pub mod ai; // AI/NL query module
 pub mod api; // REST API module

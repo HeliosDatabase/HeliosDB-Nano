@@ -2280,6 +2280,26 @@ pub struct ServerConfig {
     /// `--mysql-tls-post-quantum` (the CLI flag is authoritative).
     #[serde(default = "default_tls_post_quantum")]
     pub mysql_tls_post_quantum: bool,
+    /// The admin socket: the Unix socket the server's own operating-system
+    /// user administers the running server through (`--admin-socket`).
+    /// Unset: `.s.hdb.admin` inside the data directory (none for an
+    /// in-memory server). A path puts it there instead; `"off"` disables it.
+    #[serde(default)]
+    pub admin_socket: Option<String>,
+    /// Permissions of the PostgreSQL Unix socket (`--pg-socket-dir`), octal.
+    /// Default `"0770"`: the server's user and group. `"0777"` lets every
+    /// local user connect (authentication still applies).
+    #[serde(default = "default_socket_mode")]
+    pub pg_socket_mode: String,
+    /// Permissions of the MySQL Unix socket (`--mysql-socket`), octal.
+    /// Default `"0770"`. That socket has no login, so this mode is what
+    /// decides who may use it.
+    #[serde(default = "default_socket_mode")]
+    pub mysql_socket_mode: String,
+}
+
+fn default_socket_mode() -> String {
+    format!("{:04o}", crate::admin::socket::DEFAULT_SOCKET_MODE)
 }
 
 impl Default for ServerConfig {
@@ -2308,11 +2328,29 @@ impl Default for ServerConfig {
             mysql_tls_cert_path: None,
             mysql_tls_key_path: None,
             mysql_tls_post_quantum: default_tls_post_quantum(),
+            admin_socket: None,
+            pg_socket_mode: default_socket_mode(),
+            mysql_socket_mode: default_socket_mode(),
         }
     }
 }
 
 impl ServerConfig {
+    /// The permissions `[server] pg_socket_mode` asks for.
+    pub fn pg_socket_mode_bits(&self) -> crate::Result<u32> {
+        Self::socket_mode_bits("pg_socket_mode", &self.pg_socket_mode)
+    }
+
+    /// The permissions `[server] mysql_socket_mode` asks for.
+    pub fn mysql_socket_mode_bits(&self) -> crate::Result<u32> {
+        Self::socket_mode_bits("mysql_socket_mode", &self.mysql_socket_mode)
+    }
+
+    fn socket_mode_bits(key: &str, raw: &str) -> crate::Result<u32> {
+        crate::admin::socket::parse_socket_mode(raw)
+            .map_err(|why| crate::Error::config(format!("invalid value for [server] {key} = \"{raw}\": {why}")))
+    }
+
     /// GH#28: validate the connection-lifetime keys. Every duration must be
     /// PostgreSQL GUC syntax and `max_connections_warn_percent` must be
     /// 0..=100. Called from [`Config::validate`] and explicitly by
@@ -2344,6 +2382,8 @@ impl ServerConfig {
                 self.max_connections_warn_percent
             )));
         }
+        self.pg_socket_mode_bits()?;
+        self.mysql_socket_mode_bits()?;
         Ok(())
     }
 }
