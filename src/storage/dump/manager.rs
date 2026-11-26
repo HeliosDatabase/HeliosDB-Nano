@@ -134,6 +134,21 @@ pub struct SchemaObjects {
     /// policies and switches. Appended last: a dump written before the field
     /// existed is read without it ([`SchemaObjects::from_dump_bytes`]).
     pub row_security: Vec<RowSecurityDump>,
+    /// The `COMMENT ON` statements of the stored comments, tables before their
+    /// columns. Not part of the bincode layout above (a file written before
+    /// comments were stored has none): the binary writer appends them after it
+    /// in the `SCHM` section, where a reader that does not know them stops.
+    #[serde(skip)]
+    pub comments: Vec<CommentDump>,
+}
+
+/// One stored comment, as the statement that makes it again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommentDump {
+    /// The table the comment belongs to (its own, a column's, a constraint's).
+    pub table: Option<String>,
+    /// `COMMENT ON … IS '…';`
+    pub statement: String,
 }
 
 /// One table's row-level security, as statements.
@@ -168,6 +183,7 @@ impl SchemaObjects {
                     views: old.views,
                     not_carried: old.not_carried,
                     row_security: Vec::new(),
+                    comments: Vec::new(),
                 }),
                 Err(_) => Err(current),
             }
@@ -182,6 +198,7 @@ impl SchemaObjects {
             && self.views.is_empty()
             && self.not_carried.is_empty()
             && self.row_security.is_empty()
+            && self.comments.is_empty()
     }
 
     /// The identity columns recorded for `table`.
@@ -677,6 +694,7 @@ impl DumpManager {
             objects.indexes.retain(|i| in_dump(&i.table));
             objects.identity_columns.retain(|(t, _)| in_dump(t));
             objects.row_security.retain(|r| in_dump(&r.table));
+            objects.comments.retain(|c| c.table.as_deref().is_some_and(in_dump));
         }
         // Postgres: anything without a portable spelling is a comment.
         let mut unportable_indexes: Vec<String> = Vec::new();
@@ -855,7 +873,15 @@ impl DumpManager {
             }
         }
 
-        // Phase 7 — row-level security, after the rows: a restore run by a role
+        // Phase 7 — comments, once everything they describe exists.
+        if !objects.comments.is_empty() {
+            writeln!(writer, "\n-- Comments").map_err(w)?;
+            for comment in &objects.comments {
+                writeln!(writer, "{}", comment.statement).map_err(w)?;
+            }
+        }
+
+        // Phase 8 — row-level security, after the rows: a restore run by a role
         // the policies apply to could otherwise not load them. The roles a
         // policy names are not in the dump and must exist where it is restored.
         if write_ddl && !objects.row_security.is_empty() {
@@ -1033,8 +1059,15 @@ impl DumpManager {
 
         // Format v3: the schema objects, after every table.
         if !objects.is_empty() {
-            let objects_bytes = bincode::serialize(&objects)
+            let mut objects_bytes = bincode::serialize(&objects)
                 .map_err(|e| Error::storage(format!("Failed to serialize schema objects: {}", e)))?;
+            // The comments follow the schema objects' own bytes (see `comments`).
+            if !objects.comments.is_empty() {
+                objects_bytes.extend(
+                    bincode::serialize(&objects.comments)
+                        .map_err(|e| Error::storage(format!("Failed to serialize comments: {}", e)))?,
+                );
+            }
             writer
                 .write_all(b"SCHM")
                 .map_err(|e| Error::storage(format!("Failed to write schema marker: {}", e)))?;
@@ -1428,10 +1461,18 @@ impl DumpManager {
                     reader
                         .read_exact(&mut bytes)
                         .map_err(|e| Error::storage(format!("Failed to read schema objects: {}", e)))?;
-                    schema_objects = Some(
-                        SchemaObjects::from_dump_bytes(&bytes)
-                            .map_err(|e| Error::storage(format!("Failed to deserialize schema objects: {}", e)))?,
-                    );
+                    let mut objects = SchemaObjects::from_dump_bytes(&bytes)
+                        .map_err(|e| Error::storage(format!("Failed to deserialize schema objects: {}", e)))?;
+                    // What follows the schema objects' own bytes: the comments.
+                    let used = bincode::serialized_size(&objects)
+                        .ok()
+                        .and_then(|used| usize::try_from(used).ok())
+                        .unwrap_or(bytes.len());
+                    if let Some(rest) = bytes.get(used..).filter(|rest| !rest.is_empty()) {
+                        objects.comments = bincode::deserialize(rest)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize comments: {}", e)))?;
+                    }
+                    schema_objects = Some(objects);
                     continue;
                 }
                 _ => {

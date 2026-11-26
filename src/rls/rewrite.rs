@@ -1032,6 +1032,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::AlterTableDropColumn { .. }
             | sql::LogicalPlan::AlterTableRenameColumn { .. }
             | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | sql::LogicalPlan::AlterTableAlterColumn { .. }
             | sql::LogicalPlan::AlterTableRename { .. }
             | sql::LogicalPlan::AlterTableSetSchema { .. }
             | sql::LogicalPlan::AlterTableAddForeignKey { .. }
