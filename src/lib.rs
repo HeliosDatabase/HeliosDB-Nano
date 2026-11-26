@@ -4626,6 +4626,12 @@ impl EmbeddedDatabase {
         if !spec.select.layout.is_current() {
             return None;
         }
+        // 5.0: row-level security is decided at EXECUTE. The spec was built
+        // for the policies of PREPARE time, and a policy or switch added since
+        // does not move the layout epoch.
+        if self.tenant_manager.should_apply_rls(&spec.select.table_name, "SELECT") {
+            return None;
+        }
         spec.select.layout.record();
         let mut value = match params.get(spec.param_index - 1) {
             Some(value) => value.clone(),
