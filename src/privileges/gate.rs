@@ -534,6 +534,7 @@ impl<'a> Gate<'a> {
             | P::AlterTableDropColumn { table_name, .. }
             | P::AlterTableRenameColumn { table_name, .. }
             | P::AlterTableAlterColumnNullability { table_name, .. }
+            | P::AlterTableAlterColumn { table_name, .. }
             | P::AlterTableRename { table_name, .. }
             | P::AlterTableAlterConstraintEnforcement { table_name, .. }
             | P::AlterTableDropConstraint { table_name, .. }
@@ -556,6 +557,20 @@ impl<'a> Gate<'a> {
                 self.require_references(references_table, references_columns)
             }
             P::AlterTableMulti { operations } => operations.iter().try_for_each(|op| self.statement(op)),
+            // Policies and the row-level security switches belong to the
+            // table's owner, as in PostgreSQL; so does a view's owner change.
+            P::RowSecurity(command) => {
+                use crate::rls::RlsCommand as R;
+                match command {
+                    R::CreatePolicy { table, .. }
+                    | R::RenamePolicy { table, .. }
+                    | R::AlterPolicy { table, .. }
+                    | R::DropPolicy { table, .. }
+                    | R::TableSwitches { table, .. } => self.require_relation_owner(table),
+                    R::ViewOwner { view, .. } => self.require_relation_owner(view),
+                }
+            }
+            P::ViewAsOwner { .. } => self.walk(plan),
             P::DropIndex { name, .. } => {
                 match self.storage.catalog().get_index_definition(name) {
                     Ok(Some(definition)) => self.require_relation_owner(&definition.table_name),
@@ -1331,6 +1346,9 @@ impl<'g, 'a> Walk<'g, 'a> {
                 Scope::default()
             }
             P::Explain { input, .. } => self.plan(input),
+            // A view read with its owner's rights (row-level security): the
+            // scans under it carry the view chain (`views::mark_expansion`).
+            P::ViewAsOwner { input, .. } => self.plan(input),
             // A statement that is not a query, met inside one (never produced
             // by the planner): checked as a statement of its own.
             other => {

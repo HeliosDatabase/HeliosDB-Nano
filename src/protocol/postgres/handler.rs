@@ -498,7 +498,6 @@ impl StartupError {
                 crate::network::protocol::sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
                 wire_message,
             ),
-            ),
             Self::InsufficientPrivilege(wire_message) => (
                 Error::query_execution(wire_message.clone()),
                 crate::network::protocol::sqlstate::INSUFFICIENT_PRIVILEGE,
