@@ -401,7 +401,7 @@ fn disable_trigger_user_stops_and_enable_restarts_every_trigger() {
     assert_eq!(log_lines(&db), vec!["t1", "t2"]);
 }
 
-/// REVIEW: fails, see report. Accepted at CREATE; PostgreSQL refuses it (42P17).
+/// PostgreSQL refuses it (42P17).
 #[test]
 fn a_delete_trigger_whose_when_reads_new_is_refused_at_create() {
     let db = db_with_tables();

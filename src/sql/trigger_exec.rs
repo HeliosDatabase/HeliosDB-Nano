@@ -70,6 +70,8 @@ pub const TRIGGER_ROUTE_MARKER: &str = "cannot fire the triggers of table";
 
 /// Marks a `NEW`/`OLD` record used where the event has none (SQLSTATE 55000).
 pub const RECORD_NOT_ASSIGNED_MARKER: &str = "is not assigned yet";
+/// A WHEN condition that reads a row the trigger's events do not have (42P17).
+pub const WHEN_CANNOT_REFERENCE: &str = "a WHEN condition cannot reference";
 
 /// Marks a trigger function that ends without `RETURN` (SQLSTATE 2F005).
 pub const NO_RETURN_MARKER: &str = "control reached end of trigger function without RETURN";
@@ -650,8 +652,6 @@ pub(crate) fn substitute(call: &TriggerCall<'_>, sql: &str) -> Result<String> {
     Ok(out)
 }
 
-/// The byte length of the quoted span `text` starts with: a string literal, a
-/// quoted identifier, a comment or a dollar-quoted string. `None` when `text`
 /// The SQL literal of one field of NEW or OLD. Date and time values carry
 /// their type (`CAST('…' AS TIMESTAMP)`), so the function can do arithmetic and
 /// comparisons on them; the plain text literal would make them strings.
@@ -669,6 +669,8 @@ fn typed_literal(value: &Value, column: Option<&crate::Column>) -> String {
     format!("CAST({} AS {target})", value_to_sql_literal(value))
 }
 
+/// The byte length of the quoted span `text` starts with: a string literal, a
+/// quoted identifier, a comment or a dollar-quoted string. `None` when `text`
 /// starts with none of them. An unterminated span runs to the end.
 pub(crate) fn quoted_span(text: &str) -> Option<usize> {
     let mut chars = text.char_indices();
@@ -730,6 +732,9 @@ pub fn sqlstate_for_message(message: &str) -> Option<&'static str> {
     }
     if message.contains(TRIGGER_UNSUPPORTED_MARKER) || message.contains(TRIGGER_ROUTE_MARKER) {
         return Some("0A000");
+    }
+    if message.contains(WHEN_CANNOT_REFERENCE) {
+        return Some("42P17");
     }
     if message.contains(RECORD_NOT_ASSIGNED_MARKER) {
         return Some("55000");
@@ -806,11 +811,6 @@ mod tests {
     }
 
     #[test]
-    fn quoted_text_qualified_names_and_calls_are_left_alone() {
-        let schema = schema();
-        let call = call(&schema, &[]);
-        let sql = "SELECT 'NEW.id', \"NEW\".id, t.new, x.TG_OP, tg_op(), $q$ NEW.id $q$ -- NEW.id";
-    #[test]
     fn date_and_time_fields_become_typed_literals() {
         let schema = Schema {
             columns: vec![
@@ -837,6 +837,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn quoted_text_qualified_names_and_calls_are_left_alone() {
+        let schema = schema();
+        let call = call(&schema, &[]);
+        let sql = "SELECT 'NEW.id', \"NEW\".id, t.new, x.TG_OP, tg_op(), $q$ NEW.id $q$ -- NEW.id";
         assert_eq!(substitute(&call, sql).unwrap(), sql);
     }
 

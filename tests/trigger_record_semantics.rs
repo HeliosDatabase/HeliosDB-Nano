@@ -296,3 +296,75 @@ fn date_and_time_fields_compare_as_dates_and_times() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A WHEN condition cannot read a row the trigger's events do not have
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_when_condition_that_reads_a_missing_row_is_refused_at_create() {
+    let db = db_with_tables();
+    function(&db, "audit", "BEGIN RETURN NULL; END");
+    let delete_new = db
+        .execute(
+            "CREATE TRIGGER t_del BEFORE DELETE ON items FOR EACH ROW WHEN (NEW.qty > 0) \
+             EXECUTE FUNCTION audit()",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(delete_new.contains("cannot reference NEW"), "{delete_new}");
+    let insert_old = db
+        .execute(
+            "CREATE TRIGGER t_ins BEFORE INSERT ON items FOR EACH ROW WHEN (OLD.qty > 0) \
+             EXECUTE FUNCTION audit()",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(insert_old.contains("cannot reference OLD"), "{insert_old}");
+    // Nothing was created.
+    assert_eq!(rows(&db, "SELECT count(*) FROM pg_catalog.pg_trigger"), vec!["0"]);
+}
+
+#[test]
+fn a_when_condition_on_rows_the_events_have_is_accepted_and_fires() {
+    for family in FAMILIES {
+        let db = db_with_tables();
+        function(
+            &db,
+            "note",
+            "BEGIN INSERT INTO log (line) VALUES (TG_NAME || ' ' || TG_OP); RETURN NEW; END",
+        );
+        ok(
+            &db,
+            family,
+            "CREATE TRIGGER t_changed AFTER UPDATE ON items FOR EACH ROW WHEN (OLD.qty IS DISTINCT FROM NEW.qty) \
+             EXECUTE FUNCTION note()",
+        );
+        ok(
+            &db,
+            family,
+            "CREATE TRIGGER t_positive BEFORE INSERT OR UPDATE ON items FOR EACH ROW WHEN (NEW.qty > 0) \
+             EXECUTE FUNCTION note()",
+        );
+        ok(
+            &db,
+            family,
+            "CREATE TRIGGER t_gone AFTER DELETE ON items FOR EACH ROW WHEN (OLD.qty > 5) EXECUTE FUNCTION note()",
+        );
+        ok(&db, family, "INSERT INTO items VALUES (1, 10, 'a')");
+        ok(&db, family, "UPDATE items SET qty = 10, tag = 'b' WHERE id = 1");
+        ok(&db, family, "UPDATE items SET qty = 11 WHERE id = 1");
+        ok(&db, family, "DELETE FROM items WHERE id = 1");
+        assert_eq!(
+            log_lines(&db),
+            vec![
+                "t_positive INSERT",
+                "t_positive UPDATE",
+                "t_positive UPDATE",
+                "t_changed UPDATE",
+                "t_gone DELETE"
+            ],
+            "{family:?}"
+        );
+    }
+}

@@ -33,7 +33,7 @@ use crate::sql::procedural::ProceduralBlock;
 use crate::sql::trigger_exec::{
     self, InlineTriggerBody, NestingGuard, TriggerCall, TriggerExecInfo, TriggerOp, TriggerReturn,
     INLINE_TRIGGER_FUNCTION, RECORD_NOT_ASSIGNED_MARKER, TRIGGER_FUNCTION_MISSING_MARKER, TRIGGER_ROUTE_MARKER,
-    TRIGGER_UNSUPPORTED_MARKER,
+    TRIGGER_UNSUPPORTED_MARKER, WHEN_CANNOT_REFERENCE,
 };
 use crate::sql::trigger_syntax::{decode_drop_function, plain_or_quoted, TriggerTarget, ANY_TABLE};
 use crate::sql::triggers::{FiringTrigger, TableTriggers, TriggerDefinition, TriggerRowContext};
@@ -683,6 +683,22 @@ impl EmbeddedDatabase {
                 if text.contains("NEW") || text.contains("OLD") || text.contains("Column") {
                     return refuse("a WHEN condition that reads the row on a statement-level trigger");
                 }
+            }
+        }
+        if let Some(condition) = when_condition {
+            // PostgreSQL (42P17): a WHEN condition cannot reference a row the
+            // trigger's events do not have.
+            let text = format!("{condition:?}").to_ascii_lowercase();
+            let reads = |record: &str| text.contains(&format!("table: some(\"{record}\")"));
+            if events.iter().any(|e| matches!(e, TriggerEvent::Delete)) && reads("new") {
+                return Err(Error::query_execution(format!(
+                    "CREATE TRIGGER \"{name}\": {WHEN_CANNOT_REFERENCE} NEW values: a DELETE trigger has no NEW row"
+                )));
+            }
+            if events.iter().any(|e| matches!(e, TriggerEvent::Insert)) && reads("old") {
+                return Err(Error::query_execution(format!(
+                    "CREATE TRIGGER \"{name}\": {WHEN_CANNOT_REFERENCE} OLD values: an INSERT trigger has no OLD row"
+                )));
             }
         }
         for event in events {
