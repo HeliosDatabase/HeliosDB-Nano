@@ -592,15 +592,12 @@ pub(crate) fn substitute(call: &TriggerCall<'_>, sql: &str) -> Result<String> {
                 if let Some((column, remaining)) = take_identifier(field) {
                     let index = field_index(call.schema, record, &column)?;
                     let values = if is_new { call.new.as_ref() } else { call.old.as_ref() };
-                    let Some(values) = values else {
-                        return Err(Error::query_execution(format!(
-                            "record \"{record}\" {RECORD_NOT_ASSIGNED_MARKER}: a {} {} trigger has no {} row",
-                            call.op.as_str(),
-                            call.level,
-                            record.to_ascii_uppercase()
-                        )));
-                    };
-                    out.push_str(&value_to_sql_literal(values.get(index).unwrap_or(&Value::Null)));
+                    // A record the event does not have (OLD on INSERT, NEW on
+                    // DELETE, either in a statement-level trigger) reads as NULL.
+                    match values.and_then(|values| values.get(index)) {
+                        Some(value) => out.push_str(&value_to_sql_literal(value)),
+                        None => out.push_str("NULL"),
+                    }
                     rest = remaining;
                     continue;
                 }
@@ -800,17 +797,28 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_field_and_a_missing_record_are_errors() {
+    fn an_unknown_field_is_an_error() {
         let schema = schema();
-        let mut call = call(&schema, &[]);
+        let call = call(&schema, &[]);
         assert!(substitute(&call, "SELECT NEW.nope")
             .unwrap_err()
             .to_string()
             .contains("has no field"));
+    }
+
+    #[test]
+    fn a_record_the_event_does_not_have_reads_as_null() {
+        let schema = schema();
+        let mut call = call(&schema, &[]);
         call.old = None;
-        let err = substitute(&call, "SELECT OLD.id").unwrap_err().to_string();
-        assert!(err.contains(RECORD_NOT_ASSIGNED_MARKER), "{err}");
-        assert_eq!(sqlstate_for_message(&err), Some("55000"));
+        assert_eq!(substitute(&call, "SELECT OLD.id, NEW.id").unwrap(), "SELECT NULL, 2");
+        call.new = None;
+        assert_eq!(
+            substitute(&call, "SELECT OLD.note, NEW.id").unwrap(),
+            "SELECT NULL, NULL"
+        );
+        // The field must still exist.
+        assert!(substitute(&call, "SELECT OLD.nope").is_err());
     }
 
     #[test]

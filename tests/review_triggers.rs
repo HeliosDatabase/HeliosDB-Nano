@@ -123,7 +123,7 @@ fn a_statement_level_trigger_that_returns_new_does_not_fail_the_statement() {
     }
 }
 
-/// REVIEW: fails, see report. One function for INSERT OR UPDATE that reads
+/// One function for INSERT OR UPDATE that reads
 /// OLD in a condition guarded by TG_OP: OLD is NULL on INSERT in PostgreSQL,
 /// so the INSERT succeeds there.
 #[test]

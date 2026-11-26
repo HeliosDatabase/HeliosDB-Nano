@@ -124,3 +124,81 @@ fn a_truncate_trigger_that_returns_new_lets_the_truncate_run() {
         assert_eq!(log_lines(&db), vec!["BEFORE TRUNCATE", "AFTER TRUNCATE"], "{family:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// NEW and OLD where the event does not have them read as NULL
+// ---------------------------------------------------------------------------
+
+/// A DELETE has OLD and no NEW; the function can test both.
+#[test]
+fn new_reads_as_null_in_a_delete_trigger() {
+    for family in FAMILIES {
+        let db = db_with_tables();
+        function(
+            &db,
+            "look",
+            "BEGIN \
+               IF NEW.qty IS NULL THEN INSERT INTO log (line) VALUES ('new is null'); END IF; \
+               IF OLD.qty IS NOT NULL THEN INSERT INTO log (line) VALUES ('old ' || OLD.qty); END IF; \
+               RETURN OLD; \
+             END",
+        );
+        ok(
+            &db,
+            family,
+            "CREATE TRIGGER items_look BEFORE DELETE ON items FOR EACH ROW EXECUTE FUNCTION look()",
+        );
+        ok(&db, family, "INSERT INTO items VALUES (1, 10, 'a')");
+        ok(&db, family, "DELETE FROM items WHERE id = 1");
+        assert_eq!(log_lines(&db), vec!["new is null", "old 10"], "{family:?}");
+        assert!(rows(&db, "SELECT id FROM items").is_empty(), "{family:?}");
+    }
+}
+
+/// A statement-level trigger has neither row.
+#[test]
+fn both_records_read_as_null_in_a_statement_level_trigger() {
+    for family in FAMILIES {
+        let db = db_with_tables();
+        function(
+            &db,
+            "look_stmt",
+            "BEGIN \
+               IF NEW.id IS NULL AND OLD.id IS NULL THEN INSERT INTO log (line) VALUES ('no rows'); END IF; \
+               RETURN NULL; \
+             END",
+        );
+        ok(
+            &db,
+            family,
+            "CREATE TRIGGER items_stmt AFTER INSERT ON items FOR EACH STATEMENT EXECUTE FUNCTION look_stmt()",
+        );
+        ok(&db, family, "INSERT INTO items VALUES (1, 10, 'a')");
+        assert_eq!(log_lines(&db), vec!["no rows"], "{family:?}");
+    }
+}
+
+/// One function for INSERT and UPDATE that reads OLD behind a `TG_OP` test
+/// and also bare: on INSERT OLD is NULL and the INSERT succeeds.
+#[test]
+fn one_function_for_insert_and_update_reads_old_on_both() {
+    for family in FAMILIES {
+        let db = db_with_tables();
+        function(
+            &db,
+            "shared",
+            "BEGIN \
+               INSERT INTO log (line) VALUES (TG_OP || ' old=' || COALESCE(OLD.qty::text, 'none')); \
+               RETURN NEW; \
+             END",
+        );
+        ok(
+            &db,
+            family,
+            "CREATE TRIGGER items_shared BEFORE INSERT OR UPDATE ON items FOR EACH ROW EXECUTE FUNCTION shared()",
+        );
+        ok(&db, family, "INSERT INTO items VALUES (1, 10, 'a')");
+        ok(&db, family, "UPDATE items SET qty = 11 WHERE id = 1");
+        assert_eq!(log_lines(&db), vec!["INSERT old=none", "UPDATE old=10"], "{family:?}");
+    }
+}
