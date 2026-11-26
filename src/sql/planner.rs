@@ -4394,12 +4394,13 @@ impl<'a> Planner<'a> {
                     return Ok(plan);
                 }
 
-                if registry.is_system_view(&table_name)
+                let dictionary_name = super::dict::reserved::canonical_scan_target(&table_name).unwrap_or(&table_name);
+                if registry.is_system_view(dictionary_name)
                     && super::dict::reserved::names_dictionary_view(&table_name, self.catalog)
                 {
                     let schema = Arc::new(
                         registry
-                            .get_schema(&table_name)
+                            .get_schema(dictionary_name)
                             .cloned()
                             .unwrap_or_else(|| Schema { columns: vec![] }),
                     );

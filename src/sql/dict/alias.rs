@@ -109,7 +109,11 @@ impl Planner<'_> {
         if !super::reserved::names_dictionary_view(table_name, catalog) {
             return Ok(None);
         }
-        let statement = crate::sql::Parser::new().parse_one(&dict_alias.select_sql())?;
+        let marked = dict_alias.select_sql().replace(
+            &quoted_relation(dict_alias.canonical),
+            &quoted(&format!("{}{}", super::reserved::CANONICAL_SCAN_MARKER, dict_alias.canonical)),
+        );
+        let statement = crate::sql::Parser::new().parse_one(&marked)?;
         let planner = match catalog {
             Some(catalog) => Planner::with_catalog(catalog),
             None => Planner::new(),

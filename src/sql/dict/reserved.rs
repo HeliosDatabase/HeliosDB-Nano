@@ -123,6 +123,16 @@ pub fn refuse_engine_table_ddl(key: &str, statement: &str) -> Result<()> {
     }
 }
 
+/// Marks the scan an alias expands to: `<marker><canonical view>`. Such a scan
+/// always reads the dictionary view, whatever user tables exist. The marker
+/// holds a control character, which no user relation name carries.
+pub const CANONICAL_SCAN_MARKER: &str = "\u{1}dict:";
+
+/// The canonical view a marked scan name stands for, `None` for an ordinary name.
+pub fn canonical_scan_target(name: &str) -> Option<&str> {
+    name.strip_prefix(CANONICAL_SCAN_MARKER)
+}
+
 /// Whether `name` is read as a dictionary view (a registered system view or an
 /// alias of one). It is, unless a user table of that exact name exists: a
 /// database made by an earlier release keeps reading its own table.
@@ -130,6 +140,11 @@ pub fn refuse_engine_table_ddl(key: &str, statement: &str) -> Result<()> {
 /// The table lookup happens only for a name the registry knows, so a query
 /// over ordinary tables pays nothing for it.
 pub fn names_dictionary_view(name: &str, catalog: Option<&Catalog<'_>>) -> bool {
+    if let Some(canonical) = canonical_scan_target(name) {
+        // An alias's expansion names the dictionary view itself: no user table
+        // of the canonical name can take it over.
+        return super::is_dictionary_name(canonical);
+    }
     if !super::is_dictionary_name(name) {
         return false;
     }

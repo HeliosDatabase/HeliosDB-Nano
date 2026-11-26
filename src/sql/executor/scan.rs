@@ -2285,21 +2285,22 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
         // Join compose on top exactly like a user table.
         use crate::sql::phase3::SystemViewRegistry;
         let registry = SystemViewRegistry::shared();
-        if registry.is_system_view(table_name)
+        let dictionary_name = crate::sql::dict::reserved::canonical_scan_target(table_name).unwrap_or(table_name);
+        if registry.is_system_view(dictionary_name)
             && crate::sql::dict::reserved::names_dictionary_view_in(table_name, executor.storage())
         {
             let storage = executor
                 .storage()
                 .ok_or_else(|| Error::query_execution("system view requires storage context".to_string()))?;
             let mut schema = registry
-                .get_schema(table_name)
+                .get_schema(dictionary_name)
                 .cloned()
                 .unwrap_or_else(|| Schema { columns: vec![] });
             for col in &mut schema.columns {
                 col.source_table = Some(source_name.clone());
-                col.source_table_name = Some(table_name.clone());
+                col.source_table_name = Some(dictionary_name.to_string());
             }
-            let tuples = registry.execute(table_name, &crate::sql::dict::DictContext::for_engine(storage))?;
+            let tuples = registry.execute(dictionary_name, &crate::sql::dict::DictContext::for_engine(storage))?;
             return Ok(Box::new(
                 ScanOperator::new(
                     table_name.clone(),
@@ -2685,24 +2686,25 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
 
         use crate::sql::phase3::SystemViewRegistry;
         let registry = SystemViewRegistry::shared();
-        if registry.is_system_view(table_name)
+        let dictionary_name = crate::sql::dict::reserved::canonical_scan_target(table_name).unwrap_or(table_name);
+        if registry.is_system_view(dictionary_name)
             && crate::sql::dict::reserved::names_dictionary_view_in(table_name, executor.storage())
         {
             let storage = executor
                 .storage()
                 .ok_or_else(|| Error::query_execution("system view requires storage context".to_string()))?;
             let mut schema = registry
-                .get_schema(table_name)
+                .get_schema(dictionary_name)
                 .cloned()
                 .unwrap_or_else(|| Schema { columns: vec![] });
             for col in &mut schema.columns {
                 col.source_table = Some(source_name.clone());
-                col.source_table_name = Some(table_name.clone());
+                col.source_table_name = Some(dictionary_name.to_string());
             }
             let schema_arc = Arc::new(schema);
-            let filtered_columns_table = if table_name == "information_schema.columns" {
+            let filtered_columns_table = if dictionary_name == "information_schema.columns" {
                 materialized_predicate.as_ref().and_then(|predicate| {
-                    exact_information_schema_table_name(predicate, table_name, alias.as_deref(), executor.parameters())
+                    exact_information_schema_table_name(predicate, dictionary_name, alias.as_deref(), executor.parameters())
                 })
             } else {
                 None
@@ -2712,7 +2714,7 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                 Some(table_filter) => {
                     registry.execute_information_schema_columns_for_table(&dict_context, table_filter)?
                 }
-                None => registry.execute(table_name, &dict_context)?,
+                None => registry.execute(dictionary_name, &dict_context)?,
             };
             let tuples = if let Some(pred) = &materialized_predicate {
                 filter_tuples_with_evaluator(tuples, schema_arc.clone(), pred, executor.parameters())?
