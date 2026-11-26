@@ -68,6 +68,8 @@ fn db() -> EmbeddedDatabase {
          (4, 'bob', 'ops'), (5, 'carol', 'eng')",
     )
     .unwrap();
+    // 5.0 privileges: a role reads a table only with a grant (row security filters what it reads).
+    db.execute("GRANT ALL ON docs TO PUBLIC").unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();
     db
 }
@@ -368,6 +370,7 @@ fn the_owner_is_exempt_unless_the_table_is_forced() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     db.execute("CREATE ROLE alice LOGIN").unwrap();
     db.execute("CREATE ROLE bob LOGIN").unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
     let alice = session(&db, "alice");
     let bob = session(&db, "bob");
     db.execute_for_session(alice, "CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, dept TEXT)")
@@ -377,6 +380,7 @@ fn the_owner_is_exempt_unless_the_table_is_forced() {
         "INSERT INTO docs VALUES (1, 'alice', 'eng'), (3, 'bob', 'eng'), (5, 'carol', 'eng')",
     )
     .unwrap();
+    db.execute_for_session(alice, "GRANT ALL ON docs TO PUBLIC").unwrap();
     db.execute_for_session(alice, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY")
         .unwrap();
     db.execute_for_session(alice, "CREATE POLICY own ON docs USING (owner = current_user)")
@@ -473,6 +477,7 @@ fn a_setting_that_is_not_set_reads_as_empty_with_missing_ok() {
 fn a_policy_may_hold_a_subquery() {
     let db = db();
     db.execute("CREATE TABLE members (member TEXT, dept TEXT)").unwrap();
+    db.execute("GRANT ALL ON members TO PUBLIC").unwrap();
     db.execute("INSERT INTO members VALUES ('alice', 'ops'), ('bob', 'eng'), ('bob', 'ops')")
         .unwrap();
     db.execute(
@@ -507,6 +512,7 @@ fn a_policy_may_hold_a_subquery() {
 fn the_table_a_policy_subquery_reads_is_filtered_for_the_reader_too() {
     let db = db();
     db.execute("CREATE TABLE members (member TEXT, dept TEXT)").unwrap();
+    db.execute("GRANT ALL ON members TO PUBLIC").unwrap();
     db.execute("INSERT INTO members VALUES ('alice', 'ops'), ('bob', 'eng')")
         .unwrap();
     db.execute("ALTER TABLE members ENABLE ROW LEVEL SECURITY").unwrap();
@@ -557,6 +563,7 @@ fn a_tenant_policy_and_a_table_switch_work_side_by_side() {
     let db = db();
     db.execute("CREATE TABLE items (id INT PRIMARY KEY, tenant_id TEXT)")
         .unwrap();
+    db.execute("GRANT ALL ON items TO PUBLIC").unwrap();
     let tenant = db
         .tenant_manager
         .register_tenant("acme".to_string(), IsolationMode::SharedSchema);

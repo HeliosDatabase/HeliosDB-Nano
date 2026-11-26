@@ -1487,6 +1487,13 @@ fn exec_alter_owner(storage: &StorageEngine, kind: &str, name: &str, word: &str,
             }
         }
     }
+    // A view's owner also decides the rows an owner-rights view shows
+    // (row-level security, `crate::rls::view`): recorded there first, under
+    // that module's own rule (a superuser only), so a refusal changes nothing.
+    if storage.view_catalog().view_exists(name)? {
+        let owner = (!crate::rls::store::is_bootstrap_superuser(new_owner)).then(|| new_owner.to_string());
+        crate::rls::view::change_owner(storage, name, owner)?;
+    }
     if new_owner == BOOTSTRAP_SUPERUSER {
         catalog::clear_owner(&catalog, kind, name)
     } else {

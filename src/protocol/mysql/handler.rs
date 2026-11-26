@@ -2165,9 +2165,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         if self.in_transaction {
             let _ = self.database.clear_session_transaction_failure(self.session_id);
         }
-        // A privilege refusal is reported in MySQL's own code and wording.
+        // A privilege refusal is reported in MySQL's own code and wording; the
+        // administrator refusal (`crate::admin`) keeps its own text, which
+        // names the admin session it needs.
         let user = self.username.clone().unwrap_or_default();
-        if let Some((code, state, text)) = crate::privileges::mysql::translate(msg, &user, &self.statement_verb) {
+        let admin_refusal = msg.contains(crate::admin::ADMIN_REQUIRED_MARKER);
+        if let Some((code, state, text)) = (!admin_refusal)
+            .then(|| crate::privileges::mysql::translate(msg, &user, &self.statement_verb))
+            .flatten()
+        {
             return self.send_error(code, state, &text).await;
         }
         let (code, state) = map_error_code(msg);
