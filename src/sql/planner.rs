@@ -2530,6 +2530,8 @@ impl<'a> Planner<'a> {
                     // — views stay FLAT on BOTH create and reference so a bare or
                     // schema-qualified read resolves to the same stored view.
                     let query_sql = query.to_string();
+                    // 5.0: `WITH (security_invoker = …)`.
+                    let security_invoker = crate::rls::view::security_invoker_option(&options)?;
 
                     Ok(LogicalPlan::CreateView {
                         name: Self::normalize_nontable_name(&name),
@@ -2541,6 +2543,7 @@ impl<'a> Planner<'a> {
                         // `search_path` must see the SAME rows (PG binds at
                         // CREATE). `None` = created under `public`.
                         creator_schema: self.current_schema.clone(),
+                        security_invoker,
                     })
                 }
             }
@@ -3034,6 +3037,11 @@ impl<'a> Planner<'a> {
                     objects,
                     grantees: grantees.iter().map(Self::normalize_ident).collect(),
                 })
+            }
+            // 5.0: policies (`crate::rls::command`).
+            Statement::CreatePolicy { .. } | Statement::AlterPolicy { .. } | Statement::DropPolicy { .. } => {
+                crate::rls::command::plan_statement(self, &statement)?
+                    .ok_or_else(|| Error::query_execution("not a policy statement"))
             }
             // A statement kind this planner has no arm for. TWO defects lived
             // in the three lines this replaces (sprinter e143ae12ea2d):
@@ -4470,6 +4478,9 @@ impl<'a> Planner<'a> {
                         // shape before the statement is consumed.
                         let view_writes_out_its_select_list = Self::statement_writes_out_its_select_list(&stmt);
                         let view_plan = view_planner.statement_to_plan(stmt)?;
+                        // 5.0: a view declared `security_invoker = false` reads
+                        // its tables with its owner's rights.
+                        let view_plan = crate::rls::view::expanded_body(storage, &view_metadata, view_plan)?;
 
                         // GH#29 (c2): the expanded body answers to the view's
                         // alias — or its bare name — at runtime, exactly like a
@@ -7750,6 +7761,10 @@ impl<'a> Planner<'a> {
         // Check if operations are empty
         if operations.is_empty() {
             return Err(Error::query_execution("ALTER TABLE requires an operation"));
+        }
+        // 5.0: ENABLE / DISABLE / FORCE / NO FORCE ROW LEVEL SECURITY.
+        if let Some(plan) = crate::rls::command::plan_table_switches(&table_name, &operations)? {
+            return Ok(plan);
         }
 
         // Single operation: return directly (no wrapper needed)

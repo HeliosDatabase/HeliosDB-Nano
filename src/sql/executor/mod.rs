@@ -5086,6 +5086,26 @@ impl<'a> Executor<'a> {
                     .with_timeout(self.timeout_ctx()),
                 ))
             }
+            // Policies and the table switches (`crate::rls::command`).
+            LogicalPlan::RowSecurity(command) => {
+                let storage = self
+                    .storage
+                    .ok_or_else(|| Error::execution("No storage engine available"))?;
+                crate::rls::command::execute(storage, command)?;
+                Ok(Box::new(
+                    ScanOperator::new(
+                        String::new(),
+                        Arc::new(crate::Schema { columns: vec![] }),
+                        None,
+                        vec![],
+                        vec![],
+                    )
+                    .with_timeout(self.timeout_ctx()),
+                ))
+            }
+            // The body of a `security_invoker = false` view that the row-level
+            // security rewrite did not replace: refused, never run unfiltered.
+            LogicalPlan::ViewAsOwner { view, .. } => Err(crate::rls::view::not_rewritten(view)),
             LogicalPlan::Noop => {
                 // Any statement the planner maps to Noop parses and succeeds
                 // with zero effect — same empty-result shape as CreateSchema

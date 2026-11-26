@@ -336,6 +336,7 @@ pub(super) fn handle_phase3_operation(
             if_not_exists,
             or_replace,
             creator_schema,
+            security_invoker,
         } => handle_create_view(
             executor,
             name,
@@ -343,6 +344,7 @@ pub(super) fn handle_phase3_operation(
             *if_not_exists,
             *or_replace,
             creator_schema.clone(),
+            *security_invoker,
         ),
         LogicalPlan::DropView { name, if_exists } => handle_drop_view(executor, name, *if_exists),
         _ => Err(Error::query_execution("Unsupported advanced operation")),
@@ -1465,6 +1467,7 @@ fn handle_create_view(
     if_not_exists: bool,
     or_replace: bool,
     creator_schema: Option<String>,
+    security_invoker: Option<bool>,
 ) -> Result<Box<dyn PhysicalOperator>> {
     tracing::info!(
         "CREATE{}VIEW {} (IF NOT EXISTS: {})",
@@ -1497,8 +1500,13 @@ fn handle_create_view(
         .with_creator_schema(creator_schema);
 
     // Store the view
+    let stored_at = metadata.created_at;
     let view_catalog = storage.view_catalog();
+    // 5.0: a replaced view keeps its recorded owner.
+    let prior_owner = crate::rls::view::recorded_owner(storage, name)?;
     view_catalog.create_view(metadata, if_not_exists, or_replace)?;
+    // 5.0: whose rights the view is read with (`security_invoker`).
+    crate::rls::view::record_created(storage, name, security_invoker, stored_at, prior_owner)?;
 
     tracing::info!("Successfully created view '{}'", name);
 
@@ -1526,6 +1534,7 @@ fn handle_drop_view(executor: &Executor, name: &str, if_exists: bool) -> Result<
     // Drop the view
     let view_catalog = storage.view_catalog();
     view_catalog.drop_view(name, if_exists)?;
+    crate::rls::view::forget(storage, name)?;
 
     tracing::info!("Successfully dropped view '{}'", name);
 

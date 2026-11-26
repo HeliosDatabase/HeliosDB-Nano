@@ -1381,8 +1381,10 @@ impl PgCatalog {
             ]);
             let target_oid = Self::extract_relchecks_oid(q);
             let table_names = catalog.list_tables()?;
+            let switches = crate::rls::catalog::table_switches(&db.storage)?;
             let mut rows = Vec::new();
             for (ti, name) in table_names.iter().enumerate() {
+                let security = switches.get(name).copied().unwrap_or_default();
                 let table_oid = (16384 + ti) as i32;
                 if let Some(t) = target_oid {
                     if t != table_oid {
@@ -1402,21 +1404,21 @@ impl PgCatalog {
                     || !Self::manual_art_indexes_for(db, name).is_empty()
                     || !Self::vector_indexes_for(db, name).is_empty();
                 rows.push(Tuple::new(vec![
-                    Value::Int2(0),               // relchecks
-                    Value::String("r".into()),    // relkind = ordinary table
-                    Value::Boolean(has_index),    // relhasindex
-                    Value::Boolean(false),        // relhasrules
-                    Value::Boolean(false),        // relhastriggers
-                    Value::Boolean(false),        // relrowsecurity
-                    Value::Boolean(false),        // relforcerowsecurity
-                    Value::Boolean(false),        // relhasoids
-                    Value::Boolean(false),        // relispartition
-                    Value::String(String::new()), // (literal '' from psql query)
-                    Value::Int4(0),               // reltablespace = pg_default
-                    Value::String(String::new()), // CASE reloftype → ''
-                    Value::String("p".into()),    // relpersistence = permanent
-                    Value::String("d".into()),    // relreplident = default
-                    Value::String("heap".into()), // am.amname
+                    Value::Int2(0),                   // relchecks
+                    Value::String("r".into()),        // relkind = ordinary table
+                    Value::Boolean(has_index),        // relhasindex
+                    Value::Boolean(false),            // relhasrules
+                    Value::Boolean(false),            // relhastriggers
+                    Value::Boolean(security.enabled), // relrowsecurity
+                    Value::Boolean(security.forced),  // relforcerowsecurity
+                    Value::Boolean(false),            // relhasoids
+                    Value::Boolean(false),            // relispartition
+                    Value::String(String::new()),     // (literal '' from psql query)
+                    Value::Int4(0),                   // reltablespace = pg_default
+                    Value::String(String::new()),     // CASE reloftype → ''
+                    Value::String("p".into()),        // relpersistence = permanent
+                    Value::String("d".into()),        // relreplident = default
+                    Value::String("heap".into()),     // am.amname
                 ]));
             }
             return Ok(Some((schema, rows)));
