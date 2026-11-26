@@ -824,10 +824,9 @@ fn set_constraints_defers_fk_on_partitioned_qualified_parent() -> Result<()> {
     let db = EmbeddedDatabase::new_in_memory()?;
     db.execute("CREATE SCHEMA fkpart9")?;
     db.execute("SET search_path TO fkpart9")?;
-    db.execute("CREATE TABLE pk (a int PRIMARY KEY) PARTITION BY LIST (a)")?;
-    db.execute("CREATE TABLE pk1 PARTITION OF pk FOR VALUES IN (1, 2) PARTITION BY LIST (a)")?;
-    db.execute("CREATE TABLE pk11 PARTITION OF pk1 FOR VALUES IN (1)")?;
-    db.execute("CREATE TABLE pk3 PARTITION OF pk FOR VALUES IN (3)")?;
+    // An ordinary parent: since 5.0 a foreign key referencing a partitioned
+    // table is refused (0A000); the subject here is SET CONSTRAINTS.
+    db.execute("CREATE TABLE pk (a int PRIMARY KEY)")?;
     db.execute("CREATE TABLE fk (a int REFERENCES pk DEFERRABLE INITIALLY IMMEDIATE)")?;
 
     // Immediate (no SET CONSTRAINTS): a reference to the empty parent is rejected.
@@ -865,7 +864,7 @@ fn set_constraints_defers_fk_on_partitioned_qualified_parent() -> Result<()> {
     db.execute("BEGIN")?;
     db.execute("SET CONSTRAINTS ALL DEFERRED")?;
     db.execute("INSERT INTO fk VALUES (1)")?; // child first
-    db.execute("INSERT INTO fkpart9.pk VALUES (1)")?; // parent gains a=1 (lands in the parent)
+    db.execute("INSERT INTO fkpart9.pk VALUES (1)")?; // parent gains a=1
     db.execute("COMMIT")?; // deferred check finds fkpart9.pk(a)=1
 
     assert_eq!(one_i64(&db, "SELECT a FROM fkpart9.fk"), 1);
@@ -958,9 +957,10 @@ fn multi_element_create_schema_basic() -> Result<()> {
     Ok(())
 }
 
-/// The exact `fkpart10` corpus shape: a PARTITION BY RANGE parent, a PARTITION
-/// OF child, and independent tables referencing the partitioned parents — all as
-/// ONE CREATE SCHEMA statement. Every table lands under the new schema, the
+/// The `fkpart10` corpus shape: a PARTITION BY RANGE parent, a PARTITION OF
+/// child, and independent tables with foreign keys (to an ordinary table: a
+/// foreign key to a partitioned table is refused since 5.0) — all as ONE
+/// CREATE SCHEMA statement. Every table lands under the new schema, the
 /// partition child inherits the parent's columns (session-aware parent-column
 /// copy under the forced search_path), and the cross-element FK resolves into
 /// the schema.
@@ -971,10 +971,12 @@ fn multi_element_create_schema_partition_of() -> Result<()> {
         "CREATE SCHEMA fkpart10 \
          CREATE TABLE tbl1(f1 int PRIMARY KEY) PARTITION BY RANGE(f1) \
          CREATE TABLE tbl1_p1 PARTITION OF tbl1 FOR VALUES FROM (minvalue) TO (1) \
-         CREATE TABLE tbl2(f1 int REFERENCES tbl1 DEFERRABLE INITIALLY DEFERRED) \
-         CREATE TABLE tbl3(f1 int PRIMARY KEY) PARTITION BY RANGE(f1) \
+         CREATE TABLE tbl3(f1 int PRIMARY KEY) \
+         CREATE TABLE tbl2(f1 int REFERENCES tbl3 DEFERRABLE INITIALLY DEFERRED) \
          CREATE TABLE tbl4(f1 int REFERENCES tbl3 DEFERRABLE INITIALLY DEFERRED)",
     )?;
+    // (The foreign keys reference an ordinary table: since 5.0 a foreign key
+    // referencing a partitioned table is refused, 0A000.)
 
     // All five tables exist under the new schema.
     assert!(
@@ -995,15 +997,19 @@ fn multi_element_create_schema_partition_of() -> Result<()> {
     db.execute("INSERT INTO fkpart10.tbl1_p1 (f1) VALUES (0)")?;
     assert_eq!(one_i64(&db, "SELECT f1 FROM fkpart10.tbl1_p1"), 0);
 
-    // The cross-element FK `tbl2 → tbl1` resolves into fkpart10: a matching
+    // A row written through the partitioned table lands in its partition.
+    db.execute("INSERT INTO fkpart10.tbl1 (f1) VALUES (-3)")?;
+    assert_eq!(one_i64(&db, "SELECT count(*) FROM fkpart10.tbl1_p1"), 2);
+
+    // The cross-element FK `tbl2 → tbl3` resolves into fkpart10: a matching
     // parent reference is accepted (deferred check runs at implicit commit), a
     // dangling one is rejected.
-    db.execute("INSERT INTO fkpart10.tbl1 (f1) VALUES (5)")?;
+    db.execute("INSERT INTO fkpart10.tbl3 (f1) VALUES (5)")?;
     db.execute("INSERT INTO fkpart10.tbl2 (f1) VALUES (5)")?;
     assert_eq!(one_i64(&db, "SELECT f1 FROM fkpart10.tbl2"), 5);
     assert!(
         db.execute("INSERT INTO fkpart10.tbl2 (f1) VALUES (404)").is_err(),
-        "FK must reject a key fkpart10.tbl1 does not hold"
+        "FK must reject a key fkpart10.tbl3 does not hold"
     );
     Ok(())
 }

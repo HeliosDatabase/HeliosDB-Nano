@@ -1338,10 +1338,9 @@ async fn set_constraints_defers_fk_over_wire() {
     for stmt in [
         "CREATE SCHEMA fkpart9w",
         "SET search_path TO fkpart9w",
-        "CREATE TABLE pk (a int PRIMARY KEY) PARTITION BY LIST (a)",
-        "CREATE TABLE pk1 PARTITION OF pk FOR VALUES IN (1, 2) PARTITION BY LIST (a)",
-        "CREATE TABLE pk11 PARTITION OF pk1 FOR VALUES IN (1)",
-        "CREATE TABLE pk3 PARTITION OF pk FOR VALUES IN (3)",
+        // An ordinary parent: since 5.0 a foreign key referencing a
+        // partitioned table is refused (0A000); the subject is SET CONSTRAINTS.
+        "CREATE TABLE pk (a int PRIMARY KEY)",
         "CREATE TABLE fk (a int REFERENCES pk DEFERRABLE INITIALLY IMMEDIATE)",
     ] {
         handler.handle_single_query(stmt).await.expect("setup stmt");
@@ -1363,7 +1362,7 @@ async fn set_constraints_defers_fk_over_wire() {
         "BEGIN",
         "SET CONSTRAINTS ALL DEFERRED",
         "INSERT INTO fk VALUES (1)", // child first — accepted only because deferral armed
-        "INSERT INTO pk VALUES (1)", // parent gains a=1 (lands in the partition)
+        "INSERT INTO pk VALUES (1)", // parent gains a=1
         "COMMIT",                    // deferred check finds fkpart9w.pk(a)=1
     ] {
         handler
