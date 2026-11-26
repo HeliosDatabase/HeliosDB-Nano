@@ -3,7 +3,7 @@
 
 /// The SQLSTATE of a condition name (lower case), or `None` for a name that
 /// is not a known condition.
-pub(crate) fn condition_sqlstate(name: &str) -> Option<&'static str> {
+pub fn condition_sqlstate(name: &str) -> Option<&'static str> {
     Some(match name {
         "raise_exception" => "P0001",
         "no_data_found" => "P0002",
@@ -62,7 +62,7 @@ pub(crate) fn condition_sqlstate(name: &str) -> Option<&'static str> {
 
 /// Does a handler written for `condition` (a SQLSTATE; a code ending in
 /// `000` names its whole class) take an error with `sqlstate`?
-pub(crate) fn sqlstate_matches(condition: &str, sqlstate: &str) -> bool {
+pub fn sqlstate_matches(condition: &str, sqlstate: &str) -> bool {
     if condition.eq_ignore_ascii_case(sqlstate) {
         return true;
     }

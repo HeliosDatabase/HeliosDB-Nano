@@ -24,7 +24,7 @@ use std::ops::ControlFlow;
 
 /// The prefix of the savepoints an `EXCEPTION` block works under. The engine
 /// running a routine's statements answers these three statement texts itself.
-pub(crate) const BLOCK_SAVEPOINT_PREFIX: &str = "__hdb_plpgsql_block_";
+pub const BLOCK_SAVEPOINT_PREFIX: &str = "__hdb_plpgsql_block_";
 
 /// What a statement run through the host did.
 pub(super) struct SqlOutcome {
@@ -52,7 +52,7 @@ pub(super) struct Caught {
 
 /// The state this module keeps in an [`ExecutionContext`].
 #[derive(Default)]
-pub(crate) struct PgState {
+pub struct PgState {
     /// The routine's name, for `routine.variable`.
     pub routine_name: Option<String>,
     labels: Vec<String>,

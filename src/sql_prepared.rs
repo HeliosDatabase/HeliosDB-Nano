@@ -84,7 +84,7 @@ impl SessionPrepared {
 }
 
 /// The columns of `pg_prepared_statements`.
-pub(crate) fn pg_prepared_statements_schema() -> Schema {
+pub fn pg_prepared_statements_schema() -> Schema {
     Schema {
         columns: vec![
             Column::new("name", DataType::Text),
@@ -100,13 +100,13 @@ pub(crate) fn pg_prepared_statements_schema() -> Schema {
 }
 
 /// `pg_prepared_statements` for the session running the statement on this thread.
-pub(crate) fn pg_prepared_statements_rows() -> Vec<Tuple> {
+pub fn pg_prepared_statements_rows() -> Vec<Tuple> {
     crate::session_scoped_state_tls().map_or_else(Vec::new, |scoped| scoped.prepared().listing())
 }
 
 /// A parameter type as `pg_prepared_statements` names it: the type's name
 /// for the common types, else the type's number.
-pub(crate) fn type_name_of_oid(oid: i32) -> String {
+pub fn type_name_of_oid(oid: i32) -> String {
     match oid {
         16 => "boolean",
         17 => "bytea",
@@ -150,7 +150,7 @@ fn header_parameter_types(rest: &str) -> Option<String> {
 }
 
 /// Is this `PREPARE name …` (and not `PREPARE TRANSACTION`)?
-pub(crate) fn is_sql_prepare(sql: &str) -> bool {
+pub fn is_sql_prepare(sql: &str) -> bool {
     let head = sql.trim_start();
     if !head
         .as_bytes()
@@ -167,7 +167,7 @@ pub(crate) fn is_sql_prepare(sql: &str) -> bool {
 }
 
 /// Is this `EXECUTE name …`?
-pub(crate) fn is_sql_execute(sql: &str) -> bool {
+pub fn is_sql_execute(sql: &str) -> bool {
     let head = sql.trim_start();
     if !head
         .as_bytes()
@@ -184,7 +184,7 @@ pub(crate) fn is_sql_execute(sql: &str) -> bool {
 }
 
 /// What an `EXECUTE` of a session's prepared statement will answer with.
-pub(crate) struct SqlExecuteShape {
+pub struct SqlExecuteShape {
     /// The statement reads: its answer is rows and the tag `SELECT n`.
     pub reads: bool,
     /// The columns it returns (none for a write without `RETURNING`).

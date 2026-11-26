@@ -50,7 +50,7 @@ fn count_closed(engine: u64, n: usize) {
 /// Who a cursor was declared by. A `FETCH` under any other identity is
 /// refused: the rows were selected and filtered for this one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CursorIdentity {
+pub struct CursorIdentity {
     /// The session's user.
     pub user: String,
     /// The tenant the session was bound to, if any.
@@ -68,7 +68,7 @@ impl CursorIdentity {
 
 /// One open cursor.
 #[derive(Debug)]
-pub(crate) struct Cursor {
+pub struct Cursor {
     /// The query after `FOR`, as written.
     pub statement: String,
     /// The result's columns.
@@ -91,7 +91,7 @@ pub(crate) struct Cursor {
 
 /// How a `FETCH` or `MOVE` moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Direction {
+pub enum Direction {
     Next,
     Prior,
     First,
@@ -235,7 +235,7 @@ impl Cursor {
 
 /// What a new cursor is declared with.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CursorOptions {
+pub struct CursorOptions {
     pub holdable: bool,
     pub binary: bool,
     /// `Some(false)` for `NO SCROLL`.
@@ -417,7 +417,7 @@ impl Drop for SessionCursors {
 }
 
 /// The columns of `pg_cursors`.
-pub(crate) fn pg_cursors_schema() -> Schema {
+pub fn pg_cursors_schema() -> Schema {
     Schema {
         columns: vec![
             crate::Column::new("name", DataType::Text),
@@ -431,13 +431,13 @@ pub(crate) fn pg_cursors_schema() -> Schema {
 }
 
 /// `pg_cursors` for the session running the statement on this thread.
-pub(crate) fn pg_cursors_rows() -> Vec<Tuple> {
+pub fn pg_cursors_rows() -> Vec<Tuple> {
     crate::session_scoped_state_tls().map_or_else(Vec::new, |scoped| scoped.cursors().listing())
 }
 
 /// A cursor statement, parsed.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum CursorCommand {
+pub enum CursorCommand {
     Declare {
         name: String,
         options: CursorOptions2,
@@ -459,7 +459,7 @@ pub(crate) enum CursorCommand {
 
 /// [`CursorOptions`] with equality, for the parsed command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct CursorOptions2 {
+pub struct CursorOptions2 {
     pub holdable: bool,
     pub binary: bool,
     pub scroll: Option<bool>,
@@ -482,7 +482,7 @@ fn syntax(message: impl Into<String>) -> Error {
 /// Does the statement start with a cursor keyword? A few byte compares, for
 /// the entry points every statement passes.
 #[inline]
-pub(crate) fn may_be_cursor_statement(sql: &str) -> bool {
+pub fn may_be_cursor_statement(sql: &str) -> bool {
     let head = sql.trim_start();
     let Some(first) = head.as_bytes().first() else {
         return false;
@@ -502,7 +502,7 @@ pub(crate) fn may_be_cursor_statement(sql: &str) -> bool {
 }
 
 /// The query of a `DECLARE … CURSOR FOR query`; `None` for anything else.
-pub(crate) fn declared_query(sql: &str) -> Option<String> {
+pub fn declared_query(sql: &str) -> Option<String> {
     match parse_cursor_command(sql) {
         Ok(Some(CursorCommand::Declare { query, .. })) => Some(query),
         _ => None,
@@ -510,7 +510,7 @@ pub(crate) fn declared_query(sql: &str) -> Option<String> {
 }
 
 /// Is `sql` one of the cursor statements (well formed or not)?
-pub(crate) fn is_cursor_statement(sql: &str) -> bool {
+pub fn is_cursor_statement(sql: &str) -> bool {
     may_be_cursor_statement(sql) && !matches!(parse_cursor_command(sql), Ok(None))
 }
 
@@ -594,7 +594,7 @@ fn parse_direction(toks: &[Tok], sql: &str, verb: &str) -> Result<Direction> {
 
 /// Parse a cursor statement; `None` when `sql` is not one (so the caller goes
 /// on to its ordinary parser).
-pub(crate) fn parse_cursor_command(sql: &str) -> Result<Option<CursorCommand>> {
+pub fn parse_cursor_command(sql: &str) -> Result<Option<CursorCommand>> {
     if !may_be_cursor_statement(sql) {
         return Ok(None);
     }
@@ -696,7 +696,7 @@ pub(crate) fn parse_cursor_command(sql: &str) -> Result<Option<CursorCommand>> {
 
 /// What a cursor statement answered.
 #[derive(Debug, Clone)]
-pub(crate) struct CursorOutcome {
+pub struct CursorOutcome {
     /// The PostgreSQL command tag (`DECLARE CURSOR`, `FETCH 3`, `MOVE 1`,
     /// `CLOSE CURSOR`).
     pub tag: String,
@@ -741,7 +741,7 @@ impl CursorOutcome {
 }
 
 /// Is this `DISCARD ALL`?
-pub(crate) fn is_discard_all(sql: &str) -> bool {
+pub fn is_discard_all(sql: &str) -> bool {
     let head = sql.trim_start();
     if !head
         .as_bytes()
@@ -953,6 +953,7 @@ impl EmbeddedDatabase {
     /// What a cursor statement of a wire session will return: `None` when
     /// `sql` is not a cursor statement, `Some(None)` for one without rows,
     /// `Some(Some(columns))` for a `FETCH` of a cursor that is open now.
+    #[allow(clippy::option_option)] // three answers: not a cursor statement, no rows, these columns
     pub(crate) fn describe_cursor_statement_for_session(
         &self,
         session_id: crate::session::SessionId,

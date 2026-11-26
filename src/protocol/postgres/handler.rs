@@ -3562,10 +3562,11 @@ where
         }
 
         if Self::is_sql_std_statement(trimmed) {
-            return self.handle_sql_std_simple(query).await;
+            // Boxed: this function's own frame is already large in a debug build.
+            return Box::pin(self.handle_sql_std_simple(query)).await;
         }
         if Self::is_sql_prepared_statement(trimmed) {
-            return self.handle_sql_prepared_simple(query).await;
+            return Box::pin(self.handle_sql_prepared_simple(query)).await;
         }
 
         // Execute query through database

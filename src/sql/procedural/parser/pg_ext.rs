@@ -545,17 +545,17 @@ impl ProceduralParser {
             if command.is_empty() {
                 return Err(syntax("EXECUTE: a command string is expected"));
             }
-            let mut strict = false;
-            let mut into_variables = Vec::new();
-            if let Some(into) = into {
+            let (strict, into_variables) = if let Some(into) = into {
                 let stop = using.filter(|u| *u > into).unwrap_or(end);
                 let mut targets = toks.get(into + 1..stop).unwrap_or(&[]);
-                if targets.first().is_some_and(|t| t.is_word(&text, "STRICT")) {
-                    strict = true;
+                let strict = targets.first().is_some_and(|t| t.is_word(&text, "STRICT"));
+                if strict {
                     targets = targets.get(1..).unwrap_or(&[]);
                 }
-                into_variables = target_names(&text, targets, "EXECUTE … INTO")?;
-            }
+                (strict, target_names(&text, targets, "EXECUTE … INTO")?)
+            } else {
+                (false, Vec::new())
+            };
             let mut using_parameters = Vec::new();
             if let Some(using) = using {
                 let stop = into.filter(|i| *i > using).unwrap_or(end);
@@ -700,7 +700,7 @@ mod tests {
         );
         let block = parser.parse_block().unwrap();
         let c = block.declarations[0].cursor.as_ref().unwrap();
-        assert!(c.arguments.is_empty());
+        assert_eq!(c.arguments, Vec::<String>::new());
         assert_eq!(c.query, "SELECT id FROM t");
         let k = block.declarations[1].cursor.as_ref().unwrap();
         assert_eq!(k.arguments, ["lo", "hi"]);

@@ -9,7 +9,7 @@
 
 /// What a token is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TokKind {
+pub enum TokKind {
     /// An unquoted word: a keyword or an identifier.
     Word,
     /// A quoted identifier (`"…"`).
@@ -24,7 +24,7 @@ pub(crate) enum TokKind {
 
 /// One token of a statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Tok {
+pub struct Tok {
     /// What it is.
     pub kind: TokKind,
     /// Byte offset of its first character.
@@ -78,7 +78,7 @@ fn dollar_tag_end(sql: &str, start: usize) -> Option<usize> {
 
 /// Tokenize `sql`. An unterminated literal or comment runs to the end of the
 /// text.
-pub(crate) fn tokens(sql: &str) -> Vec<Tok> {
+pub fn tokens(sql: &str) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut chars = sql.char_indices().peekable();
@@ -100,7 +100,7 @@ pub(crate) fn tokens(sql: &str) -> Vec<Tok> {
             chars.next();
             let mut nesting = 1usize;
             let mut previous = '\0';
-            while let Some((_, n)) = chars.next() {
+            for (_, n) in chars.by_ref() {
                 if previous == '*' && n == '/' {
                     nesting -= 1;
                     if nesting == 0 {
@@ -252,7 +252,7 @@ fn scan_quoted(
 
 /// The value of an identifier token: a quoted one loses its quotes and keeps
 /// its case, an unquoted one is lower-cased.
-pub(crate) fn ident_value(tok: &Tok, sql: &str) -> String {
+pub fn ident_value(tok: &Tok, sql: &str) -> String {
     let text = tok.text(sql);
     match tok.kind {
         TokKind::Quoted => text
@@ -265,7 +265,7 @@ pub(crate) fn ident_value(tok: &Tok, sql: &str) -> String {
 }
 
 /// `sql` without leading whitespace and comments and without a trailing `;`.
-pub(crate) fn statement_text(sql: &str) -> &str {
+pub fn statement_text(sql: &str) -> &str {
     let toks = tokens(sql);
     let Some(first) = toks.first() else {
         return "";

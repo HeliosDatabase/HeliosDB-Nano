@@ -13,7 +13,7 @@ use std::cell::RefCell;
 
 /// What the host says a statement did.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StatementReport {
+pub struct StatementReport {
     /// Rows returned, or rows changed.
     pub row_count: u64,
     /// The names of the returned columns; empty when the host does not know.
@@ -26,33 +26,33 @@ thread_local! {
 }
 
 /// Interpreter: nothing is pending for the statement about to run.
-pub(crate) fn clear() {
+pub fn clear() {
     PARAMS.with(|p| *p.borrow_mut() = None);
     REPORT.with(|r| *r.borrow_mut() = None);
 }
 
 /// Interpreter: the values of `$1…` of the statement about to run.
-pub(crate) fn offer_params(params: Vec<Value>) {
+pub fn offer_params(params: Vec<Value>) {
     PARAMS.with(|p| *p.borrow_mut() = Some(params));
 }
 
 /// Were parameters offered that no host took?
-pub(crate) fn params_pending() -> bool {
+pub fn params_pending() -> bool {
     PARAMS.with(|p| p.borrow().is_some())
 }
 
 /// Host: the parameters of the statement it is about to run (none: empty).
 /// Taking them is what tells the interpreter they were bound.
-pub(crate) fn take_params() -> Vec<Value> {
+pub fn take_params() -> Vec<Value> {
     PARAMS.with(|p| p.borrow_mut().take()).unwrap_or_default()
 }
 
 /// Host: what the statement did.
-pub(crate) fn report(row_count: u64, columns: Vec<String>) {
+pub fn report(row_count: u64, columns: Vec<String>) {
     REPORT.with(|r| *r.borrow_mut() = Some(StatementReport { row_count, columns }));
 }
 
 /// Interpreter: the host's report on the statement that just ran, if it made one.
-pub(crate) fn take_report() -> Option<StatementReport> {
+pub fn take_report() -> Option<StatementReport> {
     REPORT.with(|r| r.borrow_mut().take())
 }

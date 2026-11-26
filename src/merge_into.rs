@@ -48,7 +48,7 @@ thread_local! {
 /// statement may touch when it is a MERGE action, `None` for any other
 /// statement. Taking it clears it.
 #[inline]
-pub(crate) fn take_row_gate(table: &str) -> Option<u64> {
+pub fn take_row_gate(table: &str) -> Option<u64> {
     ROW_GATE.with(|gate| {
         let mut gate = gate.borrow_mut();
         match gate.as_ref() {
@@ -60,7 +60,7 @@ pub(crate) fn take_row_gate(table: &str) -> Option<u64> {
 
 /// Does a statement that took `gate` from [`take_row_gate`] act on this row?
 #[inline]
-pub(crate) fn row_gate_admits(gate: Option<u64>, row_id: Option<u64>) -> bool {
+pub fn row_gate_admits(gate: Option<u64>, row_id: Option<u64>) -> bool {
     match gate {
         None => true,
         Some(only) => row_id == Some(only),
@@ -84,7 +84,7 @@ impl Drop for RowGate {
 }
 
 /// Is `sql` a `MERGE INTO` statement (and not `MERGE [DATABASE] BRANCH`)?
-pub(crate) fn is_merge_into(sql: &str) -> bool {
+pub fn is_merge_into(sql: &str) -> bool {
     let head = crate::protocol::postgres::handler::pg_skip_leading_comments(sql).trim_start();
     let first = head.as_bytes().get(..5);
     if first.is_some_and(|w| w.eq_ignore_ascii_case(b"MERGE")) {

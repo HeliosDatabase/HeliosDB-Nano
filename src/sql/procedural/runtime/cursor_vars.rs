@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 /// The cursor state of one routine call.
 #[derive(Default)]
-pub(crate) struct CursorVars {
+pub struct CursorVars {
     /// Bound cursor variables by their declared name.
     bound: HashMap<String, CursorDeclaration>,
     /// The session cursors this call opened and has not closed.
