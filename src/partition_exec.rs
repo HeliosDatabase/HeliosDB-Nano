@@ -1780,7 +1780,12 @@ impl EmbeddedDatabase {
         // snapshot is the MERGE's own (on the target), which a session-level
         // binding would not override. Holding the branch's drain, like any
         // statement on it, until the reads are done.
-        let binding = Arc::new(self.storage.resolve_active_branch(source)?);
+        let Ok(binding) = self.storage.resolve_active_branch(source).map(Arc::new) else {
+            // Not an active branch: a merge that stopped part way and is being
+            // finished (its rows were checked when it started), or a name the
+            // merge itself refuses.
+            return Ok(());
+        };
         let hold = self.storage.enter_branch(&binding)?;
         self.storage.validate_branch_binding(&binding)?;
         let _on_source = crate::BranchStatementScope::install(
