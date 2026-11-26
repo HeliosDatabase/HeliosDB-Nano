@@ -1490,7 +1490,9 @@ fn handle_create_view(
     // schema the body will later bind to at read time.
     let catalog = storage.catalog();
     let planner = crate::sql::Planner::with_catalog(&catalog).with_current_schema(creator_schema.clone());
-    let plan = planner.statement_to_plan(stmt)?;
+    // Privileges: the body is planned for its columns, not run. Who may read
+    // through the view is decided each time it is read.
+    let plan = planner.statement_to_plan_unchecked(stmt)?;
     let schema = (*plan.schema()).clone();
 
     // Create view metadata, capturing the creator's schema so the body binds at

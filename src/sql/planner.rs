@@ -1952,8 +1952,21 @@ impl<'a> Planner<'a> {
         None
     }
 
-    /// Convert a SQL statement to a logical plan
+    /// Convert a SQL statement to a logical plan, and check it against the
+    /// role running the statement. A view body is not checked here: its scans
+    /// are marked, and the statement that reads the view answers for them.
     pub fn statement_to_plan(&self, statement: Statement) -> Result<LogicalPlan> {
+        let plan = self.statement_to_plan_unchecked(statement)?;
+        if let (Some(catalog), true) = (self.catalog, self.view_expansion_stack.is_empty()) {
+            crate::privileges::gate::check_plan(catalog.storage(), &plan)?;
+        }
+        Ok(plan)
+    }
+
+    /// [`Self::statement_to_plan`] without the privilege check: for a statement
+    /// that is planned to learn its shape and is not run (the body of a view
+    /// being created, which is checked each time the view is read).
+    pub(crate) fn statement_to_plan_unchecked(&self, statement: Statement) -> Result<LogicalPlan> {
         match statement {
             Statement::Query(query) => self.top_level_query_to_plan(*query),
             Statement::Insert(insert) => {
@@ -4480,6 +4493,7 @@ impl<'a> Planner<'a> {
                         // shape before the statement is consumed.
                         let view_writes_out_its_select_list = Self::statement_writes_out_its_select_list(&stmt);
                         let view_plan = view_planner.statement_to_plan(stmt)?;
+                        crate::privileges::views::mark_expansion(&view_key, &view_plan);
                         // 5.0: a view declared `security_invoker = false` reads
                         // its tables with its owner's rights.
                         let view_plan = crate::rls::view::expanded_body(storage, &view_metadata, view_plan)?;

@@ -1075,6 +1075,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::AlterRole { .. }
             | sql::LogicalPlan::GrantPrivileges { .. }
             | sql::LogicalPlan::RevokePrivileges { .. }
+            | sql::LogicalPlan::AccessControl(_)
             | sql::LogicalPlan::DropIndex { .. }
             | sql::LogicalPlan::AlterTableAddUnique { .. }
             | sql::LogicalPlan::AlterTableAddPrimaryKey { .. }
