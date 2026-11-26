@@ -14091,14 +14091,26 @@ fn listen_notify_between_two_wire_connections() {
 // ---------------------------------------------------------------------------
 
 /// Simple-query one-row answer of `sql`, or the ErrorResponse's SQLSTATE.
+///
+/// The future is boxed, so a test that awaits this many times keeps a pointer
+/// per call in its own stack frame, not a copy of the handler's future. In a
+/// debug build those copies made `server_version_is_one_value_on_every_surface`
+/// a 1.3 MB frame, which with the query under it filled the 2 MB stack of a
+/// test thread.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-async fn rs_scalar(handler: &mut PgConnectionHandler<DuplexStream>, client: &mut DuplexStream, sql: &str) -> String {
-    handler.handle_single_query(sql).await.unwrap();
-    let out = drain(client).await;
-    if let Some(code) = error_sqlstate(&out) {
-        return format!("ERROR {code}");
-    }
-    first_data_row_text(&out).unwrap_or_else(|| panic!("no row for {sql}"))
+fn rs_scalar<'a>(
+    handler: &'a mut PgConnectionHandler<DuplexStream>,
+    client: &'a mut DuplexStream,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + 'a>> {
+    Box::pin(async move {
+        handler.handle_single_query(sql).await.unwrap();
+        let out = drain(client).await;
+        if let Some(code) = error_sqlstate(&out) {
+            return format!("ERROR {code}");
+        }
+        first_data_row_text(&out).unwrap_or_else(|| panic!("no row for {sql}"))
+    })
 }
 
 /// The SQLSTATE of the first ErrorResponse in `bytes`, if any.
