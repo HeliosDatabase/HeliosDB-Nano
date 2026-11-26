@@ -205,7 +205,6 @@ fn a_partition_cannot_take_a_reserved_name() {
 /// `ALTER TABLE … SET SCHEMA` renames the table's storage key. Moving a table
 /// called `schemata` into `information_schema` gives it the name of a system
 /// view, and a user table of that name wins over the view.
-// REVIEW: fails, see report
 #[test]
 fn set_schema_cannot_give_a_table_the_name_of_a_system_view() {
     let db = db_with(&[
@@ -236,7 +235,6 @@ fn set_schema_cannot_give_a_table_the_name_of_a_system_view() {
 /// `hdb.<x>` is read as `hdb_<x>`. A table moved into a schema called `hdb`
 /// must therefore either be refused or stay readable: it cannot be left under
 /// a key no statement can name.
-// REVIEW: fails, see report
 #[test]
 fn a_table_cannot_be_stranded_in_a_schema_called_hdb() {
     let db = db_with(&[
@@ -269,7 +267,6 @@ fn a_table_cannot_be_stranded_in_a_schema_called_hdb() {
 
 /// A table an earlier release stored in a user schema called `hdb` keeps being
 /// read after the upgrade.
-// REVIEW: fails, see report
 #[test]
 fn a_table_of_an_earlier_release_in_a_schema_called_hdb_is_still_read() {
     let db = db();
@@ -856,7 +853,6 @@ async fn wire_reserved_names_on_the_other_routes_are_42939() {
 
 /// A table of an earlier release with the name of a system view is read over
 /// the wire as it is read by the embedded API.
-// REVIEW: fails, see report
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wire_a_shadowing_table_wins() {
     let db = Arc::new(db());
@@ -1058,7 +1054,6 @@ fn review2_pg_proc_survives_a_reopen_and_follows_replace_and_drop() {
 /// wins), but it must not take over the alias, which is a different name that
 /// has no table of its own: `heliosdb_features` must keep listing the
 /// compiled features, not the user's rows.
-// REVIEW: fails, see report
 #[test]
 fn review2_an_alias_is_not_redirected_to_a_user_table_named_like_its_canonical_view() {
     let db = db();
@@ -1091,7 +1086,6 @@ fn review2_an_alias_is_not_redirected_to_a_user_table_named_like_its_canonical_v
 /// name that is now reserved is a no-op, as for any existing table: an
 /// application that runs its schema script at every start keeps starting
 /// after the upgrade. A name that does not exist yet is still refused.
-// REVIEW: fails, see report
 #[test]
 fn review2_create_if_not_exists_of_an_existing_legacy_table_is_a_no_op() {
     for family in ["text", "params"] {
