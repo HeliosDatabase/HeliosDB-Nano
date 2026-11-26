@@ -18626,6 +18626,8 @@ impl EmbeddedDatabase {
         if generated_identity {
             crate::note_session_lastval(row_id as i64);
         }
+        // A partial or expression index whose key raises for the row refuses it.
+        storage::index_form::check_row_keys(&self.storage, table_name, schema, &tuple)?;
 
         Ok((row_id, tuple))
     }
@@ -19846,6 +19848,8 @@ impl EmbeddedDatabase {
         schema: &Schema,
         tuple: &Tuple,
     ) -> Result<()> {
+        // A partial or expression index whose key raises for the row refuses it.
+        storage::index_form::check_row_keys(&self.storage, table_name, schema, tuple)?;
         txn.note_index_key_insertion(table_name);
         loop {
             match self.storage.art_indexes().reserve_insert_tuple_as(
@@ -32824,6 +32828,8 @@ impl EmbeddedDatabase {
         // ART knows none of them, so the pre-B2 probe let an UPDATE onto a
         // branch-only key through and refused one onto a key the branch had
         // freed.
+        // A partial or expression index whose key raises for the new image refuses it.
+        storage::index_form::check_row_keys(&self.storage, table_name, schema, new_tuple)?;
         let branch_view = self.storage.branch_view()?;
         if branch_view.is_none() {
             self.wait_out_holds_on_moved_keys(table_name, schema, old_tuple, new_tuple, index_unique_sets, active_txn)?;

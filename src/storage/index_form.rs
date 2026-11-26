@@ -17,7 +17,7 @@
 //! expressions evaluated on every write and compared with a query's predicate.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::sql::logical_plan::IndexOption;
@@ -75,6 +75,10 @@ pub struct IndexForm {
     predicate_sql: Option<String>,
     referenced: Vec<String>,
     schema: Arc<Schema>,
+    /// Set once the key of a stored row could not be computed (its expression
+    /// or predicate raised): the tree has no entry for that row, so it no
+    /// longer holds every row it should and no query reads through it.
+    incomplete: AtomicBool,
 }
 
 /// What a durable index definition asks for, read from its options.
@@ -250,25 +254,46 @@ pub(crate) fn enforce_form_unique_on_update(
     }
 }
 
+/// Refuse a row an index of `table` cannot key: evaluating a partial index's
+/// predicate or an expression index's key for it raised (`10 / c` with `c = 0`).
+/// The error is the expression's own, as PostgreSQL reports it, and nothing is
+/// written. Every INSERT and UPDATE image passes here before it is stored, so
+/// no row is kept that an index would silently leave out.
+pub(crate) fn check_row_keys(
+    storage: &super::StorageEngine,
+    table: &str,
+    schema: &Schema,
+    tuple: &Tuple,
+) -> Result<()> {
+    for form in storage.art_indexes().table_forms(table) {
+        form.strict_key_for_tuple(schema, tuple)?;
+    }
+    Ok(())
+}
+
 /// The rows of one multi-row INSERT, judged against each other by the partial
 /// and expression UNIQUE indexes of their table: two rows of the batch that take
 /// one key of such an index are refused (23505), whether or not either is in the
 /// tree yet. A row the index has no entry for (its predicate is not true, its
-/// key holds a NULL) takes no key.
+/// key holds a NULL) takes no key. A row whose key or predicate raises for any
+/// partial or expression index of the table is refused with that error.
 pub(crate) struct FormBatchKeys {
-    forms: Vec<(String, Arc<IndexForm>)>,
+    /// Name, UNIQUE, form.
+    forms: Vec<(String, bool, Arc<IndexForm>)>,
     seen: std::collections::HashSet<(usize, Vec<u8>)>,
 }
 
 impl FormBatchKeys {
-    /// The partial and expression UNIQUE indexes of `table`.
+    /// The partial and expression indexes of `table`.
     pub(crate) fn for_table(storage: &super::StorageEngine, table: &str) -> Self {
         let forms = storage
             .art_indexes()
             .table_index_shapes(table)
             .into_iter()
-            .filter(|shape| shape.index_type == super::ArtIndexType::Unique)
-            .filter_map(|shape| shape.form.map(|form| (shape.name, form)))
+            .filter_map(|shape| {
+                let unique = shape.index_type == super::ArtIndexType::Unique;
+                shape.form.map(|form| (shape.name, unique, form))
+            })
             .collect();
         Self {
             forms,
@@ -276,14 +301,14 @@ impl FormBatchKeys {
         }
     }
 
-    /// Enter the next row of the batch; an error when it repeats a key an
-    /// earlier row of the batch took.
+    /// Enter the next row of the batch; an error when an index cannot key it,
+    /// or when it repeats a key an earlier row of the batch took.
     pub(crate) fn admit(&mut self, schema: &Schema, tuple: &Tuple) -> Result<()> {
-        for (slot, (name, form)) in self.forms.iter().enumerate() {
-            let Some(key) = form.key_for_tuple(schema, tuple) else {
+        for (slot, (name, unique, form)) in self.forms.iter().enumerate() {
+            let Some(key) = form.strict_key_for_tuple(schema, tuple)? else {
                 continue;
             };
-            if key.iter().any(|value| matches!(value, Value::Null)) {
+            if !*unique || key.iter().any(|value| matches!(value, Value::Null)) {
                 continue;
             }
             let encoded = super::ArtIndexManager::encode_key_from_values(key.iter());
@@ -819,6 +844,7 @@ impl IndexForm {
             predicate_sql: shape.predicate.clone(),
             referenced,
             schema: Arc::new(Schema::new(columns)),
+            incomplete: AtomicBool::new(false),
         })
     }
 
@@ -899,9 +925,12 @@ impl IndexForm {
 
     /// The key of a row given as its table schema and tuple. `None`: the row has
     /// no entry (its predicate is not true, a column it reads is absent, or an
-    /// expression could not be evaluated for it).
+    /// expression could not be evaluated for it). An expression that raises
+    /// marks the index incomplete ([`Self::is_incomplete`]): a write refuses
+    /// such a row first ([`check_row_keys`]), so this happens only for a row
+    /// that reached the table another way.
     pub fn key_for_tuple(&self, schema: &Schema, tuple: &Tuple) -> Option<Vec<Value>> {
-        self.strict_key_for_tuple(schema, tuple).ok().flatten()
+        self.no_entry_on_error(self.strict_key_for_tuple(schema, tuple))
     }
 
     /// [`Self::key_for_tuple`] for a row given as a map from column name to value.
@@ -910,7 +939,25 @@ impl IndexForm {
         for name in &self.referenced {
             values.push(row.get(name)?.clone());
         }
-        self.key_of(values).ok().flatten()
+        self.no_entry_on_error(self.key_of(values))
+    }
+
+    fn no_entry_on_error(&self, key: Result<Option<Vec<Value>>>) -> Option<Vec<Value>> {
+        match key {
+            Ok(key) => key,
+            Err(error) => {
+                if !self.incomplete.swap(true, Ordering::Relaxed) {
+                    tracing::warn!("an index key could not be computed for a row ({error}); the index is not read");
+                }
+                None
+            }
+        }
+    }
+
+    /// Has a row's key failed to compute, so that the tree may lack a row it
+    /// should hold? A reader then never takes this index.
+    pub fn is_incomplete(&self) -> bool {
+        self.incomplete.load(Ordering::Relaxed)
     }
 
     /// The index was filled with keys this form did not compute (a snapshot):

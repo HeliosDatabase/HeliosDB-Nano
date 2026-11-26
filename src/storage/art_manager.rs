@@ -701,6 +701,9 @@ pub struct ArtIndexManager {
     /// How many names [`Self::hidden`] holds: the read path's one load while no
     /// index is being built.
     hidden_names: AtomicU64,
+    /// Has a partial or expression index ever been registered? The write path's
+    /// one load ([`Self::table_forms`]) while none has.
+    any_form: AtomicBool,
     /// R4.2 durable-snapshot validity tracking. `true` means the persisted
     /// snapshot markers (if any) still describe the current in-memory state.
     /// The FIRST mutation after a checkpoint flips it and fires
@@ -766,6 +769,7 @@ impl ArtIndexManager {
             table_indexes: RwLock::new(HashMap::new()),
             hidden: RwLock::new(HashMap::new()),
             hidden_names: AtomicU64::new(0),
+            any_form: AtomicBool::new(false),
             stats: AtomicArtManagerStats::default(),
             // Armed at startup: markers from a previous clean shutdown must
             // be invalidated by the first mutation of this process.
@@ -823,6 +827,12 @@ impl ArtIndexManager {
         let mut out = Vec::new();
         for (name, entry) in indexes.iter() {
             if entry.table != table {
+                continue;
+            }
+            // A form index that lacks a row is left out: the snapshot then does
+            // not match the registered set, and the next open rebuilds the
+            // table's indexes from its rows, which finds the row again.
+            if entry.form.as_ref().is_some_and(|form| form.is_incomplete()) {
                 continue;
             }
             let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
@@ -1352,6 +1362,7 @@ impl ArtIndexManager {
         } else {
             ArtIndexType::Manual
         };
+        self.any_form.store(true, Ordering::Relaxed);
         let columns = form.part_names().to_vec();
         let described = columns.join(", ");
         self.register_index_entry(
@@ -1393,6 +1404,26 @@ impl ArtIndexManager {
                     form: entry.form.clone(),
                 })
             })
+            .collect()
+    }
+
+    /// The forms of every partial and expression index of `table`, including
+    /// one a `CREATE INDEX` is still building (writers maintain it).
+    pub fn table_forms(&self, table: &str) -> Vec<Arc<IndexForm>> {
+        if !self.any_form.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let names = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            match table_indexes.get(table) {
+                Some(names) => names.clone(),
+                None => return Vec::new(),
+            }
+        };
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        names
+            .iter()
+            .filter_map(|name| indexes.get(name).and_then(|entry| entry.form.clone()))
             .collect()
     }
 

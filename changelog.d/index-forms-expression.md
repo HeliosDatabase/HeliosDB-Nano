@@ -19,6 +19,11 @@ What happens now, for an index over a btree (the default):
 - Only immutable expressions: one that uses `now()`, `random()`, a sequence, a session value or a
   subquery is refused with 42P17. An expression that fails for a row already in the table refuses
   the index.
+- An `INSERT` or `UPDATE` of a row for which the expression fails (`10 / c` with `c = 0`) is
+  refused with that error, as PostgreSQL refuses it, on every write route (multi-row, inside a
+  transaction, `INSERT … SELECT`, `ON CONFLICT DO UPDATE`); nothing of the statement is kept. A
+  row is never stored without its index entry, so no query read through the index can leave it
+  out.
 - `pg_indexes.indexdef` and both dump formats carry `UNIQUE` and the expression.
 - A database that recorded such an index under the earlier release builds it when it is next
   opened; nothing has to be re-created. Tables with an expression index rebuild their indexes
@@ -30,5 +35,5 @@ with another result type (a float, a timestamp, JSON) is kept and enforced but q
 index is checked when the branch is merged. `RENAME COLUMN` of a column the expression reads is
 still refused. An index `USING gin` or `gist` over an expression is still only recorded.
 
-Tests: `tests/index_expression.rs` (and `tests/expression_index_tests.rs`, where the case that
+Tests: `tests/index_expression.rs`, `tests/index_form_key_errors.rs` (and `tests/expression_index_tests.rs`, where the case that
 pinned the refusal of a UNIQUE expression index now pins the refusal for `USING gin` only).

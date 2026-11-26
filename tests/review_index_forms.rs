@@ -26,8 +26,8 @@ fn is_duplicate(err: &heliosdb_nano::Error) -> bool {
 /// A key part that is an expression and fails for one row (division by zero).
 /// PostgreSQL refuses that row's INSERT. If the row is accepted here, a query
 /// that does not evaluate the expression must still return it.
-/// REVIEW: fails, see report (the row is stored without an index entry and a
-/// read through the index on the leading column leaves it out).
+/// (Review finding B1: the row used to be stored without an index entry and a
+/// read through the index on the leading column left it out; it is now refused.)
 #[test]
 fn a_row_whose_index_expression_fails_is_never_dropped_from_an_answer() {
     for params in FAMILIES {
@@ -52,8 +52,7 @@ fn a_row_whose_index_expression_fails_is_never_dropped_from_an_answer() {
 }
 
 /// The same with a partial index whose key is an expression: a query that
-/// implies the predicate is read through the whole index.
-/// REVIEW: fails, see report.
+/// implies the predicate is read through the whole index. (Review finding B1.)
 #[test]
 fn a_row_whose_partial_index_expression_fails_is_never_dropped_from_an_answer() {
     for params in FAMILIES {

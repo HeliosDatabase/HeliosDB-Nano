@@ -24,6 +24,9 @@ What happens now:
   standby keep the index partial.
 - A predicate that is not immutable (`now()`, `random()`, a subquery) is refused with 42P17. A
   partial index is a btree index: `USING gin | gist | hnsw … WHERE` is refused with 0A000.
+- A row for which the predicate fails (`WHERE 10 / c > 1` with `c = 0`), or for which the key of
+  a partial expression index fails while the predicate holds, is refused by its `INSERT` or
+  `UPDATE` with that error, as PostgreSQL refuses it.
 - `ALTER TABLE … RENAME COLUMN` of a column the predicate reads is refused (drop the index first);
   `DROP COLUMN` of such a column drops the index.
 
@@ -33,4 +36,4 @@ checked when the branch is merged, not on each write; `ORDER BY … LIMIT` is no
 partial index. A partial index created by an earlier release was recorded without its predicate
 and stays an index over every row: drop it and create it again.
 
-Tests: `tests/index_partial.rs`.
+Tests: `tests/index_partial.rs`, `tests/index_form_key_errors.rs`.

@@ -405,6 +405,11 @@ fn part_label(shape: &IndexShapeView, index: usize) -> String {
 
 /// What one index can do for the query; `None` when nothing.
 fn spec_for_index(shape: &IndexShapeView, schema: &Schema, conjuncts: &[LogicalExpr]) -> Option<FormScanSpec> {
+    // A row whose key could not be computed is in the table but not in the
+    // tree: the index no longer answers for every row.
+    if shape.form.as_ref().is_some_and(|form| form.is_incomplete()) {
+        return None;
+    }
     let form_predicate = shape.form.as_ref().and_then(|form| form.predicate());
     if let Some(index_predicate) = form_predicate {
         if !predicate_implied(conjuncts, index_predicate) {
@@ -828,8 +833,13 @@ pub(super) fn ordered_detect<'p>(executor: &Executor<'_>, input: &'p LogicalPlan
         .unwrap_or_default();
 
     for shape in shapes.iter().filter(|shape| is_wide(shape)) {
-        // A partial index does not hold every row the sort has to order.
-        if shape.form.as_ref().is_some_and(|form| form.predicate().is_some()) {
+        // A partial index does not hold every row the sort has to order, nor
+        // does one that could not key a row.
+        if shape
+            .form
+            .as_ref()
+            .is_some_and(|form| form.predicate().is_some() || form.is_incomplete())
+        {
             continue;
         }
         let Some(parts) = parts_of(shape, schema.as_ref()) else {
