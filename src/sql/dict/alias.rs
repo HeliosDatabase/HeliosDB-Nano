@@ -111,7 +111,11 @@ impl Planner<'_> {
         }
         let marked = dict_alias.select_sql().replace(
             &quoted_relation(dict_alias.canonical),
-            &quoted(&format!("{}{}", super::reserved::CANONICAL_SCAN_MARKER, dict_alias.canonical)),
+            &quoted(&format!(
+                "{}{}",
+                super::reserved::CANONICAL_SCAN_MARKER,
+                dict_alias.canonical
+            )),
         );
         let statement = crate::sql::Parser::new().parse_one(&marked)?;
         let planner = match catalog {

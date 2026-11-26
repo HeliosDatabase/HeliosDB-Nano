@@ -1777,8 +1777,10 @@ impl<'a> Planner<'a> {
         let key = self.resolve_table_create(name);
         // `CREATE TABLE IF NOT EXISTS` of a table an earlier release made under
         // a name that is reserved now is a no-op, as for any existing table.
-        let exists_already =
-            if_not_exists && self.catalog.is_some_and(|catalog| catalog.table_exists(&key).unwrap_or(false));
+        let exists_already = if_not_exists
+            && self
+                .catalog
+                .is_some_and(|catalog| catalog.table_exists(&key).unwrap_or(false));
         if !exists_already {
             super::dict::reserved::refuse_reserved_name(&key)?;
         }
@@ -2026,7 +2028,8 @@ impl<'a> Planner<'a> {
                 // the byte-identical path a plain `CREATE TABLE t (…)` takes
                 // and produced a durable, globally-visible table — a statement
                 // returning success for a promise it did not keep.
-                let name = self.resolve_create_target(&create_table.name, create_table.temporary, create_table.if_not_exists)?;
+                let name =
+                    self.resolve_create_target(&create_table.name, create_table.temporary, create_table.if_not_exists)?;
                 // CTAS branches FIRST. `create_table.columns` is EMPTY for
                 // `CREATE TABLE t AS SELECT …`, so the ordinary path below
                 // would build a zero-column table and drop `create_table.query`

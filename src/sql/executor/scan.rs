@@ -2704,7 +2704,12 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
             let schema_arc = Arc::new(schema);
             let filtered_columns_table = if dictionary_name == "information_schema.columns" {
                 materialized_predicate.as_ref().and_then(|predicate| {
-                    exact_information_schema_table_name(predicate, dictionary_name, alias.as_deref(), executor.parameters())
+                    exact_information_schema_table_name(
+                        predicate,
+                        dictionary_name,
+                        alias.as_deref(),
+                        executor.parameters(),
+                    )
                 })
             } else {
                 None
