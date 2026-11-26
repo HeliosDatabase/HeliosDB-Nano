@@ -112,7 +112,7 @@ values that describe what this server is are stored; any other is error 1231),
 | `default_week_format` | `0` | one value | only 0 |
 | `div_precision_increment` | `4` | one value | only 4 |
 | `explicit_defaults_for_timestamp` | `ON` | one value | only ON |
-| `foreign_key_checks` | `ON` | effect | OFF: this session's statements skip foreign-key checking |
+| `foreign_key_checks` | `ON` | effect | OFF: this session's statements skip foreign-key checking: INSERT, UPDATE and DELETE are not checked and no referential action runs; `DROP TABLE` of a table that others reference succeeds and removes those references (Nano does not keep a foreign key to a table that does not exist). Other sessions stay checked |
 | `group_concat_max_len` | `1024` | stored | no effect in Nano: GROUP_CONCAT results are never truncated |
 | `have_openssl` | `NO` | read only | read only: YES when the listener has TLS configured |
 | `have_ssl` | `NO` | read only | read only: YES when the listener has TLS configured |

@@ -4421,6 +4421,12 @@ fn map_error_code(err_msg: &str) -> (u16, &'static str) {
     if lower.contains("canceling statement due to statement timeout") {
         return (3024, "HY000"); // ER_QUERY_TIMEOUT
     }
+    // A table that a foreign key of another table references cannot be dropped
+    // (PostgreSQL 2BP01): MySQL's own error is ER_FK_CANNOT_DROP_PARENT, not the
+    // row-level 1452 the `constraint` arm below would give it.
+    if lower.contains("cannot be dropped because some objects depend on it: constraint") {
+        return (3730, "HY000"); // ER_FK_CANNOT_DROP_PARENT
+    }
     if lower.contains("current transaction is aborted") {
         return (1105, "25000"); // ER_UNKNOWN_ERROR number, invalid-transaction-state SQLSTATE
     }

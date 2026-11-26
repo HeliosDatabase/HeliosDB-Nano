@@ -1001,9 +1001,18 @@ pub(super) fn handle_drop_tables(
         .map(crate::storage::Transaction::bind_table_locks);
     storage.refuse_main_catalog_write_on_branch("DROP TABLE")?;
     let catalog = storage.catalog();
-    let targets = catalog.collect_main_drop_targets(requested)?;
+    let mut targets = catalog.collect_main_drop_targets(requested)?;
     if targets.is_empty() {
         return Ok(empty_ddl_result(executor));
+    }
+    // A session that turned foreign-key checking off (`SET foreign_key_checks
+    // = 0` on the MySQL wire) may drop a table that others reference, as
+    // dump restores do: the referencing definitions go with it, as under
+    // CASCADE.
+    if crate::session_fk::session_fk_checks_off() {
+        for (_, cascade) in &mut targets {
+            *cascade = true;
+        }
     }
     let mut ddl = crate::storage::DdlBatch::new(storage);
     catalog.stage_drop_table_dependencies(&targets, &mut ddl)?;

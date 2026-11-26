@@ -15,14 +15,20 @@ use crate::{EmbeddedDatabase, FkValidationMode};
 /// The session value that turns foreign-key checking off (`false`).
 pub const FOREIGN_KEY_CHECKS: &str = "mysql.foreign_key_checks";
 
+/// Did the session of the statement running on this thread turn foreign-key
+/// checking off for itself?
+pub fn session_fk_checks_off() -> bool {
+    matches!(
+        crate::session_guc_tls(FOREIGN_KEY_CHECKS),
+        Some(SettingValue::Boolean(false))
+    )
+}
+
 impl EmbeddedDatabase {
     /// The foreign-key mode for the statement running on this thread: off when
     /// its session turned the checks off, the server-wide mode otherwise.
     pub(crate) fn session_fk_mode(&self) -> FkValidationMode {
-        if matches!(
-            crate::session_guc_tls(FOREIGN_KEY_CHECKS),
-            Some(SettingValue::Boolean(false))
-        ) {
+        if session_fk_checks_off() {
             return FkValidationMode::Off;
         }
         *self.fk_validation_mode.read()

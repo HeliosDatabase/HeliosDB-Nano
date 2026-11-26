@@ -314,7 +314,7 @@ impl EmbeddedDatabase {
     }
 
     fn fk_parent_lock_tables(&self, table: &str, columns: Option<&[String]>) -> Result<Vec<String>> {
-        if *self.fk_validation_mode.read() == FkValidationMode::Off
+        if self.session_fk_mode() == FkValidationMode::Off
             || *self.fk_validation_source.read() == FkValidationSource::Proxy
         {
             return Ok(Vec::new());
@@ -495,7 +495,7 @@ impl EmbeddedDatabase {
     /// INSERT SELECT learns row IDs only after its batch is staged. Queue the
     /// same immutable row obligations there; an ordinary preflight cannot do so.
     pub(crate) fn defer_inserted_fk_rows(&self, txn: &storage::Transaction, table: &str, ids: &[u64]) -> Result<()> {
-        let mode = *self.fk_validation_mode.read();
+        let mode = self.session_fk_mode();
         if mode == FkValidationMode::Off || *self.fk_validation_source.read() == FkValidationSource::Proxy {
             return Ok(());
         }
@@ -520,7 +520,7 @@ impl EmbeddedDatabase {
         schema: &Schema,
         row: &Tuple,
     ) -> Result<()> {
-        let mode = *self.fk_validation_mode.read();
+        let mode = self.session_fk_mode();
         if mode == FkValidationMode::Off || *self.fk_validation_source.read() == FkValidationSource::Proxy {
             return Ok(());
         }
@@ -562,7 +562,7 @@ impl EmbeddedDatabase {
     }
 
     fn fk_actions_needed(&self, table: &str, include_outgoing: bool) -> Result<bool> {
-        if *self.fk_validation_mode.read() == FkValidationMode::Off
+        if self.session_fk_mode() == FkValidationMode::Off
             || *self.fk_validation_source.read() == FkValidationSource::Proxy
         {
             return Ok(false);
@@ -757,7 +757,7 @@ impl EmbeddedDatabase {
                 let mut staged_child_write = false;
                 match if new.is_some() { fk.on_update } else { fk.on_delete } {
                     ReferentialAction::Restrict if has_current_refs => {
-                        if *self.fk_validation_mode.read() == FkValidationMode::Audit
+                        if self.session_fk_mode() == FkValidationMode::Audit
                             || fk.enforcement == ConstraintEnforcement::LockFree
                         {
                             self.record_fk_violation(&fk, &old_key)?;
@@ -771,7 +771,7 @@ impl EmbeddedDatabase {
                     ReferentialAction::Restrict => {}
                     ReferentialAction::NoAction => {
                         let defer = fk.enforcement == ConstraintEnforcement::Deferred
-                            || *self.fk_validation_mode.read() == FkValidationMode::Deferred
+                            || self.session_fk_mode() == FkValidationMode::Deferred
                             || txn.defers_fk_check(&fk);
                         if defer {
                             self.defer_parent_key_change(txn, &fk, old_key)?;
@@ -933,7 +933,7 @@ impl EmbeddedDatabase {
             if let Err(error) = validate_parent_change(&command, &mut run, &fk, &child_schema, &parent_schema, &old_key)
             {
                 if matches!(error, Error::ConstraintViolation(_))
-                    && (*self.fk_validation_mode.read() == FkValidationMode::Audit
+                    && (self.session_fk_mode() == FkValidationMode::Audit
                         || fk.enforcement == ConstraintEnforcement::LockFree)
                 {
                     self.record_fk_violation(&fk, &old_key)?;
