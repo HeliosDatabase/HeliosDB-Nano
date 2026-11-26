@@ -3752,43 +3752,18 @@ async fn start_server(
     }
 
     // The admin socket (`heliosdb_nano::admin`): the same handler, database
-    // and credentials as the PostgreSQL listener, reachable by the server's
-    // own user only. The default one lives in the data directory and is
-    // bound once the store is there (a standby may still be copying it); a
-    // refusal of the default one is reported and the server goes on, a
-    // refusal of a socket asked for by path refuses the start.
-    let admin_socket_path = admin_socket_setting.resolve((!memory_mode).then_some(data_dir.as_path()));
-    #[cfg(unix)]
-    let admin_socket = match admin_socket_path {
-        Some(path) => {
-            let in_data_dir = path.parent() == std::path::absolute(&data_dir).ok().as_deref();
-            let serving = heliosdb_nano::admin::socket::AdminServing {
-                database: serving_db_rx.clone(),
-                auth: Arc::clone(&auth_manager),
-                timeouts: connection_policy.clone(),
-            };
-            let store_dir = (in_data_dir && !memory_mode).then(|| data_dir.clone());
-            match heliosdb_nano::admin::socket::start(path, store_dir, serving) {
-                Ok(socket) => {
-                    info!("Admin socket at {}", socket.path().display());
-                    println!("    admin (UDS): {}", socket.path().display());
-                    Some(socket)
-                }
-                Err(error) if admin_socket_setting.is_explicit() => return Err(error),
-                Err(error) => {
-                    tracing::error!("{error}");
-                    eprintln!("    admin socket: {error}");
-                    None
-                }
-            }
-        }
-        None => None,
-    };
-    #[cfg(not(unix))]
-    if let Some(path) = admin_socket_path {
-        if admin_socket_setting.is_explicit() {
-            return Err(heliosdb_nano::admin::socket::unsupported(&path));
-        }
+    // and credentials as the PostgreSQL listener, for the server's own user.
+    let admin_socket = heliosdb_nano::admin::socket::start_configured(
+        &admin_socket_setting,
+        (!memory_mode).then_some(data_dir.as_path()),
+        heliosdb_nano::admin::socket::AdminServing {
+            database: serving_db_rx.clone(),
+            auth: Arc::clone(&auth_manager),
+            timeouts: connection_policy.clone(),
+        },
+    )?;
+    if let Some(socket) = &admin_socket {
+        println!("    admin (UDS): {}", socket.path().display());
     }
 
     // Daemon parents must observe completion of this child's startup, not
@@ -4164,7 +4139,6 @@ async fn start_server(
         handle.abort();
         let _ = handle.await;
     }
-    #[cfg(unix)]
     if let Some(socket) = admin_socket {
         socket.shutdown().await;
     }

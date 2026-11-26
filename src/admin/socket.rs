@@ -105,6 +105,77 @@ pub fn parse_socket_mode(text: &str) -> std::result::Result<u32, String> {
     }
 }
 
+/// What the admin socket serves its sessions with: the same database,
+/// credentials and connection policy as the PostgreSQL listener.
+#[derive(Clone)]
+pub struct AdminServing {
+    /// The database a new connection is served by (it changes on a
+    /// standby that is promoted).
+    pub database: tokio::sync::watch::Receiver<std::sync::Arc<crate::EmbeddedDatabase>>,
+    pub auth: std::sync::Arc<crate::protocol::postgres::auth::AuthManager>,
+    pub timeouts: crate::protocol::postgres::timeouts::ConnectionTimeouts,
+}
+
+/// Start the admin socket `setting` asks for, for a server whose data
+/// directory is `data_dir` (`None`: an in-memory server, which has no
+/// default socket). Inside a tokio runtime.
+///
+/// The default socket lives in the data directory and is bound once the
+/// store is there (a standby may still be copying it). A refusal of the
+/// default one is reported and the server goes on without it (`Ok(None)`);
+/// a refusal of a socket asked for by path is this call's error and refuses
+/// the server's start, as does asking for one on a platform that has none.
+pub fn start_configured(
+    setting: &AdminSocketSetting,
+    data_dir: Option<&Path>,
+    serving: AdminServing,
+) -> crate::Result<Option<AdminSocket>> {
+    let Some(path) = setting.resolve(data_dir) else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        let store_dir = data_dir
+            .filter(|dir| path.parent() == std::path::absolute(dir).ok().as_deref())
+            .map(Path::to_path_buf);
+        match start(path, store_dir, serving) {
+            Ok(socket) => {
+                tracing::info!("Admin socket at {}", socket.path().display());
+                Ok(Some(socket))
+            }
+            Err(error) if setting.is_explicit() => Err(error),
+            Err(error) => {
+                tracing::error!("{error}");
+                eprintln!("    admin socket: {error}");
+                Ok(None)
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = serving;
+        if setting.is_explicit() {
+            return Err(unsupported(&path));
+        }
+        Ok(None)
+    }
+}
+
+/// A started admin socket (never constructed on a platform without them).
+#[cfg(not(unix))]
+pub struct AdminSocket(());
+
+#[cfg(not(unix))]
+impl AdminSocket {
+    /// Where it listens.
+    pub fn path(&self) -> &Path {
+        Path::new("")
+    }
+
+    /// Nothing to stop.
+    pub async fn shutdown(self) {}
+}
+
 #[cfg(unix)]
 pub use unix::*;
 
@@ -122,9 +193,8 @@ pub fn unsupported(path: &Path) -> crate::Error {
 #[cfg(unix)]
 mod unix {
     use super::super::peer::{peer_uid, peer_verdict, server_uid};
-    use crate::protocol::postgres::auth::AuthManager;
-    use crate::protocol::postgres::timeouts::ConnectionTimeouts;
-    use crate::{EmbeddedDatabase, Error, Result};
+    use super::AdminServing;
+    use crate::{Error, Result};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -293,17 +363,6 @@ mod unix {
     /// database (its `CURRENT`), or nothing is waited for.
     fn store_ready(store_dir: Option<&Path>) -> bool {
         store_dir.is_none_or(|dir| std::fs::symlink_metadata(dir.join("CURRENT")).is_ok_and(|m| m.is_file()))
-    }
-
-    /// What the admin socket serves its sessions with: the same database,
-    /// credentials and connection policy as the PostgreSQL listener.
-    #[derive(Clone)]
-    pub struct AdminServing {
-        /// The database a new connection is served by (it changes on a
-        /// standby that is promoted).
-        pub database: tokio::sync::watch::Receiver<Arc<EmbeddedDatabase>>,
-        pub auth: Arc<AuthManager>,
-        pub timeouts: ConnectionTimeouts,
     }
 
     /// A started admin socket.
@@ -519,6 +578,7 @@ mod tests {
     mod on_unix {
         use super::super::*;
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        use std::sync::Arc;
 
         fn private_dir() -> tempfile::TempDir {
             let dir = tempfile::tempdir().unwrap();
@@ -573,6 +633,76 @@ mod tests {
             let refused = bind_admin_socket(&path).err().expect("refused").to_string();
             assert!(refused.contains("is not a socket"), "{refused}");
             assert_eq!(std::fs::read(path).unwrap(), b"notes");
+        }
+
+        fn serving() -> AdminServing {
+            let database = Arc::new(crate::EmbeddedDatabase::new_in_memory().unwrap());
+            let (_sender, receiver) = tokio::sync::watch::channel(database);
+            AdminServing {
+                database: receiver,
+                auth: Arc::new(crate::protocol::postgres::auth::AuthManager::new(
+                    crate::protocol::postgres::auth::AuthMethod::Trust,
+                )),
+                timeouts: crate::protocol::postgres::timeouts::ConnectionTimeouts::disabled(),
+            }
+        }
+
+        fn store_in(dir: &Path) {
+            std::fs::write(dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        }
+
+        #[tokio::test]
+        async fn off_and_an_in_memory_server_have_no_admin_socket() {
+            let dir = private_dir();
+            assert!(start_configured(&AdminSocketSetting::Off, Some(dir.path()), serving())
+                .unwrap()
+                .is_none());
+            assert!(start_configured(&AdminSocketSetting::Default, None, serving())
+                .unwrap()
+                .is_none());
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        }
+
+        #[tokio::test]
+        async fn the_default_socket_is_in_the_data_directory_and_shutdown_removes_it() {
+            let dir = private_dir();
+            store_in(dir.path());
+            let socket = start_configured(&AdminSocketSetting::Default, Some(dir.path()), serving())
+                .unwrap()
+                .expect("started");
+            let path = default_socket_path(dir.path());
+            assert_eq!(socket.path(), path);
+            assert!(socket.is_bound());
+            assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_socket());
+            socket.shutdown().await;
+            assert!(std::fs::symlink_metadata(&path).is_err());
+        }
+
+        #[tokio::test]
+        async fn a_refused_default_socket_is_reported_and_a_refused_named_one_refuses_the_start() {
+            let dir = private_dir();
+            store_in(dir.path());
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+            let default = start_configured(&AdminSocketSetting::Default, Some(dir.path()), serving());
+            assert!(matches!(default, Ok(None)), "the server goes on without it");
+            let named = AdminSocketSetting::Path(dir.path().join("named.sock"));
+            let refused = start_configured(&named, Some(dir.path()), serving())
+                .err()
+                .expect("a socket asked for by path is refused")
+                .to_string();
+            assert!(refused.contains("writable by others"), "{refused}");
+        }
+
+        #[tokio::test]
+        async fn a_named_socket_outside_the_data_directory_does_not_wait_for_the_store() {
+            let data = private_dir();
+            let elsewhere = private_dir();
+            let named = AdminSocketSetting::Path(elsewhere.path().join("admin.sock"));
+            let socket = start_configured(&named, Some(data.path()), serving())
+                .unwrap()
+                .expect("started");
+            assert!(socket.is_bound(), "no store in the data directory, yet it is bound");
+            socket.shutdown().await;
         }
 
         #[tokio::test]
