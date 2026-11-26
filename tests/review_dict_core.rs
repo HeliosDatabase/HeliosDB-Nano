@@ -989,3 +989,173 @@ fn a_derived_table_alias_qualifies_an_in_subquery_operand() {
         "1"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Second review
+// ---------------------------------------------------------------------------
+
+/// A test directory under Cargo's target scratch area, mode 0700, removed on drop.
+fn scratch_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+/// `pg_proc` reads routines persisted by an earlier open, follows
+/// `CREATE OR REPLACE` and `DROP`, and keeps a routine's identifier across a
+/// reopen.
+#[test]
+fn review2_pg_proc_survives_a_reopen_and_follows_replace_and_drop() {
+    let dir = scratch_dir();
+    let listing = "SELECT proname, prokind, pronargs, prolang, oid FROM pg_proc ORDER BY proname";
+    let first = {
+        let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        for sql in [
+            "CREATE TABLE rv2_audit (id INTEGER)",
+            "CREATE FUNCTION rv2_sql(a INTEGER, b TEXT) RETURNS TEXT AS $$ SELECT $2 $$ LANGUAGE sql",
+            "CREATE FUNCTION rv2_pl(x INTEGER) RETURNS INTEGER AS $$ BEGIN RETURN $1; END $$ LANGUAGE plpgsql",
+            "CREATE PROCEDURE rv2_proc(p INTEGER) LANGUAGE sql AS $$INSERT INTO rv2_audit VALUES ($p)$$",
+        ] {
+            db.execute(sql).unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+        }
+        let listed = rows(&db, listing);
+        assert_eq!(
+            listed.iter().map(|r| r[..4].to_vec()).collect::<Vec<_>>(),
+            vec![
+                vec!["rv2_pl", "f", "1", "13577"],
+                vec!["rv2_proc", "p", "1", "14"],
+                vec!["rv2_sql", "f", "2", "14"],
+            ],
+            "{listed:?}"
+        );
+        listed
+    };
+    let db = EmbeddedDatabase::new(dir.path()).unwrap();
+    assert_eq!(
+        rows(&db, listing),
+        first,
+        "pg_proc after a reopen must list the persisted routines with the same identifiers"
+    );
+
+    db.execute(
+        "CREATE OR REPLACE FUNCTION rv2_sql(a INTEGER, b TEXT) RETURNS TEXT AS $$ SELECT 'replaced' $$ LANGUAGE sql",
+    )
+    .unwrap();
+    assert_eq!(
+        column(&db, "SELECT prosrc FROM pg_proc WHERE proname = 'rv2_sql'").len(),
+        1,
+        "a replaced routine is one row"
+    );
+    assert!(one(&db, "SELECT prosrc FROM pg_proc WHERE proname = 'rv2_sql'").contains("replaced"));
+
+    db.execute("DROP PROCEDURE rv2_proc").unwrap();
+    assert_eq!(
+        column(&db, "SELECT proname FROM pg_proc ORDER BY proname"),
+        vec!["rv2_pl", "rv2_sql"]
+    );
+}
+
+/// An alias reads its canonical dictionary view. A table an earlier release
+/// created under the canonical view's name hides that view (the user table
+/// wins), but it must not take over the alias, which is a different name that
+/// has no table of its own: `heliosdb_features` must keep listing the
+/// compiled features, not the user's rows.
+// REVIEW: fails, see report
+#[test]
+fn review2_an_alias_is_not_redirected_to_a_user_table_named_like_its_canonical_view() {
+    let db = db();
+    let features = column(&db, "SELECT name FROM heliosdb_features ORDER BY name");
+    assert!(!features.is_empty());
+    db.storage
+        .catalog()
+        .create_table(
+            "hdb_features",
+            Schema::new(vec![
+                Column::new("name", DataType::Text),
+                Column::new("compiled", DataType::Boolean),
+                Column::new("source", DataType::Text),
+            ]),
+        )
+        .unwrap();
+    db.execute("INSERT INTO hdb_features VALUES ('rv2_not_a_feature', true, 'mine')")
+        .unwrap();
+    // The user's table wins under its own name.
+    assert_eq!(column(&db, "SELECT name FROM hdb_features"), vec!["rv2_not_a_feature"]);
+    // The alias still answers from the dictionary.
+    assert_eq!(
+        column(&db, "SELECT name FROM heliosdb_features ORDER BY name"),
+        features,
+        "heliosdb_features was redirected to the user table hdb_features"
+    );
+}
+
+/// `CREATE TABLE IF NOT EXISTS` of a table an earlier release made under a
+/// name that is now reserved is a no-op, as for any existing table: an
+/// application that runs its schema script at every start keeps starting
+/// after the upgrade. A name that does not exist yet is still refused.
+// REVIEW: fails, see report
+#[test]
+fn review2_create_if_not_exists_of_an_existing_legacy_table_is_a_no_op() {
+    for family in ["text", "params"] {
+        let db = db();
+        db.storage
+            .catalog()
+            .create_table("hdb_rv2_sessions", legacy_schema())
+            .unwrap();
+        db.execute("INSERT INTO hdb_rv2_sessions VALUES (1, 'kept')").unwrap();
+        let sql = "CREATE TABLE IF NOT EXISTS hdb_rv2_sessions (id INTEGER, note TEXT)";
+        let outcome = match family {
+            "text" => db.execute(sql).map(|_| ()),
+            _ => db.execute_params(sql, &[]).map(|_| ()),
+        };
+        assert!(
+            outcome.is_ok(),
+            "{family} family: `{sql}` on an existing table must be a no-op, got {:?}",
+            outcome.err().map(|e| e.to_string())
+        );
+        assert_eq!(one(&db, "SELECT note FROM hdb_rv2_sessions"), "kept");
+        let fresh = db
+            .execute("CREATE TABLE IF NOT EXISTS hdb_rv2_fresh (id INTEGER)")
+            .expect_err("a new reserved name is refused");
+        assert!(fresh.to_string().contains(RESERVED), "{fresh}");
+    }
+}
+
+/// `hdb.<x>` names only dictionary views: an unknown one is an error, not an
+/// empty answer; the spelling is case-insensitive when unquoted.
+#[test]
+fn review2_hdb_schema_spelling() {
+    let db = db();
+    assert_eq!(
+        rows(&db, "SELECT name FROM HDB.DICTIONARY WHERE name = 'hdb_features'"),
+        vec![vec!["hdb_features"]]
+    );
+    for sql in [
+        "SELECT * FROM hdb.rv2_no_such_view",
+        "SELECT * FROM hdb_rv2_no_such_view",
+    ] {
+        assert!(db.query_with_columns(sql).is_err(), "`{sql}` must be an error");
+        assert!(
+            db.query_params_with_columns(sql, &[]).is_err(),
+            "`{sql}` must be an error"
+        );
+    }
+}
+
+/// Two tables whose names differ only in case are two relations, each with
+/// its own columns in `pg_attribute`.
+#[test]
+fn review2_identifiers_of_tables_that_differ_only_in_case() {
+    let db = db_with(&[
+        "CREATE TABLE \"RvCase\" (upper_col INTEGER)",
+        "CREATE TABLE rvcase (lower_col INTEGER)",
+    ]);
+    let got = rows(
+        &db,
+        "SELECT c.relname, a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid \
+         WHERE lower(c.relname) = 'rvcase' AND a.attnum > 0 ORDER BY c.relname, a.attname",
+    );
+    assert_eq!(
+        got,
+        vec![vec!["RvCase", "upper_col"], vec!["rvcase", "lower_col"]],
+        "{got:?}"
+    );
+}
