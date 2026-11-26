@@ -49,6 +49,9 @@ pub enum Refusal {
     SetOperation { operation: &'static str },
     /// A `UNION ALL` branch that does not read the table.
     UnionBranchWithoutTable,
+    /// A `UNION ALL` branch has the column at another position than the
+    /// union's output column of that name (a union matches by position).
+    UnionColumnMoved { column: String },
     /// An outer join that can produce rows with the table's side NULL.
     OuterJoin,
     /// The query reads the table more than once.
@@ -69,7 +72,8 @@ impl Refusal {
             | Refusal::ColumnRenamed { column, .. }
             | Refusal::ColumnComputed { column }
             | Refusal::NotGroupingKey { column }
-            | Refusal::AmbiguousColumn { column } => Some(column),
+            | Refusal::AmbiguousColumn { column }
+            | Refusal::UnionColumnMoved { column } => Some(column),
             Refusal::WindowAcrossRows { column } => column.as_deref(),
             _ => None,
         }
@@ -117,6 +121,10 @@ impl std::fmt::Display for Refusal {
             Refusal::UnionBranchWithoutTable => {
                 write!(f, "a UNION ALL branch of the view does not read the table")
             }
+            Refusal::UnionColumnMoved { column } => write!(
+                f,
+                "column \"{column}\" is not preserved: a UNION ALL branch of the view has it at another position than the view's column of that name"
+            ),
             Refusal::OuterJoin => write!(f, "an outer join of the view can return rows without the table's row"),
             Refusal::TableReadTwice => write!(f, "the view reads the table more than once"),
             Refusal::SubqueryOverTable => write!(f, "a subquery of the view reads the table"),
@@ -519,7 +527,22 @@ fn walk(plan: &LogicalPlan, table: &str, columns: &[String]) -> Result<bool, Ref
             match (on_left, on_right, *all) {
                 (false, false, _) => Ok(false),
                 (_, _, false) => Err(Refusal::SetOperation { operation: "UNION" }),
-                (true, true, true) => Ok(true),
+                (true, true, true) => {
+                    // A union matches its branches' columns by position, and
+                    // its output takes the names of the left branch. Each
+                    // branch has the column under its own name (the walks
+                    // above); it must also sit where the union's column of
+                    // that name is, or that column holds another column's
+                    // values in the rows of the other branch.
+                    let (left, right) = (left.schema(), right.schema());
+                    if let Some(column) = columns.iter().find(|c| {
+                        let at = left.get_column_index(c);
+                        at.is_none() || at != right.get_column_index(c)
+                    }) {
+                        return Err(Refusal::UnionColumnMoved { column: column.clone() });
+                    }
+                    Ok(true)
+                }
                 _ => Err(Refusal::UnionBranchWithoutTable),
             }
         }
@@ -798,6 +821,27 @@ mod tests {
             all,
         };
         assert_eq!(prove(&union(docs(), docs(), true), "docs", &owner()), Ok(()));
+        // Both branches keep `owner` under its name, the right one at another
+        // position: the union's `owner` column holds `id` values there.
+        let moved = project(docs(), &[(col("owner"), "owner"), (col("id"), "id")]);
+        assert_eq!(
+            prove(&union(docs(), moved.clone(), true), "docs", &owner()),
+            Err(Refusal::UnionColumnMoved {
+                column: "owner".to_string()
+            })
+        );
+        assert_eq!(
+            prove(
+                &union(
+                    project(docs(), &[(col("owner"), "owner"), (col("id"), "id")]),
+                    moved,
+                    true
+                ),
+                "docs",
+                &owner()
+            ),
+            Ok(())
+        );
         assert_eq!(
             prove(&union(docs(), docs(), false), "docs", &owner()),
             Err(Refusal::SetOperation { operation: "UNION" })

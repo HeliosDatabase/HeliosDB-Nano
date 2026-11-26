@@ -342,6 +342,19 @@ fn refused_a_union_all_branch_that_does_not_read_the_table() {
     assert!(e.contains("UNION ALL branch"), "{e}");
 }
 
+/// A union matches columns by position: a branch that keeps `owner` under
+/// its name but at another position fills the view's `owner` with `dept`.
+#[test]
+fn refused_a_union_all_branch_that_moves_the_column() {
+    let e = refused(
+        "SELECT id, dept, owner FROM docs WHERE id < 3 UNION ALL SELECT id, owner, dept FROM docs WHERE id >= 3",
+    );
+    assert!(
+        e.contains("column \"owner\" is not preserved: a UNION ALL branch of the view has it at another position"),
+        "{e}"
+    );
+}
+
 #[test]
 fn refused_an_outer_join_that_can_null_the_table() {
     let e = refused("SELECT t.doc_id, d.owner FROM tags t LEFT JOIN docs d ON d.id = t.doc_id");
