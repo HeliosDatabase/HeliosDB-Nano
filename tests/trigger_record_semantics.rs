@@ -202,3 +202,97 @@ fn one_function_for_insert_and_update_reads_old_on_both() {
         assert_eq!(log_lines(&db), vec!["INSERT old=none", "UPDATE old=10"], "{family:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Date and time fields keep their type inside the function
+// ---------------------------------------------------------------------------
+
+/// `NEW.created + INTERVAL '1 day'` is timestamp arithmetic, not text.
+#[test]
+fn timestamp_fields_take_part_in_interval_arithmetic() {
+    for family in FAMILIES {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute("CREATE TABLE ev (id INT PRIMARY KEY, created TIMESTAMP, due TIMESTAMP)")
+            .unwrap();
+        function(
+            &db,
+            "set_due",
+            "BEGIN NEW.due := NEW.created + INTERVAL '1 day'; RETURN NEW; END",
+        );
+        ok(
+            &db,
+            family,
+            "CREATE TRIGGER ev_due BEFORE INSERT OR UPDATE ON ev FOR EACH ROW EXECUTE FUNCTION set_due()",
+        );
+        ok(
+            &db,
+            family,
+            "INSERT INTO ev (id, created) VALUES (1, '2026-01-01 10:00:00')",
+        );
+        ok(
+            &db,
+            family,
+            "UPDATE ev SET created = '2026-03-01 08:30:00' WHERE id = 1",
+        );
+        assert_eq!(
+            rows(&db, "SELECT due = TIMESTAMP '2026-03-02 08:30:00' FROM ev"),
+            vec!["true"],
+            "{family:?}: {:?}",
+            rows(&db, "SELECT due FROM ev")
+        );
+    }
+}
+
+/// Comparisons of date, timestamp and timestamptz fields with typed
+/// values and with now(), the text of a time field, and OLD against NEW on an UPDATE.
+#[test]
+fn date_and_time_fields_compare_as_dates_and_times() {
+    for family in FAMILIES {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute("CREATE TABLE ev (id INT PRIMARY KEY, day DATE, at TIME, created TIMESTAMP, seen TIMESTAMPTZ)")
+            .unwrap();
+        db.execute("CREATE TABLE log (seq SERIAL PRIMARY KEY, line TEXT)")
+            .unwrap();
+        function(
+            &db,
+            "compare",
+            "BEGIN \
+               IF NEW.day > DATE '2025-12-31' THEN INSERT INTO log (line) VALUES ('day after'); END IF; \
+               INSERT INTO log (line) VALUES ('time ' || NEW.at::text); \
+               IF NEW.created < now() THEN INSERT INTO log (line) VALUES ('created in the past'); END IF; \
+               IF NEW.seen > TIMESTAMPTZ '2025-01-01 00:00:00+00' THEN \
+                 INSERT INTO log (line) VALUES ('seen after'); END IF; \
+               IF TG_OP = 'UPDATE' AND NEW.created > OLD.created THEN \
+                 INSERT INTO log (line) VALUES ('created moved later'); END IF; \
+               RETURN NEW; \
+             END",
+        );
+        ok(
+            &db,
+            family,
+            "CREATE TRIGGER ev_compare BEFORE INSERT OR UPDATE ON ev FOR EACH ROW EXECUTE FUNCTION compare()",
+        );
+        ok(
+            &db,
+            family,
+            "INSERT INTO ev VALUES (1, '2026-01-02', '09:30:00', '2026-01-01 10:00:00', '2026-01-01 10:00:00+00')",
+        );
+        let lines = log_lines(&db);
+        assert_eq!(lines.len(), 4, "{family:?}: {lines:?}");
+        assert_eq!(lines[0], "day after", "{family:?}");
+        assert!(lines[1].starts_with("time 09:30:00"), "{family:?}: {lines:?}");
+        assert_eq!(lines[2], "created in the past", "{family:?}");
+        assert_eq!(lines[3], "seen after", "{family:?}");
+        ok(
+            &db,
+            family,
+            "UPDATE ev SET created = '2026-02-01 10:00:00' WHERE id = 1",
+        );
+        assert_eq!(
+            log_lines(&db).last().map(String::as_str),
+            Some("created moved later"),
+            "{family:?}: {:?}",
+            log_lines(&db)
+        );
+    }
+}

@@ -349,7 +349,7 @@ fn query_with_returning_fires_the_triggers() {
     assert_eq!(text(&r[0].values[0]), "14");
 }
 
-/// REVIEW: fails, see report. NEW.<timestamp> is substituted as an untyped text
+/// NEW.<timestamp> used to be substituted as an untyped text
 /// literal, so `NEW.created + INTERVAL '1 day'` fails ("Cannot add String … and Interval").
 #[test]
 fn a_before_trigger_does_timestamp_arithmetic_on_new() {

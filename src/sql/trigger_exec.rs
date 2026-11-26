@@ -595,7 +595,7 @@ pub(crate) fn substitute(call: &TriggerCall<'_>, sql: &str) -> Result<String> {
                     // A record the event does not have (OLD on INSERT, NEW on
                     // DELETE, either in a statement-level trigger) reads as NULL.
                     match values.and_then(|values| values.get(index)) {
-                        Some(value) => out.push_str(&value_to_sql_literal(value)),
+                        Some(value) => out.push_str(&typed_literal(value, call.schema.columns.get(index))),
                         None => out.push_str("NULL"),
                     }
                     rest = remaining;
@@ -652,6 +652,23 @@ pub(crate) fn substitute(call: &TriggerCall<'_>, sql: &str) -> Result<String> {
 
 /// The byte length of the quoted span `text` starts with: a string literal, a
 /// quoted identifier, a comment or a dollar-quoted string. `None` when `text`
+/// The SQL literal of one field of NEW or OLD. Date and time values carry
+/// their type (`CAST('…' AS TIMESTAMP)`), so the function can do arithmetic and
+/// comparisons on them; the plain text literal would make them strings.
+fn typed_literal(value: &Value, column: Option<&crate::Column>) -> String {
+    use crate::sql::interpolate::value_to_sql_literal;
+    let target = match value {
+        Value::Timestamp(_) => match column.map(|c| &c.data_type) {
+            Some(crate::DataType::Timestamptz) => "TIMESTAMPTZ",
+            _ => "TIMESTAMP",
+        },
+        Value::Date(_) => "DATE",
+        Value::Time(_) => "TIME",
+        _ => return value_to_sql_literal(value),
+    };
+    format!("CAST({} AS {target})", value_to_sql_literal(value))
+}
+
 /// starts with none of them. An unterminated span runs to the end.
 pub(crate) fn quoted_span(text: &str) -> Option<usize> {
     let mut chars = text.char_indices();
@@ -793,6 +810,33 @@ mod tests {
         let schema = schema();
         let call = call(&schema, &[]);
         let sql = "SELECT 'NEW.id', \"NEW\".id, t.new, x.TG_OP, tg_op(), $q$ NEW.id $q$ -- NEW.id";
+    #[test]
+    fn date_and_time_fields_become_typed_literals() {
+        let schema = Schema {
+            columns: vec![
+                Column::new("created", DataType::Timestamp),
+                Column::new("seen", DataType::Timestamptz),
+                Column::new("day", DataType::Date),
+                Column::new("at", DataType::Time),
+            ],
+        };
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-01-01T10:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut call = call(&schema, &[]);
+        call.new = Some(vec![
+            Value::Timestamp(ts),
+            Value::Timestamp(ts),
+            Value::Date(chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()),
+            Value::Time(chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap()),
+        ]);
+        assert_eq!(
+            substitute(&call, "SELECT NEW.created, NEW.seen, NEW.day, NEW.at").unwrap(),
+            "SELECT CAST('2026-01-01T10:00:00+00:00' AS TIMESTAMP), CAST('2026-01-01T10:00:00+00:00' AS TIMESTAMPTZ), \
+             CAST('2026-01-02' AS DATE), CAST('09:30:00' AS TIME)"
+        );
+    }
+
         assert_eq!(substitute(&call, sql).unwrap(), sql);
     }
 
