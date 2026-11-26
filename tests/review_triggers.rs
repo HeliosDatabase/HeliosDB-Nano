@@ -75,7 +75,7 @@ fn log_lines(db: &EmbeddedDatabase) -> Vec<String> {
 // triggers, OLD is NULL for INSERT).
 // ---------------------------------------------------------------------------
 
-/// REVIEW: fails, see report. The common audit shape `AFTER INSERT OR UPDATE
+/// The common audit shape `AFTER INSERT OR UPDATE
 /// OR DELETE … RETURN NEW` makes every DELETE fail ("record new is not
 /// assigned yet"), although the return value of an AFTER trigger is ignored.
 #[test]
@@ -101,7 +101,7 @@ fn an_after_trigger_that_returns_new_does_not_fail_a_delete() {
     }
 }
 
-/// REVIEW: fails, see report. A statement-level trigger's return value is
+/// A statement-level trigger's return value is
 /// ignored; `RETURN NEW` there returns NULL in PostgreSQL.
 #[test]
 fn a_statement_level_trigger_that_returns_new_does_not_fail_the_statement() {

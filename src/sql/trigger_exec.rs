@@ -303,7 +303,6 @@ pub(crate) fn run_trigger_function(
     notice: &mut dyn FnMut(&str, &str),
 ) -> Result<TriggerReturn> {
     let implicit_return = call.implicit_return;
-    let op = call.op;
     let columns = call.schema.columns.len();
     let state = RefCell::new(CallState {
         call,
@@ -322,12 +321,12 @@ pub(crate) fn run_trigger_function(
         return_value = ctx.return_value.take();
     }
     let state = state.into_inner();
+    // `RETURN NEW` where the event has no NEW row (DELETE, TRUNCATE, a
+    // statement-level trigger) returns NULL, as in PostgreSQL: a BEFORE ROW
+    // trigger skips the row, every other trigger ignores the value.
     let new_row = |state: CallState<'_>| match state.call.new {
-        Some(values) => Ok(TriggerReturn::New(values, state.assigned)),
-        None => Err(Error::query_execution(format!(
-            "record \"new\" {RECORD_NOT_ASSIGNED_MARKER}: a {} trigger has no NEW row to return",
-            op.as_str()
-        ))),
+        Some(values) => TriggerReturn::New(values, state.assigned),
+        None => TriggerReturn::Null,
     };
     if !returned {
         if !implicit_return {
@@ -336,15 +335,15 @@ pub(crate) fn run_trigger_function(
                 state.call.trigger_name
             )));
         }
-        return if state.call.new.is_some() {
+        return Ok(if state.call.new.is_some() {
             new_row(state)
         } else {
-            Ok(TriggerReturn::Old)
-        };
+            TriggerReturn::Old
+        });
     }
     match return_value {
         None | Some(Value::Null) => Ok(TriggerReturn::Null),
-        Some(Value::String(text)) if text == RETURN_NEW_SENTINEL => new_row(state),
+        Some(Value::String(text)) if text == RETURN_NEW_SENTINEL => Ok(new_row(state)),
         Some(Value::String(text)) if text == RETURN_OLD_SENTINEL => Ok(TriggerReturn::Old),
         Some(_) => Err(Error::query_execution(format!(
             "trigger function of trigger \"{}\" must return NEW, OLD or NULL",
