@@ -3561,12 +3561,9 @@ where
             return Ok(());
         }
 
-        if Self::is_sql_std_statement(trimmed) {
-            // Boxed: this function's own frame is already large in a debug build.
-            return Box::pin(self.handle_sql_std_simple(query)).await;
-        }
-        if Self::is_sql_prepared_statement(trimmed) {
-            return Box::pin(self.handle_sql_prepared_simple(query)).await;
+        // Out of line: this function's own frame is already large in a debug build.
+        if let Some(answer) = self.sql_std_simple_boxed(trimmed, query) {
+            return answer.await;
         }
 
         // Execute query through database

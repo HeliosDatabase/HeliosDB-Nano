@@ -32,6 +32,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         }
     }
 
+    /// The answer to a simple-protocol statement this module owns (`MERGE INTO`,
+    /// a cursor statement, SQL `PREPARE` / `EXECUTE`), or `None` for any other.
+    /// The future is built here and boxed, so the caller's own frame (the
+    /// query dispatcher is a very large function) does not hold it.
+    #[inline(never)]
+    pub(super) fn sql_std_simple_boxed<'a>(
+        &'a mut self,
+        trimmed: &str,
+        query: &'a str,
+    ) -> Option<std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + 'a>>> {
+        let std_statement = Self::is_sql_std_statement(trimmed);
+        if !std_statement && !Self::is_sql_prepared_statement(trimmed) {
+            return None;
+        }
+        Some(Box::pin(async move {
+            if std_statement {
+                self.handle_sql_std_simple(query).await
+            } else {
+                self.handle_sql_prepared_simple(query).await
+            }
+        }))
+    }
+
     /// Simple protocol, SQL `PREPARE` and `EXECUTE`: `PREPARE` answers with
     /// its own tag; `EXECUTE` answers as the prepared statement does, with
     /// its rows and its command tag.

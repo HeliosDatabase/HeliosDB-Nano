@@ -14251,9 +14251,28 @@ async fn show_all_lists_every_registered_parameter_over_the_wire() {
 
 /// v07.1 / v07.2: one server_version on every surface, server_version_num,
 /// and SHOW == current_setting == pg_settings (max_connections included).
-#[tokio::test]
+#[test]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-async fn server_version_is_one_value_on_every_surface() {
+fn server_version_is_one_value_on_every_surface() {
+    // A 16 MiB thread, like the other wire tests that await many statements in
+    // one body: in a debug build the 2 MiB default thread is too small for the
+    // statement dispatcher's frames.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(server_version_is_one_value_on_every_surface_body());
+        })
+        .expect("spawn")
+        .join()
+        .expect("the test body panicked");
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+async fn server_version_is_one_value_on_every_surface_body() {
     let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
     let (mut handler, mut client) = test_handler(db);
     let expected = crate::sql::params::pg_server_version_string();
