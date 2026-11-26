@@ -57,6 +57,10 @@ embedded API) belongs to the bootstrap superuser. `ALTER … OWNER TO role`
 changes the owner: by a superuser, or by the owner when it is a member of the
 new owner.
 
+Temporary tables: a session's own temporary tables are private to it and need
+no grant. A permanent table or schema whose name only looks like the temporary
+namespace (`pg_temp_audit`, `pg_tempest`) is checked like any other.
+
 Grants: the owner grants and revokes freely. Anyone else needs the privilege
 `WITH GRANT OPTION`, and may revoke only the grants they issued. `REVOKE`
 refuses while the grantee has granted the privilege on (SQLSTATE `2BP01`) unless

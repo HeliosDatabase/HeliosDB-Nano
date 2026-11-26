@@ -80,10 +80,18 @@ fn display_name(object: &str) -> &str {
     object.rsplit_once('.').map_or(object, |(_, bare)| bare)
 }
 
-/// True for a relation in a session's temporary namespace: private to the
-/// session that created it, so nothing is checked.
-fn is_temp_relation(name: &str) -> bool {
-    name.starts_with("pg_temp")
+/// True for a relation key in a session's temporary namespace
+/// (`pg_temp_<pid>.<name>`): private to the session that created it, so
+/// nothing is checked. Decided by the key's schema part with the engine's own
+/// predicate, so a permanent table that is merely named like the namespace
+/// (`pg_temp_audit`, `pg_temporary`) is checked like any other.
+fn is_temp_relation(key: &str) -> bool {
+    crate::sql::temp_tables::is_temp_key(key)
+}
+
+/// True for a schema name that is a session's temporary namespace.
+fn is_temp_schema(schema: &str) -> bool {
+    crate::sql::temp_tables::is_temp_schema(schema)
 }
 
 /// The schema part of a relation key; `public` for a bare key.
@@ -319,7 +327,7 @@ impl<'a> Gate<'a> {
     /// `USAGE` on the schema a relation key lives in.
     fn require_schema_usage(&self, object: &str) -> Result<()> {
         let schema = schema_of(object);
-        if is_temp_relation(schema) || self.has_object_privilege(SCHEMA, schema, "USAGE") {
+        if is_temp_schema(schema) || self.has_object_privilege(SCHEMA, schema, "USAGE") {
             Ok(())
         } else {
             Err(self.deny("schema", schema))
@@ -329,7 +337,7 @@ impl<'a> Gate<'a> {
     /// `CREATE` on the schema a new object's key lives in.
     fn require_schema_create(&self, object: &str) -> Result<()> {
         let schema = schema_of(object);
-        if is_temp_relation(schema) || self.has_object_privilege(SCHEMA, schema, "CREATE") {
+        if is_temp_schema(schema) || self.has_object_privilege(SCHEMA, schema, "CREATE") {
             Ok(())
         } else {
             Err(self.deny("schema", schema))

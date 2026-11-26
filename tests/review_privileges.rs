@@ -488,10 +488,10 @@ fn revoking_a_membership_takes_the_inherited_grant_away_at_the_next_statement() 
 // not because its name starts with the same letters.
 // ---------------------------------------------------------------------------
 
-// REVIEW: fails, see report. The gate treats every relation whose key starts
-// with `pg_temp` as session-private (`is_temp_relation`), so an ordinary table
-// named `pg_temp_audit` or `pg_temporary` is read and written by any role and
-// by an unauthenticated network session.
+// Review finding B1 (fixed): the gate treated every relation whose key started
+// with `pg_temp` as session-private, so an ordinary table named `pg_temp_audit`
+// or `pg_temporary` was read and written by any role and by an
+// unauthenticated network session.
 #[test]
 fn a_table_whose_name_starts_like_a_temp_namespace_is_still_checked() {
     let db = view_setup();
