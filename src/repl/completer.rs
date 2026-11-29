@@ -192,8 +192,9 @@ impl Completer for SqlCompleter {
 
     fn complete(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> RustyResult<(usize, Vec<Pair>)> {
         // A backslash command word at the start of the line: offer the registry's words.
-        if let Some(candidates) = Self::meta_candidates(&line[..pos]) {
-            return Ok((line[..pos].len() - candidates.0.len(), candidates.1));
+        let before = line.get(..pos).unwrap_or(line);
+        if let Some((typed, pairs)) = Self::meta_candidates(before) {
+            return Ok((before.len().saturating_sub(typed.len()), pairs));
         }
         // Find the word to complete
         let start = line[..pos]
