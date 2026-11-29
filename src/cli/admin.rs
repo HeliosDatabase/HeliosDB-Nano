@@ -33,6 +33,7 @@ pub const BUILT_IN_SUBCOMMANDS: &[&str] = &[
     "dump",
     "restore",
     "code-graph",
+    "mcp",
     "help",
 ];
 
