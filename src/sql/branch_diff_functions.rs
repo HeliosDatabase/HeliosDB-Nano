@@ -224,3 +224,53 @@ pub fn dry_run(storage: &StorageEngine, source: &str, target: &str) -> Result<(A
     let comparison = storage.compare_branches(source, target, None)?;
     Ok((Arc::new(diff_schema(None)), diff_rows(&comparison)))
 }
+
+/// A comparison as JSON (the REST route and the MCP tool): the branches, whether
+/// conflicts are known, and one object per diff row with the columns of
+/// [`diff_schema`]; the key and row images are embedded as JSON objects.
+pub fn diff_json(comparison: &BranchComparison) -> serde_json::Value {
+    let schema = diff_schema(None);
+    let rows: Vec<serde_json::Value> = diff_rows(comparison)
+        .iter()
+        .map(|row| {
+            let mut object = serde_json::Map::new();
+            for (column, value) in schema.columns.iter().zip(row.values.iter()) {
+                let json = match value {
+                    Value::Null => serde_json::Value::Null,
+                    Value::String(text) if column.name.ends_with("_row") || column.name == "row_key_json" => {
+                        serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.clone()))
+                    }
+                    other => crate::api::models::data::value_to_json(other),
+                };
+                object.insert(column.name.clone(), json);
+            }
+            serde_json::Value::Object(object)
+        })
+        .collect();
+    let summary: Vec<serde_json::Value> = comparison
+        .tables
+        .iter()
+        .map(|table| {
+            let [inserted, updated, deleted, conflicting] = branch_diff::summary_counts(table, comparison.three_way);
+            serde_json::json!({
+                "table_name": table.table,
+                "inserted": crate::api::models::data::value_to_json(&inserted),
+                "updated": crate::api::models::data::value_to_json(&updated),
+                "deleted": crate::api::models::data::value_to_json(&deleted),
+                "conflicting": crate::api::models::data::value_to_json(&conflicting),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "source": comparison.source,
+        "target": comparison.target,
+        "conflicts_known": comparison.three_way,
+        "conflicts": if comparison.three_way {
+            serde_json::Value::from(comparison.conflict_count())
+        } else {
+            serde_json::Value::Null
+        },
+        "summary": summary,
+        "rows": rows,
+    })
+}

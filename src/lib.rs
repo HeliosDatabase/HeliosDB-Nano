@@ -31357,11 +31357,22 @@ impl EmbeddedDatabase {
     /// second fix pass: it used to call `BranchManager::merge_branch`, whose
     /// key format SQL never writes, and merged 0 rows).
     pub fn merge_branch_into(&self, source: &str, target: &str) -> Result<storage::MergeResult> {
+        self.merge_branch_into_with(source, target, storage::MergeStrategy::default())
+    }
+
+    /// [`Self::merge_branch_into`] with a conflict strategy (`Manual` = `fail`,
+    /// `Theirs` = `source_wins`, `Ours` = `target_wins`; see `storage::branch_diff`).
+    pub fn merge_branch_into_with(
+        &self,
+        source: &str,
+        target: &str,
+        strategy: storage::MergeStrategy,
+    ) -> Result<storage::MergeResult> {
         self.refuse_write_on_physical_standby("merge_branch")?;
         let result = self.storage.merge_branch_with_fk_policy(
             source,
             target,
-            storage::MergeStrategy::default(),
+            strategy,
             false,
             self.merge_fk_policy(),
         );

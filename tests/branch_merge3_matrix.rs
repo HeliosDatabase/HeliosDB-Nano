@@ -233,7 +233,7 @@ fn composite_key_and_no_key_tables() {
     let rows = db.query("SELECT * FROM hdb_branch_diff('b', 'main')", &[]).unwrap();
     assert_eq!(rows.len(), 2, "{rows:?}");
     let c = rows.iter().find(|row| text(&row.values[0]) == "c").unwrap();
-    assert_eq!(text(&c.values[1]), '"(a, b)=('x', 1)");
+    assert_eq!(text(&c.values[1]), "(a, b)=('x', 1)");
     assert_eq!(c.values[8], Value::Null);
     let n = rows.iter().find(|row| text(&row.values[0]) == "n").unwrap();
     assert!(text(&n.values[1]).starts_with("row "), "{n:?}");
