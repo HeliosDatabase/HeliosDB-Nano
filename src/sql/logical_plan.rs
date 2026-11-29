@@ -761,14 +761,6 @@ pub enum LogicalPlan {
         if_exists: bool,
     },
 
-    /// `MERGE INTO target USING source ON … WHEN …` (the SQL-standard
-    /// statement; see `crate::merge_into`). The statement is resolved against
-    /// the catalog each time it runs, so the plan holds its text only.
-    MergeInto {
-        /// The statement as written.
-        sql: String,
-    },
-
     /// Merge a branch into another
     MergeBranch {
         /// Source branch
@@ -1443,6 +1435,15 @@ pub enum LogicalPlan {
     /// GH#40: `LISTEN` / `UNLISTEN` / `NOTIFY`. No output rows.
     /// APPEND-ONLY — see [`LogicalPlan::Noop`].
     Notification(crate::notify::NotifyCommand),
+
+    /// `MERGE INTO target USING source ON … WHEN …` (the SQL-standard
+    /// statement; see `crate::merge_into`). The statement is resolved against
+    /// the catalog each time it runs, so the plan holds its text only.
+    /// APPEND-ONLY — see [`LogicalPlan::Noop`].
+    MergeInto {
+        /// The statement as written.
+        sql: String,
+    },
 }
 
 /// Function/Procedure parameter
