@@ -87,12 +87,22 @@ impl ApiError {
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "Unauthorized", message)
     }
+
+    /// Create a forbidden error (403): the caller is known and may not do this
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "PermissionDenied", message)
+    }
 }
 
 // Convert our domain Error to ApiError
 impl From<Error> for ApiError {
     fn from(err: Error) -> Self {
         let branch_unavailable = err.is_branch_unavailable();
+        // A statement the request's role may not run: 403, whatever error
+        // kind carried the refusal out.
+        if crate::privileges::gate::is_permission_error(&err) {
+            return ApiError::forbidden(crate::privileges::gate::refusal_text(&err));
+        }
         match err {
             // sprinter 6bc4a4040eb7 (B1): a route under `/v1/branches/:name/…`
             // naming a branch that is not active (never created, dropped,

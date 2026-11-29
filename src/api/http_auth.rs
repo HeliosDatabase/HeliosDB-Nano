@@ -646,15 +646,38 @@ async fn guard(
         }
     }
 
+    // Privileges: the statements of the request are checked as the account it
+    // names. Under trust nothing verifies the name, as on a trust wire listener.
     if !policy.is_required() {
-        return next.run(req).await;
+        let account = basic_account(req.headers());
+        return crate::privileges::request::scope(account.as_deref(), next.run(req)).await;
     }
 
     let peer = peer_key(&req);
     match policy.verify_peer(peer, req.headers(), path) {
-        Ok(()) => next.run(req).await,
+        Ok(()) => {
+            let account = basic_account(req.headers());
+            crate::privileges::request::scope(account.as_deref(), next.run(req)).await
+        }
         Err(rejection) => rejection.into_response(),
     }
+}
+
+/// The account a request's Basic credential names, read from the same header
+/// [`HttpAuthPolicy::credentials_ok`] verifies. `None` for a bearer token and
+/// for a request that carries no credential.
+fn basic_account(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(OUTER_AUTHORIZATION_HEADER)
+        .or_else(|| headers.get(header::AUTHORIZATION))?
+        .to_str()
+        .ok()?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(strip_scheme(raw, "Basic")?)
+        .ok()?;
+    let colon = decoded.iter().position(|b| *b == b':')?;
+    let username = std::str::from_utf8(decoded.get(..colon)?).ok()?;
+    (!username.is_empty()).then(|| username.to_string())
 }
 
 /// Extract the peer key from the connection info attached by

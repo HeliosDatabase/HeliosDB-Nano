@@ -66,6 +66,8 @@ fn db() -> EmbeddedDatabase {
     )
     .unwrap();
     db.execute("CREATE TABLE sink (id INT PRIMARY KEY, n BIGINT)").unwrap();
+    // 5.0 privileges: a role reads a table only with a grant (row security filters what it reads).
+    db.execute("GRANT ALL ON docs, sink TO PUBLIC").unwrap();
     db
 }
 
@@ -135,6 +137,7 @@ fn a_union_all_whose_branches_put_the_column_in_different_positions_is_not_mis_f
          UNION ALL SELECT id, owner, title FROM docs WHERE id >= 2",
     )
     .unwrap();
+    db.execute("GRANT SELECT ON mixed TO PUBLIC").unwrap();
     // Exempt reader: the stored rows, as defined.
     assert_eq!(all(&db, "SELECT id FROM mixed"), vec![1, 2, 3, 4]);
     let alice = session(&db, "alice");
@@ -258,6 +261,7 @@ fn policies_die_with_the_table_and_follow_a_rename() {
     db.execute("DROP TABLE papers").unwrap();
     db.execute("CREATE TABLE papers (id INT PRIMARY KEY, owner TEXT)")
         .unwrap();
+    db.execute("GRANT ALL ON papers TO PUBLIC").unwrap();
     db.execute("INSERT INTO papers VALUES (1, 'alice'), (3, 'bob')")
         .unwrap();
     assert_eq!(text_ids(&db, alice, "SELECT id FROM papers").unwrap(), vec![1, 3]);
@@ -279,12 +283,15 @@ fn a_restored_owner_rights_view_does_not_show_more_rows() {
     src.execute("CREATE ROLE curator LOGIN").unwrap();
     src.execute("CREATE POLICY curated ON docs TO curator USING (id < 3)")
         .unwrap();
+    src.execute("GRANT CREATE ON SCHEMA public TO curator").unwrap();
     let curator = session(&src, "curator");
     src.execute_for_session(
         curator,
         "CREATE VIEW curated_docs WITH (security_invoker = false) AS SELECT id FROM docs",
     )
     .unwrap();
+    src.execute_for_session(curator, "GRANT SELECT ON curated_docs TO PUBLIC")
+        .unwrap();
     let bob = session(&src, "bob");
     assert_eq!(text_ids(&src, bob, "SELECT id FROM docs").unwrap(), Vec::<i64>::new());
     assert_eq!(text_ids(&src, bob, "SELECT id FROM curated_docs").unwrap(), vec![1, 2]);
@@ -301,6 +308,9 @@ fn a_restored_owner_rights_view_does_not_show_more_rows() {
         restored.execute(&format!("CREATE ROLE {role} LOGIN")).unwrap();
     }
     restored.execute_sql_script(&script).unwrap();
+    // Whether or not the dump carries the grants, give them as the source had them.
+    restored.execute("GRANT ALL ON docs, sink TO PUBLIC").unwrap();
+    restored.execute("GRANT SELECT ON curated_docs TO PUBLIC").unwrap();
     let bob = session(&restored, "bob");
     assert_eq!(
         text_ids(&restored, bob, "SELECT id FROM curated_docs").unwrap(),

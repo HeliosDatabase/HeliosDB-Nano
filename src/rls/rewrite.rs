@@ -1032,6 +1032,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::AlterTableDropColumn { .. }
             | sql::LogicalPlan::AlterTableRenameColumn { .. }
             | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | sql::LogicalPlan::AlterTableAlterColumn { .. }
             | sql::LogicalPlan::AlterTableRename { .. }
             | sql::LogicalPlan::AlterTableSetSchema { .. }
             | sql::LogicalPlan::AlterTableAddForeignKey { .. }
@@ -1074,6 +1075,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::AlterRole { .. }
             | sql::LogicalPlan::GrantPrivileges { .. }
             | sql::LogicalPlan::RevokePrivileges { .. }
+            | sql::LogicalPlan::AccessControl(_)
             | sql::LogicalPlan::DropIndex { .. }
             | sql::LogicalPlan::AlterTableAddUnique { .. }
             | sql::LogicalPlan::AlterTableAddPrimaryKey { .. }

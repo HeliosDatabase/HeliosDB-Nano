@@ -250,12 +250,14 @@ pub mod cli; // CLI module
 pub mod compute;
 pub mod crypto;
 mod fk_update;
+pub mod generated_columns; // GENERATED ALWAYS AS (expr) STORED
 pub mod git_integration; // Git workflow integration
 pub mod graph; // Native graph adjacency lists & traversal (RAG-native)
 pub mod multi_tenant; // Multi-tenant support
 pub mod network;
 pub mod notify; // GH#40: LISTEN / UNLISTEN / NOTIFY / pg_notify (process-wide registry)
 pub mod optimizer;
+pub mod privileges; // GRANT / REVOKE enforcement: who may run which statement
 pub mod protocol;
 pub mod protocols; // Protocol integration layer (adapters)
 pub mod query_trace;
@@ -319,11 +321,13 @@ pub mod ab_testing;
 mod alter_table;
 mod branch_schema; // sprinter 6bc4a4040eb7 (B3): schema DDL on a branch (the one gate)
 mod branch_writes; // sprinter 6bc4a4040eb7 (B2): executor half of writes on a branch
+mod comments; // COMMENT ON: stored, read back, carried by dumps
 mod copy_phase_stats;
 mod error;
 mod lock_census;
 mod sharded_lru;
 mod types;
+mod utility_ddl; // REINDEX, CREATE DOMAIN, CREATE TABLESPACE
 mod write_volume;
 // `config` was originally private but the encryption / sync
 // benchmarks reference its `KeySource` enum directly.  Promoted
@@ -2874,6 +2878,7 @@ impl EmbeddedDatabase {
                 // Policies and the table switches change `pg_policies` /
                 // `pg_class` rows and which rows a cached read may hold.
                 | sql::LogicalPlan::RowSecurity(_)
+                | sql::LogicalPlan::AccessControl(_)
                 // Routine DDL. Again NOT about plan shape: `udf_bridge` makes a
                 // user-defined function CALLABLE from the evaluator, and
                 // `query_is_non_deterministic` only knows the built-in volatile
@@ -2894,6 +2899,7 @@ impl EmbeddedDatabase {
                 | sql::LogicalPlan::AlterTableSetSchema { .. }
                 | sql::LogicalPlan::AlterTableRenameColumn { .. }
                 | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+                | sql::LogicalPlan::AlterTableAlterColumn { .. }
                 | sql::LogicalPlan::AlterTableAddForeignKey { .. }
                 // ADD CONSTRAINT … UNIQUE changes what `ON CONFLICT (…)`
                 // resolves against (the target is validated at PLAN time), and
@@ -4094,6 +4100,11 @@ impl EmbeddedDatabase {
         &self,
         sql: &str,
     ) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        // Privileges: `SET ROLE` and `SET session_authorization`, in their
+        // parameter spellings too, are statements and not settings.
+        if crate::privileges::statement::is_access_statement(sql) {
+            return Ok(None);
+        }
         let Some(statement) = Self::parse_db_setting_statement(sql) else {
             // GH#47: `SELECT set_config(…)` is a SET that answers with a row.
             return self.try_handle_set_config(sql, None);
@@ -4473,6 +4484,8 @@ impl EmbeddedDatabase {
         plan: &sql::LogicalPlan,
         mut run: impl FnMut(&sql::LogicalPlan) -> Result<T>,
     ) -> Result<T> {
+        // Privileges: a prepared statement is checked each time it runs.
+        crate::privileges::gate::check_plan(&self.storage, plan)?;
         match run(plan) {
             Err(error)
                 if storage::layout_epochs::is_layout_changed(&error)
@@ -5452,7 +5465,9 @@ impl EmbeddedDatabase {
     /// Both are one atomic load on the common (main, no tenant) path.
     #[inline]
     fn result_cache_bypassed(&self) -> bool {
-        self.has_effective_tenant_context() || self.storage.is_branch_active()
+        self.has_effective_tenant_context()
+            || self.storage.is_branch_active()
+            || crate::privileges::access::role_override_active()
     }
 
     /// Drop cached query results if the storage catalog changed since the last cache
@@ -6009,72 +6024,15 @@ impl EmbeddedDatabase {
         Ok(Some((vec![row], Self::typed_result_schema(&column, DataType::Text))))
     }
 
-    /// `COMMENT ON <object> IS '…'` is accepted and not stored (GitHub #66).
-    ///
-    /// Dumps, migration tools and ORMs emit it beside the DDL it describes,
-    /// and a refusal stopped the script there. A comment changes no row and
-    /// no answer of a query; nothing reads it back yet (`pg_description` is
-    /// empty and there is no `obj_description()`), which the changelog says.
-    /// `COMMENT ON TABLE` and `COMMENT ON COLUMN` still check that their
-    /// target exists, as PostgreSQL does, unless `IF EXISTS` is given. The
-    /// forms the parser does not know (`INDEX`, `VIEW`, `FUNCTION`,
-    /// `SEQUENCE`, `CONSTRAINT`, `TYPE`, …) are accepted as written.
+    /// `COMMENT ON <object> IS '…'` stores the comment (`IS NULL` removes it):
+    /// see `comments`.
     fn try_handle_comment_statement(&self, sql: &str) -> Result<Option<u64>> {
-        let trimmed = sql.trim().trim_end_matches(';').trim_end();
-        let rest = match trimmed.get(..7) {
-            Some(word) if word.eq_ignore_ascii_case("COMMENT") => trimmed.get(7..).unwrap_or_default(),
-            _ => return Ok(None),
-        };
-        let on = rest.trim_start();
-        if rest.len() == on.len() || !on.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("ON ")) {
-            return Ok(None);
-        }
-        let Ok(sqlparser::ast::Statement::Comment {
-            object_type,
-            object_name,
-            if_exists: false,
-            ..
-        }) = sql::Parser::new().parse_one(trimmed)
-        else {
-            return Ok(Some(0));
-        };
-        let catalog = self.storage.catalog();
-        let planner = sql::Planner::with_catalog(&catalog)
-            .with_current_schema(self.current_schema())
-            .with_search_path(self.current_search_path());
-        match object_type {
-            sqlparser::ast::CommentObject::Table => {
-                catalog.get_table_schema(&planner.resolve_table_ref(&object_name))?;
-            }
-            sqlparser::ast::CommentObject::Column => {
-                let mut table = object_name.0.clone();
-                let column = table
-                    .pop()
-                    .ok_or_else(|| Error::query_execution("COMMENT ON COLUMN needs table.column"))?;
-                if table.is_empty() {
-                    return Err(Error::query_execution("COMMENT ON COLUMN needs table.column"));
-                }
-                let table = planner.resolve_table_ref(&sqlparser::ast::ObjectName(table));
-                let schema = catalog.get_table_schema(&table)?;
-                let wanted = if column.quote_style.is_some() {
-                    column.value.clone()
-                } else {
-                    column.value.to_lowercase()
-                };
-                if !schema.columns.iter().any(|known| known.name == wanted) {
-                    return Err(sql::scope::undefined_column(Some(&table), &wanted));
-                }
-            }
-            _ => {}
-        }
-        Ok(Some(0))
+        self.comment_statement(sql)
     }
 
+    /// `CREATE TABLESPACE` is refused (0A000): see `utility_ddl`.
     fn try_handle_create_tablespace_statement(&self, sql: &str) -> Result<Option<u64>> {
-        if !sql::Parser::is_create_tablespace_statement(sql) {
-            return Ok(None);
-        }
-        Ok(Some(0))
+        Self::tablespace_statement(sql)
     }
 
     /// Round-2 pgrust-corpus compat: standard PostgreSQL `RESET name` /
@@ -6086,39 +6044,24 @@ impl EmbeddedDatabase {
     /// / `try_handle_trace_*`, so a `RESET` of a real session setting still
     /// performs its actual reset before ever reaching here.
     fn try_handle_reset_statement(&self, sql: &str) -> Result<Option<u64>> {
-        if !sql::Parser::is_reset_statement(sql) {
+        // Privileges: `RESET ROLE` / `RESET SESSION AUTHORIZATION` are planned
+        // and run, never acknowledged here.
+        if !sql::Parser::is_reset_statement(sql) || crate::privileges::statement::is_access_statement(sql) {
             return Ok(None);
         }
         Ok(Some(0))
     }
 
-    /// Round-2 pgrust-corpus compat: PostgreSQL `REINDEX … name`. sqlparser
-    /// 0.53 has no REINDEX grammar, so it fails at the parse stage; this
-    /// accepts it as a no-op. Nano's index storage has no user-visible
-    /// rebuild need to satisfy, and PostgreSQL REINDEX is an idempotent,
-    /// safe-anytime maintenance command, so a success-returning no-op is a
-    /// faithful-enough surface (a real index rebuild would be a fast-follow,
-    /// not a blocker).
+    /// `REINDEX` rebuilds the named index, or the indexes of the named table,
+    /// from the table's rows: see `utility_ddl`.
     fn try_handle_reindex_statement(&self, sql: &str) -> Result<Option<u64>> {
-        if !sql::Parser::is_reindex_statement(sql) {
-            return Ok(None);
-        }
-        Ok(Some(0))
+        self.reindex_statement(sql)
     }
 
-    /// Round-2 pgrust-corpus compat: PostgreSQL `CREATE DOMAIN` / `DROP
-    /// DOMAIN`. sqlparser 0.53 has no DOMAIN object type, so both fail at
-    /// the parse stage; this accepts them as a parse-and-accept no-op so
-    /// dependent fixture loads proceed. Faithful base-type aliasing (so a
-    /// table can reference the domain as a column type) is intentionally
-    /// out of scope for this zero-regression pass -- it would touch the
-    /// type-resolution path -- and a table referencing an undefined domain
-    /// still fails on the unknown custom type exactly as before.
+    /// `CREATE DOMAIN` is refused (0A000); `DROP DOMAIN IF EXISTS` succeeds: see
+    /// `utility_ddl`.
     fn try_handle_domain_ddl_statement(&self, sql: &str) -> Result<Option<u64>> {
-        if !sql::Parser::is_domain_ddl_statement(sql) {
-            return Ok(None);
-        }
-        Ok(Some(0))
+        Self::domain_statement(sql)
     }
 
     /// Round-3 pgrust-corpus compat: PostgreSQL `ALTER TABLE … ATTACH/DETACH
@@ -7062,7 +7005,7 @@ impl EmbeddedDatabase {
             } else {
                 txn.written_data_keys()
             };
-            let commit_ts = self.storage.next_commit_timestamp(txn.has_tracked_writes());
+            let commit_ts = self.storage.next_txn_commit_timestamp(&txn);
             let attempt = storage::write_outcome::WriteAttempt::default();
             let result = txn.commit_with_timestamp_settled(commit_ts, &attempt, |txn, outcome, succeeded| {
                 if self.commit_needs_index_undo(txn, outcome, succeeded) {
@@ -8951,6 +8894,7 @@ impl EmbeddedDatabase {
                 return Ok(None);
             }
         }
+        generated_columns::recompute_row(schema, &mut tuple)?;
 
         // NOT NULL over the row as it will actually be stored, so a rewrite (or
         // a DEFAULT expression evaluating to NULL) cannot smuggle a NULL into a
@@ -10388,8 +10332,15 @@ impl EmbeddedDatabase {
         offload_statement(|| {
             let _routine_engine = sql::sequences::EngineScope::enter(&self.storage);
             sql::udf_bridge::with_caller_transaction(self.storage.instance_id(), Some(txn), || {
-                self.with_trigger_statement(Some(txn), || {
-                    self.execute_in_transaction_inner_body(sql, txn, skip_fast_paths)
+                // Privileges: the body's single-row paths read `sql` themselves,
+                // so its text is checked first (a routine's statement and a
+                // transaction handle's arrive here without an entry point);
+                // the body admits its plan once it has one.
+                self.privilege_precheck(sql)?;
+                crate::privileges::ownership::run_admitted(&self.storage, None, || {
+                    self.with_trigger_statement(Some(txn), || {
+                        self.execute_in_transaction_inner_body(sql, txn, skip_fast_paths)
+                    })
                 })
             })
         })
@@ -10501,7 +10452,12 @@ impl EmbeddedDatabase {
         }
 
         // Check if this is a Phase 3 branching statement (before trying to parse with sqlparser)
-        let plan = if sql::Parser::is_create_branch(sql) {
+        // Privileges: GRANT / REVOKE / SET ROLE / ALTER … OWNER TO, ahead of the
+        // pre-parses below (two of them would claim an `ALTER SEQUENCE` or
+        // `ALTER MATERIALIZED VIEW … OWNER TO`).
+        let plan = if let Some(plan) = self.try_plan_access_statement(sql)? {
+            plan
+        } else if sql::Parser::is_create_branch(sql) {
             // Parse CREATE DATABASE BRANCH statement
             let (branch_name, parent, as_of_clause, with_options, if_not_exists) =
                 sql::Parser::parse_create_branch_sql(sql)?;
@@ -10620,6 +10576,10 @@ impl EmbeddedDatabase {
             planner.statement_to_plan(statement)?
         };
 
+        // Privileges: the one gate for a plan of the text family, whichever
+        // branch above built it. Before any row policy is applied.
+        crate::privileges::ownership::admit(&self.storage, &plan)?;
+
         // Invalidate SQL metadata caches on DDL operations that can alter schemas,
         // constraints, indexes, triggers, or materialized-view shape.
         if Self::plan_invalidates_sql_caches(&plan) {
@@ -10655,7 +10615,9 @@ impl EmbeddedDatabase {
         }
         // Spec R5.2: what a schema statement does over this transaction's own
         // staged rows. The params family asks the same two.
-        Self::refuse_constraint_over_staged_rows(&plan, Some(txn))?;
+        if !self.constraint_over_staged_inserts(&plan, Some(txn))? {
+            Self::refuse_constraint_over_staged_rows(&plan, Some(txn))?;
+        }
         if let Some(rows) = self.create_index_over_staged_rows(&plan, Some(txn))? {
             return Ok(rows);
         }
@@ -10992,6 +10954,7 @@ impl EmbeddedDatabase {
                                 continue;
                             }
                         }
+                        generated_columns::recompute_row(&schema, &mut tuple)?;
 
                         // Validate CHECK constraints
                         let table_constraints = catalog.load_table_constraints(table_name)?;
@@ -12891,7 +12854,8 @@ impl EmbeddedDatabase {
             sql::LogicalPlan::AlterTableAddColumn { .. }
             | sql::LogicalPlan::AlterTableDropColumn { .. }
             | sql::LogicalPlan::AlterTableRenameColumn { .. }
-            | sql::LogicalPlan::AlterTableAlterColumnNullability { .. } => {
+            | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | sql::LogicalPlan::AlterTableAlterColumn { .. } => {
                 self.execute_alter_statement(std::slice::from_ref(&plan), Some(txn))
             }
             sql::LogicalPlan::AlterTableRename {
@@ -14578,6 +14542,8 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
         // against. Sequence state is per-engine now, so `nextval`/`setval`/
         // `currval` — evaluated inside the storage-less, session-less
@@ -15163,6 +15129,10 @@ impl EmbeddedDatabase {
         // answers rather than declining (`None`): the caller's generic
         // fallback would render the rows as INSERTs only to have each refused.
         if let Err(e) = self.refuse_write_on_physical_standby("COPY FROM") {
+            return Some(Err(e));
+        }
+        // Privileges: this path never plans, so INSERT is checked here.
+        if let Err(e) = crate::privileges::gate::check_relation(&self.storage, table_name, "INSERT", columns) {
             return Some(Err(e));
         }
         if rows.is_empty() {
@@ -17940,6 +17910,7 @@ impl EmbeddedDatabase {
             | sql::LogicalPlan::AlterTableDropColumn { .. }
             | sql::LogicalPlan::AlterTableRenameColumn { .. }
             | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | sql::LogicalPlan::AlterTableAlterColumn { .. }
             | sql::LogicalPlan::AlterTableAddUnique { .. }
             | sql::LogicalPlan::AlterTableAddPrimaryKey { .. }
             | sql::LogicalPlan::AlterTableAddCheck { .. }
@@ -21376,6 +21347,15 @@ impl EmbeddedDatabase {
         // for and the executor runs: `REFRESH`, `DROP` and `ALTER MATERIALIZED VIEW`,
         // `ALTER SEQUENCE`. Sent over the extended protocol (or REST), each failed to
         // parse. Not cached (rare DDL).
+        // GRANT / REVOKE / SET ROLE / ALTER … OWNER TO. Not cached. Ahead of
+        // the pre-parse below, which would claim an `ALTER SEQUENCE` or
+        // `ALTER MATERIALIZED VIEW … OWNER TO`.
+        if let Some(plan) = self.try_plan_access_statement(sql)? {
+            return Ok(StampedPlan {
+                plan: std::sync::Arc::new(plan),
+                layout: storage::LayoutStamp::empty(),
+            });
+        }
         if let Some(plan) = Self::try_preparse_executor_ddl(sql)? {
             return Ok(StampedPlan {
                 plan: std::sync::Arc::new(plan),
@@ -21790,6 +21770,8 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
         // against. Sequence state is per-engine now, so `nextval`/`setval`/
         // `currval` — evaluated inside the storage-less, session-less
@@ -21821,6 +21803,17 @@ impl EmbeddedDatabase {
             return Ok(count);
         }
         if let Some(count) = self.try_handle_comment_statement(sql)? {
+            return Ok(count);
+        }
+        // REINDEX, CREATE/DROP DOMAIN and CREATE TABLESPACE have no grammar in the
+        // parser: answered here as `execute` answers them.
+        if let Some(count) = self.try_handle_reindex_statement(sql)? {
+            return Ok(count);
+        }
+        if let Some(count) = self.try_handle_domain_ddl_statement(sql)? {
+            return Ok(count);
+        }
+        if let Some(count) = self.try_handle_create_tablespace_statement(sql)? {
             return Ok(count);
         }
         if let Some((rows, _schema)) = self.try_handle_params_family_setting_statement(sql)? {
@@ -21922,6 +21915,8 @@ impl EmbeddedDatabase {
         // branch binding, so the handle's session must be installed first; the
         // per-row fallback (`execute_params`) installs the same one.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         let (handled, _branch_scope) = self.branch_statement_gate(sql, self.global_txn_visible())?;
         if handled.is_some() {
             return Ok(0);
@@ -22050,6 +22045,8 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
         // against. Sequence state is per-engine now, so `nextval`/`setval`/
         // `currval` — evaluated inside the storage-less, session-less
@@ -22662,8 +22659,12 @@ impl EmbeddedDatabase {
     ) -> Result<(u64, Vec<Tuple>)> {
         let _routine_engine = sql::sequences::EngineScope::enter(&self.storage);
         sql::udf_bridge::with_caller_transaction(self.storage.instance_id(), session_txn, || {
-            self.with_trigger_statement(session_txn, || {
-                self.execute_plan_with_params_inner_body(plan, params, session_txn, original_sql, expected)
+            // Privileges: the one gate for a plan of the params family (it may
+            // come from a plan cache another role filled).
+            crate::privileges::ownership::run_admitted(&self.storage, Some(plan), || {
+                self.with_trigger_statement(session_txn, || {
+                    self.execute_plan_with_params_inner_body(plan, params, session_txn, original_sql, expected)
+                })
             })
         })
     }
@@ -22738,7 +22739,9 @@ impl EmbeddedDatabase {
                 | sql::LogicalPlan::AlterTableAddForeignKey { .. }
         ) {
             let answered = self.with_params_ddl_txn(session_txn, |txn| {
-                Self::refuse_constraint_over_staged_rows(plan, txn)?;
+                if !self.constraint_over_staged_inserts(plan, txn)? {
+                    Self::refuse_constraint_over_staged_rows(plan, txn)?;
+                }
                 self.create_index_over_staged_rows(plan, txn)
             })?;
             if let Some(rows) = answered {
@@ -22819,6 +22822,7 @@ impl EmbeddedDatabase {
             | sql::LogicalPlan::AlterTableDropColumn { .. }
             | sql::LogicalPlan::AlterTableRenameColumn { .. }
             | sql::LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | sql::LogicalPlan::AlterTableAlterColumn { .. }
             | sql::LogicalPlan::AlterTableAddUnique { .. }
             | sql::LogicalPlan::AlterTableAddPrimaryKey { .. }
             | sql::LogicalPlan::AlterTableAddCheck { .. }
@@ -23047,6 +23051,7 @@ impl EmbeddedDatabase {
                             continue;
                         }
                     }
+                    generated_columns::recompute_row(&schema, &mut tuple)?;
 
                     self.validate_check_constraints(&table_constraints, &schema, &tuple.values)?;
 
@@ -24049,10 +24054,13 @@ impl EmbeddedDatabase {
                         let old_tuple = tuple.clone();
                         let mut tuple = tuple;
                         for (col_name, value_expr) in assignments {
+                            // Every SET expression reads the row as it was before
+                            // the statement (as the text family's arm does), so
+                            // `SET a = a + 1, b = a` gives `b` the old `a`.
                             let bound = self.materialize_scalar_subqueries_for_row(
-                                value_expr, &tuple, &schema, table_name, params, active_txn,
+                                value_expr, &old_tuple, &schema, table_name, params, active_txn,
                             )?;
-                            let mut new_value = evaluator.evaluate(&bound, &tuple)?;
+                            let mut new_value = evaluator.evaluate(&bound, &old_tuple)?;
                             let col_index = evaluator
                                 .schema()
                                 .get_column_index(col_name)
@@ -24932,6 +24940,8 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
         // against. Sequence state is per-engine now, so `nextval`/`setval`/
         // `currval` — evaluated inside the storage-less, session-less
@@ -25487,6 +25497,9 @@ impl EmbeddedDatabase {
         sql: &str,
     ) -> Option<(std::sync::Arc<Vec<Tuple>>, std::sync::Arc<Schema>)> {
         let _identity_override = self.session_statement_context_guard(session_id).ok()?;
+        // Privileges: a refused statement is not served from the cache; the
+        // uncached path reports the refusal.
+        self.privilege_precheck_on_search_path(session_id, sql).ok()?;
         // sprinter d03de7fc3b22: this fast path answers the PostgreSQL
         // simple-query handler WITHOUT entering `query_with_schema_for_session`,
         // so it is the one read route that reaches no `max_qps` charge site —
@@ -25681,6 +25694,8 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
         // against. Sequence state is per-engine now, so `nextval`/`setval`/
         // `currval` — evaluated inside the storage-less, session-less
@@ -26925,7 +26940,7 @@ impl EmbeddedDatabase {
             } else {
                 txn.written_data_keys()
             };
-            let commit_ts = self.storage.next_commit_timestamp(txn.has_tracked_writes());
+            let commit_ts = self.storage.next_txn_commit_timestamp(&txn);
             // `commit_with_timestamp` CONSUMES the transaction, so its
             // uncommitted-write census slot is gone the moment it returns —
             // including when it returns an error, at which point this
@@ -27089,6 +27104,8 @@ impl EmbeddedDatabase {
         // keys the result cache for everything below, including every early
         // return.
         let _identity_override = self.session_statement_context_guard(session_id)?;
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -27225,7 +27242,7 @@ impl EmbeddedDatabase {
                     } else {
                         txn.written_data_keys()
                     };
-                    let commit_ts = self.storage.next_commit_timestamp(txn.has_tracked_writes());
+                    let commit_ts = self.storage.next_txn_commit_timestamp(&txn);
                     let attempt = storage::write_outcome::WriteAttempt::default();
                     txn.commit_with_timestamp_settled(commit_ts, &attempt, |txn, outcome, succeeded| {
                         let undo = self.commit_needs_index_undo(txn, outcome, succeeded);
@@ -27298,6 +27315,8 @@ impl EmbeddedDatabase {
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -28397,6 +28416,8 @@ impl EmbeddedDatabase {
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -28532,6 +28553,8 @@ impl EmbeddedDatabase {
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -28666,6 +28689,8 @@ impl EmbeddedDatabase {
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -28830,6 +28855,8 @@ impl EmbeddedDatabase {
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -28985,6 +29012,8 @@ impl EmbeddedDatabase {
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -29120,6 +29149,8 @@ impl EmbeddedDatabase {
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -29269,6 +29300,8 @@ impl EmbeddedDatabase {
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_context_guard(session_id)?;
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
@@ -29533,6 +29566,8 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
         // against. Sequence state is per-engine now, so `nextval`/`setval`/
         // `currval` — evaluated inside the storage-less, session-less
@@ -29837,6 +29872,8 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        // Privileges: checked here, before any fast path or cache answers.
+        self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
         // against. Sequence state is per-engine now, so `nextval`/`setval`/
         // `currval` — evaluated inside the storage-less, session-less
@@ -34755,7 +34792,7 @@ impl Transaction<'_> {
         } else {
             self.tx.written_data_keys()
         };
-        let commit_ts = self.db.storage.next_commit_timestamp(self.tx.has_tracked_writes());
+        let commit_ts = self.db.storage.next_txn_commit_timestamp(&self.tx);
         // Spec R5.1: nobody else in the table until the undo below has run.
         let _commit_locks = self.tx.table_locks_hold();
         let db = self.db;

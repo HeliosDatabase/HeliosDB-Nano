@@ -455,6 +455,9 @@ enum StartupError {
     /// The admin socket refused a login it will not take without a password
     /// (`crate::admin::login`): SQLSTATE 28000, the bare message.
     InvalidAuthorization(String),
+    /// The authenticated role does not hold `CONNECT` on the database it asked
+    /// for (42501). Raised after authentication, like the two above.
+    InsufficientPrivilege(String),
 }
 
 impl StartupError {
@@ -493,6 +496,11 @@ impl StartupError {
             Self::InvalidAuthorization(wire_message) => (
                 Error::authentication(wire_message.clone()),
                 crate::network::protocol::sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                wire_message,
+            ),
+            Self::InsufficientPrivilege(wire_message) => (
+                Error::query_execution(wire_message.clone()),
+                crate::network::protocol::sqlstate::INSUFFICIENT_PRIVILEGE,
                 wire_message,
             ),
         }
@@ -723,7 +731,7 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
         }
 
         let session_id = database
-            .create_wire_session("pg_wire")
+            .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
@@ -761,7 +769,7 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
     /// Create a new connection handler bound to a Unix domain socket stream.
     pub fn new_unix(stream: UnixStream, database: Arc<EmbeddedDatabase>, auth_manager: Arc<AuthManager>) -> Self {
         let session_id = database
-            .create_wire_session("pg_wire")
+            .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
@@ -863,7 +871,7 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
         }
 
         let session_id = database
-            .create_wire_session("pg_wire")
+            .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
@@ -1754,6 +1762,10 @@ where
                     return Err(StartupError::TooManyConnections(format!(
                         "too many connections for database \"{requested}\""
                     )));
+                }
+                // Privileges: a role in the catalog needs CONNECT on the database.
+                if let Err(refusal) = self.database.check_connect_privilege(&login, &requested) {
+                    return Err(StartupError::InsufficientPrivilege(refusal));
                 }
             }
 
@@ -2732,7 +2744,7 @@ where
     #[cfg(feature = "ha-tier1")]
     fn release_database_for_promotion(&mut self, placeholder: Arc<EmbeddedDatabase>) {
         let _ = self.database.destroy_session(self.session_id);
-        if let Ok(session_id) = placeholder.create_wire_session("pg_wire") {
+        if let Ok(session_id) = placeholder.create_network_session("pg_wire") {
             self.session_id = session_id;
         }
         self.catalog = PgCatalog::with_database(Arc::clone(&placeholder));
@@ -2991,31 +3003,19 @@ where
                 }
                 Ok(None) => {}
             }
-            // HC4: `SET ROLE <x>` / `SET SESSION AUTHORIZATION <x>` used to fall
-            // through to the generic `CommandComplete("SET")` below and be
-            // acked with ZERO effect. A client — or a pooler, or a hardening
-            // check — that believed it had dropped to a restricted role kept
-            // full access. That is a false security claim, so it now errors.
-            //
-            // `SET ROLE NONE` / `SET SESSION AUTHORIZATION DEFAULT` keep the ack:
-            // "go back to the default identity" is genuinely satisfied when
-            // there is only one identity.
-            if let Some(target) = Self::parse_set_role_target(trimmed) {
-                if !target.is_reset && !self.database.storage.config().authentication.legacy_acl_noop {
-                    self.send_error(
-                        "ERROR",
-                        crate::network::protocol::sqlstate::FEATURE_NOT_SUPPORTED,
-                        &format!(
-                            "{} is not supported: HeliosDB stores roles and grants but does not enforce \
-                             privileges or switch session identity",
-                            target.statement
-                        ),
-                        None,
-                        None,
-                    )
-                    .await?;
+            // `SET ROLE <x>` / `SET SESSION AUTHORIZATION <x>`: run on THIS
+            // session, which decides whether its role may switch. Never the
+            // generic ack below: a client that believes it dropped to a
+            // restricted role must have done so, or be told it did not.
+            if Self::parse_set_role_target(trimmed).is_some() {
+                if let Err(e) = self.database.execute_for_session(self.session_id, trimmed) {
+                    self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                        .await?;
                     return Ok(());
                 }
+                self.send_command_complete("SET").await?;
+                self.send_ready_for_query().await?;
+                return Ok(());
             }
             if EmbeddedDatabase::is_search_path_statement(trimmed) {
                 // `SET search_path` is a per-session schema selector: store it on
@@ -3059,8 +3059,19 @@ where
                 // stay on the process-wide storage engine; the generic ack below
                 // would drop them. `bulk_load_mode` no longer reaches here — the
                 // session-scoped arm above claims both of its spellings.
-                if let Err(e) = self.database.execute(trimmed) {
-                    self.send_error("ERROR", "22023", &e.to_string(), None, None).await?;
+                // Privileges: they reach every connection, so this session's
+                // role is asked first.
+                let outcome = self
+                    .database
+                    .privilege_precheck_for_session(self.session_id, trimmed)
+                    .and_then(|()| self.database.execute(trimmed));
+                if let Err(e) = outcome {
+                    let state = if crate::privileges::gate::is_permission_error(&e) {
+                        "42501"
+                    } else {
+                        "22023"
+                    };
+                    self.send_error("ERROR", state, &e.to_string(), None, None).await?;
                     return Ok(());
                 }
             }
@@ -3098,6 +3109,29 @@ where
             }
             // Handle generic SET commands for client compatibility (e.g., SET client_encoding = 'UTF8').
             self.send_command_complete("SET").await?;
+            self.send_ready_for_query().await?;
+            return Ok(());
+        } else if starts_with_icase(trimmed, "RESET ")
+            && matches!(
+                trimmed[6..]
+                    .trim()
+                    .trim_end_matches(';')
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "role" | "session authorization" | "session_authorization"
+            )
+        {
+            // `RESET ROLE` / `RESET SESSION AUTHORIZATION`: back to the role
+            // this session authenticated as.
+            if let Err(e) = self.database.execute_for_session(self.session_id, trimmed) {
+                self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                    .await?;
+                return Ok(());
+            }
+            self.send_command_complete("RESET").await?;
             self.send_ready_for_query().await?;
             return Ok(());
         } else if starts_with_icase(trimmed, "RESET ")
@@ -4072,6 +4106,17 @@ where
             return self.handle_copy_to_stdout(&copy).await;
         }
 
+        // Privileges: INSERT is asked before the client is told to send rows
+        // (the same check the load makes; with no rows it changes nothing).
+        if let Some(Err(e)) =
+            self.database
+                .copy_bulk_insert_for_session(self.session_id, &copy.table, &copy.columns, &[])
+        {
+            if crate::privileges::gate::is_permission_error(&e) {
+                return self.send_error("ERROR", "42501", &e.to_string(), None, None).await;
+            }
+        }
+
         // Ready to receive: text format (overall_format = 0).
         let ncols = copy.columns.len();
         self.send_message(BackendMessage::CopyInResponse {
@@ -4310,6 +4355,8 @@ where
         let (rows, schema) = match self.database.query_with_schema_for_session(self.session_id, &sql) {
             Ok(r) => r,
             Err(e) => {
+                // Privileges: a refusal keeps its own SQLSTATE (42501, mapped
+                // by `sqlstate_for_error`).
                 return self
                     .send_error(
                         "ERROR",
@@ -5378,6 +5425,10 @@ where
         if !starts_with_icase(rest, "SET ") {
             return None;
         }
+        // The parameter spellings too (`SET role = x`, `SET session_authorization TO x`).
+        if crate::privileges::statement::is_access_statement(rest) {
+            return Some(SetRoleTarget);
+        }
         // "SET ".len() == 4 (ASCII).
         let mut tail = rest.get(4..)?.trim_start();
         if starts_with_icase(tail, "SESSION ") {
@@ -5388,10 +5439,7 @@ where
                 if !target.is_empty() && !target.starts_with([' ', '\t', '\n', '\r', '=']) {
                     return None;
                 }
-                return Some(SetRoleTarget {
-                    statement: "SET SESSION AUTHORIZATION",
-                    is_reset: Self::is_role_reset_target(target),
-                });
+                return Some(SetRoleTarget);
             }
             tail = after;
         } else if starts_with_icase(tail, "LOCAL ") {
@@ -5404,19 +5452,9 @@ where
             if !target.is_empty() && !target.starts_with([' ', '\t', '\n', '\r', '=']) {
                 return None;
             }
-            return Some(SetRoleTarget {
-                statement: "SET ROLE",
-                is_reset: Self::is_role_reset_target(target),
-            });
+            return Some(SetRoleTarget);
         }
         None
-    }
-
-    /// `NONE` / `DEFAULT` (and an empty tail) mean "return to the default
-    /// identity", which is genuinely a no-op here — there is only one identity.
-    fn is_role_reset_target(target: &str) -> bool {
-        let target = target.trim().trim_start_matches('=').trim();
-        target.is_empty() || target.eq_ignore_ascii_case("NONE") || target.eq_ignore_ascii_case("DEFAULT")
     }
 
     /// v01.4: classify `DEALLOCATE [PREPARE] { name | ALL }`. `None` when the
@@ -6914,8 +6952,10 @@ pub(crate) fn sqlstate_for_error(error: &Error) -> &'static str {
     if error.is_applied_publication_failure() {
         return sqlstate::SYSTEM_ERROR; // 58000
     }
-    // A server-control statement outside an admin session (`crate::admin`).
-    if crate::admin::is_admin_required_error(error) {
+    // A server-control statement outside an admin session (`crate::admin`),
+    // or a statement the role may not run (the privilege gate), whatever error
+    // kind carried the refusal out.
+    if crate::admin::is_admin_required_error(error) || crate::privileges::gate::is_permission_error(error) {
         return sqlstate::INSUFFICIENT_PRIVILEGE; // 42501
     }
 
@@ -7227,6 +7267,13 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
         return sqlstate::SYSTEM_ERROR; // 58000, before nested cause markers
     }
 
+    // Generated columns: a direct write, and an expression PostgreSQL refuses.
+    if message.contains(crate::generated_columns::GENERATED_COLUMN_WRITE_MARKER) {
+        return sqlstate::GENERATED_ALWAYS; // 428C9
+    }
+    if message.contains(crate::generated_columns::GENERATION_EXPRESSION_INVALID_MARKER) {
+        return sqlstate::INVALID_OBJECT_DEFINITION; // 42P17
+    }
     let lower = message.to_ascii_lowercase();
     let not_found = lower.contains("not found") || lower.contains("does not exist") || lower.contains("doesn't exist");
 
@@ -7573,6 +7620,10 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
         // (column_default_for_update, src/sql/planner.rs) — a deliberate
         // refusal, not an internal fault.
         sqlstate::FEATURE_NOT_SUPPORTED // 0A000
+    } else if message.contains(crate::privileges::statement::DEPENDENT_PRIVILEGES_EXIST) {
+        "2BP01" // dependent_objects_still_exist
+    } else if message_names_a_role(&lower) && lower.contains(crate::privileges::statement::ROLE_MEMBERSHIP_CYCLE) {
+        "42P17" // invalid_object_definition: a role grant that closes a cycle
     } else if message_names_a_role(&lower) && (lower.contains("is reserved") || lower.contains("built-in role")) {
         sqlstate::INSUFFICIENT_PRIVILEGE // 42501
     } else if message_names_a_role(&lower) && lower.contains("already exists") {
@@ -7629,19 +7680,9 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     }
 }
 
-/// A recognised `SET ROLE` / `SET SESSION AUTHORIZATION` statement.
-///
-/// Exists because acknowledging those with `CommandComplete("SET")` and doing
-/// nothing — the pre-4.20 behaviour — told a client it had dropped to a
-/// restricted identity when it had not. HeliosDB has no session identity to
-/// switch to and enforces no privileges, so the honest answer is an error.
-pub(super) struct SetRoleTarget {
-    /// Canonical statement name, for the error message.
-    statement: &'static str,
-    /// `NONE` / `DEFAULT`: "return to the default identity", which IS a
-    /// genuine no-op here and keeps the plain `SET` acknowledgement.
-    is_reset: bool,
-}
+/// A recognised `SET ROLE` / `SET SESSION AUTHORIZATION` statement. It is run
+/// on the session, never acknowledged with a bare `CommandComplete("SET")`.
+pub(super) struct SetRoleTarget;
 
 /// Detail/hint fields for the ErrorResponse, keyed on the mapped SQLSTATE.
 ///
