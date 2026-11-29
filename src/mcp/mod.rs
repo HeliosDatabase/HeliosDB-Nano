@@ -22,6 +22,7 @@
 pub mod auth;
 pub mod auto_register;
 pub mod axum_routes;
+pub mod governed;
 #[cfg(feature = "graph-rag")]
 pub mod graphrag_tools;
 #[cfg(feature = "code-graph")]
