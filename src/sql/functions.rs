@@ -6,7 +6,7 @@
 use super::evaluator::Evaluator;
 use super::interpolate::{interpolate_sql_placeholders, value_to_sql_literal, Placeholder};
 use super::logical_plan::{FunctionParam, ParamMode};
-use super::procedural::{ExecutionContext, ProceduralBlock, ProceduralExecutor, ProceduralParser, ProceduralStatement};
+use super::procedural::{ExecutionContext, ProceduralBlock, ProceduralExecutor, ProceduralStatement};
 use crate::{DataType, Error, Result, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -194,6 +194,9 @@ impl FunctionRegistry {
             )));
         }
         let previous = entries.insert(name.clone(), func);
+        if let Some(old) = &previous {
+            super::routine_cache::forget(&old.body);
+        }
         Ok(RoutineDdlEdit {
             entries,
             unavailable: &self.unavailable,
@@ -256,6 +259,9 @@ impl FunctionRegistry {
             )));
         }
         let previous = entries.insert(name.clone(), proc);
+        if let Some(old) = &previous {
+            super::routine_cache::forget(&old.body);
+        }
         Ok(RoutineDdlEdit {
             entries,
             unavailable: &self.unavailable,
@@ -300,6 +306,9 @@ impl FunctionRegistry {
             return Err(Error::query_execution(format!("Function '{name}' does not exist")));
         }
         let previous = entries.remove(&normalized);
+        if let Some(old) = &previous {
+            super::routine_cache::forget(&old.body);
+        }
         Ok(RoutineDdlEdit {
             entries,
             unavailable: &self.unavailable,
@@ -325,6 +334,9 @@ impl FunctionRegistry {
             return Err(Error::query_execution(format!("Procedure '{name}' does not exist")));
         }
         let previous = entries.remove(&normalized);
+        if let Some(old) = &previous {
+            super::routine_cache::forget(&old.body);
+        }
         Ok(RoutineDdlEdit {
             entries,
             unavailable: &self.unavailable,
@@ -492,7 +504,7 @@ impl FunctionRegistry {
     /// they are admitted, as are RAISE, EXECUTE of dynamic SQL, cursor
     /// variables and EXCEPTION handlers. Still refused: RETURN NEXT / RETURN
     /// QUERY, CALL and PRINT. Procedures are not gated.
-    fn reject_unevaluable_constructs(func_name: &str, block: &ProceduralBlock) -> Result<()> {
+    pub(crate) fn reject_unevaluable_constructs(func_name: &str, block: &ProceduralBlock) -> Result<()> {
         let refuse = |construct: &str| -> Error {
             Error::query_execution(format!(
                 "Function '{}' was NOT executed: its PL/pgSQL body uses {}, which HeliosDB Nano \
@@ -592,9 +604,8 @@ impl FunctionRegistry {
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<Value> {
         // Parse the function body into a procedural block
-        let mut parser = ProceduralParser::new(&func.body);
-        let block = parser
-            .parse_block()
+        // Parsed once per body text and reused by every later call.
+        let block = super::routine_cache::parsed_block(&func.body)
             .map_err(|e| Error::query_execution(format!("Failed to parse function body: {}", e)))?;
 
         // LOUD GATE — see `reject_unevaluable_constructs`. A PL/pgSQL body whose
@@ -692,9 +703,8 @@ impl FunctionRegistry {
         args: &[Value],
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<()> {
-        let mut parser = ProceduralParser::new(&proc.body);
-        let block = parser
-            .parse_block()
+        // Parsed once per body text and reused by every later call.
+        let block = super::routine_cache::parsed_block(&proc.body)
             .map_err(|e| Error::query_execution(format!("Failed to parse procedure body: {}", e)))?;
 
         let schema = Arc::new(crate::Schema { columns: vec![] });
@@ -731,6 +741,21 @@ impl FunctionRegistry {
         ctx.positional_params = args.to_vec();
 
         ProceduralExecutor::execute_routine(&block, &mut ctx)?;
+        Ok(())
+    }
+
+    /// Run an anonymous PL/pgSQL block (`DO`): a procedure with no name and
+    /// no parameters, under the same loop and statement-time limits.
+    pub fn execute_anonymous_block(
+        &self,
+        block: &ProceduralBlock,
+        sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
+    ) -> Result<()> {
+        let schema = Arc::new(crate::Schema { columns: vec![] });
+        let evaluator = Evaluator::new(schema);
+        let mut ctx = ExecutionContext::new(&evaluator, sql_executor);
+        self.apply_procedural_limits(&mut ctx);
+        ProceduralExecutor::execute_routine(block, &mut ctx)?;
         Ok(())
     }
 }

@@ -1,46 +1,21 @@
 # PL/pgSQL compatibility
 
-This page is about **`DO` blocks**. HeliosDB Nano accepts `DO $$ … $$` / `DO LANGUAGE plpgsql $tag$ … $tag$` blocks and executes **plain SQL** statement bodies. Full PL/pgSQL control flow (variables, `FOR … IN SELECT … LOOP`, `IF`/`ELSE`, `RAISE`, `EXCEPTION`) is **not** interpreted.
+This page is about **`DO` blocks**. HeliosDB Nano runs `DO $$ … $$`, `DO $tag$ … $tag$`, `DO '…'` and `DO LANGUAGE plpgsql …` blocks through the same PL/pgSQL interpreter that runs stored procedures, on every route: the embedded `execute()` / `execute_params()`, the shell and script files, and the PostgreSQL simple and extended protocol.
 
-When a DO block contains PL/pgSQL syntax, the server returns a clear error — it does **not** silently no-op, which would corrupt migrations that rely on the block running.
-
-> **`CREATE FUNCTION` is a different, and worse, story.** Nothing on this page implies
-> that a `CREATE FUNCTION … LANGUAGE plpgsql AS $$ … $$` body is interpreted or that the
-> function can be called. It cannot. See
+> **`CREATE FUNCTION` has limits of its own.** See
 > ["Named routines"](#named-routines-create-function--create-procedure) below.
 
 ## Supported
 
-- `DO $$ BEGIN <plain SQL>; <plain SQL>; END $$;`
-- `DO $tag$ BEGIN <plain SQL>; END $tag$;`
-- `DO LANGUAGE plpgsql $$ <plain SQL> $$;`
-
-Bodies may contain `CREATE`, `ALTER`, `DROP`, `INSERT`, `UPDATE`, `DELETE`, and `SELECT` statements separated by `;`. Each runs as its own implicit transaction.
+- `DECLARE` with defaults, `:=` assignments, `IF` / `ELSIF` / `ELSE`, `CASE`, `LOOP`, `WHILE`, numeric `FOR` and `FOR … IN <query>`, `EXIT` / `CONTINUE [WHEN]`, `PERFORM`, `SELECT … INTO`, nested `BEGIN … END`.
+- Variables are written with the `$` sigil inside SQL statements and expressions (`WHILE $i < 3 LOOP i := $i + 1; … END LOOP;`), as in procedure bodies.
+- The block runs in the statement's transaction: inside `BEGIN … ROLLBACK` its writes are rolled back; an autocommit block that fails leaves none of its rows. DDL inside a block is not undone by a later failure (DDL is not transactional in HeliosDB Nano).
+- Over the PostgreSQL wire, a block of plain SQL statements (with the `EXCEPTION WHEN <condition> THEN NULL` shape that migration tools emit) keeps running statement by statement as before; a block with declarations or control flow goes to the interpreter.
+- Only `plpgsql` runs: `DO LANGUAGE <other>` is refused with `language "<other>" does not exist`.
 
 ## Not supported
 
-- `DECLARE <name> <type>;` — variables
-- `FOR <var> IN SELECT … LOOP` / `FOR <i> IN 1..n LOOP` — loops
-- `IF <cond> THEN … ELSIF … END IF;` — conditionals
-- `WHILE <cond> LOOP … END LOOP;`
-- `RAISE NOTICE | EXCEPTION | WARNING …;`
-- `RETURN`, `PERFORM`, `EXIT`, `CONTINUE`
-- `EXCEPTION WHEN … THEN … END;` — block-level error handling
-- Variable assignment (`<var> := <expr>`)
-- Cursors (`DECLARE cur CURSOR FOR …; FETCH …`)
-
-## Error message
-
-When HeliosDB Nano detects PL/pgSQL control-flow tokens in a DO block body, it returns:
-
-```
-ERROR:  PL/pgSQL control flow (`<KEYWORD>`) inside DO blocks is not yet
-        supported in HeliosDB Nano. Rewrite the block as plain SQL, or
-        execute each statement separately.
-        See: docs/compatibility/plpgsql.md
-```
-
-`<KEYWORD>` is the first control-flow token we spotted, chosen to help you locate the offending line.
+- The limits of the interpreter on this release apply (see the named-routine section below).
 
 ## Named routines (`CREATE FUNCTION` / `CREATE PROCEDURE`)
 

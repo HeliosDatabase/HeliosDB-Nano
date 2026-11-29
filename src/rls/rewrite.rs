@@ -1068,6 +1068,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::DropFunction { .. }
             | sql::LogicalPlan::DropProcedure { .. }
             | sql::LogicalPlan::Call { .. }
+            | sql::LogicalPlan::Do { .. }
             | sql::LogicalPlan::DualScan
             | sql::LogicalPlan::Noop
             | sql::LogicalPlan::DropRole { .. }

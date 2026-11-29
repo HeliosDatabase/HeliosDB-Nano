@@ -2789,11 +2789,8 @@ where
         }
         tracing::debug!("Executing query: {}", query);
 
-        // `DO $$ … $$` / `DO LANGUAGE … $$ … $$` blocks. sqlparser
-        // doesn't support DO, so we unwrap the body and recurse over
-        // the plain-SQL statements inside. No PL/pgSQL control flow
-        // is expanded — this covers the common Drizzle / Prisma
-        // migration backfill pattern only.
+        // `DO $$ … $$` / `DO LANGUAGE … $$ … $$` blocks: see
+        // `handle_do_block` (plain SQL here, control flow in the engine).
         if pg_looks_like_do_block(query.trim()) {
             return self.handle_do_block(query).await;
         }
@@ -4659,12 +4656,10 @@ where
     }
 
     /// Send ready for query (flushes all buffered writes)
-    /// Handle `DO $$ … END $$ ;` blocks by executing the inner
-    /// plain-SQL body statement-by-statement. We do **not** implement
-    /// PL/pgSQL control flow (IF / LOOP / RAISE / variables) — only
-    /// sequences of plain SQL statements are supported. This covers
-    /// the common Drizzle / Prisma migration backfill pattern, not
-    /// procedural logic.
+    /// Handle `DO $$ … END $$ ;` blocks. A body of plain SQL statements
+    /// (the Drizzle / Prisma migration pattern) runs statement by
+    /// statement; a body with declarations or control flow goes to the
+    /// engine's PL/pgSQL interpreter as one statement.
     async fn handle_do_block(&mut self, query: &str) -> Result<()> {
         // Extract the body between the first and last `$tag$` delimiters.
         let body = pg_extract_do_block_body(query).unwrap_or("");
@@ -4680,13 +4675,14 @@ where
         // still errors via `pg_detect_plpgsql` below.
         let (main_body, exception_codes) = pg_split_exception(stripped);
 
-        if let Some(kw) = pg_detect_plpgsql(main_body) {
-            return Err(Error::query_execution(format!(
-                "PL/pgSQL control flow (`{kw}`) inside DO blocks is not yet \
-                 supported in HeliosDB Nano. Rewrite the block as plain SQL, \
-                 or execute each statement separately. \
-                 See: docs/compatibility/plpgsql.md"
-            )));
+        if pg_detect_plpgsql(main_body).is_some() {
+            // Declarations, IF, loops, RAISE …: the engine's interpreter runs
+            // the whole block in the statement's transaction. Blocks of plain
+            // SQL keep the statement-by-statement path below.
+            self.database.execute_for_session(self.session_id, query)?;
+            self.send_command_complete("DO").await?;
+            self.send_ready_for_query().await?;
+            return Ok(());
         }
 
         let statements = pg_split_sql_respecting_quotes(main_body);

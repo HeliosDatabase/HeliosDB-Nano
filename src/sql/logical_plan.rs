@@ -1466,7 +1466,6 @@ pub enum LogicalPlan {
     /// Appended last, like every variant since the materialized-view plans
     /// were first persisted.
     AccessControl(Box<crate::privileges::statement::AccessStatement>),
-
     /// `MERGE INTO target USING source ON … WHEN …` (the SQL-standard
     /// statement; see `crate::merge_into`). The statement is resolved against
     /// the catalog each time it runs, so the plan holds its text only.
@@ -1474,6 +1473,16 @@ pub enum LogicalPlan {
     MergeInto {
         /// The statement as written.
         sql: String,
+    },
+
+    /// `DO [LANGUAGE l] $$ … $$`: an anonymous PL/pgSQL block, run by the
+    /// procedural interpreter in the statement's transaction (see
+    /// `crate::sql::do_block`). APPEND-ONLY — see [`LogicalPlan::Noop`].
+    Do {
+        /// The block's language (`plpgsql` is the only one run).
+        language: String,
+        /// The code between the quotes.
+        body: String,
     },
 }
 
@@ -2590,6 +2599,7 @@ impl LogicalPlan {
             Self::GrantPrivileges { .. } => "GrantPrivileges",
             Self::RevokePrivileges { .. } => "RevokePrivileges",
             Self::AccessControl(_) => "AccessControl",
+            Self::Do { .. } => "Do",
             Self::DropIndex { .. } => "DropIndex",
             Self::AlterTableAddUnique { .. } => "AlterTableAddUnique",
             Self::AlterTableAddPrimaryKey { .. } => "AlterTableAddPrimaryKey",
@@ -2960,6 +2970,7 @@ impl LogicalPlan {
             LogicalPlan::Call { .. } => Arc::new(Schema { columns: vec![] }),
             // The RETURNING shape needs the catalog: `merge_returning_schema`.
             LogicalPlan::MergeInto { .. } => Arc::new(Schema { columns: vec![] }),
+            LogicalPlan::Do { .. } => Arc::new(Schema { columns: vec![] }),
             // DualScan - empty schema (single row, no columns)
             // Used as input for SELECT without FROM, expressions are evaluated in Project
             LogicalPlan::DualScan => Arc::new(Schema { columns: vec![] }),

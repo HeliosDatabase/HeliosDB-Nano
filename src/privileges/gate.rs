@@ -501,6 +501,8 @@ impl<'a> Gate<'a> {
             | P::Notification(_)
             | P::UseBranch { .. }
             | P::ShowBranches => Ok(()),
+            // Each statement of a DO block is checked when it runs.
+            P::Do { .. } => Ok(()),
             // Grants, role membership, SET ROLE and owner changes are decided
             // where they run, with the grantor's rights on each object.
             P::GrantPrivileges { .. } | P::RevokePrivileges { .. } | P::AccessControl(_) => Ok(()),

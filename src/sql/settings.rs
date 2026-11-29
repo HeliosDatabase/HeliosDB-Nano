@@ -197,6 +197,7 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "application_name",
     "authentication_timeout",
     "bulk_load_mode",
+    "check_function_bodies",
     "client_encoding",
     "compression_level",
     "datestyle",
@@ -390,6 +391,9 @@ impl SessionSettings {
         // Off makes a query that a row-level-security policy would filter FAIL
         // with 42501 for a role that does not bypass RLS, as PostgreSQL does.
         settings.insert("row_security".to_string(), SettingValue::Boolean(true));
+        // `SET check_function_bodies = off` (pg_dump's preamble): per session,
+        // default on. Off skips the body check of CREATE FUNCTION / PROCEDURE.
+        settings.insert("check_function_bodies".to_string(), SettingValue::Boolean(true));
         settings.insert("server_encoding".to_string(), SettingValue::String("UTF8".to_string()));
 
         Self {
@@ -483,6 +487,14 @@ impl SessionSettings {
                     return Err(Error::query_execution(format!(
                         "invalid value for parameter \"{}\": \"{}\"",
                         name, raw
+                    )));
+                }
+            }
+            "check_function_bodies" => {
+                if value.as_bool().is_none() || matches!(value, SettingValue::Integer(i) if !(0..=1).contains(i)) {
+                    return Err(Error::query_execution(format!(
+                        "parameter \"check_function_bodies\" requires a Boolean value, not \"{}\"",
+                        value.as_string()
                     )));
                 }
             }

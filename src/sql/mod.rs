@@ -12,6 +12,7 @@ pub mod compiled; // RAG-native compiled query plan cache (idea 4)
 pub mod constraints;
 pub(crate) mod default_volatility; // Spec R5.2: a column DEFAULT's volatility, and its one evaluation rule
 pub mod dict; // The system dictionary's foundation: producer context, identifiers, reserved names, aliases
+pub mod do_block; // `DO $$ … $$` pre-parse (both executor families)
 pub mod evaluator;
 pub mod executor;
 pub mod features;
@@ -28,6 +29,8 @@ pub mod planner;
 pub mod procedural;
 pub mod query_cache;
 pub(crate) mod returning; // ONE binding of a RETURNING list for RowDescription + DataRow (GH#23)
+pub mod routine_cache;
+pub mod routine_check;
 pub(crate) mod scope; // Plan-time range-table resolution: 42703 / 42P01 instead of per-row misses (GH#29)
 pub mod sequences;
 pub mod settings;

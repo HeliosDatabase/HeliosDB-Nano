@@ -404,6 +404,7 @@ impl Planner {
             | LogicalPlan::DropProcedure { .. }
             | LogicalPlan::Call { .. }
             | LogicalPlan::MergeInto { .. }
+            | LogicalPlan::Do { .. }
             | LogicalPlan::Explain { .. }
             | LogicalPlan::StartTransaction
             | LogicalPlan::Commit
