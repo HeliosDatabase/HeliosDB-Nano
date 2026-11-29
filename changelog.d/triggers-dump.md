@@ -16,7 +16,8 @@ statements is now split into the right statements, on the PostgreSQL and MySQL w
 
 Limits: a trigger whose function is declared with parameters or is not PL/pgSQL, and a trigger of an
 older build that was not converted, are listed as not carried. A dump written for PostgreSQL lists
-inline MySQL and SQLite bodies instead of writing them. A binary dump of a database that has triggers
+inline MySQL and SQLite bodies instead of writing them. A data-only SQL dump (`data_only`) writes no trigger and no
+trigger function, like `pg_dump --data-only`. A binary dump of a database that has triggers
 is refused by a build before 5.0; a dump of a database without triggers is unchanged.
 
 Tests: `tests/trigger_dump_restore.rs`, `tests/trigger_mysql_wire.rs`.
