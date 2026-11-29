@@ -1303,17 +1303,25 @@ fn temporary_bare_name(table_key: &str) -> Option<String> {
 /// The calling session's temporary tables are listed (`is_temporary`), with
 /// `CREATE TEMPORARY TABLE` text; `Catalog::list_tables` never shows another
 /// session's. A trigger's `sql` is NULL: its statement text is not kept.
+///
+/// A role is shown the objects of the relations it may see (it owns them or
+/// holds a privilege on them), as in `hdb_tables`: the statement that creates
+/// a table is not shown to a role that cannot see the table.
 fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
     use crate::storage::dump::sql_text;
     let storage = ctx.storage();
     let catalog = storage.catalog();
     let tables = catalog.list_tables()?;
+    let visibility = Visibility::of(ctx)?;
     let mut rows = Vec::new();
     let mut listed: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for table in &tables {
         match is_internal_relation(table) {
             Some(InternalKind::MaterializedViewData) => {
                 let view = materialized_view_of(table).unwrap_or(table.as_str());
+                if !visibility.sees(view) {
+                    continue;
+                }
                 let definition = storage.mv_catalog().get_view(view).ok().map(|mv| {
                     format!(
                         "CREATE MATERIALIZED VIEW {} AS {};",
@@ -1324,6 +1332,11 @@ fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
                 rows.push(schema_object_row("view", view, view, OidClass::View, definition));
             }
             None | Some(InternalKind::SessionTemp) => {
+                // An index is listed with its table: `listed` is what the
+                // index listing below is limited to.
+                if !visibility.sees(table) {
+                    continue;
+                }
                 listed.insert(table.as_str());
                 let temporary = temporary_bare_name(table);
                 let sql = catalog.get_table_schema(table).ok().and_then(|schema| {
@@ -1331,10 +1344,11 @@ fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
                     let identity = catalog.list_identity_columns(table).unwrap_or_default();
                     let written = temporary.as_deref().unwrap_or(table.as_str());
                     let ddl = sql_text::table_ddl_with_identity(written, &schema, &constraints, &identity).ok()?;
-                    Some(match (&temporary, ddl.strip_prefix("CREATE TABLE ")) {
-                        (Some(_), Some(rest)) => format!("CREATE TEMPORARY TABLE {rest}"),
-                        _ => ddl,
-                    })
+                    let temporary_ddl = temporary
+                        .as_ref()
+                        .and_then(|_| ddl.strip_prefix("CREATE TABLE "))
+                        .map(|rest| format!("CREATE TEMPORARY TABLE {rest}"));
+                    Some(temporary_ddl.unwrap_or(ddl))
                 });
                 rows.push(schema_object_row("table", table, table, OidClass::Table, sql));
             }
@@ -1361,6 +1375,9 @@ fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
         ));
     }
     for view in &views {
+        if !visibility.sees(&view.name) {
+            continue;
+        }
         let sql = sql_text::view_ddl(view);
         rows.push(schema_object_row(
             "view",
@@ -1372,6 +1389,9 @@ fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
     }
     if let Some(registry) = ctx.triggers() {
         for trigger in registry.list_all_triggers()? {
+            if !visibility.sees(&trigger.table_name) {
+                continue;
+            }
             rows.push(schema_object_row(
                 "trigger",
                 &trigger.name,

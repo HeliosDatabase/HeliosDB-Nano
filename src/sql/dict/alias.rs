@@ -185,7 +185,7 @@ pub fn alias_for_dialect(name: &str, dialect: CatalogDialect) -> Option<&'static
 
 /// Every entry of the alias `name`, on whichever wire (empty: not an alias).
 pub fn alias_entries(name: &str) -> &'static [&'static DictAlias] {
-    BY_NAME.get(name).map_or(&[], Vec::as_slice)
+    BY_NAME.get(name).map(Vec::as_slice).unwrap_or_default()
 }
 
 /// Whether `name` is an alias on some wire. A name of the dictionary is
