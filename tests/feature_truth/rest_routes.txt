@@ -20,23 +20,34 @@ DELETE agents /memory/:session_id | ai-baas | answers "not yet implemented"
 POST agents /memory/:session_id/clear | ai-baas | answers "not yet implemented"
 POST agents /memory/:session_id/fork | ai-baas | answers "not yet implemented"
 POST agents /memory/:session_id/summarize | ai-baas | answers "not yet implemented"
-POST agents /memory/:session_id/context | ai-baas | handler says "For now" | always answers an empty context
+POST agents /memory/:session_id/context | ai-baas | answers "not yet implemented" | always answers an empty context
 # Documents.
 GET documents /:doc_id | ai-baas | answers "not yet implemented"
 PUT documents /:doc_id | ai-baas | answers "not yet implemented"
 DELETE documents /:doc_id | ai-baas | answers "not yet implemented"
 GET documents /:doc_id/chunks | ai-baas | answers "not yet implemented"
 POST documents /:doc_id/similar | ai-baas | answers "not yet implemented"
-POST documents /:doc_id/chunk | ai-baas | handler says "Placeholder" | chunks come back with empty content and zero offsets
+POST documents /:doc_id/chunk | ai-baas | answers "not yet implemented" | chunks come back with empty content and zero offsets
 POST documents /search | ai-baas | handler says "not implemented" | results never carry highlights
 # Chat and schema.
 GET chat /models/:model_id | ai-baas | answers "not yet implemented"
 POST schema /compare | ai-baas | answers 501 | refuses every request: no comparison exists
-POST schema /generate | ai-baas | handler says "not yet implemented" | answers a SQL comment instead of a schema
-POST schema /infer/file | ai-baas | handler says "not yet implemented" | answers a warning and no schema
-POST schema /optimize | ai-baas | handler says "not yet implemented" | answers a fixed risk text
-POST schema /templates/instantiate | ai-baas | handler says "not yet implemented" | answers a SQL comment instead of DDL
-POST schema /validate | ai-baas | handler says "not yet fully implemented" | answers a fixed suggestion
+POST schema /generate | ai-baas | answers "not yet implemented" | answers a SQL comment instead of a schema
+POST schema /infer/file | ai-baas | answers "not yet implemented" | answers a warning and no schema
+POST schema /optimize | ai-baas | answers "not yet implemented" | answers a fixed risk text
+POST schema /templates/instantiate | ai-baas | answers "not yet implemented" | answers a SQL comment instead of DDL
+POST schema /validate | ai-baas | answers "not yet fully implemented" | answers a fixed suggestion
+# Found once the test sent a valid body (an empty body answered 422 and hid them): the
+# handler delegates to an `EmbeddedDatabase` method that answers "not yet implemented".
+POST agents /memory/:session_id/add | ai-baas | answers "not yet implemented"
+POST agents /memory/:session_id/messages/batch | ai-baas | answers "not yet implemented"
+POST agents /memory/:session_id/search | ai-baas | answers "not yet implemented"
+POST chat /completions | ai-baas | answers "not yet implemented"
+POST chat /embeddings | ai-baas | answers "not yet implemented"
+POST documents /batch | ai-baas | answers "not yet implemented"
+POST vectors /stores/:store_name/search/hybrid | ai-baas | answers "not yet implemented" | needs the embedding model
+POST vectors /stores/:store_name/search/text | ai-baas | answers "not yet implemented" | needs the embedding model
+POST vectors /stores/:store_name/texts | ai-baas | answers "not yet implemented" | needs the embedding model
 # Query and REST.
 POST query /:name/query | pgwire-rest | handler says "For now" | result columns are named column_0, column_1, … instead of their names
 POST rest /rpc/:function | pgwire-rest | answers 501 | no function is ever called

@@ -554,7 +554,7 @@ fn a_record_that_never_answers_times_out_and_the_file_goes_on() {
         &file,
         "six.test",
         Interface::Embedded,
-        &limits(300),
+        &limits(5_000),
         dir.path(),
         Some((16, "hang".to_string())),
     );

@@ -216,23 +216,84 @@ fn request_for(route: &Route) -> Request<Body> {
             ":name" => "main",
             ":table" => "ft_items",
             ":function" => "version",
+            ":query_id" => "1",
             s if s.starts_with(':') => "x1",
             s => s,
         })
         .collect::<Vec<_>>()
         .join("/");
-    let body = match (route.file.as_str(), route.method.as_str(), route.path.as_str()) {
-        ("query", "POST", _) => r#"{"sql":"SELECT 1"}"#,
-        ("schema", "POST", "/compare") => r#"{"source":"CREATE TABLE a (x INT)","target":"CREATE TABLE b (y TEXT)"}"#,
-        (_, "GET" | "DELETE", _) => "",
-        _ => "{}",
-    };
+    let body = valid_body(route);
     let mut builder = Request::builder().method(route.method.as_str()).uri(uri);
+    if route.file == "webhooks" && route.path == "/github" {
+        builder = builder.header("x-github-event", "pull_request");
+    }
     if !body.is_empty() {
         builder = builder.header("content-type", "application/json");
     }
     builder.body(Body::from(body)).unwrap()
 }
+
+/// A minimal VALID body for a route that takes one. A body the route's request type
+/// rejects answers 422 before the handler runs, which says nothing about the route:
+/// the test fails for such a route, so a new route with a required field must get its
+/// body here.
+fn valid_body(route: &Route) -> &'static str {
+    match (route.file.as_str(), route.method.as_str(), route.path.as_str()) {
+        ("query", "POST", _) => r#"{"sql":"SELECT 1"}"#,
+        ("data", "DELETE", _) => "{}",
+        (_, "GET" | "DELETE", _) => "",
+        ("webhooks", "POST", "/github") => {
+            r#"{"action":"opened","number":1,"pull_request":{"head":{"ref":"a","sha":"1"},"base":{"ref":"main","sha":"2"}},"repository":{"full_name":"o/r"}}"#
+        }
+        ("webhooks", "POST", "/gitlab") => {
+            r#"{"event_type":"merge_request","object_attributes":{"iid":1,"action":"open","source_branch":"a","target_branch":"main","state":"opened"},"project":{"path_with_namespace":"o/r"}}"#
+        }
+        ("webhooks", "POST", "/generic") => r#"{"event_type":"push","source_branch":"main"}"#,
+        ("schema", "POST", "/compare") => r#"{"source":"CREATE TABLE a (x INT)","target":"CREATE TABLE b (y TEXT)"}"#,
+        ("schema", "POST", "/infer") => r#"{"samples":[{"a":1}]}"#,
+        ("schema", "POST", "/infer/batch") => r#"{"tables":[{"name":"t","samples":[{"a":1}]}]}"#,
+        ("schema", "POST", "/infer/file") => r#"{"format":"csv","content":"a,b\n1,2"}"#,
+        ("schema", "POST", "/optimize") => r#"{"current_ddl":"CREATE TABLE a (x INT)"}"#,
+        ("schema", "POST", "/validate") => r#"{"ddl":"CREATE TABLE a (x INT)"}"#,
+        ("schema", "POST", "/generate") => r#"{"description":"a table of users"}"#,
+        ("schema", "POST", "/templates/instantiate") => r#"{"template_id":"users","parameters":{}}"#,
+        ("chat", "POST", "/completions") => r#"{"messages":[{"role":"user","content":"hello"}]}"#,
+        ("chat", "POST", "/embeddings") => r#"{"input":"hello"}"#,
+        ("documents", "POST", "/") => r#"{"content":"hello","embed":false}"#,
+        ("documents", "POST", "/batch") => r#"{"documents":[{"content":"hello","embed":false}]}"#,
+        ("documents", "PUT", _) => r#"{"content":"hello"}"#,
+        ("documents", "POST", "/search") => r#"{"query":"hello"}"#,
+        ("documents", "POST", "/:doc_id/chunk") => r#"{"config":{},"embed":false}"#,
+        ("agents", "POST", "/memory/:session_id/add") => r#"{"role":"user","content":"hello"}"#,
+        ("agents", "POST", "/memory/:session_id/messages/batch") => {
+            r#"{"messages":[{"role":"user","content":"hello"}]}"#
+        }
+        ("agents", "POST", "/memory/:session_id/search") => r#"{"query":"hello"}"#,
+        ("agents", "POST", "/memory/:session_id/context") => r#"{"max_tokens":100}"#,
+        ("vectors", "POST", "/stores") => r#"{"name":"ft_store","dimensions":3}"#,
+        ("vectors", "POST", "/stores/:store_name/vectors") => r#"{"vectors":[[1.0,2.0,3.0]]}"#,
+        ("vectors", "POST", "/stores/:store_name/upsert") => r#"{"vectors":[{"id":"a","values":[1.0,2.0,3.0]}]}"#,
+        ("vectors", "POST", "/stores/:store_name/search") => r#"{"vector":[1.0,2.0,3.0]}"#,
+        ("vectors", "POST", "/stores/:store_name/search/text") => r#"{"text":"hello"}"#,
+        ("vectors", "POST", "/stores/:store_name/search/hybrid") => r#"{"text":"hello"}"#,
+        ("vectors", "POST", "/stores/:store_name/texts") => r#"{"texts":["hello"]}"#,
+        ("branches", "POST", "/") => r#"{"name":"ft_branch"}"#,
+        ("branches", "POST", "/:name/merge") => r#"{"target":"main"}"#,
+        ("cancellation", "POST", "/cancel-session") => r#"{"session_id":1}"#,
+        ("data", "POST", _) => r#"{"rows":[{"id":2,"name":"two"}]}"#,
+        ("data", "PUT", _) => r#"{"values":{"name":"uno"},"filter":"id = 1"}"#,
+        _ => "{}",
+    }
+}
+
+/// Text in an answer that says the request body was refused before the handler ran.
+const REFUSED_BEFORE_HANDLER: &[&str] = &[
+    "failed to deserialize",
+    "failed to parse the request body",
+    "missing field",
+    "missing x-",
+    "expected request with",
+];
 
 /// How a route shows as a stub, if it does: `answers 501`, `answers "<marker>"`, or
 /// `handler says "<marker>"`.
@@ -242,6 +303,14 @@ async fn stub_evidence(route: &Route) -> Option<String> {
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 1 << 22).await.unwrap();
     let text = String::from_utf8_lossy(&body).to_lowercase();
+    let refused = REFUSED_BEFORE_HANDLER.iter().any(|m| text.contains(m));
+    if status == axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+        || (refused
+            && (status == axum::http::StatusCode::UNPROCESSABLE_ENTITY
+                || status == axum::http::StatusCode::BAD_REQUEST))
+    {
+        return Some(format!("NOT ASKED: {status} before the handler ran: {text}"));
+    }
     if status == axum::http::StatusCode::NOT_IMPLEMENTED {
         return Some("answers 501".to_string());
     }
@@ -301,6 +370,10 @@ async fn every_mounted_route_does_something_or_is_a_known_stub() {
 
     let mut problems = Vec::new();
     for (key, evidence) in &found {
+        if evidence.starts_with("NOT ASKED") {
+            problems.push(format!("{key}: {evidence}: give it a valid body in valid_body"));
+            continue;
+        }
         match (known.get(key.as_str()), excused.get(key.as_str())) {
             (Some(_), Some(_)) => problems.push(format!("{key}: in both lists")),
             (Some((how, _)), None) if how != evidence => {

@@ -183,8 +183,8 @@ fn known_stubs() -> Vec<String> {
     out
 }
 
-/// REVIEW: fails, see report. tests/feature_truth_rest.rs asks every POST route with the
-/// body `{}`. A route whose request type has a required field answers 422 before its
+/// Was failing in review (fixed: tests/feature_truth_rest.rs now sends a valid body). The old test asked every
+/// POST route with `{}`. A route whose request type has a required field answered 422 before its
 /// handler runs, and is counted as "does something". With a minimal valid body these
 /// routes answer "... not yet implemented" and are in no list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
