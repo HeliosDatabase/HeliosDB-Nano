@@ -12489,7 +12489,7 @@ impl EmbeddedDatabase {
                     self.prepare_dml_predicate(selection.as_ref(), &schema_arc, table_name, &[], Some(txn))?;
                 let dml_selection = dml_materialised.as_ref().or(selection.as_ref());
 
-                // Initialize trigger context
+                // The table's triggers for this statement (BEFORE STATEMENT fires here).
                 let trg = self.trigger_statement(
                     table_name,
                     sql::trigger_exec::TriggerOp::Delete,
