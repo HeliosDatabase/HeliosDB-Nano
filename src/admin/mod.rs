@@ -36,6 +36,7 @@
 //! operator sees who is administering.
 
 pub mod client;
+pub mod commands;
 pub mod login;
 pub mod peer;
 mod session;

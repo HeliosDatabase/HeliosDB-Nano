@@ -279,6 +279,35 @@ mod truthful {
         assert!(!stdout.contains("Set foo"), "{stdout}");
     }
 
+    /// `\admin <group> <verb>` runs the statement of the administrative
+    /// command table; a destructive one without a terminal needs `--yes`.
+    #[test]
+    fn admin_runs_the_table_statement_and_asks_for_yes() {
+        let (stdout, _) = shell(
+            "\\admin user create alice\n\\admin user list\n\\admin user drop alice\n\\admin user drop alice --yes\n\\admin user list\n\\admin\n",
+        );
+        assert!(stdout.contains("DROP ROLE alice: add --yes to confirm"), "{stdout}");
+        let (before, after) = stdout
+            .split_once("DROP ROLE alice: add --yes to confirm")
+            .expect("the refusal");
+        assert!(before.contains("alice"), "listed after create: {stdout}");
+        let last_listing = after.split("Administrative commands").next().expect("after");
+        assert!(!last_listing.contains("alice"), "listed after drop --yes: {stdout}");
+        assert!(
+            stdout.contains("maintenance vacuum"),
+            "the listing of \\admin alone: {stdout}"
+        );
+    }
+
+    /// `\show lsn` says which state it left the display in.
+    #[test]
+    fn show_lsn_reports_its_state() {
+        let (stdout, _) = shell("\\show lsn\n\\show lsn\n");
+        let on = stdout.find("LSN display is on").expect(&stdout);
+        let off = stdout.find("LSN display is off").expect(&stdout);
+        assert!(on < off, "{stdout}");
+    }
+
     #[test]
     fn timing_off_stops_the_timing_line() {
         let (stdout, _) = shell("\\timing off\nSELECT 1;\n\\timing on\nSELECT 2;\n");

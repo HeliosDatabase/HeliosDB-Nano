@@ -1306,6 +1306,11 @@ enum ConfigCommand {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    // Administrative commands (`branch`, `ha`, `maintenance`, `mv`, `session`, `user`,
+    // `database`): any word that is not a subcommand above or below lands here, and
+    // `cli::admin` parses it with the parser it builds from `admin::commands`.
+    #[command(external_subcommand)]
+    Admin(Vec<String>),
     /// Install/follow a closed physical receiver; never exposes SQL or serving readiness.
     Resync(ResyncArgs),
     /// Recover a STOPPED physical standby. --from-archive: advance it from
@@ -1969,6 +1974,34 @@ enum Commands {
         #[command(subcommand)]
         action: CodeGraphAction,
     },
+
+    /// MCP (Model Context Protocol) server for AI agents. Built with
+    /// `--features mcp-endpoint`.
+    #[cfg(feature = "mcp-endpoint")]
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+}
+
+/// Sub-actions for `heliosdb-nano mcp`.
+#[cfg(feature = "mcp-endpoint")]
+#[derive(Subcommand)]
+enum McpAction {
+    /// Serve MCP (JSON-RPC 2.0) over stdin/stdout on a data directory, for an
+    /// agent that starts this program as its tool server
+    /// (`claude mcp add heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata`).
+    /// Logs go to stderr: stdout carries the protocol.
+    Serve {
+        /// Data directory (default: ./heliosdb-data). A running server holds
+        /// it: stop the server first, or use the server's own MCP endpoint.
+        #[arg(short, long, default_value = "./heliosdb-data")]
+        data_dir: PathBuf,
+
+        /// Use an in-memory database instead of a data directory
+        #[arg(short, long)]
+        memory: bool,
+    },
 }
 
 /// Sub-actions for `heliosdb-nano dump`.
@@ -2008,14 +2041,16 @@ fn main() -> Result<()> {
     // Initialize tracing. Default to WARN when RUST_LOG is unset so
     // operator-facing diagnostics (e.g. the slow-query log) are visible
     // out of the box instead of silently filtered (D3).
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let logs = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+    );
+    if logs_to_stderr(&cli) {
+        logs.with_writer(std::io::stderr).init();
+    } else {
+        logs.init();
+    }
 
     // P0-2: move a literal `start --password` / `--mcp-token` off argv and
     // replace the process image *before* any Tokio worker, database, or
@@ -2029,6 +2064,19 @@ fn main() -> Result<()> {
         .build()
         .map_err(|e| Error::config(format!("failed to start the async runtime: {e}")))?;
     runtime.block_on(run(cli))
+}
+
+/// Whether this command's logs must stay off stdout: `mcp serve` speaks its
+/// protocol there, and an administrative command prints its result there
+/// (`--format json|csv` must parse).
+#[cfg(feature = "mcp-endpoint")]
+fn logs_to_stderr(cli: &Cli) -> bool {
+    matches!(cli.command, Commands::Mcp { .. } | Commands::Admin(_))
+}
+
+#[cfg(not(feature = "mcp-endpoint"))]
+fn logs_to_stderr(cli: &Cli) -> bool {
+    matches!(cli.command, Commands::Admin(_))
 }
 
 /// The former `#[tokio::main]` body, reached only after the synchronous
@@ -2458,6 +2506,24 @@ async fn run(cli: Cli) -> Result<()> {
                 .await
             }
         }
+        Commands::Admin(ref words) => {
+            let code = if words.first().is_some_and(|w| heliosdb_nano::cli::admin::is_group(w)) {
+                heliosdb_nano::cli::admin::run(words)
+            } else if words.first().is_some_and(|w| w == "mcp") {
+                eprintln!("error: this binary was built without MCP; rebuild with `--features mcp-endpoint`");
+                heliosdb_nano::cli::admin::EXIT_USAGE
+            } else {
+                eprintln!(
+                    "error: unknown command {:?}; run `heliosdb-nano --help` for the commands, \
+                     `heliosdb-nano <group> --help` for the administrative groups ({})",
+                    words.first().map(String::as_str).unwrap_or_default(),
+                    heliosdb_nano::admin::commands::groups().join(", ")
+                );
+                heliosdb_nano::cli::admin::EXIT_USAGE
+            };
+            exit_with(code);
+            Ok(())
+        }
         Commands::Resync(args) => run_physical_resync(args).await,
         Commands::Recover(args) => run_recover(args).await,
         Commands::RecoverWal {
@@ -2615,6 +2681,17 @@ async fn run(cli: Cli) -> Result<()> {
             cmd.execute()
         }
 
+        #[cfg(feature = "mcp-endpoint")]
+        Commands::Mcp { action } => match action {
+            McpAction::Serve { data_dir, memory } => {
+                let db = if memory {
+                    EmbeddedDatabase::new_in_memory()?
+                } else {
+                    EmbeddedDatabase::new(&data_dir)?
+                };
+                heliosdb_nano::mcp::McpServer::new(std::sync::Arc::new(db)).run().await
+            }
+        },
         #[cfg(feature = "code-graph")]
         Commands::CodeGraph { action } => match action {
             CodeGraphAction::Hook {

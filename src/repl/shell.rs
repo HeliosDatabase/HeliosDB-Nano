@@ -307,6 +307,10 @@ impl ReplShell {
             }
             Ok(MetaCommandResult::ToggleLsn(_)) => {
                 self.show_lsn = !self.show_lsn;
+                println!(
+                    "LSN display is {}",
+                    if self.show_lsn { "on".green() } else { "off".red() }
+                );
             }
             Ok(MetaCommandResult::ConfigReloaded(new_config)) => {
                 // Apply the new configuration

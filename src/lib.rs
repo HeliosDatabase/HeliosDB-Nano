@@ -287,8 +287,8 @@ pub mod graph_rag;
 // tool + resource catalogue. Reusable from stdio, HTTP, WebSocket,
 // SSE. See `src/mcp/rpc.rs` for the pure dispatcher and
 // `src/mcp/server.rs` for the stdio transport used by the
-// out-of-tree `heliosdb-codekb-mcp` plugin (the engine is a
-// library here; no MCP CLI subcommand on the engine binary).
+// out-of-tree `heliosdb-codekb-mcp` plugin and by the binary's
+// `heliosdb-nano mcp serve`.
 #[cfg(feature = "mcp-endpoint")]
 pub mod mcp;
 

@@ -89,6 +89,190 @@ fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// `text` as an SQL string literal: single-quoted, with embedded quotes doubled.
+fn quote_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Read a line from the terminal without echoing it (unix: the terminal's
+/// echo is switched off while the line is read). `None` when standard input
+/// is not a terminal or cannot be read.
+fn read_hidden_line(prompt: &str) -> Option<String> {
+    use std::io::{IsTerminal, Write};
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return None;
+    }
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let echo_off = EchoOff::new(&stdin);
+    let read = stdin.read_line(&mut line);
+    drop(echo_off);
+    eprintln!();
+    read.ok()?;
+    Some(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// The terminal's echo, switched off while this lives and restored when it
+/// is dropped (unix). Where the terminal settings cannot be read or changed,
+/// or off unix, it changes nothing.
+struct EchoOff {
+    #[cfg(unix)]
+    saved: Option<(std::os::fd::RawFd, libc::termios)>,
+}
+
+impl EchoOff {
+    #[cfg(unix)]
+    fn new(stdin: &std::io::Stdin) -> Self {
+        use std::os::fd::AsRawFd;
+        let fd = stdin.as_raw_fd();
+        let mut current = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `tcgetattr` writes a whole `termios` through the pointer
+        // when it succeeds; the value is read only after it returned 0.
+        if unsafe { libc::tcgetattr(fd, current.as_mut_ptr()) } != 0 {
+            return Self { saved: None };
+        }
+        // SAFETY: initialised by the successful `tcgetattr` above.
+        let saved = unsafe { current.assume_init() };
+        let mut quiet = saved;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: `fd` is this process's standard input and `quiet` a valid
+        // `termios` read from it.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) } != 0 {
+            return Self { saved: None };
+        }
+        Self {
+            saved: Some((fd, saved)),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn new(_stdin: &std::io::Stdin) -> Self {
+        Self {}
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        if let Some((fd, saved)) = self.saved.take() {
+            // SAFETY: restores the settings `tcgetattr` read from the same fd.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+        }
+    }
+}
+
+/// The new password for `\password <user>`: asked twice on the terminal,
+/// never echoed. `None` (and a message) when there is no terminal, the two
+/// entries differ or the password is empty.
+fn read_new_password(user: &str) -> Option<String> {
+    let Some(first) = read_hidden_line(&format!("Enter new password for \"{user}\": ")) else {
+        eprintln!("\\password needs a terminal to read the password from");
+        return None;
+    };
+    let second = read_hidden_line("Enter it again: ")?;
+    if first != second {
+        eprintln!("Passwords didn't match.");
+        return None;
+    }
+    if first.is_empty() {
+        eprintln!("An empty password is not set.");
+        return None;
+    }
+    Some(first)
+}
+
+/// `\admin <group> <verb> [args] [--yes]`: the administrative command of
+/// [`crate::admin::commands`] at `group verb`, run as its SQL statement on
+/// this shell's database. Without words, or with words that name no
+/// command, it lists the commands.
+fn run_admin_command(db: &EmbeddedDatabase, words: &[String]) -> Result<()> {
+    use crate::admin::commands;
+    use std::io::{IsTerminal, Write};
+    let yes = words.iter().any(|w| w == "--yes" || w == "-y");
+    let words: Vec<&String> = words.iter().filter(|w| *w != "--yes" && *w != "-y").collect();
+    let found = match (words.first(), words.get(1)) {
+        (Some(group), Some(verb)) => commands::find(group, verb),
+        _ => None,
+    };
+    let Some(cmd) = found else {
+        if !words.is_empty() {
+            println!(
+                "{}",
+                format!(
+                    "\\admin: no command {}",
+                    words.iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" ")
+                )
+                .yellow()
+            );
+        }
+        println!(
+            "{}",
+            "Administrative commands (\\admin <group> <verb> [args] [--yes]):".bold()
+        );
+        for c in commands::COMMANDS {
+            let args: String = c
+                .args
+                .iter()
+                .map(|a| {
+                    if a.default.is_some() {
+                        format!(" [<{}>]", a.name)
+                    } else {
+                        format!(" <{}>", a.name)
+                    }
+                })
+                .collect();
+            println!(
+                "  {:<44} {}",
+                format!("{} {}{args}", c.group, c.verb),
+                c.summary.dimmed()
+            );
+        }
+        return Ok(());
+    };
+    let values: Vec<Option<String>> = (0..cmd.args.len())
+        .map(|i| words.get(i + 2).map(|w| (*w).clone()))
+        .collect();
+    let sql = match cmd.render(&values) {
+        Ok(sql) => sql,
+        Err(why) => {
+            println!("{}", format!("\\admin {} {}: {why}", cmd.group, cmd.verb).red());
+            return Ok(());
+        }
+    };
+    if cmd.destructive && !yes {
+        if !std::io::stdin().is_terminal() {
+            println!("{}", format!("{sql}: add --yes to confirm").yellow());
+            return Ok(());
+        }
+        print!("{sql} -- continue? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() || !matches!(answer.trim(), "y" | "Y" | "yes") {
+            println!("{}", "Cancelled.".dimmed());
+            return Ok(());
+        }
+    }
+    match db.run_statement(&sql)? {
+        crate::StatementOutcome::Rows { columns, rows } => {
+            if rows.is_empty() {
+                println!("{}", "(no rows)".dimmed());
+            } else {
+                let schema = Schema::new(
+                    columns
+                        .into_iter()
+                        .map(|name| Column::new(name, DataType::Text))
+                        .collect(),
+                );
+                println!("{}", formatter::format_results(&rows, &schema));
+            }
+        }
+        crate::StatementOutcome::Affected(_) => println!("{}", "OK".green()),
+    }
+    Ok(())
+}
+
 /// Meta command types
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetaCommand {
@@ -384,6 +568,10 @@ pub enum MetaCommand {
     // v3.5 Replication Commands
     /// \replication - Show replication status
     ReplicationStatus,
+
+    /// \admin `<group> <verb> [args] [--yes]` - an administrative command of
+    /// `admin::commands`, run as its SQL statement
+    Admin(Vec<String>),
 }
 
 impl MetaCommand {
@@ -504,6 +692,7 @@ impl MetaCommand {
                 }
             }
             Some("snapshots") => Some(MetaCommand::ListSnapshots),
+            Some("admin") => Some(MetaCommand::Admin(quoted()?.into_iter().skip(1).collect())),
             Some("dmv") => {
                 if parts.len() > 1 {
                     Some(MetaCommand::DescribeMaterializedView(
@@ -1522,12 +1711,7 @@ impl MetaCommand {
             }
 
             MetaCommand::ShowLsn => {
-                // We don't know the current state here, so we return true (enable)
-                // The shell will handle toggling based on current state
-                println!(
-                    "{}",
-                    "LSN/Transaction display toggled. Use \\show lsn again to toggle off.".green()
-                );
+                // The shell holds the state: it flips it and says which it is now.
                 Ok(MetaCommandResult::ToggleLsn(true))
             }
 
@@ -1887,12 +2071,22 @@ impl MetaCommand {
                 Ok(MetaCommandResult::Continue)
             }
 
+            MetaCommand::Admin(words) => {
+                run_admin_command(db, words)?;
+                Ok(MetaCommandResult::Continue)
+            }
+
             MetaCommand::ChangePassword(user) => {
-                println!("{}", format!("\\password: nothing changed for '{user}'.").yellow());
-                println!(
-                    "{}",
-                    "The accounts a server accepts come from the server's own authentication settings\n(heliosdb-nano start --auth ... / its password options); a role made in this shell is a\ncatalog record and has no login to change.".dimmed()
-                );
+                let Some(password) = read_new_password(user) else {
+                    println!("{}", format!("\\password: nothing changed for '{user}'.").yellow());
+                    return Ok(MetaCommandResult::Continue);
+                };
+                db.execute(&format!(
+                    "ALTER ROLE {} WITH PASSWORD {}",
+                    quote_identifier(user),
+                    quote_literal(&password)
+                ))?;
+                println!("{}", format!("Password of '{user}' changed.").green());
                 Ok(MetaCommandResult::Continue)
             }
 
