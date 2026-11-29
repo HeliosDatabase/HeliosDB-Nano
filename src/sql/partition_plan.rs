@@ -685,5 +685,8 @@ pub(crate) fn prune_plan(
     if !has_partition_scan(plan) {
         return None;
     }
-    rewrite(plan, &Above::default(), storage, params).ok().flatten().map(Box::new)
+    rewrite(plan, &Above::default(), storage, params)
+        .ok()
+        .flatten()
+        .map(Box::new)
 }

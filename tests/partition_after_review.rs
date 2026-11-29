@@ -115,7 +115,10 @@ fn a_statement_in_a_transaction_sees_the_table_as_it_was_before_it() {
     db.execute("BEGIN").unwrap();
     db.execute("INSERT INTO q VALUES (3, 'e')").unwrap();
     db.execute("INSERT INTO q_plain VALUES (3, 'e')").unwrap();
-    same_effect(&db, "DELETE FROM {t} WHERE id IN (SELECT id FROM {t} ORDER BY id LIMIT 3)");
+    same_effect(
+        &db,
+        "DELETE FROM {t} WHERE id IN (SELECT id FROM {t} ORDER BY id LIMIT 3)",
+    );
     db.execute("ROLLBACK").unwrap();
     assert_eq!(ints(&db, "SELECT id FROM q ORDER BY id"), vec![1, 2, 11, 12]);
 }
@@ -127,7 +130,10 @@ fn a_correlated_subquery_over_another_table_still_runs_per_row() {
         &db,
         "UPDATE {t} SET v = (SELECT r.w FROM r WHERE r.id = {t}.id) WHERE EXISTS (SELECT 1 FROM r WHERE r.id = {t}.id)",
     );
-    same_effect(&db, "DELETE FROM {t} WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.id = {t}.id)");
+    same_effect(
+        &db,
+        "DELETE FROM {t} WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.id = {t}.id)",
+    );
 }
 
 #[test]
@@ -191,7 +197,10 @@ fn each_read_is_under_the_policies_of_the_table_it_names() {
     let named = ints(&db, "SELECT id FROM q_1 ORDER BY id");
     // a partition without a policy of its own, by name
     let other = ints(&db, "SELECT id FROM q_2 ORDER BY id");
-    let joined = ints(&db, "SELECT a.id FROM q_1 AS a JOIN q AS b ON a.id = b.id ORDER BY a.id");
+    let joined = ints(
+        &db,
+        "SELECT a.id FROM q_1 AS a JOIN q AS b ON a.id = b.id ORDER BY a.id",
+    );
     db.tenant_manager.clear_current_context();
     assert_eq!(through, vec![2, 11, 12]);
     assert_eq!(pruned, vec![2]);
@@ -245,7 +254,10 @@ fn partitions_detached_and_created_concurrently_are_all_accounted_for() {
         }
     });
     for n in 0..16 {
-        assert!(db.execute(&format!("INSERT INTO c VALUES ({})", n * 10)).is_err(), "c_{n} was detached");
+        assert!(
+            db.execute(&format!("INSERT INTO c VALUES ({})", n * 10)).is_err(),
+            "c_{n} was detached"
+        );
     }
     for m in 16..32 {
         db.execute(&format!("INSERT INTO c VALUES ({})", m * 10))

@@ -198,9 +198,10 @@ fn subquery_shadows(plan: &serde_json::Value, name: &str) -> bool {
 /// the expression kinds that walk does not enter.
 fn has_subquery(expr: &LogicalExpr) -> bool {
     match expr {
-        LogicalExpr::Literal(_) | LogicalExpr::Column { .. } | LogicalExpr::Parameter { .. } | LogicalExpr::DefaultValue => {
-            false
-        }
+        LogicalExpr::Literal(_)
+        | LogicalExpr::Column { .. }
+        | LogicalExpr::Parameter { .. }
+        | LogicalExpr::DefaultValue => false,
         _ => {
             sql::Executor::expr_contains_subquery(expr) || {
                 let text = format!("{expr:?}");
@@ -1238,7 +1239,11 @@ impl EmbeddedDatabase {
             ReturningItem::Expression { expr, .. } => Some(expr),
             _ => None,
         });
-        let mut all = assignments.iter().map(|(_, expr)| expr).chain(selection).chain(returned);
+        let mut all = assignments
+            .iter()
+            .map(|(_, expr)| expr)
+            .chain(selection)
+            .chain(returned);
         if !all.any(has_subquery) {
             return Ok(None);
         }
