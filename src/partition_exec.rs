@@ -75,12 +75,24 @@ impl Drop for Propagating {
 }
 
 /// What a `CREATE TABLE` adds to the partition catalog.
-pub struct PartitionCreate {
+pub struct PartitionCreate<'a> {
     /// The statement's plan with the partition's inherited definitions and
     /// the implicit constraint.
     pub(crate) plan: LogicalPlan,
     key: Option<PartitionKeyRecord>,
     partition_of: Option<(String, String)>,
+    /// `… PARTITION OF parent`: the parent's catalog lock, taken before the
+    /// bound is checked against the other partitions and held until this
+    /// value drops, after the statement's records are written. Concurrent
+    /// statements that add or remove partitions of the parent wait for it.
+    _parent_lock: Option<ParentLock<'a>>,
+}
+
+/// A table's catalog lock, held by a statement that changes its partitions.
+struct ParentLock<'a> {
+    // In this order: the lock is let go before the scope that owns it ends.
+    _guard: storage::branch_catalog::MainDdlGuard,
+    _scope: storage::table_locks::StatementLockScope<'a>,
 }
 
 fn quote_ident(name: &str) -> String {
@@ -172,8 +184,55 @@ fn plan_with_table_name(plan: &LogicalPlan, table: &str) -> Result<LogicalPlan> 
     serde_json::from_value(value).map_err(|e| Error::internal(format!("plan decode: {e}")))
 }
 
+/// Does the subquery `plan` (a plan in its serialized form) have a relation
+/// of its own named `name`? Then `name.column` inside it is its own column,
+/// not the outer row's. A plan that does not decode counts as having one: its
+/// references are left as they are.
+fn subquery_shadows(plan: &serde_json::Value, name: &str) -> bool {
+    serde_json::from_value::<LogicalPlan>(plan.clone())
+        .map(|plan| EmbeddedDatabase::subquery_has_relation_named(&plan, name))
+        .unwrap_or(true)
+}
+
+/// Does `expr` hold a subquery? The structural walk, and the debug form for
+/// the expression kinds that walk does not enter.
+fn has_subquery(expr: &LogicalExpr) -> bool {
+    match expr {
+        LogicalExpr::Literal(_) | LogicalExpr::Column { .. } | LogicalExpr::Parameter { .. } | LogicalExpr::DefaultValue => {
+            false
+        }
+        _ => {
+            sql::Executor::expr_contains_subquery(expr) || {
+                let text = format!("{expr:?}");
+                text.contains("ScalarSubquery {") || text.contains("InSubquery {") || text.contains("Exists {")
+            }
+        }
+    }
+}
+
+/// Every `table_name` a plan or expression (in its serialized form) names.
+fn table_names_in(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                match (key.as_str(), child.as_str()) {
+                    ("table_name", Some(name)) => out.push(name.to_string()),
+                    _ => table_names_in(child, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                table_names_in(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Replace the qualifier `from` of column references by `to`, in every
-/// expression of `plan`.
+/// expression of `plan` that refers to the statement's own table: a subquery
+/// with a relation of its own named `from` keeps its references.
 fn requalify(plan: LogicalPlan, from: &str, to: &str) -> LogicalPlan {
     fn walk(value: &mut serde_json::Value, from: &str, to: &str) {
         match value {
@@ -183,7 +242,10 @@ fn requalify(plan: LogicalPlan, from: &str, to: &str) -> LogicalPlan {
                         column.insert("table".to_string(), serde_json::Value::String(to.to_string()));
                     }
                 }
-                for child in map.values_mut() {
+                for (key, child) in map.iter_mut() {
+                    if key == "subquery" && subquery_shadows(child, from) {
+                        continue;
+                    }
                     walk(child, from, to);
                 }
             }
@@ -279,9 +341,9 @@ impl EmbeddedDatabase {
             .unwrap_or(true)
     }
 
-    /// The table whose row-security policies govern a read of `table`: the
-    /// partitioned table at the top of its hierarchy, else `table` itself.
-    pub(crate) fn partition_policy_table(&self, table: &str) -> String {
+    /// The partitioned table at the top of `table`'s hierarchy, else `table`
+    /// itself.
+    fn partition_root(&self, table: &str) -> String {
         let mut current = table.to_string();
         for _ in 0..64 {
             match catalog::parent_of(&self.storage, &current) {
@@ -404,7 +466,7 @@ impl EmbeddedDatabase {
         &self,
         plan: &LogicalPlan,
         original_sql: Option<&str>,
-    ) -> Result<Option<PartitionCreate>> {
+    ) -> Result<Option<PartitionCreate<'_>>> {
         let LogicalPlan::CreateTable {
             name,
             columns,
@@ -443,8 +505,12 @@ impl EmbeddedDatabase {
         }
         let mut new_columns = columns.clone();
         let mut new_constraints = constraints.clone();
+        let mut parent_lock = None;
         let partition_of = if let Some(spec) = &spec {
             let parent = self.partition_planner_name(&spec.parent);
+            // The bound is checked against the partitions the parent has while
+            // no other statement can add one.
+            parent_lock = Some(self.partition_lock(&[parent.as_str()], "CREATE TABLE … PARTITION OF")?);
             let Some(table) = catalog::partitioned_table(&self.storage, &parent)? else {
                 return Err(partition::wrong_object(format!(
                     "\"{}\" is not partitioned. A table that was given partitions by an older release has no \
@@ -638,13 +704,26 @@ impl EmbeddedDatabase {
             },
             key: key_record,
             partition_of,
+            _parent_lock: parent_lock,
         }))
+    }
+
+    /// The catalog locks of `tables`, for a statement that changes the
+    /// partitions of one of them: taken before it reads the partitions it
+    /// checks against, held until the value drops.
+    fn partition_lock(&self, tables: &[&str], statement: &str) -> Result<ParentLock<'_>> {
+        let scope = self.storage.table_locks().statement_scope();
+        let guard = self.storage.main_catalog_write(tables, statement)?;
+        Ok(ParentLock {
+            _guard: guard,
+            _scope: scope,
+        })
     }
 
     /// Stage the partition records of a `CREATE TABLE` into its DDL batch.
     pub(crate) fn partition_stage_create(
         &self,
-        create: &PartitionCreate,
+        create: &PartitionCreate<'_>,
         name: &str,
         ddl: &mut storage::DdlBatch<'_>,
     ) -> Result<()> {
@@ -670,6 +749,9 @@ impl EmbeddedDatabase {
         if self.storage.is_branch_active() {
             return Err(partition::unsupported("ATTACH PARTITION on a branch"));
         }
+        // Both tables are locked before the partitions and rows are checked, so
+        // no other statement adds a partition or a row in between.
+        let _lock = self.partition_lock(&[parent, child], "ALTER TABLE … ATTACH PARTITION")?;
         let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
             return Err(partition::wrong_object(format!(
                 "\"{}\" is not partitioned. Declare its partition key first: ALTER TABLE {} PARTITION BY …",
@@ -843,6 +925,13 @@ impl EmbeddedDatabase {
             return Err(partition::unsupported("DETACH PARTITION on a branch"));
         }
         let mut ddl = storage::DdlBatch::new(&self.storage);
+        // The parent's list of partitions is read and written back under its lock.
+        let scope = self.storage.table_locks().statement_scope();
+        ddl.hold_until_published(scope);
+        let guard = self
+            .storage
+            .main_catalog_write(&[parent, child], "ALTER TABLE … DETACH PARTITION")?;
+        ddl.hold_until_published(guard);
         if !catalog::stage_detach(parent, child, &mut ddl)? {
             return Err(Error::query_execution(format!(
                 "relation \"{}\" is not a partition of relation \"{}\"",
@@ -1059,6 +1148,162 @@ impl EmbeddedDatabase {
     // DML through a partitioned table
     // -----------------------------------------------------------------
 
+    /// Does `expr` read a table of the hierarchy whose top is `root`?
+    fn partition_expr_reads(&self, expr: &LogicalExpr, root: &str) -> bool {
+        let Ok(value) = serde_json::to_value(expr) else {
+            return true;
+        };
+        let mut names = Vec::new();
+        table_names_in(&value, &mut names);
+        names.iter().any(|name| self.partition_root(name) == root)
+    }
+
+    /// The statement on a partitioned table runs once per partition, in one
+    /// transaction, so a subquery left in it would be answered again for
+    /// each partition, after the earlier partitions were written. Each
+    /// subquery is answered here once instead, before anything is written,
+    /// and stands in the statement as its value. `None`: `expr` stays as it
+    /// is (no subquery, or a correlated one that reads no table of this
+    /// hierarchy). A correlated subquery that reads one is refused (0A000):
+    /// it cannot be answered once and would see the statement's own writes.
+    fn partition_freeze_expr(
+        &self,
+        table: &PartitionedTable,
+        schema: &Schema,
+        expr: &LogicalExpr,
+        params: &[Value],
+        txn: Option<&storage::Transaction>,
+    ) -> Result<Option<LogicalExpr>> {
+        if !has_subquery(expr) {
+            return Ok(None);
+        }
+        let root = self.partition_root(&table.name);
+        let refused = || {
+            partition::unsupported(format!(
+                "a subquery that reads partitioned table \"{}\" and refers to the row being changed, in a statement \
+                 that changes that table",
+                display_name(&root)
+            ))
+        };
+        let correlated = Self::dml_predicate_is_correlated(expr, schema, &table.name)
+            || Self::dml_predicate_is_correlated(expr, schema, display_name(&table.name));
+        if correlated {
+            if self.partition_expr_reads(expr, &root) {
+                return Err(refused());
+            }
+            return Ok(None);
+        }
+        let filtered = if self.has_effective_tenant_context() {
+            Some(self.apply_rls_to_expr(expr.clone())?)
+        } else {
+            None
+        };
+        let probe = Tuple::new(vec![Value::Null; schema.columns.len()]);
+        let frozen = self.materialize_scalar_subqueries_for_row(
+            filtered.as_ref().unwrap_or(expr),
+            &probe,
+            schema,
+            &table.name,
+            params,
+            txn,
+        )?;
+        if has_subquery(&frozen) && self.partition_expr_reads(&frozen, &root) {
+            return Err(refused());
+        }
+        Ok(Some(frozen))
+    }
+
+    /// `plan` (an UPDATE or DELETE on `table`) with its subqueries answered
+    /// once ([`Self::partition_freeze_expr`]); `None` when nothing changes.
+    fn partition_freeze_plan(
+        &self,
+        table: &PartitionedTable,
+        plan: &LogicalPlan,
+        params: &[Value],
+        txn: Option<&storage::Transaction>,
+    ) -> Result<Option<LogicalPlan>> {
+        let (assignments, selection, returning) = match plan {
+            LogicalPlan::Update {
+                assignments,
+                selection,
+                returning,
+                ..
+            } => (assignments.as_slice(), selection, returning),
+            LogicalPlan::Delete {
+                selection, returning, ..
+            } => (&[][..], selection, returning),
+            _ => return Ok(None),
+        };
+        let returned = returning.iter().flatten().filter_map(|item| match item {
+            ReturningItem::Expression { expr, .. } => Some(expr),
+            _ => None,
+        });
+        let mut all = assignments.iter().map(|(_, expr)| expr).chain(selection).chain(returned);
+        if !all.any(has_subquery) {
+            return Ok(None);
+        }
+        let schema = self.storage.catalog().get_table_schema(&table.name)?;
+        let freeze = |expr: &LogicalExpr| -> Result<LogicalExpr> {
+            Ok(self
+                .partition_freeze_expr(table, &schema, expr, params, txn)?
+                .unwrap_or_else(|| expr.clone()))
+        };
+        let selection = selection.as_ref().map(&freeze).transpose()?;
+        let returning = returning
+            .as_ref()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| match item {
+                        ReturningItem::Expression { expr, alias } => Ok(ReturningItem::Expression {
+                            expr: freeze(expr)?,
+                            alias: alias.clone(),
+                        }),
+                        other => Ok(other.clone()),
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(Some(match plan {
+            LogicalPlan::Update { table_name, .. } => LogicalPlan::Update {
+                table_name: table_name.clone(),
+                assignments: assignments
+                    .iter()
+                    .map(|(column, expr)| Ok((column.clone(), freeze(expr)?)))
+                    .collect::<Result<Vec<_>>>()?,
+                selection,
+                returning,
+            },
+            LogicalPlan::Delete { table_name, .. } => LogicalPlan::Delete {
+                table_name: table_name.clone(),
+                selection,
+                returning,
+            },
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The rows of an INSERT through `table`, with every subquery in them
+    /// answered once, before the first partition is written.
+    fn partition_freeze_rows(
+        &self,
+        table: &PartitionedTable,
+        rows: &mut [Vec<LogicalExpr>],
+        params: &[Value],
+        txn: Option<&storage::Transaction>,
+    ) -> Result<()> {
+        let empty = Schema { columns: vec![] };
+        for cell in rows.iter_mut().flatten() {
+            if !has_subquery(cell) {
+                continue;
+            }
+            if let Some(frozen) = self.partition_freeze_expr(table, &empty, cell, params, txn)? {
+                *cell = frozen;
+            }
+        }
+        Ok(())
+    }
+
     fn partition_run(
         &self,
         plan: &LogicalPlan,
@@ -1089,6 +1334,7 @@ impl EmbeddedDatabase {
 
     /// The text family's entry: a statement on a partitioned table runs
     /// through [`Self::partition_dml`] on the statement's transaction.
+    #[inline(never)]
     pub(crate) fn partition_text_statement(
         &self,
         plan: &LogicalPlan,
@@ -1124,6 +1370,7 @@ impl EmbeddedDatabase {
 
     /// A statement whose target is a partitioned table, run as statements on
     /// its partitions. `None`: not such a statement, the caller runs it.
+    #[inline(never)]
     pub(crate) fn partition_dml(
         &self,
         plan: &LogicalPlan,
@@ -1200,17 +1447,9 @@ impl EmbeddedDatabase {
                         self.partition_insert(&table, columns.as_deref(), &values, returning, on_conflict, params, txn)
                             .map(Some)
                     }
-                    LogicalPlan::Update {
-                        assignments,
-                        selection,
-                        returning,
-                        ..
-                    } => self
-                        .partition_update(&table, plan, assignments, selection, returning, params, txn)
-                        .map(Some),
-                    LogicalPlan::Delete { selection, .. } => self
-                        .partition_each_source(&table, plan, selection.as_ref(), params, txn)
-                        .map(Some),
+                    LogicalPlan::Update { .. } | LogicalPlan::Delete { .. } => {
+                        self.partition_update_or_delete(&table, plan, params, txn).map(Some)
+                    }
                     _ => self.partition_each_source(&table, plan, None, params, txn).map(Some),
                 }
             }
@@ -1302,6 +1541,31 @@ impl EmbeddedDatabase {
         let on_partition = requalify(on_partition, &table.name, source);
         let on_partition = requalify(on_partition, display_name(&table.name), source);
         self.partition_run(&on_partition, params, txn)
+    }
+
+    /// UPDATE or DELETE through `table`: its subqueries answered once, then
+    /// the statement on the partitions.
+    fn partition_update_or_delete(
+        &self,
+        table: &PartitionedTable,
+        plan: &LogicalPlan,
+        params: &[Value],
+        txn: Option<&storage::Transaction>,
+    ) -> Result<(u64, Vec<Tuple>)> {
+        let frozen = self.partition_freeze_plan(table, plan, params, txn)?;
+        let plan = frozen.as_ref().unwrap_or(plan);
+        match plan {
+            LogicalPlan::Update {
+                assignments,
+                selection,
+                returning,
+                ..
+            } => self.partition_update(table, plan, assignments, selection, returning, params, txn),
+            LogicalPlan::Delete { selection, .. } => {
+                self.partition_each_source(table, plan, selection.as_ref(), params, txn)
+            }
+            _ => Err(Error::internal("partition_update_or_delete: not an UPDATE or DELETE")),
+        }
     }
 
     /// UPDATE without a key change, DELETE, TRUNCATE: the same statement on
@@ -1452,6 +1716,7 @@ impl EmbeddedDatabase {
             }
         };
         let mut rows: Vec<Vec<LogicalExpr>> = values.to_vec();
+        self.partition_freeze_rows(table, &mut rows, params, txn)?;
         if rows.iter().any(|row| row.len() != column_list.len()) {
             return Err(Error::query_execution(format!(
                 "INSERT has {} target columns but a row with a different number of expressions",

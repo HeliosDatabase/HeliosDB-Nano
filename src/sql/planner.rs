@@ -4541,11 +4541,21 @@ impl<'a> Planner<'a> {
 
                 // A partitioned table is read through its partitions (`ONLY`: not).
                 if let Some(catalog) = self.catalog.filter(|_| !super::partition::is_only_hint(with_hints)) {
-                    if let Some(append) = super::partition_plan::parent_scan(catalog.storage(), &table_name, &as_of)? {
-                        let known_as = table_alias
+                    let known_as = || {
+                        table_alias
+                            .clone()
                             .or_else(|| name.0.last().map(Self::normalize_ident))
-                            .unwrap_or_else(|| table_name.clone());
-                        return Self::stamp_derived_plan(append, &known_as, &[]);
+                            .unwrap_or_else(|| table_name.clone())
+                    };
+                    let stamp = Self::stamp_derived_plan;
+                    if let Some(plan) = super::partition_plan::parent_scan_known_as(
+                        catalog.storage(),
+                        &table_name,
+                        &as_of,
+                        known_as,
+                        stamp,
+                    )? {
+                        return Ok(*plan);
                     }
                 }
 

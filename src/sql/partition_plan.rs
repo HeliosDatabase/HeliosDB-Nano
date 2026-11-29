@@ -43,6 +43,15 @@ pub fn reset_last_pruning() {
 /// table's catalog key follows it.
 const PARTITIONS_OF: &str = "__heliosdb_partitions_of:";
 
+/// The table whose row-level security policies govern a scan of `table`
+/// with `alias`: the partitioned table read, for a scan of one of its
+/// partitions made by a read through it (PostgreSQL applies only the policies
+/// of the table named in the statement); else `table` itself, also for a
+/// partition read by name.
+pub(crate) fn policy_table_of_scan<'a>(table: &'a str, alias: Option<&'a str>) -> &'a str {
+    alias.and_then(|a| a.strip_prefix(PARTITIONS_OF)).unwrap_or(table)
+}
+
 /// `UNION ALL` of `plans` in order, as a balanced tree: a table with a
 /// thousand partitions is ten levels deep, not a thousand.
 fn append(mut plans: Vec<LogicalPlan>) -> Option<LogicalPlan> {
@@ -105,6 +114,23 @@ pub(crate) fn parent_scan(
         });
     }
     Ok(append(scans))
+}
+
+/// [`parent_scan`] for a FROM clause, known by the name `known_as` gives
+/// (`stamp` puts it on the plan). Boxed and out of line: the frames of the
+/// planner's recursion over FROM keep a pointer, not a plan.
+#[inline(never)]
+pub(crate) fn parent_scan_known_as(
+    storage: &StorageEngine,
+    table_name: &str,
+    as_of: &Option<AsOfClause>,
+    known_as: impl FnOnce() -> String,
+    stamp: fn(LogicalPlan, &str, &[String]) -> Result<LogicalPlan>,
+) -> Result<Option<Box<LogicalPlan>>> {
+    match parent_scan(storage, table_name, as_of)? {
+        Some(append) => Ok(Some(Box::new(stamp(append, &known_as(), &[])?))),
+        None => Ok(None),
+    }
 }
 
 /// `TRUNCATE ONLY t`: refused for a partitioned table, whose rows are all in
@@ -646,9 +672,18 @@ pub(crate) fn current_partition_scan(
 /// with `params` bound. `None` when the plan stays as it is (always, for a
 /// plan that scans no partitioned table). An error while reading the
 /// partition catalog leaves the plan as it is.
-pub(crate) fn prune_plan(plan: &LogicalPlan, storage: &StorageEngine, params: &[Value]) -> Option<LogicalPlan> {
+///
+/// Boxed and out of line: the executor's frames that recursion passes through
+/// keep a pointer, not a plan.
+#[inline(never)]
+pub(crate) fn prune_plan(
+    plan: &LogicalPlan,
+    storage: Option<&StorageEngine>,
+    params: &[Value],
+) -> Option<Box<LogicalPlan>> {
+    let storage = storage?;
     if !has_partition_scan(plan) {
         return None;
     }
-    rewrite(plan, &Above::default(), storage, params).ok().flatten()
+    rewrite(plan, &Above::default(), storage, params).ok().flatten().map(Box::new)
 }

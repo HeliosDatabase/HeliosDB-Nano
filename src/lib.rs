@@ -34669,11 +34669,12 @@ impl EmbeddedDatabase {
     fn rls_read_predicate(
         &self,
         table_name: &str,
+        alias: Option<&str>,
         schema: &std::sync::Arc<Schema>,
     ) -> Result<Option<sql::LogicalExpr>> {
-        // A partition is read under the policies of its partitioned table.
-        let policy_table = self.partition_policy_table(table_name);
-        let table_name = policy_table.as_str();
+        // A partition read through its partitioned table is under that table's
+        // policies; read by name, under its own.
+        let table_name = sql::partition_plan::policy_table_of_scan(table_name, alias);
         if !self.tenant_manager.should_apply_rls(table_name, "SELECT") {
             return Ok(None);
         }
@@ -34748,7 +34749,7 @@ impl EmbeddedDatabase {
                 // column outside the projection resolves. `Scan::schema()` and
                 // `FilteredScan::schema()` are the same function, so nothing
                 // above the leaf sees a different arity or column set.
-                if let Some(rls_predicate) = self.rls_read_predicate(&table_name, &schema)? {
+                if let Some(rls_predicate) = self.rls_read_predicate(&table_name, alias.as_deref(), &schema)? {
                     return Ok(sql::LogicalPlan::FilteredScan {
                         table_name,
                         alias,
@@ -34851,7 +34852,7 @@ impl EmbeddedDatabase {
                 // Same rule, same parse (see `rls_read_predicate`): the policy
                 // becomes part of this scan's own predicate. AND-merged with
                 // any predicate already pushed here by the optimizer.
-                if let Some(rls_predicate) = self.rls_read_predicate(&table_name, &schema)? {
+                if let Some(rls_predicate) = self.rls_read_predicate(&table_name, alias.as_deref(), &schema)? {
                     // Combine existing predicate with RLS predicate using AND
                     let combined_predicate = if let Some(existing) = predicate {
                         Some(sql::LogicalExpr::BinaryExpr {

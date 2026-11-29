@@ -138,8 +138,9 @@ fn a_policy_on_the_partitioned_table_filters_reads_and_refuses_writes_through_it
     // reads through the table see the policy's rows of every partition
     assert_eq!(ints(&db, "SELECT id FROM m ORDER BY id"), vec![1, 11]);
     assert_eq!(ints(&db, "SELECT id FROM m WHERE id >= 10"), vec![11]);
-    // a partition read by name is under the same policy, never wider
-    assert_eq!(ints(&db, "SELECT id FROM m_1 ORDER BY id"), vec![1]);
+    // a partition read by name is under its own policies (it has none), as in
+    // PostgreSQL; the policies of `m` govern reads that name `m`
+    assert_eq!(ints(&db, "SELECT id FROM m_1 ORDER BY id"), vec![1, 2]);
     // a write through the table is refused, not run without the policy
     for sql in [
         "INSERT INTO m VALUES (3, 2)",

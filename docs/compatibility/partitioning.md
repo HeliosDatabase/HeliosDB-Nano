@@ -99,8 +99,13 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   ONLY` of a partitioned table is refused (42809), as in PostgreSQL. `UPDATE
   ONLY`, `DELETE FROM ONLY`, `ONLY (t)` and `ONLY t *` are not supported and
   fail with an error.
-- **Row-level security** policies of a partitioned table are applied to reads
-  of it *and* to reads of its partitions by name.
+- **Row-level security** is checked on the table the statement names, as in
+  PostgreSQL. A read through a partitioned table is filtered by the policies
+  of that table, in every partition it reads; the partitions' own policies do
+  not apply to it. A read of a partition by name is filtered by the
+  partition's own policies only: a policy declared on the partitioned table
+  does not cover it, so declare the policy on each partition too when the
+  partitions are read by name.
 - **Column changes and indexes** on a partitioned table are applied partition
   by partition and then to the table; they are not one atomic write across all
   of them. A statement that fails part-way (a unique index that one

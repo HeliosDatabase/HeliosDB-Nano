@@ -89,7 +89,7 @@ fn same_effect(db: &EmbeddedDatabase, template: &str) {
 
 // --- statements on the parent that read the parent in a subquery ----------
 
-// REVIEW: fails, see report. The statement runs once per partition, and the
+// REVIEW: failed before the fix, see report. The statement runs once per partition, and the
 // later runs see what the earlier ones deleted: the subquery picks two other
 // rows for the second partition.
 #[test]
@@ -101,14 +101,14 @@ fn delete_whose_subquery_reads_the_same_table_sees_one_snapshot() {
     );
 }
 
-// REVIEW: fails, see report (same cause as above).
+// REVIEW: failed before the fix, see report (same cause as above).
 #[test]
 fn delete_with_an_aggregate_subquery_on_the_same_table_sees_one_snapshot() {
     let db = pair();
     same_effect(&db, "DELETE FROM {t} WHERE (SELECT count(*) FROM {t}) = 4");
 }
 
-// REVIEW: fails, see report (same cause as above).
+// REVIEW: failed before the fix, see report (same cause as above).
 #[test]
 fn update_whose_subquery_reads_the_same_table_sees_one_snapshot() {
     let db = pair();
@@ -118,7 +118,7 @@ fn update_whose_subquery_reads_the_same_table_sees_one_snapshot() {
     );
 }
 
-// REVIEW: fails, see report (same cause; the key-changing UPDATE deletes from
+// REVIEW: failed before the fix, see report (same cause; the key-changing UPDATE deletes from
 // each partition in turn before it inserts).
 #[test]
 fn key_changing_update_whose_subquery_reads_the_same_table_sees_one_snapshot() {
@@ -129,7 +129,7 @@ fn key_changing_update_whose_subquery_reads_the_same_table_sees_one_snapshot() {
     );
 }
 
-// REVIEW: fails, see report. The column qualifier `{t}` inside the subquery
+// REVIEW: failed before the fix, see report. The column qualifier `{t}` inside the subquery
 // is rewritten to the partition's name: here the statement fails with
 // "Column 'q_1.id' not found in aggregate input schema".
 #[test]
@@ -141,7 +141,7 @@ fn a_subquery_that_qualifies_columns_with_the_table_name_keeps_its_meaning() {
     );
 }
 
-// REVIEW: fails, see report. Same rewrite, silent form: the uncorrelated
+// REVIEW: failed before the fix, see report. Same rewrite, silent form: the uncorrelated
 // `EXISTS (… WHERE q.id = 1)` becomes a reference to the outer row, so only
 // the row with id 1 is updated instead of all four.
 #[test]
@@ -316,7 +316,7 @@ fn pruning_on_numeric_text_and_timestamp_keys_agrees_with_the_unpruned_answer() 
 
 // --- row-level security on a partition read by name ------------------------
 
-// REVIEW: fails, see report. A read of a partition by name is filtered by
+// REVIEW: failed before the fix, see report. A read of a partition by name is filtered by
 // the policies of its partitioned table instead of its own; a policy declared
 // on the partition is ignored.
 #[test]
@@ -356,7 +356,7 @@ fn a_policy_declared_on_a_partition_applies_to_a_read_of_that_partition() {
 
 // --- concurrent partition DDL ----------------------------------------------
 
-// REVIEW: fails, see report. Each CREATE … PARTITION OF reads the parent's
+// REVIEW: failed before the fix, see report. Each CREATE … PARTITION OF reads the parent's
 // partition list and writes it back without a lock on the parent: concurrent
 // creations lose each other's entries.
 #[test]
@@ -396,7 +396,7 @@ fn partitions_created_concurrently_are_all_kept() {
     assert_eq!(ints(&db, "SELECT count(*) FROM c"), vec![32]);
 }
 
-// REVIEW: fails, see report. Concurrent CREATE … PARTITION OF with
+// REVIEW: failed before the fix, see report. Concurrent CREATE … PARTITION OF with
 // overlapping bounds must not all succeed (seen: 4 of 4 created).
 #[test]
 fn overlapping_partitions_created_concurrently_are_refused() {

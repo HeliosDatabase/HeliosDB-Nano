@@ -879,10 +879,8 @@ impl<'a> Executor<'a> {
         let _seq_ns = self.storage.map(crate::sql::sequences::EngineScope::enter);
         let build_start = Instant::now();
         // Partitions the predicates on the partition key exclude are not scanned.
-        let pruned = self
-            .storage
-            .and_then(|storage| crate::sql::partition_plan::prune_plan(plan, storage, &self.parameters));
-        let plan = pruned.as_ref().unwrap_or(plan);
+        let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
+        let plan = pruned.as_deref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let build_elapsed = build_start.elapsed();
@@ -934,10 +932,8 @@ impl<'a> Executor<'a> {
         // open last. `None` (a storage-less executor) leaves any outer scope in
         // place, which is what a nested storage-less evaluation wants.
         let _seq_ns = self.storage.map(crate::sql::sequences::EngineScope::enter);
-        let pruned = self
-            .storage
-            .and_then(|storage| crate::sql::partition_plan::prune_plan(plan, storage, &self.parameters));
-        let plan = pruned.as_ref().unwrap_or(plan);
+        let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
+        let plan = pruned.as_deref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let schema = operator.schema();
@@ -3795,11 +3791,8 @@ impl<'a> Executor<'a> {
             }
         }
         // The scan of a partitioned table, over the partitions it has now.
-        if let Some(storage) = self.storage {
-            if let Some(current) = crate::sql::partition_plan::current_partition_scan(plan, storage, &self.parameters)?
-            {
-                return self.plan_to_operator(&current);
-            }
+        if let Some(operator) = self.current_partition_operator(plan)? {
+            return Ok(operator);
         }
         let operator = self.plan_to_operator_inner(plan)?;
         match plan {
@@ -3808,6 +3801,20 @@ impl<'a> Executor<'a> {
                 ..
             } => Ok(Box::new(project::SourceAliasOperator::new(operator, alias))),
             _ => Ok(operator),
+        }
+    }
+
+    /// The operator of the scan of a partitioned table, over the partitions
+    /// it has now (`None` for any other plan). Out of line, so the frame of
+    /// the recursive [`Self::plan_to_operator`] keeps no plan of its own.
+    #[inline(never)]
+    fn current_partition_operator(&mut self, plan: &LogicalPlan) -> Result<Option<Box<dyn PhysicalOperator>>> {
+        let Some(storage) = self.storage else {
+            return Ok(None);
+        };
+        match crate::sql::partition_plan::current_partition_scan(plan, storage, &self.parameters)? {
+            Some(current) => self.plan_to_operator(&current).map(Some),
+            None => Ok(None),
         }
     }
 

@@ -2910,6 +2910,15 @@ impl<'a> Catalog<'a> {
             }
             records.push((owner, constraints));
         }
+        // A partition's drop writes its parent's list of partitions back: the
+        // parent is locked too, as a statement that adds a partition locks it.
+        for (name, _) in targets {
+            if let Some(bytes) = self.storage.get(&Self::partition_parent_key(name))? {
+                if let Ok(parent) = bincode::deserialize::<String>(&bytes) {
+                    tables.push(parent);
+                }
+            }
+        }
         tables.sort_unstable();
         tables.dedup();
         for table in &tables {
