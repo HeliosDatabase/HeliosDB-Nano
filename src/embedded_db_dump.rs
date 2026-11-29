@@ -899,7 +899,9 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
     fn drop_table_for_restore(&mut self, table: &str) -> Result<()> {
         use crate::storage::dump::sql_text;
         // `table` is a catalog key: one of another schema is `schema.table`.
-        self.execute(&format!("DROP TABLE {}", sql_text::quote_table_name(table)))?;
+        // IF EXISTS: a table that went with an earlier drop of this restore
+        // (dropping a table can take others with it) is dropped already.
+        self.execute(&format!("DROP TABLE IF EXISTS {}", sql_text::quote_table_name(table)))?;
         Ok(())
     }
 

@@ -210,6 +210,10 @@ fn walk(path: &Path, len: u64) -> Result<(u32, Vec<String>)> {
                 continue;
             }
             b"SCHM" if version >= 3 => w.skip_blob("schema objects section")?,
+            // The partitioned tables of a dump (one length-prefixed blob, as
+            // SCHM is): written by a build that has them, walked here so its
+            // files are not refused as damaged before the restore reads them.
+            b"PART" if version >= 3 => w.skip_blob("partitions section")?,
             b"TABL" => {
                 let name_len = w.read_u32("table section name")?;
                 if u64::from(name_len) > w.len - w.pos {
