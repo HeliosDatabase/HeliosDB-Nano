@@ -7807,12 +7807,13 @@ impl<'a> Planner<'a> {
         if operations.is_empty() {
             return Err(Error::query_execution("ALTER TABLE requires an operation"));
         }
+        // An engine-owned table is not altered by a user statement (42501),
+        // the row-level-security switches below included.
+        super::dict::reserved::refuse_engine_table_ddl(&table_name, "ALTER TABLE")?;
         // 5.0: ENABLE / DISABLE / FORCE / NO FORCE ROW LEVEL SECURITY.
         if let Some(plan) = crate::rls::command::plan_table_switches(&table_name, &operations)? {
             return Ok(plan);
         }
-        // An engine-owned table is not altered by a user statement (42501).
-        super::dict::reserved::refuse_engine_table_ddl(&table_name, "ALTER TABLE")?;
 
         // Single operation: return directly (no wrapper needed)
         if operations.len() == 1 {
