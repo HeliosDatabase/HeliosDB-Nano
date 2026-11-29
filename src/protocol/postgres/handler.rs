@@ -2805,11 +2805,9 @@ where
         }
     }
 
-    /// Handle exactly one statement. All pre-existing `handle_query`
-    /// logic lives here so the per-statement response sequence stays
-    /// unchanged from v3.12's behaviour.
-    // SAFETY: results[0] is guarded by !results.is_empty() check.
-    #[allow(clippy::indexing_slicing)]
+    /// Handle exactly one statement, with its audit record when the audit
+    /// log is installed (`crate::audit::sink`). The statement itself is run
+    /// by [`Self::handle_single_query_unaudited`].
     pub(super) async fn handle_single_query(&mut self, query: &str) -> Result<()> {
         let statement = pg_skip_leading_comments(query);
         let class = crate::audit::sink::active().and_then(|_| crate::audit::sink::classify(statement));
@@ -2889,6 +2887,11 @@ where
         }
     }
 
+    /// Handle exactly one statement. All pre-existing `handle_query`
+    /// logic lives here so the per-statement response sequence stays
+    /// unchanged from v3.12's behaviour.
+    // SAFETY: results[0] is guarded by !results.is_empty() check.
+    #[allow(clippy::indexing_slicing)]
     async fn handle_single_query_unaudited(&mut self, query: &str) -> Result<()> {
         tracing::debug!("Simple query: {}", query);
         // v01.1: every classification below reads the first word, so a leading
