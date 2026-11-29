@@ -384,6 +384,17 @@ fn unmeasured_values_are_null_not_zero() {
     assert_eq!(r, vec![vec!["0"]]);
 }
 
+#[test]
+fn limit_and_offset_over_dictionary_views_and_hdb_schema() {
+    let db = db();
+    let (all_rows, _) = both(&db, "SELECT name FROM hdb_dictionary ORDER BY name");
+    assert!(all_rows.len() >= 3);
+    let (limited, _) = both(&db, "SELECT name FROM hdb_dictionary LIMIT 2 OFFSET 1");
+    assert_eq!(limited.len(), 2);
+    let (hdb_limited, _) = both(&db, "SELECT * FROM hdb.features LIMIT 1");
+    assert_eq!(hdb_limited.len(), 1);
+}
+
 /// The reference page is generated from the registry. Run with
 /// `UPDATE_DICTIONARY_DOC=1` to rewrite it.
 #[test]

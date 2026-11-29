@@ -4122,7 +4122,10 @@ impl<'a> Executor<'a> {
                         // view's: its own, its deletions and what it inherits, so
                         // `SELECT … LIMIT n` there takes the generic path below. It
                         // used to answer with main's rows.
-                        if self.get_cte(table_name).is_none() && !storage.is_branch_active() {
+                        if self.get_cte(table_name).is_none()
+                            && !storage.is_branch_active()
+                            && !Self::is_registry_backed_system_view(table_name)
+                        {
                             // Storage-level OFFSET pushdown: skip the first
                             // `offset` rows without deserialising them, then
                             // fetch the next `limit` fully. Cheaper than the

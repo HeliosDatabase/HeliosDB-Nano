@@ -1,0 +1,202 @@
+# The `hdb_*` dictionary
+
+Generated from the registry by `tests/dict_views.rs`; do not edit by hand.
+Conventions: `snake_case` names; the same thing has the same column name in every view (`schema_name`, `table_name`, `column_name`, `index_name`, `role_name`, `branch_name`, `database_name`, `created_at`, `owner`); booleans start with `is_` or `has_`; sizes are bytes in `*_bytes`; an unmeasured value is NULL, never 0. `hdb.x` is another spelling of `hdb_x`.
+
+## `hdb_archive_gaps`
+
+One row per interval the archive lacks
+
+Columns: `history`, `epoch`, `from_sequence`, `to_sequence`, `reason`
+
+## `hdb_archive_segments`
+
+One row per archived WAL segment
+
+Columns: `history`, `epoch`, `first_sequence`, `last_sequence`, `batches`, `bytes`, `first_observed_at`, `last_observed_at`, `sealed_at`, `state`, `path`, `sha256`
+
+## `hdb_branches`
+
+One row per branch, with its parent, state and statistics
+
+Columns: `branch_name`, `branch_id`, `parent_branch`, `created_at`, `state`, `expires_at`, `label`, `fork_point_lsn`, `size_bytes`, `modified_keys`, `commit_count`, `last_modified_at`
+
+## `hdb_code_languages`
+
+Lists every tree-sitter grammar the indexer can parse
+
+Columns: `name`, `source`
+
+## `hdb_columns`
+
+One row per column of every table, including internal tables
+
+Columns: `table_catalog`, `schema_name`, `table_name`, `column_name`, `ordinal_position`, `column_default`, `is_nullable`, `data_type`, `udt_name`, `is_generated`, `generation_expression`, `is_identity`, `identity_generation`, `identity_start`, `identity_increment`, `identity_maximum`, `identity_minimum`, `identity_cycle`
+
+## `hdb_constraints`
+
+One row per constraint
+
+Columns: `database_name`, `schema_name`, `constraint_name`, `table_name`, `constraint_type`
+
+## `hdb_databases`
+
+One row per database
+
+Columns: `oid`, `database_name`, `encoding`, `collation`, `ctype`, `is_template`, `allows_connections`, `connection_limit`
+
+## `hdb_dictionary`
+
+Every system view and alias: its kind, the canonical view an alias reads, and its naming family
+
+Columns: `name`, `kind`, `canonical`, `family`, `description`
+
+## `hdb_features`
+
+The Cargo features compiled into this binary, and what each provides
+
+Columns: `name`, `compiled`, `source`
+
+## `hdb_foreign_keys`
+
+One row per foreign key: the constraint it is, the one it references, and its rules
+
+Columns: `database_name`, `schema_name`, `constraint_name`, `referenced_schema_name`, `referenced_constraint_name`, `match_option`, `update_rule`, `delete_rule`
+
+## `hdb_index_columns`
+
+One row per key part of an index: a column, or an expression
+
+Columns: `index_oid`, `schema_name`, `table_name`, `index_name`, `ordinal_position`, `column_name`, `expression`
+
+## `hdb_indexes`
+
+One row per index, ordinary and vector, with its definition
+
+Columns: `oid`, `schema_name`, `table_name`, `index_name`, `method`, `is_unique`, `is_primary`, `key_count`, `definition`
+
+## `hdb_locks`
+
+One row per held or awaited lock
+
+Columns: `lock_kind`, `class_id`, `object_id`, `sub_id`, `session_id`, `session_locks`, `transaction_locks`, `lock_mode`
+
+## `hdb_materialized_views`
+
+One row per materialized view, with staleness and last refresh
+
+Columns: `schema_name`, `view_name`, `owner`, `is_populated`, `definition`, `status`, `last_refreshed_at`, `pending_changes`, `staleness_seconds`
+
+## `hdb_policies`
+
+One row per row-level-security policy
+
+Columns: `schema_name`, `table_name`, `policy_name`, `is_permissive`, `roles`, `command`, `using_expression`, `check_expression`
+
+## `hdb_privileges`
+
+One row per privilege granted on a table
+
+Columns: `grantor`, `grantee`, `database_name`, `schema_name`, `table_name`, `privilege_type`, `is_grantable`
+
+## `hdb_recovery_window`
+
+The window the archive can recover
+
+Columns: `enabled`, `archive_dir`, `configured_window_secs`, `effective_window_secs`, `oldest_retained_at`, `newest_sealed_at`, `segments`, `bytes_retained`, `max_bytes`, `disk_reserve_bytes`, `free_bytes`, `pruned_inside_window_total`, `shortened`, `state`
+
+## `hdb_replication_nodes`
+
+One row per node known to this node's replication
+
+Columns: `node_id`, `address`, `state`, `sync_mode`, `current_lsn`, `flush_lsn`, `apply_lsn`, `lag_bytes`, `lag_ms`, `connected_at`, `last_heartbeat`
+
+## `hdb_replication_status`
+
+This node's replication state
+
+Columns: `node_id`, `role`, `sync_mode`, `is_read_only`, `current_lsn`, `standby_count`, `primary_host`, `listen_addr`, `replication_port`, `started_at`
+
+## `hdb_roles`
+
+One row per role
+
+Columns: `oid`, `role_name`, `is_superuser`, `has_inherit`, `has_create_role`, `has_create_database`, `has_login`, `has_replication`, `has_bypass_row_level_security`, `connection_limit`, `valid_until`
+
+## `hdb_routine_parameters`
+
+One row per parameter of a user function or procedure
+
+Columns: `routine_oid`, `schema_name`, `routine_name`, `routine_kind`, `ordinal_position`, `parameter_name`, `parameter_mode`, `data_type`, `has_default`
+
+## `hdb_routines`
+
+One row per user function or procedure
+
+Columns: `oid`, `schema_name`, `routine_name`, `routine_kind`, `owner`, `language`, `return_type`, `argument_types`, `argument_count`, `volatility`, `source`, `created_at`
+
+## `hdb_schemas`
+
+One row per schema
+
+Columns: `oid`, `database_name`, `schema_name`, `owner`
+
+## `hdb_sequences`
+
+One row per sequence
+
+Columns: `schema_name`, `sequence_name`, `owner`, `data_type`, `start_value`, `min_value`, `max_value`, `increment_by`, `is_cycle`, `cache_size`, `last_value`
+
+## `hdb_sessions`
+
+One row per live session
+
+Columns: `pid`, `database_name`, `role_name`, `application_name`, `client_address`, `client_port`, `listener`, `authentication_method`, `state`, `current_statement`, `started_at`, `state_changed_at`
+
+## `hdb_settings`
+
+One row per run-time parameter
+
+Columns: `name`, `value`, `unit`, `category`, `description`, `context`, `value_type`, `source`, `min_value`, `max_value`, `allowed_values`, `default_value`, `reset_value`, `source_file`, `is_pending_restart`
+
+## `hdb_storage_stats`
+
+Engine-level counters: one row per component and metric
+
+Columns: `component`, `metric`, `value`
+
+## `hdb_tables`
+
+One row per table, including the engine's internal tables
+
+Columns: `oid`, `schema_name`, `table_name`, `kind`, `is_internal`, `owner`, `column_count`
+
+## `hdb_tenants`
+
+One row per tenant
+
+Columns: `tenant_id`, `tenant_name`, `plan_id`, `isolation_mode`, `has_row_level_security`, `created_at`
+
+## `hdb_triggers`
+
+One row per trigger
+
+Columns: `schema_name`, `trigger_name`, `table_name`, `timing`, `events`, `for_each`, `is_enabled`, `created_at`
+
+## `hdb_types`
+
+One row per type: built-in, domain, enum
+
+Columns: `oid`, `type_name`, `type_kind`, `category`, `length_bytes`, `element_oid`, `base_type_oid`
+
+## `hdb_vector_indexes`
+
+One row per vector index, with its statistics
+
+Columns: `index_name`, `vector_count`, `dimensions`, `quantization`, `memory_bytes`, `recall_at_10`
+
+## `hdb_views`
+
+One row per view, with its definition
+
+Columns: `schema_name`, `view_name`, `owner`, `definition`
