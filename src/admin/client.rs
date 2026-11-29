@@ -199,9 +199,13 @@ impl AdminClientError {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdminRows {
     pub columns: Vec<String>,
+    /// The type OID of each column, in the order of `columns`.
+    pub types: Vec<u32>,
     pub rows: Vec<Vec<Option<String>>>,
     /// The command tag (`SELECT 1`), when the statement completed.
     pub tag: Option<String>,
+    /// The messages of the notices the server sent while the statement ran.
+    pub notices: Vec<String>,
 }
 
 impl AdminRows {
@@ -289,10 +293,29 @@ mod wire {
         }
     }
 
+    /// The message of a NoticeResponse (its `M` field).
+    fn notice_message(mut body: &[u8]) -> Option<String> {
+        while let Some((&field, rest)) = body.split_first() {
+            if field == 0 {
+                break;
+            }
+            body = rest;
+            let value = take_cstring(&mut body)?;
+            if field == b'M' {
+                return Some(value);
+            }
+        }
+        None
+    }
+
     /// A blocking session on a server's admin socket.
     pub struct AdminClient {
         stream: UnixStream,
         parameters: HashMap<String, String>,
+        /// BackendKeyData: the process id and secret a CancelRequest names.
+        backend_key: Option<(i32, i32)>,
+        /// The transaction status of the last ReadyForQuery (`I`, `T`, `E`).
+        transaction_status: u8,
     }
 
     impl AdminClient {
@@ -309,6 +332,8 @@ mod wire {
             let mut client = Self {
                 stream,
                 parameters: HashMap::new(),
+                backend_key: None,
+                transaction_status: b'I',
             };
             let mut body = Vec::new();
             body.extend_from_slice(&196_608_i32.to_be_bytes()); // protocol 3.0
@@ -341,9 +366,17 @@ mod wire {
                             client.parameters.insert(name, value);
                         }
                     }
+                    b'K' => {
+                        if let (Some(pid), Some(secret)) = (take_i32(&mut body), take_i32(&mut body)) {
+                            client.backend_key = Some((pid, secret));
+                        }
+                    }
                     b'E' => return Err(server_error(body)),
-                    b'Z' => return Ok(client),
-                    // BackendKeyData, NoticeResponse, anything informational.
+                    b'Z' => {
+                        client.transaction_status = body.first().copied().unwrap_or(b'I');
+                        return Ok(client);
+                    }
+                    // NoticeResponse, anything informational.
                     _ => {}
                 }
             }
@@ -353,6 +386,24 @@ mod wire {
         /// `in_hot_standby`, …).
         pub fn parameter(&self, name: &str) -> Option<&str> {
             self.parameters.get(name).map(String::as_str)
+        }
+
+        /// The process id and secret key the server sent at startup, which a
+        /// CancelRequest for this session names ([`super::cancel_request`]).
+        pub fn backend_key(&self) -> Option<(i32, i32)> {
+            self.backend_key
+        }
+
+        /// The transaction status of the last ReadyForQuery: `I` idle, `T` in
+        /// a transaction block, `E` in a failed one.
+        pub fn transaction_status(&self) -> u8 {
+            self.transaction_status
+        }
+
+        /// Bound every later read by `timeout` (`None`: wait as long as the
+        /// statement runs, what an interactive shell wants).
+        pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), AdminClientError> {
+            self.stream.set_read_timeout(timeout).map_err(io)
         }
 
         /// Run one statement (the simple query protocol) and collect its rows.
@@ -373,10 +424,13 @@ mod wire {
                         let count = take_i16(&mut body).ok_or_else(|| malformed("row description"))?;
                         for _ in 0..count {
                             let name = take_cstring(&mut body).ok_or_else(|| malformed("row description"))?;
-                            // table oid, column number, type oid, type size,
-                            // type modifier, format code.
-                            take_bytes(&mut body, 18).ok_or_else(|| malformed("row description"))?;
+                            // table oid, column number, then the type oid; then
+                            // type size, type modifier, format code.
+                            take_bytes(&mut body, 6).ok_or_else(|| malformed("row description"))?;
+                            let type_oid = take_i32(&mut body).ok_or_else(|| malformed("row description"))?;
+                            take_bytes(&mut body, 8).ok_or_else(|| malformed("row description"))?;
                             rows.columns.push(name);
+                            rows.types.push(u32::from_ne_bytes(type_oid.to_ne_bytes()));
                         }
                     }
                     b'D' => {
@@ -398,7 +452,11 @@ mod wire {
                     }
                     b'C' => rows.tag = take_cstring(&mut body),
                     b'E' => failure = Some(server_error(body)),
-                    b'Z' => return failure.map_or(Ok(rows), Err),
+                    b'N' => rows.notices.extend(notice_message(body)),
+                    b'Z' => {
+                        self.transaction_status = body.first().copied().unwrap_or(b'I');
+                        return failure.map_or(Ok(rows), Err);
+                    }
                     _ => {}
                 }
             }
@@ -428,6 +486,24 @@ mod wire {
     }
 }
 
+/// Ask the server listening on `socket` to cancel the statement the session
+/// with BackendKeyData `(pid, secret)` is running (a CancelRequest on a new
+/// connection; the server answers nothing and closes it).
+#[cfg(unix)]
+pub fn cancel_request(socket: &Path, pid: i32, secret: i32) -> Result<(), AdminClientError> {
+    use std::io::Write;
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(socket).map_err(|error| AdminClientError::Io(error.to_string()))?;
+    let mut message = Vec::with_capacity(16);
+    message.extend_from_slice(&16_i32.to_be_bytes());
+    message.extend_from_slice(&80_877_102_i32.to_be_bytes()); // the CancelRequest code
+    message.extend_from_slice(&pid.to_be_bytes());
+    message.extend_from_slice(&secret.to_be_bytes());
+    stream
+        .write_all(&message)
+        .map_err(|error| AdminClientError::Io(error.to_string()))
+}
+
 /// What a running server says about itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServerStatus {
@@ -449,7 +525,7 @@ pub struct ServerStatus {
 }
 
 /// The version inside a `server_version` such as `16.0 (HeliosDB Nano 5.0.0)`.
-fn product_version(server_version: &str) -> String {
+pub fn product_version(server_version: &str) -> String {
     server_version
         .rsplit_once("Nano ")
         .map(|(_, rest)| rest.trim_end_matches(')').trim().to_string())

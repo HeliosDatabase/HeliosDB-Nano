@@ -143,6 +143,25 @@ impl SqlCompleter {
         .collect()
     }
 
+    /// Backslash-command completions for the text before the cursor: the typed
+    /// word (without the backslash) and the pairs, or `None` when the line is not
+    /// a command or the command word is already finished.
+    pub(crate) fn meta_candidates(before: &str) -> Option<(String, Vec<Pair>)> {
+        let typed = before.trim_start().strip_prefix('\\')?;
+        if typed.contains(char::is_whitespace) {
+            return None;
+        }
+        let pairs = super::registry::command_words()
+            .into_iter()
+            .filter(|word| word.starts_with(typed))
+            .map(|word| Pair {
+                display: format!("\\{word}"),
+                replacement: word.to_string(),
+            })
+            .collect();
+        Some((typed.to_string(), pairs))
+    }
+
     /// Find completions for the given word
     fn find_completions(&self, word: &str) -> Vec<String> {
         let word_upper = word.to_uppercase();
@@ -172,6 +191,11 @@ impl Completer for SqlCompleter {
     type Candidate = Pair;
 
     fn complete(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> RustyResult<(usize, Vec<Pair>)> {
+        // A backslash command word at the start of the line: offer the registry's words.
+        let before = line.get(..pos).unwrap_or(line);
+        if let Some((typed, pairs)) = Self::meta_candidates(before) {
+            return Ok((before.len().saturating_sub(typed.len()), pairs));
+        }
         // Find the word to complete
         let start = line[..pos]
             .rfind(|c: char| c.is_whitespace() || "(),;".contains(c))
@@ -201,5 +225,22 @@ impl Completer for SqlCompleter {
 impl Default for SqlCompleter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use super::*;
+
+    #[test]
+    fn a_backslash_offers_command_words() {
+        let (typed, pairs) = SqlCompleter::meta_candidates("\\dt").unwrap();
+        assert_eq!(typed, "dt");
+        assert!(pairs.iter().any(|p| p.replacement == "dt"));
+        assert!(pairs.iter().all(|p| p.replacement.starts_with("dt")));
+        assert!(SqlCompleter::meta_candidates("\\d t").is_none());
+        assert!(SqlCompleter::meta_candidates("SELECT 1").is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! Script and pipe mode: `repl -c SQL`, `repl -f FILE`.
 //!
 //! The statements of the commands and files run in order through
-//! [`EmbeddedDatabase::run_statement`], so rows and affected counts are decided
+//! [`crate::EmbeddedDatabase::run_statement`], so rows and affected counts are decided
 //! once, by the engine. Results go to stdout through the writer of the chosen
 //! format, errors to stderr, and the exit code says how it went:
 //!
@@ -13,10 +13,11 @@
 //! Nothing here reads or writes a history file or prints a banner.
 
 use super::formatter;
+use super::session::ShellSession;
 use super::writers::{writer_for, ResultWriter, WriterOptions};
 use super::OutputFormat;
 use crate::protocol::postgres::handler::{pg_skip_leading_comments, pg_split_sql_respecting_quotes};
-use crate::{EmbeddedDatabase, StatementOutcome};
+use crate::StatementOutcome;
 use std::io::{self, Read, Write};
 
 /// Every statement ran.
@@ -88,11 +89,96 @@ pub(crate) fn affected_message(sql: &str, affected: u64) -> String {
     }
 }
 
+/// One piece of a script: a SQL statement or a backslash command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScriptItem {
+    /// A SQL statement (without its terminator).
+    Sql(String),
+    /// A backslash command, whole line.
+    Meta(String),
+}
+
+/// Split a script into SQL statements and backslash command lines. A line whose
+/// first non-blank character is a backslash is a command when no SQL statement
+/// is open; otherwise it belongs to the statement being typed.
+pub(crate) fn split_script(text: &str) -> Vec<ScriptItem> {
+    fn flush(buffer: &mut String, items: &mut Vec<ScriptItem>) {
+        if !buffer.trim().is_empty() {
+            items.extend(
+                pg_split_sql_respecting_quotes(buffer)
+                    .into_iter()
+                    .map(|s| ScriptItem::Sql(s.trim().to_string())),
+            );
+        }
+        buffer.clear();
+    }
+    let mut items = Vec::new();
+    let mut buffer = String::new();
+    // The line terminators are kept as written: a string literal that spans
+    // lines keeps its `\r\n`.
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        // Only a backslash line asks whether a statement is open, so a long
+        // SQL-only file is not re-scanned once per line.
+        if trimmed.starts_with('\\') && !statement_open(&buffer) {
+            flush(&mut buffer, &mut items);
+            items.push(ScriptItem::Meta(trimmed.to_string()));
+        } else {
+            buffer.push_str(line);
+            if !line.ends_with('\n') {
+                buffer.push('\n');
+            }
+        }
+    }
+    flush(&mut buffer, &mut items);
+    items
+}
+
+/// Whether `buffer` ends inside a statement: text after its last `;`, or an
+/// open quote, dollar quote or block comment. A probe appended on a line of its
+/// own is a statement of its own exactly when nothing is open; comments after
+/// the last `;` do not open one.
+fn statement_open(buffer: &str) -> bool {
+    const PROBE: &str = "\u{1}";
+    let probed = format!("{buffer}\n{PROBE}");
+    match pg_split_sql_respecting_quotes(&probed).last() {
+        Some(last) => pg_skip_leading_comments(last).trim() != PROBE,
+        None => true,
+    }
+}
+
+/// Run one backslash command of a script. `Ok(true)` means quit.
+///
+/// In an attached session only `\q` and `\conninfo` run; every other command
+/// reads the process's own database and is refused with one line.
+fn run_meta(session: &dyn ShellSession, line: &str) -> Result<bool, String> {
+    let Some(command) = super::MetaCommand::parse(line) else {
+        return Err(format!("Unknown meta command: {line}. Type \\h for help."));
+    };
+    let Some(db) = session.embedded() else {
+        return match command {
+            super::MetaCommand::Quit => Ok(true),
+            super::MetaCommand::ConnInfo => {
+                print!("{}", session.conninfo());
+                Ok(false)
+            }
+            _ => Err(super::session::attached_refusal(
+                line.split_whitespace().next().unwrap_or(line),
+            )),
+        };
+    };
+    match command.execute(db, false, None) {
+        Ok(super::commands::MetaCommandResult::Quit) => Ok(true),
+        Ok(_) => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Run the statements of `options` against `db`; returns the exit code.
 ///
 /// `stdin` is read only when a file is `-`.
 pub fn run_batch(
-    db: &EmbeddedDatabase,
+    db: &dyn ShellSession,
     options: &BatchOptions,
     stdin: &mut dyn Read,
     out: &mut dyn Write,
@@ -120,10 +206,7 @@ pub fn run_batch(
         }
         texts.push(text);
     }
-    let statements: Vec<String> = texts
-        .iter()
-        .flat_map(|text| pg_split_sql_respecting_quotes(text))
-        .collect();
+    let statements: Vec<ScriptItem> = texts.iter().flat_map(|text| split_script(text)).collect();
 
     let mut writer: Box<dyn ResultWriter> = writer_for(
         options.format,
@@ -160,8 +243,29 @@ pub fn run_batch(
                 return Ok(());
             }
         }
-        for (index, statement) in statements.iter().enumerate() {
-            let sql = pg_skip_leading_comments(statement).trim();
+        for (index, item) in statements.iter().enumerate() {
+            let sql = match item {
+                ScriptItem::Sql(statement) => pg_skip_leading_comments(statement).trim(),
+                ScriptItem::Meta(line) => {
+                    out.flush()?;
+                    match run_meta(db, line) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(message) => {
+                            report_error(err, options.format, index + 1, line, &message)?;
+                            failed = true;
+                            if options.single_transaction {
+                                let _ = run("ROLLBACK", 0, out, err)?;
+                                return Ok(());
+                            }
+                            if options.on_error_stop {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
             if sql.is_empty() {
                 continue;
             }
@@ -209,6 +313,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
     use super::*;
+    use crate::EmbeddedDatabase;
 
     fn run(options: &BatchOptions) -> (i32, String, String) {
         let db = EmbeddedDatabase::new_in_memory().unwrap();
@@ -223,6 +328,47 @@ mod tests {
             format,
             ..BatchOptions::default()
         }
+    }
+
+    #[test]
+    fn a_script_mixes_commands_and_statements() {
+        let items = split_script("CREATE TABLE t (a INT);\n\\dt\nSELECT 1\n;\n  \\q\n");
+        assert_eq!(
+            items,
+            vec![
+                ScriptItem::Sql("CREATE TABLE t (a INT)".into()),
+                ScriptItem::Meta("\\dt".into()),
+                ScriptItem::Sql("SELECT 1".into()),
+                ScriptItem::Meta("\\q".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_backslash_line_inside_an_open_statement_is_sql() {
+        // A comment after a complete statement does not open one.
+        let items = split_script("SELECT 1;\n-- note\n\\dt\n");
+        assert_eq!(
+            items,
+            vec![ScriptItem::Sql("SELECT 1".into()), ScriptItem::Meta("\\dt".into())]
+        );
+        // Inside a string literal the line is text of the literal.
+        let items = split_script("SELECT 'a\n\\dt\nb';\n");
+        assert_eq!(items, vec![ScriptItem::Sql("SELECT 'a\n\\dt\nb'".into())]);
+        // Inside an unfinished statement too.
+        assert!(statement_open("SELECT 1\n"));
+        assert!(!statement_open(""));
+        assert!(!statement_open("SELECT 1;\n/* done */\n"));
+        assert!(statement_open("SELECT 1; /* open\n"));
+    }
+
+    #[test]
+    fn a_backslash_command_runs_and_an_unknown_one_exits_3() {
+        let (code, _, err) = run(&commands(&["CREATE TABLE t (a INT); \n\\dt"], OutputFormat::Csv));
+        assert_eq!((code, err.as_str()), (0, ""));
+        let (code, _, err) = run(&commands(&["\\nosuchcommand"], OutputFormat::Csv));
+        assert_eq!(code, EXIT_STATEMENT);
+        assert!(err.contains("Unknown meta command"), "{err}");
     }
 
     #[test]
