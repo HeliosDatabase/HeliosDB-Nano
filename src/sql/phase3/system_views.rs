@@ -2601,8 +2601,6 @@ impl SystemViewRegistry {
             description: "SQL-standard CHECK constraint catalogue, sourced from TableConstraints".to_string(),
         });
 
-        // pg_views — the PG-native view catalogue. Same 4-column shape the
-        // deleted wire stub advertised, now with rows.
         // The trigger catalogs: real rows, from the stored definitions.
         self.register_view(SystemViewSchema {
             name: "information_schema.triggers".to_string(),
@@ -2618,6 +2616,8 @@ impl SystemViewRegistry {
             },
             description: "PG-compat trigger catalogue: one row per trigger".to_string(),
         });
+        // pg_views — the PG-native view catalogue. Same 4-column shape the
+        // deleted wire stub advertised, now with rows.
         self.register_view(SystemViewSchema {
             name: "pg_views".to_string(),
             schema: Schema {
