@@ -9202,8 +9202,9 @@ async fn gh23_c1_timestamptz_returning_is_1184_with_utc_offset_text() {
 /// Describe/Execute coherence under PER-COLUMN Bind format codes: `[1, 0]` on
 /// `("n" int4, "tsz" timestamptz)` must describe `(23, 1), (1184, 0)` and then
 /// send 4 big-endian bytes followed by the `+00` text form — the descriptor and
-/// the payload are read from the same wire plan. The `[1]` shorthand must
-/// resolve the same way (binary where an encoder exists, text elsewhere).
+/// the payload are read from the same wire plan. The `[1]` shorthand asks for
+/// binary everywhere: since 5.0 `timestamptz` has a binary encoder too, so it
+/// is `(1184, 1)` with PostgreSQL's 8-byte microseconds-since-2000 form.
 #[tokio::test]
 async fn gh23_c1_per_column_bind_formats_describe_and_execute_agree() {
     let db = gh23_c1_db();
@@ -9215,7 +9216,7 @@ async fn gh23_c1_per_column_bind_formats_describe_and_execute_agree() {
         .expect("parse");
     let _ = drain(&mut client).await;
 
-    for (portal, formats) in [("c1_fmt_p", vec![1i16, 0]), ("c1_fmt_q", vec![1i16])] {
+    for (portal, formats, tsz_binary) in [("c1_fmt_p", vec![1i16, 0], false), ("c1_fmt_q", vec![1i16], true)] {
         handler
             .handle_bind_extended(
                 portal.into(),
@@ -9235,8 +9236,8 @@ async fn gh23_c1_per_column_bind_formats_describe_and_execute_agree() {
         let fields = row_description_fields(&drain(&mut client).await);
         assert_eq!(
             fields.iter().map(|f| (f.1, f.2)).collect::<Vec<_>>(),
-            vec![(23, 1), (1184, 0)],
-            "formats {formats:?}: int4 binary where requested, timestamptz text (no binary encoder)"
+            vec![(23, 1), (1184, i16::from(tsz_binary))],
+            "formats {formats:?}: int4 binary where requested, timestamptz as requested"
         );
 
         handler
@@ -9251,11 +9252,26 @@ async fn gh23_c1_per_column_bind_formats_describe_and_execute_agree() {
             Some(&five[..]),
             "formats {formats:?}: int4 binary"
         );
-        assert_eq!(
-            cell(&rows[0], 1).as_deref(),
-            Some("2026-01-02 03:04:05.000000+00"),
-            "formats {formats:?}: timestamptz text form under format 0"
-        );
+        if tsz_binary {
+            let micros = chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
+                .and_then(|d| d.and_hms_opt(3, 4, 5))
+                .expect("date")
+                .and_utc()
+                .timestamp_micros()
+                - 946_684_800_000_000;
+            let want = micros.to_be_bytes();
+            assert_eq!(
+                cell_bytes(&rows[0], 1),
+                Some(&want[..]),
+                "formats {formats:?}: timestamptz binary is microseconds since 2000-01-01"
+            );
+        } else {
+            assert_eq!(
+                cell(&rows[0], 1).as_deref(),
+                Some("2026-01-02 03:04:05.000000+00"),
+                "formats {formats:?}: timestamptz text form under format 0"
+            );
+        }
     }
 }
 

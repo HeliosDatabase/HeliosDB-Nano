@@ -58,12 +58,15 @@
 //! - `ErrorResponse` (E): Error message
 //! - `ParameterStatus` (S): Server parameter value
 
+mod array_params;
 pub mod auth;
 pub mod catalog;
 mod catalog_partitions; // psql's \d questions about partitions
 pub mod certs;
 mod codec; // ONE wire plan behind RowDescription and DataRow (GH#23)
+mod command_tags;
 pub(crate) mod copy;
+mod copy_options; // COPY option list: honoured or refused, never ignored
 pub mod handler;
 mod handler_extended;
 pub mod messages;
@@ -87,6 +90,7 @@ pub mod timeouts;
 mod trigger_wire_tests;
 #[cfg(test)]
 mod wire_tests;
+mod wire_types; // binary forms of date/time, json, arrays; array text form
 
 // Re-exports
 pub use auth::{AuthManager, AuthMethod, ScramAuthState};

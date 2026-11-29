@@ -236,6 +236,13 @@ impl ParamScope {
                     }
                 }
             }
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                if let (Some(index), Some(oid)) = (placeholder_index(right), self.operand_oid(left)) {
+                    if let Some(array) = array_oid_of(oid) {
+                        set_oid(oids, index, array);
+                    }
+                }
+            }
             Expr::InList { expr: probe, list, .. } => {
                 if let Some(oid) = self.operand_oid(probe) {
                     for item in list {
@@ -490,6 +497,15 @@ fn is_comparison(op: &BinaryOperator) -> bool {
 /// does this. Only the spellings that map onto a type Nano can actually decode
 /// are listed; anything else falls through to `unknown`.
 fn cast_target_oid(data_type: &SqlDataType) -> Option<i32> {
+    if let SqlDataType::Array(def) = data_type {
+        use sqlparser::ast::ArrayElemTypeDef as Def;
+        return match def {
+            Def::SquareBracket(inner, _) | Def::AngleBracket(inner) | Def::Parenthesis(inner) => {
+                cast_target_oid(inner).and_then(array_oid_of)
+            }
+            Def::None => None,
+        };
+    }
     Some(match data_type {
         SqlDataType::Bool | SqlDataType::Boolean => 16,
         SqlDataType::SmallInt(_) | SqlDataType::Int2(_) => 21,
@@ -510,6 +526,60 @@ fn cast_target_oid(data_type: &SqlDataType) -> Option<i32> {
         SqlDataType::Uuid => 2950,
         SqlDataType::JSON => 114,
         SqlDataType::JSONB => 3802,
+        _ => return None,
+    })
+}
+
+/// The array type whose element is `element` (PostgreSQL's `_type`), for the element types a
+/// driver resolves without asking the server.
+pub(super) fn array_oid_of(element: i32) -> Option<i32> {
+    Some(match element {
+        16 => 1000,
+        17 => 1001,
+        20 => 1016,
+        21 => 1005,
+        23 => 1007,
+        25 => 1009,
+        114 => 199,
+        700 => 1021,
+        701 => 1022,
+        1042 => 1014,
+        1043 => 1015,
+        1082 => 1182,
+        1083 => 1183,
+        1114 => 1115,
+        1184 => 1185,
+        1186 => 1187,
+        1700 => 1231,
+        2950 => 2951,
+        3802 => 3807,
+        _ => return None,
+    })
+}
+
+/// The element type of an array OID, the inverse of [`array_oid_of`].
+pub(crate) fn element_oid_of(array: i32) -> Option<i32> {
+    // A direct table: this runs for every bound parameter.
+    Some(match array {
+        1000 => 16,
+        1001 => 17,
+        1016 => 20,
+        1005 => 21,
+        1007 => 23,
+        1009 => 25,
+        199 => 114,
+        1021 => 700,
+        1022 => 701,
+        1014 => 1042,
+        1015 => 1043,
+        1182 => 1082,
+        1183 => 1083,
+        1115 => 1114,
+        1185 => 1184,
+        1187 => 1186,
+        1231 => 1700,
+        2951 => 2950,
+        3807 => 3802,
         _ => return None,
     })
 }
@@ -613,6 +683,8 @@ fn driver_resolvable(oid: i32) -> bool {
             | 3614  // tsvector
             | 3615  // tsquery
             | 3802 // jsonb
+            | 199 | 1000 | 1001 | 1005 | 1007 | 1009 | 1014 | 1015 | 1016 | 1021 | 1022 // arrays
+            | 1115 | 1182 | 1183 | 1185 | 1187 | 1231 | 2951 | 3807
     )
 }
 

@@ -194,7 +194,6 @@ async fn item3_scalar_parameter_types_are_described() {
 }
 
 #[tokio::test]
-#[ignore = "5.0 package pgwire-rest: array parameters are described as 705 (unknown)"]
 async fn item3_array_parameter_types_are_described() {
     let client = connect(server().await).await;
     client
@@ -284,7 +283,6 @@ async fn item4_sql_prepare_execute() {
 }
 
 #[tokio::test]
-#[ignore = "5.0 package pgwire-rest: RESET ALL answers the command tag OK 0"]
 async fn item4_reset_all_command_tag() {
     let port = server().await;
     let tags = tokio::task::spawn_blocking(move || command_tags(port, "RESET ALL"))

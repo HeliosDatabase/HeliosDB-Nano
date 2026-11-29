@@ -29,6 +29,12 @@ pub(crate) struct CopyStatement {
     /// `true` = `COPY … TO STDOUT`, `false` = `COPY … FROM STDIN`.
     pub to_stdout: bool,
     pub format: CopyFormat,
+    /// `HEADER`: a first line of column names (skipped on input, written on output).
+    pub header: bool,
+    /// `FREEZE`: accepted with a notice; it has no effect here.
+    pub freeze: bool,
+    /// The option list was refused: the handler answers with this error and runs nothing.
+    pub option_error: Option<super::copy_options::CopyOptionError>,
 }
 
 /// Parse a `COPY` statement that targets STDIN/STDOUT. Returns `None` for any
@@ -75,34 +81,20 @@ pub(crate) fn parse_copy(sql: &str) -> Option<CopyStatement> {
         return None;
     };
 
-    // options (default text)
-    let format = parse_format(rest.trim_start());
+    // options: every option is either honoured or refused (copy_options).
+    let (format, header, freeze, option_error) = match super::copy_options::parse(rest.trim_start(), to_stdout) {
+        Ok(o) => (o.format, o.header, o.freeze, None),
+        Err(e) => (CopyFormat::Text, false, false, Some(e)),
+    };
     Some(CopyStatement {
         table,
         columns,
         to_stdout,
         format,
+        header,
+        freeze,
+        option_error,
     })
-}
-
-fn parse_format(mut rest: &str) -> CopyFormat {
-    if rest.is_empty() {
-        return CopyFormat::Text;
-    }
-    if let Some(r) = strip_kw(rest, "WITH") {
-        rest = r.trim_start();
-    }
-    let body = rest.trim();
-    // modern: ( FORMAT csv, … )  — scan the parenthesized block
-    let scan = body.trim_start_matches('(').trim_end_matches(')');
-    let lower = scan.to_ascii_lowercase();
-    if lower.contains("binary") {
-        CopyFormat::Binary
-    } else if lower.contains("csv") {
-        CopyFormat::Csv
-    } else {
-        CopyFormat::Text
-    }
 }
 
 /// Strip a leading keyword (case-insensitive) if present at a word boundary.
@@ -769,6 +761,14 @@ mod tests {
         assert_eq!(c.format, CopyFormat::Binary);
         let l = parse_copy("COPY t FROM STDIN WITH BINARY").unwrap();
         assert_eq!(l.format, CopyFormat::Binary);
+    }
+
+    #[test]
+    fn options_are_honoured_or_refused() {
+        let c = parse_copy("COPY t FROM STDIN WITH CSV HEADER").unwrap();
+        assert_eq!((c.format, c.header, c.option_error), (CopyFormat::Csv, true, None));
+        let c = parse_copy("COPY t TO STDOUT (FORMAT csv, DELIMITER ';')").unwrap();
+        assert_eq!(c.option_error.map(|e| e.code), Some("0A000"));
     }
 
     #[test]

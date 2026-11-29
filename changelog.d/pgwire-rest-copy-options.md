@@ -1,0 +1,5 @@
+**COPY options are honoured or refused, never silently ignored.**
+
+`COPY … FROM STDIN` and `COPY … TO STDOUT` looked only for the words `csv` or `binary` anywhere in the option list and ignored everything else, so `HEADER` loaded the column-name line as a data row and a custom `DELIMITER` produced wrong rows. The option list is now read as PostgreSQL reads it, in both the parenthesised and the older keyword form. `HEADER` skips the first line on input and writes the column names on output; `FREEZE` is accepted with a notice that it has no effect; `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `ENCODING 'UTF8'` and `ON_ERROR stop` are accepted with their default values. Anything else is an error naming the option: other values and the `FORCE_*`, `DEFAULT`, `HEADER MATCH`, `REJECT_LIMIT` and `LOG_VERBOSITY` options are "not supported" (0A000), an unknown or repeated option is a syntax error (42601), and an unknown format is an invalid value (22023).
+
+Test files: `tests/pgwire5_copy_options.rs`, `src/protocol/postgres/copy_options.rs` (unit tests).

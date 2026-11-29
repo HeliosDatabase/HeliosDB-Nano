@@ -474,6 +474,9 @@ pub fn decode_parameter(data: &[u8], format: i16, type_oid: i32) -> Result<Value
 /// Decode text format parameter
 fn decode_text_parameter(data: &[u8], type_oid: i32) -> Result<Value> {
     let text = std::str::from_utf8(data).map_err(|e| Error::protocol(format!("Invalid UTF-8 in parameter: {}", e)))?;
+    if let Some(elem) = super::param_infer::element_oid_of(type_oid) {
+        return super::array_params::decode_text(text, elem);
+    }
 
     match type_oid {
         16 => {
@@ -591,6 +594,12 @@ fn oid_value(oid: u32) -> Value {
 // SAFETY: All array accesses below are guarded by length checks immediately before use.
 #[allow(clippy::indexing_slicing)]
 fn decode_binary_parameter(data: &[u8], type_oid: i32) -> Result<Value> {
+    if let Some(elem) = super::param_infer::element_oid_of(type_oid) {
+        return super::array_params::decode_binary(data, elem);
+    }
+    if let Some(decoded) = super::wire_types::decode_binary_param(data, type_oid) {
+        return decoded;
+    }
     match type_oid {
         16 => {
             // Boolean (1 byte)

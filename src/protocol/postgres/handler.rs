@@ -4114,6 +4114,18 @@ where
     /// `copy` module.
     async fn handle_copy(&mut self, copy: super::copy::CopyStatement) -> Result<()> {
         use super::copy::CopyFormat;
+        // An option that is not implemented is refused, never ignored (copy_options).
+        if let Some(e) = copy.option_error.clone() {
+            return self.send_error("ERROR", e.code, &e.message, None, None).await;
+        }
+        if copy.freeze {
+            self.send_message(BackendMessage::NoticeResponse {
+                severity: "NOTICE".to_string(),
+                code: "00000".to_string(),
+                message: "COPY FREEZE has no effect: rows are visible as soon as the COPY commits".to_string(),
+            })
+            .await?;
+        }
         if copy.format == CopyFormat::Binary {
             return self
                 .send_error("ERROR", "0A000", "COPY binary format is not yet supported", None, None)
@@ -4251,10 +4263,14 @@ where
         decoder: super::copy::CopyStreamDecoder,
     ) -> Result<std::result::Result<usize, Error>> {
         // Flush the decoder into the typed row batch and bulk-insert.
-        let rows = {
+        let mut rows = {
             let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
             decoder.finish()
         };
+        // `HEADER`: the first line holds column names, not a row.
+        if copy.header && !rows.is_empty() {
+            rows.remove(0);
+        }
         let total = rows.len();
 
         // R-B1: typed fast path — apply the whole COPY as one atomic batch
@@ -4405,6 +4421,19 @@ where
             column_formats: vec![0i16; ncols],
         })
         .await?;
+        if copy.header {
+            let names: Vec<Option<Vec<u8>>> = schema
+                .columns
+                .iter()
+                .map(|c| Some(c.name.clone().into_bytes()))
+                .collect();
+            let line = if copy.format == super::copy::CopyFormat::Csv {
+                super::copy::encode_csv_row(&names)
+            } else {
+                super::copy::encode_text_row(&names)
+            };
+            self.send_message(BackendMessage::CopyData(line)).await?;
+        }
         let total = rows.len();
         for row in &rows {
             // Spec R5.2: the same rule as a DataRow.
@@ -4576,29 +4605,9 @@ where
                     self.write_buf.put_slice(s.as_bytes());
                 }
                 Value::Array(arr) => {
-                    let val_length_pos = self.write_buf.len();
-                    self.write_buf.put_i32(0);
-                    self.write_buf.put_u8(b'{');
-                    for (i, v) in arr.iter().enumerate() {
-                        if i > 0 {
-                            self.write_buf.put_u8(b',');
-                        }
-                        match v {
-                            Value::String(s) => {
-                                self.write_buf.put_u8(b'"');
-                                self.write_buf.put_slice(s.as_bytes());
-                                self.write_buf.put_u8(b'"');
-                            }
-                            Value::Null => self.write_buf.put_slice(b"NULL"),
-                            other => {
-                                let s = other.to_string();
-                                self.write_buf.put_slice(s.as_bytes());
-                            }
-                        }
-                    }
-                    self.write_buf.put_u8(b'}');
-                    let val_len = (self.write_buf.len() - val_length_pos - 4) as i32;
-                    self.write_buf[val_length_pos..val_length_pos + 4].copy_from_slice(&val_len.to_be_bytes());
+                    let s = super::wire_types::array_text(arr);
+                    self.write_buf.put_i32(s.len() as i32);
+                    self.write_buf.put_slice(s.as_bytes());
                 }
                 Value::Vector(v) => {
                     // pgvector text format: [1.0,2.0,3.0]. Through v4.29.0 this
@@ -5107,6 +5116,8 @@ where
         // this engine's own statement and keeps its tag.
         } else if pg_first_word_is(trimmed, "SHOW") && !crate::sql::Parser::is_show_branches(trimmed) {
             "SHOW".to_string()
+        } else if let Some(tag) = super::command_tags::utility_tag(trimmed) {
+            tag
         } else {
             format!("OK {}", affected)
         }
@@ -5710,6 +5721,9 @@ pub(super) fn datatype_to_oid(dt: &crate::DataType) -> i32 {
         // (the row and `get_type_oid`), which is how a pgvector client resolves
         // an extension type anyway.
         crate::DataType::Vector(_) => 25,
+        // PostgreSQL has one array type per element type, whatever the number of dimensions.
+        crate::DataType::Array(inner) if matches!(inner.as_ref(), crate::DataType::Array(_)) => datatype_to_oid(inner),
+        crate::DataType::Array(inner) => super::param_infer::array_oid_of(datatype_to_oid(inner)).unwrap_or(705),
         _ => 705, // Unknown
     }
 }
@@ -5781,26 +5795,7 @@ pub(super) fn tuple_to_pg_values(tuple: &Tuple) -> Vec<Option<Vec<u8>>> {
                     };
                     Some(s.into_bytes())
                 }
-                Value::Array(arr) => {
-                    let mut buf = String::with_capacity(arr.len() * 8 + 2);
-                    buf.push('{');
-                    for (i, v) in arr.iter().enumerate() {
-                        if i > 0 {
-                            buf.push(',');
-                        }
-                        match v {
-                            Value::String(s) => {
-                                buf.push('"');
-                                buf.push_str(s);
-                                buf.push('"');
-                            }
-                            Value::Null => buf.push_str("NULL"),
-                            other => buf.push_str(&other.to_string()),
-                        }
-                    }
-                    buf.push('}');
-                    Some(buf.into_bytes())
-                }
+                Value::Array(arr) => Some(super::wire_types::array_text(arr).into_bytes()),
                 Value::Vector(v) => {
                     // pgvector text format: [1.0,2.0,3.0] (see the fast encoder).
                     let mut buf = String::with_capacity(v.len() * 8 + 2);
