@@ -20,7 +20,7 @@ use crate::storage::internal_relations::{engine_schema_and_name, is_internal_rel
 use crate::{Column, ColumnStorageMode, DataType, Result, Schema, Tuple, Value};
 
 /// Where one output column comes from.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Src {
     /// The source column of that name, unchanged.
     Col(&'static str),
