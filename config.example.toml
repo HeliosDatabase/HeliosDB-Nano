@@ -727,10 +727,24 @@ copy_phase_stats = false
 # [audit.capture_metadata] sub-table) are required. Omit the whole section
 # to use the built-in defaults.
 [audit]
-# Enable audit logging
+# The server's tamper-evident file log (docs/guides/audit.md): JSON lines in
+# segment files, each record chained to the one before it by SHA-256.
+# `heliosdb-nano audit verify` walks the chain.
 enabled = false
 
-# Event classes to log
+# The keys of the file log, with their defaults:
+# log_path = "/var/log/helios/audit"                # default <data dir>/audit
+# events = ["connection", "ddl", "role", "admin"]   # add "write", "read"; [] = all
+# roles = []                 # only these roles ([] = every role)
+# tables = []                # write/read records: only statements naming these tables
+# on_error = "refuse"        # or "continue"
+# redact_literals = false    # replace string and numeric literals with ?
+# max_segment_bytes = 67108864
+# max_segment_age_secs = 0   # 0 = never rotate by age
+# max_segments = 0           # 0 = keep every segment
+
+# The keys below configure the in-database AuditLogger, a library API an
+# embedding application calls itself. The server does not read them.
 log_ddl = true           # CREATE, DROP, ALTER
 log_dml = true           # INSERT, UPDATE, DELETE
 log_select = false       # SELECT queries (can be very verbose)
@@ -755,6 +769,16 @@ capture_application_name = true
 capture_database_name = true
 capture_execution_time = true
 capture_custom_fields = false
+
+# ============================================================================
+# MONITORING: GET /metrics (Prometheus text format) on the HTTP listener
+# ============================================================================
+# Without a key (and without metrics_allow_loopback) the endpoint answers 403.
+# The key is sent as `Authorization: Bearer <key>` or `X-Monitoring-Key: <key>`.
+# [observability]
+# metrics_token_file = "/etc/helios/metrics.key"   # first line is the key
+# metrics_token = "..."                            # prefer the file
+# metrics_allow_loopback = false                   # serve loopback clients without a key
 
 # ============================================================================
 # OPTIMIZER CONFIGURATION (v2.1)
