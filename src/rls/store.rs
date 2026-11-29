@@ -347,6 +347,13 @@ impl PolicyStore {
         image.materialized_views.contains(view).then(|| view.to_string())
     }
 
+    /// The role the running statement acts as for row-level security:
+    /// `SET ROLE` / `SET SESSION AUTHORIZATION` when active, else the
+    /// session's login role, else an HTTP / MCP request role in the catalog.
+    pub fn effective_role(&self) -> Option<Arc<str>> {
+        effective_role_for(self.storage.get().map(Arc::as_ref))
+    }
+
     /// Is `role` exempt from every policy (a superuser, or BYPASSRLS)?
     pub fn role_is_exempt(&self, role: &str) -> bool {
         if is_bootstrap_superuser(role) {
@@ -519,18 +526,38 @@ pub(crate) fn table_owner(storage: &StorageEngine, table: &str) -> Result<Option
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// The role a table created now belongs to: the session's login role, unless
-/// that is a bootstrap superuser (an unrecorded owner is the bootstrap
+/// The role the running statement acts as for row-level security.
+pub(crate) fn effective_role_for(storage: Option<&StorageEngine>) -> Option<Arc<str>> {
+    let scoped = crate::session_scoped_state_tls();
+    if let Some(access) = scoped.as_ref().map(|state| state.access()) {
+        if access.is_overridden() {
+            if let Some(role) = access.role().or_else(|| access.authorization()) {
+                return Some(role);
+            }
+        }
+    }
+    if let Some(login) = crate::session_login_user_tls() {
+        return Some(login);
+    }
+    let account = crate::privileges::request::account()?;
+    let is_catalog_role = storage.is_none_or(|engine| {
+        crate::storage::is_reserved_role_name(&account) || engine.catalog().role_exists(&account).unwrap_or(true)
+    });
+    is_catalog_role.then_some(account)
+}
+
+/// The role a table created now belongs to: the session's effective role,
+/// unless that is a bootstrap superuser (an unrecorded owner is the bootstrap
 /// superuser) or there is none.
 pub(crate) fn creating_role() -> Option<String> {
-    let role = crate::session_login_user_tls()?;
+    let role = effective_role_for(None)?;
     (!is_bootstrap_superuser(&role)).then(|| role.to_string())
 }
 
 /// Is the statement on this thread run by a superuser? No session (the
 /// embedded API, a script, a restore) is the bootstrap superuser.
 pub(crate) fn session_is_superuser(storage: &StorageEngine) -> bool {
-    let Some(role) = crate::session_login_user_tls() else {
+    let Some(role) = effective_role_for(Some(storage)) else {
         return true;
     };
     is_bootstrap_superuser(&role) || matches!(storage.catalog().get_role(&role), Ok(Some(record)) if record.rolsuper)

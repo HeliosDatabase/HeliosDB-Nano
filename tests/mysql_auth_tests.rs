@@ -358,6 +358,7 @@ async fn change_user_authenticates_again_and_starts_a_new_session() {
     let auth = scram_auth(&[ADMIN]);
     db.execute("CREATE ROLE app LOGIN PASSWORD 'app-pass'").unwrap();
     db.execute("CREATE TABLE cu (a INT PRIMARY KEY)").unwrap();
+    db.execute("GRANT SELECT ON cu TO app").unwrap();
 
     let mut c = open(&db, Some(Arc::clone(&auth)), true).await;
     assert!(c

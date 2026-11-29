@@ -37,8 +37,11 @@ pub fn call_tool_streaming(
     let sink_arc: Arc<dyn ProgressSink> = Arc::new(sink);
     // Privileges: the tool runs as the account of the request that called it.
     let request = crate::privileges::request::carry();
+    // The MCP session of the call (its role, policy and caps) goes along too.
+    let session = super::principal::current();
     let handle = tokio::task::spawn_blocking(move || {
         let _request = request.enter();
+        let _session = session.as_ref().map(super::principal::bind);
         progress::set_sink(sink_arc);
         // Sync call — `emit` calls inside the handler reach our
         // channel via the thread-local.

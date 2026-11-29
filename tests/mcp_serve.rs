@@ -9,9 +9,15 @@ use std::process::{Command, Stdio};
 #[test]
 fn mcp_serve_answers_tools_list_on_stdout() {
     let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    {
+        let db = heliosdb_nano::EmbeddedDatabase::new(&data_dir).unwrap();
+        db.execute("CREATE ROLE agent LOGIN").unwrap();
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_heliosdb-nano"))
         .args(["mcp", "serve", "--data-dir"])
-        .arg(dir.path().join("data"))
+        .arg(&data_dir)
+        .args(["--role", "agent"])
         .env("RUST_LOG", "info")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

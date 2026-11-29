@@ -31,6 +31,7 @@ use crate::graph::{
 use crate::search::{hybrid::bm25_hits, hybrid_search, Bm25Index, FusionMethod, ScoredHit};
 use crate::{EmbeddedDatabase, Tuple, Value};
 
+use super::governed;
 use super::protocol::Tool;
 
 /// Process-wide BM25 indexes keyed by user-supplied name.
@@ -590,22 +591,36 @@ fn default_true() -> bool {
 
 // ---- DB-backed handlers ------------------------------------------------
 
+fn kept_len(p: &JsonValue) -> usize {
+    p["rows"].as_array().map_or(0, Vec::len)
+}
+
 fn do_query(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     let input: QueryInput = match serde_json::from_value(args) {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
+    if let Err(e) = super::principal::current_policy().check(&input.sql) {
+        return governed::refusal(&e);
+    }
     let params: Vec<Value> = input.params.iter().map(json_to_value).collect();
     let run = |d: &EmbeddedDatabase| d.query_params(&input.sql, &params);
     let rows = match with_branch(db, &input.branch, run) {
         Ok(r) => r,
-        Err(e) => return ToolOutcome::err(format!("query failed: {e}")),
+        Err(e) => return governed::engine_error("query failed", &e),
     };
-    ToolOutcome::ok(json!({
+    let (kept, truncated) = governed::cap_rows(
+        rows.iter().map(tuple_to_json).collect(),
+        super::principal::current_caps(),
+    );
+    let mut payload = json!({
         "branch": input.branch,
         "row_count": rows.len(),
-        "rows": rows.iter().map(tuple_to_json).collect::<Vec<_>>(),
-    }))
+        "rows": kept,
+    });
+    let kept = kept_len(&payload);
+    governed::mark_truncated(&mut payload, truncated, kept);
+    ToolOutcome::ok(payload)
 }
 
 fn do_schema(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
@@ -613,10 +628,23 @@ fn do_schema(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
+    // A role-bound session sees the columns of a table it may read: the
+    // probe runs through the gate, and a refusal reads the same whether the
+    // table is missing or forbidden.
+    if super::principal::role_bound() {
+        let qtable = match governed::quote_ident(&input.table) {
+            Ok(t) => t,
+            Err(e) => return governed::refusal(&e),
+        };
+        let probe = format!("SELECT * FROM {qtable} LIMIT 0");
+        if let Err(e) = with_branch(db, &input.branch, |d| d.query(&probe, &[])) {
+            return governed::engine_error("schema lookup failed", &e);
+        }
+    }
     let lookup = |d: &EmbeddedDatabase| d.storage.catalog().get_table_schema(&input.table);
     let schema = match with_branch(db, &input.branch, lookup) {
         Ok(s) => s,
-        Err(e) => return ToolOutcome::err(format!("schema lookup failed: {e}")),
+        Err(e) => return governed::engine_error("schema lookup failed", &e),
     };
     let cols: Vec<JsonValue> = schema
         .columns
@@ -647,11 +675,33 @@ fn do_list_tables(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(r) => r,
         Err(e) => return ToolOutcome::err(format!("list tables failed: {e}")),
     };
-    let user_tables: Vec<String> = names
+    let mut user_tables: Vec<String> = names
         .into_iter()
         .filter(|n| !crate::storage::internal_relations::is_hidden_storage_table(n))
         .collect();
+    // A role-bound session lists only the tables it holds a privilege on.
+    if super::principal::role_bound() {
+        user_tables.retain(|t| visible_to_role(db, &input.branch, t));
+    }
     ToolOutcome::ok(json!({ "branch": input.branch, "tables": user_tables }))
+}
+
+/// True when the running role holds any table privilege on `table`. Asked
+/// through SQL, so the answer is the gate's; any failure hides the table.
+fn visible_to_role(db: &EmbeddedDatabase, branch: &str, table: &str) -> bool {
+    let Ok(quoted) = governed::quote_ident(table) else {
+        return false;
+    };
+    let params = vec![Value::String(quoted)];
+    let sql = "SELECT has_table_privilege($1, 'SELECT,INSERT,UPDATE,DELETE') \
+               OR has_any_column_privilege($1, 'SELECT,INSERT,UPDATE')";
+    match with_branch(db, branch, |d| d.query_params(sql, &params)) {
+        Ok(rows) => rows
+            .first()
+            .and_then(|t| t.values.first())
+            .is_some_and(|v| matches!(v, Value::Boolean(true))),
+        Err(_) => false,
+    }
 }
 
 fn do_create_table(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
@@ -659,21 +709,26 @@ fn do_create_table(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
-    let columns: Vec<String> = input
-        .columns
-        .iter()
-        .map(|c| {
-            let mut s = format!("{} {}", c.name, c.col_type);
-            if !c.nullable {
-                s.push_str(" NOT NULL");
-            }
-            if c.primary_key {
-                s.push_str(" PRIMARY KEY");
-            }
-            s
-        })
-        .collect();
-    let sql = format!("CREATE TABLE {} ({})", input.name, columns.join(", "));
+    let mut columns: Vec<String> = Vec::new();
+    for c in &input.columns {
+        let (n, t) = match (governed::quote_ident(&c.name), governed::column_type(&c.col_type)) {
+            (Ok(n), Ok(t)) => (n, t),
+            (Err(e), _) | (_, Err(e)) => return governed::refusal(&e),
+        };
+        let mut s = format!("{n} {t}");
+        if !c.nullable {
+            s.push_str(" NOT NULL");
+        }
+        if c.primary_key {
+            s.push_str(" PRIMARY KEY");
+        }
+        columns.push(s);
+    }
+    let qname = match governed::quote_ident(&input.name) {
+        Ok(n) => n,
+        Err(e) => return governed::refusal(&e),
+    };
+    let sql = format!("CREATE TABLE {qname} ({})", columns.join(", "));
     let run = |d: &EmbeddedDatabase| d.execute(&sql);
     match with_branch(db, &input.branch, run) {
         Ok(_) => ToolOutcome::ok(json!({
@@ -681,7 +736,7 @@ fn do_create_table(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
             "branch": input.branch,
             "created": true,
         })),
-        Err(e) => ToolOutcome::err(format!("create table failed: {e}")),
+        Err(e) => governed::engine_error("create table failed", &e),
     }
 }
 
@@ -693,15 +748,27 @@ fn do_insert(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     if input.rows.is_empty() {
         return ToolOutcome::err("no rows to insert");
     }
+    let qtable = match governed::quote_ident(&input.table) {
+        Ok(t) => t,
+        Err(e) => return governed::refusal(&e),
+    };
+    for row in &input.rows {
+        for k in row.keys() {
+            if let Err(e) = governed::quote_ident(k) {
+                return governed::refusal(&e);
+            }
+        }
+    }
     let run = |d: &EmbeddedDatabase| -> crate::Result<usize> {
         let mut inserted = 0usize;
         for row in &input.rows {
-            let columns: Vec<&str> = row.keys().map(String::as_str).collect();
+            // Every key passed `quote_ident` above.
+            let columns: Vec<String> = row.keys().filter_map(|k| governed::quote_ident(k).ok()).collect();
             let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
             let values: Vec<Value> = row.values().map(json_to_value).collect();
             let sql = format!(
                 "INSERT INTO {} ({}) VALUES ({})",
-                input.table,
+                qtable,
                 columns.join(", "),
                 placeholders.join(", ")
             );
@@ -716,7 +783,7 @@ fn do_insert(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
             "branch": input.branch,
             "inserted": n,
         })),
-        Err(e) => ToolOutcome::err(format!("insert failed: {e}")),
+        Err(e) => governed::engine_error("insert failed", &e),
     }
 }
 
@@ -827,12 +894,17 @@ fn do_search(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
+    let (col, tbl) = match (
+        governed::quote_ident(&input.vector_column),
+        governed::quote_ident(&input.table),
+    ) {
+        (Ok(c), Ok(t)) => (c, t),
+        (Err(e), _) | (_, Err(e)) => return governed::refusal(&e),
+    };
     let sql = format!(
         "SELECT *, vector_distance({col}, $1) AS distance \
          FROM {tbl} ORDER BY distance LIMIT {k}",
-        col = input.vector_column,
-        tbl = input.table,
-        k = input.top_k,
+        k = input.top_k.min(super::principal::current_caps().max_rows),
     );
     let params = vec![Value::Vector(input.vector)];
     let run = |d: &EmbeddedDatabase| d.query_params(&sql, &params);
@@ -843,7 +915,7 @@ fn do_search(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
             "count": rows.len(),
             "results": rows.iter().map(tuple_to_json).collect::<Vec<_>>(),
         })),
-        Err(e) => ToolOutcome::err(format!("search failed: {e}")),
+        Err(e) => governed::engine_error("search failed", &e),
     }
 }
 
@@ -854,17 +926,44 @@ fn do_time_travel(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     };
     // Nano rewrites `AS OF TIMESTAMP 'iso'` natively; splice it onto the
     // user's SQL so the query runs against the historical snapshot.
-    let escaped = input.timestamp.replace('\'', "''");
-    let rewritten = format!("{} AS OF TIMESTAMP '{}'", input.sql.trim_end_matches(';'), escaped);
+    if let Err(e) = governed::StatementPolicy::with_classes(["select"]).check(&input.sql) {
+        return governed::refusal(&e);
+    }
+    if let Err(e) = super::principal::current_policy().check(&input.sql) {
+        return governed::refusal(&e);
+    }
+    // The clause is appended after the statement: a comment would swallow it
+    // and the query would read the present instead of the past.
+    if input.sql.contains("--") || input.sql.contains("/*") {
+        return governed::refusal(&governed::GovError {
+            code: "invalid_input",
+            sqlstate: "22023",
+            message: "comments are not allowed in a time-travel query".into(),
+        });
+    }
+    let ts = match governed::timestamp_literal(&input.timestamp) {
+        Ok(t) => t,
+        Err(e) => return governed::refusal(&e),
+    };
+    let rewritten = format!("{} AS OF TIMESTAMP '{}'", input.sql.trim().trim_end_matches(';'), ts);
     let run = |d: &EmbeddedDatabase| d.query(&rewritten, &[]);
     match with_branch(db, &input.branch, run) {
-        Ok(rows) => ToolOutcome::ok(json!({
-            "branch": input.branch,
-            "timestamp": input.timestamp,
-            "count": rows.len(),
-            "rows": rows.iter().map(tuple_to_json).collect::<Vec<_>>(),
-        })),
-        Err(e) => ToolOutcome::err(format!("time-travel query failed: {e}")),
+        Ok(rows) => {
+            let (kept, truncated) = governed::cap_rows(
+                rows.iter().map(tuple_to_json).collect(),
+                super::principal::current_caps(),
+            );
+            let mut payload = json!({
+                "branch": input.branch,
+                "timestamp": input.timestamp,
+                "count": rows.len(),
+                "rows": kept,
+            });
+            let kept = kept_len(&payload);
+            governed::mark_truncated(&mut payload, truncated, kept);
+            ToolOutcome::ok(payload)
+        }
+        Err(e) => governed::engine_error("time-travel query failed", &e),
     }
 }
 

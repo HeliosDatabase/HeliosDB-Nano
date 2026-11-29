@@ -340,8 +340,8 @@ mod write_volume;
 // to `pub` so the benches compile.  External consumers should
 // still prefer the re-exports below.
 pub mod config;
-pub mod runtime_config; // heliosdb.auto.conf, ALTER SYSTEM, reload
 mod embedded_db_dump;
+pub mod runtime_config; // heliosdb.auto.conf, ALTER SYSTEM, reload
 pub(crate) mod trigger_runtime; // which triggers fire, on which transaction (the engine side of `sql::trigger_exec`)
 
 // Re-exports
@@ -25133,6 +25133,10 @@ impl EmbeddedDatabase {
         }
 
         if let Some((rows, _columns)) = self.try_handle_db_setting_statement_with_schema(sql)? {
+            return Ok(rows);
+        }
+
+        if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
             return Ok(rows);
         }
 

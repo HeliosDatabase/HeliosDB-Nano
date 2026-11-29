@@ -187,3 +187,59 @@ fn a_torn_last_line_is_not_glued_to_the_next_record() {
     }
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn cli_audit_verify_checks_dir_and_to_range() {
+    let d = tmp("cli_verify");
+    let w = ChainWriter::open(ChainConfig::new(&d)).unwrap();
+    for i in 0..3 {
+        w.append(entry(EventClass::Ddl, &format!("CREATE TABLE c{i}"))).unwrap();
+    }
+    drop(w);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_heliosdb-nano"))
+        .args(["audit", "verify", "--dir"])
+        .arg(&d)
+        .args(["--to", "2"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn audit_age_rotation_and_observability_metrics_token_config_load() {
+    let d = tmp("obs_cfg");
+    fs::create_dir_all(&d).unwrap();
+    let token_path = d.join("metrics.key");
+    fs::write(&token_path, "secret-metrics-key\nignored\n").unwrap();
+    let cfg_path = d.join("helios.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[audit]
+enabled = true
+max_segment_age_secs = 60
+
+[observability]
+metrics_allow_loopback = true
+metrics_token_file = {token_path:?}
+"
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = heliosdb_nano::Config::from_file(&cfg_path).unwrap();
+    assert_eq!(cfg.audit.max_segment_age_secs, 60);
+    assert!(cfg.observability.metrics_allow_loopback);
+    assert_eq!(
+        cfg.observability.resolve_metrics_token().unwrap().as_deref(),
+        Some("secret-metrics-key")
+    );
+    cfg.observability.metrics_token = Some("inline-key".to_string());
+    assert_eq!(
+        cfg.observability.resolve_metrics_token().unwrap().as_deref(),
+        Some("inline-key")
+    );
+    let _ = fs::remove_dir_all(&d);
+}

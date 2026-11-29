@@ -6276,6 +6276,12 @@ impl Evaluator {
                 }
             }
 
+            DataType::Interval => match value {
+                Value::Interval(micros) => Ok(Value::Interval(micros)),
+                Value::String(s) => crate::sql::Planner::parse_interval_text(&s).map(Value::Interval),
+                _ => Err(Error::query_execution(format!("Cannot cast {:?} to INTERVAL", value))),
+            },
+
             DataType::Uuid => match value {
                 Value::Uuid(u) => Ok(Value::Uuid(u)),
                 Value::String(s) => uuid::Uuid::parse_str(&s)
@@ -6317,11 +6323,6 @@ impl Evaluator {
                     value, target_type
                 ))),
             },
-
-            _ => Err(Error::query_execution(format!(
-                "CAST to {:?} not yet implemented",
-                target_type
-            ))),
         }
     }
 

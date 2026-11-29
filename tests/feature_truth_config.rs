@@ -71,22 +71,22 @@ fn all_keys() -> BTreeSet<String> {
 }
 
 fn sources(dirs: &[&str], skip: &[&str]) -> Vec<(String, String)> {
-    fn walk_dir(dir: &Path, skip: &[&str], out: &mut Vec<(String, String)>) {
+    fn walk_dir(root: &Path, dir: &Path, skip: &[&str], out: &mut Vec<(String, String)>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
-            let name = path.to_string_lossy().into_owned();
-            if skip.iter().any(|s| name.ends_with(s)) {
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+            if skip.iter().any(|s| rel == *s || rel.ends_with(s)) {
                 continue;
             }
             if path.is_dir() {
-                walk_dir(&path, skip, out);
+                walk_dir(root, &path, skip, out);
             } else if path
                 .extension()
                 .is_some_and(|e| e == "rs" || e == "toml" || e == "sh" || e == "py")
             {
                 if let Ok(text) = std::fs::read_to_string(&path) {
-                    out.push((name, text));
+                    out.push((rel, text));
                 }
             }
         }
@@ -94,7 +94,7 @@ fn sources(dirs: &[&str], skip: &[&str]) -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut out = Vec::new();
     for dir in dirs {
-        walk_dir(&root.join(dir), skip, &mut out);
+        walk_dir(root, &root.join(dir), skip, &mut out);
     }
     out
 }
@@ -201,7 +201,7 @@ fn every_key_is_inert_and_listed_or_set_by_a_test() {
     let tests: Vec<Words> = tests
         .into_iter()
         .filter_map(|(name, text)| {
-            if name.contains("/src/") {
+            if name.starts_with("src/") {
                 let at = text.find("#[cfg(test)]")?;
                 Some(words_of(&text[at..]))
             } else {

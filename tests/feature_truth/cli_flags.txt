@@ -21,9 +21,6 @@ archive prune --config | ha-online
 archive prune --disk-reserve | ha-online
 archive prune --recovery-window | ha-online
 dump --compression | backup
-dump --data-only | backup
-dump --schema-only | backup
-dump --tables | backup
 promote --allow-insecure-replication-remote | ha-online
 promote --physical-frame-timeout-secs | ha-online
 promote --physical-max-chunk-bytes | ha-online
@@ -96,6 +93,7 @@ start --idle-in-transaction-session-timeout | sessions-audit
 start --idle-session-timeout | sessions-audit
 start --join-memory-limit-mb | runtime-config
 start --max-connections-warn-percent | sessions-audit
+start --mysql-rsa-private-key | mysql-session
 start --mysql-tls-cert | runtime-config
 start --mysql-tls-key | runtime-config
 start --mysql-tls-post-quantum | runtime-config

@@ -1439,7 +1439,7 @@ impl TenantManager {
     /// the session's login role, whether that role is exempt, and the tenant
     /// in force.
     pub fn rls_identity(&self) -> crate::rls::RlsIdentity {
-        let role = crate::session_login_user_tls();
+        let role = self.rls.effective_role();
         let exempt = match role.as_deref() {
             None => true,
             Some(role) => self.rls.role_is_exempt(role),
@@ -1470,7 +1470,7 @@ impl TenantManager {
         if self.rls.has_owner_rights_views() {
             return true;
         }
-        match crate::session_login_user_tls() {
+        match self.rls.effective_role() {
             None => false,
             Some(role) => !self.rls.role_is_exempt(&role),
         }

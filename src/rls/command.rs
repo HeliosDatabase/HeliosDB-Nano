@@ -305,7 +305,7 @@ fn require_owner(storage: &StorageEngine, table: &str) -> Result<()> {
     if store::session_is_superuser(storage) {
         return Ok(());
     }
-    let role = crate::session_login_user_tls();
+    let role = store::effective_role_for(Some(storage));
     if store::table_owner(storage, table)?.as_deref() == role.as_deref() {
         return Ok(());
     }
@@ -319,7 +319,7 @@ fn resolve_roles(storage: &StorageEngine, roles: Vec<String>) -> Result<Vec<Stri
     let mut resolved = Vec::with_capacity(roles.len());
     for role in roles {
         let role = if role == CURRENT_ROLE {
-            match crate::session_login_user_tls() {
+            match store::effective_role_for(Some(storage)) {
                 Some(login) => login.to_string(),
                 None => "postgres".to_string(),
             }

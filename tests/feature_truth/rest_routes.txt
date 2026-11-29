@@ -56,6 +56,7 @@ POST rest /rpc/:function | pgwire-rest | answers 501 | no function is ever calle
 GET branches / | branches | 501 only when the branch manager is not available
 POST branches / | branches | 501 only when the branch manager is not available
 GET branches /:name | branches | 501 only when the branch manager is not available
+GET branches /:name/diff | branches | 501 only when the branch manager is not available
 DELETE branches /:name | branches | 501 only when the branch manager is not available
 POST branches /:name/merge | branches | 501 only when the branch manager is not available; the strategies the merge cannot honour are refused
 POST query /:name/execute | pgwire-rest | the marker is a comment about the user name recorded for cancellation

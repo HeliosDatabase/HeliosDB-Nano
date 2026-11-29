@@ -5845,7 +5845,6 @@ pub(super) fn datatype_to_oid(dt: &crate::DataType) -> i32 {
         // PostgreSQL has one array type per element type, whatever the number of dimensions.
         crate::DataType::Array(inner) if matches!(inner.as_ref(), crate::DataType::Array(_)) => datatype_to_oid(inner),
         crate::DataType::Array(inner) => super::param_infer::array_oid_of(datatype_to_oid(inner)).unwrap_or(705),
-        _ => 705, // Unknown
     }
 }
 

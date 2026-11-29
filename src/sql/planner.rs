@@ -6896,7 +6896,7 @@ impl<'a> Planner<'a> {
         Self::parse_interval_text(&value)
     }
 
-    fn parse_interval_text(value: &str) -> Result<i64> {
+    pub(crate) fn parse_interval_text(value: &str) -> Result<i64> {
         let tokens: Vec<&str> = value.split_whitespace().collect();
         if tokens.is_empty() || tokens.len() % 2 != 0 {
             return Err(Error::query_execution(format!(

@@ -85,7 +85,7 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
     }
 
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
-    let previous = unsafe { libc::signal(libc::SIGINT, on_sigint as libc::sighandler_t) };
+    let previous = unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t) };
 
     let mut scanner = StatementScanner::new();
     loop {

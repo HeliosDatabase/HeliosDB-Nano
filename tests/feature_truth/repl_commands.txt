@@ -31,7 +31,6 @@
 \ai embed | ai-baas | Embeddings not yet implemented
 # Answers with a fixed text whatever the database holds. No phrase gives these away:
 # they were found by reading the output.
-\show lsn | shell-attach | display toggled | says a display was toggled; nothing is displayed afterwards
 \ai templates | ai-baas | Available Templates: | a list compiled into the shell
 \ai template | ai-baas | Template:  | prints SQL compiled into the shell, or "not found"; creates nothing
 

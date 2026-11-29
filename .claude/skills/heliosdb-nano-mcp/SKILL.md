@@ -56,18 +56,49 @@ heliosdb-nano mcp --help \
 
 ## Recipes
 
-### Recipe 1: Stand up an MCP server (stdio transport)
-```bash
-heliosdb-nano start \
-    --data-dir ./mydata \
-    --mcp-stdio                    # exposes the JSON-RPC server on stdin/stdout
+### Recipe 1: Stand up an MCP server as an agent role (stdio transport)
+An MCP server works as one database role: every tool's SQL is checked against that role's
+grants and row-level security, and `current_user` is the role. There is no default role.
+```sql
+-- once, as an administrator (psql or the REPL):
+CREATE ROLE agent LOGIN;               -- LOGIN required; not SUPERUSER
+GRANT SELECT, INSERT ON notes TO agent;
 ```
-*(Exact flag varies by `mcp-endpoint` build — check `heliosdb-nano start --help` after enabling the feature; in some builds the MCP server is a separate `heliosdb-nano mcp serve` subcommand.)*
+```bash
+heliosdb-nano mcp serve --data-dir ./mydata --role agent [--config heliosdb.toml]
+```
+The server refuses to start for a role that does not exist, has no LOGIN, or is a superuser
+(unless `[mcp] allow_superuser = true`). Its log goes to stderr; stdout carries JSON-RPC only.
+
+What a role-bound session cannot do: the branch tools, the in-process tools (BM25, hybrid
+search, graph, `embed_and_store`) and `resources/*` answer `tool_unavailable` / an error,
+because they work past the privilege checks. `heliosdb_list_tables` lists only tables the role
+holds a privilege on; `heliosdb_schema` answers only for a table the role may read.
+
+Policy and caps (`[mcp]` in the configuration file):
+```toml
+[mcp]
+allow_batches = false     # one statement per heliosdb_query call
+max_rows = 10000          # rows past this are cut; the answer says truncated: true
+max_bytes = 8388608
+max_calls = 1000          # per session
+max_concurrent = 4        # per session
+
+[mcp.role.agent]
+allow = ["select", "insert"]   # statement classes: select insert update delete ddl branch
+
+[[mcp.tokens]]            # HTTP mount: each bearer token maps to exactly one role
+token_file = "/run/secrets/agent.token"
+role = "agent"
+```
+Tool errors are an envelope: `{"error", "code", "sqlstate_class", "correlation_id"}`. A
+permission failure and a missing object read the same; the full error is in the server log
+under the correlation id.
 
 ### Recipe 2: Wire into Claude Code
 ```bash
 # from the directory where you want Claude Code to find the server:
-claude mcp add heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata
+claude mcp add heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata --role agent
 
 # verify
 claude mcp list
@@ -150,9 +181,8 @@ The MCP server also exposes Resources via `resources/list` and `resources/read`.
 
 ## Pitfalls
 - **Feature gating**: every tool above requires the right cargo feature(s). `tools/list` returns only what's compiled in.
-- **Subcommand naming differs across builds**. Some builds expose MCP through `heliosdb-nano start --mcp-stdio`, others through a distinct `heliosdb-nano mcp serve …`. Run `--help` to confirm.
-- **Stdio transport conflicts with stdout logging.** When using stdio MCP, redirect tracing to stderr (`RUST_LOG=warn` and never log to stdout).
-- **`heliosdb_query` returns errors as JSON, not exceptions.** Agents must check the `error` field.
+- **stdio is `heliosdb-nano mcp serve --role <name>`; HTTP is the `/mcp` mount of `heliosdb-nano start`** (`[[mcp.tokens]]` maps tokens to roles; without it the single `--mcp-token` runs as the server's own account).
+- **`heliosdb_query` returns errors as JSON, not exceptions.** Agents must check `isError` and the envelope's `code`.
 - **Branches created via MCP persist** — agents that don't clean up `agent_run_*` branches leak state. Treat branches as fork-test-discard sandboxes: wrap agent runs with `branch_create` and always drop the branch in a `finally` block.
 - **`heliosdb_branch_merge` is last-writer-wins.** It moves the source's own changes with no conflict detection (see the MERGE section of `heliosdb-nano-branches`). An agent cannot verify that outcome: prefer discarding the branch and re-applying validated SQL via `heliosdb_query`.
 - **`heliosdb_embed_and_store` does not embed.** Despite its name it only adds the text to the in-process BM25 index (lost on restart); it computes no vector and writes no table.

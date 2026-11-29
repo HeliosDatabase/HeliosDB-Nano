@@ -1011,8 +1011,24 @@ pq_bits = 8
 # cache_size = 2147483648 # 2GB cache
 
 # NOTE: The former [ai], [ai.llm], [ai.embedding], [rag], [search], [wasm],
-# [mcp], and [storage.tuning] sections are reserved for HeliosDB-Full and are
+# and [storage.tuning] sections are reserved for HeliosDB-Full and are
 # not read by HeliosDB Nano.
+
+# --- MCP server (builds with the mcp-endpoint feature) ---
+# Every MCP session runs as a database role (LOGIN, not a superuser unless
+# allow_superuser). stdio: `heliosdb-nano mcp serve --data-dir <dir> --role agent`.
+# [mcp]
+# allow_superuser = false
+# allow_batches = false
+# max_rows = 10000
+# max_bytes = 8388608
+# max_calls = 1000
+# max_concurrent = 4
+# [[mcp.tokens]]          # HTTP mount: one token, one role
+# token_file = "/run/secrets/agent.token"
+# role = "agent"
+# [mcp.role.agent]
+# allow = ["select", "insert", "update", "delete"]
 
 # ============================================================================
 # SESSION CONFIGURATION (v3.1.0 - Multi-User ACID)

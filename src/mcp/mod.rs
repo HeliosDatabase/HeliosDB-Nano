@@ -22,15 +22,18 @@
 pub mod auth;
 pub mod auto_register;
 pub mod axum_routes;
+pub mod governed;
 #[cfg(feature = "graph-rag")]
 pub mod graphrag_tools;
 #[cfg(feature = "code-graph")]
 pub mod lsp_tools;
+pub mod principal;
 pub mod progress;
 pub mod protocol;
 pub mod resources;
 pub mod result_cache;
 pub mod rpc;
+pub mod serve;
 pub mod server;
 pub mod session;
 pub mod streaming;
@@ -39,6 +42,7 @@ pub mod unix_socket;
 
 pub use auth::{bind_safety_check, AuthError, McpAuth, Scope};
 pub use axum_routes::{attach as attach_mcp_routes, mcp_router, McpState};
+pub use principal::{call_tool_in_session, check_role, McpSession, SessionLimits};
 pub use progress::{emit as emit_progress, ChannelProgressSink, NoopProgressSink, ProgressEvent, ProgressSink};
 pub use protocol::{
     Capabilities, InitializeResult, JsonRpcError, JsonRpcRequest, JsonRpcResponse, Prompt, PromptArgument,
