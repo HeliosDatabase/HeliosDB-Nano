@@ -1306,6 +1306,9 @@ enum ConfigCommand {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    /// Administrative commands (`branch`, `ha`, `maintenance`, `mv`, `session`): run `<group> --help`.
+    #[command(external_subcommand)]
+    Admin(Vec<String>),
     /// Install/follow a closed physical receiver; never exposes SQL or serving readiness.
     Resync(ResyncArgs),
     /// Recover a STOPPED physical standby. --from-archive: advance it from
@@ -2380,6 +2383,16 @@ async fn run(cli: Cli) -> Result<()> {
                 )
                 .await
             }
+        }
+        Commands::Admin(ref words) => {
+            let code = if words.first().is_some_and(|w| heliosdb_nano::cli::admin::is_group(w)) {
+                heliosdb_nano::cli::admin::run(words)
+            } else {
+                eprintln!("error: unknown command {:?}", words.first());
+                heliosdb_nano::cli::admin::EXIT_USAGE
+            };
+            exit_with(code);
+            Ok(())
         }
         Commands::Resync(args) => run_physical_resync(args).await,
         Commands::Recover(args) => run_recover(args).await,
