@@ -863,6 +863,15 @@ fn do_time_travel(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     if let Err(e) = super::principal::current_policy().check(&input.sql) {
         return governed::refusal(&e);
     }
+    // The clause is appended after the statement: a comment would swallow it
+    // and the query would read the present instead of the past.
+    if input.sql.contains("--") || input.sql.contains("/*") {
+        return governed::refusal(&governed::GovError {
+            code: "invalid_input",
+            sqlstate: "22023",
+            message: "comments are not allowed in a time-travel query".into(),
+        });
+    }
     let ts = match governed::timestamp_literal(&input.timestamp) {
         Ok(t) => t,
         Err(e) => return governed::refusal(&e),

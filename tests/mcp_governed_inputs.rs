@@ -87,6 +87,14 @@ fn time_travel_hostile_arguments() {
         "sql": "DROP TABLE victim", "timestamp": "2030-01-01T00:00:00Z" }),
     );
     assert!(r.is_error);
+    // A trailing comment would swallow the appended AS OF clause.
+    let r = call_tool(
+        Some(&db),
+        "heliosdb_time_travel",
+        json!({ "sql": "SELECT * FROM victim --", "timestamp": "2030-01-01T00:00:00Z" }),
+    );
+    assert!(r.is_error);
+    assert_eq!(r.payload["code"], "invalid_input");
     assert!(table_survives(&db));
 }
 
