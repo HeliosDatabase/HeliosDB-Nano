@@ -19,8 +19,9 @@
 //!     context, installed by every session entry point (cases 1-4);
 //!   * the PG wire publishes the login name only AFTER authentication succeeds,
 //!     and refuses a startup packet with no `user` at all (cases 5-7);
-//!   * the MySQL wire publishes its handshake user (case 8 — trust-only
-//!     listener: the name is asserted by the client, never proved);
+//!   * the MySQL wire publishes its login user (case 8 runs the listener in
+//!     trust mode: the name is asserted by the client, never proved; with
+//!     accounts configured it is the authenticated login);
 //!   * the shared result cache is keyed by principal, so an answer computed for
 //!     alice is never served to bob — including when the identity is hidden
 //!     inside a view or a SQL UDF and the two SQL texts are byte-identical
