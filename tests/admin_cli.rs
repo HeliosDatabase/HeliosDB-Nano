@@ -58,7 +58,16 @@ fn commands_run_through_the_admin_socket() {
         .arg("start")
         .arg("--data-dir")
         .arg(&data)
-        .args(["--listen", "127.0.0.1", "--port", &ports::free_port().to_string(), "--http-port", "0", "--auth", "trust"])
+        .args([
+            "--listen",
+            "127.0.0.1",
+            "--port",
+            &ports::free_port().to_string(),
+            "--http-port",
+            "0",
+            "--auth",
+            "trust",
+        ])
         .env_remove("HELIOSDB_NANO_READY_FILE")
         .env_remove("HELIOSDB_PASSWORD")
         .stdin(Stdio::null())
@@ -73,10 +82,18 @@ fn commands_run_through_the_admin_socket() {
         if out.status.success() {
             break;
         }
-        assert!(Instant::now() < deadline, "server never answered: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            Instant::now() < deadline,
+            "server never answered: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         std::thread::sleep(Duration::from_millis(300));
     }
-    let create = bin().args(["branch", "create", "feat", "-d"]).arg(&data).output().unwrap();
+    let create = bin()
+        .args(["branch", "create", "feat", "-d"])
+        .arg(&data)
+        .output()
+        .unwrap();
     assert!(create.status.success(), "{}", String::from_utf8_lossy(&create.stderr));
     let list = bin()
         .args(["branch", "list", "--format", "json", "-d"])

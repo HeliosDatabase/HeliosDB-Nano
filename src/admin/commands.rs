@@ -303,11 +303,14 @@ impl AdminCommand {
                 .or(spec.default)
                 .ok_or_else(|| format!("missing argument <{}>", spec.name))?;
             let ok = !value.is_empty()
-                && value.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || c == '_' || (spec.kind == ArgKind::Node && c == '-')
-                });
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || (spec.kind == ArgKind::Node && c == '-'));
             if !ok {
-                return Err(format!("argument <{}> has characters that are not allowed: {value:?}", spec.name));
+                return Err(format!(
+                    "argument <{}> has characters that are not allowed: {value:?}",
+                    spec.name
+                ));
             }
             sql = sql.replace(&format!("{{{}}}", spec.name), value);
         }
@@ -329,7 +332,9 @@ pub fn reference_markdown() -> String {
          running. A command marked *confirm* asks on a terminal and needs `--yes` otherwise.\n",
     );
     for group in groups() {
-        out.push_str(&format!("\n## {group}\n\n| CLI | Shell | SQL | What it does |\n|---|---|---|---|\n"));
+        out.push_str(&format!(
+            "\n## {group}\n\n| CLI | Shell | SQL | What it does |\n|---|---|---|---|\n"
+        ));
         for c in COMMANDS.iter().filter(|c| c.group == group) {
             let args: String = c
                 .args
@@ -366,7 +371,13 @@ mod tests {
             assert!(!c.sql.trim().is_empty(), "{} {}: no statement", c.group, c.verb);
             assert!(!c.summary.is_empty(), "{} {}: no summary", c.group, c.verb);
             for spec in c.args {
-                assert!(c.sql.contains(&format!("{{{}}}", spec.name)), "{} {}: <{}> unused", c.group, c.verb, spec.name);
+                assert!(
+                    c.sql.contains(&format!("{{{}}}", spec.name)),
+                    "{} {}: <{}> unused",
+                    c.group,
+                    c.verb,
+                    spec.name
+                );
             }
             let defaults: Vec<Option<String>> = vec![None; c.args.len()];
             let sample: Vec<Option<String>> = c
@@ -402,7 +413,10 @@ mod tests {
             for _ in c.args.iter().filter(|a| a.default.is_none()) {
                 line.push_str(" x1");
             }
-            assert!(crate::repl::MetaCommand::parse(&line).is_some(), "{line} does not parse");
+            assert!(
+                crate::repl::MetaCommand::parse(&line).is_some(),
+                "{line} does not parse"
+            );
         }
     }
 
@@ -418,13 +432,19 @@ mod tests {
     #[test]
     fn render_rejects_injection_and_fills_defaults() {
         let c = find("branch", "create").unwrap();
-        assert_eq!(c.render(&[Some("dev".into()), None]).unwrap(), "CREATE BRANCH dev FROM main");
+        assert_eq!(
+            c.render(&[Some("dev".into()), None]).unwrap(),
+            "CREATE BRANCH dev FROM main"
+        );
         assert!(c.render(&[Some("a; DROP TABLE t".into()), None]).is_err());
         assert!(c.render(&[None, None]).is_err());
         let s = find("ha", "switchover").unwrap();
         assert_eq!(s.render(&[Some("node-2".into())]).unwrap(), "SWITCHOVER TO 'node-2'");
         let m = find("branch", "merge").unwrap();
-        assert_eq!(m.render(&[Some("dev".into()), None]).unwrap(), "MERGE BRANCH dev INTO main");
+        assert_eq!(
+            m.render(&[Some("dev".into()), None]).unwrap(),
+            "MERGE BRANCH dev INTO main"
+        );
     }
 
     /// `docs/reference/admin-commands.md` is what the table generates. Run

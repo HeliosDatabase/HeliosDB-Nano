@@ -60,7 +60,11 @@ pub fn build_command() -> Command {
                         .value_parser(["table", "json", "csv"])
                         .default_value("table"),
                 )
-                .arg(Arg::new("role").long("role").default_value(crate::admin::BOOTSTRAP_SUPERUSER))
+                .arg(
+                    Arg::new("role")
+                        .long("role")
+                        .default_value(crate::admin::BOOTSTRAP_SUPERUSER),
+                )
                 .arg(Arg::new("yes").long("yes").short('y').action(ArgAction::SetTrue));
             for spec in c.args {
                 let mut a = Arg::new(spec.name).value_name(spec.name).help(spec.help);
@@ -97,7 +101,8 @@ pub fn format_rows(rows: &crate::admin::client::AdminRows, format: &str) -> Stri
                     for (name, v) in rows.columns.iter().zip(r) {
                         m.insert(
                             name.clone(),
-                            v.as_ref().map_or(serde_json::Value::Null, |s| serde_json::Value::String(s.clone())),
+                            v.as_ref()
+                                .map_or(serde_json::Value::Null, |s| serde_json::Value::String(s.clone())),
                         );
                     }
                     serde_json::Value::Object(m)
@@ -147,7 +152,10 @@ fn confirm(c: &AdminCommand, sql: &str, yes: bool) -> bool {
         return true;
     }
     if !std::io::stdin().is_terminal() {
-        eprintln!("{} changes or removes something: pass --yes to confirm ({sql})", c.cli_path());
+        eprintln!(
+            "{} changes or removes something: pass --yes to confirm ({sql})",
+            c.cli_path()
+        );
         return false;
     }
     eprint!("{sql} -- continue? [y/N] ");
@@ -190,7 +198,10 @@ pub fn run(args: &[String]) -> i32 {
     let socket = if let Some(path) = vm.get_one::<String>("socket") {
         std::path::PathBuf::from(path)
     } else {
-        let dir = vm.get_one::<String>("data-dir").cloned().unwrap_or_else(|| "./heliosdb-data".into());
+        let dir = vm
+            .get_one::<String>("data-dir")
+            .cloned()
+            .unwrap_or_else(|| "./heliosdb-data".into());
         match locate(AdminLocator::DataDir(std::path::Path::new(&dir))) {
             Ok(e) => e.socket,
             Err(why) => {
@@ -257,7 +268,10 @@ mod tests {
     #[test]
     fn no_group_shadows_a_built_in_subcommand() {
         for group in commands::groups() {
-            assert!(!BUILT_IN_SUBCOMMANDS.contains(&group), "group {group} is a built-in subcommand");
+            assert!(
+                !BUILT_IN_SUBCOMMANDS.contains(&group),
+                "group {group} is a built-in subcommand"
+            );
         }
     }
 

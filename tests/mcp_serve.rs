@@ -38,5 +38,8 @@ fn mcp_serve_answers_tools_list_on_stdout() {
     }
     let answer: serde_json::Value = serde_json::from_str(lines[lines.len() - 1]).unwrap();
     assert_eq!(answer["id"], 1, "{answer}");
-    assert!(answer["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()), "{answer}");
+    assert!(
+        answer["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()),
+        "{answer}"
+    );
 }

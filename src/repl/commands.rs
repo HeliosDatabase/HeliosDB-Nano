@@ -158,7 +158,10 @@ fn run_admin_command(db: &EmbeddedDatabase, words: &[String]) -> Result<()> {
                 .yellow()
             );
         }
-        println!("{}", "Administrative commands (\\admin <group> <verb> [args] [--yes]):".bold());
+        println!(
+            "{}",
+            "Administrative commands (\\admin <group> <verb> [args] [--yes]):".bold()
+        );
         for c in commands::COMMANDS {
             let args: String = c
                 .args
@@ -171,7 +174,11 @@ fn run_admin_command(db: &EmbeddedDatabase, words: &[String]) -> Result<()> {
                     }
                 })
                 .collect();
-            println!("  {:<44} {}", format!("{} {}{args}", c.group, c.verb), c.summary.dimmed());
+            println!(
+                "  {:<44} {}",
+                format!("{} {}{args}", c.group, c.verb),
+                c.summary.dimmed()
+            );
         }
         return Ok(());
     };
@@ -203,8 +210,12 @@ fn run_admin_command(db: &EmbeddedDatabase, words: &[String]) -> Result<()> {
             if rows.is_empty() {
                 println!("{}", "(no rows)".dimmed());
             } else {
-                let schema =
-                    Schema::new(columns.into_iter().map(|name| Column::new(name, DataType::Text)).collect());
+                let schema = Schema::new(
+                    columns
+                        .into_iter()
+                        .map(|name| Column::new(name, DataType::Text))
+                        .collect(),
+                );
                 println!("{}", formatter::format_results(&rows, &schema));
             }
         }
