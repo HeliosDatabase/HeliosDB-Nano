@@ -2485,6 +2485,8 @@ struct MergeEnds<'a> {
     source_chain: &'a [u64],
     /// Empty for main.
     target_chain: &'a [u64],
+    /// What to do with rows both sides changed (`branch_diff`).
+    strategy: super::MergeStrategy,
 }
 
 /// What a merge changes on its target (`StorageEngine::plan_branch_merge`).
@@ -13003,7 +13005,7 @@ impl StorageEngine {
         &self,
         source_name: &str,
         target_name: &str,
-        _strategy: super::MergeStrategy,
+        strategy: super::MergeStrategy,
         source_goes_after: bool,
         requested_fk_policy: MergeFkPolicy,
     ) -> Result<super::MergeResult> {
@@ -13100,6 +13102,7 @@ impl StorageEngine {
             merge_to_main,
             source_chain: &source_chain,
             target_chain: &target_chain,
+            strategy,
         };
 
         let mut intent = match pending {
@@ -13378,6 +13381,7 @@ impl StorageEngine {
         policy: MergeFkPolicy,
     ) -> Result<MergeIntent> {
         let plan = self.plan_under_exclusion(ends, owner, locks, policy)?;
+        self.settle_merge_conflicts(ends.source_name, ends.target_name, ends.source_chain, ends.strategy)?;
         self.refuse_merged_tables_too_large(ends, &plan.tables)?;
         self.validate_merge_keys(ends, &plan.steps, &plan.tables)?;
         self.validate_merge_fks(ends, &plan.steps, &plan.tables, &plan.tables, policy)?;

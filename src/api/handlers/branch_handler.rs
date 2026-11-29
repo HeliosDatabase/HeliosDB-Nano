@@ -11,8 +11,7 @@ use tracing::{error, info, warn};
 
 use crate::api::{
     models::{
-        branch::MergeStrategyDto, ApiError, BranchListResponse, BranchResponse, CreateBranchRequest,
-        MergeBranchRequest, MergeBranchResponse,
+        ApiError, BranchListResponse, BranchResponse, CreateBranchRequest, MergeBranchRequest, MergeBranchResponse,
     },
     server::AppState,
 };
@@ -232,16 +231,16 @@ pub async fn delete_branch(State(state): State<AppState>, Path(name): Path<Strin
 /// # Request Body
 ///
 /// - target: Target branch name to merge into
-/// - strategy: Merge strategy — `auto` (default) or `theirs`. The merge is
-///   last-writer-wins with the source branch winning (the engine's MERGE, the
-///   one `MERGE BRANCH` runs) and detects no conflicts, so `manual` and `ours`
-///   are refused with 422 rather than silently ignored.
+/// - strategy: `auto` (default: refuse rows both sides changed when the fork
+///   point is known, else the source wins), `manual` (refuse rows both sides
+///   changed), `theirs` (the source wins them) or `ours` (the target keeps
+///   them): `MERGE BRANCH … WITH (strategy = …)`.
 ///
 /// # Response
 ///
 /// - 200 OK: Merge completed, returns MergeBranchResponse
-/// - 422 Unprocessable Entity: Branches are not in valid state for merge, or
-///   the strategy is `manual` / `ours`
+/// - 422 Unprocessable Entity: Branches are not in valid state for merge
+/// - an error naming the conflicting rows when the strategy refuses them
 /// - 404 Not Found: Source or target branch not found
 /// - 500 Internal Server Error: Database error
 /// - 501 Not Implemented: Branching not enabled
@@ -263,26 +262,17 @@ pub async fn merge_branch(
 
     // sprinter 6bc4a4040eb7 (B1 second fix pass): the engine's MERGE — the one
     // `MERGE BRANCH` runs — which copies the source's TABLE rows into the
-    // target. This route used to call `BranchManager::merge_branch`, which
-    // reads the manager's binary key-value overlay keys; SQL never writes
-    // those, so a merge of a branch written through the REST/SQL routes
-    // copied nothing and still reported success. The engine merge is
-    // last-writer-wins with the source winning and detects no conflicts, so
-    // only the strategies that mean exactly that are accepted: `auto` (the
-    // default, "prefer source") and `theirs` ("always prefer source").
-    // `manual` and `ours` are refused, as `MERGE BRANCH … WITH
-    // (conflict_resolution = …)` is, rather than silently ignored.
-    if matches!(request.strategy, MergeStrategyDto::Manual | MergeStrategyDto::Ours) {
-        return Err(ApiError::unprocessable_entity(format!(
-            "merge strategy {:?} is not implemented: merges are last-writer-wins (the source branch \
-             wins) and conflicts are never detected; use \"auto\" or \"theirs\"",
-            request.strategy
-        )));
-    }
+    // target (this route used to call `BranchManager::merge_branch`, whose keys
+    // SQL never writes). The strategy is the SQL one: `auto` refuses rows both
+    // sides changed when the fork point is known (else the source wins),
+    // `manual` = `fail` (refuses them), `theirs` = `source_wins`, `ours` =
+    // `target_wins` (see `storage::branch_diff`).
+    let strategy: crate::storage::MergeStrategy = request.strategy.into();
     // Off the async worker (sprinter ccebc95977f1, `runtime_offload`): the merge
     // moves every changed row synchronously.
-    let merged =
-        crate::runtime_offload::offload_statement(|| state.db.merge_branch_into(&source_name, &request.target));
+    let merged = crate::runtime_offload::offload_statement(|| {
+        state.db.merge_branch_into_with(&source_name, &request.target, strategy)
+    });
     let merge_result = merged.map_err(|e| {
         error!("Failed to merge '{}' into '{}': {}", source_name, request.target, e);
         ApiError::from(e)
@@ -290,12 +280,26 @@ pub async fn merge_branch(
 
     let message = if merge_result.completed {
         if merge_result.conflicts.is_empty() {
-            // v10.2: the merge is last-writer-wins and never looks for
-            // conflicts, so "with no conflicts" was a claim nothing checked.
-            format!(
-                "merged {} keys from '{}' into '{}'; conflicts are not detected",
-                merge_result.merged_keys, source_name, request.target
-            )
+            // Conflicts are looked for only when the fork point is known
+            // (into main, from a branch of main, with time travel on): say
+            // which, rather than claim "no conflicts" nothing checked.
+            let known = state
+                .db
+                .storage
+                .compare_branches(&source_name, &request.target, Some(""))
+                .map(|comparison| comparison.three_way)
+                .unwrap_or(false);
+            if known {
+                format!(
+                    "merged {} keys from '{}' into '{}'; strategy {:?}",
+                    merge_result.merged_keys, source_name, request.target, request.strategy
+                )
+            } else {
+                format!(
+                    "merged {} keys from '{}' into '{}'; conflicts are not detected for this pair",
+                    merge_result.merged_keys, source_name, request.target
+                )
+            }
         } else {
             format!(
                 "Successfully merged {} keys from '{}' into '{}' with {} conflicts resolved",
@@ -323,6 +327,46 @@ pub async fn merge_branch(
         completed: merge_result.completed,
         message,
     }))
+}
+
+/// What a branch changed, against a target
+///
+/// GET /v1/branches/:name/diff?target=main[&table=t]
+///
+/// The rows of `hdb_branch_diff(name, target [, table])` and the counts of
+/// `hdb_branch_diff_summary`, as JSON (`sql::branch_diff_functions::diff_json`).
+/// `target` defaults to `main`.
+///
+/// # Response
+///
+/// - 200 OK: `{source, target, conflicts_known, conflicts, summary, rows}`
+/// - 404 Not Found: Source or target branch not found
+/// - 501 Not Implemented: Branching not enabled
+pub async fn diff_branch(
+    State(state): State<AppState>,
+    Path(source_name): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if state.db.storage.branch_manager().is_none() {
+        return Err(ApiError::new(
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            "BranchingNotEnabled",
+            "Database branching is not enabled for this instance",
+        ));
+    }
+    let target = params.get("target").map_or("main", String::as_str).to_string();
+    let table = params.get("table").cloned();
+    let compared = crate::runtime_offload::offload_statement(|| {
+        state
+            .db
+            .storage
+            .compare_branches(&source_name, &target, table.as_deref())
+    });
+    let comparison = compared.map_err(|e| {
+        warn!("Failed to diff '{}' against '{}': {}", source_name, target, e);
+        ApiError::from(e)
+    })?;
+    Ok(Json(crate::sql::branch_diff_functions::diff_json(&comparison)))
 }
 
 #[cfg(test)]

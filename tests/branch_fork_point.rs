@@ -402,7 +402,8 @@ fn merging_a_branch_that_changed_nothing_changes_nothing() {
 }
 
 /// The branch changed row A, main changed row B: main keeps its B, and takes the
-/// branch's A. A row both changed is last-writer-wins, the branch being last.
+/// branch's A. A row both changed is a conflict: the default merge refuses it,
+/// and `strategy = 'source_wins'` takes the branch's.
 #[test]
 fn merging_keeps_what_main_changed_and_the_branch_did_not() {
     for family in FAMILIES {
@@ -413,7 +414,10 @@ fn merging_keeps_what_main_changed_and_the_branch_did_not() {
         on(&db, "r", family, "UPDATE t SET v = $1 WHERE id = $2", &[i(300), i(3)]);
         ok(&db, family, "UPDATE t SET v = $1 WHERE id = $2", &[i(21), i(2)]);
         ok(&db, family, "UPDATE t SET v = $1 WHERE id = $2", &[i(31), i(3)]);
-        db.execute("MERGE BRANCH r INTO main").unwrap();
+        let err = db.execute("MERGE BRANCH r INTO main").unwrap_err();
+        assert!(err.to_string().contains("1 conflicting row(s)"), "[{family:?}] {err}");
+        db.execute("MERGE BRANCH r INTO main WITH (strategy = 'source_wins')")
+            .unwrap();
         assert_eq!(
             pairs(&rows(&db, family, "SELECT id, v FROM t")),
             vec![(1, 100), (2, 21), (3, 300)],

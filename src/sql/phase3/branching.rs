@@ -319,19 +319,29 @@ impl BranchingParser {
             let value = value.as_str();
 
             match key.as_str() {
-                "conflict_resolution" => {
-                    let resolution = match value.to_lowercase().as_str() {
-                        "branch_wins" => ConflictResolution::BranchWins,
+                "conflict_resolution" | "strategy" => {
+                    let resolution = match value.trim_matches('\'').to_lowercase().as_str() {
+                        "branch_wins" | "source_wins" => ConflictResolution::BranchWins,
                         "target_wins" => ConflictResolution::TargetWins,
                         "fail" => ConflictResolution::Fail,
+                        "manual" => {
+                            return Err(Error::query_execution(format!(
+                                "MERGE BRANCH {key} = 'manual' {}: use 'fail' with dry_run = true to list the \
+                                 conflicts, then 'source_wins' or 'target_wins'",
+                                crate::error::BRANCH_STATEMENT_UNSUPPORTED_MARKER
+                            )))
+                        }
                         _ => {
                             return Err(Error::query_execution(format!(
-                                "Invalid conflict_resolution: {}",
-                                value
+                                "Invalid {key}: {value} (expected 'fail', 'source_wins' or 'target_wins')"
                             )))
                         }
                     };
                     options.push(MergeOption::ConflictResolution(resolution));
+                }
+                "dry_run" => {
+                    let dry_run = Self::parse_option_bool(&key, value)?;
+                    options.push(MergeOption::DryRun(dry_run));
                 }
                 "delete_branch_after" => {
                     let delete = Self::parse_option_bool(&key, value)?;

@@ -1,6 +1,6 @@
 ---
 name: heliosdb-nano-branches
-description: Database branching in HeliosDB-Nano — ephemeral fork-test-discard sandboxes. Create a branch from main or any other branch (a fork: what the parent does later does not show on it), make isolated changes, validate, then discard. The primary pattern for agent sandboxes, migration rehearsals, A/B experiments, and short-lived "what if" workspaces. MERGE BRANCH does move rows, but it is last-writer-wins with no conflict detection — prefer fork-test-discard for anything you cannot verify afterwards. Use this when the user says "branch", "fork the database", or wants to try a destructive change without affecting production data.
+description: Database branching in HeliosDB-Nano — ephemeral fork-test-discard sandboxes. Create a branch from main or any other branch (a fork: what the parent does later does not show on it), make isolated changes, validate, then discard. The primary pattern for agent sandboxes, migration rehearsals, A/B experiments, and short-lived "what if" workspaces. MERGE BRANCH moves rows and, into main from a branch of main, detects rows both sides changed (refused by default; `strategy = 'source_wins' | 'target_wins'`, `dry_run = true`); `hdb_branch_diff` lists what a branch changed. Use this when the user says "branch", "fork the database", or wants to try a destructive change without affecting production data.
 allowed-tools: Bash(heliosdb-nano *), Bash(psql *), Read
 ---
 
@@ -154,18 +154,22 @@ cannot change them for main either.
 a merge, plus branch deletions carrying over, rows unique to each side surviving, and
 large diffs applying.
 
-**But conflicts are not detected.** Per `CHANGELOG.md` [4.16.0] *"Known limitations"*:
+**Conflicts are detected** when the target is main, the branch was forked from main, and time
+travel is on (the default). The comparison is against the fork point (main `AS OF` the branch's creation):
 
-> Branch merging is last-writer-wins. Conflicts are not detected and merge strategies
-> are not implemented.
+```sql
+SELECT * FROM hdb_branch_diff('dev', 'main');          -- one row per row dev changed (+ optional table arg)
+SELECT * FROM hdb_branch_diff_summary('dev', 'main');  -- per table: inserted, updated, deleted, conflicting
+MERGE BRANCH dev INTO main WITH (dry_run = true);      -- the same rows, nothing written
+MERGE BRANCH dev INTO main;                             -- strategy 'fail' (default): refused 55000 on a conflict
+MERGE BRANCH dev INTO main WITH (strategy = 'target_wins');  -- or 'source_wins'
+```
 
-Consequences:
-- If both `main` and the branch changed the same row, **you get no warning** — one
-  value silently wins.
-- `MERGE BRANCH … WITH (conflict_resolution = 'branch_wins' | 'target_wins')` now
-  **errors with *not implemented***. It previously returned success while doing
-  nothing. Remove the option to get last-writer-wins, which is what you were
-  already getting.
+- A row changed only on main is kept; changed on both to the same value is no conflict; changed on both
+  differently, or deleted on one side and changed on the other, is a conflict.
+- Into another branch, or with time travel off, conflicts are not known: the default merge is
+  last-writer-wins (the branch's rows win) and `fail` / `target_wins` are refused (0A000).
+- `strategy = 'manual'` is refused (0A000). `conflict_resolution` is another name for `strategy`.
 - `WITH (delete_branch_after = true)` **is** honoured and works. On a branch with a child, merged or not,
   it is refused (`2BP01`, naming the child) before anything is merged, as the drop would be.
 
@@ -175,13 +179,13 @@ unless the branch changed that same row, and then the branch's wins. The branch'
 unless the target's definition moved (below). When the merge has finished, the source's keys are deleted,
 once no live branch reads through it.
 
-**Guidance:** agent runs should always discard, never merge: an agent cannot verify a last-writer-wins
-outcome. For anything else, check what the target did since the fork, or fork-test-discard and re-run the
+**Guidance:** before merging, read `hdb_branch_diff` or run the merge with `dry_run = true`; into a
+branch (no conflict detection) prefer fork-test-discard. For anything else, check what the target did since the fork, or fork-test-discard and re-run the
 validated SQL on the target.
 
 ### What MERGE refuses, and what it finishes
 
-Two writers of the same row are still last-writer-wins, as above. These are not: each
+Besides conflicting rows (above), each of these
 is refused **before anything changes**, the source stays `Active`, and it can be merged
 once the cause is gone.
 
@@ -312,7 +316,7 @@ UPDATE orders SET currency = 'EUR' WHERE customer_country = 'DE';
 
 -- 4b. Alternative: MERGE it back. Carries the column and the branch's own rows; refused
 --     if main changed the table's definition since the fork. Rows both changed are
---     last-writer-wins.
+--     refused (see them with WITH (dry_run = true)) unless a strategy is named.
 -- USE BRANCH main;
 -- MERGE BRANCH migration_v3_to_v4 INTO main WITH (delete_branch_after = true);
 -- SELECT currency, COUNT(*) FROM orders GROUP BY currency;
@@ -361,18 +365,17 @@ DROP DATABASE BRANCH agent_run_42;       -- always discard at end
 ```
 This is the recommended pattern for letting an LLM execute SQL against a real DB
 without write risk to `main` — and the primary reason branches exist. Agent runs
-should fork, test, and discard; **they should not merge**, because an agent cannot
-verify a last-writer-wins outcome.
+should fork, test, and discard. If an agent merges, it should dry-run first
+(`MERGE BRANCH … WITH (dry_run = true)` or `hdb_branch_diff`) and keep the default
+`fail` strategy, so a row main changed meanwhile is never silently overwritten.
 
 ### Recipe 5: A/B experiment routing (`ha-ab-testing` feature)
 With `--features ha-ab-testing`, branches can be wired to traffic-split experiment
 rules. See `docs/guides/ha_cluster_tutorial.md` and the `heliosdb-nano-server` skill.
 
 ## Pitfalls
-- **Merge does not detect conflicts.** A row both the target and the branch changed is
-  last-writer-wins, silently, the branch being last. Verify after any merge where the target may
-  have moved, or prefer fork-test-discard.
-- **`conflict_resolution` is rejected**, not ignored — the statement errors on ≥4.16.0.
+- **Conflict detection is into main only** (from a branch of main, time travel on). Into a branch a row
+  both sides changed is last-writer-wins, the branch being last.
 - **Merge is "source into current"** for the library API. `db.merge_branch("dev")`
   merges `dev` into whatever branch you are on. Switch first, then merge.
 - **Branches are per-DB-instance.** A branch created on one node is local to that node (a
@@ -400,9 +403,11 @@ rules. See `docs/guides/ha_cluster_tutorial.md` and the `heliosdb-nano-server` s
   of service; a statement that starts on the branch meanwhile is refused at once
   with SQLSTATE `55006` ("is being dropped or merged; retry"), and a session bound
   to a branch that is gone gets `3D000` until it `USE`s another branch.
-- **The REST merge route** (`POST /v1/branches/:name/merge`) accepts only
-  `strategy` `auto` (default) or `theirs`; `manual` and `ours` are refused with 422,
-  because the merge is last-writer-wins with the source winning.
+- **The REST merge route** (`POST /v1/branches/:name/merge`) takes `strategy` `auto`
+  (default), `manual` (= `fail`), `theirs` (= `source_wins`) or `ours` (= `target_wins`);
+  `GET /v1/branches/:name/diff?target=main` returns the diff as JSON. In the shell:
+  `\branch diff dev main`, `\branch merge dev main --dry-run --strategy target_wins`.
+  MCP: `heliosdb_branch_diff`, and `strategy` / `dry_run` on `heliosdb_branch_merge`.
 
 ### Fixed in v4.18.0 — do not work around these any more
 - **A branch that ever had a child could not be dropped.** The parent's children list

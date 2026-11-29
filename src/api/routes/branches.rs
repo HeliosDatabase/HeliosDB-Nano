@@ -18,6 +18,7 @@ use crate::api::{handlers::branch_handler, server::AppState};
 /// - `GET /v1/branches/:name` - Get branch details
 /// - `DELETE /v1/branches/:name` - Delete a branch
 /// - `POST /v1/branches/:name/merge` - Merge branches
+/// - `GET /v1/branches/:name/diff?target=main[&table=t]` - What a branch changed
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(branch_handler::list_branches))
@@ -25,6 +26,7 @@ pub fn routes() -> Router<AppState> {
         .route("/:name", get(branch_handler::get_branch))
         .route("/:name", delete(branch_handler::delete_branch))
         .route("/:name/merge", post(branch_handler::merge_branch))
+        .route("/:name/diff", get(branch_handler::diff_branch))
 }
 
 #[cfg(test)]
@@ -50,8 +52,8 @@ mod tests {
         drop(router);
     }
 
-    /// v10.2: the merge never looks for conflicts, so its message must not
-    /// claim there were none.
+    /// The message never claims "no conflicts": it names the strategy when
+    /// conflicts were looked for, and says they were not otherwise.
     #[tokio::test]
     #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
     async fn merge_message_does_not_claim_no_conflicts() {
@@ -89,6 +91,6 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         assert!(status.is_success(), "{status}: {text}");
         assert!(!text.contains("no conflicts"), "{text}");
-        assert!(text.contains("conflicts are not detected"), "{text}");
+        assert!(text.contains("merged "), "{text}");
     }
 }

@@ -2509,6 +2509,8 @@ pub enum MergeOption {
     ConflictResolution(ConflictResolution),
     /// delete_branch_after = true
     DeleteBranchAfter(bool),
+    /// dry_run = true: report what the merge would do, change nothing
+    DryRun(bool),
 }
 
 /// Conflict resolution strategy
@@ -2890,6 +2892,9 @@ impl LogicalPlan {
                 column_alias,
                 ..
             } => {
+                if let Some(schema) = crate::sql::branch_diff_functions::schema(function_name, alias.as_deref()) {
+                    return Arc::new(schema);
+                }
                 // Table functions produce a virtual table with a single column
                 use crate::DataType;
                 let col_name = match function_name.as_str() {

@@ -49,34 +49,18 @@ fn merge_branch_into_main_moves_rows_that_a_select_can_see() {
     );
 }
 
-/// `conflict_resolution` parses (the paren bug is fixed) but must NOT silently
-/// succeed: `StorageEngine::merge_branch` ignores the strategy and hard-codes
-/// `conflicts: Vec::new()`, so honouring the option is impossible today. Silent
-/// acceptance would tell a caller who asked for 'target_wins' that a
-/// last-writer-wins merge completed with 0 conflicts.
+/// `conflict_resolution` is honoured now (conflicts are detected): 'branch_wins'
+/// merges a branch-only change like a plain merge.
 #[test]
-fn merge_branch_rejects_conflict_resolution_as_unimplemented() {
+fn merge_branch_accepts_conflict_resolution() {
     let db = seeded();
     db.execute("CREATE BRANCH dev AS OF NOW").unwrap();
     db.execute("USE BRANCH dev").unwrap();
     db.execute("INSERT INTO t VALUES (2, 'dev_row')").unwrap();
     db.execute("USE BRANCH main").unwrap();
 
-    let err = db
-        .execute("MERGE BRANCH dev INTO main WITH (conflict_resolution = 'branch_wins')")
-        .expect_err("conflict_resolution must not be silently ignored");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("not implemented"),
-        "the error must say the option is unimplemented, not that the key is unknown: {msg}"
-    );
-    assert!(
-        !msg.contains("(conflict_resolution"),
-        "and it must not be the old paren parse error: {msg}"
-    );
-
-    // The plain merge still works — only the unhonourable option is refused.
-    db.execute("MERGE BRANCH dev INTO main").unwrap();
+    db.execute("MERGE BRANCH dev INTO main WITH (conflict_resolution = 'branch_wins')")
+        .unwrap();
     assert_eq!(ids_on_current_branch(&db), vec![1, 2]);
 }
 

@@ -2763,6 +2763,9 @@ enum BranchStatement {
     /// the others are: the params family has no grammar for it, and this gate is
     /// in both families, the query path and the wire listeners. It binds nothing.
     AbortMerge(String),
+    /// `MERGE BRANCH x INTO y WITH (dry_run = true)`: the merge's diff rows,
+    /// nothing written. Answered here so both families return its rows.
+    MergeDryRun(String, String),
 }
 
 impl BranchStatement {
@@ -3577,7 +3580,11 @@ impl EmbeddedDatabase {
                 if !starts_with_icase(trimmed, "MERGE ") {
                     return Ok(None);
                 }
-                Ok(sql::Parser::parse_merge_branch_abort(trimmed).map(BranchStatement::AbortMerge))
+                if let Some(name) = sql::Parser::parse_merge_branch_abort(trimmed) {
+                    return Ok(Some(BranchStatement::AbortMerge(name)));
+                }
+                Ok(sql::branch_diff_functions::parse_dry_run(trimmed)
+                    .map(|(source, target)| BranchStatement::MergeDryRun(source, target)))
             }
             Some(b'S' | b's' | b'R' | b'r') => {
                 // Only a SET / SHOW / RESET that names `heliosdb.branch` is one of
@@ -3666,6 +3673,7 @@ impl EmbeddedDatabase {
             // One row per table the abandoned merge may have partially changed:
             // nothing undoes that, so the statement says what to look at.
             BranchStatement::AbortMerge(name) => {
+                sql::branch_diff_functions::refuse_unless_superuser(&self.storage, "merge a branch")?;
                 // Up front, in the standard words: its primary's merge replicates.
                 self.refuse_write_on_physical_standby("MERGE BRANCH ... ABORT")?;
                 let tables = self.storage.abort_branch_merge(&name)?;
@@ -3682,6 +3690,10 @@ impl EmbeddedDatabase {
                         .collect(),
                     Self::typed_result_schema("tables_possibly_changed", DataType::Text),
                 ))
+            }
+            BranchStatement::MergeDryRun(source, target) => {
+                let (schema, rows) = sql::branch_diff_functions::dry_run(&self.storage, &source, &target)?;
+                Ok((rows, schema))
             }
         }
     }
@@ -3701,6 +3713,18 @@ impl EmbeddedDatabase {
         if statement.binds_the_session() && self.session_has_open_transaction(session_id) {
             return Err(Error::branch_switch_in_transaction());
         }
+        // A dry run reads rows, and says who may (`branch_diff_functions::dry_run`):
+        // the wire listeners call this before any entry point has put the
+        // session's login and backend on the thread, and with neither the
+        // check would see an unrestricted caller.
+        let _context = if matches!(
+            statement,
+            BranchStatement::MergeDryRun(..) | BranchStatement::AbortMerge(..)
+        ) {
+            Some(self.session_statement_context_guard(session_id)?)
+        } else {
+            None
+        };
         let session_lock = self.session_manager.get_session(session_id)?;
         let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
         self.apply_branch_statement(&scoped, statement).map(Some)
@@ -5630,6 +5654,13 @@ impl EmbeddedDatabase {
         b"HELIOSDB_ARCHIVED_WAL".as_slice(),
         b"HELIOSDB_ARCHIVE_GAPS".as_slice(),
         b"HELIOSDB_RECOVERY_WINDOW".as_slice(),
+        // The branch diff functions read a branch's own rows and the fork
+        // point: a write on the branch moves neither the result cache's
+        // epoch on main nor the storage generation, so a cached diff would
+        // keep listing what the branch had changed before. (The first also
+        // covers `hdb_branch_diff_summary`.)
+        b"HDB_BRANCH_DIFF".as_slice(),
+        b"PG_COMPARE_BRANCHES".as_slice(),
     ];
 
     /// Check if a SQL statement is a transaction control statement.
@@ -31468,11 +31499,14 @@ impl EmbeddedDatabase {
         options: &[sql::logical_plan::MergeOption],
     ) -> Result<storage::MergeResult> {
         use sql::logical_plan::MergeOption;
-        if options
-            .iter()
-            .any(|option| matches!(option, MergeOption::ConflictResolution(_)))
-        {
-            return Err(Error::execution("MERGE BRANCH conflict_resolution is not implemented: merges are last-writer-wins and conflicts are never detected. Remove the option to merge with those semantics."));
+        if sql::branch_diff_functions::is_dry_run(options) {
+            self.storage.compare_branches(source, target, None)?;
+            return Ok(storage::MergeResult {
+                merge_timestamp: 0,
+                merged_keys: 0,
+                conflicts: Vec::new(),
+                completed: false,
+            });
         }
         let drop_source = options
             .iter()
@@ -31484,7 +31518,7 @@ impl EmbeddedDatabase {
         let result = self.storage.merge_branch_with_fk_policy(
             source,
             target,
-            storage::MergeStrategy::default(),
+            sql::branch_diff_functions::merge_strategy(options),
             drop_source,
             self.merge_fk_policy(),
         );
@@ -31504,14 +31538,21 @@ impl EmbeddedDatabase {
     /// second fix pass: it used to call `BranchManager::merge_branch`, whose
     /// key format SQL never writes, and merged 0 rows).
     pub fn merge_branch_into(&self, source: &str, target: &str) -> Result<storage::MergeResult> {
+        self.merge_branch_into_with(source, target, storage::MergeStrategy::default())
+    }
+
+    /// [`Self::merge_branch_into`] with a conflict strategy (`Manual` = `fail`,
+    /// `Theirs` = `source_wins`, `Ours` = `target_wins`; see `storage::branch_diff`).
+    pub fn merge_branch_into_with(
+        &self,
+        source: &str,
+        target: &str,
+        strategy: storage::MergeStrategy,
+    ) -> Result<storage::MergeResult> {
         self.refuse_write_on_physical_standby("merge_branch")?;
-        let result = self.storage.merge_branch_with_fk_policy(
-            source,
-            target,
-            storage::MergeStrategy::default(),
-            false,
-            self.merge_fk_policy(),
-        );
+        let result = self
+            .storage
+            .merge_branch_with_fk_policy(source, target, strategy, false, self.merge_fk_policy());
         // As `plan_invalidates_sql_caches` does for `MERGE BRANCH`: the merge
         // wrote rows outside every DML-path invalidation.
         self.invalidate_plan_cache();

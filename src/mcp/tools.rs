@@ -4,7 +4,7 @@
 //!
 //! * **DB-backed** (`heliosdb_query`, `heliosdb_schema`, `heliosdb_list_tables`,
 //!   `heliosdb_create_table`, `heliosdb_insert`, `heliosdb_branch_create`,
-//!   `heliosdb_branch_list`, `heliosdb_branch_merge`, `heliosdb_branch_drop`,
+//!   `heliosdb_branch_list`, `heliosdb_branch_merge`, `heliosdb_branch_drop`, `heliosdb_branch_diff`,
 //!   `heliosdb_search`, `heliosdb_time_travel`) — require an `EmbeddedDatabase`
 //!   reference. A tool that names a branch runs on it through a CALL-scoped
 //!   binding (sprinter 6bc4a4040eb7), never by switching the database.
@@ -194,12 +194,31 @@ fn db_tools() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "heliosdb_branch_merge",
-            description: "Merge a source branch into a target branch.",
+            description: "Merge a source branch into a target branch. Rows both sides changed since the fork \
+                          are conflicts: refused by default (strategy 'fail'), or resolved with 'source_wins' / \
+                          'target_wins'. dry_run returns what the merge would do and writes nothing.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "source":   { "type": "string" },
+                    "target":   { "type": "string", "default": "main" },
+                    "strategy": { "type": "string", "enum": ["fail", "source_wins", "target_wins"] },
+                    "dry_run":  { "type": "boolean", "default": false }
+                },
+                "required": ["source"]
+            }),
+        },
+        ToolDescriptor {
+            name: "heliosdb_branch_diff",
+            description: "What a branch changed against a target (default main): per-table counts and one \
+                          entry per changed row with the row at the fork point, the branch's and the target's, \
+                          and whether it conflicts. Read-only.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "source": { "type": "string" },
-                    "target": { "type": "string", "default": "main" }
+                    "target": { "type": "string", "default": "main" },
+                    "table":  { "type": "string" }
                 },
                 "required": ["source"]
             }),
@@ -404,6 +423,7 @@ fn call_tool_inner(db: Option<&EmbeddedDatabase>, name: &str, args: JsonValue) -
         "heliosdb_branch_list" => require_db(db, "heliosdb_branch_list", |d| do_branch_list(d)),
         "heliosdb_branch_merge" => require_db(db, "heliosdb_branch_merge", |d| do_branch_merge(d, args)),
         "heliosdb_branch_drop" => require_db(db, "heliosdb_branch_drop", |d| do_branch_drop(d, args)),
+        "heliosdb_branch_diff" => require_db(db, "heliosdb_branch_diff", |d| do_branch_diff(d, args)),
         "heliosdb_search" => require_db(db, "heliosdb_search", |d| do_search(d, args)),
         "heliosdb_time_travel" => require_db(db, "heliosdb_time_travel", |d| do_time_travel(d, args)),
 
@@ -515,6 +535,19 @@ struct BranchMergeInput {
     source: String,
     #[serde(default = "default_branch")]
     target: String,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BranchDiffInput {
+    source: String,
+    #[serde(default = "default_branch")]
+    target: String,
+    #[serde(default)]
+    table: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -720,6 +753,26 @@ fn do_branch_merge(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
+    if input.dry_run {
+        return match db.storage.compare_branches(&input.source, &input.target, None) {
+            Ok(comparison) => ToolOutcome::ok(crate::sql::branch_diff_functions::diff_json(&comparison)),
+            Err(e) => ToolOutcome::err(format!("merge dry run failed: {e}")),
+        };
+    }
+    if let Some(strategy) = &input.strategy {
+        let merged = crate::sql::branch_diff_functions::strategy_named(strategy)
+            .and_then(|strategy| db.merge_branch_into_with(&input.source, &input.target, strategy));
+        return match merged {
+            Ok(result) => ToolOutcome::ok(json!({
+                "source": input.source,
+                "target": input.target,
+                "strategy": strategy,
+                "merged": result.completed,
+                "merged_keys": result.merged_keys,
+            })),
+            Err(e) => ToolOutcome::err(format!("merge failed: {e}")),
+        };
+    }
     // merge_branch merges `source` into the *current* branch; switch to
     // `target` first, then merge.
     let scope = |d: &EmbeddedDatabase| d.merge_branch(&input.source);
@@ -730,6 +783,20 @@ fn do_branch_merge(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
             "merged": true,
         })),
         Err(e) => ToolOutcome::err(format!("merge failed: {e}")),
+    }
+}
+
+fn do_branch_diff(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let input: BranchDiffInput = match serde_json::from_value(args) {
+        Ok(v) => v,
+        Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
+    };
+    match db
+        .storage
+        .compare_branches(&input.source, &input.target, input.table.as_deref())
+    {
+        Ok(comparison) => ToolOutcome::ok(crate::sql::branch_diff_functions::diff_json(&comparison)),
+        Err(e) => ToolOutcome::err(format!("branch diff failed: {e}")),
     }
 }
 

@@ -1491,8 +1491,8 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 
 /// Item 1: the REST merge route copies the branch's TABLE rows into main. It
 /// used to call `BranchManager::merge_branch`, whose key format SQL never
-/// writes: 0 rows merged, success reported. A strategy the last-writer-wins
-/// merge cannot honour is refused instead of ignored.
+/// writes: 0 rows merged, success reported. (Every strategy is honoured now,
+/// as `MERGE BRANCH … WITH (strategy = …)`: `tests/branch_merge3_matrix.rs`.)
 #[tokio::test]
 async fn rest_merge_route_copies_the_branch_rows_into_main() {
     use axum::extract::{Path, State};
@@ -1520,21 +1520,6 @@ async fn rest_merge_route_copies_the_branch_rows_into_main() {
             .unwrap_or_else(|| panic!("REST write on rm: {sql}"));
     }
     assert_eq!(handle_v(&db, 70), None, "not on main before the merge");
-
-    let refused = merge_branch(
-        State(state.clone()),
-        Path("rm".to_string()),
-        Json(MergeBranchRequest {
-            target: "main".to_string(),
-            strategy: MergeStrategyDto::Ours,
-        }),
-    )
-    .await;
-    assert!(refused.is_err(), "a target-wins merge cannot be honoured: refused");
-    assert!(
-        db.storage.active_branch_exists("rm"),
-        "and the refused merge changed nothing"
-    );
 
     let Json(merged) = merge_branch(
         State(state.clone()),

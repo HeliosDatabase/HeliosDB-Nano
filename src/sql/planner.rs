@@ -4331,7 +4331,7 @@ impl<'a> Planner<'a> {
         matches!(
             name.to_lowercase().as_str(),
             "generate_series" | "unnest" | "pg_listening_channels"
-        )
+        ) || crate::sql::branch_diff_functions::is_branch_diff_function(&name.to_lowercase())
     }
 
     /// GH#40: `pg_catalog.pg_listening_channels()` (and any schema-scoped
