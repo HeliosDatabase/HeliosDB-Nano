@@ -255,9 +255,8 @@ mod tests {
     fn every_table_entry_parses_as_a_cli_command() {
         for c in commands::COMMANDS {
             let mut argv = vec!["heliosdb-nano".to_string(), c.group.to_string(), c.verb.to_string()];
-            for a in c.args.iter().filter(|a| a.default.is_none()) {
+            for _ in c.args.iter().filter(|a| a.default.is_none()) {
                 argv.push("x1".into());
-                let _ = a;
             }
             build_command()
                 .try_get_matches_from(argv)
