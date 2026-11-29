@@ -50,7 +50,7 @@ Every administrative operation is one SQL statement with three spellings: the st
 |---|---|---|---|
 | `heliosdb-nano user list` | `\user list` | `SELECT rolname, rolsuper, rolcanlogin FROM pg_roles` | List the roles |
 | `heliosdb-nano user create <name>` | `\admin user create <name>` | `CREATE ROLE {name} WITH LOGIN` | Create a role that can log in |
-| `heliosdb-nano user drop <name>` | `\user remove <name>` | `DROP ROLE {name}` | Drop a role *confirm* |
+| `heliosdb-nano user drop <name>` | `\admin user drop <name>` | `DROP ROLE {name}` | Drop a role *confirm* |
 
 ## database
 

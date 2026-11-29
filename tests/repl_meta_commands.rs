@@ -287,7 +287,7 @@ mod truthful {
             "\\admin user create alice\n\\admin user list\n\\admin user drop alice\n\\admin user drop alice --yes\n\\admin user list\n\\admin\n",
         );
         assert!(stdout.contains("DROP ROLE alice: add --yes to confirm"), "{stdout}");
-        let (before, after) = stdout.split_once("add --yes to confirm").expect("the refusal");
+        let (before, after) = stdout.split_once("DROP ROLE alice: add --yes to confirm").expect("the refusal");
         assert!(before.contains("alice"), "listed after create: {stdout}");
         let last_listing = after.split("Administrative commands").next().expect("after");
         assert!(!last_listing.contains("alice"), "listed after drop --yes: {stdout}");

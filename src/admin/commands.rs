@@ -252,7 +252,7 @@ pub const COMMANDS: &[AdminCommand] = &[
         group: "user",
         verb: "drop",
         summary: "Drop a role",
-        shell: "\\user remove",
+        shell: "\\admin user drop",
         sql: "DROP ROLE {name}",
         args: &[NAME],
         destructive: true,
