@@ -15,6 +15,7 @@ mod help_manager;
 mod lexer;
 pub mod registry;
 pub mod runner;
+pub mod session;
 mod shell;
 mod status;
 mod writers;

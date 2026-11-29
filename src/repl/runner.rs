@@ -1,7 +1,7 @@
 //! Script and pipe mode: `repl -c SQL`, `repl -f FILE`.
 //!
 //! The statements of the commands and files run in order through
-//! [`EmbeddedDatabase::run_statement`], so rows and affected counts are decided
+//! [`crate::EmbeddedDatabase::run_statement`], so rows and affected counts are decided
 //! once, by the engine. Results go to stdout through the writer of the chosen
 //! format, errors to stderr, and the exit code says how it went:
 //!
@@ -13,10 +13,11 @@
 //! Nothing here reads or writes a history file or prints a banner.
 
 use super::formatter;
+use super::session::ShellSession;
 use super::writers::{writer_for, ResultWriter, WriterOptions};
 use super::OutputFormat;
 use crate::protocol::postgres::handler::{pg_skip_leading_comments, pg_split_sql_respecting_quotes};
-use crate::{EmbeddedDatabase, StatementOutcome};
+use crate::StatementOutcome;
 use std::io::{self, Read, Write};
 
 /// Every statement ran.
@@ -129,9 +130,24 @@ pub(crate) fn split_script(text: &str) -> Vec<ScriptItem> {
 }
 
 /// Run one backslash command of a script. `Ok(true)` means quit.
-fn run_meta(db: &EmbeddedDatabase, line: &str) -> Result<bool, String> {
+///
+/// In an attached session only `\q` and `\conninfo` run; every other command
+/// reads the process's own database and is refused with one line.
+fn run_meta(session: &dyn ShellSession, line: &str) -> Result<bool, String> {
     let Some(command) = super::MetaCommand::parse(line) else {
         return Err(format!("Unknown meta command: {line}. Type \\h for help."));
+    };
+    let Some(db) = session.embedded() else {
+        return match command {
+            super::MetaCommand::Quit => Ok(true),
+            super::MetaCommand::ConnInfo => {
+                print!("{}", session.conninfo());
+                Ok(false)
+            }
+            _ => Err(super::session::attached_refusal(
+                line.split_whitespace().next().unwrap_or(line),
+            )),
+        };
     };
     match command.execute(db, false, None) {
         Ok(super::commands::MetaCommandResult::Quit) => Ok(true),
@@ -144,7 +160,7 @@ fn run_meta(db: &EmbeddedDatabase, line: &str) -> Result<bool, String> {
 ///
 /// `stdin` is read only when a file is `-`.
 pub fn run_batch(
-    db: &EmbeddedDatabase,
+    db: &dyn ShellSession,
     options: &BatchOptions,
     stdin: &mut dyn Read,
     out: &mut dyn Write,
@@ -279,6 +295,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
     use super::*;
+    use crate::EmbeddedDatabase;
 
     fn run(options: &BatchOptions) -> (i32, String, String) {
         let db = EmbeddedDatabase::new_in_memory().unwrap();
