@@ -3620,7 +3620,17 @@ where
         // SELECT; route it through query_with_columns so it returns rows
         // rather than a command tag (Token Dashboard #3). Skip the read cache
         // so a data-modifying CTE still executes on every call.
-        let is_cte = !is_select && starts_with_cte(trimmed);
+        // A plain `EXPLAIN` returns its plan as rows the same way, whatever
+        // follows the keyword (a space, a line break, an option list); an
+        // `EXPLAIN ANALYZE` runs its statement and stays on the command path.
+        let is_cte = !is_select
+            && (starts_with_cte(trimmed)
+                || (starts_with_icase(trimmed, "EXPLAIN")
+                    && trimmed
+                        .as_bytes()
+                        .get(7)
+                        .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')
+                    && !pg_contains_keyword(&trimmed.to_ascii_uppercase(), "ANALYZE")));
         let is_dml_returning = !is_select && !is_cte && {
             let upper = trimmed.to_uppercase();
             (starts_with_icase(trimmed, "INSERT")
@@ -7277,6 +7287,12 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     }
     if message.contains(crate::error::APPLIED_PUBLICATION_FAILURE_MARKER) {
         return sqlstate::SYSTEM_ERROR; // 58000, before nested cause markers
+    }
+
+    // An index expression or predicate that is not immutable: 42P17
+    // invalid_object_definition, as PostgreSQL reports it.
+    if message.contains(crate::storage::index_form::NOT_IMMUTABLE_MARKER) {
+        return sqlstate::INVALID_OBJECT_DEFINITION; // 42P17
     }
 
     // Generated columns: a direct write, and an expression PostgreSQL refuses.

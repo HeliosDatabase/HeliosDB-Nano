@@ -474,8 +474,12 @@ impl EmbeddedDatabase {
                 continue;
             }
             let reads_in_expression = definition.options.iter().any(|option| {
-                matches!(option, sql::logical_plan::IndexOption::Expression { columns, .. }
-                    if columns.iter().any(|c| c.eq_ignore_ascii_case(&column.name)))
+                matches!(
+                    option,
+                    sql::logical_plan::IndexOption::Expression { columns, .. }
+                        | sql::logical_plan::IndexOption::Predicate { columns, .. }
+                        if columns.iter().any(|c| c.eq_ignore_ascii_case(&column.name))
+                )
             });
             let names_column = definition.column_name.eq_ignore_ascii_case(&column.name);
             let is_art = self.storage.art_indexes().index_exists(&index_name);

@@ -6886,6 +6886,8 @@ impl StorageEngine {
     /// waits for that transaction ([`Self::wait_out_key_hold`]) and claims again.
     #[inline]
     fn claim_index_entries(&self, table_name: &str, row_id: u64, schema: &crate::Schema, tuple: &Tuple) -> Result<()> {
+        // A partial or expression index whose key raises for the row refuses it.
+        super::index_form::check_row_keys(self, table_name, schema, tuple)?;
         loop {
             match self
                 .art_index_manager
@@ -18658,6 +18660,8 @@ impl StorageEngine {
         let _locks = self.lock_main_table_for_write(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast UPDATE path")?;
+        // A partial or expression index whose key raises for the new image refuses it.
+        super::index_form::check_row_keys(self, table_name, schema, &new_tuple)?;
         let mut _vector_write = self.vector_row_write(table_name, [row_id]);
         let mut cache_publication = DirectRowCachePublication {
             engine: self,
