@@ -966,11 +966,18 @@ const { data } = await db.from('products').select('*').lt('price', 50)
 ## Agentic Operations (Claude Code, Codex CLI, MCP-aware tools)
 
 **The canonical way for an AI agent to operate Nano is MCP**: build with
-`--features mcp-endpoint`, then `claude mcp add heliosdb -- heliosdb-nano mcp
-serve --data-dir ./mydata` (stdio; HTTP and WebSocket transports also
-available). The agent gets 16 structured tools — query, schema, insert, branch
-create/list/merge, time-travel, hybrid search — instead of building SQL
-strings. See the `heliosdb-nano-mcp` skill for the full catalog and recipes.
+`--features mcp-endpoint`, create a role for the agent (`CREATE ROLE agent
+LOGIN; GRANT SELECT, INSERT ON notes TO agent;`), then `claude mcp add
+heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata --role agent` (stdio;
+the HTTP mount maps each bearer token to a role with `[[mcp.tokens]]`). Every
+tool runs its SQL as that role — its grants, row-level security and
+`current_user` apply — and the server refuses a role without LOGIN or a
+superuser. Tool inputs (names, types, timestamps) are validated and quoted, a
+query is one statement, results are capped (`truncated: true`), and errors
+carry a code and a correlation id without naming objects the role may not see.
+A role-bound session does not offer the branch tools or the in-process search
+and graph tools, which work past the privilege checks. See the
+`heliosdb-nano-mcp` skill for the catalog, the `[mcp]` policy and caps.
 
 For any LLM that ingests a single reference file, [`docs/llms.txt`](docs/llms.txt)
 condenses install, connect, the SQL dialect, vector operators, branch
