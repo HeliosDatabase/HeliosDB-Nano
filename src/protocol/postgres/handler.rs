@@ -414,6 +414,8 @@ use bytes::{BufMut, BytesMut};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
+
+mod sql_std; // MERGE INTO and SQL cursors on the wire
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
@@ -3438,6 +3440,7 @@ where
                     self.abort_implicit_block();
                     self.transaction_status = TransactionStatus::Idle;
                     self.prepared_statements.clear_all()?;
+                    self.database.discard_sql_prepared_for_session(self.session_id);
                     // Spec 03: PostgreSQL documents `DISCARD ALL` as equivalent
                     // to a sequence that includes `SELECT pg_advisory_unlock_all()`.
                     // Without this a pooled connection recycled after a failed
@@ -3460,6 +3463,7 @@ where
                     self.database.reset_session_branch(self.session_id);
                     // Reset session GUCs to their defaults.
                     self.database.reset_session_gucs(self.session_id);
+                    self.database.close_session_cursors(self.session_id);
                     let _ = self.database.set_session_synchronous_commit(self.session_id, None);
                     let _ = self.database.set_session_fast_autocommit(self.session_id, false);
                     // Back to `public` so a pooled connection can't inherit the
@@ -3473,6 +3477,7 @@ where
                 }
                 "PLANS" => {
                     self.prepared_statements.clear_all()?;
+                    self.database.discard_sql_prepared_for_session(self.session_id);
                 }
                 // Nano has no session-scoped temp tables or sequence caches to
                 // drop; accept and ack for client compatibility.
@@ -3604,6 +3609,11 @@ where
             self.send_query_result(&schema, &rows).await?;
             self.send_ready_for_query().await?;
             return Ok(());
+        }
+
+        // Out of line: this function's own frame is already large in a debug build.
+        if let Some(answer) = self.sql_std_simple_boxed(trimmed, query) {
+            return answer.await;
         }
 
         // Execute query through database
@@ -5006,6 +5016,8 @@ where
             format!("UPDATE {}", affected)
         } else if starts_with_icase(trimmed, "DELETE") {
             format!("DELETE {}", affected)
+        } else if crate::merge_into::is_merge_into(trimmed) {
+            format!("MERGE {}", affected)
         } else if starts_with_icase(trimmed, "CREATE TABLE") {
             "CREATE TABLE".to_string()
         } else if starts_with_icase(trimmed, "CREATE SCHEMA") {
@@ -6957,6 +6969,10 @@ pub(crate) fn sqlstate_for_error(error: &Error) -> &'static str {
     if crate::admin::is_admin_required_error(error) || crate::privileges::gate::is_permission_error(error) {
         return sqlstate::INSUFFICIENT_PRIVILEGE; // 42501
     }
+    // An error that carries its own SQLSTATE reports exactly that one.
+    if let Some(code) = error.raised_sqlstate() {
+        return Error::static_sqlstate(code);
+    }
 
     match error {
         Error::ConstraintViolation(message) => {
@@ -7245,8 +7261,8 @@ fn message_names_a_column(lower: &str) -> bool {
 ///   `null value in column "…" … violates not-null constraint` and that arm
 ///   keys 23502 on it. Restating the two messages above in the same shape would
 ///   fold them in too — a separate item, since several tests pin their wording.
-/// * `Division by zero` matches no arm here and returns XX000;
-///   `sqlstate::DIVISION_BY_ZERO` (22012) exists with no caller.
+/// * `Division by zero` is answered as 22012, as PostgreSQL does (a routine's
+///   `WHEN division_by_zero` handler depends on it).
 fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     use crate::network::protocol::sqlstate;
 
@@ -7265,6 +7281,9 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
         return sqlstate::INVALID_OBJECT_DEFINITION; // 42P17
     }
     let lower = message.to_ascii_lowercase();
+    if lower.starts_with("division by zero") {
+        return sqlstate::DIVISION_BY_ZERO; // 22012
+    }
     let not_found = lower.contains("not found") || lower.contains("does not exist") || lower.contains("doesn't exist");
 
     // GH#28: PostgreSQL's own wording for a postmaster-scoped parameter
@@ -7723,6 +7742,9 @@ pub(super) struct WireErrorText {
 pub(crate) fn detail_hint_for_error(code: &str, error: &Error) -> (Option<String>, Option<String>) {
     use crate::network::protocol::sqlstate;
 
+    if let Error::Raised { detail, hint, .. } = error {
+        return (detail.clone(), hint.clone());
+    }
     let message = error.to_string();
     match code {
         sqlstate::SERIALIZATION_FAILURE => (

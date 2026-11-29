@@ -1466,6 +1466,15 @@ pub enum LogicalPlan {
     /// Appended last, like every variant since the materialized-view plans
     /// were first persisted.
     AccessControl(Box<crate::privileges::statement::AccessStatement>),
+
+    /// `MERGE INTO target USING source ON … WHEN …` (the SQL-standard
+    /// statement; see `crate::merge_into`). The statement is resolved against
+    /// the catalog each time it runs, so the plan holds its text only.
+    /// APPEND-ONLY — see [`LogicalPlan::Noop`].
+    MergeInto {
+        /// The statement as written.
+        sql: String,
+    },
 }
 
 /// What one `ALTER TABLE … ALTER COLUMN` clause does to its column.
@@ -2597,6 +2606,7 @@ impl LogicalPlan {
             Self::Truncate { .. } => "Truncate",
             Self::CreateBranch { .. } => "CreateBranch",
             Self::MergeBranch { .. } => "MergeBranch",
+            Self::MergeInto { .. } => "MergeInto",
             Self::SystemView { .. } => "SystemView",
             Self::TableFunction { .. } => "TableFunction",
             Self::AlterTableMulti { .. } => "AlterTableMulti",
@@ -2948,6 +2958,8 @@ impl LogicalPlan {
             LogicalPlan::DropFunction { .. } => Arc::new(Schema { columns: vec![] }),
             LogicalPlan::DropProcedure { .. } => Arc::new(Schema { columns: vec![] }),
             LogicalPlan::Call { .. } => Arc::new(Schema { columns: vec![] }),
+            // The RETURNING shape needs the catalog: `merge_returning_schema`.
+            LogicalPlan::MergeInto { .. } => Arc::new(Schema { columns: vec![] }),
             // DualScan - empty schema (single row, no columns)
             // Used as input for SELECT without FROM, expressions are evaluated in Project
             LogicalPlan::DualScan => Arc::new(Schema { columns: vec![] }),

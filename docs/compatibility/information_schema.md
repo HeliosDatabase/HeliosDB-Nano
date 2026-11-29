@@ -76,10 +76,10 @@ statement about the two wire protocols only.
 | `information_schema.routines` | **Always empty** (PG + MySQL wire) | Resolves and reports the full SQL-standard column list, but returns **zero rows**, including when functions and procedures have been registered via `CREATE FUNCTION` / `CREATE PROCEDURE`. Nano does not expose its runtime routine catalog through this view. ORM probes see "no user-defined routines" |
 | `information_schema.parameters` | **Always empty** (PG + MySQL wire) | Same: correct column list, zero rows, always. No per-routine parameter rows are ever produced |
 
-A registered routine is invisible through these two views. `pg_proc` does list it —
+A registered routine is invisible through these two views. `pg_proc` and `hdb_routines` do list it —
 see [`pg_catalog`](#pairs-with-pg_catalog) below. The function
-itself *is* callable (`SELECT f(x)` in scalar position, with `$`-sigil
-parameters); only its `information_schema` introspection is missing. See the `heliosdb-nano-schema`
+itself *is* callable (`SELECT f(x)` in scalar position); only its `information_schema` introspection
+is missing. See the `heliosdb-nano-schema`
 skill (Recipe 6) for the exact boundaries.
 
 ### Views and views-on-views

@@ -121,7 +121,7 @@ impl RequiredColumns {
         Self::Named(set)
     }
 
-    fn named<I: IntoIterator<Item = String>>(columns: I) -> Self {
+    pub(crate) fn named<I: IntoIterator<Item = String>>(columns: I) -> Self {
         let set: BTreeSet<String> = columns.into_iter().map(|c| normalize_column(&c)).collect();
         if set.is_empty() {
             Self::AllColumns
@@ -226,6 +226,10 @@ impl<'a> Gate<'a> {
 
     pub(crate) fn is_superuser(&self) -> bool {
         self.superuser
+    }
+
+    pub(crate) fn storage(&self) -> &'a StorageEngine {
+        self.storage
     }
 
     pub(crate) fn snapshot(&self) -> &Snapshot {
@@ -479,6 +483,7 @@ impl<'a> Gate<'a> {
             | P::Update { .. }
             | P::Delete { .. }
             | P::Call { .. } => self.walk(plan),
+            P::MergeInto { sql } => crate::merge_into::check_sql_privileges(self, sql),
             P::Explain { input, .. } => self.statement(input),
             P::Prepare { statement, .. } => self.statement(statement),
 
@@ -789,7 +794,7 @@ impl<'a> Gate<'a> {
 
     /// An expression outside any relation (a column default): only the
     /// subqueries and routines inside it matter.
-    fn walk_expr_only(&self, expr: &LogicalExpr) -> Result<()> {
+    pub(crate) fn walk_expr_only(&self, expr: &LogicalExpr) -> Result<()> {
         let mut walk = Walk::new(self);
         walk.expr(expr, &Scope::default());
         walk.finish()

@@ -1082,7 +1082,8 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::AlterTableAddCheck { .. }
             | sql::LogicalPlan::DropTableCascade { .. }
             | sql::LogicalPlan::Notification(_)
-            | sql::LogicalPlan::RowSecurity(_)) => Ok(plan),
+            | sql::LogicalPlan::RowSecurity(_)
+            | sql::LogicalPlan::MergeInto { .. }) => Ok(plan),
 
             #[cfg(feature = "ha-tier1")]
             plan @ (sql::LogicalPlan::Switchover { .. }

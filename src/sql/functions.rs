@@ -488,19 +488,19 @@ impl FunctionRegistry {
     ///
     /// Control flow, assignments and DECLARE defaults are evaluated (see
     /// `ProceduralExecutor::eval_expr`: each procedural expression runs as
-    /// `SELECT <text>` after `$`-sigil interpolation), so they are admitted.
-    /// Still refused: RAISE, EXECUTE of dynamic SQL, cursors, RETURN NEXT /
-    /// RETURN QUERY, CALL, PRINT and EXCEPTION handlers. Procedures are not
-    /// gated.
+    /// `SELECT <text>` with the variables it names bound as parameters), so
+    /// they are admitted, as are RAISE, EXECUTE of dynamic SQL, cursor
+    /// variables and EXCEPTION handlers. Still refused: RETURN NEXT / RETURN
+    /// QUERY, CALL and PRINT. Procedures are not gated.
     fn reject_unevaluable_constructs(func_name: &str, block: &ProceduralBlock) -> Result<()> {
         let refuse = |construct: &str| -> Error {
             Error::query_execution(format!(
                 "Function '{}' was NOT executed: its PL/pgSQL body uses {}, which HeliosDB Nano \
                  does not run inside a function. Supported in a PL/pgSQL function body: SQL \
                  statements, `SELECT … INTO <var>`, PERFORM, `:=` assignments, DECLARE defaults, \
-                 IF/ELSIF/ELSE, CASE, LOOP, WHILE, FOR (numeric and over a query), EXIT, \
-                 CONTINUE, RETURN and nested BEGIN/END blocks, with parameters and variables \
-                 referenced through the mandatory `$` sigil (`$name` / `$1`).",
+                 IF/ELSIF/ELSE, CASE, LOOP, WHILE, FOR (numeric, over a query or a cursor), EXIT, \
+                 CONTINUE, RETURN, RAISE, EXECUTE, cursor variables, EXCEPTION handlers and nested \
+                 BEGIN/END blocks.",
                 func_name, construct
             ))
         };
@@ -509,8 +509,8 @@ impl FunctionRegistry {
 
     fn reject_unevaluable_block(refuse: &dyn Fn(&str) -> Error, block: &ProceduralBlock) -> Result<()> {
         Self::reject_unevaluable_statements(refuse, &block.statements)?;
-        if !block.exception_handlers.is_empty() {
-            return Err(refuse("an EXCEPTION handler"));
+        for handler in &block.exception_handlers {
+            Self::reject_unevaluable_statements(refuse, &handler.body)?;
         }
         Ok(())
     }
@@ -527,6 +527,11 @@ impl FunctionRegistry {
             match stmt {
                 ProceduralStatement::Execute { .. }
                 | ProceduralStatement::SelectInto { .. }
+                | ProceduralStatement::Raise { .. }
+                | ProceduralStatement::ExecuteDynamic { .. }
+                | ProceduralStatement::OpenCursor { .. }
+                | ProceduralStatement::FetchCursor { .. }
+                | ProceduralStatement::CloseCursor { .. }
                 | ProceduralStatement::Null
                 | ProceduralStatement::Return { .. }
                 | ProceduralStatement::Assignment { .. }
@@ -570,12 +575,7 @@ impl FunctionRegistry {
                 ProceduralStatement::ReturnNext { .. } | ProceduralStatement::ReturnQuery { .. } => {
                     return Err(refuse("RETURN NEXT / RETURN QUERY (set-returning functions)"))
                 }
-                ProceduralStatement::Raise { .. } => return Err(refuse("a RAISE statement")),
-                ProceduralStatement::ExecuteDynamic { .. } => return Err(refuse("EXECUTE of dynamic SQL")),
                 ProceduralStatement::Print { .. } => return Err(refuse("a PRINT statement")),
-                ProceduralStatement::OpenCursor { .. }
-                | ProceduralStatement::FetchCursor { .. }
-                | ProceduralStatement::CloseCursor { .. } => return Err(refuse("a cursor operation")),
                 ProceduralStatement::Call { .. } => return Err(refuse("a CALL statement")),
             }
         }
@@ -608,6 +608,7 @@ impl FunctionRegistry {
         let evaluator = Evaluator::new(schema);
         let mut ctx = ExecutionContext::new(&evaluator, sql_executor);
         self.apply_procedural_limits(&mut ctx);
+        ctx.set_routine_name(&func.name);
 
         // Bind parameters to context
         for (i, param) in func.params.iter().enumerate() {
@@ -700,6 +701,7 @@ impl FunctionRegistry {
         let evaluator = Evaluator::new(schema);
         let mut ctx = ExecutionContext::new(&evaluator, sql_executor);
         self.apply_procedural_limits(&mut ctx);
+        ctx.set_routine_name(&proc.name);
 
         for (i, param) in proc.params.iter().enumerate() {
             if param.mode == ParamMode::Out {

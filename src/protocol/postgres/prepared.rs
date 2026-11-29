@@ -125,6 +125,9 @@ pub struct PreparedStatementManager {
     max_portals: usize,
     /// Statement creation order for LRU eviction
     statement_order: Arc<RwLock<Vec<String>>>,
+    /// The session whose `pg_prepared_statements` lists the named statements
+    /// kept here, once the connection has one.
+    listing: std::sync::OnceLock<Arc<crate::session::scoped::SessionScopedState>>,
 }
 
 impl PreparedStatementManager {
@@ -141,7 +144,23 @@ impl PreparedStatementManager {
             max_statements,
             max_portals,
             statement_order: Arc::new(RwLock::new(Vec::new())),
+            listing: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Is the session that lists these statements known yet?
+    pub(crate) fn listing_attached(&self) -> bool {
+        self.listing.get().is_some()
+    }
+
+    /// Name the session whose `pg_prepared_statements` lists these statements.
+    pub(crate) fn attach_listing(&self, session: Arc<crate::session::scoped::SessionScopedState>) {
+        let _ = self.listing.set(session);
+    }
+
+    /// The listing of the session, when one is attached.
+    fn listed(&self) -> Option<&crate::sql_prepared::SessionPrepared> {
+        self.listing.get().map(|session| session.prepared())
     }
 
     /// Store a prepared statement with LRU eviction
@@ -165,6 +184,9 @@ impl PreparedStatementManager {
             for name in order.iter() {
                 if !name.is_empty() && statements.contains_key(name) {
                     statements.remove(name);
+                    if let Some(listed) = self.listed() {
+                        listed.forget(name, false);
+                    }
                     tracing::debug!("Evicted prepared statement '{}' due to capacity limit", name);
                     evicted = true;
                     break;
@@ -188,6 +210,20 @@ impl PreparedStatementManager {
 
         // Add to order (most recent at end)
         order.push(statement.name.clone());
+        // The unnamed statement is not listed, as in PostgreSQL.
+        if let Some(listed) = self.listed().filter(|_| !statement.name.is_empty()) {
+            let types: Vec<String> = statement
+                .param_types
+                .iter()
+                .map(|oid| crate::sql_prepared::type_name_of_oid(*oid))
+                .collect();
+            listed.note(
+                &statement.name,
+                &statement.query,
+                Some(format!("{{{}}}", types.join(","))),
+                false,
+            );
+        }
         statements.insert(statement.name.clone(), statement);
         Ok(())
     }
@@ -217,6 +253,9 @@ impl PreparedStatementManager {
         let removed = statements.remove(name).is_some();
         if removed {
             order.retain(|n| n != name);
+            if let Some(listed) = self.listed() {
+                listed.forget(name, false);
+            }
         }
         Ok(removed)
     }
@@ -362,6 +401,9 @@ impl PreparedStatementManager {
             .map_lock_err("Failed to acquire write lock on statement order")?;
         statements.retain(|name, _| name.is_empty());
         order.retain(|name| name.is_empty());
+        if let Some(listed) = self.listed() {
+            listed.forget_all(false);
+        }
         Ok(())
     }
 
@@ -384,6 +426,9 @@ impl PreparedStatementManager {
         statements.clear();
         portals.clear();
         order.clear();
+        if let Some(listed) = self.listed() {
+            listed.forget_all(false);
+        }
         Ok(())
     }
 
