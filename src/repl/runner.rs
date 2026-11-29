@@ -114,19 +114,37 @@ pub(crate) fn split_script(text: &str) -> Vec<ScriptItem> {
     }
     let mut items = Vec::new();
     let mut buffer = String::new();
-    for line in text.lines() {
+    // The line terminators are kept as written: a string literal that spans
+    // lines keeps its `\r\n`.
+    for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
-        let open = !pg_split_sql_respecting_quotes(&buffer).is_empty() && !buffer.trim_end().ends_with(';');
-        if trimmed.starts_with('\\') && !open {
+        // Only a backslash line asks whether a statement is open, so a long
+        // SQL-only file is not re-scanned once per line.
+        if trimmed.starts_with('\\') && !statement_open(&buffer) {
             flush(&mut buffer, &mut items);
             items.push(ScriptItem::Meta(trimmed.to_string()));
         } else {
             buffer.push_str(line);
-            buffer.push('\n');
+            if !line.ends_with('\n') {
+                buffer.push('\n');
+            }
         }
     }
     flush(&mut buffer, &mut items);
     items
+}
+
+/// Whether `buffer` ends inside a statement: text after its last `;`, or an
+/// open quote, dollar quote or block comment. A probe appended on a line of its
+/// own is a statement of its own exactly when nothing is open; comments after
+/// the last `;` do not open one.
+fn statement_open(buffer: &str) -> bool {
+    const PROBE: &str = "\u{1}";
+    let probed = format!("{buffer}\n{PROBE}");
+    match pg_split_sql_respecting_quotes(&probed).last() {
+        Some(last) => pg_skip_leading_comments(last).trim() != PROBE,
+        None => true,
+    }
 }
 
 /// Run one backslash command of a script. `Ok(true)` means quit.
@@ -324,6 +342,24 @@ mod tests {
                 ScriptItem::Meta("\\q".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_backslash_line_inside_an_open_statement_is_sql() {
+        // A comment after a complete statement does not open one.
+        let items = split_script("SELECT 1;\n-- note\n\\dt\n");
+        assert_eq!(
+            items,
+            vec![ScriptItem::Sql("SELECT 1".into()), ScriptItem::Meta("\\dt".into())]
+        );
+        // Inside a string literal the line is text of the literal.
+        let items = split_script("SELECT 'a\n\\dt\nb';\n");
+        assert_eq!(items, vec![ScriptItem::Sql("SELECT 'a\n\\dt\nb'".into())]);
+        // Inside an unfinished statement too.
+        assert!(statement_open("SELECT 1\n"));
+        assert!(!statement_open(""));
+        assert!(!statement_open("SELECT 1;\n/* done */\n"));
+        assert!(statement_open("SELECT 1; /* open\n"));
     }
 
     #[test]
