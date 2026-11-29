@@ -7,6 +7,8 @@
 //! - Meta commands (\d, \dt, \q, etc.)
 //! - Pretty-printed results
 
+#[cfg(unix)]
+pub mod attached_shell;
 mod commands;
 mod completer;
 pub mod display;

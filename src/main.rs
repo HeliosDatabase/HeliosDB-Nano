@@ -1831,6 +1831,23 @@ enum Commands {
         /// directory written with encryption at rest, as `dump --config` does
         #[arg(long, value_name = "FILE", conflicts_with = "memory")]
         server_config: Option<PathBuf>,
+
+        /// Attach to the server that owns the data directory, through its admin
+        /// socket, and fail when no server owns it (without the flag the shell
+        /// attaches when a server owns the directory and opens it in-process
+        /// otherwise)
+        #[arg(long, conflicts_with_all = ["memory", "offline", "server_config"])]
+        attach: bool,
+
+        /// Open the data directory in this process, and fail when a server owns
+        /// it instead of attaching to that server
+        #[arg(long, conflicts_with = "memory")]
+        offline: bool,
+
+        /// The role an attached shell logs in as (default: postgres, which the
+        /// account that runs the server reaches by peer authentication)
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
     },
 
     /// Dump database to file
@@ -2457,6 +2474,9 @@ async fn run(cli: Cli) -> Result<()> {
             on_error_stop,
             config,
             server_config,
+            attach,
+            offline,
+            role,
         } => run_repl(ReplArgs {
             data_dir,
             memory,
@@ -2472,6 +2492,9 @@ async fn run(cli: Cli) -> Result<()> {
             on_error_stop,
             config,
             server_config,
+            attach,
+            offline,
+            role,
         }),
         Commands::Dump {
             output,
@@ -4271,6 +4294,9 @@ struct ReplArgs {
     on_error_stop: bool,
     config: Option<PathBuf>,
     server_config: Option<PathBuf>,
+    attach: bool,
+    offline: bool,
+    role: Option<String>,
 }
 
 /// Open the shell's data directory in-process. With a server configuration file
@@ -4325,6 +4351,9 @@ fn run_repl(args: ReplArgs) -> Result<()> {
         on_error_stop,
         config: config_path,
         server_config,
+        attach,
+        offline,
+        role,
     } = args;
 
     // `-c` / `-f` run a script; without either the shell is interactive.
@@ -4346,8 +4375,95 @@ fn run_repl(args: ReplArgs) -> Result<()> {
         None => ReplConfig::default(),
     };
 
-    // Open database with user-friendly output
+    // The script's options, decided once for both kinds of session. The format
+    // flag wins over the file; so does --null over `null_display`.
+    let batch_options = batch.then(|| heliosdb_nano::repl::runner::BatchOptions {
+        commands: command,
+        files: file,
+        format: format.unwrap_or(config.output_format),
+        null: null.or_else(|| (config.null_display != "NULL").then(|| config.null_display.clone())),
+        tuples_only,
+        single_transaction,
+        on_error_stop,
+    });
     let quiet = quiet || batch;
+
+    // A server that owns the data directory is attached to through its admin
+    // socket; otherwise the directory is opened in this process.
+    if !memory {
+        let fail = |message: String| -> Result<()> {
+            if batch {
+                exit_with_error(&message, 2)
+            }
+            Err(Error::config(message))
+        };
+        #[cfg(unix)]
+        {
+            use heliosdb_nano::admin::client::{locate, AdminLocator};
+            use heliosdb_nano::repl::session::AttachedSession;
+            let socket = locate(AdminLocator::DataDir(&data_dir))
+                .ok()
+                .filter(|endpoint| endpoint.listening)
+                .map(|endpoint| endpoint.socket);
+            match socket {
+                Some(socket) if offline => {
+                    return fail(format!(
+                        "--offline: a server owns {} (admin socket {}); stop it, or leave out --offline to attach",
+                        data_dir.display(),
+                        socket.display()
+                    ))
+                }
+                Some(socket) => {
+                    let role = role.unwrap_or_else(|| heliosdb_nano::admin::BOOTSTRAP_SUPERUSER.to_string());
+                    let session = match AttachedSession::connect(&socket, &role) {
+                        Ok(session) => session,
+                        Err(e) => return fail(format!("cannot attach to the server of {}: {e}", data_dir.display())),
+                    };
+                    if let Some(options) = &batch_options {
+                        let code = {
+                            let stdin = std::io::stdin();
+                            let mut stdin = stdin.lock();
+                            let stdout = std::io::stdout();
+                            let mut stdout = std::io::BufWriter::new(stdout.lock());
+                            let stderr = std::io::stderr();
+                            let mut stderr = stderr.lock();
+                            let code = heliosdb_nano::repl::runner::run_batch(
+                                &session,
+                                options,
+                                &mut stdin,
+                                &mut stdout,
+                                &mut stderr,
+                            );
+                            let _ = std::io::Write::flush(&mut stdout);
+                            code
+                        };
+                        drop(session);
+                        if code != 0 {
+                            std::process::exit(code);
+                        }
+                        return Ok(());
+                    }
+                    return heliosdb_nano::repl::attached_shell::run_attached_shell(&session, &config, quiet);
+                }
+                None if attach => {
+                    return fail(format!(
+                        "--attach: no server is listening on the admin socket of {}",
+                        data_dir.display()
+                    ))
+                }
+                None => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (offline, &role);
+            if attach {
+                return fail("--attach: the admin socket needs a Unix system".to_string());
+            }
+        }
+    }
+
+    // Open database with user-friendly output
     let opened = if memory {
         if !quiet {
             println!("Starting REPL with in-memory database...");
@@ -4367,19 +4483,8 @@ fn run_repl(args: ReplArgs) -> Result<()> {
         Err(e) => return Err(e),
     };
 
-    if batch {
-        use heliosdb_nano::repl::runner::{run_batch, BatchOptions};
-        // The format flag wins over the file; so does --null over `null_display`.
-        let null = null.or_else(|| (config.null_display != "NULL").then(|| config.null_display.clone()));
-        let options = BatchOptions {
-            commands: command,
-            files: file,
-            format: format.unwrap_or(config.output_format),
-            null,
-            tuples_only,
-            single_transaction,
-            on_error_stop,
-        };
+    if let Some(options) = batch_options {
+        use heliosdb_nano::repl::runner::run_batch;
         let code = {
             let stdin = std::io::stdin();
             let mut stdin = stdin.lock();
