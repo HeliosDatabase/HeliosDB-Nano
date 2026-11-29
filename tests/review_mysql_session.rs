@@ -280,6 +280,15 @@ async fn a_user_variable_keeps_backslashes_and_quotes_on_every_route() {
     assert_eq!(c.scalar("SELECT v FROM rv_uv WHERE id = 2").await, "it's");
     c.ok("SET @q = CONCAT(@p, 'c')").await;
     assert_eq!(c.scalar("SELECT @q").await, "a\\bc");
+    // `x\ny`: a backslash before a letter that IS a MySQL escape. A value
+    // carried into an expression must not be read as `\n` (a line feed), in
+    // a SET (the expression is translated) and in `:=` (it was already).
+    c.ok("SET @n = 'x\\\\ny'").await;
+    assert_eq!(c.scalar("SELECT @n").await, "x\\ny");
+    c.ok("SET @m = CONCAT(@n, '')").await;
+    assert_eq!(c.scalar("SELECT @m").await, "x\\ny");
+    assert_eq!(c.scalar("SELECT @k := CONCAT(@n, '')").await, "x\\ny");
+    assert_eq!(c.scalar("SELECT @k").await, "x\\ny");
 }
 
 // ---------------------------------------------------------------------------

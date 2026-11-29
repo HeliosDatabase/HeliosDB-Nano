@@ -12,8 +12,9 @@ use crate::protocol::mysql::vars::{
 };
 use crate::session::IsolationLevel;
 
-/// The session GUC that carries `foreign_key_checks = 0` to the engine.
-pub const FOREIGN_KEY_CHECKS_GUC: &str = "mysql.foreign_key_checks";
+/// The session GUC that carries `foreign_key_checks = 0` to the engine: the
+/// name the engine reads (`crate::session_fk`), defined once there.
+const FOREIGN_KEY_CHECKS_GUC: &str = crate::session_fk::FOREIGN_KEY_CHECKS;
 
 /// A transaction control statement of the MySQL wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,7 +387,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
     /// Evaluate an expression that may name variables: one variable is read
     /// directly, anything else is computed by the engine.
-    fn eval_expression(&mut self, expr: &str) -> std::result::Result<Value, VarError> {
+    ///
+    /// `mysql_text`: the expression is as the client wrote it (a `SET`), so
+    /// it still goes through the MySQL translator, and a variable's value is
+    /// written as a MySQL literal (backslashes doubled) that the translator
+    /// reads back as the same text. Otherwise the expression was translated
+    /// already (`SELECT @a := ...`) and is run as it is: translating it again
+    /// would read its literals' backslashes as escapes a second time.
+    fn eval_expression(&mut self, expr: &str, mysql_text: bool) -> std::result::Result<Value, VarError> {
         let expr = expr.trim();
         let view = super::super::translator::code_view(expr);
         let refs = find_var_refs(expr, &view);
@@ -399,11 +407,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let mut cursor = 0usize;
         for var in &refs {
             text.push_str(expr.get(cursor..var.start).unwrap_or(""));
-            text.push_str(&sql_literal(&self.ref_value(var)?));
+            let literal = sql_literal(&self.ref_value(var)?);
+            if mysql_text {
+                text.push_str(&literal.replace('\\', "\\\\"));
+            } else {
+                text.push_str(&literal);
+            }
             cursor = var.end;
         }
         text.push_str(expr.get(cursor..).unwrap_or(""));
-        let translated = super::super::translator::translate(&format!("SELECT {text}"));
+        let select = format!("SELECT {text}");
+        let translated = if mysql_text {
+            super::super::translator::translate(&select)
+        } else {
+            select
+        };
         let (rows, _) = self
             .database
             .query_with_columns_for_session(self.session_id, &translated)
@@ -432,7 +450,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         {
             return Ok(RawValue::Text(text.to_string()));
         }
-        Ok(match self.eval_expression(text)? {
+        Ok(match self.eval_expression(text, true)? {
             Value::Null => RawValue::Null,
             Value::Boolean(b) => RawValue::Text(if b { "1" } else { "0" }.to_string()),
             value => RawValue::Text(value_to_mysql_string(&value)),
@@ -450,7 +468,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         if let Ok(number) = text.parse::<i64>() {
             return Ok(Value::Int8(number));
         }
-        self.eval_expression(text)
+        self.eval_expression(text, true)
     }
 
     // ------------------------------------------------------------------
@@ -706,7 +724,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 .unwrap_or("")
                 .trim_end_matches(';')
                 .to_string();
-            let value = match self.eval_expression(&expr) {
+            let value = match self.eval_expression(&expr, false) {
                 Ok(value) => value,
                 Err(e) => return Ok(Err(e)),
             };
