@@ -175,7 +175,14 @@ impl PgWire {
             Ok(messages) => messages,
             Err(e) => {
                 if let Some(db) = e.as_db_error() {
-                    return Err(format!("{}: {}", db.code().code(), db.message()));
+                    let shown = format!("{}: {}", db.code().code(), db.message());
+                    // FATAL and PANIC end the session: the server closes the connection
+                    // after it. Report it at this record; otherwise the next record would
+                    // find the connection gone and be blamed for it on every rerun.
+                    if matches!(db.severity(), "FATAL" | "PANIC") {
+                        connection_lost("pgwire", sql, &shown);
+                    }
+                    return Err(shown);
                 }
                 if self.client.is_closed() {
                     connection_lost("pgwire", sql, &e.to_string());
