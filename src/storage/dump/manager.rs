@@ -754,8 +754,13 @@ impl DumpManager {
                     .push(line.trim_start_matches("-- NOT PORTABLE: ").to_string());
             }
         }
-        // Triggers and their functions: written last (phase 8).
-        let mut trigger_statements = db.get_trigger_statements()?;
+        // Triggers and their functions: written last (phase 9). They are DDL:
+        // a data-only dump leaves them out, as pg_dump --data-only does.
+        let mut trigger_statements = if write_ddl {
+            db.get_trigger_statements()?
+        } else {
+            Vec::new()
+        };
         if filtered && !trigger_statements.is_empty() {
             objects
                 .not_carried
@@ -950,7 +955,7 @@ impl DumpManager {
             }
         }
 
-        // Phase 8 — triggers and the functions they run, after every row: the
+        // Phase 9 — triggers and the functions they run, after every row: the
         // loaded rows do not fire them.
         if !trigger_statements.is_empty() {
             writeln!(writer, "\n-- Triggers").map_err(w)?;
