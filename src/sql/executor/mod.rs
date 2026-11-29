@@ -2469,7 +2469,188 @@ impl<'a> Executor<'a> {
                         .as_ref()
                         .is_some_and(|e| Self::expr_has_free_outer_ref(e, inner, outer))
             }
+            // A subquery nested in this one may name the outer row itself
+            // (`… WHERE EXISTS (SELECT 1 FROM acct AS b WHERE b.id > acct.id)`
+            // inside `(SELECT … FROM acct AS a …)` under `FROM acct`).
+            E::ScalarSubquery { subquery } | E::Exists { subquery, .. } => inner.is_some_and(|(_, visible)| {
+                Self::nested_plan_names_outer(subquery, &mut vec![visible.to_string()], outer)
+            }),
+            E::InSubquery { expr, subquery, .. } => {
+                Self::expr_has_free_outer_ref(expr, inner, outer)
+                    || inner.is_some_and(|(_, visible)| {
+                        Self::nested_plan_names_outer(subquery, &mut vec![visible.to_string()], outer)
+                    })
+            }
             _ => false,
+        }
+    }
+
+    /// v05.4 (nested levels): the index in `outer` of `table.name` when, seen
+    /// from a subquery nested inside a correlated one, it names the OUTER row:
+    /// it is qualified, no level in between (`shadow`, their visible names)
+    /// is visible by that name, and the outer schema exposes the qualifier as
+    /// a visible name. Strict on purpose: no real-name fallback, no bare
+    /// names; anything else is left for the nested level's own execution.
+    fn nested_outer_index(table: &Option<String>, name: &str, shadow: &[String], outer: &Schema) -> Option<usize> {
+        let q = table.as_deref()?;
+        if shadow
+            .iter()
+            .any(|visible| visible == q || visible.rsplit('.').next() == Some(q))
+        {
+            return None;
+        }
+        outer
+            .columns
+            .iter()
+            .position(|c| c.name == name && c.source_table.as_deref() == Some(q))
+    }
+
+    /// Does the nested subquery `plan` (any depth) name the outer row? Only a
+    /// single-relation level is entered: its visible name joins `shadow`.
+    fn nested_plan_names_outer(plan: &LogicalPlan, shadow: &mut Vec<String>, outer: &Schema) -> bool {
+        let Some((_, visible)) = Self::base_scan_rel(plan) else {
+            return false;
+        };
+        shadow.push(visible);
+        let found = Self::nested_level_names_outer(plan, shadow, outer);
+        shadow.pop();
+        found
+    }
+
+    fn nested_level_names_outer(plan: &LogicalPlan, shadow: &mut Vec<String>, outer: &Schema) -> bool {
+        match plan {
+            LogicalPlan::FilteredScan { predicate: Some(p), .. } => Self::nested_expr_names_outer(p, shadow, outer),
+            LogicalPlan::Filter { input, predicate } => {
+                Self::nested_expr_names_outer(predicate, shadow, outer)
+                    || Self::nested_level_names_outer(input, shadow, outer)
+            }
+            LogicalPlan::Project { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. } => Self::nested_level_names_outer(input, shadow, outer),
+            _ => false,
+        }
+    }
+
+    fn nested_expr_names_outer(expr: &crate::sql::LogicalExpr, shadow: &mut Vec<String>, outer: &Schema) -> bool {
+        let mut hit = false;
+        {
+            let shadow: &[String] = shadow;
+            let _ = crate::sql::evaluator::map_column_refs(expr.clone(), &mut |table, name| {
+                if Self::nested_outer_index(&table, &name, shadow, outer).is_some() {
+                    hit = true;
+                }
+                crate::sql::LogicalExpr::Column { table, name }
+            });
+        }
+        if hit {
+            return true;
+        }
+        let mut nested = false;
+        walk_expr_subplans(expr, &mut |sub| {
+            if !nested {
+                nested = Self::nested_plan_names_outer(sub, shadow, outer);
+            }
+        });
+        nested
+    }
+
+    /// Bind, inside the nested subquery `plan`, the references that name the
+    /// outer row (see [`Self::nested_outer_index`]) to `row`'s values.
+    fn bind_nested_plan_mut(plan: &mut LogicalPlan, shadow: &mut Vec<String>, outer: &Schema, row: &Tuple) {
+        let Some((_, visible)) = Self::base_scan_rel(plan) else {
+            return;
+        };
+        shadow.push(visible);
+        Self::bind_nested_level_mut(plan, shadow, outer, row);
+        shadow.pop();
+    }
+
+    fn bind_nested_level_mut(plan: &mut LogicalPlan, shadow: &mut Vec<String>, outer: &Schema, row: &Tuple) {
+        match plan {
+            LogicalPlan::FilteredScan { predicate: Some(p), .. } => Self::bind_nested_expr_mut(p, shadow, outer, row),
+            LogicalPlan::Filter { input, predicate } => {
+                Self::bind_nested_expr_mut(predicate, shadow, outer, row);
+                Self::bind_nested_level_mut(input, shadow, outer, row);
+            }
+            LogicalPlan::Project { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. } => Self::bind_nested_level_mut(input, shadow, outer, row),
+            _ => {}
+        }
+    }
+
+    fn bind_nested_expr_mut(expr: &mut crate::sql::LogicalExpr, shadow: &mut Vec<String>, outer: &Schema, row: &Tuple) {
+        use crate::sql::LogicalExpr as E;
+        {
+            let shadow_names: &[String] = shadow;
+            let taken = std::mem::replace(expr, E::Literal(crate::Value::Null));
+            *expr = crate::sql::evaluator::map_column_refs(taken, &mut |table, name| match Self::nested_outer_index(
+                &table,
+                &name,
+                shadow_names,
+                outer,
+            )
+            .and_then(|idx| row.values.get(idx))
+            {
+                Some(value) => E::Literal(value.clone()),
+                None => E::Column { table, name },
+            });
+        }
+        Self::for_each_subplan_mut(expr, &mut |sub| Self::bind_nested_plan_mut(sub, shadow, outer, row));
+    }
+
+    /// Every sub-plan reachable through `expr`'s scalar children (the mutable
+    /// counterpart of `walk_expr_subplans` for the node set the binders walk).
+    fn for_each_subplan_mut(expr: &mut crate::sql::LogicalExpr, visit: &mut dyn FnMut(&mut LogicalPlan)) {
+        use crate::sql::LogicalExpr as E;
+        match expr {
+            E::ScalarSubquery { subquery } | E::Exists { subquery, .. } => visit(subquery),
+            E::InSubquery { expr, subquery, .. } => {
+                Self::for_each_subplan_mut(expr, visit);
+                visit(subquery);
+            }
+            E::BinaryExpr { left, right, .. } => {
+                Self::for_each_subplan_mut(left, visit);
+                Self::for_each_subplan_mut(right, visit);
+            }
+            E::UnaryExpr { expr, .. } | E::IsNull { expr, .. } | E::Cast { expr, .. } | E::InSet { expr, .. } => {
+                Self::for_each_subplan_mut(expr, visit)
+            }
+            E::Between { expr, low, high, .. } => {
+                Self::for_each_subplan_mut(expr, visit);
+                Self::for_each_subplan_mut(low, visit);
+                Self::for_each_subplan_mut(high, visit);
+            }
+            E::InList { expr, list, .. } => {
+                Self::for_each_subplan_mut(expr, visit);
+                for e in list {
+                    Self::for_each_subplan_mut(e, visit);
+                }
+            }
+            E::ScalarFunction { args, .. } => {
+                for e in args {
+                    Self::for_each_subplan_mut(e, visit);
+                }
+            }
+            E::Case {
+                expr,
+                when_then,
+                else_result,
+            } => {
+                if let Some(e) = expr {
+                    Self::for_each_subplan_mut(e, visit);
+                }
+                for (w, t) in when_then {
+                    Self::for_each_subplan_mut(w, visit);
+                    Self::for_each_subplan_mut(t, visit);
+                }
+                if let Some(e) = else_result {
+                    Self::for_each_subplan_mut(e, visit);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2490,8 +2671,17 @@ impl<'a> Executor<'a> {
                 Self::expr_has_free_outer_ref(predicate, inner.as_ref().map(|(s, v)| (&**s, v.as_str())), outer)
                     || Self::plan_has_free_outer_ref(input, outer)
             }
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
+            // The subquery's select list may name the outer row too
+            // (`SELECT MAX(a.id) - acct.id FROM acct AS a …`). Only QUALIFIED
+            // references count there: a bare name may be an aggregate's output.
+            LogicalPlan::Project { input, exprs, .. } => {
+                Self::base_scan_rel(input).is_some_and(|(_, visible)| {
+                    exprs
+                        .iter()
+                        .any(|e| Self::nested_expr_names_outer(e, &mut vec![visible.clone()], outer))
+                }) || Self::plan_has_free_outer_ref(input, outer)
+            }
+            LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. } => Self::plan_has_free_outer_ref(input, outer),
             _ => false,
@@ -2597,6 +2787,18 @@ impl<'a> Executor<'a> {
                     Self::bind_expr_to_outer(e, inner, outer, row);
                 }
             }
+            // A subquery nested in this one may name the outer row itself.
+            E::ScalarSubquery { subquery } | E::Exists { subquery, .. } => {
+                if let Some((_, visible)) = inner {
+                    Self::bind_nested_plan_mut(subquery, &mut vec![visible.to_string()], outer, row);
+                }
+            }
+            E::InSubquery { expr, subquery, .. } => {
+                Self::bind_expr_to_outer(expr, inner, outer, row);
+                if let Some((_, visible)) = inner {
+                    Self::bind_nested_plan_mut(subquery, &mut vec![visible.to_string()], outer, row);
+                }
+            }
             _ => {}
         }
     }
@@ -2629,8 +2831,17 @@ impl<'a> Executor<'a> {
                 Self::bind_expr_to_outer(predicate, inner.as_ref().map(|(s, v)| (&**s, v.as_str())), outer, row);
                 Self::bind_plan_mut(input, outer, row);
             }
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
+            // Qualified outer references in the select list (see
+            // `plan_has_free_outer_ref`).
+            LogicalPlan::Project { input, exprs, .. } => {
+                if let Some((_, visible)) = Self::base_scan_rel(input) {
+                    for e in exprs.iter_mut() {
+                        Self::bind_nested_expr_mut(e, &mut vec![visible.clone()], outer, row);
+                    }
+                }
+                Self::bind_plan_mut(input, outer, row);
+            }
+            LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. } => Self::bind_plan_mut(input, outer, row),
             _ => {}
