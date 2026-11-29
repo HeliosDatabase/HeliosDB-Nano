@@ -22894,17 +22894,6 @@ impl EmbeddedDatabase {
                 // key … src_pkey") and a key only the branch held went through.
                 let branch_view = self.storage.branch_view()?;
 
-                // BEFORE INSERT FOR EACH ROW row-rewrite parity with the text
-                // family (ROADMAP_V5 HC1). Hoisted OUT of the row loop: it is a
-                // per-statement question, and with no trigger anywhere defining
-                // a rewrite recipe `has_row_mutations` answers from a single
-                // atomic load without touching a lock, so the trigger-free
-                // INSERT path — which the perf gate measures — pays nothing.
-                //
-                // Until this existed, a REST/JDBC/psycopg-with-params insert and
-                // a psql simple-query insert into the SAME table produced
-                // DIFFERENT rows, and `INSERT … RETURNING` skipped the rewrite
-                // on every interface because it routes through this arm.
                 // The table's triggers for this statement (BEFORE STATEMENT fires here).
                 let trg = self.trigger_statement(
                     table_name,
@@ -22927,6 +22916,17 @@ impl EmbeddedDatabase {
                     }
                     _ => None,
                 };
+                // BEFORE INSERT FOR EACH ROW row-rewrite parity with the text
+                // family (ROADMAP_V5 HC1). Hoisted OUT of the row loop: it is a
+                // per-statement question, and with no trigger anywhere defining
+                // a rewrite recipe `has_row_mutations` answers from a single
+                // atomic load without touching a lock, so the trigger-free
+                // INSERT path — which the perf gate measures — pays nothing.
+                //
+                // Until this existed, a REST/JDBC/psycopg-with-params insert and
+                // a psql simple-query insert into the SAME table produced
+                // DIFFERENT rows, and `INSERT … RETURNING` skipped the rewrite
+                // on every interface because it routes through this arm.
                 let before_row_rewrite_schema = if self.trigger_registry.has_row_mutations(table_name) {
                     Some(std::sync::Arc::new(schema.clone()))
                 } else {
