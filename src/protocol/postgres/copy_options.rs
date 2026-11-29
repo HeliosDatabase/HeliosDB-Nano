@@ -274,16 +274,16 @@ fn as_bool(name: &str, value: &OptValue) -> Result<bool, CopyOptionError> {
         OptValue::Text(v) => match v.to_ascii_lowercase().as_str() {
             "true" | "on" | "1" => Ok(true),
             "false" | "off" | "0" => Ok(false),
-            _ => Err(err(BAD_VALUE, format!("{name} requires a Boolean value"))),
+            _ => Err(err(SYNTAX, format!("{name} requires a Boolean value"))),
         },
-        OptValue::List => Err(err(BAD_VALUE, format!("{name} requires a Boolean value"))),
+        OptValue::List => Err(err(SYNTAX, format!("{name} requires a Boolean value"))),
     }
 }
 
 fn as_text(name: &str, value: &OptValue) -> Result<String, CopyOptionError> {
     match value {
         OptValue::Text(v) => Ok(v.clone()),
-        _ => Err(err(BAD_VALUE, format!("{name} requires a string value"))),
+        _ => Err(err(SYNTAX, format!("{name} requires a parameter"))),
     }
 }
 
@@ -449,6 +449,7 @@ mod tests {
         assert_eq!(code("(FORMAT csv, FORMAT text)", false), "42601");
         assert_eq!(code("(FORMAT binary, HEADER)", false), "42601");
         assert_eq!(code("(FORMAT xml)", false), "22023");
-        assert_eq!(code("(HEADER maybe)", false), "22023");
+        assert_eq!(code("(HEADER maybe)", false), "42601");
+        assert_eq!(code("(FORMAT)", false), "42601");
     }
 }
