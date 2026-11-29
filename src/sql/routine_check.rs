@@ -35,10 +35,17 @@ pub fn validate_routine_body(kind: &str, name: &str, language: &str, body: &str,
         "sql" => {
             // `$1` / `$name` are placeholders at call time; parse with a literal in their place.
             let text = interpolate_sql_placeholders(body, |_| Some("NULL".to_string()));
-            Parser::new()
-                .parse(&text)
-                .map(|_| ())
-                .map_err(|e| Error::query_execution(format!("{kind} '{name}': syntax error in its SQL body: {e}")))
+            match Parser::new().parse(&text) {
+                Ok(_) => Ok(()),
+                // A statement the engine reads itself, before the SQL parser
+                // (`REFRESH MATERIALIZED VIEW`, `ALTER SEQUENCE`, branch and
+                // session commands …): the parser's refusal says nothing
+                // about it. Left to the first call, as before this check.
+                Err(_) if names_an_engine_statement(&text) => Ok(()),
+                Err(e) => Err(Error::query_execution(format!(
+                    "{kind} '{name}': syntax error in its SQL body: {e}"
+                ))),
+            }
         }
         "plpgsql" => {
             // Parsed through the body cache: the first call finds it there.
@@ -61,6 +68,67 @@ pub fn validate_routine_body(kind: &str, name: &str, language: &str, body: &str,
             SUPPORTED_LANGUAGES.join(", ")
         ))),
     }
+}
+
+/// First words of the statements that are not (only) the SQL parser's: the
+/// engine has readers of its own for forms of them, so a body holding one is
+/// not judged by the parser alone. Queries and row changes (`SELECT`, `WITH`,
+/// `VALUES`, `INSERT`, `UPDATE`, `DELETE`) are deliberately not here.
+const ENGINE_STATEMENT_HEADS: &[&str] = &[
+    "ALTER",
+    "ANALYZE",
+    "BEGIN",
+    "CALL",
+    "CLOSE",
+    "COMMENT",
+    "COMMIT",
+    "COPY",
+    "CREATE",
+    "DEALLOCATE",
+    "DECLARE",
+    "DISCARD",
+    "DO",
+    "DROP",
+    "EXECUTE",
+    "EXPLAIN",
+    "FETCH",
+    "GRANT",
+    "LISTEN",
+    "LOCK",
+    "MERGE",
+    "MOVE",
+    "NOTIFY",
+    "PREPARE",
+    "REFRESH",
+    "REINDEX",
+    "RESET",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "SET",
+    "SHOW",
+    "SWITCHOVER",
+    "TRUNCATE",
+    "UNLISTEN",
+    "USE",
+    "VACUUM",
+];
+
+/// Does any statement of `text` start with one of [`ENGINE_STATEMENT_HEADS`]?
+/// The split on `;` is deliberately crude: a `;` inside a literal can only
+/// make this say yes more often, which leaves the body to its first call.
+fn names_an_engine_statement(text: &str) -> bool {
+    let stripped = Parser::strip_sql_comments(text);
+    stripped.split(';').any(|statement| {
+        let statement = statement.trim_start();
+        let end = statement
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(statement.len());
+        let word = statement.get(..end).unwrap_or("");
+        ENGINE_STATEMENT_HEADS
+            .iter()
+            .any(|head| word.eq_ignore_ascii_case(head))
+    })
 }
 
 /// Does the body start with the keyword `RETURN` (the SQL-standard
@@ -121,6 +189,16 @@ mod tests {
         assert!(starts_with_return("  return(1)"));
         assert!(!starts_with_return("RETURNING"));
         assert!(!starts_with_return("SELECT 1"));
+    }
+
+    #[test]
+    fn a_statement_the_engine_reads_itself_is_left_to_the_first_call() {
+        assert!(names_an_engine_statement("REFRESH MATERIALIZED VIEW mv"));
+        assert!(names_an_engine_statement("select 1; alter sequence s restart"));
+        assert!(!names_an_engine_statement("INSERTT INTO t VALUES (9)"));
+        assert!(!names_an_engine_statement("SELECT settings FROM t"));
+        validate_routine_body("Procedure", "p", "sql", "REFRESH MATERIALIZED VIEW mv", false).unwrap();
+        assert!(validate_routine_body("Procedure", "p", "sql", "INSERTT INTO t VALUES (9)", false).is_err());
     }
 
     #[test]
