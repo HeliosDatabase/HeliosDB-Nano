@@ -12,6 +12,11 @@
 //! the other classes are written to the OS and flushed by the next
 //! synchronous record or by `flush`. Tail truncation of the newest segment
 //! cannot be detected without an external anchor (out of scope).
+//!
+//! A write cut short (a crash, a full disk) leaves a last line without its
+//! newline. Nothing is ever appended after such a line: the next record goes
+//! to a new segment and links to the last complete record, and `verify`
+//! passes over the fragment.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -114,17 +119,27 @@ fn compute_hash(rec: &AuditRecord) -> String {
     hex::encode(h.finalize())
 }
 
-/// Replace string and numeric literals with `?`.
+/// Replace string and numeric literals with `?`: `'…'` (with `''` inside),
+/// `E'…'` (a backslash escapes the next character), dollar-quoted text
+/// (`$$…$$`, `$tag$…$tag$`) and numbers. A parameter (`$1`) is not a literal.
 pub fn redact_literals(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
+    let mut i = 0;
     let mut prev_ident = false;
-    while let Some(c) = chars.next() {
+    let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
+    while let Some(&c) = chars.get(i) {
         if c == '\'' {
-            while let Some(n) = chars.next() {
-                if n == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        chars.next();
+            let before = |back: usize| i.checked_sub(back).and_then(|at| chars.get(at));
+            let escapes = before(1).is_some_and(|p| matches!(p, 'E' | 'e')) && !before(2).is_some_and(is_word);
+            i += 1;
+            while let Some(&n) = chars.get(i) {
+                i += 1;
+                if n == '\\' && escapes {
+                    i += 1;
+                } else if n == '\'' {
+                    if chars.get(i) == Some(&'\'') {
+                        i += 1;
                     } else {
                         break;
                     }
@@ -132,14 +147,40 @@ pub fn redact_literals(sql: &str) -> String {
             }
             out.push('?');
             prev_ident = false;
+        } else if c == '$' && !prev_ident {
+            let mut close = i + 1;
+            while chars.get(close).is_some_and(is_word) {
+                close += 1;
+            }
+            let is_tag = chars.get(close) == Some(&'$') && !chars.get(i + 1).is_some_and(char::is_ascii_digit);
+            if is_tag {
+                let tag = chars.get(i..=close).unwrap_or_default();
+                let mut at = close + 1;
+                // An unterminated body runs to the end of the statement.
+                while at < chars.len() {
+                    if chars.get(at..at + tag.len()) == Some(tag) {
+                        at += tag.len();
+                        break;
+                    }
+                    at += 1;
+                }
+                i = at;
+                out.push('?');
+                prev_ident = false;
+            } else {
+                out.push(c);
+                prev_ident = true;
+                i += 1;
+            }
         } else if c.is_ascii_digit() && !prev_ident {
-            while chars.peek().is_some_and(|n| n.is_ascii_digit() || *n == '.') {
-                chars.next();
+            while chars.get(i).is_some_and(|n| n.is_ascii_digit() || *n == '.') {
+                i += 1;
             }
             out.push('?');
         } else {
-            prev_ident = c.is_alphanumeric() || c == '_' || c == '$';
+            prev_ident = is_word(&c) || c == '$';
             out.push(c);
+            i += 1;
         }
     }
     out
@@ -186,6 +227,9 @@ struct State {
     opened: SystemTime,
     last_hash: String,
     seq: u64,
+    /// A write failed part-way: the segment may end in the middle of a
+    /// line, so the next record starts a new segment.
+    torn: bool,
 }
 
 /// Appends chained records.
@@ -219,13 +263,11 @@ fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 }
 
 fn last_record(path: &Path) -> io::Result<Option<AuditRecord>> {
+    // Read as bytes: a line a crash cut inside a character is not UTF-8, and
+    // is simply not a record.
     let mut last = None;
-    for line in BufReader::new(File::open(path)?).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        last = serde_json::from_str::<AuditRecord>(&line).ok().or(last);
+    for line in BufReader::new(File::open(path)?).split(b'\n') {
+        last = serde_json::from_slice::<AuditRecord>(&line?).ok().or(last);
     }
     Ok(last)
 }
@@ -271,7 +313,7 @@ impl ChainWriter {
         // A crash in the middle of a write leaves a last line without its
         // newline. Appending to it would glue the next record onto the torn
         // bytes; the chain continues in a fresh segment instead (the torn
-        // line stays where it is, for `verify` to report).
+        // line stays where it is; `verify` passes over it).
         if ends_torn(&segment_path(&cfg.dir, index))? {
             index += 1;
         }
@@ -287,6 +329,7 @@ impl ChainWriter {
                 opened: SystemTime::now(),
                 last_hash,
                 seq,
+                torn: false,
             }),
             written: AtomicU64::new(0),
             failures: AtomicU64::new(0),
@@ -303,7 +346,8 @@ impl ChainWriter {
         self.failures.load(Ordering::Relaxed)
     }
 
-    fn wants(&self, class: Option<EventClass>) -> bool {
+    /// Whether records of `class` are written (`[audit] events`).
+    pub fn wants(&self, class: Option<EventClass>) -> bool {
         self.cfg.events.is_empty() || class.is_none_or(|c| self.cfg.events.contains(&c))
     }
 
@@ -338,7 +382,7 @@ impl ChainWriter {
             .cfg
             .max_segment_age
             .is_some_and(|a| st.opened.elapsed().is_ok_and(|e| e >= a));
-        if st.bytes > 0 && (st.bytes >= self.cfg.max_segment_bytes || aged) {
+        if st.torn || (st.bytes > 0 && (st.bytes >= self.cfg.max_segment_bytes || aged)) {
             st.file.sync_data()?;
             let index = st.index + 1;
             st.file = OpenOptions::new()
@@ -348,6 +392,7 @@ impl ChainWriter {
             st.index = index;
             st.bytes = 0;
             st.opened = SystemTime::now();
+            st.torn = false;
             self.apply_retention()?;
         }
         let sync = entry.class.is_some_and(EventClass::is_synchronous);
@@ -361,13 +406,20 @@ impl ChainWriter {
         rec.hash = compute_hash(&rec);
         let mut line = serde_json::to_string(&rec).map_err(io::Error::other)?;
         line.push('\n');
-        st.file.write_all(line.as_bytes())?;
-        if sync {
-            st.file.sync_data()?;
+        if let Err(e) = st.file.write_all(line.as_bytes()) {
+            // Part of the line may be in the file: nothing is appended after it.
+            st.torn = true;
+            return Err(e);
         }
+        // The line is in the file: the chain continues from it whether or not
+        // the fsync below succeeds (a second record with the same sequence
+        // number would break the chain for good).
         st.bytes += line.len() as u64;
         st.seq = rec.seq;
         st.last_hash = rec.hash;
+        if sync {
+            st.file.sync_data()?;
+        }
         Ok(())
     }
 
@@ -422,7 +474,14 @@ pub fn verify(dir: &Path, from: Option<u64>, to: Option<u64>) -> io::Result<Veri
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        for (n, line) in BufReader::new(File::open(&path)?).lines().enumerate() {
+        // A segment whose last line has no newline ends in a write that a
+        // crash (or a full disk) cut short. The writer never appends after
+        // such a line: the chain continues in the next segment from the
+        // record before it, so skipping the fragment hides nothing: had a
+        // complete record been cut down to it, the next record's link breaks.
+        let torn = ends_torn(&path)?;
+        let mut lines = BufReader::new(File::open(&path)?).split(b'\n').enumerate().peekable();
+        while let Some((n, line)) = lines.next() {
             let line = line?;
             let lineno = n as u64 + 1;
             let broken = |reason: &str| VerifyReport::Broken {
@@ -430,7 +489,10 @@ pub fn verify(dir: &Path, from: Option<u64>, to: Option<u64>) -> io::Result<Veri
                 line: lineno,
                 reason: reason.to_string(),
             };
-            let Ok(rec) = serde_json::from_str::<AuditRecord>(&line) else {
+            let Ok(rec) = serde_json::from_slice::<AuditRecord>(&line) else {
+                if torn && lines.peek().is_none() {
+                    break;
+                }
                 return Ok(broken("unparseable record"));
             };
             if compute_hash(&rec) != rec.hash {
@@ -460,8 +522,8 @@ pub fn verify(dir: &Path, from: Option<u64>, to: Option<u64>) -> io::Result<Veri
 pub fn read_all(dir: &Path) -> io::Result<Vec<AuditRecord>> {
     let mut out = Vec::new();
     for (_, path) in list_segments(dir)? {
-        for line in BufReader::new(File::open(path)?).lines() {
-            if let Ok(r) = serde_json::from_str::<AuditRecord>(&line?) {
+        for line in BufReader::new(File::open(path)?).split(b'\n') {
+            if let Ok(r) = serde_json::from_slice::<AuditRecord>(&line?) {
                 out.push(r);
             }
         }

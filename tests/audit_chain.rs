@@ -115,6 +115,10 @@ fn on_error_refuse_vs_continue_and_filters() {
     let recs = read_all(&d).unwrap();
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].entry.statement, "INSERT INTO t VALUES (?, ?)");
+    assert_eq!(
+        redact_literals("SELECT $1, E'a\\'b', $$x 'y'$$, $t$ 1 $t$, t1.c2 FROM t1 WHERE a = 'it''s' AND b = 3.5"),
+        "SELECT $1, E?, ?, ?, t1.c2 FROM t1 WHERE a = ? AND b = ?"
+    );
     // break the log: replace the directory by a file so writes fail after rotation is forced
     let mut small = cfg.clone();
     small.max_segment_bytes = 1;
@@ -157,11 +161,27 @@ fn a_torn_last_line_is_not_glued_to_the_next_record() {
     assert_eq!(records.len(), 4);
     assert_eq!(records[3].seq, 4);
     assert_eq!(records[3].prev, records[2].hash);
-    // The torn line itself is reported where it is.
+    // The fragment is the cut-short end of its segment: the chain verifies
+    // around it.
+    assert_eq!(verify(&d, None, None).unwrap(), VerifyReport::Ok { records: 4 });
+    // A complete record cut down to a fragment is not excused: the record
+    // after it links to the record that is gone.
+    let whole = fs::read_to_string(&seg).unwrap();
+    let two: Vec<&str> = whole.lines().take(2).collect();
+    fs::write(&seg, two.join("\n") + "\n{\"seq\":3,\"time\":\"20").unwrap();
+    match verify(&d, None, None).unwrap() {
+        VerifyReport::Broken { segment, line, .. } => {
+            assert_eq!(segment, "audit-00000002.log");
+            assert_eq!(line, 1);
+        }
+        r => panic!("{r:?}"),
+    }
+    // A fragment that is not the last line of its segment is unparseable.
+    fs::write(&seg, two.join("\n") + "\n{\"seq\":3,\n").unwrap();
     match verify(&d, None, None).unwrap() {
         VerifyReport::Broken { segment, line, .. } => {
             assert_eq!(segment, "audit-00000001.log");
-            assert_eq!(line, 4);
+            assert_eq!(line, 3);
         }
         r => panic!("{r:?}"),
     }
