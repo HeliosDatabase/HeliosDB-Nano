@@ -604,10 +604,12 @@ impl<'a> Gate<'a> {
             }
             P::DropTrigger { name, table_name, .. } => match table_name {
                 // `DROP TRIGGER name` without `ON table` (MySQL, SQLite) is
-                // planned on a placeholder table (`sql::trigger_syntax`).
-                Some(table) if table.trim_matches('"') != crate::sql::trigger_syntax::ANY_TABLE => {
-                    self.require_relation_owner(table)
-                }
+                // planned on a placeholder table (`sql::trigger_syntax`), which
+                // the planner may have qualified with the session's schema
+                // (`s.__hdb_trigger_any_table`): the same test as
+                // `trigger_drop_table`, or the owner check would see a missing
+                // relation and pass.
+                Some(table) if !is_any_table_placeholder(table) => self.require_relation_owner(table),
                 _ => {
                     let triggers = self.storage.catalog().load_all_triggers()?;
                     for trigger in triggers
@@ -826,6 +828,14 @@ pub(crate) fn relation_word(storage: &StorageEngine, relation: &str) -> &'static
     } else {
         "table"
     }
+}
+
+/// The placeholder table `DROP TRIGGER name` without `ON` is planned on,
+/// bare or qualified, quoted or not.
+fn is_any_table_placeholder(table: &str) -> bool {
+    let any = crate::sql::trigger_syntax::ANY_TABLE;
+    let bare = table.rsplit_once('.').map_or(table, |(_, bare)| bare);
+    bare.trim_matches('"') == any
 }
 
 /// True if a table, view or materialized view has this key.
