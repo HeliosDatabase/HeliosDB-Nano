@@ -15,7 +15,7 @@
 //! command not listed there starts to pretend, and when a listed command stops printing
 //! its text (so its line is removed when it lands). A command whose answer is canned
 //! without saying so cannot be found by a phrase: those are listed by hand, with the
-//! canned text.
+//! canned text. Only examples are run, so the test also fails for a command that has none.
 
 #[path = "feature_truth_support/lists.rs"]
 mod lists;
@@ -150,6 +150,15 @@ fn every_backslash_command_does_something_or_is_a_known_stub() {
         .collect();
     let names: BTreeSet<&str> = specs.iter().map(|s| s.name).collect();
     let mut problems = Vec::new();
+    // Only examples are run: a command without one would never be asked.
+    for spec in specs.iter() {
+        if spec.examples.is_empty() {
+            problems.push(format!(
+                "{}: no example in src/repl/registry.rs, so this test cannot run it: give it one",
+                spec.name
+            ));
+        }
+    }
     let mut still_stubs: BTreeSet<&str> = BTreeSet::new();
     for (name, example, output, finished) in &outputs {
         if !finished {
