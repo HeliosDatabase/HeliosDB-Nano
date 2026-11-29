@@ -299,22 +299,27 @@ fn plpgsql_control_flow_in_a_function_takes_the_right_branch() {
 
 #[test]
 fn plpgsql_raise_and_exception_handlers_in_a_function_are_still_refused() {
+    // Refused when the function is created (the routine body check), no
+    // longer at its first call.
     let db = db();
-    db.execute(
-        "CREATE FUNCTION fn_raisey(x INTEGER) RETURNS INTEGER AS $$ \
-         BEGIN IF $1 > 0 THEN RAISE NOTICE 'positive'; END IF; RETURN $1; END $$ LANGUAGE plpgsql",
-    )
-    .expect("CREATE FUNCTION must be accepted");
-    let err = err_of(&db, "SELECT fn_raisey(1)");
+    let err = db
+        .execute(
+            "CREATE FUNCTION fn_raisey(x INTEGER) RETURNS INTEGER AS $$ \
+             BEGIN IF $1 > 0 THEN RAISE NOTICE 'positive'; END IF; RETURN $1; END $$ LANGUAGE plpgsql",
+        )
+        .expect_err("a function body with RAISE is refused at creation")
+        .to_string();
     assert!(err.contains("was NOT executed"), "must be loud, got: {err}");
     assert!(err.contains("RAISE"), "must name the construct, got: {err}");
+    assert!(!db.function_registry.function_exists("fn_raisey"), "nothing registers");
 
-    db.execute(
-        "CREATE FUNCTION fn_catchy(x INTEGER) RETURNS INTEGER AS $$ \
-         BEGIN RETURN $1; EXCEPTION WHEN OTHERS THEN RETURN 0; END $$ LANGUAGE plpgsql",
-    )
-    .expect("CREATE FUNCTION must be accepted");
-    let err = err_of(&db, "SELECT fn_catchy(1)");
+    let err = db
+        .execute(
+            "CREATE FUNCTION fn_catchy(x INTEGER) RETURNS INTEGER AS $$ \
+             BEGIN RETURN $1; EXCEPTION WHEN OTHERS THEN RETURN 0; END $$ LANGUAGE plpgsql",
+        )
+        .expect_err("a function body with an EXCEPTION handler is refused at creation")
+        .to_string();
     assert!(err.contains("was NOT executed"), "must be loud, got: {err}");
     assert!(err.contains("EXCEPTION handler"), "must name the construct, got: {err}");
 }
