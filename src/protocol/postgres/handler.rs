@@ -3561,11 +3561,16 @@ where
         // SELECT; route it through query_with_columns so it returns rows
         // rather than a command tag (Token Dashboard #3). Skip the read cache
         // so a data-modifying CTE still executes on every call.
-        // A plain `EXPLAIN` returns its plan as rows the same way (an
-        // `EXPLAIN ANALYZE` runs its statement and stays on the command path).
+        // A plain `EXPLAIN` returns its plan as rows the same way, whatever
+        // follows the keyword (a space, a line break, an option list); an
+        // `EXPLAIN ANALYZE` runs its statement and stays on the command path.
         let is_cte = !is_select
             && (starts_with_cte(trimmed)
-                || (starts_with_icase(trimmed, "EXPLAIN ")
+                || (starts_with_icase(trimmed, "EXPLAIN")
+                    && trimmed
+                        .as_bytes()
+                        .get(7)
+                        .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')
                     && !pg_contains_keyword(&trimmed.to_ascii_uppercase(), "ANALYZE")));
         let is_dml_returning = !is_select && !is_cte && {
             let upper = trimmed.to_uppercase();
