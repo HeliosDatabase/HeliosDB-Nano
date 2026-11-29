@@ -340,6 +340,7 @@ mod write_volume;
 // to `pub` so the benches compile.  External consumers should
 // still prefer the re-exports below.
 pub mod config;
+pub mod runtime_config; // heliosdb.auto.conf, ALTER SYSTEM, reload
 mod embedded_db_dump;
 pub(crate) mod trigger_runtime; // which triggers fire, on which transaction (the engine side of `sql::trigger_exec`)
 
@@ -1684,6 +1685,9 @@ pub struct EmbeddedDatabase {
     /// Storage engine (public for REPL access)
     pub storage: std::sync::Arc<storage::StorageEngine>,
     config: Config,
+    /// The configuration layers (`ALTER SYSTEM`, reload): the reloadable
+    /// settings are read from its live configuration, not from `config`.
+    runtime_config: std::sync::Arc<runtime_config::RuntimeConfig>,
     /// Current active transaction (if any). parking_lot: non-poisonable — a
     /// panic mid-statement (e.g. from a COPY row routed through the global
     /// execute() path) must not wedge every later statement on this handle
@@ -4823,10 +4827,8 @@ impl EmbeddedDatabase {
         if let Some(ms) = crate::session_statement_timeout_tls() {
             return (ms > 0).then_some(ms);
         }
-        self.config
-            .storage
-            .statement_timeout_ms
-            .or(self.config.storage.query_timeout_ms)
+        // The server default, reloadable (`runtime_config`).
+        self.runtime_config.default_statement_timeout_ms()
     }
 
     // =====================================================================
@@ -6204,6 +6206,9 @@ impl EmbeddedDatabase {
     /// `Ok(Some(n))` — handled, `n` is the affected-row count to report;
     /// `Ok(None)` — not a utility statement, carry on to the parser.
     fn try_handle_utility_statement(&self, sql: &str) -> Result<Option<u64>> {
+        if let Some(count) = self.try_handle_config_statement(sql)? {
+            return Ok(Some(count));
+        }
         if let Some(count) = self.try_handle_trace_execute(sql)? {
             return Ok(Some(count));
         }
@@ -6278,6 +6283,9 @@ impl EmbeddedDatabase {
     /// DML, which inside a session transaction must go through the transaction,
     /// not around it).
     fn try_handle_utility_query(&self, sql: &str) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        if let Some(answer) = self.try_handle_config_query(sql)? {
+            return Ok(Some(answer));
+        }
         // R4.3: VACUUM VERSIONS over the result-set surface (REPL/wire
         // protocols) — one row with the reclaimed version count.
         if sql::Parser::is_vacuum_versions(sql) {
@@ -13127,9 +13135,12 @@ impl EmbeddedDatabase {
         // `sequences::install_persistence` above, because it needs the finished
         // handle (it captures a `clone_for_trigger()` of it).
         let session_settings = Self::new_server_settings(&config, &storage);
+        // `config` is the default one: the data directory is `path`.
+        let runtime_config = runtime_config::RuntimeConfig::shared_at(&config, Some(path.as_ref()));
         Self {
             storage,
             config,
+            runtime_config,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -13288,9 +13299,11 @@ impl EmbeddedDatabase {
         // `sequences::install_persistence` above, because it needs the finished
         // handle (it captures a `clone_for_trigger()` of it).
         let session_settings = Self::new_server_settings(&config, &storage);
+        let runtime_config = runtime_config::RuntimeConfig::shared(&config);
         Self {
             storage,
             config,
+            runtime_config,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -13615,9 +13628,11 @@ impl EmbeddedDatabase {
         // `sequences::install_persistence` above, because it needs the finished
         // handle (it captures a `clone_for_trigger()` of it).
         let session_settings = Self::new_server_settings(&config, &storage);
+        let runtime_config = runtime_config::RuntimeConfig::shared(&config);
         Self {
             storage,
             config,
+            runtime_config,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -13775,7 +13790,7 @@ impl EmbeddedDatabase {
             self.query_profiler
                 .record(query_trace::QueryTrace::new(sql, elapsed, rows));
         }
-        if let Some(threshold) = self.config.storage.slow_query_threshold_ms {
+        if let Some(threshold) = self.runtime_config.slow_query_threshold_ms() {
             let elapsed_ms = elapsed.as_millis() as u64;
             if elapsed_ms >= threshold {
                 tracing::warn!(
@@ -28643,6 +28658,7 @@ impl EmbeddedDatabase {
         // writes table data, so none of them disturbs the open transaction.
         // Every handler this funnel can reach is either idempotent or already
         // returned early above (`SET CONSTRAINTS`, `search_path`).
+        Self::refuse_alter_system_in_session_transaction(sql)?;
         if let Some(count) = self.try_handle_utility_statement(sql)? {
             return Ok(count);
         }
@@ -28759,6 +28775,7 @@ impl EmbeddedDatabase {
         // Same funnel as the autocommit delegate above: a utility statement
         // routed through the result-set surface inside a session transaction
         // would otherwise reach the sqlparser-first planner and fail.
+        Self::refuse_alter_system_in_session_transaction(sql)?;
         if let Some(result) = self.try_handle_utility_query(sql)? {
             return Ok(result);
         }
@@ -28895,6 +28912,7 @@ impl EmbeddedDatabase {
 
         // Pre-parse utility statements inside an open session transaction (see
         // `execute_for_session`). A utility statement never returns rows.
+        Self::refuse_alter_system_in_session_transaction(sql)?;
         if let Some(count) = self.try_handle_utility_statement(sql)? {
             return Ok((count, Vec::new()));
         }
@@ -31596,6 +31614,8 @@ impl EmbeddedDatabase {
         Self {
             storage: self.storage.clone(),
             config: self.config.clone(),
+            // Shared: a reload reaches the trigger's handle too.
+            runtime_config: std::sync::Arc::clone(&self.runtime_config),
             current_transaction: self.current_transaction.clone(),
             global_txn_active: self.global_txn_active.clone(),
             // Shared, not reset: a trigger / `CALL` / UDF body re-enters the

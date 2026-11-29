@@ -344,10 +344,6 @@ listen_addr = "127.0.0.1"
 # flag wins; the default is 5432).
 port = 5432
 
-# Oracle TNS protocol port. NO EFFECT: no Oracle listener is started by
-# `heliosdb-nano start`, and this value is never read.
-# oracle_port = 1521
-
 # Maximum concurrent connections PER LISTENER (the PostgreSQL TCP, MySQL TCP
 # and MySQL Unix-socket listeners each get their own limit of this size).
 # `--max-connections` on the command line wins over this key. When a listener
@@ -652,7 +648,7 @@ logical_wal_retention_entries = 0
 [performance]
 # NO EFFECT (nothing reads them; `config check` reports them when set):
 # worker_threads = 0        # worker threads
-# query_timeout_secs = 300  # use storage.query_timeout_ms instead
+# query_timeout_secs = 300  # default statement timeout (seconds) when neither the session nor storage.statement_timeout_ms sets one; unset = unlimited
 # simd_enabled = true
 # parallel_query = true
 

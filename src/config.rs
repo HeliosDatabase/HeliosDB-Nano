@@ -273,7 +273,6 @@ const KNOWN_SECTIONS: &[&str] = &[
 /// does not gets nothing. This table is the one place to shrink when a key
 /// is wired.
 pub const INERT_KEYS: &[(&str, &str)] = &[
-    ("server.oracle_port", "there is no Oracle TNS listener"),
     (
         "server.tls_enabled",
         "the PostgreSQL listener takes --tls-cert/--tls-key; the key is read only as the fallback for the replication port",
@@ -292,7 +291,6 @@ pub const INERT_KEYS: &[(&str, &str)] = &[
     ("server.mysql_tls_key_path", "the MySQL listener takes --mysql-tls-key"),
     ("server.mysql_tls_post_quantum", "the --mysql-tls-post-quantum flag is authoritative"),
     ("performance.worker_threads", "nothing reads it"),
-    ("performance.query_timeout_secs", "nothing reads it"),
     ("performance.simd_enabled", "nothing reads it"),
     ("performance.parallel_query", "nothing reads it"),
     ("optimizer.enabled", "the optimizer builds its own defaults and does not read this section"),
@@ -2214,8 +2212,6 @@ pub struct ServerConfig {
     pub listen_addr: String,
     /// PostgreSQL protocol port
     pub port: u16,
-    /// Oracle TNS protocol port (optional, disabled if None)
-    pub oracle_port: Option<u16>,
     /// Maximum connections
     pub max_connections: usize,
     /// DEPRECATED (GH#28): use `idle_session_timeout`. Honoured as
@@ -2346,7 +2342,6 @@ impl Default for ServerConfig {
         Self {
             listen_addr: "127.0.0.1".to_string(),
             port: 5432,
-            oracle_port: Some(1521), // Enable Oracle protocol by default
             max_connections: 100,
             idle_timeout_secs: default_idle_timeout_secs(),
             authentication_timeout: default_authentication_timeout(),
@@ -2433,8 +2428,9 @@ impl ServerConfig {
 pub struct PerformanceConfig {
     /// Worker threads
     pub worker_threads: usize,
-    /// Query timeout (seconds)
-    pub query_timeout_secs: u64,
+    /// Default statement timeout in seconds, used when neither the session
+    /// nor `storage.statement_timeout_ms` sets one. Unset means unlimited.
+    pub query_timeout_secs: Option<u64>,
     /// Enable SIMD
     pub simd_enabled: bool,
     /// Parallel query execution
@@ -2506,7 +2502,7 @@ impl Default for PerformanceConfig {
     fn default() -> Self {
         Self {
             worker_threads: num_cpus::get(),
-            query_timeout_secs: 300,
+            query_timeout_secs: None,
             simd_enabled: true,
             parallel_query: true,
             lock_census: false,
