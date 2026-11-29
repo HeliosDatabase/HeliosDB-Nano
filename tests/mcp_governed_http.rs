@@ -140,6 +140,7 @@ fn the_mcp_section_parses() {
         r#"
 [mcp]
 allow_superuser = false
+allow_batches = true
 max_rows = 100
 max_calls = 50
 
@@ -152,6 +153,7 @@ allow = ["select", "insert"]
 "#,
     )
     .unwrap();
+    assert!(cfg.mcp.allow_batches);
     assert_eq!(cfg.mcp.max_rows, Some(100));
     assert_eq!(cfg.mcp.tokens.len(), 1);
     assert_eq!(cfg.mcp.tokens[0].role, "agent");

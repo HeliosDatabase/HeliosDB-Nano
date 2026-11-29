@@ -161,9 +161,26 @@ fn skip_noise(mut s: &str) -> &str {
 /// Semicolons inside quotes, quoted identifiers, dollar quotes and comments
 /// do not count.
 #[must_use]
-#[allow(clippy::many_single_char_names)]
 pub fn is_single_statement(sql: &str) -> bool {
     let chars: Vec<char> = sql.chars().collect();
+    match first_terminator(&chars) {
+        // Only blanks and comments may follow the first terminator.
+        Ok(Some(end)) => {
+            let rest: String = chars.iter().skip(end + 1).collect();
+            skip_noise(&rest).is_empty()
+        }
+        Ok(None) => true,
+        Err(Unterminated) => false,
+    }
+}
+
+/// A dollar quote that never closes: where its statement ends is not known.
+struct Unterminated;
+
+/// Where the first statement of `chars` ends: the position of the first `;`
+/// outside quotes, quoted identifiers, dollar quotes and comments, if any.
+#[allow(clippy::many_single_char_names)]
+fn first_terminator(chars: &[char]) -> Result<Option<usize>, Unterminated> {
     let at = |i: usize| chars.get(i).copied();
     let mut i = 0;
     while let Some(c) = at(i) {
@@ -174,7 +191,7 @@ pub fn is_single_statement(sql: &str) -> bool {
                 loop {
                     match at(i) {
                         // Unterminated: nothing follows it.
-                        None => return true,
+                        None => return Ok(None),
                         Some(q) if q == c => {
                             if at(i + 1) == Some(c) {
                                 i += 2;
@@ -197,7 +214,7 @@ pub fn is_single_statement(sql: &str) -> bool {
                     let closing = (j + 1..chars.len()).find(|&k| (0..tag_len).all(|d| at(k + d) == at(i + d)));
                     match closing {
                         Some(k) => i = k + tag_len - 1,
-                        None => return false,
+                        None => return Err(Unterminated),
                     }
                 }
             }
@@ -213,16 +230,26 @@ pub fn is_single_statement(sql: &str) -> bool {
                 }
                 i += 1;
             }
-            ';' => {
-                // Only blanks and comments may follow the first terminator.
-                let rest: String = chars.iter().skip(i + 1).collect();
-                return skip_noise(&rest).is_empty();
-            }
+            ';' => return Ok(Some(i)),
             _ => {}
         }
         i += 1;
     }
-    true
+    Ok(None)
+}
+
+/// The statements of `sql`, without their terminators; pieces that hold only
+/// blanks and comments are left out.
+fn statements(sql: &str) -> Vec<String> {
+    let mut rest: Vec<char> = sql.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    while let Ok(Some(end)) = first_terminator(&rest) {
+        out.push(rest.iter().take(end).collect());
+        rest = rest.split_off(end + 1);
+    }
+    out.push(rest.iter().collect());
+    out.retain(|statement| !skip_noise(statement).is_empty());
+    out
 }
 
 /// The words of `sql` outside quotes and comments, lower-cased: what a
@@ -355,12 +382,15 @@ impl StatementPolicy {
             });
         }
         if let Some(allow) = &self.allow {
-            if !allow.contains(statement_class(sql)) {
-                return Err(GovError {
-                    code: "class_refused",
-                    sqlstate: "42501",
-                    message: "statement class not allowed for this role".into(),
-                });
+            // Every statement of an allowed batch, not only the first.
+            for statement in statements(sql) {
+                if !allow.contains(statement_class(&statement)) {
+                    return Err(GovError {
+                        code: "class_refused",
+                        sqlstate: "42501",
+                        message: "statement class not allowed for this role".into(),
+                    });
+                }
             }
         }
         Ok(())
@@ -505,6 +535,18 @@ mod tests {
         assert_eq!(p.check("DROP TABLE t").unwrap_err().code, "class_refused");
         assert_eq!(p.check("SELECT 1; SELECT 2").unwrap_err().code, "batch_refused");
         assert!(StatementPolicy::allow_all().check("DROP TABLE t").is_ok());
+    }
+
+    #[test]
+    fn an_allowed_batch_is_classed_statement_by_statement() {
+        let mut p = StatementPolicy::with_classes(["select"]);
+        p.allow_batches = true;
+        assert!(p.check("SELECT 1; SELECT ';' ; -- done").is_ok());
+        assert_eq!(p.check("SELECT 1; DROP TABLE t").unwrap_err().code, "class_refused");
+        assert_eq!(
+            statements("SELECT 1 ; ; /* c */ SELECT 2;"),
+            vec!["SELECT 1 ".to_string(), " /* c */ SELECT 2".to_string()]
+        );
     }
 
     #[test]
