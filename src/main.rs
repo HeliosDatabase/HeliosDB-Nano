@@ -2013,15 +2013,16 @@ fn main() -> Result<()> {
 }
 
 /// Whether this command's logs must stay off stdout: `mcp serve` speaks its
-/// protocol there.
+/// protocol there, and an administrative command prints its result there
+/// (`--format json|csv` must parse).
 #[cfg(feature = "mcp-endpoint")]
 fn logs_to_stderr(cli: &Cli) -> bool {
-    matches!(cli.command, Commands::Mcp { .. })
+    matches!(cli.command, Commands::Mcp { .. } | Commands::Admin(_))
 }
 
 #[cfg(not(feature = "mcp-endpoint"))]
-fn logs_to_stderr(_cli: &Cli) -> bool {
-    false
+fn logs_to_stderr(cli: &Cli) -> bool {
+    matches!(cli.command, Commands::Admin(_))
 }
 
 /// The former `#[tokio::main]` body, reached only after the synchronous
