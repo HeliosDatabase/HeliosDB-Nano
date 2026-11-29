@@ -7056,6 +7056,11 @@ pub(crate) fn sqlstate_for_error(error: &Error) -> &'static str {
                 // (`Error::primary_fenced_write_refused`): read-only from
                 // here on, like a hot standby.
                 sqlstate::READ_ONLY_SQL_TRANSACTION // 25006
+            } else if message.starts_with("ALTER SYSTEM ")
+                && message.ends_with(crate::runtime_config::IN_TRANSACTION_BLOCK_MARKER)
+            {
+                // `ALTER SYSTEM` inside a transaction block, as PostgreSQL.
+                sqlstate::ACTIVE_SQL_TRANSACTION // 25001
             } else {
                 sqlstate::INVALID_TRANSACTION_STATE // 25000
             }

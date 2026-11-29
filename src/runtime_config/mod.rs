@@ -120,7 +120,11 @@ pub fn set_path(table: &mut toml::Table, path: &str, value: toml::Value) -> Resu
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
         level = match entry {
             toml::Value::Table(inner) => inner,
-            _ => return Err(Error::config(format!("`{segment}` in `{path}` is a value, not a section"))),
+            _ => {
+                return Err(Error::config(format!(
+                    "`{segment}` in `{path}` is a value, not a section"
+                )))
+            }
         };
     }
     level.insert(last.to_string(), value);
@@ -208,10 +212,13 @@ pub fn write_auto_conf(path: &Path, table: &toml::Table) -> Result<()> {
         }
         std::fs::rename(&tmp, path).map_err(io)?;
     }
+    // The rename (or the removal) is durable once the directory is synced.
     #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        if let Ok(handle) = std::fs::File::open(dir) {
-            handle.sync_all().map_err(io)?;
+    {
+        if let Some(dir) = path.parent() {
+            if let Ok(handle) = std::fs::File::open(dir) {
+                handle.sync_all().map_err(io)?;
+            }
         }
     }
     Ok(())
@@ -236,10 +243,21 @@ pub fn compose_startup_text(file_text: Option<&str>, auto: &toml::Table, file: O
     to_text(&base)
 }
 
-/// Load the layered table as a [`Config`], refusing unknown keys in
-/// `must_know` (the keys an `ALTER SYSTEM` is about to write) and anything
-/// [`Config::validate`] refuses.
-fn load_checked(table: &toml::Table, must_know: &[&str]) -> Result<Config> {
+/// The error for a parameter name the loader does not know. A
+/// `QueryExecution` error, so the PostgreSQL handler maps it to 42704 through
+/// its `unrecognized configuration parameter` prefix.
+fn unrecognized(key: &str) -> Error {
+    Error::query_execution(format!("unrecognized configuration parameter \"{key}\""))
+}
+
+/// The SQLSTATE-bearing prefix of an `ALTER SYSTEM` refused for a transaction
+/// block (25001, mapped by the PostgreSQL handler).
+pub const IN_TRANSACTION_BLOCK_MARKER: &str = "cannot run inside a transaction block";
+
+/// Load the layered table as a [`Config`] the way a start-up load does,
+/// refusing unknown keys in `must_know` (the keys an `ALTER SYSTEM` is about
+/// to write). No cross-section validation ([`Config::validate`]).
+fn load_unvalidated(table: &toml::Table, must_know: &[&str]) -> Result<Config> {
     let text = to_text(table)?;
     let (config, warnings) = Config::load_report(&text)?;
     for warning in &warnings {
@@ -247,13 +265,20 @@ fn load_checked(table: &toml::Table, must_know: &[&str]) -> Result<Config> {
             warning.kind,
             ConfigWarningKind::UnknownKey | ConfigWarningKind::UnknownSection
         );
-        if unknown && must_know.iter().any(|key| *key == warning.path || key.starts_with(&format!("{}.", warning.path))) {
-            return Err(Error::config(format!(
-                "unrecognized configuration parameter \"{}\"",
-                warning.path
-            )));
+        if unknown
+            && must_know
+                .iter()
+                .any(|key| *key == warning.path || key.starts_with(&format!("{}.", warning.path)))
+        {
+            return Err(unrecognized(&warning.path));
         }
     }
+    Ok(config)
+}
+
+/// [`load_unvalidated`], then anything [`Config::validate`] refuses.
+fn load_checked(table: &toml::Table, must_know: &[&str]) -> Result<Config> {
+    let config = load_unvalidated(table, must_know)?;
     config.validate()?;
     Ok(config)
 }
@@ -350,11 +375,19 @@ impl RuntimeConfig {
     /// known yet ([`Self::attach_config_file`]); `heliosdb.auto.conf` is in the
     /// data directory of a persistent database.
     pub fn shared(config: &Config) -> Arc<Self> {
-        let auto_conf = if config.storage.memory_only {
+        let data_dir = if config.storage.memory_only {
             None
         } else {
-            config.storage.path.as_deref().map(auto_conf_path)
+            config.storage.path.as_deref()
         };
+        Self::shared_at(config, data_dir)
+    }
+
+    /// [`Self::shared`] for a handle whose data directory is not
+    /// `config.storage.path` (`EmbeddedDatabase::new(path)` opens `path` with
+    /// the default configuration); `None` for an in-memory database.
+    pub fn shared_at(config: &Config, data_dir: Option<&Path>) -> Arc<Self> {
+        let auto_conf = data_dir.map(auto_conf_path);
         let snapshot = Arc::new(config.clone());
         let runtime = Arc::new(Self {
             config_file: RwLock::new(None),
@@ -399,10 +432,16 @@ impl RuntimeConfig {
     /// with differs in from the files (with `heliosdb.auto.conf` when the
     /// opener read it).
     fn derive_command_line(&self, with_auto: bool) -> Result<()> {
-        let auto = if with_auto { self.current_auto()? } else { toml::Table::new() };
+        let auto = if with_auto {
+            self.current_auto()?
+        } else {
+            toml::Table::new()
+        };
         let layered = self.load_files(&auto)?;
         let started = Arc::clone(&self.live.read());
-        *self.command_line.write() = command_line_layer(&started, &load_checked(&layered, &[])?);
+        // Not validated: the files alone may need the command line to be
+        // complete (a replication role given only as a flag).
+        *self.command_line.write() = command_line_layer(&started, &load_unvalidated(&layered, &[])?);
         Ok(())
     }
 
@@ -427,7 +466,10 @@ impl RuntimeConfig {
             return KeySource::CommandLine;
         }
         if let Some(path) = &self.auto_conf {
-            if read_auto_conf(path).map(|t| flatten(&t).contains_key(key)).unwrap_or(false) {
+            if read_auto_conf(path)
+                .map(|t| flatten(&t).contains_key(key))
+                .unwrap_or(false)
+            {
                 return KeySource::AlterSystem;
             }
         }
@@ -454,7 +496,11 @@ impl RuntimeConfig {
         flatten(&table)
             .into_iter()
             .map(|(key, value)| {
-                let shown = if is_secret(&key) { "<redacted>".to_string() } else { render(&value) };
+                let shown = if is_secret(&key) {
+                    "<redacted>".to_string()
+                } else {
+                    render(&value)
+                };
                 let source = self.source_of(&key);
                 let context = key_context(&key);
                 let pending = self.pending_restart(&key);
@@ -468,7 +514,8 @@ impl RuntimeConfig {
     fn load_files(&self, auto_edit: &toml::Table) -> Result<toml::Table> {
         let mut base = match self.config_file.read().as_deref() {
             Some(path) => {
-                let text = std::fs::read_to_string(path).map_err(|e| Error::config(format!("{}: {e}", path.display())))?;
+                let text =
+                    std::fs::read_to_string(path).map_err(|e| Error::config(format!("{}: {e}", path.display())))?;
                 // On its own first, so an error names the line in the file.
                 Config::load_report(&text).map_err(|e| Error::config(format!("{}: {e}", path.display())))?;
                 parse_table(&text, path)?
@@ -477,6 +524,19 @@ impl RuntimeConfig {
         };
         overlay(&mut base, auto_edit);
         Ok(base)
+    }
+
+    /// Check `auto_edit` (the `heliosdb.auto.conf` table about to be written)
+    /// twice: the config file with it must load on its own, as the next start
+    /// loads it before any flag applies (otherwise a command-line value of the
+    /// same key would hide a value the next start cannot read); and with the
+    /// command-line layer over it, the result must validate.
+    fn check_edit(&self, auto_edit: &toml::Table, must_know: &[&str]) -> Result<()> {
+        let mut layered = self.load_files(auto_edit)?;
+        load_unvalidated(&layered, must_know)?;
+        overlay(&mut layered, &self.command_line.read());
+        load_checked(&layered, must_know)?;
+        Ok(())
     }
 
     fn current_auto(&self) -> Result<toml::Table> {
@@ -503,12 +563,10 @@ impl RuntimeConfig {
             None => {
                 // RESET of a key the file does not hold is a no-op, but the
                 // key must still be one the loader knows.
+                check_known(&key)?;
                 let mut probe = auto.clone();
                 remove_path(&mut probe, &key);
-                let mut layered = self.load_files(&probe)?;
-                overlay(&mut layered, &self.command_line.read());
-                check_known(&key)?;
-                load_checked(&layered, &[])?;
+                self.check_edit(&probe, &[])?;
                 auto = probe;
             }
             Some(raw) => {
@@ -518,10 +576,8 @@ impl RuntimeConfig {
                 for candidate in value_candidates(raw) {
                     let mut probe = auto.clone();
                     set_path(&mut probe, &key, candidate)?;
-                    let mut layered = self.load_files(&probe)?;
-                    overlay(&mut layered, &self.command_line.read());
-                    match load_checked(&layered, &[key.as_str()]) {
-                        Ok(_) => {
+                    match self.check_edit(&probe, &[key.as_str()]) {
+                        Ok(()) => {
                             accepted = Some(probe);
                             break;
                         }
@@ -531,12 +587,15 @@ impl RuntimeConfig {
                 }
                 auto = match (accepted, last_error) {
                     (Some(table), _) => table,
+                    // `QueryExecution` with PostgreSQL's wording: 22023.
                     (None, Some(e)) => {
-                        return Err(Error::config(format!(
+                        return Err(Error::query_execution(format!(
                             "invalid value for parameter \"{key}\": \"{raw}\": {e}"
                         )))
                     }
-                    (None, None) => return Err(Error::config(format!("invalid value for parameter \"{key}\""))),
+                    (None, None) => {
+                        return Err(Error::query_execution(format!("invalid value for parameter \"{key}\"")))
+                    }
                 };
             }
         }
@@ -557,9 +616,7 @@ impl RuntimeConfig {
                 "ALTER SYSTEM needs a database with a data directory: an in-memory database has no heliosdb.auto.conf",
             ));
         };
-        let mut layered = self.load_files(&toml::Table::new())?;
-        overlay(&mut layered, &self.command_line.read());
-        load_checked(&layered, &[])?;
+        self.check_edit(&toml::Table::new(), &[])?;
         write_auto_conf(&path, &toml::Table::new())?;
         tracing::info!("ALTER SYSTEM: reset all in {}", path.display());
         Ok(())
@@ -598,7 +655,11 @@ impl RuntimeConfig {
             if key_context(key) == ParamContext::Sighup {
                 apply_reloadable(&mut applied_config, &next, key);
                 let shown = |v: Option<&toml::Value>| v.map_or_else(|| "(unset)".to_string(), render);
-                tracing::info!("reload: parameter \"{key}\" changed from {} to {}", shown(old), shown(new));
+                tracing::info!(
+                    "reload: parameter \"{key}\" changed from {} to {}",
+                    shown(old),
+                    shown(new)
+                );
                 report.applied.push((key.clone(), shown(old), shown(new)));
             } else {
                 tracing::info!("reload: parameter \"{key}\" changed; it takes effect after a restart");
@@ -606,10 +667,14 @@ impl RuntimeConfig {
             }
         }
         report.pending_restart = pending.iter().cloned().collect();
-        self.statement_timeout_ms
-            .store(to_atomic(default_statement_timeout_ms(&applied_config)), Ordering::Relaxed);
-        self.slow_query_threshold_ms
-            .store(to_atomic(applied_config.storage.slow_query_threshold_ms), Ordering::Relaxed);
+        self.statement_timeout_ms.store(
+            to_atomic(default_statement_timeout_ms(&applied_config)),
+            Ordering::Relaxed,
+        );
+        self.slow_query_threshold_ms.store(
+            to_atomic(applied_config.storage.slow_query_threshold_ms),
+            Ordering::Relaxed,
+        );
         *self.live.write() = Arc::new(applied_config);
         *self.described.write() = Arc::new(next);
         *self.pending.write() = pending;
@@ -617,11 +682,14 @@ impl RuntimeConfig {
     }
 }
 
-/// Reload the configuration of `db` on every SIGHUP, for as long as the
-/// process runs. A reload that fails is logged and changes nothing. Must be
-/// called on a Tokio runtime.
+/// Reload `runtime` (a database's [`crate::EmbeddedDatabase::runtime_config`])
+/// on every SIGHUP, for as long as the process runs. A reload that fails is
+/// logged and changes nothing. Must be called on a Tokio runtime.
+///
+/// It holds the configuration layers, not the database: a switchover or a
+/// promotion waits until it holds the last handle of the database.
 #[cfg(unix)]
-pub fn spawn_sighup_reload(db: Arc<crate::EmbeddedDatabase>) {
+pub fn spawn_sighup_reload(runtime: Arc<RuntimeConfig>) {
     use tokio::signal::unix::{signal, SignalKind};
     let mut hangup = match signal(SignalKind::hangup()) {
         Ok(listener) => listener,
@@ -632,8 +700,8 @@ pub fn spawn_sighup_reload(db: Arc<crate::EmbeddedDatabase>) {
     };
     tokio::spawn(async move {
         while hangup.recv().await.is_some() {
-            let db = Arc::clone(&db);
-            let outcome = tokio::task::spawn_blocking(move || db.reload_config()).await;
+            let runtime = Arc::clone(&runtime);
+            let outcome = tokio::task::spawn_blocking(move || runtime.reload()).await;
             match outcome {
                 Ok(Ok(report)) => tracing::info!(
                     "SIGHUP: configuration reloaded ({} applied, {} pending restart)",
@@ -652,7 +720,9 @@ fn apply_reloadable(into: &mut Config, from: &Config, key: &str) {
     match key {
         "performance.query_timeout_secs" => into.performance.query_timeout_secs = from.performance.query_timeout_secs,
         "storage.query_timeout_ms" => into.storage.query_timeout_ms = from.storage.query_timeout_ms,
-        "storage.slow_query_threshold_ms" => into.storage.slow_query_threshold_ms = from.storage.slow_query_threshold_ms,
+        "storage.slow_query_threshold_ms" => {
+            into.storage.slow_query_threshold_ms = from.storage.slow_query_threshold_ms
+        }
         "storage.statement_timeout_ms" => into.storage.statement_timeout_ms = from.storage.statement_timeout_ms,
         _ => {}
     }
@@ -673,19 +743,15 @@ fn check_known(key: &str) -> Result<()> {
         match Config::load_report(&text) {
             Ok((_, warnings)) => {
                 let unknown = warnings.iter().any(|w| {
-                    matches!(w.kind, ConfigWarningKind::UnknownKey | ConfigWarningKind::UnknownSection)
-                        && (w.path == key || key.starts_with(&format!("{}.", w.path)))
+                    matches!(
+                        w.kind,
+                        ConfigWarningKind::UnknownKey | ConfigWarningKind::UnknownSection
+                    ) && (w.path == key || key.starts_with(&format!("{}.", w.path)))
                 });
-                return if unknown {
-                    Err(Error::config(format!("unrecognized configuration parameter \"{key}\"")))
-                } else {
-                    Ok(())
-                };
+                return if unknown { Err(unrecognized(key)) } else { Ok(()) };
             }
             // A section that refuses unknown fields fails the load instead.
-            Err(e) if e.to_string().contains("unknown field") => {
-                return Err(Error::config(format!("unrecognized configuration parameter \"{key}\"")))
-            }
+            Err(e) if e.to_string().contains("unknown field") => return Err(unrecognized(key)),
             // A type error means the key exists with another type.
             Err(_) => continue,
         }
@@ -700,10 +766,7 @@ pub fn value_candidates(raw: &str) -> Vec<toml::Value> {
     let trimmed = raw.trim();
     let quoted = trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'');
     let text = if quoted {
-        trimmed
-            .get(1..trimmed.len() - 1)
-            .unwrap_or_default()
-            .replace("''", "'")
+        trimmed.get(1..trimmed.len() - 1).unwrap_or_default().replace("''", "'")
     } else {
         trimmed.to_string()
     };

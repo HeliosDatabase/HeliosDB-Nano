@@ -3130,7 +3130,7 @@ async fn start_server(
         tracing::warn!("configuration reload is unavailable: {error}");
     }
     #[cfg(unix)]
-    heliosdb_nano::runtime_config::spawn_sighup_reload(Arc::clone(&db));
+    heliosdb_nano::runtime_config::spawn_sighup_reload(Arc::clone(db.runtime_config()));
     // Spec P5.1 §11.A: a fenced primary's directory opened fenced (its write
     // gate); every surface of the process says so before any listener
     // accepts a session — read-only, `fenced`, `/ready` 503.

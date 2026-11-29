@@ -16,7 +16,8 @@ use heliosdb_nano::{EmbeddedDatabase, Value};
 fn alter_system_persists_and_reload_applies_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = EmbeddedDatabase::new(dir.path()).unwrap();
-    db.execute("ALTER SYSTEM SET storage.slow_query_threshold_ms = 5").unwrap();
+    db.execute("ALTER SYSTEM SET storage.slow_query_threshold_ms = 5")
+        .unwrap();
     let text = std::fs::read_to_string(auto_conf_path(dir.path())).unwrap();
     assert!(text.contains("slow_query_threshold_ms = 5"), "{text}");
     // Not in effect before the reload.
@@ -31,7 +32,8 @@ fn alter_system_persists_and_reload_applies_it() {
         KeySource::AlterSystem
     );
 
-    db.execute("ALTER SYSTEM RESET storage.slow_query_threshold_ms").unwrap();
+    db.execute("ALTER SYSTEM RESET storage.slow_query_threshold_ms")
+        .unwrap();
     db.execute("RELOAD CONFIG").unwrap();
     assert_eq!(db.runtime_config().slow_query_threshold_ms(), Some(1000));
 }
@@ -67,7 +69,8 @@ fn reload_applies_the_default_statement_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let db = EmbeddedDatabase::new(dir.path()).unwrap();
     assert_eq!(db.runtime_config().default_statement_timeout_ms(), None);
-    db.execute("ALTER SYSTEM SET performance.query_timeout_secs = 3").unwrap();
+    db.execute("ALTER SYSTEM SET performance.query_timeout_secs = 3")
+        .unwrap();
     db.execute("RELOAD CONFIG").unwrap();
     assert_eq!(db.runtime_config().default_statement_timeout_ms(), Some(3000));
 }

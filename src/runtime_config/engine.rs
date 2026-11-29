@@ -1,7 +1,7 @@
 //! The configuration statements on a database handle.
 
 use super::statement::{is_select_pg_reload_conf, parse, ConfigStatement};
-use super::{ReloadReport, RuntimeConfig};
+use super::{ReloadReport, RuntimeConfig, IN_TRANSACTION_BLOCK_MARKER};
 use crate::{DataType, EmbeddedDatabase, Error, Result, Schema, Tuple, Value};
 use std::sync::Arc;
 
@@ -24,9 +24,28 @@ impl EmbeddedDatabase {
 
     /// Administrators only (`crate::admin`); an embedded handle passes.
     fn require_config_admin(&self, action: &str) -> Result<()> {
-        crate::admin::require_admin_for_statement(action, |role| {
-            matches!(self.storage.catalog().get_role(role), Ok(Some(record)) if record.rolsuper)
-        })
+        crate::admin::require_admin_for_statement(
+            action,
+            |role| matches!(self.storage.catalog().get_role(role), Ok(Some(record)) if record.rolsuper),
+        )
+    }
+
+    /// `ALTER SYSTEM` inside a transaction block (25001, as PostgreSQL).
+    fn alter_system_in_transaction_block() -> Error {
+        Error::transaction(format!("ALTER SYSTEM {IN_TRANSACTION_BLOCK_MARKER}"))
+    }
+
+    /// Refuse `sql` when it is an `ALTER SYSTEM`: for the session paths that
+    /// run inside an open session transaction (explicit `BEGIN` or the implicit
+    /// block of a multi-statement query), which the embedded check in
+    /// [`Self::run_config_statement`] cannot see.
+    pub(crate) fn refuse_alter_system_in_session_transaction(sql: &str) -> Result<()> {
+        match parse(sql) {
+            Some(Ok(ConfigStatement::AlterSystem { .. } | ConfigStatement::AlterSystemResetAll)) => {
+                Err(Self::alter_system_in_transaction_block())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Run one configuration statement.
@@ -34,15 +53,17 @@ impl EmbeddedDatabase {
         match statement {
             ConfigStatement::AlterSystem { key, value } => {
                 self.require_config_admin("ALTER SYSTEM")?;
-                if self.in_transaction() {
-                    return Err(Error::transaction("ALTER SYSTEM cannot run inside a transaction block"));
+                // This thread's embedded `BEGIN`, not `in_transaction()`,
+                // which is process-wide (another caller's transaction).
+                if self.global_txn_visible() {
+                    return Err(Self::alter_system_in_transaction_block());
                 }
                 self.runtime_config.alter_system(&key, value.as_deref())
             }
             ConfigStatement::AlterSystemResetAll => {
                 self.require_config_admin("ALTER SYSTEM")?;
-                if self.in_transaction() {
-                    return Err(Error::transaction("ALTER SYSTEM cannot run inside a transaction block"));
+                if self.global_txn_visible() {
+                    return Err(Self::alter_system_in_transaction_block());
                 }
                 self.runtime_config.alter_system_reset_all()
             }
@@ -80,7 +101,10 @@ impl EmbeddedDatabase {
                 row_id: None,
                 branch_id: None,
             };
-            return Ok(Some((vec![row], Self::typed_result_schema("pg_reload_conf", DataType::Boolean))));
+            return Ok(Some((
+                vec![row],
+                Self::typed_result_schema("pg_reload_conf", DataType::Boolean),
+            )));
         }
         let Some(parsed) = parse(sql) else {
             return Ok(None);

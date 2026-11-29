@@ -22,21 +22,27 @@ fn reloadable_keys_are_sorted() {
 #[test]
 fn statements_parse() {
     assert_eq!(
-        parse("ALTER SYSTEM SET storage.statement_timeout_ms = 500;").unwrap().unwrap(),
+        parse("ALTER SYSTEM SET storage.statement_timeout_ms = 500;")
+            .unwrap()
+            .unwrap(),
         ConfigStatement::AlterSystem {
             key: "storage.statement_timeout_ms".into(),
             value: Some("500".into())
         }
     );
     assert_eq!(
-        parse("alter system set \"server.max_connections\" to 7").unwrap().unwrap(),
+        parse("alter system set \"server.max_connections\" to 7")
+            .unwrap()
+            .unwrap(),
         ConfigStatement::AlterSystem {
             key: "server.max_connections".into(),
             value: Some("7".into())
         }
     );
     assert_eq!(
-        parse("ALTER SYSTEM SET storage.statement_timeout_ms = DEFAULT").unwrap().unwrap(),
+        parse("ALTER SYSTEM SET storage.statement_timeout_ms = DEFAULT")
+            .unwrap()
+            .unwrap(),
         ConfigStatement::AlterSystem {
             key: "storage.statement_timeout_ms".into(),
             value: None
@@ -84,7 +90,10 @@ fn alter_system_writes_validates_and_reload_applies() {
 
     // Unknown key and bad value are refused, and nothing is written.
     let unknown = runtime.alter_system("storage.no_such_key", Some("1")).unwrap_err();
-    assert!(unknown.to_string().contains("unrecognized configuration parameter"), "{unknown}");
+    assert!(
+        unknown.to_string().contains("unrecognized configuration parameter"),
+        "{unknown}"
+    );
     let bad = runtime
         .alter_system("storage.statement_timeout_ms", Some("'soon'"))
         .unwrap_err();
@@ -92,7 +101,9 @@ fn alter_system_writes_validates_and_reload_applies() {
     assert!(!auto_conf_path(dir.path()).exists());
 
     // A reloadable key: written, not live until the reload.
-    runtime.alter_system("storage.statement_timeout_ms", Some("250")).unwrap();
+    runtime
+        .alter_system("storage.statement_timeout_ms", Some("250"))
+        .unwrap();
     assert_eq!(runtime.live().storage.statement_timeout_ms, None);
     let text = std::fs::read_to_string(auto_conf_path(dir.path())).unwrap();
     assert!(text.contains("statement_timeout_ms = 250"), "{text}");
@@ -104,8 +115,14 @@ fn alter_system_writes_validates_and_reload_applies() {
     assert_eq!(report.applied.len(), 1, "{report:?}");
     assert_eq!(report.pending_restart, vec!["server.max_connections".to_string()]);
     assert!(runtime.pending_restart("server.max_connections"));
-    assert_eq!(runtime.live().server.max_connections, Config::default().server.max_connections);
-    assert_eq!(runtime.source_of("storage.statement_timeout_ms"), KeySource::AlterSystem);
+    assert_eq!(
+        runtime.live().server.max_connections,
+        Config::default().server.max_connections
+    );
+    assert_eq!(
+        runtime.source_of("storage.statement_timeout_ms"),
+        KeySource::AlterSystem
+    );
     assert_eq!(runtime.source_of("server.port"), KeySource::Default);
 
     // RESET ALL removes the file; the next reload goes back to the default.
@@ -130,7 +147,11 @@ fn a_bad_config_file_changes_nothing_on_reload() {
     runtime.attach_config_file(Some(file.clone())).unwrap();
     assert_eq!(runtime.source_of("storage.statement_timeout_ms"), KeySource::ConfigFile);
 
-    std::fs::write(&file, "[storage]\nstatement_timeout_ms = 200\nslow_query_threshold_ms = \"x\"\n").unwrap();
+    std::fs::write(
+        &file,
+        "[storage]\nstatement_timeout_ms = 200\nslow_query_threshold_ms = \"x\"\n",
+    )
+    .unwrap();
     let error = runtime.reload().unwrap_err().to_string();
     assert!(error.contains("slow_query_threshold_ms"), "{error}");
     assert_eq!(runtime.live().storage.statement_timeout_ms, Some(100));
@@ -148,7 +169,10 @@ fn command_line_wins_over_auto_conf_after_reload() {
     config.storage.statement_timeout_ms = Some(777);
     let runtime = RuntimeConfig::shared(&config);
     runtime.attach_config_file(None).unwrap();
-    assert_eq!(runtime.source_of("storage.statement_timeout_ms"), KeySource::CommandLine);
+    assert_eq!(
+        runtime.source_of("storage.statement_timeout_ms"),
+        KeySource::CommandLine
+    );
     runtime.alter_system("storage.statement_timeout_ms", Some("5")).unwrap();
     runtime.reload().unwrap();
     assert_eq!(runtime.live().storage.statement_timeout_ms, Some(777));

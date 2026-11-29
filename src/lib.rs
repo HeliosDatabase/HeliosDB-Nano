@@ -13250,7 +13250,8 @@ impl EmbeddedDatabase {
         // `sequences::install_persistence` above, because it needs the finished
         // handle (it captures a `clone_for_trigger()` of it).
         let session_settings = Self::new_server_settings(&config, &storage);
-        let runtime_config = runtime_config::RuntimeConfig::shared(&config);
+        // `config` is the default one: the data directory is `path`.
+        let runtime_config = runtime_config::RuntimeConfig::shared_at(&config, Some(path.as_ref()));
         Self {
             storage,
             config,
@@ -28512,6 +28513,7 @@ impl EmbeddedDatabase {
         // writes table data, so none of them disturbs the open transaction.
         // Every handler this funnel can reach is either idempotent or already
         // returned early above (`SET CONSTRAINTS`, `search_path`).
+        Self::refuse_alter_system_in_session_transaction(sql)?;
         if let Some(count) = self.try_handle_utility_statement(sql)? {
             return Ok(count);
         }
@@ -28625,6 +28627,7 @@ impl EmbeddedDatabase {
         // Same funnel as the autocommit delegate above: a utility statement
         // routed through the result-set surface inside a session transaction
         // would otherwise reach the sqlparser-first planner and fail.
+        Self::refuse_alter_system_in_session_transaction(sql)?;
         if let Some(result) = self.try_handle_utility_query(sql)? {
             return Ok(result);
         }
@@ -28758,6 +28761,7 @@ impl EmbeddedDatabase {
 
         // Pre-parse utility statements inside an open session transaction (see
         // `execute_for_session`). A utility statement never returns rows.
+        Self::refuse_alter_system_in_session_transaction(sql)?;
         if let Some(count) = self.try_handle_utility_statement(sql)? {
             return Ok((count, Vec::new()));
         }
@@ -31423,6 +31427,8 @@ impl EmbeddedDatabase {
         Self {
             storage: self.storage.clone(),
             config: self.config.clone(),
+            // Shared: a reload reaches the trigger's handle too.
+            runtime_config: std::sync::Arc::clone(&self.runtime_config),
             current_transaction: self.current_transaction.clone(),
             global_txn_active: self.global_txn_active.clone(),
             // Shared, not reset: a trigger / `CALL` / UDF body re-enters the

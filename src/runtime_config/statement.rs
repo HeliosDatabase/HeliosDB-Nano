@@ -31,10 +31,7 @@ fn strip_terminator(sql: &str) -> &str {
 /// A parameter name: `section.key`, optionally double-quoted, lower-cased.
 fn parameter_name(text: &str) -> Option<String> {
     let name = text.trim();
-    let name = name
-        .strip_prefix('"')
-        .and_then(|n| n.strip_suffix('"'))
-        .unwrap_or(name);
+    let name = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).unwrap_or(name);
     let valid = !name.is_empty()
         && name
             .split('.')
@@ -76,16 +73,21 @@ fn parse_alter_system(rest: &str) -> std::result::Result<ConfigStatement, String
     if !verb.eq_ignore_ascii_case("SET") {
         return Err(USAGE.to_string());
     }
-    // `name = value` or `name TO value`; the name may touch the `=`.
-    let (name, value) = if let Some((name, value)) = rest.split_once('=') {
-        (name, value)
+    // `name = value` or `name TO value`; the name may touch the `=`, and the
+    // value may hold one (`TO 'a=b'`), so the name ends at the first `=` or
+    // blank.
+    let rest = rest.trim_start();
+    let name_end = rest.find(|c: char| c == '=' || c.is_whitespace()).unwrap_or(rest.len());
+    let name = rest.get(..name_end).ok_or(USAGE)?;
+    let tail = rest.get(name_end..).ok_or(USAGE)?.trim_start();
+    let value = if let Some(value) = tail.strip_prefix('=') {
+        value
     } else {
-        let (name, tail) = word(rest).ok_or(USAGE)?;
         let (to, value) = word(tail).ok_or(USAGE)?;
         if !to.eq_ignore_ascii_case("TO") {
             return Err(USAGE.to_string());
         }
-        (name, value)
+        value
     };
     let key = parameter_name(name).ok_or(USAGE)?;
     let value = value.trim();
@@ -112,6 +114,15 @@ pub fn is_select_pg_reload_conf(sql: &str) -> bool {
     if !first.eq_ignore_ascii_case("SELECT") {
         return false;
     }
-    let call: String = rest.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    // Asked of every statement: a longer SELECT is never the bare call, and
+    // is turned away before anything is allocated.
+    if rest.len() > 64 {
+        return false;
+    }
+    let call: String = rest
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
     call == "pg_reload_conf()" || call == "pg_catalog.pg_reload_conf()"
 }
