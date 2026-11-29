@@ -122,6 +122,31 @@ fn tables_columns_indexes_join() {
          WHERE t.table_name = 'dv_t' AND c.column_name = 'name' AND i.index_name = 'dv_t_name'",
     );
     assert_eq!(joined.len(), 1, "{joined:?}");
+    let indexes = rows(
+        &db,
+        "SELECT index_name, method, is_unique, is_primary, key_count FROM hdb_indexes \
+         WHERE table_name = 'dv_t' ORDER BY index_name",
+    );
+    assert_eq!(
+        indexes,
+        vec![
+            vec!["dv_t_name", "btree", "false", "false", "1"],
+            vec!["dv_t_pkey", "btree", "true", "true", "1"],
+        ]
+    );
+    let keys = rows(
+        &db,
+        "SELECT i.index_name, k.ordinal_position, k.column_name, k.expression FROM hdb_indexes i \
+         JOIN hdb_index_columns k ON k.schema_name = i.schema_name AND k.index_name = i.index_name \
+         WHERE i.table_name = 'dv_t' ORDER BY i.index_name",
+    );
+    assert_eq!(
+        keys,
+        vec![
+            vec!["dv_t_name", "1", "name", "NULL"],
+            vec!["dv_t_pkey", "1", "id", "NULL"]
+        ]
+    );
 }
 
 #[test]

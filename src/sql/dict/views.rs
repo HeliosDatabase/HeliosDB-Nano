@@ -123,19 +123,6 @@ const PROJECTIONS: &[Projection] = &[
         relation: Some(("table_schema", "table_name")),
     },
     Projection {
-        name: "hdb_indexes",
-        description: "One row per index, with its definition",
-        source: "pg_indexes",
-        columns: &[
-            ("schema_name", Src::Col("schemaname")),
-            ("table_name", Src::Col("tablename")),
-            ("index_name", Src::Col("indexname")),
-            ("tablespace", Src::Col("tablespace")),
-            ("definition", Src::Col("indexdef")),
-        ],
-        relation: Some(("schemaname", "tablename")),
-    },
-    Projection {
         name: "hdb_constraints",
         description: "One row per constraint",
         source: "information_schema.table_constraints",
@@ -537,6 +524,14 @@ const CUSTOM: &[(&str, &str)] = &[
         "hdb_materialized_views",
         "One row per materialized view, with staleness and last refresh",
     ),
+    (
+        "hdb_indexes",
+        "One row per index, ordinary and vector, with its definition",
+    ),
+    (
+        "hdb_index_columns",
+        "One row per key part of an index: a column, or an expression",
+    ),
     ("hdb_routines", "One row per user function or procedure"),
     (
         "hdb_routine_parameters",
@@ -587,6 +582,26 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
                 ("staleness_seconds", mv("staleness_sec")?),
             ]
         }
+        "hdb_indexes" => vec![
+            ("oid", DataType::Int4),
+            ("schema_name", t.clone()),
+            ("table_name", t.clone()),
+            ("index_name", t.clone()),
+            ("method", t.clone()),
+            ("is_unique", b.clone()),
+            ("is_primary", b.clone()),
+            ("key_count", DataType::Int4),
+            ("definition", t.clone()),
+        ],
+        "hdb_index_columns" => vec![
+            ("index_oid", DataType::Int4),
+            ("schema_name", t.clone()),
+            ("table_name", t.clone()),
+            ("index_name", t.clone()),
+            ("ordinal_position", DataType::Int4),
+            ("column_name", t.clone()),
+            ("expression", t.clone()),
+        ],
         "hdb_routines" => vec![
             ("oid", DataType::Int4),
             ("schema_name", t.clone()),
@@ -691,6 +706,8 @@ pub(crate) fn produce(registry: &SystemViewRegistry, name: &str, ctx: &DictConte
         "hdb_schemas" => schemas(registry, ctx),
         "hdb_tables" => tables(ctx),
         "hdb_materialized_views" => materialized_views(registry, ctx),
+        "hdb_indexes" => hdb_indexes(registry, ctx),
+        "hdb_index_columns" => index_columns(registry, ctx),
         "hdb_routines" => routines(registry, ctx),
         "hdb_routine_parameters" => routine_parameters(registry, ctx),
         "hdb_triggers" => triggers(ctx),
@@ -741,7 +758,10 @@ fn tables(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
             (Some(InternalKind::MaterializedViewData), _) => match materialized_view_of(&table) {
                 Some(view) => {
                     let (schema, bare) = crate::sql::Planner::split_schema_key(view);
-                    (schema, format!("{}{bare}", &table[..table.len() - view.len()]))
+                    (
+                        schema,
+                        format!("{}{bare}", table.strip_suffix(view).unwrap_or_default()),
+                    )
                 }
                 None => crate::sql::Planner::split_schema_key(&table),
             },
@@ -798,6 +818,161 @@ fn materialized_views(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> R
             ])
         })
         .collect())
+}
+
+/// The parts of an index definition (`CREATE [UNIQUE] INDEX n ON s.t USING m (k1, k2)`).
+struct IndexDef {
+    is_unique: bool,
+    method: Option<String>,
+    /// The key parts, split at the top-level commas.
+    keys: Vec<String>,
+}
+
+fn parse_index_definition(definition: &str) -> IndexDef {
+    let is_unique = definition
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("CREATE UNIQUE");
+    let after_using = definition.split_once(" USING ").map(|(_, rest)| rest);
+    let method = after_using.and_then(|rest| {
+        rest.split(|c: char| c.is_whitespace() || c == '(')
+            .next()
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
+    });
+    // The key list is the parenthesized group after `USING m` (or after the
+    // table when there is no method), to its matching parenthesis.
+    let mut keys = Vec::new();
+    if let Some((_, inner)) = after_using.unwrap_or(definition).split_once('(') {
+        let mut depth = 0usize;
+        let mut current = String::new();
+        for c in inner.chars() {
+            match c {
+                '(' => {
+                    depth += 1;
+                    current.push(c);
+                }
+                ')' if depth == 0 => break,
+                ')' => {
+                    depth -= 1;
+                    current.push(c);
+                }
+                ',' if depth == 0 => keys.push(std::mem::take(&mut current).trim().to_string()),
+                _ => current.push(c),
+            }
+        }
+        if !current.trim().is_empty() {
+            keys.push(current.trim().to_string());
+        }
+    }
+    IndexDef {
+        is_unique,
+        method,
+        keys,
+    }
+}
+
+/// One row of `pg_indexes` with its identifier and parsed definition.
+struct IndexRow {
+    oid: Value,
+    schema: Value,
+    table: Value,
+    name: Value,
+    parsed: IndexDef,
+    definition: Value,
+}
+
+/// The rows of `pg_indexes` the session may see.
+fn index_rows(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> Result<Vec<IndexRow>> {
+    let indexes = Rel::read(registry, "pg_indexes", ctx)?;
+    let oids = DictOids::load(ctx.storage(), OidScope::Indexes)?;
+    let visibility = Visibility::of(ctx)?;
+    let mut rows = Vec::new();
+    for row in &indexes.rows {
+        let schema = indexes.get(row, "schemaname");
+        let table = indexes.get(row, "tablename");
+        if !visibility.sees_relation(&schema, &table) {
+            continue;
+        }
+        let name = indexes.get(row, "indexname");
+        let key = relation_key(&text(&schema), &text(&table));
+        let index_name = text(&name);
+        let oid = oids
+            .index(&key, &index_name)
+            .or_else(|| oids.vector_index(&key, &index_name))
+            .map_or(Value::Null, Value::Int4);
+        let definition = indexes.get(row, "indexdef");
+        let parsed = parse_index_definition(&text(&definition));
+        rows.push(IndexRow {
+            oid,
+            schema,
+            table,
+            name,
+            parsed,
+            definition,
+        });
+    }
+    Ok(rows)
+}
+
+fn hdb_indexes(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+    Ok(index_rows(registry, ctx)?
+        .into_iter()
+        .map(|row| {
+            // The primary key's index is the one `pg_indexes` names `<table>_pkey`.
+            let is_primary = row.parsed.is_unique && text(&row.name) == format!("{}_pkey", text(&row.table));
+            Tuple::new(vec![
+                row.oid,
+                row.schema,
+                row.table,
+                row.name,
+                optional_text(row.parsed.method),
+                Value::Boolean(row.parsed.is_unique),
+                Value::Boolean(is_primary),
+                Value::Int4(i32::try_from(row.parsed.keys.len()).unwrap_or(i32::MAX)),
+                row.definition,
+            ])
+        })
+        .collect())
+}
+
+fn index_columns(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+    let catalog = ctx.storage().catalog();
+    let mut rows = Vec::new();
+    for IndexRow {
+        oid,
+        schema,
+        table,
+        name,
+        parsed,
+        ..
+    } in index_rows(registry, ctx)?
+    {
+        let columns: Vec<String> = catalog
+            .get_table_schema(&relation_key(&text(&schema), &text(&table)))
+            .map(|schema| schema.columns.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+        for (position, key) in parsed.keys.iter().enumerate() {
+            // A key part is a column, optionally followed by an operator class
+            // or an ordering (`embedding vector_cosine_ops`, `name DESC`).
+            let first = key.split_whitespace().next().unwrap_or_default().trim_matches('"');
+            let column = columns.iter().find(|c| c.eq_ignore_ascii_case(first)).cloned();
+            rows.push(Tuple::new(vec![
+                oid.clone(),
+                schema.clone(),
+                table.clone(),
+                name.clone(),
+                Value::Int4(i32::try_from(position + 1).unwrap_or(i32::MAX)),
+                optional_text(column.clone()),
+                if column.is_some() {
+                    Value::Null
+                } else {
+                    Value::String(key.clone())
+                },
+            ]));
+        }
+    }
+    Ok(rows)
 }
 
 /// A routine as the dictionary shows it.
@@ -1082,4 +1257,30 @@ fn stat_row(component: &str, metric: &Value, value: &Value) -> Tuple {
             Value::String(text(value))
         },
     ])
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_definitions() {
+        let pk = parse_index_definition("CREATE UNIQUE INDEX t_pkey ON public.t USING btree (a, b)");
+        assert!(pk.is_unique);
+        assert_eq!(pk.method.as_deref(), Some("btree"));
+        assert_eq!(pk.keys, vec!["a", "b"]);
+        let expression = parse_index_definition("CREATE INDEX e ON public.t USING btree (lower(name), coalesce(a, b))");
+        assert!(!expression.is_unique);
+        assert_eq!(expression.keys, vec!["lower(name)", "coalesce(a, b)"]);
+        let vector = parse_index_definition("CREATE INDEX v ON public.t USING hnsw (embedding vector_cosine_ops)");
+        assert_eq!(vector.method.as_deref(), Some("hnsw"));
+        assert_eq!(vector.keys, vec!["embedding vector_cosine_ops"]);
+    }
+
+    #[test]
+    fn relation_keys() {
+        assert_eq!(relation_key("public", "t"), "t");
+        assert_eq!(relation_key("s", "t"), "s.t");
+    }
 }
