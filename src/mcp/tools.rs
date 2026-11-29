@@ -567,7 +567,7 @@ fn do_query(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
-    if let Err(e) = governed::StatementPolicy::allow_all().check(&input.sql) {
+    if let Err(e) = super::principal::current_policy().check(&input.sql) {
         return governed::refusal(&e);
     }
     let params: Vec<Value> = input.params.iter().map(json_to_value).collect();
@@ -576,7 +576,10 @@ fn do_query(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(r) => r,
         Err(e) => return governed::engine_error("query failed", &e),
     };
-    let (kept, truncated) = governed::cap_rows(rows.iter().map(tuple_to_json).collect(), governed::Caps::default());
+    let (kept, truncated) = governed::cap_rows(
+        rows.iter().map(tuple_to_json).collect(),
+        super::principal::current_caps(),
+    );
     let mut payload = json!({
         "branch": input.branch,
         "row_count": rows.len(),
@@ -591,10 +594,23 @@ fn do_schema(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
+    // A role-bound session sees the columns of a table it may read: the
+    // probe runs through the gate, and a refusal reads the same whether the
+    // table is missing or forbidden.
+    if super::principal::role_bound() {
+        let qtable = match governed::quote_ident(&input.table) {
+            Ok(t) => t,
+            Err(e) => return governed::refusal(&e),
+        };
+        let probe = format!("SELECT * FROM {qtable} LIMIT 0");
+        if let Err(e) = with_branch(db, &input.branch, |d| d.query(&probe, &[])) {
+            return governed::engine_error("schema lookup failed", &e);
+        }
+    }
     let lookup = |d: &EmbeddedDatabase| d.storage.catalog().get_table_schema(&input.table);
     let schema = match with_branch(db, &input.branch, lookup) {
         Ok(s) => s,
-        Err(e) => return ToolOutcome::err(format!("schema lookup failed: {e}")),
+        Err(e) => return governed::engine_error("schema lookup failed", &e),
     };
     let cols: Vec<JsonValue> = schema
         .columns
@@ -625,11 +641,33 @@ fn do_list_tables(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(r) => r,
         Err(e) => return ToolOutcome::err(format!("list tables failed: {e}")),
     };
-    let user_tables: Vec<String> = names
+    let mut user_tables: Vec<String> = names
         .into_iter()
         .filter(|n| !n.starts_with("helios_") && !n.starts_with("mv_"))
         .collect();
+    // A role-bound session lists only the tables it holds a privilege on.
+    if super::principal::role_bound() {
+        user_tables.retain(|t| visible_to_role(db, &input.branch, t));
+    }
     ToolOutcome::ok(json!({ "branch": input.branch, "tables": user_tables }))
+}
+
+/// True when the running role holds any table privilege on `table`. Asked
+/// through SQL, so the answer is the gate's; any failure hides the table.
+fn visible_to_role(db: &EmbeddedDatabase, branch: &str, table: &str) -> bool {
+    let Ok(quoted) = governed::quote_ident(table) else {
+        return false;
+    };
+    let params = vec![Value::String(quoted)];
+    let sql = "SELECT has_table_privilege($1, 'SELECT,INSERT,UPDATE,DELETE') \
+               OR has_any_column_privilege($1, 'SELECT,INSERT,UPDATE')";
+    match with_branch(db, branch, |d| d.query_params(sql, &params)) {
+        Ok(rows) => rows
+            .first()
+            .and_then(|t| t.values.first())
+            .is_some_and(|v| matches!(v, Value::Boolean(true))),
+        Err(_) => false,
+    }
 }
 
 fn do_create_table(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
@@ -797,7 +835,7 @@ fn do_search(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     let sql = format!(
         "SELECT *, vector_distance({col}, $1) AS distance \
          FROM {tbl} ORDER BY distance LIMIT {k}",
-        k = input.top_k.min(governed::Caps::default().max_rows),
+        k = input.top_k.min(super::principal::current_caps().max_rows),
     );
     let params = vec![Value::Vector(input.vector)];
     let run = |d: &EmbeddedDatabase| d.query_params(&sql, &params);
@@ -822,6 +860,9 @@ fn do_time_travel(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     if let Err(e) = governed::StatementPolicy::with_classes(["select"]).check(&input.sql) {
         return governed::refusal(&e);
     }
+    if let Err(e) = super::principal::current_policy().check(&input.sql) {
+        return governed::refusal(&e);
+    }
     let ts = match governed::timestamp_literal(&input.timestamp) {
         Ok(t) => t,
         Err(e) => return governed::refusal(&e),
@@ -829,12 +870,20 @@ fn do_time_travel(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     let rewritten = format!("{} AS OF TIMESTAMP '{}'", input.sql.trim().trim_end_matches(';'), ts);
     let run = |d: &EmbeddedDatabase| d.query(&rewritten, &[]);
     match with_branch(db, &input.branch, run) {
-        Ok(rows) => ToolOutcome::ok(json!({
-            "branch": input.branch,
-            "timestamp": input.timestamp,
-            "count": rows.len(),
-            "rows": rows.iter().map(tuple_to_json).collect::<Vec<_>>(),
-        })),
+        Ok(rows) => {
+            let (kept, truncated) = governed::cap_rows(
+                rows.iter().map(tuple_to_json).collect(),
+                super::principal::current_caps(),
+            );
+            let mut payload = json!({
+                "branch": input.branch,
+                "timestamp": input.timestamp,
+                "count": rows.len(),
+                "rows": kept,
+            });
+            governed::mark_truncated(&mut payload, truncated, kept_len(&payload));
+            ToolOutcome::ok(payload)
+        }
         Err(e) => governed::engine_error("time-travel query failed", &e),
     }
 }

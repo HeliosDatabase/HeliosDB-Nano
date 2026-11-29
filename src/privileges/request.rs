@@ -66,7 +66,40 @@ pub async fn scope<F: Future>(account: Option<&str>, request: F) -> F::Output {
     REQUEST.scope(served, request).await
 }
 
+thread_local! {
+    /// A role pinned for the work running on this thread (an MCP tool call
+    /// bound to a role). Outranks the request's own account.
+    static PINNED: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+}
+
+/// Run the statements of this thread as `role` until the guard drops: the
+/// MCP server binds every tool call to the role it serves. The role is the
+/// login of those statements exactly as an HTTP request's account is
+/// (grants, row-level security, `current_user`), and [`carry`] takes it
+/// along to another thread.
+pub fn pin_account(role: &str) -> PinnedGuard {
+    let previous = PINNED.with(|slot| slot.replace(Some(Arc::from(role))));
+    PinnedGuard { previous }
+}
+
+/// Restores the thread's previous pinned role on drop.
+#[derive(Debug)]
+pub struct PinnedGuard {
+    previous: Option<Arc<str>>,
+}
+
+impl Drop for PinnedGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        PINNED.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
 fn with_request<T>(read: impl Fn(Option<&Served>) -> T) -> T {
+    let pinned = PINNED.with(|slot| slot.borrow().clone());
+    if let Some(role) = pinned {
+        return read(Some(&Served::Account(role)));
+    }
     match REQUEST.try_with(|served| read(Some(served))) {
         Ok(answer) => answer,
         // Not inside a request's task: a thread a request handed work to.

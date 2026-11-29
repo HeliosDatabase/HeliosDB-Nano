@@ -184,10 +184,17 @@ fn canonicalise(v: &JsonValue) -> JsonValue {
 /// for an in-process one. Ids are never reused within a process, so an entry
 /// cached for a database that has since been dropped can never be handed to a
 /// later database — see `StorageEngine::instance_id`.
+///
+/// The key also names who asks: the role an MCP session is bound to, or the
+/// account of the HTTP request (`privileges::request::account`). Two roles
+/// with different grants or row policies never share an answer. The branch is
+/// part of the arguments.
 fn cache_key(database: Option<u64>, tool_name: &str, args: &JsonValue) -> String {
+    let who = crate::privileges::request::account();
+    let who = who.as_deref().unwrap_or("");
     match database {
-        Some(id) => format!("db{id}::{tool_name}::{}", canonicalise(args)),
-        None => format!("nodb::{tool_name}::{}", canonicalise(args)),
+        Some(id) => format!("db{id}::as={who}::{tool_name}::{}", canonicalise(args)),
+        None => format!("nodb::as={who}::{tool_name}::{}", canonicalise(args)),
     }
 }
 

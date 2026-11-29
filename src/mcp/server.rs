@@ -25,18 +25,31 @@ use tracing::{debug, error, info};
 
 use crate::EmbeddedDatabase;
 
-use super::rpc::{handle_rpc_with_db, RpcRequest};
+use super::principal::{rpc_in_session, McpSession};
+use super::rpc::RpcRequest;
 use super::streaming::call_tool_streaming;
 use super::tools::ToolOutcome;
 
 /// MCP stdio server bound to a specific `EmbeddedDatabase`.
 pub struct McpServer {
     db: Arc<EmbeddedDatabase>,
+    session: Arc<McpSession>,
 }
 
 impl McpServer {
     pub fn new(db: Arc<EmbeddedDatabase>) -> Self {
-        Self { db }
+        Self {
+            db,
+            session: Arc::new(McpSession::new(None)),
+        }
+    }
+
+    /// Serve as `session`: every tool call is admitted against its caps and
+    /// runs as its role (`mcp serve --role`).
+    #[must_use]
+    pub fn with_session(mut self, session: McpSession) -> Self {
+        self.session = Arc::new(session);
+        self
     }
 
     /// Drive the stdio loop until EOF.
@@ -89,7 +102,7 @@ impl McpServer {
                 }
             }
 
-            let resp = handle_rpc_with_db(self.db.as_ref(), req);
+            let resp = rpc_in_session(self.db.as_ref(), &self.session, req);
             let json = match serde_json::to_string(&resp) {
                 Ok(j) => j,
                 Err(e) => {
@@ -125,7 +138,28 @@ impl McpServer {
             return;
         };
 
-        let (mut rx, handle) = call_tool_streaming(Some(self.db.clone()), name, args);
+        // Admitted against the session's caps; the slot is held until the
+        // tool finishes. The role and session are bound only while the call
+        // is handed to its worker thread (which takes them along).
+        let slot = match self.session.admit(Some(self.db.as_ref()), &name) {
+            Ok(slot) => slot,
+            Err(refusal) => {
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": true,
+                        "content": [ { "type": "text", "text": refusal.payload.to_string() } ]
+                    }
+                });
+                write_line(stdout, &resp.to_string()).await;
+                return;
+            }
+        };
+        let (mut rx, handle) = {
+            let _binding = slot.enter();
+            call_tool_streaming(Some(self.db.clone()), name, args)
+        };
         while let Some(ev) = rx.recv().await {
             let mut params = serde_json::json!({
                 "progressToken": progress_token,
@@ -152,6 +186,7 @@ impl McpServer {
         let outcome = handle
             .await
             .unwrap_or_else(|e| ToolOutcome::err(format!("tool task panicked: {e}")));
+        drop(slot);
         let resp = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
