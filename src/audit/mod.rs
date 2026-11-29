@@ -36,11 +36,11 @@
 //! ```
 
 pub mod chain;
-pub mod sink;
 mod config;
 mod events;
 mod logger;
 mod query;
+pub mod sink;
 
 pub use config::AuditConfig;
 pub use events::{AuditEvent, AuditMetadata, OperationType};
