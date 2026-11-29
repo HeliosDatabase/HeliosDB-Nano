@@ -62,6 +62,8 @@ fn db() -> EmbeddedDatabase {
     }
     db.execute("CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, dept TEXT)")
         .unwrap();
+    db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs TO alice, bob")
+        .unwrap();
     db.execute(
         "INSERT INTO docs VALUES (1, 'alice', 'eng'), (2, 'alice', 'ops'), (3, 'bob', 'eng'), (4, 'bob', 'ops')",
     )
@@ -76,6 +78,7 @@ fn db() -> EmbeddedDatabase {
 fn a_policy_subquery_that_refers_to_the_row_is_evaluated_per_row() {
     let db = db();
     db.execute("CREATE TABLE members (member TEXT, dept TEXT)").unwrap();
+    db.execute("GRANT SELECT ON members TO alice, bob").unwrap();
     db.execute("INSERT INTO members VALUES ('alice', 'ops'), ('bob', 'eng')")
         .unwrap();
     db.execute(

@@ -292,3 +292,94 @@ fn a_refused_declare_aborts_the_block_and_rollback_clears_it() {
     assert_eq!(db.open_cursor_count(), 0);
     assert_eq!(sqlstate(&db.query("FETCH c", &[]).unwrap_err()), "34000");
 }
+
+#[test]
+fn merge_into_enforces_privileges_and_rls() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE ROLE alice LOGIN").unwrap();
+    db.execute("CREATE ROLE bob LOGIN").unwrap();
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY, owner TEXT, qty INT)")
+        .unwrap();
+    db.execute("INSERT INTO items VALUES (1, 'alice', 10), (2, 'bob', 20)")
+        .unwrap();
+
+    let alice = db.create_session("alice", IsolationLevel::ReadCommitted).unwrap();
+
+    // Without grants, MERGE is refused even when zero source rows match.
+    let err = db
+        .execute_for_session(
+            alice,
+            "MERGE INTO items USING (SELECT 1 AS id WHERE false) s ON items.id = s.id \
+             WHEN MATCHED THEN DELETE",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("permission denied"), "{err}");
+
+    db.execute("GRANT SELECT, INSERT, UPDATE ON items TO alice").unwrap();
+    // DELETE action still refused without DELETE privilege.
+    let err = db
+        .execute_for_session(
+            alice,
+            "MERGE INTO items USING (SELECT 1 AS id WHERE false) s ON items.id = s.id \
+             WHEN MATCHED THEN DELETE",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("permission denied"), "{err}");
+
+    // Enable RLS: alice may only see and write her own rows.
+    db.execute("ALTER TABLE items ENABLE ROW LEVEL SECURITY").unwrap();
+    db.execute(
+        "CREATE POLICY own_items ON items FOR ALL TO alice USING (owner = 'alice') WITH CHECK (owner = 'alice')",
+    )
+    .unwrap();
+
+    // Updating alice's own row succeeds; bob's row (id = 2) is invisible to alice.
+    let n = db
+        .execute_for_session(
+            alice,
+            "MERGE INTO items USING (SELECT 1 AS id, 99 AS qty) s ON items.id = s.id \
+             WHEN MATCHED THEN UPDATE SET qty = s.qty",
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+
+    // Inserting a row owned by bob violates WITH CHECK.
+    let err = db
+        .execute_for_session(
+            alice,
+            "MERGE INTO items USING (SELECT 3 AS id, 'bob' AS owner, 5 AS qty) s ON items.id = s.id \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.owner, s.qty)",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("row-level security"), "{err}");
+}
+
+#[test]
+fn cursor_fetch_refuses_after_set_role() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE ROLE lead LOGIN").unwrap();
+    db.execute("CREATE ROLE deputy NOLOGIN").unwrap();
+    db.execute("GRANT deputy TO lead").unwrap();
+    db.execute("CREATE TABLE secret (id INT PRIMARY KEY)").unwrap();
+    db.execute("INSERT INTO secret VALUES (1)").unwrap();
+    db.execute("GRANT SELECT ON secret TO lead").unwrap();
+
+    let s = db.create_session("lead", IsolationLevel::ReadCommitted).unwrap();
+    db.execute_for_session(s, "BEGIN").unwrap();
+    db.execute_for_session(s, "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM secret")
+        .unwrap();
+    db.execute_for_session(s, "COMMIT").unwrap();
+
+    db.execute_for_session(s, "SET ROLE deputy").unwrap();
+    let err = db.query_params_for_session(s, "FETCH c", &[]).unwrap_err();
+    assert!(
+        err.to_string().contains("cursor")
+            || err.to_string().contains("permission")
+            || err.to_string().contains("identity"),
+        "{err}"
+    );
+}
