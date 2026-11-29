@@ -2149,6 +2149,15 @@ impl<'a> Executor<'a> {
                 // subqueries — the UPDATE executor calls
                 // `materialize_scalar_subquery_with_outer` before
                 // per-row evaluation when correlation is involved.
+                // v05.4: a subquery that names the OUTER row by the real name
+                // of its own aliased table (`(SELECT MAX(a.grp) FROM acct AS a
+                // WHERE a.grp = acct.grp)` in `… acct JOIN other ON …`) does
+                // not fail when run once: the real-name fallback reads
+                // `acct.grp` as `a.grp` and the term silently compares with a
+                // whole-table result. It is correlated; refuse it as such.
+                if refuse_correlated_scalar && scalar_subquery_reads_outer_by_real_name(subquery) {
+                    return Err(crate::sql::scope::correlated_join_subquery_unsupported());
+                }
                 let mut subquery_executor = self.once_subquery_executor();
 
                 // KanttBan #23 phase 2.10: same fallback as
@@ -5821,6 +5830,57 @@ pub(crate) fn scalar_subquery_is_correlated(subquery: &crate::sql::LogicalPlan) 
     qualifiers
         .iter()
         .any(|qualifier| !relations.contains(&qualifier.to_ascii_lowercase()))
+}
+
+/// v05.4: does `subquery` carry a qualifier that no scope inside it provides
+/// and that is the REAL name of one of its own aliased scans? The planner keeps
+/// such a qualifier only when an outer level owns the name (`acct.grp` inside
+/// `FROM acct AS a` under an outer `acct`), so it is an outer reference; run
+/// once, the executor's real-name fallback would read it as the inner alias
+/// instead of failing.
+pub(crate) fn scalar_subquery_reads_outer_by_real_name(subquery: &crate::sql::LogicalPlan) -> bool {
+    let mut real_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    collect_aliased_scan_real_names(subquery, &mut real_names);
+    if real_names.is_empty() {
+        return false;
+    }
+    let mut relations: std::collections::HashSet<String> = std::collections::HashSet::new();
+    collect_plan_relations(subquery, &mut relations);
+    let mut qualifiers: Vec<String> = Vec::new();
+    collect_plan_qualifiers(subquery, &mut qualifiers);
+    qualifiers.iter().any(|qualifier| {
+        let qualifier = qualifier.to_ascii_lowercase();
+        !relations.contains(&qualifier) && real_names.contains(&qualifier)
+    })
+}
+
+/// Both spellings of the real name of every ALIASED scan in `plan` (the
+/// subquery's own FROM levels; nested sub-plans in expressions are not
+/// visited).
+fn collect_aliased_scan_real_names(plan: &crate::sql::LogicalPlan, names: &mut std::collections::HashSet<String>) {
+    use crate::sql::LogicalPlan;
+    match plan {
+        LogicalPlan::Scan {
+            table_name,
+            alias: Some(_),
+            ..
+        }
+        | LogicalPlan::FilteredScan {
+            table_name,
+            alias: Some(_),
+            ..
+        } => insert_relation_spellings(table_name, names),
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => collect_aliased_scan_real_names(input, names),
+        LogicalPlan::Join { left, right, .. } => {
+            collect_aliased_scan_real_names(left, names);
+            collect_aliased_scan_real_names(right, names);
+        }
+        _ => {}
+    }
 }
 
 /// One relation spelling, comparable with another (GH#29 c8, m4).
