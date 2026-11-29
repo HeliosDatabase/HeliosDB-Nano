@@ -35,6 +35,7 @@
 //! # }
 //! ```
 
+pub mod chain;
 mod config;
 mod events;
 mod logger;

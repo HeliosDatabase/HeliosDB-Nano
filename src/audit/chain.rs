@@ -1,0 +1,445 @@
+//! Tamper-evident audit file log: JSON lines, linear SHA-256 hash chain.
+//!
+//! Every record carries `prev` (the hash of the record before it) and `hash`
+//! (SHA-256 of `prev` followed by the record's own JSON with `hash` empty).
+//! The log is split into segment files `audit-<n>.log`; the chain continues
+//! across segments and across restarts (the last hash is recovered from the
+//! tail of the newest segment). Rotation is by size and age; retention keeps
+//! the newest `max_segments` files (the oldest kept record is the anchor).
+//!
+//! Flush policy: records of the synchronous classes (admin, role, ddl,
+//! connection failures are not special) are fsynced before `append` returns;
+//! the other classes are written to the OS and flushed by the next
+//! synchronous record or by `flush`. Tail truncation of the newest segment
+//! cannot be detected without an external anchor (out of scope).
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+/// Hash that precedes the first record ever written.
+pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Event classes selectable in `[audit] events`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventClass {
+    /// Connection, authentication, disconnect, SET ROLE.
+    Connection,
+    /// Schema statements.
+    Ddl,
+    /// Role, grant and policy changes.
+    Role,
+    /// Statements behind `require_admin`.
+    Admin,
+    /// INSERT, UPDATE, DELETE.
+    Write,
+    /// SELECT.
+    Read,
+}
+
+impl EventClass {
+    /// Classes whose records are durable before the statement returns.
+    pub fn is_synchronous(self) -> bool {
+        matches!(self, Self::Admin | Self::Role | Self::Ddl)
+    }
+}
+
+/// What a failed audit write does to the audited statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OnError {
+    /// The audited statement fails.
+    #[default]
+    Refuse,
+    /// The failure is counted and the statement proceeds.
+    Continue,
+}
+
+/// The caller-supplied part of a record.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct AuditEntry {
+    /// Node identifier.
+    pub node: String,
+    /// Session (backend) id.
+    pub session: u64,
+    /// Role of the session.
+    pub role: String,
+    /// Client address.
+    pub client: String,
+    /// Database name.
+    pub database: String,
+    /// Branch name.
+    pub branch: String,
+    /// Event class.
+    pub class: Option<EventClass>,
+    /// Statement text (literals as written unless redacted).
+    pub statement: String,
+    /// Object names touched.
+    pub objects: Vec<String>,
+    /// "ok", or the SQLSTATE of the failure.
+    pub outcome: String,
+    /// Rows affected.
+    pub rows: u64,
+}
+
+/// A record as stored on disk.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuditRecord {
+    /// Position in the chain, starting at 1.
+    pub seq: u64,
+    /// RFC 3339 time.
+    pub time: String,
+    /// Caller fields.
+    #[serde(flatten)]
+    pub entry: AuditEntry,
+    /// Hash of the previous record.
+    pub prev: String,
+    /// Hash of this record.
+    pub hash: String,
+}
+
+fn compute_hash(rec: &AuditRecord) -> String {
+    let mut body = rec.clone();
+    body.hash = String::new();
+    let json = serde_json::to_string(&body).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(rec.prev.as_bytes());
+    h.update(json.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// Replace string and numeric literals with `?`.
+pub fn redact_literals(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut prev_ident = false;
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            while let Some(n) = chars.next() {
+                if n == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push('?');
+            prev_ident = false;
+        } else if c.is_ascii_digit() && !prev_ident {
+            while chars.peek().is_some_and(|n| n.is_ascii_digit() || *n == '.') {
+                chars.next();
+            }
+            out.push('?');
+        } else {
+            prev_ident = c.is_alphanumeric() || c == '_' || c == '$';
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Writer settings.
+#[derive(Debug, Clone)]
+pub struct ChainConfig {
+    /// Directory holding the segments.
+    pub dir: PathBuf,
+    /// Rotate when a segment reaches this many bytes.
+    pub max_segment_bytes: u64,
+    /// Rotate when a segment is older than this.
+    pub max_segment_age: Option<Duration>,
+    /// Keep at most this many segments (0 = keep all).
+    pub max_segments: usize,
+    /// Failure policy.
+    pub on_error: OnError,
+    /// Replace literals in statements.
+    pub redact_literals: bool,
+    /// Classes recorded (empty = all).
+    pub events: Vec<EventClass>,
+}
+
+impl ChainConfig {
+    /// Defaults: 64 MiB segments, keep everything, refuse on error.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segment_age: None,
+            max_segments: 0,
+            on_error: OnError::Refuse,
+            redact_literals: false,
+            events: Vec::new(),
+        }
+    }
+}
+
+struct State {
+    file: File,
+    index: u64,
+    bytes: u64,
+    opened: SystemTime,
+    last_hash: String,
+    seq: u64,
+}
+
+/// Appends chained records.
+pub struct ChainWriter {
+    cfg: ChainConfig,
+    state: Mutex<State>,
+    written: AtomicU64,
+    failures: AtomicU64,
+}
+
+fn segment_path(dir: &Path, index: u64) -> PathBuf {
+    dir.join(format!("audit-{index:08}.log"))
+}
+
+fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let mut v = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        let idx = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("audit-"))
+            .and_then(|n| n.strip_suffix(".log"))
+            .and_then(|n| n.parse::<u64>().ok());
+        if let Some(i) = idx {
+            v.push((i, p));
+        }
+    }
+    v.sort();
+    Ok(v)
+}
+
+fn last_record(path: &Path) -> io::Result<Option<AuditRecord>> {
+    let mut last = None;
+    for line in BufReader::new(File::open(path)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        last = serde_json::from_str::<AuditRecord>(&line).ok().or(last);
+    }
+    Ok(last)
+}
+
+impl ChainWriter {
+    /// Open (or create) the log, recovering the chain tail.
+    pub fn open(cfg: ChainConfig) -> io::Result<Self> {
+        fs::create_dir_all(&cfg.dir)?;
+        let segs = list_segments(&cfg.dir)?;
+        let mut last_hash = GENESIS_HASH.to_string();
+        let mut seq = 0;
+        let mut index = 1;
+        // The newest segment may be empty after a rotation: walk back to a record.
+        for (i, p) in segs.iter().rev() {
+            if let Some(r) = last_record(p)? {
+                last_hash = r.hash;
+                seq = r.seq;
+                break;
+            }
+            index = *i;
+        }
+        if let Some((i, _)) = segs.last() {
+            index = index.max(*i);
+        }
+        let path = segment_path(&cfg.dir, index);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let bytes = file.metadata()?.len();
+        Ok(Self {
+            cfg,
+            state: Mutex::new(State {
+                file,
+                index,
+                bytes,
+                opened: SystemTime::now(),
+                last_hash,
+                seq,
+            }),
+            written: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+        })
+    }
+
+    /// Records written by this writer.
+    pub fn records_written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// Write failures seen by this writer.
+    pub fn failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
+    fn wants(&self, class: Option<EventClass>) -> bool {
+        self.cfg.events.is_empty() || class.is_none_or(|c| self.cfg.events.contains(&c))
+    }
+
+    /// Append one record. With `on_error = Continue` a failure is counted and
+    /// `Ok(())` is returned; with `Refuse` the error reaches the caller, who
+    /// must fail the audited statement.
+    pub fn append(&self, mut entry: AuditEntry) -> io::Result<()> {
+        if !self.wants(entry.class) {
+            return Ok(());
+        }
+        if self.cfg.redact_literals {
+            entry.statement = redact_literals(&entry.statement);
+        }
+        match self.write(entry) {
+            Ok(()) => {
+                self.written.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) => {
+                self.failures.fetch_add(1, Ordering::Relaxed);
+                match self.cfg.on_error {
+                    OnError::Refuse => Err(e),
+                    OnError::Continue => Ok(()),
+                }
+            }
+        }
+    }
+
+    fn write(&self, entry: AuditEntry) -> io::Result<()> {
+        let mut st = self.state.lock().map_err(|_| io::Error::other("audit lock poisoned"))?;
+        let aged = self
+            .cfg
+            .max_segment_age
+            .is_some_and(|a| st.opened.elapsed().is_ok_and(|e| e >= a));
+        if st.bytes > 0 && (st.bytes >= self.cfg.max_segment_bytes || aged) {
+            st.file.sync_data()?;
+            let index = st.index + 1;
+            st.file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(segment_path(&self.cfg.dir, index))?;
+            st.index = index;
+            st.bytes = 0;
+            st.opened = SystemTime::now();
+            self.apply_retention()?;
+        }
+        let sync = entry.class.is_some_and(EventClass::is_synchronous);
+        let mut rec = AuditRecord {
+            seq: st.seq + 1,
+            time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            entry,
+            prev: st.last_hash.clone(),
+            hash: String::new(),
+        };
+        rec.hash = compute_hash(&rec);
+        let mut line = serde_json::to_string(&rec).map_err(io::Error::other)?;
+        line.push('\n');
+        st.file.write_all(line.as_bytes())?;
+        if sync {
+            st.file.sync_data()?;
+        }
+        st.bytes += line.len() as u64;
+        st.seq = rec.seq;
+        st.last_hash = rec.hash;
+        Ok(())
+    }
+
+    fn apply_retention(&self) -> io::Result<()> {
+        if self.cfg.max_segments == 0 {
+            return Ok(());
+        }
+        let segs = list_segments(&self.cfg.dir)?;
+        let excess = segs.len().saturating_sub(self.cfg.max_segments);
+        for (_, p) in segs.into_iter().take(excess) {
+            fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+
+    /// Force buffered records to disk.
+    pub fn flush(&self) -> io::Result<()> {
+        let st = self.state.lock().map_err(|_| io::Error::other("audit lock poisoned"))?;
+        st.file.sync_data()
+    }
+}
+
+/// Result of walking the chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyReport {
+    /// Every link checked out.
+    Ok {
+        /// Records verified.
+        records: u64,
+    },
+    /// The first broken link.
+    Broken {
+        /// Segment file name.
+        segment: String,
+        /// 1-based line in the segment.
+        line: u64,
+        /// What failed.
+        reason: String,
+    },
+}
+
+/// Walk the chain in `dir`; optionally restrict the reported range to
+/// records whose `seq` lies in `from..=to` (links are still walked from the
+/// start so a break before the range is not hidden).
+pub fn verify(dir: &Path, from: Option<u64>, to: Option<u64>) -> io::Result<VerifyReport> {
+    let mut expected_prev: Option<String> = None;
+    let mut expected_seq: Option<u64> = None;
+    let mut count = 0;
+    for (_, path) in list_segments(dir)? {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        for (n, line) in BufReader::new(File::open(&path)?).lines().enumerate() {
+            let line = line?;
+            let lineno = n as u64 + 1;
+            let broken = |reason: &str| VerifyReport::Broken {
+                segment: name.clone(),
+                line: lineno,
+                reason: reason.to_string(),
+            };
+            let Ok(rec) = serde_json::from_str::<AuditRecord>(&line) else {
+                return Ok(broken("unparseable record"));
+            };
+            if compute_hash(&rec) != rec.hash {
+                return Ok(broken("record content does not match its hash"));
+            }
+            if let Some(p) = &expected_prev {
+                if &rec.prev != p {
+                    return Ok(broken("previous-hash link broken (record deleted or replaced)"));
+                }
+            }
+            if let Some(s) = expected_seq {
+                if rec.seq != s {
+                    return Ok(broken("sequence gap"));
+                }
+            }
+            expected_prev = Some(rec.hash);
+            expected_seq = Some(rec.seq + 1);
+            if from.is_none_or(|f| rec.seq >= f) && to.is_none_or(|t| rec.seq <= t) {
+                count += 1;
+            }
+        }
+    }
+    Ok(VerifyReport::Ok { records: count })
+}
+
+/// Read all records (oldest first) for `hdb_audit_log`.
+pub fn read_all(dir: &Path) -> io::Result<Vec<AuditRecord>> {
+    let mut out = Vec::new();
+    for (_, path) in list_segments(dir)? {
+        for line in BufReader::new(File::open(path)?).lines() {
+            if let Ok(r) = serde_json::from_str::<AuditRecord>(&line?) {
+                out.push(r);
+            }
+        }
+    }
+    Ok(out)
+}
