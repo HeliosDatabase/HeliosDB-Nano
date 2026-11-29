@@ -61,6 +61,7 @@ fn every_dictionary_view_is_listed_and_answers() {
         "hdb_tables",
         "hdb_columns",
         "hdb_indexes",
+        "hdb_index_columns",
         "hdb_constraints",
         "hdb_foreign_keys",
         "hdb_views",
