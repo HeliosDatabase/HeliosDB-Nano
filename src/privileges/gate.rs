@@ -394,6 +394,22 @@ impl<'a> Gate<'a> {
         }
     }
 
+    /// True if the caller may see the relation in the dictionary, as
+    /// PostgreSQL's `information_schema` decides: a superuser sees every
+    /// relation, a role one it owns or holds any privilege on (a grant on one
+    /// of its columns included), and a session its own temporary tables.
+    pub(crate) fn may_see_relation(&self, relation: &str) -> bool {
+        if self.superuser || is_temp_relation(relation) {
+            return true;
+        }
+        if self.is_anonymous() {
+            return false;
+        }
+        catalog::privileges_of(TABLE)
+            .iter()
+            .any(|privilege| self.relation_allowed(&self.identities, relation, privilege, &RequiredColumns::AnyColumn))
+    }
+
     /// True if the caller holds `privilege` on the relation (for the
     /// `has_table_privilege` family).
     pub(crate) fn relation_privilege(&self, relation: &str, privilege: &str, columns: &RequiredColumns) -> bool {
