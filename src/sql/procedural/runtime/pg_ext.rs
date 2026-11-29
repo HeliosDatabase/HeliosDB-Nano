@@ -296,7 +296,7 @@ impl ast::Visitor for StatementNames {
         if let Some(alias) = alias {
             self.qualifiers.insert(ident_name(&alias.name).0);
             for column in &alias.columns {
-                self.select_aliases.insert(column.to_string().to_lowercase());
+                self.select_aliases.insert(ident_name(&column.name).0);
             }
         }
         ControlFlow::Continue(())
@@ -308,7 +308,7 @@ impl ast::Visitor for StatementNames {
             for cte in &with.cte_tables {
                 self.qualifiers.insert(ident_name(&cte.alias.name).0);
                 for column in &cte.alias.columns {
-                    self.select_aliases.insert(column.to_string().to_lowercase());
+                    self.select_aliases.insert(ident_name(&column.name).0);
                 }
             }
         }
