@@ -101,6 +101,10 @@ fn pg_catalog_qualifier_never_reaches_a_user_table() {
         .query("SELECT * FROM pg_catalog.users", &[])
         .expect_err("pg_catalog.users is not the user table users");
     assert!(error.to_string().contains("users"), "{error}");
+    db.execute("CREATE VIEW users_view AS SELECT id FROM users").unwrap();
+    assert_eq!(one(&db, "SELECT count(*) FROM users_view"), "1");
+    db.query("SELECT * FROM pg_catalog.users_view", &[])
+        .expect_err("pg_catalog.users_view is not the user view users_view");
 }
 
 #[test]

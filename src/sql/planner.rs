@@ -4493,8 +4493,11 @@ impl<'a> Planner<'a> {
                         // `flat` is computed lazily here so a bare-`public` scan
                         // (the first probe already resolved to `table_name`) pays
                         // no extra allocation.
+                        // A `pg_catalog.` key here is a qualified name that is
+                        // no dictionary name: it names no user view either.
                         let flat = Self::normalize_nontable_name(name);
                         if flat != table_name
+                            && !table_name.starts_with("pg_catalog.")
                             && !catalog.table_exists(&table_name).unwrap_or(false)
                             && view_catalog.view_exists(&flat)?
                         {
