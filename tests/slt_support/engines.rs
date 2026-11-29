@@ -59,6 +59,22 @@ pub trait Engine {
     fn query(&mut self, sql: &str) -> Result<Vec<Vec<Cell>>, String>;
 }
 
+/// The exit code of a worker whose wire connection is gone.
+pub const EXIT_CONNECTION_LOST: i32 = 5;
+
+/// The server side of a wire connection is gone (its handler task panicked or ended):
+/// every later record of the file would fail as "connection closed" and make a large,
+/// artificial failure class. End the worker instead, so the supervisor records one crash
+/// at the record being run and runs the rest of the file in a new worker without it.
+fn connection_lost(interface: &str, sql: &str, detail: &str) -> ! {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "slt worker: the {interface} connection is gone after `{sql}`: {detail}"
+    );
+    std::process::exit(EXIT_CONNECTION_LOST)
+}
+
 fn fresh_db() -> Result<EmbeddedDatabase, String> {
     EmbeddedDatabase::new_in_memory().map_err(|e| format!("open: {e}"))
 }
@@ -155,13 +171,18 @@ impl PgWire {
     }
 
     fn run(&mut self, sql: &str) -> Result<Vec<Vec<Cell>>, String> {
-        let messages = self
-            .rt
-            .block_on(self.client.simple_query(sql))
-            .map_err(|e| match e.as_db_error() {
-                Some(db) => format!("{}: {}", db.code().code(), db.message()),
-                None => e.to_string(),
-            })?;
+        let messages = match self.rt.block_on(self.client.simple_query(sql)) {
+            Ok(messages) => messages,
+            Err(e) => {
+                if let Some(db) = e.as_db_error() {
+                    return Err(format!("{}: {}", db.code().code(), db.message()));
+                }
+                if self.client.is_closed() {
+                    connection_lost("pgwire", sql, &e.to_string());
+                }
+                return Err(e.to_string());
+            }
+        };
         let mut rows = Vec::new();
         for message in messages {
             if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
@@ -307,6 +328,15 @@ impl MySqlWire {
     }
 
     fn run(&mut self, sql: &str) -> Result<Vec<Vec<Cell>>, String> {
+        match self.exchange(sql) {
+            Err(e) if e.starts_with("read:") || e.starts_with("write:") || self.server.is_finished() => {
+                connection_lost("mysqlwire", sql, &e)
+            }
+            other => other,
+        }
+    }
+
+    fn exchange(&mut self, sql: &str) -> Result<Vec<Vec<Cell>>, String> {
         let mut p = vec![COM_QUERY];
         p.extend_from_slice(sql.as_bytes());
         self.write_packet(0, &p)?;
