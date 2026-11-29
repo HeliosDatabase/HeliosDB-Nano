@@ -22,8 +22,9 @@ pub struct AuditConfig {
     /// Record only statements of these roles (empty = every role).
     pub roles: Vec<String>,
 
-    /// Record only statements that name one of these tables (empty = every
-    /// statement). Connection records are never filtered by table.
+    /// Record only the `write` and `read` statements that name one of these
+    /// tables (empty = every statement). Records of the other classes are
+    /// never filtered by table.
     pub tables: Vec<String>,
 
     /// What a failed write of the file log does: `refuse` fails the audited

@@ -14,6 +14,8 @@
 //!   ([`crate::admin::refusal_message`]): granted or refused (42501). It is
 //!   written, and fsynced, before the statement runs; with
 //!   `on_error = "refuse"` a failed write refuses the statement.
+//! * `[audit] tables` narrows `write` and `read` records only; `[audit]
+//!   roles` narrows every class.
 //! * `ddl`, `role`, `write`, `read`: one record per statement after it ran,
 //!   with its outcome ("ok" or the SQLSTATE) and the rows it affected. For
 //!   the synchronous classes (ddl, role) the log is checked writable before
@@ -123,16 +125,90 @@ pub struct Context {
     pub branch: String,
 }
 
+/// `sql` with its comments (`-- …`, `/* … */`, nested) replaced by a space,
+/// so that a keyword is read as a keyword wherever a comment sits
+/// (`DROP/**/TABLE t`). Quoted text is left as it is.
+fn strip_comments(sql: &str) -> std::borrow::Cow<'_, str> {
+    if !sql.contains("--") && !sql.contains("/*") {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        match c {
+            '\'' | '"' => {
+                out.push(c);
+                i += 1;
+                while let Some(&n) = chars.get(i) {
+                    out.push(n);
+                    i += 1;
+                    if n == c {
+                        if chars.get(i) == Some(&c) {
+                            out.push(c);
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '-' if chars.get(i + 1) == Some(&'-') => {
+                while chars.get(i).is_some_and(|n| *n != '\n') {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                let mut depth = 0_usize;
+                loop {
+                    match (chars.get(i), chars.get(i + 1)) {
+                        (Some('/'), Some('*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        (Some('*'), Some('/')) => {
+                            depth = depth.saturating_sub(1);
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        (Some(_), _) => i += 1,
+                        (None, _) => break,
+                    }
+                }
+                out.push(' ');
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The class of `sql` when the installed log records statements of that
+/// class; `None` when no log is installed, the statement is one the log never
+/// records, or its class is not in `[audit] events`. This is what a listener
+/// asks before it does any work for a record.
+pub fn recorded_class(sql: &str) -> Option<EventClass> {
+    let sink = active()?;
+    classify(sql).filter(|class| sink.writer.wants(Some(*class)))
+}
+
 /// The class of `sql` for the audit log; `None` for statements the log
 /// never records (transaction control, `SET` of a parameter, empty).
 pub fn classify(sql: &str) -> Option<EventClass> {
+    let sql = strip_comments(sql);
     let mut words = sql
         .split(|c: char| c.is_whitespace() || c == '(' || c == ';')
         .filter(|w| !w.is_empty())
         .map(str::to_ascii_uppercase);
     let first = words.next()?;
     match first.as_str() {
-        "GRANT" | "REVOKE" => Some(EventClass::Role),
+        "GRANT" | "REVOKE" | "REASSIGN" => Some(EventClass::Role),
         "CREATE" | "ALTER" | "DROP" => {
             // The object word, past the modifiers PostgreSQL allows before it
             // (`CREATE OR REPLACE`, `DROP … IF EXISTS` comes after it).
@@ -145,7 +221,8 @@ pub fn classify(sql: &str) -> Option<EventClass> {
                 })
                 .unwrap_or_default();
             match object.as_str() {
-                "ROLE" | "USER" | "GROUP" | "POLICY" => Some(EventClass::Role),
+                // `ALTER DEFAULT PRIVILEGES`, `DROP OWNED BY`.
+                "ROLE" | "USER" | "GROUP" | "POLICY" | "DEFAULT" | "OWNED" => Some(EventClass::Role),
                 _ => Some(EventClass::Ddl),
             }
         }
@@ -159,7 +236,11 @@ pub fn classify(sql: &str) -> Option<EventClass> {
                 _ => None,
             }
         }
-        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "UPSERT" | "REPLACE" => Some(EventClass::Write),
+        // `CALL`, `DO` and a SQL-level `EXECUTE` run statements this function
+        // does not see: they are recorded as writes, never passed over.
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "UPSERT" | "REPLACE" | "CALL" | "DO" | "EXECUTE" => {
+            Some(EventClass::Write)
+        }
         "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "EXPLAIN" => Some(EventClass::Read),
         _ => None,
     }
@@ -172,6 +253,7 @@ pub fn objects(sql: &str) -> Vec<String> {
     const BEFORE: [&str; 9] = [
         "FROM", "JOIN", "INTO", "UPDATE", "TABLE", "ON", "VIEW", "INDEX", "EXISTS",
     ];
+    let sql = strip_comments(sql);
     let words: Vec<&str> = sql
         .split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',' || c == ';')
         .filter(|w| !w.is_empty())
@@ -205,7 +287,9 @@ impl AuditSink {
         if !self.roles.is_empty() && !self.roles.iter().any(|r| r == &ctx.role) {
             return false;
         }
-        if class != EventClass::Connection && !self.tables.is_empty() {
+        // `[audit] tables` narrows the data statements only: a schema, role
+        // or administrator statement is recorded whatever it names.
+        if matches!(class, EventClass::Write | EventClass::Read) && !self.tables.is_empty() {
             let bare = |o: &String| o.rsplit('.').next().unwrap_or(o).to_string();
             return objects
                 .iter()
@@ -261,7 +345,7 @@ pub fn record_statement(ctx: &Context, sql: &str, outcome: &str, rows: u64) -> i
     let Some(sink) = active() else {
         return Ok(());
     };
-    let Some(class) = classify(sql) else {
+    let Some(class) = classify(sql).filter(|class| sink.writer.wants(Some(*class))) else {
         return Ok(());
     };
     let objects = objects(sql);
@@ -283,7 +367,7 @@ pub fn record_connection(ctx: &Context, event: &str, detail: &str, outcome: &str
     let Some(sink) = active() else {
         return Ok(());
     };
-    if !sink.selected(ctx, &[], EventClass::Connection) {
+    if !sink.writer.wants(Some(EventClass::Connection)) || !sink.selected(ctx, &[], EventClass::Connection) {
         return Ok(());
     }
     let mut entry = sink.entry(ctx, EventClass::Connection);
@@ -301,7 +385,7 @@ pub fn record_admin(ctx: &Context, action: &str, refused: bool) -> io::Result<()
     let Some(sink) = active() else {
         return Ok(());
     };
-    if !sink.roles.is_empty() && !sink.roles.iter().any(|r| r == &ctx.role) {
+    if !sink.writer.wants(Some(EventClass::Admin)) || !sink.selected(ctx, &[], EventClass::Admin) {
         return Ok(());
     }
     let mut entry = sink.entry(ctx, EventClass::Admin);
@@ -328,6 +412,20 @@ mod tests {
         assert_eq!(classify("BEGIN"), None);
         assert_eq!(classify("CREATE UNIQUE INDEX i ON t (a)"), Some(EventClass::Ddl));
         assert_eq!(classify("SET SESSION AUTHORIZATION r"), Some(EventClass::Connection));
+        // A comment does not hide a statement or its class.
+        assert_eq!(classify("DROP/**/TABLE t"), Some(EventClass::Ddl));
+        assert_eq!(classify("create /* x */ role r -- y"), Some(EventClass::Role));
+        assert_eq!(
+            classify("/* a /* nested */ b */ GRANT ALL ON t TO r"),
+            Some(EventClass::Role)
+        );
+        assert_eq!(classify("select '--' , 1"), Some(EventClass::Read));
+        assert_eq!(
+            classify("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO r"),
+            Some(EventClass::Role)
+        );
+        assert_eq!(classify("CALL p()"), Some(EventClass::Write));
+        assert_eq!(classify("EXECUTE stmt(1)"), Some(EventClass::Write));
     }
 
     #[test]
@@ -335,5 +433,6 @@ mod tests {
         assert_eq!(objects("select * from T join u on T.a = u.a"), vec!["t", "u", "t.a"]);
         assert_eq!(objects("DROP TABLE IF EXISTS s.x"), vec!["s.x"]);
         assert_eq!(objects("insert into \"Orders\"(a) values (1)"), vec!["orders"]);
+        assert_eq!(objects("select * from /* c */ t -- from u"), vec!["t"]);
     }
 }

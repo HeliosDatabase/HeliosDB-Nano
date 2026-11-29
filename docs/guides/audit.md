@@ -15,7 +15,7 @@ enabled = true                 # default false: nothing is written
 log_path = "/var/log/helios/audit"   # default <data dir>/audit
 events = ["connection", "ddl", "role", "admin"]   # default; add "write", "read"; [] = all
 roles = []                     # only these roles ([] = every role)
-tables = []                    # only statements naming these tables ([] = every statement)
+tables = []                    # write/read records: only statements naming these tables ([] = all)
 on_error = "refuse"            # or "continue"
 redact_literals = false        # replace string and numeric literals with ?
 max_segment_bytes = 67108864   # rotate at 64 MiB
@@ -33,8 +33,8 @@ A server whose log cannot be opened does not start. A server in memory (`--memor
 | `connection` | login (listener and authentication method), failed login (reason and SQLSTATE), disconnect, `SET ROLE` / `SET SESSION AUTHORIZATION` |
 | `admin`      | every decision of the administrator rule (granted, or refused with 42501), before the statement runs |
 | `ddl`        | `CREATE` / `ALTER` / `DROP` / `TRUNCATE` / `COMMENT` / `REINDEX` |
-| `role`       | `CREATE/ALTER/DROP ROLE/USER/POLICY`, `GRANT`, `REVOKE` |
-| `write`      | `INSERT` / `UPDATE` / `DELETE` / `MERGE` / `COPY` |
+| `role`       | `CREATE/ALTER/DROP ROLE/USER/POLICY`, `GRANT`, `REVOKE`, `ALTER DEFAULT PRIVILEGES`, `REASSIGN OWNED`, `DROP OWNED` |
+| `write`      | `INSERT` / `UPDATE` / `DELETE` / `MERGE` / `COPY`, and `CALL` / `DO` / SQL `EXECUTE` (what they run is not seen) |
 | `read`       | `SELECT` / `WITH` / `VALUES` / `TABLE` / `SHOW` / `EXPLAIN` |
 
 Each record holds `seq`, `time` (UTC, microseconds), `node`, `session` (the backend pid),
@@ -67,6 +67,11 @@ and across restarts: at start the last hash is recovered from the newest segment
 rotates at `max_segment_bytes` or `max_segment_age_secs`; with `max_segments` the oldest
 segments are deleted and the oldest kept record becomes the start of the verified chain.
 
+A write that a crash or a full disk cut short leaves a last line without its newline. Nothing
+is appended after such a line: the next record starts a new segment and links to the last
+complete record, and `audit verify` passes over the fragment (a complete record cut down to a
+fragment is still detected: the record after it no longer links).
+
 ## Verifying
 
 ```bash
@@ -75,7 +80,8 @@ heliosdb-nano audit verify --dir /var/log/helios/audit --from 1000 --to 2000 --j
 ```
 
 Exit status 0 when the chain verifies, 2 with the segment and line of the first broken link
-(content changed, a record deleted or replaced, a sequence gap, an unparseable line), 1 on an
+(content changed, a record deleted or replaced, a sequence gap, an unparseable line that is not
+the cut-short end of a segment), 1 on an
 error. `--from`/`--to` are sequence numbers; the chain is always walked from its start.
 
 ## Shipping
