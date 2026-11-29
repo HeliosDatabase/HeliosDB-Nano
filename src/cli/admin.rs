@@ -123,7 +123,7 @@ pub fn format_rows(rows: &crate::admin::client::AdminRows, format: &str) -> Stri
             let line = |cells: Vec<String>| {
                 cells
                     .iter()
-                    .zip(&widths)
+                    .zip(widths.iter().copied())
                     .map(|(c, w)| format!("{c:<w$}"))
                     .collect::<Vec<_>>()
                     .join(" | ")

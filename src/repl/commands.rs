@@ -65,6 +65,55 @@ fn read_hidden_line(prompt: &str) -> Option<String> {
     Some(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// The terminal's echo, switched off while this lives and restored when it
+/// is dropped (unix). Where the terminal settings cannot be read or changed,
+/// or off unix, it changes nothing.
+struct EchoOff {
+    #[cfg(unix)]
+    saved: Option<(std::os::fd::RawFd, libc::termios)>,
+}
+
+impl EchoOff {
+    #[cfg(unix)]
+    fn new(stdin: &std::io::Stdin) -> Self {
+        use std::os::fd::AsRawFd;
+        let fd = stdin.as_raw_fd();
+        let mut current = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `tcgetattr` writes a whole `termios` through the pointer
+        // when it succeeds; the value is read only after it returned 0.
+        if unsafe { libc::tcgetattr(fd, current.as_mut_ptr()) } != 0 {
+            return Self { saved: None };
+        }
+        // SAFETY: initialised by the successful `tcgetattr` above.
+        let saved = unsafe { current.assume_init() };
+        let mut quiet = saved;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: `fd` is this process's standard input and `quiet` a valid
+        // `termios` read from it.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) } != 0 {
+            return Self { saved: None };
+        }
+        Self {
+            saved: Some((fd, saved)),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn new(_stdin: &std::io::Stdin) -> Self {
+        Self {}
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        if let Some((fd, saved)) = self.saved.take() {
+            // SAFETY: restores the settings `tcgetattr` read from the same fd.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+        }
+    }
+}
+
 /// The new password for `\password <user>`: asked twice on the terminal,
 /// never echoed. `None` (and a message) when there is no terminal, the two
 /// entries differ or the password is empty.
