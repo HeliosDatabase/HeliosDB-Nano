@@ -197,7 +197,10 @@ impl HelpManager {
         Self::print_entries(Category::Branching, "Compare and Merge");
 
         println!("\n{}", "Merging:".yellow());
-        Self::print_command("MERGE BRANCH <source> INTO <target>", "Merge branches; refuses rows both sides changed");
+        Self::print_command(
+            "MERGE BRANCH <source> INTO <target>",
+            "Merge branches; refuses rows both sides changed",
+        );
         Self::print_example("MERGE BRANCH dev INTO main");
         Self::print_command(
             "MERGE BRANCH <s> INTO <t> WITH (strategy = '...')",

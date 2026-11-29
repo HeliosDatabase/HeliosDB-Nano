@@ -1651,7 +1651,11 @@ impl MetaCommand {
                 print_query_table(
                     db,
                     &format!("Changes of {source} against {target}:"),
-                    &format!("SELECT * FROM hdb_branch_diff_summary({}, {})", sql_literal(source), sql_literal(target)),
+                    &format!(
+                        "SELECT * FROM hdb_branch_diff_summary({}, {})",
+                        sql_literal(source),
+                        sql_literal(target)
+                    ),
                     "(no changes)",
                 )?;
                 print_query_table(
@@ -1679,10 +1683,11 @@ impl MetaCommand {
                 if *dry_run {
                     options.push("dry_run = true".to_string());
                 }
-                let mut sql = format!("MERGE BRANCH {source} INTO {target}");
-                if !options.is_empty() {
-                    sql.push_str(&format!(" WITH ({})", options.join(", ")));
-                }
+                let sql = if options.is_empty() {
+                    format!("MERGE BRANCH {source} INTO {target}")
+                } else {
+                    format!("MERGE BRANCH {source} INTO {target} WITH ({})", options.join(", "))
+                };
                 if *dry_run {
                     print_query_table(
                         db,

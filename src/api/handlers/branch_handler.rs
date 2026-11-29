@@ -11,8 +11,7 @@ use tracing::{error, info, warn};
 
 use crate::api::{
     models::{
-        branch::MergeStrategyDto, ApiError, BranchListResponse, BranchResponse, CreateBranchRequest,
-        MergeBranchRequest, MergeBranchResponse,
+        ApiError, BranchListResponse, BranchResponse, CreateBranchRequest, MergeBranchRequest, MergeBranchResponse,
     },
     server::AppState,
 };
@@ -272,9 +271,7 @@ pub async fn merge_branch(
     // Off the async worker (sprinter ccebc95977f1, `runtime_offload`): the merge
     // moves every changed row synchronously.
     let merged = crate::runtime_offload::offload_statement(|| {
-        state
-            .db
-            .merge_branch_into_with(&source_name, &request.target, strategy)
+        state.db.merge_branch_into_with(&source_name, &request.target, strategy)
     });
     let merge_result = merged.map_err(|e| {
         error!("Failed to merge '{}' into '{}': {}", source_name, request.target, e);

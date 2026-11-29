@@ -463,7 +463,10 @@ static COMMANDS: &[CommandSpec] = &[
         summary: "Merge a branch (strategy fail, source_wins or target_wins)",
         category: Category::Branching,
         section: "Compare and Merge",
-        examples: &["\\branch merge dev main --dry-run", "\\branch merge dev main --strategy target_wins"],
+        examples: &[
+            "\\branch merge dev main --dry-run",
+            "\\branch merge dev main --strategy target_wins",
+        ],
         show_examples: true,
         local_only: true,
         hidden: false,
