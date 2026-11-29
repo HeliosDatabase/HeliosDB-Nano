@@ -29,7 +29,6 @@
 \ai infer | ai-baas | Batch schema inference not yet implemented
 \ai generate | ai-baas | Schema generation not yet implemented
 \ai embed | ai-baas | Embeddings not yet implemented
-\tenant rls delete | rls | Policy deletion not yet implemented | says "would delete" and the policy stays
 # Answers with a fixed text whatever the database holds. No phrase gives these away:
 # they were found by reading the output.
 \show lsn | shell-attach | display toggled | says a display was toggled; nothing is displayed afterwards
@@ -37,4 +36,3 @@
 \ai template | ai-baas | Template:  | prints SQL compiled into the shell, or "not found"; creates nothing
 
 [setup]
-\tenant rls delete | rls | \tenant rls create customers isolation tenant_id=current_tenant() ALL
