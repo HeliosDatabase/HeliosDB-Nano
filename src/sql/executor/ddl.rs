@@ -1204,13 +1204,27 @@ pub(super) fn handle_truncate(executor: &Executor, table_name: &str) -> Result<B
 // HA Operations (ha-tier1 feature)
 // =============================================================================
 
+/// Server control is an administrator's (`crate::admin`): a statement of a
+/// wire session or of an HTTP / MCP request is checked against the one rule
+/// (SQLSTATE 42501 otherwise); one an embedded handle runs is not restricted.
+#[cfg(feature = "ha-tier1")]
+fn require_admin_session(executor: &Executor, action: &str) -> Result<()> {
+    crate::admin::require_admin_for_statement(action, |role| {
+        matches!(
+            executor.storage.map(|storage| storage.catalog().get_role(role)),
+            Some(Ok(Some(record))) if record.rolsuper
+        )
+    })
+}
+
 /// Handle SWITCHOVER to target node
 /// Example: SELECT helios_switchover('node-uuid')
 #[cfg(feature = "ha-tier1")]
-pub(super) fn handle_switchover(_executor: &Executor, target_node: &str) -> Result<Box<dyn PhysicalOperator>> {
+pub(super) fn handle_switchover(executor: &Executor, target_node: &str) -> Result<Box<dyn PhysicalOperator>> {
     use crate::replication::ha_state::ha_state;
     use crate::replication::topology_manager;
     use uuid::Uuid;
+    require_admin_session(executor, "SWITCHOVER")?;
 
     // Resolve target node (can be alias or UUID)
     let target_uuid = topology_manager()
@@ -1274,11 +1288,12 @@ pub(super) fn handle_switchover(_executor: &Executor, target_node: &str) -> Resu
 /// Handle SWITCHOVER CHECK to validate preconditions
 /// Example: SELECT helios_switchover_check('node-uuid') or SELECT helios_switchover_check('alias')
 #[cfg(feature = "ha-tier1")]
-pub(super) fn handle_switchover_check(_executor: &Executor, target_node: &str) -> Result<Box<dyn PhysicalOperator>> {
+pub(super) fn handle_switchover_check(executor: &Executor, target_node: &str) -> Result<Box<dyn PhysicalOperator>> {
     use crate::replication::ha_state::ha_state;
     use crate::replication::topology_manager;
     use crate::{Column, DataType, Schema, Tuple, Value};
     use uuid::Uuid;
+    require_admin_session(executor, "SWITCHOVER CHECK")?;
 
     // Resolve target node (can be alias or UUID)
     let target_uuid = topology_manager()
@@ -1477,13 +1492,14 @@ impl super::PhysicalOperator for MultiTupleOperator {
 /// Handle SET NODE ALIAS command
 #[cfg(feature = "ha-tier1")]
 pub(super) fn handle_set_node_alias(
-    _executor: &Executor,
+    executor: &Executor,
     node_id: &str,
     alias: &Option<String>,
 ) -> Result<Box<dyn PhysicalOperator>> {
     use crate::replication::topology_manager;
     use crate::{Column, DataType, Schema, Tuple, Value};
     use uuid::Uuid;
+    require_admin_session(executor, "SET NODE ALIAS")?;
 
     let topology = topology_manager();
 
