@@ -188,3 +188,29 @@ fn mcp_branch_tools_diff_and_merge_with_a_strategy() {
     assert_eq!(v(&db, 1), "b1");
     assert_eq!(v(&db, 2), "m2");
 }
+
+#[test]
+fn diff_and_dry_run_are_refused_to_a_role_that_is_not_superuser() {
+    use heliosdb_nano::session::IsolationLevel;
+    let db = conflicting();
+    db.execute("CREATE ROLE reader LOGIN").unwrap();
+    db.execute("GRANT SELECT ON t TO reader").unwrap();
+    let session = db.create_session("reader", IsolationLevel::ReadCommitted).unwrap();
+    let err = db
+        .query_in_session(session, "SELECT * FROM hdb_branch_diff('b', 'main')", &[])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("permission denied to compare branches"), "{err}");
+    let err = db
+        .query_in_session(session, "MERGE BRANCH b INTO main WITH (dry_run = true)", &[])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("permission denied"), "{err}");
+    // A superuser role may.
+    db.execute("CREATE ROLE boss LOGIN SUPERUSER").unwrap();
+    let boss = db.create_session("boss", IsolationLevel::ReadCommitted).unwrap();
+    let rows = db
+        .query_in_session(boss, "SELECT * FROM hdb_branch_diff('b', 'main')", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+}

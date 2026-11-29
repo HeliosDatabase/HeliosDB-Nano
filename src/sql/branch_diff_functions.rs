@@ -95,6 +95,18 @@ fn text_arg(function: &str, expr: &LogicalExpr, params: &[Value]) -> Result<Stri
     }
 }
 
+/// A diff shows every row a branch changed and the target's row, whatever the
+/// caller's grants on those tables: like `MERGE BRANCH` (which the privilege
+/// gate reserves to superusers), it is refused to a role that is not one.
+fn refuse_unless_superuser(storage: &StorageEngine, action: &str) -> Result<()> {
+    match crate::privileges::gate::Gate::current(storage)? {
+        Some(gate) if !gate.is_superuser() => Err(crate::privileges::gate::denied_to(&format!(
+            "{action}: must be superuser"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The rows of function `name` over `args`.
 pub fn rows(storage: &StorageEngine, name: &str, args: &[LogicalExpr], params: &[Value]) -> Result<Vec<Tuple>> {
     let usage = || {
@@ -114,6 +126,7 @@ pub fn rows(storage: &StorageEngine, name: &str, args: &[LogicalExpr], params: &
     let (Some(source), Some(target)) = (texts.first(), texts.get(1)) else {
         return Err(usage());
     };
+    refuse_unless_superuser(storage, "compare branches")?;
     let comparison = storage.compare_branches(source, target, texts.get(2).map(String::as_str))?;
     Ok(if name == SUMMARY {
         summary_rows(&comparison)
@@ -221,6 +234,7 @@ pub fn parse_dry_run(sql: &str) -> Option<(String, String)> {
 
 /// What `MERGE BRANCH source INTO target WITH (dry_run = true)` returns.
 pub fn dry_run(storage: &StorageEngine, source: &str, target: &str) -> Result<(Arc<Schema>, Vec<Tuple>)> {
+    refuse_unless_superuser(storage, "merge a branch")?;
     let comparison = storage.compare_branches(source, target, None)?;
     Ok((Arc::new(diff_schema(None)), diff_rows(&comparison)))
 }

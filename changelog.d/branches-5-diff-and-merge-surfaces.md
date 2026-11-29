@@ -14,3 +14,7 @@ What happens now:
 - MCP: a new tool `heliosdb_branch_diff`; `heliosdb_branch_merge` takes `strategy` and `dry_run`.
 
 Tests: `tests/branch_diff_surfaces.rs`.
+
+Privileges: the diff functions and a merge's dry run are refused (42501) to a role that is not a
+superuser, as `MERGE BRANCH` itself is: they show every row the branch changed and the target's row,
+whatever the role's grants.
