@@ -89,18 +89,26 @@ SELECT u.email, COUNT(p.id) FROM users u
 ```
 Read top to bottom: estimated rows vs. actual, time per node, cache-hit ratios.
 
-### Recipe 8: Wire `/health` to Prometheus / external monitoring
-There is no native Prometheus exporter built into Nano-Lite today; the standard pattern is:
-1. Run `heliosdb-nano start --http-port 8080 …`.
-2. Use a sidecar exporter (e.g., a tiny shell that polls `/health` + parses `\stats` over a privileged session) to expose `/metrics`.
-3. (Larger HeliosDB editions ship native Prometheus + OTLP — see the `Helios Full` repo if you need both inline.)
+### Recipe 8: Scrape `GET /metrics` with Prometheus
+The HTTP listener serves `GET /metrics` (Prometheus text format) only with a monitoring key;
+without one it answers 403 (fail closed):
+```toml
+[observability]
+metrics_token_file = "/etc/helios/metrics.key"   # or metrics_token = "…"
+metrics_allow_loopback = false                    # true: no key needed from 127.0.0.1 / ::1
+```
+The scraper sends `Authorization: Bearer <key>` (Prometheus `authorization: { credentials_file: … }`)
+or `X-Monitoring-Key: <key>`. Families today: `heliosdb_build_info`, `heliosdb_uptime_seconds`,
+`heliosdb_audit_enabled`, `heliosdb_audit_records_written_total`, `heliosdb_audit_write_failures_total`.
 
 ### Recipe 9: Audit log
-With `[audit] enabled = true` in `config.toml`, every privileged action lands in JSONL at `[audit] log_path`. Tail with:
+With `[audit] enabled = true` the server appends a tamper-evident, hash-chained JSON-lines log
+to `<data dir>/audit/audit-NNNNNNNN.log` (or `[audit] log_path`). Tail and verify with:
 ```bash
-tail -f ./logs/audit.jsonl | jq -c '{ts, user, op, target}'
+tail -f /var/lib/helios/audit/audit-*.log | jq -c '{time, role, class, statement, outcome}'
+heliosdb-nano audit verify --data-dir /var/lib/helios
 ```
-See `docs/guides/audit.md` for the full event taxonomy.
+See `docs/guides/audit.md` for what is and is not recorded, the flush policy and `on_error`.
 
 ## Pitfalls
 - **`RUST_LOG` is read once at startup**. Changing it after start has no effect — restart to apply.
