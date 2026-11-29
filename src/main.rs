@@ -2108,9 +2108,29 @@ async fn run(cli: Cli) -> Result<()> {
             // `start_server`: every load warning prints once, and the
             // listen address, port and replication settings are resolved from
             // the same document.
+            // `heliosdb.auto.conf` (ALTER SYSTEM) is laid over the file here,
+            // before the command line, which is applied below.
+            let auto_conf = if memory {
+                toml::Table::new()
+            } else {
+                heliosdb_nano::runtime_config::read_auto_conf(&heliosdb_nano::runtime_config::auto_conf_path(
+                    &resolved_data_dir,
+                ))?
+            };
             let (file_config, file_doc) = match &config {
                 Some(path) => {
-                    let content = std::fs::read_to_string(path)?;
+                    let file_text = std::fs::read_to_string(path)?;
+                    let content = heliosdb_nano::runtime_config::compose_startup_text(
+                        Some(&file_text),
+                        &auto_conf,
+                        Some(path.as_path()),
+                    )?;
+                    let doc: toml::Value =
+                        toml::from_str(&content).map_err(|e| Error::config(format!("Failed to parse config: {e}")))?;
+                    (Some(Config::from_toml_str_with(&content, strict_config)?), Some(doc))
+                }
+                None if !auto_conf.is_empty() => {
+                    let content = heliosdb_nano::runtime_config::compose_startup_text(None, &auto_conf, None)?;
                     let doc: toml::Value =
                         toml::from_str(&content).map_err(|e| Error::config(format!("Failed to parse config: {e}")))?;
                     (Some(Config::from_toml_str_with(&content, strict_config)?), Some(doc))
@@ -2711,8 +2731,11 @@ async fn start_server(
     println!();
 
     // Load config
-    let mut db_config = if let (Some(path), Some(file)) = (config_path.as_ref(), file_config) {
-        println!("[1/4] Loading configuration from {}...", path.display());
+    let mut db_config = if let Some(file) = file_config {
+        match config_path.as_ref() {
+            Some(path) => println!("[1/4] Loading configuration from {}...", path.display()),
+            None => println!("[1/4] Loading configuration from heliosdb.auto.conf..."),
+        }
         file
     } else {
         println!("[1/4] Using default configuration...");
@@ -3102,6 +3125,12 @@ async fn start_server(
         Arc::new(EmbeddedDatabase::with_config(db_config)?)
     };
     println!("      Database initialized successfully");
+    // runtime-config: the file a reload re-reads, and SIGHUP as a reload.
+    if let Err(error) = db.runtime_config().attach_config_file(config_path.clone()) {
+        tracing::warn!("configuration reload is unavailable: {error}");
+    }
+    #[cfg(unix)]
+    heliosdb_nano::runtime_config::spawn_sighup_reload(Arc::clone(&db));
     // Spec P5.1 §11.A: a fenced primary's directory opened fenced (its write
     // gate); every surface of the process says so before any listener
     // accepts a session — read-only, `fenced`, `/ready` 503.

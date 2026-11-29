@@ -45,6 +45,8 @@ pub enum ParamContext {
     /// Set for the whole server; this engine accepts `SET` of it on the
     /// embedded path but applies it to every session of the handle.
     Superuser,
+    /// Set in the config file or by `ALTER SYSTEM`; a reload applies it.
+    Sighup,
     /// Fixed when the server starts.
     Postmaster,
     /// A compile-time or computed fact; cannot be set.
@@ -57,6 +59,7 @@ impl ParamContext {
         match self {
             ParamContext::User => "user",
             ParamContext::Superuser => "superuser",
+            ParamContext::Sighup => "sighup",
             ParamContext::Postmaster => "postmaster",
             ParamContext::Internal => "internal",
         }
