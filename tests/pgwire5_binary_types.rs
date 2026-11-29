@@ -96,7 +96,7 @@ async fn date_time_json_and_arrays_arrive_in_binary_under_their_oids() {
     client
         .batch_execute(
             "CREATE TABLE bt (id INT PRIMARY KEY, d DATE, tm TIME, ts TIMESTAMP, tz TIMESTAMPTZ, \
-             iv INTERVAL, j JSON, jb JSONB, ai INT[], at TEXT[]); \
+             iv INTERVAL, j JSON, jb JSONB, ai INT[], ta TEXT[]); \
              INSERT INTO bt VALUES (1, '2000-01-02', '01:00:00', '2000-01-01 00:00:01', \
              '2000-01-01 00:00:02', INTERVAL '1 day', '{\"a\":1}', '{\"a\":1}', \
              ARRAY[1, NULL, 3], ARRAY['a', 'b c'])",
@@ -105,7 +105,7 @@ async fn date_time_json_and_arrays_arrive_in_binary_under_their_oids() {
         .expect("setup");
 
     let row = client
-        .query_one("SELECT d, tm, ts, tz, iv, j, jb, ai, at FROM bt WHERE id = 1", &[])
+        .query_one("SELECT d, tm, ts, tz, iv, j, jb, ai, ta FROM bt WHERE id = 1", &[])
         .await
         .expect("select");
     let types: Vec<Type> = row.columns().iter().map(|c| c.type_().clone()).collect();

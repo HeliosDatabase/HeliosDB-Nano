@@ -58,12 +58,12 @@
 //! - `ErrorResponse` (E): Error message
 //! - `ParameterStatus` (S): Server parameter value
 
+mod array_params;
 pub mod auth;
 pub mod catalog;
 pub mod certs;
-mod array_params;
-mod command_tags;
 mod codec; // ONE wire plan behind RowDescription and DataRow (GH#23)
+mod command_tags;
 pub(crate) mod copy;
 mod copy_options; // COPY option list: honoured or refused, never ignored
 pub mod handler;
@@ -81,9 +81,9 @@ pub mod server;
 pub mod sessions;
 pub mod ssl;
 pub mod timeouts;
-mod wire_types; // binary forms of date/time, json, arrays; array text form
 #[cfg(test)]
 mod wire_tests;
+mod wire_types; // binary forms of date/time, json, arrays; array text form
 
 // Re-exports
 pub use auth::{AuthManager, AuthMethod, ScramAuthState};

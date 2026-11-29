@@ -65,14 +65,16 @@ pub(super) fn utility_tag(stmt: &str) -> Option<String> {
         "LOAD" => return Some("LOAD".into()),
         "DISCARD" => {
             // PostgreSQL: DISCARD ALL / PLANS / SEQUENCES / TEMP are tagged by the target.
-            return Some(match w.get(1).map(String::as_str) {
-                Some("ALL") => "DISCARD ALL",
-                Some("PLANS") => "DISCARD PLANS",
-                Some("SEQUENCES") => "DISCARD SEQUENCES",
-                Some("TEMP") | Some("TEMPORARY") => "DISCARD TEMP",
-                _ => "DISCARD ALL",
-            }
-            .into());
+            return Some(
+                match w.get(1).map(String::as_str) {
+                    Some("ALL") => "DISCARD ALL",
+                    Some("PLANS") => "DISCARD PLANS",
+                    Some("SEQUENCES") => "DISCARD SEQUENCES",
+                    Some("TEMP") | Some("TEMPORARY") => "DISCARD TEMP",
+                    _ => "DISCARD ALL",
+                }
+                .into(),
+            );
         }
         "CREATE" | "DROP" | "ALTER" => {}
         _ => return None,
