@@ -1026,7 +1026,12 @@ impl<'g, 'a> Walk<'g, 'a> {
         if self.ctes.iter().any(|(name, _)| name.eq_ignore_ascii_case(table_name)) {
             return Self::free_rel(qualifier, columns);
         }
-        if crate::sql::phase3::SystemViewRegistry::shared().is_system_view(table_name) {
+        // A dictionary view is read without a privilege: a registered system
+        // view, or the scan an alias of one expands to (it carries the marked
+        // name of its canonical view and has no table). A user table of an
+        // earlier release that has the name of a system view is the relation
+        // the statement reads, and is checked like any other table.
+        if crate::sql::dict::reserved::names_dictionary_view_in(table_name, Some(self.gate.storage)) {
             return Self::free_rel(qualifier, columns);
         }
         if let Some(chain) = super::views::chain_of(schema) {

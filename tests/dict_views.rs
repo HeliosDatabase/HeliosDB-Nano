@@ -9,7 +9,7 @@
 //! The canonical `hdb_*` views on the embedded route.
 
 use heliosdb_nano::session::IsolationLevel;
-use heliosdb_nano::{EmbeddedDatabase, Value};
+use heliosdb_nano::{Column, DataType, EmbeddedDatabase, Schema, Value};
 
 fn s(v: &Value) -> String {
     match v {
@@ -314,6 +314,44 @@ fn a_role_sees_only_the_relations_it_may_use() {
         let seen: Vec<String> = seen.iter().map(|r| s(&r.values[0])).collect();
         assert_eq!(seen, vec!["dv_granted"], "`{sql}`");
     }
+}
+
+/// A role needs no privilege to read the dictionary, by a view's own name or
+/// by an alias of it. A table of an earlier release that has the name of a
+/// system view is a table: it is read only with a privilege on it.
+#[test]
+fn a_role_reads_the_dictionary_but_not_a_table_named_like_a_view() {
+    let db = db();
+    db.execute("CREATE ROLE dv_reader LOGIN").unwrap();
+    let reader = db.create_session("dv_reader", IsolationLevel::ReadCommitted).unwrap();
+    for sql in [
+        "SELECT name FROM hdb_features",
+        "SELECT name FROM heliosdb_features",
+        "SELECT count(*) FROM heliosdb_features",
+        "SELECT name FROM hdb.features",
+    ] {
+        let (seen, _) = db
+            .query_with_columns_for_session(reader, sql)
+            .unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+        assert!(!seen.is_empty(), "`{sql}`");
+    }
+    db.storage
+        .catalog()
+        .create_table("pg_inherits", Schema::new(vec![Column::new("id", DataType::Int4)]))
+        .unwrap();
+    db.execute("INSERT INTO pg_inherits VALUES (1)").unwrap();
+    let refused = db.query_with_columns_for_session(reader, "SELECT id FROM pg_inherits");
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("permission denied")),
+        "{refused:?}"
+    );
+    db.execute("GRANT SELECT ON pg_inherits TO dv_reader").unwrap();
+    let (granted, _) = db
+        .query_with_columns_for_session(reader, "SELECT id FROM pg_inherits")
+        .unwrap();
+    assert_eq!(granted.len(), 1);
 }
 
 #[test]
