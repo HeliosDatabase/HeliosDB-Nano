@@ -1153,3 +1153,16 @@ fn review2_identifiers_of_tables_that_differ_only_in_case() {
         "{got:?}"
     );
 }
+
+/// An aggregate over an alias counts the canonical view's rows: the scan the
+/// alias expands to has no physical table, so no storage fast path may answer
+/// for it (an unknown table counts 0 rows there).
+#[test]
+fn review3_count_over_an_alias_counts_the_view() {
+    let db = db();
+    let canonical = one(&db, "SELECT count(*) FROM hdb_features");
+    assert_ne!(canonical, "0", "hdb_features lists the build's features");
+    assert_eq!(one(&db, "SELECT count(*) FROM heliosdb_features"), canonical);
+    assert_eq!(one(&db, "SELECT count(name) FROM heliosdb_features"), canonical);
+    assert_eq!(one(&db, "SELECT count(*) FROM hdb.features"), canonical);
+}
