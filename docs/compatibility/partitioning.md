@@ -122,6 +122,10 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   with 23514 before anything is merged; move or delete the row on the branch
   and merge again. The check reads every row the branch holds in a
   partition, so it can also refuse a row the branch did not change.
+- **`AS OF`** through a partitioned table reads the partitions the table has
+  now, each as it was at the given time. A partition detached or dropped
+  since then is not read through the table; read a detached partition by its
+  own name to see its past rows.
 - **REST.** The REST insert route goes through the same routing and bound
   checks as `INSERT`; it does not return row ids for a partitioned table or a
   partition (a request with `return_ids` is refused).

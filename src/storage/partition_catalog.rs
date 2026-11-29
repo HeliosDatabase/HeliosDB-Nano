@@ -114,6 +114,9 @@ struct EngineCache {
     parents: HashMap<String, Option<String>>,
 }
 
+/// The number of engines whose partition catalogs are cached at once.
+const MAX_CACHED_ENGINES: usize = 64;
+
 fn caches() -> &'static RwLock<HashMap<u64, EngineCache>> {
     static CACHES: OnceLock<RwLock<HashMap<u64, EngineCache>>> = OnceLock::new();
     CACHES.get_or_init(|| RwLock::new(HashMap::new()))
@@ -152,7 +155,15 @@ fn store<T>(
         return;
     }
     let mut guard = caches().write();
-    let cache = guard.entry(engine.instance_id()).or_default();
+    // An entry is kept per open engine and nothing removes it when an engine
+    // closes. A process that opens many databases one after another (tests,
+    // a library host) would keep them all: past a bound, start again. This is
+    // a cache, so dropping the entries of live engines only costs reloads.
+    let id = engine.instance_id();
+    if guard.len() >= MAX_CACHED_ENGINES && !guard.contains_key(&id) {
+        guard.clear();
+    }
+    let cache = guard.entry(id).or_default();
     if cache.generation != generation {
         cache.generation = generation;
         cache.tables.clear();
