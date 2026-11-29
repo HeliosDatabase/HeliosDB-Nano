@@ -294,6 +294,15 @@ mod truthful {
         assert!(stdout.contains("maintenance vacuum"), "the listing of \\admin alone: {stdout}");
     }
 
+    /// `\show lsn` says which state it left the display in.
+    #[test]
+    fn show_lsn_reports_its_state() {
+        let (stdout, _) = shell("\\show lsn\n\\show lsn\n");
+        let on = stdout.find("LSN display is on").expect(&stdout);
+        let off = stdout.find("LSN display is off").expect(&stdout);
+        assert!(on < off, "{stdout}");
+    }
+
     #[test]
     fn timing_off_stops_the_timing_line() {
         let (stdout, _) = shell("\\timing off\nSELECT 1;\n\\timing on\nSELECT 2;\n");

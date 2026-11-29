@@ -1578,12 +1578,7 @@ impl MetaCommand {
             }
 
             MetaCommand::ShowLsn => {
-                // We don't know the current state here, so we return true (enable)
-                // The shell will handle toggling based on current state
-                println!(
-                    "{}",
-                    "LSN/Transaction display toggled. Use \\show lsn again to toggle off.".green()
-                );
+                // The shell holds the state: it flips it and says which it is now.
                 Ok(MetaCommandResult::ToggleLsn(true))
             }
 
