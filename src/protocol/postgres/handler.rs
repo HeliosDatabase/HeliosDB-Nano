@@ -4097,6 +4097,18 @@ where
     /// `copy` module.
     async fn handle_copy(&mut self, copy: super::copy::CopyStatement) -> Result<()> {
         use super::copy::CopyFormat;
+        // An option that is not implemented is refused, never ignored (copy_options).
+        if let Some(e) = copy.option_error.clone() {
+            return self.send_error("ERROR", e.code, &e.message, None, None).await;
+        }
+        if copy.freeze {
+            self.send_message(BackendMessage::NoticeResponse {
+                severity: "NOTICE".to_string(),
+                code: "00000".to_string(),
+                message: "COPY FREEZE has no effect: rows are visible as soon as the COPY commits".to_string(),
+            })
+            .await?;
+        }
         if copy.format == CopyFormat::Binary {
             return self
                 .send_error("ERROR", "0A000", "COPY binary format is not yet supported", None, None)
@@ -4234,10 +4246,14 @@ where
         decoder: super::copy::CopyStreamDecoder,
     ) -> Result<std::result::Result<usize, Error>> {
         // Flush the decoder into the typed row batch and bulk-insert.
-        let rows = {
+        let mut rows = {
             let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
             decoder.finish()
         };
+        // `HEADER`: the first line holds column names, not a row.
+        if copy.header && !rows.is_empty() {
+            rows.remove(0);
+        }
         let total = rows.len();
 
         // R-B1: typed fast path — apply the whole COPY as one atomic batch
@@ -4388,6 +4404,19 @@ where
             column_formats: vec![0i16; ncols],
         })
         .await?;
+        if copy.header {
+            let names: Vec<Option<Vec<u8>>> = schema
+                .columns
+                .iter()
+                .map(|c| Some(c.name.clone().into_bytes()))
+                .collect();
+            let line = if copy.format == super::copy::CopyFormat::Csv {
+                super::copy::encode_csv_row(&names)
+            } else {
+                super::copy::encode_text_row(&names)
+            };
+            self.send_message(BackendMessage::CopyData(line)).await?;
+        }
         let total = rows.len();
         for row in &rows {
             // Spec R5.2: the same rule as a DataRow.

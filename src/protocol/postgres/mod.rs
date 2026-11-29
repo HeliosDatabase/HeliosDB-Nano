@@ -65,6 +65,7 @@ mod array_params;
 mod command_tags;
 mod codec; // ONE wire plan behind RowDescription and DataRow (GH#23)
 pub(crate) mod copy;
+mod copy_options; // COPY option list: honoured or refused, never ignored
 pub mod handler;
 mod handler_extended;
 pub mod messages;
