@@ -221,6 +221,21 @@ fn table_columns(ctx: &mut ExecutionContext<'_>, table: &str) -> Vec<String> {
             _ => None,
         })
         .collect();
+    // A view is not in `information_schema.columns`: its columns are those of
+    // the statement that reads it.
+    let columns = if columns.is_empty() {
+        host_channel::clear();
+        let probe = format!("SELECT * FROM \"{}\" LIMIT 0", table.replace('"', "\"\""));
+        let probed = (ctx.sql_executor)(&probe)
+            .ok()
+            .and_then(|_| host_channel::take_report());
+        host_channel::clear();
+        probed
+            .map(|report| report.columns.into_iter().map(|c| c.to_lowercase()).collect())
+            .unwrap_or_default()
+    } else {
+        columns
+    };
     ctx.pg.table_columns.insert(table.to_string(), columns.clone());
     columns
 }
@@ -292,6 +307,9 @@ impl ast::Visitor for StatementNames {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 self.qualifiers.insert(ident_name(&cte.alias.name).0);
+                for column in &cte.alias.columns {
+                    self.select_aliases.insert(column.to_string().to_lowercase());
+                }
             }
         }
         ControlFlow::Continue(())

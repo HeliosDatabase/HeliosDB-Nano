@@ -911,21 +911,25 @@ impl ProceduralParser {
     /// one plain identifier must follow it. So `INSERT INTO t …`, a nested
     /// `SELECT … FROM (SELECT … INTO …)`, `POSITION('x' IN s)` and an `INTO`
     /// inside a string literal are all left to the plain `Execute` path. A
-    /// leading `WITH` is deliberately NOT accepted — `WITH … INSERT INTO t …`
-    /// also carries a depth-0 `INTO`, and a wrong split is far worse here than
-    /// a missed one.
+    /// leading `WITH` is accepted only when its main statement is a `SELECT`
+    /// (the first depth-0 `SELECT` comes before any depth-0 `INSERT`,
+    /// `UPDATE`, `DELETE` or `MERGE`), and only an `INTO` after that `SELECT`
+    /// splits: `WITH … INSERT INTO t …` also carries a depth-0 `INTO`, and a
+    /// wrong split is far worse here than a missed one.
     ///
     /// Record/composite INTO targets (`INTO rec` where `rec` is a ROWTYPE) are
     /// out of scope: the runtime assigns column-by-column into scalar names.
     #[allow(clippy::indexing_slicing)] // Byte cursor bounded by `while i < n`; slices are on ASCII boundaries.
     fn split_select_into(sql: &str) -> Option<(String, Vec<String>)> {
         let trimmed = sql.trim_start();
-        if !crate::starts_with_icase(trimmed, "SELECT") {
+        let with_first = crate::starts_with_icase(trimmed, "WITH");
+        let lead = if with_first { "WITH" } else { "SELECT" };
+        if !with_first && !crate::starts_with_icase(trimmed, "SELECT") {
             return None;
         }
         if trimmed
             .as_bytes()
-            .get("SELECT".len())
+            .get(lead.len())
             .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
         {
             return None;
@@ -938,6 +942,7 @@ impl ProceduralParser {
         // Locate the first depth-0, unquoted, whole-word `INTO`.
         let mut depth = 0i32;
         let mut i = 0usize;
+        let mut seen_main_select = false;
         let into_start = loop {
             if i >= n {
                 return None;
@@ -970,9 +975,25 @@ impl ProceduralParser {
                 i += 1;
                 continue;
             }
+            // `WITH … SELECT … INTO`: the main query must be a SELECT, not a
+            // data-modifying one (`WITH … INSERT INTO … RETURNING … INTO v`
+            // is a RETURNING INTO, handled elsewhere).
+            if with_first && depth == 0 && !seen_main_select && (i == 0 || !is_ident(bytes[i - 1])) {
+                let word_len = bytes[i..].iter().take_while(|b| is_ident(**b)).count();
+                let word = &bytes[i..i + word_len];
+                if word.eq_ignore_ascii_case(b"SELECT") {
+                    seen_main_select = true;
+                } else if [&b"INSERT"[..], b"UPDATE", b"DELETE", b"MERGE"]
+                    .iter()
+                    .any(|kw| word.eq_ignore_ascii_case(kw))
+                {
+                    return None;
+                }
+            }
             if depth == 0
                 && i + 4 <= n
                 && bytes[i..i + 4].eq_ignore_ascii_case(b"INTO")
+                && (!with_first || seen_main_select)
                 && (i == 0 || !is_ident(bytes[i - 1]))
                 && (i + 4 == n || !is_ident(bytes[i + 4]))
             {
@@ -2038,5 +2059,26 @@ mod tests {
 
         assert_eq!(block.statements.len(), 2);
         assert!(block.statements.iter().all(|s| matches!(s, ProceduralStatement::Null)));
+    }
+
+    #[test]
+    fn test_with_select_into_splits_only_a_main_select() {
+        let (query, vars) = ProceduralParser::split_select_into(
+            "WITH c(n) AS (SELECT balance FROM acct) SELECT sum(n) INTO total FROM c",
+        )
+        .unwrap();
+        assert_eq!(query, "WITH c(n) AS (SELECT balance FROM acct) SELECT sum(n) FROM c");
+        assert_eq!(vars, vec!["total".to_string()]);
+
+        // A data-modifying main statement is never a SELECT INTO.
+        assert!(ProceduralParser::split_select_into(
+            "WITH x AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM x RETURNING a INTO v",
+        )
+        .is_none());
+        assert!(
+            ProceduralParser::split_select_into("WITH x AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM x").is_none()
+        );
+        // A WITH-prefixed word is not WITH.
+        assert!(ProceduralParser::split_select_into("WITHIN INTO v").is_none());
     }
 }
