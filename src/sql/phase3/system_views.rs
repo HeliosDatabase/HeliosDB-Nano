@@ -4189,6 +4189,10 @@ impl SystemViewRegistry {
             return Err(Error::query_execution(format!("Unknown system view: {}", view_name)));
         }
         let storage = ctx.storage();
+        // The canonical `hdb_*` views are projections and joins of the views below.
+        if let Some(rows) = crate::sql::dict::views::produce(self, view_name, ctx) {
+            return rows;
+        }
 
         match view_name {
             "pg_database_branches" => Self::execute_pg_database_branches(ctx),

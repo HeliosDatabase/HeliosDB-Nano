@@ -22,6 +22,7 @@ pub mod oid;
 pub mod reserved;
 pub mod routines;
 pub mod tables;
+pub mod views;
 
 #[cfg(test)]
 mod registry_tests;

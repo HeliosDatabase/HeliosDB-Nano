@@ -115,6 +115,7 @@ pub(crate) fn register(registry: &mut SystemViewRegistry) {
         },
         description: "The Cargo features compiled into this binary, and what each provides".to_string(),
     });
+    super::views::register(registry);
 }
 
 /// The rows of `hdb_dictionary`, ordered by name.
