@@ -9266,6 +9266,12 @@ pub(crate) fn guarded_standby_statement_allowed(sql: &str) -> bool {
     use sqlparser::ast::{Expr, Query, SetExpr, Statement, Visit, Visitor};
     use std::ops::ControlFlow;
 
+    // A standby keeps its own heliosdb.auto.conf: ALTER SYSTEM and RELOAD
+    // CONFIG change no replicated data.
+    if crate::runtime_config::statement::parse(sql).is_some() {
+        return true;
+    }
+
     struct ReadQuery;
     impl Visitor for ReadQuery {
         type Break = ();
