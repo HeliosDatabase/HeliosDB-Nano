@@ -585,7 +585,8 @@ fn do_query(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         "row_count": rows.len(),
         "rows": kept,
     });
-    governed::mark_truncated(&mut payload, truncated, kept_len(&payload));
+    let kept = kept_len(&payload);
+    governed::mark_truncated(&mut payload, truncated, kept);
     ToolOutcome::ok(payload)
 }
 
@@ -728,7 +729,8 @@ fn do_insert(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     let run = |d: &EmbeddedDatabase| -> crate::Result<usize> {
         let mut inserted = 0usize;
         for row in &input.rows {
-            let columns: Vec<String> = row.keys().map(|k| format!("\"{k}\"")).collect();
+            // Every key passed `quote_ident` above.
+            let columns: Vec<String> = row.keys().filter_map(|k| governed::quote_ident(k).ok()).collect();
             let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
             let values: Vec<Value> = row.values().map(json_to_value).collect();
             let sql = format!(
@@ -890,7 +892,8 @@ fn do_time_travel(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
                 "count": rows.len(),
                 "rows": kept,
             });
-            governed::mark_truncated(&mut payload, truncated, kept_len(&payload));
+            let kept = kept_len(&payload);
+            governed::mark_truncated(&mut payload, truncated, kept);
             ToolOutcome::ok(payload)
         }
         Err(e) => governed::engine_error("time-travel query failed", &e),
