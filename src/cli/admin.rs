@@ -276,11 +276,10 @@ mod tests {
 
     #[test]
     fn formats() {
-        let rows = AdminRows {
-            columns: vec!["a".into(), "b".into()],
-            rows: vec![vec![Some("1".into()), None], vec![Some("x,y".into()), Some("2".into())]],
-            tag: None,
-        };
+        // Field by field: the shell's attach mode adds fields to `AdminRows`.
+        let mut rows = AdminRows::default();
+        rows.columns = vec!["a".into(), "b".into()];
+        rows.rows = vec![vec![Some("1".into()), None], vec![Some("x,y".into()), Some("2".into())]];
         assert_eq!(format_rows(&rows, "csv"), "a,b\n1,\n\"x,y\",2");
         let j: serde_json::Value = serde_json::from_str(&format_rows(&rows, "json")).unwrap();
         assert_eq!(j[0]["a"], "1");
