@@ -61,9 +61,11 @@ fn plpgsql_function_with_unsupported_construct_refused_at_create() {
     let d = db();
     let e = err(
         &d,
-        "CREATE FUNCTION pc_raise() RETURNS int AS $$ BEGIN RAISE EXCEPTION 'x'; RETURN 1; END; $$ LANGUAGE plpgsql",
+        "CREATE FUNCTION pc_rq() RETURNS int AS $$ BEGIN RETURN QUERY SELECT 1; END; $$ LANGUAGE plpgsql",
     );
-    assert!(e.contains("RAISE") || e.contains("NOT executed"), "{e}");
+    assert!(e.contains("pc_rq") && e.contains("RETURN QUERY"), "{e}");
+    // The function was not registered.
+    assert!(d.execute("SELECT pc_rq()").is_err());
 }
 
 #[test]
