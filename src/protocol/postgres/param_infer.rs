@@ -559,9 +559,29 @@ pub(super) fn array_oid_of(element: i32) -> Option<i32> {
 
 /// The element type of an array OID, the inverse of [`array_oid_of`].
 pub(crate) fn element_oid_of(array: i32) -> Option<i32> {
-    [16, 17, 20, 21, 23, 25, 114, 700, 701, 1042, 1043, 1082, 1083, 1114, 1184, 1186, 1700, 2950, 3802]
-        .into_iter()
-        .find(|e| array_oid_of(*e) == Some(array))
+    // A direct table: this runs for every bound parameter.
+    Some(match array {
+        1000 => 16,
+        1001 => 17,
+        1016 => 20,
+        1005 => 21,
+        1007 => 23,
+        1009 => 25,
+        199 => 114,
+        1021 => 700,
+        1022 => 701,
+        1014 => 1042,
+        1015 => 1043,
+        1182 => 1082,
+        1183 => 1083,
+        1115 => 1114,
+        1185 => 1184,
+        1187 => 1186,
+        1231 => 1700,
+        2951 => 2950,
+        3807 => 3802,
+        _ => return None,
+    })
 }
 
 /// Column names a `pg_catalog` relation types `oid` in PostgreSQL.

@@ -18,7 +18,10 @@ pub(super) fn decode_text(text: &str, elem_oid: i32) -> Result<Value> {
     let chars: Vec<char> = s.chars().collect();
     let mut pos = 0;
     let value = parse_level(&chars, &mut pos, elem_oid)?;
-    if chars.get(pos..).is_some_and(|rest| rest.iter().any(|c| !c.is_whitespace())) {
+    if chars
+        .get(pos..)
+        .is_some_and(|rest| rest.iter().any(|c| !c.is_whitespace()))
+    {
         return Err(Error::protocol("Junk after closing right brace of array literal"));
     }
     Ok(value)
@@ -110,6 +113,18 @@ pub(super) fn decode_binary(data: &[u8], elem_oid: i32) -> Result<Value> {
         dims.push(n as usize);
         at += 8;
     }
+    // Every element costs at least its 4-byte length on the wire: a header that promises more
+    // elements than the message can hold is refused before anything is allocated for it.
+    let total = dims
+        .iter()
+        .try_fold(1usize, |acc, n| acc.checked_mul(*n))
+        .ok_or_else(|| Error::protocol("Array size exceeds the maximum allowed"))?;
+    if total == 0 {
+        return Ok(Value::Array(Vec::new()));
+    }
+    if total > data.len().saturating_sub(at) / 4 {
+        return Err(Error::protocol("Truncated binary array"));
+    }
     build(data, &mut at, &dims, elem_oid)
 }
 
@@ -126,7 +141,9 @@ fn build(data: &[u8], at: &mut usize, dims: &[usize], elem_oid: i32) -> Result<V
                 items.push(Value::Null);
             } else {
                 let end = *at + len as usize;
-                let bytes = data.get(*at..end).ok_or_else(|| Error::protocol("Truncated binary array"))?;
+                let bytes = data
+                    .get(*at..end)
+                    .ok_or_else(|| Error::protocol("Truncated binary array"))?;
                 items.push(decode_parameter(bytes, 1, elem_oid)?);
                 *at = end;
             }

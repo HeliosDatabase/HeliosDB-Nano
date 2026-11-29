@@ -52,6 +52,11 @@ pub(super) fn encode(value: &Value, data_type: &DataType) -> Option<Vec<u8>> {
             let days = d.signed_duration_since(pg_epoch_date()?).num_days();
             i32::try_from(days).ok().map(|d| d.to_be_bytes().to_vec())
         }
+        // A timestamp under a column declared `date` is sent as its day.
+        (DataType::Date, Value::Timestamp(ts)) => {
+            let days = ts.date_naive().signed_duration_since(pg_epoch_date()?).num_days();
+            i32::try_from(days).ok().map(|d| d.to_be_bytes().to_vec())
+        }
         (DataType::Time, Value::Time(t)) => {
             use chrono::Timelike;
             let micros = i64::from(t.num_seconds_from_midnight()) * 1_000_000 + i64::from(t.nanosecond() / 1_000);
@@ -115,7 +120,7 @@ fn encode_array(items: &[Value], element: &DataType) -> Option<Vec<u8>> {
     loop {
         dims.push(level.len());
         match level.first() {
-            Some(Value::Array(inner)) => level = inner,
+            Some(Value::Array(inner)) => level = inner.as_slice(),
             _ => break,
         }
     }
