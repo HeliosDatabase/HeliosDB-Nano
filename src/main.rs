@@ -1825,6 +1825,12 @@ enum Commands {
         /// this TOML file; \config reload re-reads it
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+
+        /// Open the data directory with this server configuration file (same TOML
+        /// as `start`): its [encryption] section and key_source open a data
+        /// directory written with encryption at rest, as `dump --config` does
+        #[arg(long, value_name = "FILE", conflicts_with = "memory")]
+        server_config: Option<PathBuf>,
     },
 
     /// Dump database to file
@@ -2450,6 +2456,7 @@ async fn run(cli: Cli) -> Result<()> {
             single_transaction,
             on_error_stop,
             config,
+            server_config,
         } => run_repl(ReplArgs {
             data_dir,
             memory,
@@ -2464,6 +2471,7 @@ async fn run(cli: Cli) -> Result<()> {
             single_transaction,
             on_error_stop,
             config,
+            server_config,
         }),
         Commands::Dump {
             output,
@@ -4262,6 +4270,28 @@ struct ReplArgs {
     single_transaction: bool,
     on_error_stop: bool,
     config: Option<PathBuf>,
+    server_config: Option<PathBuf>,
+}
+
+/// Open the shell's data directory in-process. With a server configuration file
+/// its storage and `[encryption]` settings apply, as for `dump --config`; without
+/// one, an encrypted directory's error names the option that supplies the key.
+fn open_repl_database(data_dir: &std::path::Path, server_config: Option<&std::path::Path>) -> Result<EmbeddedDatabase> {
+    match server_config {
+        Some(path) => {
+            let mut config = Config::from_file(path)?;
+            config.storage.memory_only = false;
+            config.storage.path = Some(data_dir.to_path_buf());
+            EmbeddedDatabase::with_config(config)
+        }
+        None => EmbeddedDatabase::new(data_dir).map_err(|err| match err {
+            Error::Encryption(msg) if msg.contains("written with encryption enabled") => Error::Encryption(format!(
+                "{msg} Pass the configuration file the server was started with using --server-config <file> \
+                 (its [encryption] section and key_source supply the key)."
+            )),
+            other => other,
+        }),
+    }
 }
 
 /// `--format` of `repl`.
@@ -4294,6 +4324,7 @@ fn run_repl(args: ReplArgs) -> Result<()> {
         single_transaction,
         on_error_stop,
         config: config_path,
+        server_config,
     } = args;
 
     // `-c` / `-f` run a script; without either the shell is interactive.
@@ -4327,7 +4358,7 @@ fn run_repl(args: ReplArgs) -> Result<()> {
         if !quiet {
             println!("Starting REPL with persistent storage at {}...", data_dir.display());
         }
-        EmbeddedDatabase::new(&data_dir)
+        open_repl_database(&data_dir, server_config.as_deref())
     };
     let db = match opened {
         Ok(db) => db,
