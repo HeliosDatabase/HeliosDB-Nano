@@ -197,3 +197,13 @@ fn select_list_scalar_under_order_by_limit() {
     );
     assert_eq!(got, vec![vec![1, 2], vec![2, 2], vec![3, 3]]);
 }
+
+#[test]
+fn a_subquery_over_the_same_view_names_its_own_rows() {
+    let db = db();
+    db.execute("CREATE VIEW v AS SELECT id, grp, n FROM acct").unwrap();
+    // `v.id` inside the subquery is the subquery's own `v`, not the outer
+    // row: the subquery is not correlated and answers 6 on every row.
+    let got = rows(db.query("SELECT id, (SELECT MAX(v.id) FROM v) FROM v", &[]).unwrap());
+    assert_eq!(got, (1..=6).map(|id| vec![id, 6]).collect::<Vec<_>>());
+}
