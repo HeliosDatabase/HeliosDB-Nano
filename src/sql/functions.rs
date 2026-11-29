@@ -492,7 +492,7 @@ impl FunctionRegistry {
     /// Still refused: RAISE, EXECUTE of dynamic SQL, cursors, RETURN NEXT /
     /// RETURN QUERY, CALL, PRINT and EXCEPTION handlers. Procedures are not
     /// gated.
-    fn reject_unevaluable_constructs(func_name: &str, block: &ProceduralBlock) -> Result<()> {
+    pub(crate) fn reject_unevaluable_constructs(func_name: &str, block: &ProceduralBlock) -> Result<()> {
         let refuse = |construct: &str| -> Error {
             Error::query_execution(format!(
                 "Function '{}' was NOT executed: its PL/pgSQL body uses {}, which HeliosDB Nano \

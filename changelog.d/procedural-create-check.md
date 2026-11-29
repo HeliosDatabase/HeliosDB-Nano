@@ -1,0 +1,5 @@
+**CREATE FUNCTION and CREATE PROCEDURE now check the body when the routine is created.**
+
+A body with a syntax error, a language the engine does not run, or (for a function) a PL/pgSQL construct that cannot run inside a function was accepted at creation and failed only at the first call. Creation now fails with a message naming the routine and the problem, and nothing is registered.
+
+Test file: tests/plpgsql5_create_check.rs

@@ -8123,6 +8123,7 @@ impl EmbeddedDatabase {
         language: &str,
         volatility: &Option<String>,
     ) -> Result<u64> {
+        sql::routine_check::validate_routine_body("Function", name, language, body, true)?;
         let stored_func = sql::StoredFunction {
             name: name.to_string(),
             or_replace,
@@ -8167,6 +8168,7 @@ impl EmbeddedDatabase {
         body: &str,
         language: &str,
     ) -> Result<u64> {
+        sql::routine_check::validate_routine_body("Procedure", name, language, body, false)?;
         let stored_proc = sql::StoredProcedure {
             name: name.to_string(),
             or_replace,
