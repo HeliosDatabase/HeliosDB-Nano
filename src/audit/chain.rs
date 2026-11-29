@@ -230,6 +230,24 @@ fn last_record(path: &Path) -> io::Result<Option<AuditRecord>> {
     Ok(last)
 }
 
+/// Whether the segment at `path` exists, is not empty and does not end with
+/// a newline.
+fn ends_torn(path: &Path) -> io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0_u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
+}
+
 impl ChainWriter {
     /// Open (or create) the log, recovering the chain tail.
     pub fn open(cfg: ChainConfig) -> io::Result<Self> {
@@ -249,6 +267,13 @@ impl ChainWriter {
         }
         if let Some((i, _)) = segs.last() {
             index = index.max(*i);
+        }
+        // A crash in the middle of a write leaves a last line without its
+        // newline. Appending to it would glue the next record onto the torn
+        // bytes; the chain continues in a fresh segment instead (the torn
+        // line stays where it is, for `verify` to report).
+        if ends_torn(&segment_path(&cfg.dir, index))? {
+            index += 1;
         }
         let path = segment_path(&cfg.dir, index);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;

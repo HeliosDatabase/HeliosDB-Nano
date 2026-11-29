@@ -135,3 +135,35 @@ fn on_error_refuse_vs_continue_and_filters() {
     assert_eq!(w.failures(), 1);
     let _ = fs::remove_file(&d);
 }
+
+#[test]
+fn a_torn_last_line_is_not_glued_to_the_next_record() {
+    let d = tmp("torn");
+    let w = ChainWriter::open(ChainConfig::new(&d)).unwrap();
+    for i in 0..3 {
+        w.append(entry(EventClass::Ddl, &format!("CREATE TABLE t{i}"))).unwrap();
+    }
+    drop(w);
+    // A crash in the middle of the fourth record's write.
+    let seg = d.join("audit-00000001.log");
+    let mut bytes = fs::read(&seg).unwrap();
+    bytes.extend_from_slice(b"{\"seq\":4,\"time\":\"20");
+    fs::write(&seg, &bytes).unwrap();
+    let w = ChainWriter::open(ChainConfig::new(&d)).unwrap();
+    w.append(entry(EventClass::Ddl, "CREATE TABLE after")).unwrap();
+    drop(w);
+    assert!(d.join("audit-00000002.log").exists());
+    let records = read_all(&d).unwrap();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[3].seq, 4);
+    assert_eq!(records[3].prev, records[2].hash);
+    // The torn line itself is reported where it is.
+    match verify(&d, None, None).unwrap() {
+        VerifyReport::Broken { segment, line, .. } => {
+            assert_eq!(segment, "audit-00000001.log");
+            assert_eq!(line, 4);
+        }
+        r => panic!("{r:?}"),
+    }
+    let _ = fs::remove_dir_all(&d);
+}
