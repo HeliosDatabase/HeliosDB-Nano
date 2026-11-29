@@ -135,6 +135,12 @@ One row per user function or procedure
 
 Columns: `oid`, `schema_name`, `routine_name`, `routine_kind`, `owner`, `language`, `return_type`, `argument_types`, `argument_count`, `volatility`, `source`, `created_at`
 
+## `hdb_schema_objects`
+
+One row per user table, index, view, materialized view and trigger, with the SQL that creates it
+
+Columns: `object_type`, `schema_name`, `object_name`, `table_name`, `rootpage`, `sql`, `is_temporary`
+
 ## `hdb_schemas`
 
 One row per schema
