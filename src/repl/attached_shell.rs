@@ -251,20 +251,23 @@ fn run_one(session: &AttachedSession, sql: &str, display: &DisplaySettings, show
     INTERRUPTED.store(false, Ordering::SeqCst);
     let done = AtomicBool::new(false);
     let start = Instant::now();
-    let outcome = std::thread::scope(|scope| {
-        scope.spawn(|| {
+    let (outcome, elapsed) = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
             while !done.load(Ordering::SeqCst) {
                 if INTERRUPTED.swap(false, Ordering::SeqCst) {
                     session.cancel();
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::park_timeout(Duration::from_millis(50));
             }
         });
         let outcome = session.run_statement(sql);
+        // Measured before the watcher is joined: the round trip only.
+        let elapsed = start.elapsed();
         done.store(true, Ordering::SeqCst);
-        outcome
+        // Wake the watcher so the scope's join does not wait out its sleep.
+        watcher.thread().unpark();
+        (outcome, elapsed)
     });
-    let elapsed = start.elapsed();
     match outcome {
         Ok(StatementOutcome::Rows { columns, rows }) => {
             let terminal = Terminal::detect();
