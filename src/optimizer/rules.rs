@@ -65,6 +65,12 @@ impl SelectionPushdownRule {
             // qualifier before the alias rewrite so `s.x = 1` is pushed as
             // `x = 1` and then mapped to the underlying expression like an
             // unqualified reference; any other qualifier is left alone.
+            // A predicate that holds a subquery stays above a derived table:
+            // the walker below does not reach the tested expression of
+            // `x IN (SELECT ...)`, so `s.x` would be left naming nothing.
+            if source_alias.is_some() && Self::contains_subquery(&filter_pred) {
+                return Ok(None);
+            }
             let filter_pred = match source_alias.as_deref() {
                 Some(alias) => Self::strip_source_alias_qualifier(filter_pred, alias),
                 None => filter_pred,
@@ -141,6 +147,14 @@ impl SelectionPushdownRule {
             LogicalExpr::Column { table, name }
         });
         hit
+    }
+
+    /// Is there a subquery (`IN`, `EXISTS`, scalar) anywhere inside `expr`?
+    fn contains_subquery(expr: &LogicalExpr) -> bool {
+        match expr {
+            LogicalExpr::InSubquery { .. } | LogicalExpr::Exists { .. } | LogicalExpr::ScalarSubquery { .. } => true,
+            other => Self::walk_children_any(other, Self::contains_subquery),
+        }
     }
 
     /// Is there a window call anywhere inside `expr`?

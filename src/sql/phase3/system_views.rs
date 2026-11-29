@@ -15,6 +15,9 @@ mod catalog_columns_scope_tests;
 #[path = "comment_views.rs"]
 pub(crate) mod comment_views;
 
+use crate::sql::dict::oid::{DictOids, OidClass, OidScope};
+use crate::sql::dict::DictContext;
+use crate::storage::internal_relations::{is_internal_relation, materialized_view_of, InternalKind};
 use crate::storage::{art_index::ArtIndexType, StorageEngine};
 use crate::{Column, ColumnStorageMode, DataType, Error, Result, Schema, Tuple, Value};
 use std::collections::{HashMap, HashSet};
@@ -2230,9 +2233,8 @@ impl SystemViewRegistry {
             description: "Advisory locks (pg_advisory_lock family) currently held, by session".to_string(),
         });
 
-        // pg_tables — make the basic catalog query work over SQL.
-        // The legacy SystemViewRegistry in sql/system_views.rs has
-        // a richer implementation we delegate to at execute time.
+        // pg_tables — PostgreSQL's eight columns, produced by
+        // `sql::dict::tables` on every route.
         self.register_view(SystemViewSchema {
             name: "pg_tables".to_string(),
             schema: Schema {
@@ -2371,8 +2373,8 @@ impl SystemViewRegistry {
             description: "Persisted role catalog".to_string(),
         });
 
-        // pg_authid — `pg_roles`'s twin. Previously it existed ONLY in the dead
-        // legacy registry (`sql/system_views.rs`), so `SELECT * FROM pg_authid`
+        // pg_authid — `pg_roles`'s twin. Previously it existed ONLY in a dead
+        // second registry (since deleted), so `SELECT * FROM pg_authid`
         // was an unknown relation on every live route while a test asserted it
         // was "registered". Registering it here is what makes it reachable.
         self.register_view(SystemViewSchema {
@@ -2703,9 +2705,12 @@ impl SystemViewRegistry {
                     sv_col("prorettype", DataType::Int4),
                     sv_col("proargtypes", DataType::Text),
                     sv_col("prosrc", DataType::Text),
+                    sv_col("prokind", DataType::Text),
+                    sv_col("pronargs", DataType::Int4),
                 ],
             },
-            description: "PG-compat procedures catalogue (empty stub)".to_string(),
+            description: "User functions and procedures: name, schema, language, argument and return types, body"
+                .to_string(),
         });
 
         self.register_view(SystemViewSchema {
@@ -2938,16 +2943,15 @@ impl SystemViewRegistry {
         // sprinter f4f5d450e816: pg_stat_activity — one row per LIVE backend.
         //
         // This registry (`sql::phase3::SystemViewRegistry`) is the one the
-        // planner and the executor scan; the older `sql::system_views` module
-        // also declares a `pg_stat_activity`, but nothing routes SQL to it, so
-        // `SELECT * FROM pg_stat_activity` simply did not resolve. It has to
+        // planner and the executor scan; an older second registry (since
+        // deleted) also declared a `pg_stat_activity`, but nothing routed SQL to
+        // it, so `SELECT * FROM pg_stat_activity` simply did not resolve. It has to
         // exist here for `pg_backend_pid()` to be joinable at all, which is the
         // whole point of the function: `... WHERE pid = pg_backend_pid()` is how
         // a pool, a health check and a test suite prove statement A and
         // statement B ran on the same backend.
         //
-        // Column set and order mirror the `sql::system_views` declaration so the
-        // two cannot disagree about shape. `query` is always NULL and `state` is
+        // Column set and order are PostgreSQL's. `query` is always NULL and `state` is
         // reported per the executor's own row only: stamping the current
         // statement text onto shared state for EVERY statement would be a wire
         // hot-path cost paid by workloads that never read this view.
@@ -2999,23 +3003,23 @@ impl SystemViewRegistry {
             description: "Run-time parameters: one row per setting SHOW and current_setting() know".to_string(),
         });
 
-        // v07.6: heliosdb_features — the Cargo features this binary contains.
-        self.register_view(SystemViewSchema {
-            name: "heliosdb_features".to_string(),
-            schema: Schema {
-                columns: vec![
-                    sv_col("name", DataType::Text),
-                    sv_col("compiled", DataType::Boolean),
-                    sv_col("source", DataType::Text),
-                ],
-            },
-            description: "The Cargo features compiled into this binary, and what each provides".to_string(),
-        });
+        // The canonical `hdb_*` views of the dictionary foundation:
+        // `hdb_dictionary`, and `hdb_features` (v07.6: the Cargo features this
+        // binary contains; `heliosdb_features` is its alias).
+        crate::sql::dict::dictionary::register(self);
     }
 
     /// Register a system view
-    fn register_view(&mut self, view: SystemViewSchema) {
+    pub(crate) fn register_view(&mut self, view: SystemViewSchema) {
         self.views.insert(view.name.clone(), view);
+    }
+
+    /// Every registered view with its description, in no particular order.
+    pub fn described_views(&self) -> Vec<(&str, &str)> {
+        self.views
+            .values()
+            .map(|view| (view.name.as_str(), view.description.as_str()))
+            .collect()
     }
 }
 
@@ -3795,27 +3799,11 @@ fn builtin_type_namespace(name: &str) -> i32 {
     }
 }
 
-const PG_TABLE_OID_BASE: i32 = 1000;
-const PG_INDEX_OID_BASE: i32 = 5000;
-const PG_CONSTRAINT_OID_BASE: i32 = 4000;
-/// Distinct OID base for sequence relations (pg_class relkind='S'). Kept clear
-/// of the table (1000) and index (5000) bases so sequence OIDs never collide.
-const PG_SEQ_OID_BASE: i32 = 6000;
-/// Distinct OID base for VIEW relations (pg_class relkind='v'). Kept clear of
-/// the table (1000), constraint (4000), index (5000) and sequence (6000) bases.
-/// Like its siblings this is a deterministic wire-protocol constant, not a
-/// tunable: clients JOIN `pg_class.oid` to `pg_attribute.attrelid`, so the two
-/// surfaces must derive the value the same way, every process, forever.
-const PG_VIEW_OID_BASE: i32 = 7000;
-/// Distinct OID base for VECTOR (HNSW) index relations (pg_class relkind='i').
-/// Kept clear of the table (1000), constraint (4000), ART-index (5000),
-/// sequence (6000) and view (7000) bases. Vector indexes need their OWN base
-/// rather than continuing the 5000 one because the two index registries are
-/// enumerated independently: sharing a counter would make an HNSW index's OID
-/// move whenever an unrelated ART index was created or dropped, and
-/// `pg_index.indexrelid` would stop resolving to the same `pg_class.oid`
-/// (sprinter cec8ab163448).
-const PG_VECTOR_INDEX_OID_BASE: i32 = 8000;
+// Relation, index, sequence, view and constraint identifiers are derived
+// from names by `sql::dict::oid` (`DictOids`), the same in every producer:
+// clients JOIN `pg_class.oid` to `pg_attribute.attrelid`, `pg_index.indrelid`
+// and `pg_constraint.conrelid`, and an identifier must not move when another
+// object is created or dropped.
 const PG_PUBLIC_NAMESPACE_OID: i32 = 2200;
 
 /// The catalogue (database) name every introspection surface reports. One
@@ -3823,22 +3811,11 @@ const PG_PUBLIC_NAMESPACE_OID: i32 = 2200;
 /// `*_catalog` columns can never drift apart.
 const HELIOS_CATALOG_NAME: &str = "heliosdb";
 
-fn pg_table_oid(table_idx: usize) -> i32 {
-    PG_TABLE_OID_BASE + table_idx as i32
-}
-
-fn pg_table_oid_by_name(tables: &[String], table_name: &str) -> Option<i32> {
-    tables
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case(table_name))
-        .map(pg_table_oid)
-}
-
 /// Spec R5.3 (review F11): how many more builds `pg_indexes` makes looking for two
 /// consecutive ones that agree before it answers with the last.
 const PG_INDEXES_READ_ATTEMPTS: usize = 3;
 
-fn sorted_art_indexes(storage: &StorageEngine) -> Vec<(String, String, ArtIndexType, Vec<String>)> {
+pub(crate) fn sorted_art_indexes(storage: &StorageEngine) -> Vec<(String, String, ArtIndexType, Vec<String>)> {
     let mut indexes = storage.art_indexes().list_indexes();
     // sprinter 6bc4a4040eb7 (B3 fix pass): main's index of a table the session's
     // branch defined or dropped does not serve the branch's rows (a definition's
@@ -3858,7 +3835,7 @@ fn sorted_art_indexes(storage: &StorageEngine) -> Vec<(String, String, ArtIndexT
 /// Sorted by (table, index name) exactly like `sorted_art_indexes`, because
 /// `list_all_metadata` walks a `HashMap` and would otherwise hand pg_class a
 /// different OID to the same index on every call.
-fn sorted_vector_indexes(storage: &StorageEngine) -> Vec<crate::storage::VectorIndexMetadata> {
+pub(crate) fn sorted_vector_indexes(storage: &StorageEngine) -> Vec<crate::storage::VectorIndexMetadata> {
     let mut indexes = storage.vector_indexes().list_all_metadata();
     // sprinter 6bc4a4040eb7 (B3 fix pass): main's vector index of a table the
     // session's branch defined or dropped does not serve the branch's rows.
@@ -3890,30 +3867,6 @@ pub(crate) fn vector_indexdef(metadata: &crate::storage::VectorIndexMetadata) ->
         metadata.column_name,
         vector_index_opclass(metadata)
     )
-}
-
-fn pg_index_oid(index_idx: usize) -> i32 {
-    PG_INDEX_OID_BASE + index_idx as i32
-}
-
-fn pg_index_oid_by_name(indexes: &[(String, String, ArtIndexType, Vec<String>)], index_name: &str) -> i32 {
-    indexes
-        .iter()
-        .position(|(name, _, _, _)| name.eq_ignore_ascii_case(index_name))
-        .map(pg_index_oid)
-        .unwrap_or(0)
-}
-
-fn pg_vector_index_oid(index_idx: usize) -> i32 {
-    PG_VECTOR_INDEX_OID_BASE + index_idx as i32
-}
-
-fn pg_sequence_oid(seq_idx: usize) -> i32 {
-    PG_SEQ_OID_BASE + seq_idx as i32
-}
-
-fn pg_view_oid(view_idx: usize) -> i32 {
-    PG_VIEW_OID_BASE + view_idx as i32
 }
 
 /// Every schema name the catalogue surfaces: the three namespaces PostgreSQL
@@ -3950,7 +3903,7 @@ fn all_schema_names(storage: &StorageEngine) -> Result<std::collections::BTreeSe
 /// key split (defensive) and then `public`. A pre-namespacing blob deserialises
 /// with `creator_schema = None` via `LegacyViewMetadata` and therefore reports
 /// `public`, which is exactly the schema it was created under.
-fn sorted_views(storage: &StorageEngine) -> Result<Vec<(String, String, crate::storage::ViewMetadata)>> {
+pub(crate) fn sorted_views(storage: &StorageEngine) -> Result<Vec<(String, String, crate::storage::ViewMetadata)>> {
     let view_catalog = storage.view_catalog();
     let mut names = view_catalog.list_views()?;
     names.sort();
@@ -4031,8 +3984,9 @@ fn pg_fk_action_code(action: crate::sql::ReferentialAction) -> &'static str {
 #[allow(clippy::too_many_arguments)]
 fn push_pg_constraint_row(
     rows: &mut Vec<Tuple>,
-    next_oid: &mut i32,
+    oids: &mut DictOids,
     seen: &mut HashSet<String>,
+    table: &str,
     name: String,
     contype: &str,
     conrelid: i32,
@@ -4051,8 +4005,9 @@ fn push_pg_constraint_row(
         return;
     }
 
+    let oid = oids.claim_constraint(table, &name);
     rows.push(Tuple::new(vec![
-        Value::Int4(*next_oid),
+        Value::Int4(oid),
         Value::String(name),
         Value::Int4(PG_PUBLIC_NAMESPACE_OID),
         Value::String(contype.to_string()),
@@ -4078,7 +4033,6 @@ fn push_pg_constraint_row(
         Value::Boolean(deferred),
         Value::Boolean(validated),
     ]));
-    *next_oid += 1;
 }
 
 impl SystemViewRegistry {
@@ -4137,7 +4091,8 @@ impl SystemViewRegistry {
     ///   query text is being withheld when there is none to withhold.
     /// * `datid` / `usesysid` are constants: this build reports no database or
     ///   role OIDs.
-    fn execute_pg_stat_activity(storage: &StorageEngine) -> Vec<Tuple> {
+    fn execute_pg_stat_activity(ctx: &DictContext<'_>) -> Vec<Tuple> {
+        let storage = ctx.storage();
         // The backend performing this scan. `session_scoped_state_tls` is the
         // per-statement handle the engine's `_for_session` entry points AND the
         // embedded funnels install (`SessionScopedStateGuard::install_if_absent`),
@@ -4225,20 +4180,25 @@ impl SystemViewRegistry {
     /// Execute a system view query
     ///
     /// Queries storage metadata and returns results based on the view type
-    pub fn execute(&self, view_name: &str, storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    ///
+    /// `ctx` carries the storage engine and whatever else the database gave
+    /// its producers: the routine and trigger registries, the tenant manager,
+    /// the session running the statement.
+    pub fn execute(&self, view_name: &str, ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
         if !self.is_system_view(view_name) {
             return Err(Error::query_execution(format!("Unknown system view: {}", view_name)));
         }
+        let storage = ctx.storage();
 
         match view_name {
-            "pg_database_branches" => Self::execute_pg_database_branches(storage),
+            "pg_database_branches" => Self::execute_pg_database_branches(ctx),
             // sprinter f4f5d450e816: not catalog state — live connections are
             // process state. It takes `storage` all the same (sprinter
             // 32ed4b9e0002): the engine serving this query is what says WHICH
             // open database's backends the scan may see.
-            "pg_stat_activity" => Ok(Self::execute_pg_stat_activity(storage)),
-            "pg_mv_staleness" => Self::execute_pg_mv_staleness(storage),
-            "pg_vector_index_stats" => Self::execute_pg_vector_index_stats(storage),
+            "pg_stat_activity" => Ok(Self::execute_pg_stat_activity(ctx)),
+            "pg_mv_staleness" => Self::execute_pg_mv_staleness(ctx),
+            "pg_vector_index_stats" => Self::execute_pg_vector_index_stats(ctx),
             // v10.2: this view never compared anything; it could only error,
             // with or without arguments, and the message suggested a call
             // that also failed. It now says plainly that nothing is compared.
@@ -4247,11 +4207,11 @@ impl SystemViewRegistry {
                  There is no SQL branch diff in this release; MERGE BRANCH moves the branch's own changes \
                  without conflict detection",
             )),
-            "pg_branch_stats" => Self::execute_pg_branch_stats(storage),
-            "pg_class" => Self::execute_pg_class(storage),
-            "pg_attribute" => Self::execute_pg_attribute(storage),
-            "pg_type" => Self::execute_pg_type(storage),
-            "pg_namespace" => Self::execute_pg_namespace(storage),
+            "pg_branch_stats" => Self::execute_pg_branch_stats(ctx),
+            "pg_class" => Self::execute_pg_class(ctx),
+            "pg_attribute" => Self::execute_pg_attribute(ctx),
+            "pg_type" => Self::execute_pg_type(ctx),
+            "pg_namespace" => Self::execute_pg_namespace(ctx),
             // HC4: role/privilege views are built by `sql::acl_views`, the
             // single row-builder shared with the PG-wire surface. They report
             // the persisted role/ACL catalog, which `crate::privileges`
@@ -4271,107 +4231,101 @@ impl SystemViewRegistry {
             | "information_schema.applicable_roles"
             | "information_schema.enabled_roles"
             | "information_schema.administrable_role_authorizations" => Ok(vec![]),
-            "information_schema.tables" => Self::execute_information_schema_tables(storage),
-            "information_schema.schemata" => Self::execute_information_schema_schemata(storage),
+            "information_schema.tables" => Self::execute_information_schema_tables(ctx),
+            "information_schema.schemata" => Self::execute_information_schema_schemata(ctx),
             "information_schema.catalog_name" => Self::execute_information_schema_catalog_name(),
-            "information_schema.views" => Self::execute_information_schema_views(storage),
-            "information_schema.check_constraints" => Self::execute_information_schema_check_constraints(storage),
-            "pg_views" => Self::execute_pg_views(storage),
-            "pg_indexes" => Self::execute_pg_indexes(storage),
-            "information_schema.sequences" => Self::execute_information_schema_sequences(storage),
-            "information_schema.table_constraints" => Self::execute_information_schema_table_constraints(storage),
-            "information_schema.key_column_usage" => Self::execute_information_schema_key_column_usage(storage),
+            "information_schema.views" => Self::execute_information_schema_views(ctx),
+            "information_schema.check_constraints" => Self::execute_information_schema_check_constraints(ctx),
+            "pg_views" => Self::execute_pg_views(ctx),
+            "pg_indexes" => Self::execute_pg_indexes(ctx),
+            "information_schema.sequences" => Self::execute_information_schema_sequences(ctx),
+            "information_schema.table_constraints" => Self::execute_information_schema_table_constraints(ctx),
+            "information_schema.key_column_usage" => Self::execute_information_schema_key_column_usage(ctx),
             "information_schema.constraint_column_usage" => {
-                Self::execute_information_schema_constraint_column_usage(storage)
+                Self::execute_information_schema_constraint_column_usage(ctx)
             }
             "information_schema.referential_constraints" => {
-                Self::execute_information_schema_referential_constraints(storage)
+                Self::execute_information_schema_referential_constraints(ctx)
             }
-            "pg_database" => Self::execute_pg_database(storage),
+            "pg_database" => Self::execute_pg_database(ctx),
             // Empty-stub catalogue tables (v3.31.0 slice 5). Schema
             // already registered; rows are always empty because Nano
             // doesn't model these concepts.
-            "pg_sequences" => Self::execute_pg_sequences(storage),
-            "pg_attrdef" => Self::execute_pg_attrdef(storage),
-            "pg_matviews" => Self::execute_pg_matviews(storage),
-            // Still empty BY CONSTRUCTION: every one of these needs state that
-            // `execute(&StorageEngine)` cannot reach — FunctionRegistry and
-            // TenantManager hang off `EmbeddedDatabase`, not `StorageEngine`.
-            // Populating them requires widening this signature (named follow-up),
-            // NOT another wire-side fixed-shape copy.
-            "pg_description" => comment_views::execute_pg_description(storage),
-            "pg_proc" | "pg_inherits" | "pg_publication" | "pg_statistic_ext" => Ok(vec![]),
+            "pg_sequences" => Self::execute_pg_sequences(ctx),
+            "pg_attrdef" => Self::execute_pg_attrdef(ctx),
+            "pg_matviews" => Self::execute_pg_matviews(ctx),
+            // Still empty: comments on objects are not stored, there is no
+            // inheritance, publication or extended statistics, and the policy
+            // views are not yet read from the tenant manager the context now
+            // carries.
+            "pg_description" => comment_views::execute_pg_description(ctx.storage()),
+            "pg_inherits" | "pg_publication" | "pg_statistic_ext" => Ok(vec![]),
             // 5.0: policies are stored with the database (`crate::rls`).
-            "pg_policies" => crate::rls::catalog::pg_policies_rows(storage),
+            "pg_policies" => crate::rls::catalog::pg_policies_rows(ctx.storage()),
             "pg_policy" => {
-                let tables = storage.catalog().list_tables()?;
-                crate::rls::catalog::pg_policy_rows(storage, &|table| pg_table_oid_by_name(&tables, table))
+                let oids = DictOids::load(ctx.storage(), OidScope::Tables)?;
+                crate::rls::catalog::pg_policy_rows(ctx.storage(), &|table| oids.table(table))
             }
+            // User functions and procedures, from the routine registry the
+            // context carries.
+            "pg_proc" => crate::sql::dict::routines::pg_proc_rows(ctx),
             // Empty for the reasons given at registration (HDB-011): no range
             // subtypes are registered, and enum types cannot be enumerated
             // from the catalog. A driver's `LEFT OUTER JOIN pg_range` / enum
             // introspection needs the RELATION to exist, not rows in it.
             "pg_range" | "pg_enum" => Ok(vec![]),
-            "sqlite_master" => Self::execute_sqlite_master(storage),
-            "pg_index" => Self::execute_pg_index(storage),
-            "pg_constraint" => Self::execute_pg_constraint(storage),
-            "information_schema.columns" => Self::execute_information_schema_columns(storage, None),
+            "sqlite_master" => Self::execute_sqlite_master(ctx),
+            "pg_index" => Self::execute_pg_index(ctx),
+            "pg_constraint" => Self::execute_pg_constraint(ctx),
+            "information_schema.columns" => Self::execute_information_schema_columns(ctx, None),
             // Compression monitoring views
-            "heliosdb_compression_stats" => Self::execute_heliosdb_compression_stats(storage),
-            "heliosdb_pattern_stats" => Self::execute_heliosdb_pattern_stats(storage),
-            "heliosdb_compression_events" => Self::execute_heliosdb_compression_events(storage),
-            "heliosdb_config" => Self::execute_heliosdb_config(storage),
+            "heliosdb_compression_stats" => Self::execute_heliosdb_compression_stats(ctx),
+            "heliosdb_pattern_stats" => Self::execute_heliosdb_pattern_stats(ctx),
+            "heliosdb_compression_events" => Self::execute_heliosdb_compression_events(ctx),
+            "heliosdb_config" => Self::execute_heliosdb_config(ctx),
             // HA Replication monitoring views
             "pg_replication_status" => Self::execute_pg_replication_status(),
             "pg_replication_standbys" => Self::execute_pg_replication_standbys(),
             "pg_replication_primary" => Self::execute_pg_replication_primary(),
             "pg_replication_metrics" => Self::execute_pg_replication_metrics(),
             // Spec P1.3: this node's replication posture and control data.
-            "heliosdb_standby_status" => Ok(vec![Self::execute_heliosdb_standby_status(storage)]),
-            "pg_control_checkpoint" => Ok(vec![Self::execute_pg_control_checkpoint(storage)]),
+            "heliosdb_standby_status" => Ok(vec![Self::execute_heliosdb_standby_status(ctx)]),
+            "pg_control_checkpoint" => Ok(vec![Self::execute_pg_control_checkpoint(ctx)]),
             // Spec P3.1: this node's archived WAL.
             "heliosdb_archived_wal" => Ok(Self::execute_heliosdb_archived_wal()),
             "heliosdb_archive_gaps" => Ok(Self::execute_heliosdb_archive_gaps()),
             "heliosdb_recovery_window" => Ok(vec![Self::execute_heliosdb_recovery_window()]),
             // ART index monitoring
-            "heliosdb_art_indexes" => Self::execute_heliosdb_art_indexes(storage),
+            "heliosdb_art_indexes" => Self::execute_heliosdb_art_indexes(ctx),
             // SIMD capabilities
             "heliosdb_simd_capabilities" => Self::execute_heliosdb_simd_capabilities(),
             // Row cache stats
-            "heliosdb_row_cache_stats" => Self::execute_heliosdb_row_cache_stats(storage),
+            "heliosdb_row_cache_stats" => Self::execute_heliosdb_row_cache_stats(ctx),
             // Read-hot-path lock-contention census (W3.1)
             "heliosdb_lock_census" => Self::execute_heliosdb_lock_census(),
             // Advisory locks currently held (spec 03), scoped to the open
             // database serving this query (sprinter 564e9ac1d762).
-            "pg_advisory_locks" => Self::execute_pg_advisory_locks(storage),
+            "pg_advisory_locks" => Self::execute_pg_advisory_locks(ctx),
             // Per-statement-class write-volume census (W3.2)
             "heliosdb_write_volume" => Self::execute_heliosdb_write_volume(),
             // COPY fast-path phase-timing census (W3.4)
             "heliosdb_copy_phase_stats" => Self::execute_heliosdb_copy_phase_stats(),
             // Code-graph track grammar inventory.
             "hdb_code_languages" => Self::execute_hdb_code_languages(),
+            // The dictionary's own listing, and the compiled features.
+            "hdb_dictionary" => Ok(crate::sql::dict::dictionary::dictionary_rows(self)),
+            "hdb_features" => Ok(crate::sql::dict::dictionary::features_rows()),
             // v07.2: the one parameter registry.
-            "heliosdb_features" => Ok(crate::sql::features::features()
-                .into_iter()
-                .map(|f| {
-                    Tuple::new(vec![
-                        Value::String(f.name.to_string()),
-                        Value::Boolean(f.compiled),
-                        Value::String(f.source.to_string()),
-                    ])
-                })
-                .collect()),
             "pg_settings" => Ok(crate::sql::params::pg_settings_rows()
                 .into_iter()
                 .map(Tuple::new)
                 .collect()),
-            // pg_tables — delegate to the legacy SystemViewRegistry
-            // which has the schema-namespacing split we want.
-            "pg_tables" => Self::execute_pg_tables_compat(storage),
-            _ => {
-                // Other system views not yet implemented
-                Ok(vec![])
-            }
+            "pg_tables" => crate::sql::dict::tables::pg_tables_rows(ctx),
+            // A registered view without a producer is a defect, never an empty
+            // answer: a view that is empty on purpose has its own arm above.
+            _ => Err(Error::internal(format!(
+                "system view '{view_name}' is registered but has no producer"
+            ))),
         }
     }
 
@@ -4381,18 +4335,10 @@ impl SystemViewRegistry {
     /// the system view.
     pub(crate) fn execute_information_schema_columns_for_table(
         &self,
-        storage: &StorageEngine,
+        ctx: &DictContext<'_>,
         table_name: &str,
     ) -> Result<Vec<Tuple>> {
-        Self::execute_information_schema_columns(storage, Some(table_name))
-    }
-
-    /// Bridge to the legacy SystemViewRegistry's pg_tables
-    /// implementation so SELECT * FROM pg_tables works over SQL
-    /// (the planner only consults the phase-3 registry).
-    fn execute_pg_tables_compat(storage: &StorageEngine) -> Result<Vec<Tuple>> {
-        let legacy = crate::sql::SystemViewRegistry::new();
-        legacy.execute("pg_tables", storage)
+        Self::execute_information_schema_columns(ctx, Some(table_name))
     }
 
     /// Materialise `hdb_code_languages`: one row per static
@@ -4430,7 +4376,8 @@ impl SystemViewRegistry {
     /// Execute pg_database_branches() system view
     ///
     /// Returns information about all database branches
-    fn execute_pg_database_branches(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_database_branches(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let branches = storage.list_branches_for_catalog()?;
         let mut results = Vec::new();
 
@@ -4469,7 +4416,8 @@ impl SystemViewRegistry {
     /// Execute pg_mv_staleness() system view
     ///
     /// Returns staleness information for all materialized views
-    fn execute_pg_mv_staleness(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_mv_staleness(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let mv_catalog = storage.mv_catalog();
         let view_names = mv_catalog.list_views()?;
         let mut results = Vec::new();
@@ -4528,7 +4476,8 @@ impl SystemViewRegistry {
     /// Execute pg_vector_index_stats() system view
     ///
     /// Returns statistics for all vector indexes
-    fn execute_pg_vector_index_stats(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_vector_index_stats(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let vector_indexes = storage.vector_indexes();
         let all_metadata = vector_indexes.list_all_metadata();
         let mut results = Vec::new();
@@ -4560,7 +4509,8 @@ impl SystemViewRegistry {
     /// Execute pg_branch_stats() system view
     ///
     /// Returns detailed statistics for all database branches
-    fn execute_pg_branch_stats(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_branch_stats(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let branches = storage.list_branches_for_catalog()?;
         let mut results = Vec::new();
 
@@ -4590,20 +4540,38 @@ impl SystemViewRegistry {
     /// Execute pg_class() system view
     ///
     /// Returns information about all tables, indexes, sequences, and views
-    fn execute_pg_class(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_class(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
+        let oids = DictOids::load(storage, OidScope::Relations)?;
         let switches = crate::rls::catalog::table_switches(storage)?;
         let mut results = Vec::new();
 
-        for (idx, table_name) in tables.iter().enumerate() {
-            let oid = pg_table_oid(idx);
+        for table_name in &tables {
+            let Some(oid) = oids.table(table_name) else {
+                continue;
+            };
             // Schema namespacing: the storage key is `schema.table` for a
             // non-`public` table; `relname` is the BARE table (PostgreSQL keeps
             // the schema in `relnamespace`, not `relname`), so two coexisting
             // `a.t` / `b.t` both surface as `relname = 't'`.
-            let (relschema, relname) = crate::sql::Planner::split_schema_key(table_name);
             let security = switches.get(table_name).copied().unwrap_or_default();
+            //
+            // The table that stores a materialized view's rows is that view's
+            // row here: relkind `m`, under the view's name and schema, with
+            // the identifier `pg_attribute` gives its columns.
+            let (relschema, relname, relkind) =
+                match (is_internal_relation(table_name), materialized_view_of(table_name)) {
+                    (Some(InternalKind::MaterializedViewData), Some(view)) => {
+                        let (schema, name) = crate::sql::Planner::split_schema_key(view);
+                        (schema, name, "m")
+                    }
+                    _ => {
+                        let (schema, name) = crate::sql::Planner::split_schema_key(table_name);
+                        (schema, name, "r")
+                    }
+                };
             let tuple = Tuple::new(vec![
                 Value::Int4(oid),       // oid
                 Value::String(relname), // relname
@@ -4611,18 +4579,20 @@ impl SystemViewRegistry {
                 // to 2200; a `s.t` key maps to s's oid), via the shared map that
                 // also fills pg_namespace.oid so JOINs line up.
                 Value::Int4(crate::sql::Planner::schema_name_to_oid(&relschema)),
-                Value::Int4(oid + 1000),          // reltype
-                Value::String("r".to_string()),   // relkind (r = relation/table)
-                Value::Int4(oid),                 // relfilenode
-                Value::Boolean(security.enabled), // relrowsecurity
-                Value::Null,                      // relpartbound (Stage-0 flatten keeps no typed bound)
-                Value::Boolean(security.forced),  // relforcerowsecurity
+                Value::Int4(oid + 1000),            // reltype
+                Value::String(relkind.to_string()), // relkind (r = table, m = materialized view)
+                Value::Int4(oid),                   // relfilenode
+                Value::Boolean(security.enabled),   // relrowsecurity
+                Value::Null,                        // relpartbound (Stage-0 flatten keeps no typed bound)
+                Value::Boolean(security.forced),    // relforcerowsecurity
             ]);
             results.push(tuple);
         }
 
-        for (idx, (index_name, _table_name, _index_type, _columns)) in sorted_art_indexes(storage).iter().enumerate() {
-            let oid = pg_index_oid(idx);
+        for (index_name, table_name, _index_type, _columns) in &sorted_art_indexes(storage) {
+            let Some(oid) = oids.index(table_name, index_name) else {
+                continue;
+            };
             results.push(Tuple::new(vec![
                 Value::Int4(oid),
                 Value::String(index_name.clone()),
@@ -4641,11 +4611,13 @@ impl SystemViewRegistry {
         // changes nothing about that — but they are held in a SEPARATE registry
         // (`storage.vector_indexes()`), so the ART loop above walked straight
         // past them and `\d`, `\di` and every ORM that enumerates relations
-        // through pg_class reported that the index did not exist. Their OIDs
-        // come from the dedicated 8000 base so they can never collide with an
-        // ART index's.
-        for (idx, metadata) in sorted_vector_indexes(storage).iter().enumerate() {
-            let oid = pg_vector_index_oid(idx);
+        // through pg_class reported that the index did not exist. Their
+        // identifiers are derived from table and index name, in a class of
+        // their own, so they can never collide with an ART index's.
+        for metadata in &sorted_vector_indexes(storage) {
+            let Some(oid) = oids.vector_index(&metadata.table_name, &metadata.name) else {
+                continue;
+            };
             let (index_schema, _) = crate::sql::Planner::split_schema_key(&metadata.table_name);
             results.push(Tuple::new(vec![
                 Value::Int4(oid),
@@ -4662,16 +4634,16 @@ impl SystemViewRegistry {
 
         // Sequences (relkind='S'): real CREATE SEQUENCE defs first, then
         // SERIAL/IDENTITY synthetic owned-sequence names, deduped by name so
-        // pg_class never reports a sequence twice. A monotonic `seq_idx` keeps
-        // OIDs stable for a given catalog ordering.
-        let mut seq_idx = 0usize;
+        // pg_class never reports a sequence twice. A sequence's identifier
+        // comes from its name.
         let mut seen_seq: HashSet<String> = HashSet::new();
         for def in catalog.list_sequences()? {
             if !seen_seq.insert(def.name.to_lowercase()) {
                 continue;
             }
-            let oid = pg_sequence_oid(seq_idx);
-            seq_idx += 1;
+            let Some(oid) = oids.sequence(&def.name) else {
+                continue;
+            };
             results.push(Tuple::new(vec![
                 Value::Int4(oid),                     // oid
                 Value::String(def.name.clone()),      // relname
@@ -4690,8 +4662,9 @@ impl SystemViewRegistry {
                 if !seen_seq.insert(seq_name.to_lowercase()) {
                     continue;
                 }
-                let oid = pg_sequence_oid(seq_idx);
-                seq_idx += 1;
+                let Some(oid) = oids.sequence(&seq_name) else {
+                    continue;
+                };
                 results.push(Tuple::new(vec![
                     Value::Int4(oid),
                     Value::String(seq_name),
@@ -4711,8 +4684,10 @@ impl SystemViewRegistry {
         // drizzle — cannot see a single view. `sorted_views` fixes the
         // enumeration order so the OIDs here match the `attrelid`s
         // `execute_pg_attribute` emits for the same views.
-        for (idx, (view_schema, view_name, _metadata)) in sorted_views(storage)?.into_iter().enumerate() {
-            let oid = pg_view_oid(idx);
+        for (view_schema, view_name, _metadata) in sorted_views(storage)? {
+            let Some(oid) = oids.view(&view_schema, &view_name) else {
+                continue;
+            };
             let nsp_oid = crate::sql::Planner::schema_name_to_oid(&view_schema);
             results.push(Tuple::new(vec![
                 Value::Int4(oid),               // oid
@@ -4733,24 +4708,33 @@ impl SystemViewRegistry {
     /// Execute sqlite_master view — SQLite-shaped catalog rows for each
     /// user table / materialised view. The `sql` column is best-effort:
     /// most sqlite3 callers only filter on `type` and `name`.
-    fn execute_sqlite_master(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_sqlite_master(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
         let mut results = Vec::new();
         for table_name in tables {
-            // Skip internal helios_* bookkeeping tables — sqlite3 apps don't expect them.
-            if table_name.starts_with("helios_") || table_name.starts_with("_hdb_") {
-                continue;
-            }
-            let (kind, sql_decl) = if let Some(rest) = table_name.strip_prefix("mv_") {
-                ("view", format!("CREATE MATERIALIZED VIEW {rest} AS ..."))
-            } else {
-                ("table", format!("CREATE TABLE {table_name} (...)"))
+            // sqlite3 applications expect their own tables: no engine table, no
+            // bookkeeping. The table that stores a materialized view's rows is
+            // listed as that view, under the view's name. A user table called
+            // `mv_<x>` is a table.
+            let internal = is_internal_relation(&table_name);
+            let (kind, name, sql_decl) = match internal {
+                Some(InternalKind::MaterializedViewData) => {
+                    let view = materialized_view_of(&table_name).unwrap_or(&table_name).to_string();
+                    let sql_decl = format!("CREATE MATERIALIZED VIEW {view} AS ...");
+                    ("view", view, sql_decl)
+                }
+                Some(kind) if kind.is_engine_table() || kind.is_hidden_storage() => continue,
+                _ => {
+                    let sql_decl = format!("CREATE TABLE {table_name} (...)");
+                    ("table", table_name, sql_decl)
+                }
             };
             results.push(Tuple::new(vec![
                 Value::String(kind.to_string()),
-                Value::String(table_name.clone()),
-                Value::String(table_name),
+                Value::String(name.clone()),
+                Value::String(name),
                 Value::Int4(0),
                 Value::String(sql_decl),
             ]));
@@ -4761,14 +4745,17 @@ impl SystemViewRegistry {
     /// Execute pg_attribute() system view
     ///
     /// Returns information about all table columns and their attributes
-    fn execute_pg_attribute(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_attribute(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
+        let oids = DictOids::load(storage, OidScope::Views)?;
         let mut results = Vec::new();
-        let oid_counter = 1000i32;
 
-        for (table_idx, table_name) in tables.iter().enumerate() {
-            let table_oid = oid_counter + (table_idx as i32);
+        for table_name in &tables {
+            let Some(table_oid) = oids.table(table_name) else {
+                continue;
+            };
             // KanttBan #23 phase 2.4: cache the IDENTITY column list
             // for this table so we can set attidentity = 'd' on the
             // right rows. Empty / missing record → no identity cols
@@ -4814,13 +4801,15 @@ impl SystemViewRegistry {
             }
         }
 
-        // Columns of regular views. `attrelid` uses the SAME `pg_view_oid(idx)`
-        // over the SAME `sorted_views` order that `execute_pg_class` uses, so
+        // Columns of regular views. `attrelid` is the identifier `execute_pg_class`
+        // gives the same view (both derive it from the view's schema and name), so
         // `pg_class ⨝ pg_attribute ON oid = attrelid` resolves. Without these
         // rows the relkind='v' entries above would describe a column-less
         // relation and psql `\d v` / SQLAlchemy column reflection would break.
-        for (idx, (_view_schema, _view_name, metadata)) in sorted_views(storage)?.into_iter().enumerate() {
-            let view_oid = pg_view_oid(idx);
+        for (view_schema, view_name, metadata) in sorted_views(storage)? {
+            let Some(view_oid) = oids.view(&view_schema, &view_name) else {
+                continue;
+            };
             for (col_idx, column) in metadata.schema.columns.iter().enumerate() {
                 let type_oid = Self::get_type_oid(&column.data_type);
                 let ndims: i32 = match &column.data_type {
@@ -4855,7 +4844,7 @@ impl SystemViewRegistry {
     /// the `_<name>` array row for every entry that declares an array OID. The
     /// value order below MUST match the column order registered in
     /// `register_phase3_views`.
-    fn execute_pg_type(_storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_type(_ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
         let mut results = Vec::with_capacity(BUILTIN_TYPES.len() * 2);
         for t in BUILTIN_TYPES {
             let (typinput, typoutput) = builtin_type_io(t.name);
@@ -4928,7 +4917,8 @@ impl SystemViewRegistry {
     /// sequence per identity column with name `<table>_<col>_seq`.
     /// drizzle-kit's sequence-diff path treats these as existing
     /// objects → no spurious "missing sequence" diffs.
-    fn execute_pg_sequences(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_sequences(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let mut rows = Vec::new();
         // Track the names we've already emitted so a real CREATE SEQUENCE and a
@@ -5010,7 +5000,8 @@ impl SystemViewRegistry {
     /// SERIAL/IDENTITY-owned sequences here, so this lists REAL CREATE SEQUENCE
     /// definitions only. Numeric metadata + the value columns are decimal
     /// STRINGS per the standard.
-    fn execute_information_schema_sequences(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_sequences(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let mut rows = Vec::new();
         for def in catalog.list_sequences()? {
@@ -5043,12 +5034,15 @@ impl SystemViewRegistry {
     /// pg_get_expr(ad.adbin, ad.adrelid) = 'nextval(''<seq>''::regclass)')
     /// resolves to TRUE for those columns. The literal `adsrc` string
     /// matches the format drizzle's CASE arm looks for.
-    fn execute_pg_attrdef(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_attrdef(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let mut rows = Vec::new();
-        let mut oid_counter: i32 = 7000;
-        for (table_idx, table_name) in catalog.list_tables()?.iter().enumerate() {
-            let adrelid = 1000_i32 + table_idx as i32;
+        let mut oids = DictOids::load(storage, OidScope::Tables)?;
+        for table_name in &catalog.list_tables()? {
+            let Some(adrelid) = oids.table(table_name) else {
+                continue;
+            };
             if let Ok(schema) = catalog.get_table_schema(table_name) {
                 let identity_cols = catalog.list_identity_columns(table_name)?;
                 for (col_idx, col) in schema.columns.iter().enumerate() {
@@ -5066,14 +5060,14 @@ impl SystemViewRegistry {
                     } else {
                         continue;
                     };
+                    let default_oid = oids.claim(OidClass::ColumnDefault, &format!("{table_name}\u{0}{}", col.name));
                     rows.push(Tuple::new(vec![
-                        Value::Int4(oid_counter),          // oid
+                        Value::Int4(default_oid),          // oid
                         Value::Int4(adrelid),              // adrelid
                         Value::Int2((col_idx + 1) as i16), // adnum (1-indexed)
                         Value::String(adsrc.clone()),      // adbin (node-tree text; same as adsrc for our purposes)
                         Value::String(adsrc),              // adsrc
                     ]));
-                    oid_counter += 1;
                 }
             }
         }
@@ -5089,7 +5083,8 @@ impl SystemViewRegistry {
     /// PK + UNIQUE per table. Mirrors the legacy
     /// `query_information_schema_table_constraints` in
     /// protocol/postgres/catalog.rs.
-    fn execute_information_schema_table_constraints(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_table_constraints(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let mut rows = Vec::new();
         for name in catalog.list_tables()? {
@@ -5172,7 +5167,8 @@ impl SystemViewRegistry {
     /// constraint (same as KCU). For FK constraints, lists the
     /// REFERENCED (target) columns on the parent table. drizzle reads
     /// this to map FK definitions to their target table+column.
-    fn execute_information_schema_constraint_column_usage(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_constraint_column_usage(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let mut rows = Vec::new();
         for name in catalog.list_tables()? {
@@ -5223,7 +5219,8 @@ impl SystemViewRegistry {
     }
 
     /// KanttBan #23 phase 2.8: information_schema.key_column_usage.
-    fn execute_information_schema_key_column_usage(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_key_column_usage(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let mut rows = Vec::new();
         for name in catalog.list_tables()? {
@@ -5291,7 +5288,8 @@ impl SystemViewRegistry {
 
     /// KanttBan #23 phase 2.8: information_schema.referential_constraints
     /// — FK ON UPDATE / ON DELETE rules per constraint.
-    fn execute_information_schema_referential_constraints(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_referential_constraints(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let mut rows = Vec::new();
         for table in catalog.list_tables()? {
@@ -5321,10 +5319,16 @@ impl SystemViewRegistry {
     /// `protocol/postgres/catalog.rs::query_information_schema_tables`
     /// (sans the substring LIKE filter — the planner handles WHERE
     /// LIKE natively now).
-    fn execute_information_schema_tables(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_tables(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let table_names = storage.catalog().list_tables()?;
         let mut rows = Vec::with_capacity(table_names.len());
         for name in &table_names {
+            // The table that stores a materialized view's rows is not a base
+            // table of the user's: PostgreSQL lists no materialized view here.
+            if is_internal_relation(name) == Some(InternalKind::MaterializedViewData) {
+                continue;
+            }
             // Schema namespacing: `table_schema` is the real schema and
             // `table_name` the bare table (split the `schema.table` key).
             let (table_schema, table_name) = crate::sql::Planner::split_schema_key(name);
@@ -5354,7 +5358,8 @@ impl SystemViewRegistry {
     /// three hardcoded rows the wire router served (which never showed a
     /// `CREATE SCHEMA` schema) and, before this, did not exist at all on the
     /// embedded / REPL / Python route.
-    fn execute_information_schema_schemata(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_schemata(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let mut rows = Vec::new();
         for schema_name in all_schema_names(storage)? {
             rows.push(Tuple::new(vec![
@@ -5380,7 +5385,8 @@ impl SystemViewRegistry {
     /// HC3: `pg_views` — REAL rows from the persisted `ViewCatalog`. The
     /// deleted wire stub returned zero rows behind a comment claiming Nano does
     /// not persist view definitions; it always has (src/storage/view_catalog.rs).
-    fn execute_pg_views(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_views(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let mut rows = Vec::new();
         for (view_schema, view_name, metadata) in sorted_views(storage)? {
             rows.push(Tuple::new(vec![
@@ -5396,7 +5402,8 @@ impl SystemViewRegistry {
     /// HC3: `information_schema.views` — the SQL-standard rendering of the same
     /// `ViewCatalog` rows `pg_views` serves. Nano's views are read-only, so the
     /// updatability columns are honestly 'NO' rather than optimistically 'YES'.
-    fn execute_information_schema_views(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_views(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let mut rows = Vec::new();
         for (view_schema, view_name, metadata) in sorted_views(storage)? {
             rows.push(Tuple::new(vec![
@@ -5426,7 +5433,8 @@ impl SystemViewRegistry {
     /// `default_expr_json_to_sql` renderer `column_default` / `pg_attrdef` use.
     /// A blob that will not deserialise falls back to the raw stored string
     /// rather than being dropped — a visible oddity beats a missing constraint.
-    fn execute_information_schema_check_constraints(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_check_constraints(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let mut rows = Vec::new();
         for table_key in catalog.list_tables()? {
@@ -5456,7 +5464,8 @@ impl SystemViewRegistry {
     /// HC3: `pg_matviews` — REAL materialised-view rows, replacing the
     /// `Ok(vec![])` arm. Sourced from `storage.mv_catalog()`, the same catalogue
     /// `REFRESH MATERIALIZED VIEW` writes.
-    fn execute_pg_matviews(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_matviews(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let mv_catalog = storage.mv_catalog();
         let mut names = mv_catalog.list_views()?;
         names.sort();
@@ -5497,10 +5506,10 @@ impl SystemViewRegistry {
     /// and only for tables in the same listing; and the view is built again until
     /// two builds agree, so a statement that commits between its reads is not
     /// half seen ([`PG_INDEXES_READ_ATTEMPTS`]).
-    fn execute_pg_indexes(storage: &StorageEngine) -> Result<Vec<Tuple>> {
-        let mut last = Self::build_pg_indexes(storage)?;
+    fn execute_pg_indexes(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let mut last = Self::build_pg_indexes(ctx)?;
         for _ in 0..PG_INDEXES_READ_ATTEMPTS {
-            let again = Self::build_pg_indexes(storage)?;
+            let again = Self::build_pg_indexes(ctx)?;
             if again == last {
                 return Ok(again);
             }
@@ -5510,7 +5519,8 @@ impl SystemViewRegistry {
     }
 
     /// One read of [`Self::execute_pg_indexes`].
-    fn build_pg_indexes(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn build_pg_indexes(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let mut rows = Vec::new();
         let tables = catalog.list_tables()?;
@@ -5663,7 +5673,8 @@ impl SystemViewRegistry {
     /// a follow-up that widens the executor context. `\l` already
     /// renders only `heliosdb` (via try_psql_metacommand's own
     /// matcher), so there's no current-behaviour regression.
-    fn execute_pg_database(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_database(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let row = |oid: i32, name: String| {
             Tuple::new(vec![
                 Value::Int4(oid),                // oid
@@ -5690,7 +5701,8 @@ impl SystemViewRegistry {
         Ok(rows)
     }
 
-    fn execute_pg_namespace(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_namespace(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         // Schema enumeration lives in ONE place (`all_schema_names`); this view
         // and `information_schema.schemata` are two renderings of it.
         let mut results = Vec::new();
@@ -5710,13 +5722,15 @@ impl SystemViewRegistry {
     /// Execute pg_index() system view
     ///
     /// Returns information about all indexes
-    fn execute_pg_index(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_index(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
-        let tables = catalog.list_tables()?;
+        let oids = DictOids::load(storage, OidScope::Indexes)?;
         let mut results = Vec::new();
 
-        for (idx, (_index_name, table_name, index_type, columns)) in sorted_art_indexes(storage).iter().enumerate() {
-            let Some(table_oid) = pg_table_oid_by_name(&tables, table_name) else {
+        for (index_name, table_name, index_type, columns) in &sorted_art_indexes(storage) {
+            let (Some(table_oid), Some(index_oid)) = (oids.table(table_name), oids.index(table_name, index_name))
+            else {
                 continue;
             };
             let schema = match catalog.get_table_schema(table_name) {
@@ -5726,7 +5740,7 @@ impl SystemViewRegistry {
             let indkey = pg_indkey(&schema, columns);
             let column_count = columns.len() as i16;
             results.push(Tuple::new(vec![
-                Value::Int4(pg_index_oid(idx)),                          // indexrelid
+                Value::Int4(index_oid),                                  // indexrelid
                 Value::Int4(table_oid),                                  // indrelid
                 Value::Boolean(*index_type == ArtIndexType::PrimaryKey), // indisprimary
                 Value::Boolean(matches!(*index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique)), // indisunique
@@ -5748,8 +5762,11 @@ impl SystemViewRegistry {
         // client that JOINs pg_index to pg_class (which is how psql's `\d`
         // resolves an index's name) lands on the right row. An HNSW index is
         // neither primary nor unique and indexes exactly one column.
-        for (idx, metadata) in sorted_vector_indexes(storage).iter().enumerate() {
-            let Some(table_oid) = pg_table_oid_by_name(&tables, &metadata.table_name) else {
+        for metadata in &sorted_vector_indexes(storage) {
+            let (Some(table_oid), Some(index_oid)) = (
+                oids.table(&metadata.table_name),
+                oids.vector_index(&metadata.table_name, &metadata.name),
+            ) else {
                 continue;
             };
             let Ok(schema) = catalog.get_table_schema(&metadata.table_name) else {
@@ -5757,20 +5774,20 @@ impl SystemViewRegistry {
             };
             let indkey = pg_indkey(&schema, std::slice::from_ref(&metadata.column_name));
             results.push(Tuple::new(vec![
-                Value::Int4(pg_vector_index_oid(idx)), // indexrelid
-                Value::Int4(table_oid),                // indrelid
-                Value::Boolean(false),                 // indisprimary
-                Value::Boolean(false),                 // indisunique
-                Value::Boolean(false),                 // indisexclusion
-                Value::String(indkey),                 // indkey
-                Value::Int2(1),                        // indnatts
-                Value::Int2(1),                        // indnkeyatts
-                Value::Boolean(false),                 // indisclustered
-                Value::Boolean(true),                  // indisvalid
-                Value::Boolean(true),                  // indisready
-                Value::Boolean(false),                 // indisreplident
-                Value::Null,                           // indexprs
-                Value::Null,                           // indpred
+                Value::Int4(index_oid), // indexrelid
+                Value::Int4(table_oid), // indrelid
+                Value::Boolean(false),  // indisprimary
+                Value::Boolean(false),  // indisunique
+                Value::Boolean(false),  // indisexclusion
+                Value::String(indkey),  // indkey
+                Value::Int2(1),         // indnatts
+                Value::Int2(1),         // indnkeyatts
+                Value::Boolean(false),  // indisclustered
+                Value::Boolean(true),   // indisvalid
+                Value::Boolean(true),   // indisready
+                Value::Boolean(false),  // indisreplident
+                Value::Null,            // indexprs
+                Value::Null,            // indpred
             ]));
         }
 
@@ -5780,16 +5797,18 @@ impl SystemViewRegistry {
     /// Execute pg_constraint() system view
     ///
     /// Returns information about all constraints
-    fn execute_pg_constraint(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_constraint(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
-        let indexes = sorted_art_indexes(storage);
+        let mut oids = DictOids::load(storage, OidScope::Indexes)?;
         let mut results = Vec::new();
-        let mut constraint_oid = PG_CONSTRAINT_OID_BASE;
         let mut seen = HashSet::new();
 
-        for (table_idx, table_name) in tables.iter().enumerate() {
-            let table_oid = pg_table_oid(table_idx);
+        for table_name in &tables {
+            let Some(table_oid) = oids.table(table_name) else {
+                continue;
+            };
             let schema = match catalog.get_table_schema(table_name) {
                 Ok(schema) => schema,
                 Err(_) => continue,
@@ -5803,15 +5822,17 @@ impl SystemViewRegistry {
                 .collect();
             if !pk_columns.is_empty() {
                 let constraint_name = format!("{}_pkey", table_name);
+                let conindid = oids.index_named(&constraint_name);
                 push_pg_constraint_row(
                     &mut results,
-                    &mut constraint_oid,
+                    &mut oids,
                     &mut seen,
+                    table_name,
                     constraint_name.clone(),
                     "p",
                     table_oid,
                     None,
-                    pg_index_oid_by_name(&indexes, &constraint_name),
+                    conindid,
                     pg_conkey(&schema, &pk_columns),
                     Value::Null,
                     None,
@@ -5825,15 +5846,17 @@ impl SystemViewRegistry {
             for col in &schema.columns {
                 if col.unique && !col.primary_key {
                     let constraint_name = format!("{}_{}_key", table_name, col.name);
+                    let conindid = oids.index_named(&constraint_name);
                     push_pg_constraint_row(
                         &mut results,
-                        &mut constraint_oid,
+                        &mut oids,
                         &mut seen,
+                        table_name,
                         constraint_name.clone(),
                         "u",
                         table_oid,
                         None,
-                        pg_index_oid_by_name(&indexes, &constraint_name),
+                        conindid,
                         pg_conkey(&schema, std::slice::from_ref(&col.name)),
                         Value::Null,
                         None,
@@ -5851,15 +5874,17 @@ impl SystemViewRegistry {
             };
 
             for unique in constraints.unique_constraints {
+                let conindid = oids.index_named(&unique.name);
                 push_pg_constraint_row(
                     &mut results,
-                    &mut constraint_oid,
+                    &mut oids,
                     &mut seen,
+                    table_name,
                     unique.name.clone(),
                     if unique.is_primary_key { "p" } else { "u" },
                     table_oid,
                     None,
-                    pg_index_oid_by_name(&indexes, &unique.name),
+                    conindid,
                     pg_conkey(&schema, &unique.columns),
                     Value::Null,
                     None,
@@ -5876,8 +5901,9 @@ impl SystemViewRegistry {
                 }
                 push_pg_constraint_row(
                     &mut results,
-                    &mut constraint_oid,
+                    &mut oids,
                     &mut seen,
+                    table_name,
                     check.name,
                     "c",
                     table_oid,
@@ -5894,15 +5920,16 @@ impl SystemViewRegistry {
             }
 
             for fk in constraints.foreign_keys {
-                let ref_oid = pg_table_oid_by_name(&tables, &fk.references_table);
+                let ref_oid = oids.table(&fk.references_table);
                 let ref_key = match catalog.get_table_schema(&fk.references_table) {
                     Ok(ref_schema) => pg_conkey(&ref_schema, &fk.references_columns),
                     Err(_) => Value::Null,
                 };
                 push_pg_constraint_row(
                     &mut results,
-                    &mut constraint_oid,
+                    &mut oids,
                     &mut seen,
+                    table_name,
                     fk.name.clone(),
                     "f",
                     table_oid,
@@ -5925,7 +5952,8 @@ impl SystemViewRegistry {
     /// Execute information_schema.columns() system view
     ///
     /// Returns ANSI SQL standard view of all table columns
-    fn execute_information_schema_columns(storage: &StorageEngine, table_filter: Option<&str>) -> Result<Vec<Tuple>> {
+    fn execute_information_schema_columns(ctx: &DictContext<'_>, table_filter: Option<&str>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
         let mut results = Vec::new();
@@ -6030,7 +6058,7 @@ impl SystemViewRegistry {
     }
 
     /// Helper function to get PostgreSQL type OID for HeliosDB data types
-    fn get_type_oid(data_type: &DataType) -> i32 {
+    pub(crate) fn get_type_oid(data_type: &DataType) -> i32 {
         match data_type {
             DataType::Boolean => 16,
             DataType::Int2 => 21,
@@ -6066,7 +6094,8 @@ impl SystemViewRegistry {
     // === Compression Monitoring View Executors ===
 
     /// Execute heliosdb_compression_stats view
-    fn execute_heliosdb_compression_stats(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_heliosdb_compression_stats(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
         let mut results = Vec::new();
@@ -6154,7 +6183,7 @@ impl SystemViewRegistry {
     }
 
     /// Execute heliosdb_pattern_stats view
-    fn execute_heliosdb_pattern_stats(_storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_heliosdb_pattern_stats(_ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
         // Pattern detection statistics - returns predefined patterns based on data type affinity
         let results = vec![
             Tuple::new(vec![
@@ -6174,14 +6203,17 @@ impl SystemViewRegistry {
     }
 
     /// Execute heliosdb_compression_events view
-    fn execute_heliosdb_compression_events(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_heliosdb_compression_events(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
         let mut results = Vec::new();
         let now = chrono::Utc::now();
 
         for table_name in &tables {
-            if table_name.starts_with("helios_") || table_name.starts_with("mv_") {
+            // No rows for storage the user did not create as a table. A user
+            // table called `mv_<x>` is a user table.
+            if is_internal_relation(table_name).is_some_and(|kind| kind.is_hidden_storage()) {
                 continue;
             }
 
@@ -6206,7 +6238,8 @@ impl SystemViewRegistry {
     }
 
     /// Execute heliosdb_config view
-    fn execute_heliosdb_config(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_heliosdb_config(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
         let mut results = Vec::new();
@@ -6244,7 +6277,9 @@ impl SystemViewRegistry {
 
         // Add per-table compression configs
         for table_name in &tables {
-            if table_name.starts_with("helios_") || table_name.starts_with("mv_") {
+            // No rows for storage the user did not create as a table. A user
+            // table called `mv_<x>` is a user table.
+            if is_internal_relation(table_name).is_some_and(|kind| kind.is_hidden_storage()) {
                 continue;
             }
 
@@ -6521,7 +6556,8 @@ impl SystemViewRegistry {
 
     /// `heliosdb_standby_status`: the replication block of the node serving
     /// `storage` (spec P1.3) — the same values `/health` reports.
-    fn execute_heliosdb_standby_status(storage: &StorageEngine) -> Tuple {
+    fn execute_heliosdb_standby_status(ctx: &DictContext<'_>) -> Tuple {
+        let storage = ctx.storage();
         let block = crate::standby_posture::status_block(storage);
         let optional_text = |value: Option<String>| value.map_or(Value::Null, Value::String);
         Tuple::new(vec![
@@ -6654,7 +6690,8 @@ impl SystemViewRegistry {
     /// the epoch the store holds (`repl:epoch`, 1 before any promotion), and
     /// `prev_timeline_id` the epoch it was promoted from (1 when never
     /// promoted, as PostgreSQL's timeline 1 reports).
-    fn execute_pg_control_checkpoint(storage: &StorageEngine) -> Tuple {
+    fn execute_pg_control_checkpoint(ctx: &DictContext<'_>) -> Tuple {
+        let storage = ctx.storage();
         use crate::standby_posture::{current_sequence, epoch_and_previous, format_lsn};
         let lsn = format_lsn(current_sequence(Some(storage)));
         let (epoch, previous) = epoch_and_previous(Some(storage));
@@ -6672,7 +6709,8 @@ impl SystemViewRegistry {
     /// Execute heliosdb_art_indexes view
     ///
     /// Returns information about all ART indexes
-    fn execute_heliosdb_art_indexes(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_heliosdb_art_indexes(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let art_manager = storage.art_indexes();
         let indexes = art_manager.list_indexes();
         let mut results = Vec::new();
@@ -6746,7 +6784,8 @@ impl SystemViewRegistry {
     /// Execute heliosdb_row_cache_stats view
     ///
     /// Returns row cache statistics
-    fn execute_heliosdb_row_cache_stats(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_heliosdb_row_cache_stats(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let row_cache = storage.row_cache();
         let stats = row_cache.stats();
         let mut results = Vec::new();
@@ -6838,7 +6877,8 @@ impl SystemViewRegistry {
     /// all.
     ///
     /// Locks are exclusive-only in this build, so `mode` is a constant.
-    fn execute_pg_advisory_locks(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+    fn execute_pg_advisory_locks(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
         let results = crate::advisory_lock::manager()
             .snapshot_for_database(storage.instance_id())
             .into_iter()
@@ -6952,7 +6992,7 @@ mod tests {
 
         let registry = SystemViewRegistry::new();
         let results = registry
-            .execute("pg_database_branches", &storage)
+            .execute("pg_database_branches", &DictContext::new(&storage))
             .expect("Failed to execute pg_database_branches");
 
         // Should have at least 2 branches (main + test_branch)
@@ -6969,7 +7009,7 @@ mod tests {
 
         let registry = SystemViewRegistry::new();
         let results = registry
-            .execute("pg_mv_staleness", &storage)
+            .execute("pg_mv_staleness", &DictContext::new(&storage))
             .expect("Failed to execute pg_mv_staleness");
 
         // Should return empty results if no materialized views exist
@@ -6983,7 +7023,7 @@ mod tests {
 
         let registry = SystemViewRegistry::new();
         let results = registry
-            .execute("pg_vector_index_stats", &storage)
+            .execute("pg_vector_index_stats", &DictContext::new(&storage))
             .expect("Failed to execute pg_vector_index_stats");
 
         // Should return empty results if no vector indexes exist
@@ -6999,7 +7039,9 @@ mod tests {
         let config = Config::in_memory();
         let storage = StorageEngine::open_in_memory(&config).expect("storage");
         let registry = SystemViewRegistry::new();
-        let rows = registry.execute("pg_type", &storage).expect("pg_type");
+        let rows = registry
+            .execute("pg_type", &DictContext::new(&storage))
+            .expect("pg_type");
         let schema = registry.get_schema("pg_type").expect("pg_type schema");
 
         assert_eq!(schema.columns.len(), 22, "pg_type column count");
