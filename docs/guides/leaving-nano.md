@@ -33,8 +33,11 @@ complete. A failed dump leaves no file and does not touch an existing one.
 | a `gin` / `gist` index on a plain column | written as a `-- NOT PORTABLE:` comment and listed in the header (PostgreSQL needs an operator class it cannot infer) |
 
 Everything the dump does not carry is listed at the top of the file as `-- NOT CARRIED:`
-lines: materialized views, triggers, product quantization of a vector index, NUMERIC
-precision and scale (Nano keeps none), and views or sequences when `--tables` is used.
+lines: materialized views, triggers that cannot be written for PostgreSQL (inline MySQL and SQLite
+bodies, functions with parameters, triggers of older builds), product quantization of a vector
+index, NUMERIC precision and scale (Nano keeps none), and views or sequences when `--tables` is
+used. PL/pgSQL triggers and the functions they run are written as `CREATE FUNCTION` and
+`CREATE TRIGGER` after the rows.
 
 ## Not covered
 

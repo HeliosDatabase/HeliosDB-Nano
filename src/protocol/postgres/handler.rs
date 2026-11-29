@@ -6063,7 +6063,8 @@ pub(crate) fn pg_split_sql_respecting_quotes(sql: &str) -> Vec<String> {
     if !trimmed.is_empty() && !pg_stmt_is_only_comment(&trimmed) {
         statements.push(trimmed);
     }
-    statements
+    // A CREATE TRIGGER with an inline body (`BEGIN …; …; END`) is one statement.
+    crate::sql::trigger_syntax::rejoin_inline_triggers(statements)
 }
 
 /// KanttBan #23 phase 2.7: return true if `stmt` (already trimmed)
@@ -7260,6 +7261,15 @@ fn message_names_a_column(lower: &str) -> bool {
 /// * `Division by zero` is answered as 22012, as PostgreSQL does (a routine's
 ///   `WHEN division_by_zero` handler depends on it).
 fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
+    // Trigger errors carry their class in the message: RAISE EXCEPTION (its
+    // own SQLSTATE or P0001), the nesting limit, a refused trigger form or
+    // write route, a function a trigger runs. One emitter module each.
+    if let Some(code) = crate::sql::trigger_exec::sqlstate_for_message(message) {
+        return code;
+    }
+    if message.contains(crate::trigger_runtime::TRIGGER_DEPENDS_MARKER) {
+        return "2BP01";
+    }
     use crate::network::protocol::sqlstate;
 
     if let Some(code) = crate::rls::sqlstate_for_message(message) {

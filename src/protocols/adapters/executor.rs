@@ -211,6 +211,13 @@ impl QueryExecutorAdapter for LiteQueryExecutorAdapter {
                 // Convert literal expressions to values and insert
                 use crate::sql::logical_plan::LogicalExpr;
 
+                // This adapter writes rows straight to storage and cannot fire a trigger.
+                crate::trigger_runtime::refuse_storage_route_past_triggers(
+                    &self.storage,
+                    table_name,
+                    crate::sql::trigger_exec::TriggerOp::Insert,
+                    "the storage-level query adapter",
+                )?;
                 for row_exprs in values {
                     let mut tuple_values = Vec::new();
                     for expr in row_exprs {
@@ -239,6 +246,12 @@ impl QueryExecutorAdapter for LiteQueryExecutorAdapter {
                 if let Some(timeout) = *self.timeout_ms.read() {
                     executor = executor.with_timeout(Some(timeout));
                 }
+                crate::trigger_runtime::refuse_storage_route_past_triggers(
+                    &self.storage,
+                    table_name,
+                    crate::sql::trigger_exec::TriggerOp::Insert,
+                    "the storage-level query adapter",
+                )?;
                 let rows = executor.execute(source)?;
                 for row in &rows {
                     self.storage.insert_tuple(table_name, row.clone())?;

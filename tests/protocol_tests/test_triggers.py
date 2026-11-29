@@ -19,8 +19,8 @@ WHAT IT PROVES:
   3. A `RETURN NULL` body suppresses the row on this path too.
   4. `INSERT … RETURNING` over Bind/Execute returns the REWRITTEN value.
 
-WHAT IT DELIBERATELY DOES NOT PROVE: that trigger BODIES execute. They do not.
-A side-effecting body writes nothing, and this test asserts that.
+  5. A side-effecting trigger function runs on this path too: its own INSERT
+     into another table is written (5.0; earlier builds ran no trigger body).
 
 Server assumed started with `--auth trust` (the gate cookbook config:
 `heliosdb-nano start --auth trust --http-port 0 --port 20000 --data-dir <fresh>`).
@@ -126,7 +126,7 @@ def main():
         f"RETURNING over the extended protocol reflects the rewritten row: {ret}",
     )
 
-    # ---- 4. trigger BODIES still do not execute ---------------------------
+    # ---- 4. a side-effecting trigger function runs -----------------------
     pg.simple("DROP TRIGGER wtrg_before ON wtrg_t")
     pg.simple(
         "CREATE TRIGGER wtrg_audit_trg BEFORE INSERT ON wtrg_t "
@@ -139,7 +139,7 @@ def main():
         name="ps_ins_audit",
     )
     audit = pg.simple("SELECT note FROM wtrg_audit")
-    check(audit == [], f"a side-effecting trigger body still does NOT run: {audit}")
+    check(audit == [["fired"]], f"a side-effecting trigger function runs: {audit}")
     kept = pg.simple("SELECT tag FROM wtrg_t WHERE id = 3")
     check(kept == [["kept"]], f"the row itself is written unchanged: {kept}")
     pg.simple("DROP TRIGGER wtrg_audit_trg ON wtrg_t")

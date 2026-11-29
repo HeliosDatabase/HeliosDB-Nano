@@ -556,6 +556,44 @@ fn every_write_entry_point_is_refused_before_it_reaches_the_engine() {
 // 3. Catalog changes reach the SQL layer
 // ---------------------------------------------------------------------------
 
+/// A trigger's function runs on the primary only. The standby receives the
+/// rows the function wrote and changed, and does not fire the trigger again
+/// when it applies them.
+#[test]
+fn applying_the_primarys_rows_does_not_fire_its_triggers_again() {
+    let standby = Standby::new(&[
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT, qty INT)",
+        "CREATE TABLE audit_log (line TEXT)",
+        "CREATE FUNCTION tag() RETURNS TRIGGER AS $$ BEGIN NEW.name := 'tagged'; RETURN NEW; END $$ LANGUAGE plpgsql",
+        "CREATE FUNCTION audit() RETURNS TRIGGER AS $$ BEGIN INSERT INTO audit_log VALUES ('I ' || NEW.id); RETURN NEW; END $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER items_tag BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION tag()",
+        "CREATE TRIGGER items_audit AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION audit()",
+    ]);
+    standby.run(&["INSERT INTO items VALUES (1, 'one', 10), (2, 'two', 20)"]);
+    assert!(standby.sync() > 0);
+    let db = standby.db();
+    assert!(
+        db.trigger_registry.exec_info("items", "items_audit").is_some(),
+        "the standby knows the trigger"
+    );
+    let log = "SELECT line FROM audit_log ORDER BY line";
+    let on_standby = values(db.query(log, &[]).unwrap());
+    assert_eq!(
+        on_standby,
+        vec![vec![Value::String("I 1".into())], vec![Value::String("I 2".into())]],
+        "exactly the audit rows the primary's trigger wrote: none missing, none fired again"
+    );
+    assert_eq!(on_standby, values(standby.primary().query(log, &[]).unwrap()));
+    assert_eq!(
+        values(db.query("SELECT name FROM items ORDER BY id", &[]).unwrap()),
+        vec![
+            vec![Value::String("tagged".into())],
+            vec![Value::String("tagged".into())]
+        ]
+    );
+    assert_eq!(standby.refusals(), 0, "applying fired nothing that tried to write");
+}
+
 #[test]
 fn routines_views_and_triggers_from_the_primary_are_usable_without_a_restart() {
     let mut standby = Standby::new(&[
@@ -588,9 +626,11 @@ fn routines_views_and_triggers_from_the_primary_are_usable_without_a_restart() {
         db.trigger_registry.trigger_exists("items", "items_tag").unwrap(),
         "CREATE TRIGGER did not reach the registry"
     );
+    // Triggers run their function now: what follows the definition is the record of the
+    // function it runs (it was the compiled rewrite recipe).
     assert!(
-        db.trigger_registry.has_row_mutations("items"),
-        "the trigger's rewrite recipe did not follow its definition"
+        db.trigger_registry.exec_info("items", "items_tag").is_some(),
+        "the function the trigger runs did not follow its definition"
     );
     let view = "SELECT id FROM small_items ORDER BY id";
     for _ in 0..3 {
@@ -629,8 +669,8 @@ fn routines_views_and_triggers_from_the_primary_are_usable_without_a_restart() {
     );
     assert!(!db.trigger_registry.trigger_exists("items", "items_tag").unwrap());
     assert!(
-        !db.trigger_registry.has_row_mutations("items"),
-        "a dropped trigger's recipe stayed attached"
+        db.trigger_registry.exec_info("items", "items_tag").is_none(),
+        "a dropped trigger's function record stayed attached"
     );
     let redefined = values(db.query(view, &[]).unwrap());
     assert_eq!(redefined, values(standby.primary().query(view, &[]).unwrap()));

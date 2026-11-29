@@ -481,8 +481,25 @@ impl<'a> Gate<'a> {
             | P::Insert { .. }
             | P::InsertSelect { .. }
             | P::Update { .. }
-            | P::Delete { .. }
-            | P::Call { .. } => self.walk(plan),
+            | P::Delete { .. } => self.walk(plan),
+            // `ALTER TABLE … ENABLE | DISABLE TRIGGER` and `ALTER TRIGGER …
+            // RENAME` are planned as a call of the trigger admin procedure
+            // (`sql::trigger_syntax`): the table's owner only, as in PostgreSQL.
+            P::Call { name, args } if name.eq_ignore_ascii_case(crate::sql::trigger_exec::TRIGGER_ADMIN_PROCEDURE) => {
+                match args.get(1) {
+                    Some(LogicalExpr::Literal(crate::Value::String(table))) => {
+                        let bare = table.strip_prefix("public.").unwrap_or(table);
+                        let table = if relation_exists(self.storage, table) {
+                            table.as_str()
+                        } else {
+                            bare
+                        };
+                        self.require_relation_owner(table)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            P::Call { .. } => self.walk(plan),
             P::MergeInto { sql } => crate::merge_into::check_sql_privileges(self, sql),
             P::Explain { input, .. } => self.statement(input),
             P::Prepare { statement, .. } => self.statement(statement),
@@ -609,8 +626,14 @@ impl<'a> Gate<'a> {
                 self.require_relation(table_name, "TRIGGER", &RequiredColumns::TableWide)
             }
             P::DropTrigger { name, table_name, .. } => match table_name {
-                Some(table) => self.require_relation_owner(table),
-                None => {
+                // `DROP TRIGGER name` without `ON table` (MySQL, SQLite) is
+                // planned on a placeholder table (`sql::trigger_syntax`), which
+                // the planner may have qualified with the session's schema
+                // (`s.__hdb_trigger_any_table`): the same test as
+                // `trigger_drop_table`, or the owner check would see a missing
+                // relation and pass.
+                Some(table) if !is_any_table_placeholder(table) => self.require_relation_owner(table),
+                _ => {
                     let triggers = self.storage.catalog().load_all_triggers()?;
                     for trigger in triggers
                         .iter()
@@ -683,7 +706,10 @@ impl<'a> Gate<'a> {
                 self.require_schema_create(catalog::PUBLIC)
             }
             P::DropFunction { name, .. } | P::DropProcedure { name, .. } => {
-                self.require_existing_owner(FUNCTION, &routine_key(name), routine_word(plan))
+                // `DROP FUNCTION f CASCADE` is planned under an encoded name
+                // (`sql::trigger_syntax`); the owner of `f` is asked.
+                let (name, _cascade) = crate::sql::trigger_syntax::decode_drop_function(name);
+                self.require_existing_owner(FUNCTION, &routine_key(&name), routine_word(plan))
             }
 
             // -- Branches -------------------------------------------------------
@@ -825,6 +851,14 @@ pub(crate) fn relation_word(storage: &StorageEngine, relation: &str) -> &'static
     } else {
         "table"
     }
+}
+
+/// The placeholder table `DROP TRIGGER name` without `ON` is planned on,
+/// bare or qualified, quoted or not.
+fn is_any_table_placeholder(table: &str) -> bool {
+    let any = crate::sql::trigger_syntax::ANY_TABLE;
+    let bare = table.rsplit_once('.').map_or(table, |(_, bare)| bare);
+    bare.trim_matches('"') == any
 }
 
 /// True if a table, view or materialized view has this key.

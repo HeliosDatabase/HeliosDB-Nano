@@ -315,7 +315,10 @@ fn a_sql_created_trigger_is_reregistered_after_a_reopen() {
         let triggers = db.trigger_registry.get_triggers_for_table("trg_t").expect("lookup");
         assert_eq!(triggers.len(), 1, "the trigger must be re-registered at open");
         assert_eq!(triggers[0].name, "trg");
-        assert!(triggers[0].body.is_empty(), "bodies are still always empty");
+        assert!(
+            triggers[0].body.is_empty(),
+            "the definition carries no body: the function is looked up by name when the trigger fires"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);

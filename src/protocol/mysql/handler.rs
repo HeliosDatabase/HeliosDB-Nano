@@ -996,7 +996,8 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
         statements.push(trimmed);
     }
 
-    statements
+    // A CREATE TRIGGER with an inline body (`BEGIN …; …; END`) is one statement.
+    crate::sql::trigger_syntax::rejoin_inline_triggers(statements)
 }
 
 /// Spec R5.1: a statement MySQL commits the open transaction for before it runs, and
@@ -4226,6 +4227,11 @@ fn value_to_mysql_string(v: &Value) -> String {
 
 /// Map an error message to the appropriate MySQL error code and SQL state.
 fn map_error_code(err_msg: &str) -> (u16, &'static str) {
+    // A trigger's SIGNAL / RAISE (ER_SIGNAL_EXCEPTION with its SQLSTATE), and
+    // the trigger forms and write routes that are refused.
+    if let Some(state) = crate::sql::trigger_exec::sqlstate_for_message(err_msg) {
+        return (if state == "0A000" { 1235 } else { 1644 }, state);
+    }
     if err_msg.contains(crate::error::APPLIED_PUBLICATION_FAILURE_MARKER) {
         return (1105, "HY000"); // applied rows: system error, before nested causes
     }

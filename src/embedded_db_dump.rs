@@ -357,15 +357,14 @@ impl DatabaseInterface for EmbeddedDatabase {
                     .push(format!("materialized view {mv}: definition not carried"));
             }
         }
-        if let Ok(triggers) = self.storage.trigger_registry().list_all_triggers() {
-            for trigger in triggers {
-                objects.not_carried.push(format!(
-                    "trigger {} on {}: not carried",
-                    trigger.name, trigger.table_name
-                ));
-            }
-        }
+        // Triggers travel as statements (`get_trigger_statements`); listed
+        // here are only the ones a dump cannot carry.
+        objects.not_carried.extend(self.trigger_dump()?.1);
         Ok(objects)
+    }
+
+    fn get_trigger_statements(&self) -> Result<Vec<crate::storage::dump::TriggerDump>> {
+        Ok(self.trigger_dump()?.0)
     }
 }
 
@@ -916,6 +915,20 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                     ))
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    /// The triggers and the functions they run, through the statements the
+    /// SQL dump writes. Last, so the restored rows did not fire them.
+    fn restore_trigger_statements(&mut self, statements: &[crate::storage::dump::TriggerDump]) -> Result<()> {
+        for trigger in statements {
+            self.execute(&trigger.statement).map_err(|e| {
+                Error::storage(format!(
+                    "restoring the dump's triggers failed at \"{}\": {e}",
+                    trigger.statement.lines().next().unwrap_or_default()
+                ))
+            })?;
         }
         Ok(())
     }
