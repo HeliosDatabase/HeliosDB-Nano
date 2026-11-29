@@ -452,6 +452,12 @@ enum StartupError {
     /// / 53300 here (`InitProcess`), which every pooler understands as "retry
     /// later" rather than "this backend is broken".
     TooManyConnections(String),
+    /// The admin socket refused a login it will not take without a password
+    /// (`crate::admin::login`): SQLSTATE 28000, the bare message.
+    InvalidAuthorization(String),
+    /// The authenticated role does not hold `CONNECT` on the database it asked
+    /// for (42501). Raised after authentication, like the two above.
+    InsufficientPrivilege(String),
 }
 
 impl StartupError {
@@ -487,6 +493,16 @@ impl StartupError {
                 crate::network::protocol::sqlstate::TOO_MANY_CONNECTIONS,
                 wire_message,
             ),
+            Self::InvalidAuthorization(wire_message) => (
+                Error::authentication(wire_message.clone()),
+                crate::network::protocol::sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                wire_message,
+            ),
+            Self::InsufficientPrivilege(wire_message) => (
+                Error::query_execution(wire_message.clone()),
+                crate::network::protocol::sqlstate::INSUFFICIENT_PRIVILEGE,
+                wire_message,
+            ),
         }
     }
 }
@@ -498,6 +514,11 @@ impl From<Error> for StartupError {
 }
 
 type StartupResult<T> = std::result::Result<T, StartupError>;
+
+// The admin socket's login and the gate of the server-control statements.
+mod admin_gate;
+#[cfg(unix)]
+pub use admin_gate::handle_connection_admin;
 
 /// PostgreSQL connection handler
 ///
@@ -584,6 +605,9 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     /// its current message cycle is over (at the next ReadyForQuery), or at
     /// the deadline if the cycle does not end by then.
     terminating: Option<PendingTermination>,
+    /// The listener this connection arrived on and how it logged in
+    /// (`crate::admin`): what decides whether it may administer the server.
+    admin: crate::admin::SessionOrigin,
 }
 
 /// Spec P5.2 §1: a termination this session sends once its message cycle is
@@ -707,10 +731,11 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
         }
 
         let session_id = database
-            .create_wire_session("pg_wire")
+            .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
+            admin: crate::admin::SessionOrigin::tcp(false),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -744,10 +769,11 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
     /// Create a new connection handler bound to a Unix domain socket stream.
     pub fn new_unix(stream: UnixStream, database: Arc<EmbeddedDatabase>, auth_manager: Arc<AuthManager>) -> Self {
         let session_id = database
-            .create_wire_session("pg_wire")
+            .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
+            admin: crate::admin::SessionOrigin::new(crate::admin::Listener::Unix),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -845,10 +871,11 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
         }
 
         let session_id = database
-            .create_wire_session("pg_wire")
+            .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
+            admin: crate::admin::SessionOrigin::tcp(matches!(stream, SecureConnection::Tls(_))),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -887,6 +914,7 @@ where
     #[cfg(test)]
     pub(super) fn new_for_tests(database: Arc<EmbeddedDatabase>, stream: S) -> Self {
         let mut handler = Self {
+            admin: crate::admin::SessionOrigin::tcp(false),
             stream,
             policy: ConnectionPolicy::embedded_default(&database),
             idle_guc_overridden: false,
@@ -1493,8 +1521,14 @@ where
                 .or_else(|| params.get("user"))
                 .cloned();
 
+            // The admin socket's own login (`crate::admin::login`): the
+            // server's user as the built-in superuser needs no password, and
+            // nothing on that socket is trusted.
+            let peer_login = self.admin_socket_login().await?;
+
             // Send authentication request
             match self.auth_manager.method() {
+                _ if peer_login => {}
                 AuthMethod::Trust => {
                     self.authenticated = true;
                     self.send_auth_ok().await?;
@@ -1578,6 +1612,7 @@ where
             // the name is chosen by the client and is now cloned per statement.
             self.database
                 .set_session_login_user(self.session_id, self.username.clone())?;
+            self.publish_origin();
 
             // sprinter f4f5d450e816: the startup packet is where EVERY driver
             // sends `application_name` (psycopg, JDBC, node-postgres and sqlx
@@ -1727,6 +1762,10 @@ where
                     return Err(StartupError::TooManyConnections(format!(
                         "too many connections for database \"{requested}\""
                     )));
+                }
+                // Privileges: a role in the catalog needs CONNECT on the database.
+                if let Err(refusal) = self.database.check_connect_privilege(&login, &requested) {
+                    return Err(StartupError::InsufficientPrivilege(refusal));
                 }
             }
 
@@ -2389,7 +2428,17 @@ where
                 self.send_failed_transaction_error().await
             };
         }
+        // Promoting this node is an administrator's act (`crate::admin`).
+        let denied = self.admin_denial("pg_promote()");
         let (column, answer) = match call {
+            Ok(call) if denied.is_some() => (
+                call.column,
+                Err(PgPromoteRefusal {
+                    code: crate::network::protocol::sqlstate::INSUFFICIENT_PRIVILEGE,
+                    message: denied.unwrap_or_default(),
+                    hint: None,
+                }),
+            ),
             Ok(call) => {
                 let column = call.column.clone();
                 (column, self.run_pg_promote(&call).await)
@@ -2447,9 +2496,8 @@ where
     /// node is the new primary's standby; every refusal before the target
     /// accepted is SQLSTATE 55000 naming why, with nothing changed. Once the
     /// target accepted, the session ends with FATAL 57P01 after its answer
-    /// (its startup described a primary). Review item 5: both forms need a
-    /// superuser session ([`Self::switchover_privilege`]), SQLSTATE 42501
-    /// otherwise.
+    /// (its startup described a primary). Both forms need an admin session
+    /// ([`Self::switchover_privilege`]), SQLSTATE 42501 otherwise.
     pub(super) async fn answer_switchover(
         &mut self,
         statement: std::result::Result<SwitchoverStatement, String>,
@@ -2501,35 +2549,11 @@ where
         }
     }
 
-    /// Spec R3b (review item 5): whether this session may run `SWITCHOVER`
-    /// (either form) — it swaps this node's role with a standby's and ends
-    /// every session. A superuser session: the built-in `postgres` /
-    /// `helios` roles (the wire's bootstrap users), or a role created with
-    /// `SUPERUSER` (its catalog record, catalog.rs HC4). `Err`: the 42501
-    /// message. Under `trust` authentication a session's name is whatever
-    /// the client sent, so the check refuses only a client that does not
-    /// claim a superuser's name; the message says so.
+    /// Whether this session may run `SWITCHOVER` (either form) — it swaps
+    /// this node's role with a standby's and ends every session: an admin
+    /// session (`crate::admin`, the one rule). `Err`: the 42501 message.
     fn switchover_privilege(&self) -> std::result::Result<(), String> {
-        let user = self.username.as_deref().unwrap_or_default();
-        if user == "postgres" || user == "helios" {
-            return Ok(());
-        }
-        let trust = if matches!(self.auth_manager.method(), AuthMethod::Trust) {
-            " (this listener authenticates with trust: a session's role is the name its client sent, so only a \
-             password, md5 or scram-sha-256 listener makes this a boundary)"
-        } else {
-            ""
-        };
-        match self.database.storage.catalog().get_role(user) {
-            Ok(Some(role)) if role.rolsuper => Ok(()),
-            Ok(_) => Err(format!(
-                "permission denied to run SWITCHOVER: role \"{user}\" is not a superuser — SWITCHOVER swaps this \
-                 node's role with a standby's and ends every session; connect as a superuser{trust}"
-            )),
-            Err(error) => Err(format!(
-                "permission denied to run SWITCHOVER: the role \"{user}\" cannot be read ({error}){trust}"
-            )),
-        }
+        self.admin_denial("SWITCHOVER").map_or(Ok(()), Err)
     }
 
     /// `SWITCHOVER CHECK`'s rows.
@@ -2720,7 +2744,7 @@ where
     #[cfg(feature = "ha-tier1")]
     fn release_database_for_promotion(&mut self, placeholder: Arc<EmbeddedDatabase>) {
         let _ = self.database.destroy_session(self.session_id);
-        if let Ok(session_id) = placeholder.create_wire_session("pg_wire") {
+        if let Ok(session_id) = placeholder.create_network_session("pg_wire") {
             self.session_id = session_id;
         }
         self.catalog = PgCatalog::with_database(Arc::clone(&placeholder));
@@ -2729,6 +2753,7 @@ where
         self.transaction_status = TransactionStatus::Idle;
         self.implicit_transaction = false;
         self.attach_notify_mailbox();
+        self.publish_origin();
         // Spec P5.2 §8.A: the store is let go of (both handles above were
         // replaced): the promotion stops counting this session as a holder.
         if let Some(ticket) = &self.session_ticket {
@@ -2901,6 +2926,9 @@ where
             }
             self.send_ready_for_query().await?;
             return Ok(());
+        } else if self.answer_set_node_alias(trimmed).await? {
+            // `SET NODE ALIAS`: server control (`crate::admin`), not a parameter.
+            return Ok(());
         } else if starts_with_icase(trimmed, "SET TRANSACTION ISOLATION LEVEL ")
             || starts_with_icase(trimmed, "SET SESSION CHARACTERISTICS")
         {
@@ -2975,31 +3003,19 @@ where
                 }
                 Ok(None) => {}
             }
-            // HC4: `SET ROLE <x>` / `SET SESSION AUTHORIZATION <x>` used to fall
-            // through to the generic `CommandComplete("SET")` below and be
-            // acked with ZERO effect. A client — or a pooler, or a hardening
-            // check — that believed it had dropped to a restricted role kept
-            // full access. That is a false security claim, so it now errors.
-            //
-            // `SET ROLE NONE` / `SET SESSION AUTHORIZATION DEFAULT` keep the ack:
-            // "go back to the default identity" is genuinely satisfied when
-            // there is only one identity.
-            if let Some(target) = Self::parse_set_role_target(trimmed) {
-                if !target.is_reset && !self.database.storage.config().authentication.legacy_acl_noop {
-                    self.send_error(
-                        "ERROR",
-                        crate::network::protocol::sqlstate::FEATURE_NOT_SUPPORTED,
-                        &format!(
-                            "{} is not supported: HeliosDB stores roles and grants but does not enforce \
-                             privileges or switch session identity",
-                            target.statement
-                        ),
-                        None,
-                        None,
-                    )
-                    .await?;
+            // `SET ROLE <x>` / `SET SESSION AUTHORIZATION <x>`: run on THIS
+            // session, which decides whether its role may switch. Never the
+            // generic ack below: a client that believes it dropped to a
+            // restricted role must have done so, or be told it did not.
+            if Self::parse_set_role_target(trimmed).is_some() {
+                if let Err(e) = self.database.execute_for_session(self.session_id, trimmed) {
+                    self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                        .await?;
                     return Ok(());
                 }
+                self.send_command_complete("SET").await?;
+                self.send_ready_for_query().await?;
+                return Ok(());
             }
             if EmbeddedDatabase::is_search_path_statement(trimmed) {
                 // `SET search_path` is a per-session schema selector: store it on
@@ -3043,8 +3059,19 @@ where
                 // stay on the process-wide storage engine; the generic ack below
                 // would drop them. `bulk_load_mode` no longer reaches here — the
                 // session-scoped arm above claims both of its spellings.
-                if let Err(e) = self.database.execute(trimmed) {
-                    self.send_error("ERROR", "22023", &e.to_string(), None, None).await?;
+                // Privileges: they reach every connection, so this session's
+                // role is asked first.
+                let outcome = self
+                    .database
+                    .privilege_precheck_for_session(self.session_id, trimmed)
+                    .and_then(|()| self.database.execute(trimmed));
+                if let Err(e) = outcome {
+                    let state = if crate::privileges::gate::is_permission_error(&e) {
+                        "42501"
+                    } else {
+                        "22023"
+                    };
+                    self.send_error("ERROR", state, &e.to_string(), None, None).await?;
                     return Ok(());
                 }
             }
@@ -3082,6 +3109,29 @@ where
             }
             // Handle generic SET commands for client compatibility (e.g., SET client_encoding = 'UTF8').
             self.send_command_complete("SET").await?;
+            self.send_ready_for_query().await?;
+            return Ok(());
+        } else if starts_with_icase(trimmed, "RESET ")
+            && matches!(
+                trimmed[6..]
+                    .trim()
+                    .trim_end_matches(';')
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "role" | "session authorization" | "session_authorization"
+            )
+        {
+            // `RESET ROLE` / `RESET SESSION AUTHORIZATION`: back to the role
+            // this session authenticated as.
+            if let Err(e) = self.database.execute_for_session(self.session_id, trimmed) {
+                self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                    .await?;
+                return Ok(());
+            }
+            self.send_command_complete("RESET").await?;
             self.send_ready_for_query().await?;
             return Ok(());
         } else if starts_with_icase(trimmed, "RESET ")
@@ -3178,7 +3228,9 @@ where
             let param = trimmed[5..].trim().trim_end_matches(';').trim();
             if param.eq_ignore_ascii_case("all") {
                 let (schema, rows) = self.show_all_result();
-                self.send_query_result(&schema, &rows).await?;
+                // PostgreSQL's tag for SHOW is `SHOW`, not `SELECT n`; a proxy
+                // that reads session state from SHOW ALL checks it.
+                self.send_query_result_tagged(&schema, &rows, "SHOW").await?;
                 self.send_ready_for_query().await?;
                 return Ok(());
             }
@@ -3229,7 +3281,7 @@ where
             let schema = Schema::new(vec![crate::Column::new(&col_name, crate::DataType::Text)]);
             let row = Tuple::new(vec![Value::String(value)]);
             let rows = vec![row];
-            self.send_query_result(&schema, &rows).await?;
+            self.send_query_result_tagged(&schema, &rows, "SHOW").await?;
             self.send_ready_for_query().await?;
             return Ok(());
         } else if starts_with_icase(trimmed, "PRAGMA ") || trimmed.eq_ignore_ascii_case("PRAGMA") {
@@ -3945,16 +3997,18 @@ where
     /// RowDescription and every DataRow, so the advertised type and the
     /// encoded text form of each column come from the same premise (GH#23).
     async fn send_query_result(&mut self, schema: &Schema, rows: &[Tuple]) -> Result<()> {
+        let tag = format!("SELECT {}", rows.len());
+        self.send_query_result_tagged(schema, rows, &tag).await
+    }
+
+    /// [`send_query_result`](Self::send_query_result) with the CommandComplete
+    /// tag given (`SHOW` for SHOW and SHOW ALL, as PostgreSQL sends).
+    async fn send_query_result_tagged(&mut self, schema: &Schema, rows: &[Tuple], tag: &str) -> Result<()> {
         let plan = super::codec::wire_plan(schema, &[]);
         let fields = super::codec::field_descriptions(schema, &plan);
         self.send_message(BackendMessage::RowDescription { fields }).await?;
-
         self.send_data_rows_direct(rows, &plan).await?;
-
-        // Send CommandComplete
-        let tag = format!("SELECT {}", rows.len());
-        self.send_command_complete(&tag).await?;
-
+        self.send_command_complete(tag).await?;
         Ok(())
     }
 
@@ -4050,6 +4104,17 @@ where
         }
         if copy.to_stdout {
             return self.handle_copy_to_stdout(&copy).await;
+        }
+
+        // Privileges: INSERT is asked before the client is told to send rows
+        // (the same check the load makes; with no rows it changes nothing).
+        if let Some(Err(e)) =
+            self.database
+                .copy_bulk_insert_for_session(self.session_id, &copy.table, &copy.columns, &[])
+        {
+            if crate::privileges::gate::is_permission_error(&e) {
+                return self.send_error("ERROR", "42501", &e.to_string(), None, None).await;
+            }
         }
 
         // Ready to receive: text format (overall_format = 0).
@@ -4290,8 +4355,16 @@ where
         let (rows, schema) = match self.database.query_with_schema_for_session(self.session_id, &sql) {
             Ok(r) => r,
             Err(e) => {
+                // Privileges: a refusal keeps its own SQLSTATE (42501, mapped
+                // by `sqlstate_for_error`).
                 return self
-                    .send_error("ERROR", "XX000", &format!("COPY TO STDOUT failed: {e}"), None, None)
+                    .send_error(
+                        "ERROR",
+                        sqlstate_for_error(&e),
+                        &format!("COPY TO STDOUT failed: {e}"),
+                        None,
+                        None,
+                    )
                     .await;
             }
         };
@@ -4984,6 +5057,9 @@ where
             "GRANT".to_string()
         } else if starts_with_icase(trimmed, "REVOKE") {
             "REVOKE".to_string()
+        // 5.0: `CREATE POLICY`, `ALTER POLICY`, `DROP POLICY`.
+        } else if let Some(tag) = crate::rls::command::command_tag(trimmed) {
+            tag.to_string()
         } else if pg_is_call_statement(trimmed) {
             // PostgreSQL reports procedure invocation with the bare `CALL`
             // tag; the procedure body's affected-row count is not included.
@@ -5008,6 +5084,11 @@ where
             "SAVEPOINT".to_string()
         } else if starts_with_icase(trimmed, "RELEASE ") {
             "RELEASE".to_string()
+        // PostgreSQL tags SHOW and SHOW ALL `SHOW`. A SHOW the extended protocol
+        // runs through the engine fell through to `OK <rows>`. SHOW BRANCHES is
+        // this engine's own statement and keeps its tag.
+        } else if pg_first_word_is(trimmed, "SHOW") && !crate::sql::Parser::is_show_branches(trimmed) {
+            "SHOW".to_string()
         } else {
             format!("OK {}", affected)
         }
@@ -5344,6 +5425,10 @@ where
         if !starts_with_icase(rest, "SET ") {
             return None;
         }
+        // The parameter spellings too (`SET role = x`, `SET session_authorization TO x`).
+        if crate::privileges::statement::is_access_statement(rest) {
+            return Some(SetRoleTarget);
+        }
         // "SET ".len() == 4 (ASCII).
         let mut tail = rest.get(4..)?.trim_start();
         if starts_with_icase(tail, "SESSION ") {
@@ -5354,10 +5439,7 @@ where
                 if !target.is_empty() && !target.starts_with([' ', '\t', '\n', '\r', '=']) {
                     return None;
                 }
-                return Some(SetRoleTarget {
-                    statement: "SET SESSION AUTHORIZATION",
-                    is_reset: Self::is_role_reset_target(target),
-                });
+                return Some(SetRoleTarget);
             }
             tail = after;
         } else if starts_with_icase(tail, "LOCAL ") {
@@ -5370,19 +5452,9 @@ where
             if !target.is_empty() && !target.starts_with([' ', '\t', '\n', '\r', '=']) {
                 return None;
             }
-            return Some(SetRoleTarget {
-                statement: "SET ROLE",
-                is_reset: Self::is_role_reset_target(target),
-            });
+            return Some(SetRoleTarget);
         }
         None
-    }
-
-    /// `NONE` / `DEFAULT` (and an empty tail) mean "return to the default
-    /// identity", which is genuinely a no-op here — there is only one identity.
-    fn is_role_reset_target(target: &str) -> bool {
-        let target = target.trim().trim_start_matches('=').trim();
-        target.is_empty() || target.eq_ignore_ascii_case("NONE") || target.eq_ignore_ascii_case("DEFAULT")
     }
 
     /// v01.4: classify `DEALLOCATE [PREPARE] { name | ALL }`. `None` when the
@@ -6879,6 +6951,12 @@ pub(crate) fn sqlstate_for_error(error: &Error) -> &'static str {
     if error.is_applied_publication_failure() {
         return sqlstate::SYSTEM_ERROR; // 58000
     }
+    // A server-control statement outside an admin session (`crate::admin`),
+    // or a statement the role may not run (the privilege gate), whatever error
+    // kind carried the refusal out.
+    if crate::admin::is_admin_required_error(error) || crate::privileges::gate::is_permission_error(error) {
+        return sqlstate::INSUFFICIENT_PRIVILEGE; // 42501
+    }
 
     match error {
         Error::ConstraintViolation(message) => {
@@ -7172,10 +7250,20 @@ fn message_names_a_column(lower: &str) -> bool {
 fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     use crate::network::protocol::sqlstate;
 
+    if let Some(code) = crate::rls::sqlstate_for_message(message) {
+        return code;
+    }
     if message.contains(crate::error::APPLIED_PUBLICATION_FAILURE_MARKER) {
         return sqlstate::SYSTEM_ERROR; // 58000, before nested cause markers
     }
 
+    // Generated columns: a direct write, and an expression PostgreSQL refuses.
+    if message.contains(crate::generated_columns::GENERATED_COLUMN_WRITE_MARKER) {
+        return sqlstate::GENERATED_ALWAYS; // 428C9
+    }
+    if message.contains(crate::generated_columns::GENERATION_EXPRESSION_INVALID_MARKER) {
+        return sqlstate::INVALID_OBJECT_DEFINITION; // 42P17
+    }
     let lower = message.to_ascii_lowercase();
     let not_found = lower.contains("not found") || lower.contains("does not exist") || lower.contains("doesn't exist");
 
@@ -7522,6 +7610,10 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
         // (column_default_for_update, src/sql/planner.rs) — a deliberate
         // refusal, not an internal fault.
         sqlstate::FEATURE_NOT_SUPPORTED // 0A000
+    } else if message.contains(crate::privileges::statement::DEPENDENT_PRIVILEGES_EXIST) {
+        "2BP01" // dependent_objects_still_exist
+    } else if message_names_a_role(&lower) && lower.contains(crate::privileges::statement::ROLE_MEMBERSHIP_CYCLE) {
+        "42P17" // invalid_object_definition: a role grant that closes a cycle
     } else if message_names_a_role(&lower) && (lower.contains("is reserved") || lower.contains("built-in role")) {
         sqlstate::INSUFFICIENT_PRIVILEGE // 42501
     } else if message_names_a_role(&lower) && lower.contains("already exists") {
@@ -7578,19 +7670,9 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     }
 }
 
-/// A recognised `SET ROLE` / `SET SESSION AUTHORIZATION` statement.
-///
-/// Exists because acknowledging those with `CommandComplete("SET")` and doing
-/// nothing — the pre-4.20 behaviour — told a client it had dropped to a
-/// restricted identity when it had not. HeliosDB has no session identity to
-/// switch to and enforces no privileges, so the honest answer is an error.
-pub(super) struct SetRoleTarget {
-    /// Canonical statement name, for the error message.
-    statement: &'static str,
-    /// `NONE` / `DEFAULT`: "return to the default identity", which IS a
-    /// genuine no-op here and keeps the plain `SET` acknowledgement.
-    is_reset: bool,
-}
+/// A recognised `SET ROLE` / `SET SESSION AUTHORIZATION` statement. It is run
+/// on the session, never acknowledged with a bare `CommandComplete("SET")`.
+pub(super) struct SetRoleTarget;
 
 /// Detail/hint fields for the ErrorResponse, keyed on the mapped SQLSTATE.
 ///
@@ -7840,6 +7922,7 @@ mod failed_transaction_state_tests {
         let (stream, client) = tokio::io::duplex(4096);
         (
             PgConnectionHandler {
+                admin: crate::admin::SessionOrigin::tcp(false),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,
@@ -7988,6 +8071,7 @@ mod show_branches_wire_tests {
         let (stream, client) = tokio::io::duplex(4096);
         (
             PgConnectionHandler {
+                admin: crate::admin::SessionOrigin::tcp(false),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,
@@ -8649,6 +8733,7 @@ mod md5_auth_wire_tests {
         let (stream, client) = tokio::io::duplex(4096);
         (
             PgConnectionHandler {
+                admin: crate::admin::SessionOrigin::tcp(false),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,

@@ -172,6 +172,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
         let Some(auth) = self.auth.clone() else {
             self.username = Some(hs.username.clone());
+            let _ = self.database.set_session_origin(
+                self.session_id,
+                crate::admin::SessionOrigin::mysql_authenticated(crate::admin::AuthKind::Trust),
+            );
             info!("User '{}' authenticated (trust)", hs.username);
             return Ok(());
         };
@@ -182,6 +186,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             return self.refuse_login(&auth, &hs.username, &outcome).await;
         }
         self.username = Some(hs.username.clone());
+        let _ = self.database.set_session_origin(
+            self.session_id,
+            crate::admin::SessionOrigin::mysql_authenticated(crate::admin::AuthKind::of_method(auth.method())),
+        );
         info!("User '{}' authenticated ({:?})", hs.username, auth.method());
         Ok(())
     }
@@ -208,7 +216,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             None
         };
 
-        if let Some(auth) = self.auth.clone() {
+        let auth_kind = if let Some(auth) = self.auth.clone() {
             // Always on a scramble of its own: the answer in the packet was
             // computed from the handshake's, which this connection already used.
             let _ = answer;
@@ -216,12 +224,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             if !matches!(outcome, LoginOutcome::Accepted) {
                 return self.refuse_login(&auth, &user, &outcome).await;
             }
-        }
+            crate::admin::AuthKind::of_method(auth.method())
+        } else {
+            crate::admin::AuthKind::Trust
+        };
 
         self.reset_session_state();
         self.username = Some(user);
         self.database
             .set_session_login_user(self.session_id, self.username.clone())?;
+        let _ = self.database.set_session_origin(
+            self.session_id,
+            crate::admin::SessionOrigin::mysql_authenticated(auth_kind),
+        );
         self.current_database = database;
         self.bind_current_database_tenant().await?;
         self.send_ok(0, 0).await
