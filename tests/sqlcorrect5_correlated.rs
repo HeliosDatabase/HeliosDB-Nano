@@ -185,3 +185,15 @@ fn aggregate_next_to_the_outer_column() {
         vec![vec![1, 1], vec![2, 0], vec![3, 2], vec![4, 1], vec![5, 0], vec![6, 0]]
     );
 }
+
+#[test]
+fn select_list_scalar_under_order_by_limit() {
+    let db = db();
+    // `ORDER BY <primary key> LIMIT k` may be served by the ordered index
+    // walk, which re-applies the select list after the scan.
+    let got = query_both(
+        &db,
+        "SELECT id, (SELECT COUNT(*) FROM acct AS a WHERE a.grp = acct.grp AND a.n = $1) FROM acct ORDER BY id LIMIT 3",
+    );
+    assert_eq!(got, vec![vec![1, 2], vec![2, 2], vec![3, 3]]);
+}

@@ -1240,6 +1240,17 @@ impl<'a> Executor<'a> {
             // this shortcut cannot bind a dependent residual before iteration.
             return Ok(None);
         }
+        // v05.4: the re-applied select list materialises its subqueries once
+        // (below); a correlated one (`SELECT id, (SELECT COUNT(*) FROM acct AS
+        // a WHERE a.grp = acct.grp) FROM acct ORDER BY id LIMIT 3`) must run
+        // per row, which the generic Project path does.
+        if project_wrap.as_ref().is_some_and(|(exprs, ..)| {
+            exprs
+                .iter()
+                .any(|e| self.expr_has_correlated_subquery(e, &actual_schema))
+        }) {
+            return Ok(None);
+        }
         // Residual filter: the FULL (materialized) predicate is re-applied
         // per row, so bound semantics stay identical to the generic path.
         let materialized_predicate = predicate.map(|p| self.materialize_subqueries(p)).transpose()?;
