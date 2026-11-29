@@ -88,6 +88,58 @@ pub(crate) fn affected_message(sql: &str, affected: u64) -> String {
     }
 }
 
+/// One piece of a script: a SQL statement or a backslash command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScriptItem {
+    /// A SQL statement (without its terminator).
+    Sql(String),
+    /// A backslash command, whole line.
+    Meta(String),
+}
+
+/// Split a script into SQL statements and backslash command lines. A line whose
+/// first non-blank character is a backslash is a command when no SQL statement
+/// is open; otherwise it belongs to the statement being typed.
+pub(crate) fn split_script(text: &str) -> Vec<ScriptItem> {
+    fn flush(buffer: &mut String, items: &mut Vec<ScriptItem>) {
+        if !buffer.trim().is_empty() {
+            items.extend(
+                pg_split_sql_respecting_quotes(buffer)
+                    .into_iter()
+                    .map(|s| ScriptItem::Sql(s.trim().to_string())),
+            );
+        }
+        buffer.clear();
+    }
+    let mut items = Vec::new();
+    let mut buffer = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let open = !pg_split_sql_respecting_quotes(&buffer).is_empty() && !buffer.trim_end().ends_with(';');
+        if trimmed.starts_with('\\') && !open {
+            flush(&mut buffer, &mut items);
+            items.push(ScriptItem::Meta(trimmed.to_string()));
+        } else {
+            buffer.push_str(line);
+            buffer.push('\n');
+        }
+    }
+    flush(&mut buffer, &mut items);
+    items
+}
+
+/// Run one backslash command of a script. `Ok(true)` means quit.
+fn run_meta(db: &EmbeddedDatabase, line: &str) -> Result<bool, String> {
+    let Some(command) = super::MetaCommand::parse(line) else {
+        return Err(format!("Unknown meta command: {line}. Type \\h for help."));
+    };
+    match command.execute(db, false, None) {
+        Ok(super::commands::MetaCommandResult::Quit) => Ok(true),
+        Ok(_) => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Run the statements of `options` against `db`; returns the exit code.
 ///
 /// `stdin` is read only when a file is `-`.
@@ -120,10 +172,7 @@ pub fn run_batch(
         }
         texts.push(text);
     }
-    let statements: Vec<String> = texts
-        .iter()
-        .flat_map(|text| pg_split_sql_respecting_quotes(text))
-        .collect();
+    let statements: Vec<ScriptItem> = texts.iter().flat_map(|text| split_script(text)).collect();
 
     let mut writer: Box<dyn ResultWriter> = writer_for(
         options.format,
@@ -160,8 +209,29 @@ pub fn run_batch(
                 return Ok(());
             }
         }
-        for (index, statement) in statements.iter().enumerate() {
-            let sql = pg_skip_leading_comments(statement).trim();
+        for (index, item) in statements.iter().enumerate() {
+            let sql = match item {
+                ScriptItem::Sql(statement) => pg_skip_leading_comments(statement).trim(),
+                ScriptItem::Meta(line) => {
+                    out.flush()?;
+                    match run_meta(db, line) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(message) => {
+                            report_error(err, options.format, index + 1, line, &message)?;
+                            failed = true;
+                            if options.single_transaction {
+                                let _ = run("ROLLBACK", 0, out, err)?;
+                                return Ok(());
+                            }
+                            if options.on_error_stop {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
             if sql.is_empty() {
                 continue;
             }
@@ -223,6 +293,29 @@ mod tests {
             format,
             ..BatchOptions::default()
         }
+    }
+
+    #[test]
+    fn a_script_mixes_commands_and_statements() {
+        let items = split_script("CREATE TABLE t (a INT);\n\\dt\nSELECT 1\n;\n  \\q\n");
+        assert_eq!(
+            items,
+            vec![
+                ScriptItem::Sql("CREATE TABLE t (a INT)".into()),
+                ScriptItem::Meta("\\dt".into()),
+                ScriptItem::Sql("SELECT 1".into()),
+                ScriptItem::Meta("\\q".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_backslash_command_runs_and_an_unknown_one_exits_3() {
+        let (code, _, err) = run(&commands(&["CREATE TABLE t (a INT); \n\\dt"], OutputFormat::Csv));
+        assert_eq!((code, err.as_str()), (0, ""));
+        let (code, _, err) = run(&commands(&["\\nosuchcommand"], OutputFormat::Csv));
+        assert_eq!(code, EXIT_STATEMENT);
+        assert!(err.contains("Unknown meta command"), "{err}");
     }
 
     #[test]
