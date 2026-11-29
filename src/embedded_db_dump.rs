@@ -898,7 +898,8 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
     /// policies go with it exactly as they do for the statement.
     fn drop_table_for_restore(&mut self, table: &str) -> Result<()> {
         use crate::storage::dump::sql_text;
-        self.execute(&format!("DROP TABLE {}", sql_text::quote_ident(table)))?;
+        // `table` is a catalog key: one of another schema is `schema.table`.
+        self.execute(&format!("DROP TABLE {}", sql_text::quote_table_name(table)))?;
         Ok(())
     }
 
