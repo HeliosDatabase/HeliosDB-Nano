@@ -116,6 +116,7 @@ fn postgres_dialect_dump_loads_into_postgresql_with_zero_errors() {
         tables: None,
         schema_only: false,
         data_only: false,
+        exclude_tables: Vec::new(),
     }
     .execute()
     .unwrap();

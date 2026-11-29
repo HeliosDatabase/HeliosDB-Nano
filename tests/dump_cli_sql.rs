@@ -49,6 +49,7 @@ fn cmd(data: &Path, out: &Path) -> DumpCommand {
         tables: None,
         schema_only: false,
         data_only: false,
+        exclude_tables: Vec::new(),
     }
 }
 
@@ -191,9 +192,15 @@ fn sql_only_flags_are_refused_for_binary() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
     fixture(&data);
+    // --tables and --schema-only now apply to a binary dump too; --data-only
+    // and --dialect stay SQL-only.
     let mut c = cmd(&data, &dir.path().join("x.heliodump"));
     c.format = "binary".into();
-    c.tables = Some(vec!["orders".into()]);
+    c.data_only = true;
+    assert!(c.execute().is_err());
+    let mut c = cmd(&data, &dir.path().join("y.heliodump"));
+    c.format = "binary".into();
+    c.dialect = "postgres".into();
     assert!(c.execute().is_err());
     let mut c = cmd(&data, &dir.path().join("x.sql"));
     c.dialect = "oracle".into();

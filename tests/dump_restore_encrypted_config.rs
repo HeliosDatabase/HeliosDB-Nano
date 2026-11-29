@@ -47,6 +47,7 @@ fn dump_cmd(data: &Path, out: &Path, config: Option<&Path>) -> DumpCommand {
         tables: None,
         schema_only: false,
         data_only: false,
+        exclude_tables: Vec::new(),
     }
 }
 
@@ -59,6 +60,12 @@ fn restore_cmd(input: &Path, target: &Path, config: Option<&Path>) -> RestoreCom
         verbose: false,
         no_validate: false,
         config: config.map(Path::to_path_buf),
+        tables: None,
+        exclude_tables: Vec::new(),
+        schema_only: false,
+        data_only: false,
+        clean: false,
+        if_not_exists: false,
     }
 }
 

@@ -1,8 +1,8 @@
 //! Implementation of dump/restore traits for EmbeddedDatabase
 
 use crate::storage::dump::{
-    DatabaseInterface, DatabaseRestoreInterface, IndexDump, IndexMetadata, RestoreValidation, SchemaObjects,
-    SequenceDump, ViewDump,
+    DatabaseInterface, DatabaseRestoreInterface, DumpSnapshot, IndexDump, IndexMetadata, RestoreValidation,
+    SchemaObjects, SequenceDump, ViewDump,
 };
 use crate::{EmbeddedDatabase, Error, Result, Schema, Tuple, Value};
 
@@ -234,6 +234,44 @@ impl DatabaseInterface for EmbeddedDatabase {
     fn list_tables(&self) -> Result<Vec<String>> {
         let catalog = self.storage.catalog();
         catalog.list_tables()
+    }
+
+    /// A read-only storage transaction: its snapshot is the dump's commit point
+    /// and it keeps the versions it reads from the version collector until the
+    /// dump ends (dropped uncommitted, it writes nothing). Without version
+    /// history there is no older version to read, so current rows are read.
+    fn open_dump_snapshot(&self) -> Result<Option<DumpSnapshot>> {
+        if !self.storage.config().storage.time_travel_enabled {
+            return Ok(None);
+        }
+        let txn = self.storage.begin_transaction()?;
+        Ok(Some(DumpSnapshot::new(txn.snapshot_id(), Box::new(txn))))
+    }
+
+    fn scan_table_at_dump_snapshot(&self, table: &str, snapshot: Option<&DumpSnapshot>) -> Result<Vec<Tuple>> {
+        let Some(snapshot) = snapshot else {
+            return self.storage.scan_table(table);
+        };
+        // A table no commit touched after the snapshot reads its current rows
+        // (the same gate in-transaction readers use); re-checked after the scan.
+        let unchanged = || {
+            self.storage
+                .write_watermarks_arc()
+                .get(table)
+                .is_some_and(|wm| *wm <= snapshot.timestamp)
+        };
+        if unchanged() {
+            let rows = self.storage.scan_table(table)?;
+            if unchanged() {
+                return Ok(rows);
+            }
+        }
+        let mut rows = self
+            .storage
+            .scan_table_at_transaction_snapshot(table, snapshot.timestamp)?;
+        // The snapshot path visits rows in hash order; keep the dump in row order.
+        rows.sort_by_key(|t| t.row_id);
+        Ok(rows)
     }
 
     fn get_table_schema(&self, table: &str) -> Result<Schema> {
@@ -867,6 +905,21 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                  and restore again.",
             ));
         }
+        Ok(())
+    }
+
+    fn existing_tables(&self) -> Result<Vec<String>> {
+        self.storage.catalog().list_tables()
+    }
+
+    /// `--clean`: through `DROP TABLE`, so its indexes, constraints and
+    /// policies go with it exactly as they do for the statement.
+    fn drop_table_for_restore(&mut self, table: &str) -> Result<()> {
+        use crate::storage::dump::sql_text;
+        // `table` is a catalog key: one of another schema is `schema.table`.
+        // IF EXISTS: a table that went with an earlier drop of this restore
+        // (dropping a table can take others with it) is dropped already.
+        self.execute(&format!("DROP TABLE IF EXISTS {}", sql_text::quote_table_name(table)))?;
         Ok(())
     }
 

@@ -383,6 +383,33 @@ pub trait DatabaseInterface: Send + Sync {
     fn get_trigger_statements(&self) -> Result<Vec<TriggerDump>> {
         Ok(Vec::new())
     }
+
+    /// Open one read snapshot for a whole dump, so every table's rows come from
+    /// the same commit point. `None` (the default) reads current rows.
+    fn open_dump_snapshot(&self) -> Result<Option<DumpSnapshot>> {
+        Ok(None)
+    }
+
+    /// The rows of `table` at `snapshot`, or current rows when there is none.
+    fn scan_table_at_dump_snapshot(&self, table: &str, snapshot: Option<&DumpSnapshot>) -> Result<Vec<Tuple>> {
+        let _ = snapshot;
+        self.scan_table(table)
+    }
+}
+
+/// A read snapshot held open while a dump runs ([`DatabaseInterface::open_dump_snapshot`]).
+pub struct DumpSnapshot {
+    /// The snapshot timestamp the rows are read at.
+    pub timestamp: u64,
+    /// Whatever keeps the snapshot readable (it is released on drop).
+    _hold: Box<dyn std::any::Any>,
+}
+
+impl DumpSnapshot {
+    /// A snapshot at `timestamp`, kept readable for as long as `hold` lives.
+    pub fn new(timestamp: u64, hold: Box<dyn std::any::Any>) -> Self {
+        Self { timestamp, _hold: hold }
+    }
 }
 
 /// Database interface for restore operations
@@ -446,6 +473,26 @@ pub trait DatabaseRestoreInterface {
     /// `ALTER TABLE … ADD CONSTRAINT … UNIQUE` would fail partway through.)
     fn begin_restore(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// The tables the target already holds, asked once before the first
+    /// write so a restore that would collide with one is refused (or, with
+    /// `--clean` / `--if-not-exists`, handled) before anything changes.
+    ///
+    /// Defaulted to none: an implementor that does not override it restores
+    /// exactly as before.
+    fn existing_tables(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// `--clean`: drop a table the dump is about to recreate.
+    ///
+    /// Defaulted to a refusal, so `--clean` on a target that cannot drop says
+    /// so before anything is written.
+    fn drop_table_for_restore(&mut self, table: &str) -> Result<()> {
+        Err(Error::storage(format!(
+            "this restore target cannot drop table \"{table}\" for --clean"
+        )))
     }
 
     /// Drain the non-fatal notes phases B and C accumulated (a dangling FK
@@ -532,15 +579,44 @@ impl DumpManager {
         let start_time = Instant::now();
 
         // Dispatch based on format
+        let narrows = opts.tables.is_some() || !opts.exclude_tables.is_empty();
         let metadata = match opts.format {
-            DumpOutputFormat::Binary => match opts.mode {
-                DumpMode::Full => self.create_full_dump(&opts.output_path, db)?,
-                DumpMode::Incremental => self.create_incremental_dump(&opts.output_path, db, opts.append)?,
-            },
+            DumpOutputFormat::Binary => {
+                if opts.sql.data_only {
+                    return Err(Error::config(
+                        "a binary dump always carries the table definitions (its rows are read through them); \
+                         dump everything and restore with --data-only instead",
+                    ));
+                }
+                match opts.mode {
+                    DumpMode::Full => self.create_full_dump_selected(
+                        &opts.output_path,
+                        db,
+                        opts.tables.as_deref(),
+                        &opts.exclude_tables,
+                        opts.sql.schema_only,
+                    )?,
+                    DumpMode::Incremental => {
+                        if narrows || opts.sql.schema_only {
+                            return Err(Error::config(
+                                "--append writes the changed tables; --tables, --exclude-table and \
+                                 --schema-only apply to a full dump",
+                            ));
+                        }
+                        self.create_incremental_dump(&opts.output_path, db, opts.append)?
+                    }
+                }
+            }
             DumpOutputFormat::Sql => {
                 let mut sql = opts.sql.clone();
                 if sql.tables.is_none() {
                     sql.tables = opts.tables.clone();
+                }
+                if !opts.exclude_tables.is_empty() {
+                    let all = db.list_tables()?;
+                    Self::refuse_unknown_tables(&all, sql.tables.as_deref(), &opts.exclude_tables)?;
+                    let base = sql.tables.take().unwrap_or(all);
+                    sql.tables = Some(base.into_iter().filter(|t| !opts.exclude_tables.contains(t)).collect());
                 }
                 self.create_sql_dump_with(&opts.output_path, db, &sql)?
             }
@@ -679,6 +755,7 @@ impl DumpManager {
         let write_ddl = !options.data_only;
         let write_data = !options.schema_only;
         let w = |e: std::io::Error| Error::storage(format!("Failed to write SQL dump: {}", e));
+        let snapshot = db.open_dump_snapshot()?;
 
         // Header. Every line is a `--` comment, so the whole block is attached
         // to the first statement by the script splitter and stripped off again
@@ -850,7 +927,7 @@ impl DumpManager {
                 // (DICTIONARY / CAS / columnar) back to the stored value.
                 // `sql_text::value_literal` still refuses a `DictRef`/`CasRef`/
                 // `ColumnarRef` outright rather than emitting a placeholder.
-                let rows = db.scan_table(table)?;
+                let rows = db.scan_table_at_dump_snapshot(table, snapshot.as_ref())?;
                 if rows.is_empty() {
                     continue;
                 }
@@ -978,6 +1055,7 @@ impl DumpManager {
             &opts.input_path,
             db,
             RestoreValidation::from_validate_flag(opts.validate_constraints),
+            &RestoreSelection::from_options(opts),
         )?;
 
         let duration_ms = start_time.elapsed().as_millis() as u64;
@@ -1002,6 +1080,52 @@ impl DumpManager {
     /// # Returns
     /// Metadata about the created dump including size and checksum
     pub fn create_full_dump<D: DatabaseInterface>(&self, output_path: &Path, db: &D) -> Result<DumpMetadata> {
+        self.create_full_dump_selected(output_path, db, None, &[], false)
+    }
+
+    /// Refuse a table name given to `--tables` / `--exclude-table` that the
+    /// database (or dump) does not hold, naming what it does hold.
+    fn refuse_unknown_tables(holds: &[String], only: Option<&[String]>, exclude: &[String]) -> Result<()> {
+        let mut missing: Vec<&str> = only
+            .into_iter()
+            .flatten()
+            .chain(exclude.iter())
+            .filter(|t| !holds.contains(t))
+            .map(String::as_str)
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(Error::query_execution(format!(
+            "no such table(s): {} (the database holds: {})",
+            missing.join(", "),
+            holds.join(", ")
+        )))
+    }
+
+    /// [`Self::create_full_dump`] of part of the database: only the tables in
+    /// `only` (all when `None`) minus `exclude`, and with `schema_only` every
+    /// table is written without rows. A name the database does not hold is
+    /// refused before the file is created. A dump of selected tables leaves
+    /// out the sequences and views (database-wide objects) and records that
+    /// it did, so a restore reports it.
+    pub fn create_full_dump_selected<D: DatabaseInterface>(
+        &self,
+        output_path: &Path,
+        db: &D,
+        only: Option<&[String]>,
+        exclude: &[String],
+        schema_only: bool,
+    ) -> Result<DumpMetadata> {
+        let narrows = only.is_some() || !exclude.is_empty();
+        if narrows {
+            Self::refuse_unknown_tables(&db.list_tables()?, only, exclude)?;
+        }
+        let selected =
+            |table: &str| only.is_none_or(|o| o.iter().any(|t| t == table)) && !exclude.iter().any(|t| t == table);
+
         let start_time = Instant::now();
         let dump_id = self.get_next_dump_id();
         let mut metadata = DumpMetadata::new(dump_id, DumpType::Full);
@@ -1035,13 +1159,37 @@ impl DumpManager {
         // restoring manager happens to be configured with (HDB-003 1b).
         metadata.compression = Some(self.compression);
 
+        // One snapshot for every table's rows.
+        let snapshot = db.open_dump_snapshot()?;
+
         // Get all tables
-        let tables = db.list_tables()?;
+        let tables: Vec<String> = db.list_tables()?.into_iter().filter(|t| selected(t)).collect();
         metadata.table_count = tables.len() as u32;
         // v10.12 (format v3): written as one SCHM section before ENDD.
-        let objects = db.get_schema_objects()?;
+        let mut objects = db.get_schema_objects()?;
         // Triggers and their functions: one TRGS section, only when there are any.
-        let trigger_statements = db.get_trigger_statements()?;
+        let mut trigger_statements = db.get_trigger_statements()?;
+        if narrows {
+            if !objects.sequences.is_empty() || !objects.views.is_empty() {
+                objects.not_carried.push(format!(
+                    "{} sequence(s) and {} view(s): this dump holds selected tables only",
+                    objects.sequences.len(),
+                    objects.views.len()
+                ));
+            }
+            if !trigger_statements.is_empty() {
+                objects
+                    .not_carried
+                    .push("triggers: this dump holds selected tables only".to_string());
+                trigger_statements.clear();
+            }
+            objects.sequences.clear();
+            objects.views.clear();
+            objects.identity_columns.retain(|(t, _)| selected(t));
+            objects.indexes.retain(|i| selected(&i.table));
+            objects.row_security.retain(|r| selected(&r.table));
+            objects.comments.retain(|c| c.table.as_deref().is_some_and(selected));
+        }
 
         let mut total_rows = 0u64;
         let mut uncompressed_bytes = 0u64;
@@ -1096,8 +1244,12 @@ impl DumpManager {
             // after the index blob and before the row count.
             uncompressed_bytes += Self::write_table_constraints(&mut writer, db, table)?;
 
-            // Scan and write rows
-            let rows = db.scan_table(table)?;
+            // Scan and write rows (none for a schema-only dump)
+            let rows = if schema_only {
+                Vec::new()
+            } else {
+                db.scan_table_at_dump_snapshot(table, snapshot.as_ref())?
+            };
             let row_count = rows.len() as u64;
             total_rows += row_count;
 
@@ -1449,8 +1601,61 @@ impl DumpManager {
     /// # Returns
     /// Ok(()) on success
     pub fn restore_from_dump<D: DatabaseRestoreInterface>(&self, input_path: &Path, db: &mut D) -> Result<()> {
-        self.restore_from_dump_stats(input_path, db, RestoreValidation::Strict)
+        self.restore_from_dump_stats(input_path, db, RestoreValidation::Strict, &RestoreSelection::default())
             .map(|_| ())
+    }
+
+    /// Restore exactly the named tables from a dump: their definitions, rows,
+    /// constraints, indexes, identity columns, policies and comments. A name the
+    /// dump does not hold is refused before anything is written. Views and
+    /// sequences are database-wide objects and are not part of a table restore.
+    pub fn restore_tables_from_dump<D: DatabaseRestoreInterface>(
+        &self,
+        input_path: &Path,
+        db: &mut D,
+        tables: &[String],
+    ) -> Result<()> {
+        let selection = RestoreSelection {
+            tables: Some(tables.to_vec()),
+            ..RestoreSelection::default()
+        };
+        self.restore_from_dump_stats(input_path, db, RestoreValidation::Strict, &selection)
+            .map(|_| ())
+    }
+
+    /// Verify a dump file without restoring it: the recorded checksum and every
+    /// section's structure. Returns the table names it holds.
+    pub fn verify_dump(&self, path: &Path) -> Result<Vec<String>> {
+        super::verify::verify_dump_file(path).map(|layout| layout.tables)
+    }
+
+    /// `--clean`: drop the tables a restore is about to recreate. A table
+    /// another one still references may refuse to go first, so the drops are
+    /// repeated while any of them succeeds.
+    fn drop_for_clean<D: DatabaseRestoreInterface>(db: &mut D, tables: &[String]) -> Result<()> {
+        let mut left: Vec<&String> = tables.iter().collect();
+        loop {
+            let before = left.len();
+            let mut last_error: Option<Error> = None;
+            left.retain(|table| match db.drop_table_for_restore(table) {
+                Ok(()) => false,
+                Err(e) => {
+                    last_error = Some(e);
+                    true
+                }
+            });
+            if left.is_empty() {
+                return Ok(());
+            }
+            if left.len() == before {
+                let names: Vec<&str> = left.iter().map(|t| t.as_str()).collect();
+                let reason = last_error.map(|e| e.to_string()).unwrap_or_default();
+                return Err(Error::query_execution(format!(
+                    "--clean could not drop table(s) {}: {reason}",
+                    names.join(", ")
+                )));
+            }
+        }
     }
 
     /// [`Self::restore_from_dump`] plus the counters `restore` reports.
@@ -1463,15 +1668,99 @@ impl DumpManager {
         input_path: &Path,
         db: &mut D,
         validation: RestoreValidation,
+        selection: &RestoreSelection,
     ) -> Result<RestoreStats> {
         info!("Starting restore from {}", input_path.display());
 
-        // Validate dump first
-        self.validate_dump(input_path)?;
+        // Verify the whole file (checksum and structure) before anything is
+        // written; a damaged file is refused with the section named.
+        if !input_path.exists() {
+            return Err(Error::storage("Dump file does not exist"));
+        }
+        let layout = super::verify::verify_dump_file(input_path)?;
+        if selection.schema_only && selection.data_only {
+            return Err(Error::query_execution(
+                "--schema-only and --data-only cannot be used together",
+            ));
+        }
+        let only = selection.tables.as_deref();
+        let named = only.into_iter().flatten().chain(selection.exclude_tables.iter());
+        let mut missing: Vec<&str> = named
+            .filter(|t| !layout.tables.iter().any(|d| d == *t))
+            .map(String::as_str)
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if !missing.is_empty() {
+            return Err(Error::query_execution(format!(
+                "table(s) not in the dump: {} (the dump holds: {})",
+                missing.join(", "),
+                layout.tables.join(", ")
+            )));
+        }
+        let selected = |table: &str| {
+            only.is_none_or(|o| o.iter().any(|t| t == table)) && !selection.exclude_tables.iter().any(|t| t == table)
+        };
 
         // Ask the target whether it can be restored into AT ALL, before the
         // first table is created — a refusal here leaves the target untouched.
         db.begin_restore()?;
+
+        // The dump's selected tables the target already holds. Decided here,
+        // before the first write: refused, dropped (`--clean`) or kept
+        // (`--if-not-exists`). A data-only restore needs every one of them.
+        let existing = db.existing_tables()?;
+        let mut dump_tables: Vec<&str> = layout
+            .tables
+            .iter()
+            .map(String::as_str)
+            .filter(|t| selected(t))
+            .collect();
+        dump_tables.sort_unstable();
+        dump_tables.dedup();
+        let mut kept: Vec<String> = Vec::new();
+        let mut restore_notes: Vec<String> = Vec::new();
+        if selection.data_only {
+            let absent: Vec<&str> = dump_tables
+                .iter()
+                .copied()
+                .filter(|t| !existing.iter().any(|e| e == t))
+                .collect();
+            if !absent.is_empty() {
+                return Err(Error::query_execution(format!(
+                    "a data-only restore loads rows into existing tables; the target lacks: {}",
+                    absent.join(", ")
+                )));
+            }
+        } else {
+            let collisions: Vec<String> = dump_tables
+                .iter()
+                .filter(|t| existing.iter().any(|e| e == *t))
+                .map(|t| (*t).to_string())
+                .collect();
+            if !collisions.is_empty() {
+                match selection.existing {
+                    RestoreExisting::Refuse => {
+                        return Err(Error::query_execution(format!(
+                            "the target already holds table(s) the dump creates: {}. Restore into an empty \
+                             database, or use --clean (drop them first) or --if-not-exists (keep them)",
+                            collisions.join(", ")
+                        )));
+                    }
+                    RestoreExisting::Clean => Self::drop_for_clean(db, &collisions)?,
+                    RestoreExisting::IfNotExists => {
+                        for table in &collisions {
+                            restore_notes.push(format!(
+                                "table \"{table}\" already exists in the target and was kept as it is \
+                                 (--if-not-exists): its definition and rows were not restored"
+                            ));
+                        }
+                        kept = collisions;
+                    }
+                }
+            }
+        }
+        let wanted = |table: &str| selected(table) && !kept.iter().any(|k| k == table);
 
         // Drop anything a previous (possibly failed) restore left behind, so
         // this report only carries this restore's notes.
@@ -1645,12 +1934,14 @@ impl DumpManager {
                 crate::sql::TableConstraints::default()
             };
 
-            // Create table
-            db.create_table(&table, schema)?;
-
-            // Restore indexes
-            for index in indexes {
-                db.create_index(&table, &index)?;
+            let restore_this = wanted(table.as_str());
+            // `--schema-only` reads past the rows; `--data-only` creates nothing.
+            let load_rows = restore_this && !selection.schema_only;
+            if restore_this && !selection.data_only {
+                db.create_table(&table, schema)?;
+                for index in indexes {
+                    db.create_index(&table, &index)?;
+                }
             }
 
             // Read row count
@@ -1674,6 +1965,13 @@ impl DumpManager {
                     break;
                 }
 
+                if !load_rows {
+                    reader
+                        .seek_relative(i64::from(batch_len))
+                        .map_err(|e| Error::storage(format!("Failed to skip batch: {}", e)))?;
+                    continue;
+                }
+
                 let mut batch_bytes = vec![0u8; batch_len as usize];
                 reader
                     .read_exact(&mut batch_bytes)
@@ -1694,7 +1992,11 @@ impl DumpManager {
                 }
             }
 
-            if rows_read != row_count {
+            if !restore_this {
+                continue;
+            }
+
+            if load_rows && rows_read != row_count {
                 warn!(
                     "Row count mismatch for table {}: expected {}, got {}",
                     table, row_count, rows_read
@@ -1704,7 +2006,9 @@ impl DumpManager {
             if !restored_tables.iter().any(|t| t == &table) {
                 restored_tables.push(table.clone());
             }
-            pending_constraints.push((table, constraints));
+            if !selection.data_only {
+                pending_constraints.push((table, constraints));
+            }
 
             total_tables += 1;
             total_rows += rows_read;
@@ -1726,11 +2030,34 @@ impl DumpManager {
 
         // v10.12: sequences, identity columns, indexes and views — after the
         // rows and the constraints, so a UNIQUE index validates the data.
-        if let Some(objects) = &schema_objects {
-            db.restore_schema_objects(objects)?;
+        // A data-only restore creates none of them: they exist in the target.
+        if let Some(mut objects) = schema_objects.filter(|_| !selection.data_only) {
+            if selection.narrows_tables() || !kept.is_empty() {
+                if !objects.sequences.is_empty() || !objects.views.is_empty() {
+                    restore_notes.push(format!(
+                        "only part of the dump's tables was restored, so its {} sequence(s) and {} view(s) were not",
+                        objects.sequences.len(),
+                        objects.views.len()
+                    ));
+                }
+                objects.sequences.clear();
+                objects.views.clear();
+                objects.not_carried.clear();
+                objects.identity_columns.retain(|(t, _)| wanted(t.as_str()));
+                objects.indexes.retain(|i| wanted(i.table.as_str()));
+                objects.row_security.retain(|r| wanted(r.table.as_str()));
+                objects.comments.retain(|c| c.table.as_deref().is_some_and(wanted));
+            }
+            db.restore_schema_objects(&objects)?;
         }
         // The triggers, once every row is in: restored rows do not fire them.
-        db.restore_trigger_statements(&trigger_statements)?;
+        if !selection.data_only && !trigger_statements.is_empty() {
+            if selection.narrows_tables() || !kept.is_empty() {
+                restore_notes.push("only part of the dump's tables was restored, so its triggers were not".to_string());
+            } else {
+                db.restore_trigger_statements(&trigger_statements)?;
+            }
+        }
 
         // Phase C: validate the restored rows against the COMPLETE graph.
         // Every table is validated even after one fails, so an operator fixing
@@ -1745,7 +2072,8 @@ impl DumpManager {
         // Drained BEFORE the failure return: these notes are exactly the
         // diagnostics that explain a failed restore, and the next restore would
         // otherwise throw them away.
-        let warnings = db.take_restore_warnings();
+        let mut warnings = restore_notes;
+        warnings.extend(db.take_restore_warnings());
         for warning in &warnings {
             warn!("Restore warning: {}", warning);
         }
@@ -1821,9 +2149,9 @@ impl DumpManager {
             return Err(Error::storage(format!("Unsupported dump version: {}", version)));
         }
 
-        // Verify checksum
+        // Verify the recorded checksum and every section's structure.
         drop(reader);
-        let _checksum = self.calculate_checksum(path)?;
+        super::verify::verify_dump_file(path)?;
 
         debug!("Dump file validation passed: {}", path.display());
 
@@ -2098,8 +2426,12 @@ pub struct DumpOptions {
     pub connection: Option<String>,
     pub format: DumpOutputFormat,
     /// v10.13: dialect and section switches of a `--format sql` dump.
-    /// `tables` above is the table filter for both.
+    /// `tables` above is the table filter for both. `schema_only` is honoured
+    /// by the binary format too (the tables are written without rows).
     pub sql: SqlDumpOptions,
+    /// Tables left out of the dump (`--exclude-table`), both formats. A name
+    /// the database does not hold is refused.
+    pub exclude_tables: Vec<String>,
 }
 
 impl Default for DumpOptions {
@@ -2114,6 +2446,7 @@ impl Default for DumpOptions {
             connection: None,
             format: DumpOutputFormat::Binary,
             sql: SqlDumpOptions::default(),
+            exclude_tables: Vec::new(),
         }
     }
 }
@@ -2140,6 +2473,66 @@ pub struct RestoreOptions {
     /// and the restore succeeds; the constraints are registered either way, so
     /// the restored database still rejects NEW violations.
     pub validate_constraints: bool,
+    /// Tables of the dump that are not restored (`--exclude-table`). A name
+    /// the dump does not hold is refused.
+    pub exclude_tables: Vec<String>,
+    /// Definitions only: tables, constraints, indexes, sequences, views,
+    /// comments and policies, no rows (`--schema-only`).
+    pub schema_only: bool,
+    /// Rows only, into tables that already exist in the target
+    /// (`--data-only`); no definition is created.
+    pub data_only: bool,
+    /// What happens when a table the dump creates already exists in the target.
+    pub existing: RestoreExisting,
+}
+
+/// What a restore does with a table of the dump that already exists in the
+/// target database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RestoreExisting {
+    /// Refuse the restore before anything is written, naming the tables.
+    #[default]
+    Refuse,
+    /// `--clean`: drop those tables first, then restore them from the dump.
+    Clean,
+    /// `--if-not-exists`: keep those tables as they are (definition and rows)
+    /// and restore the others; each kept table is reported as a warning.
+    IfNotExists,
+}
+
+/// Which part of a dump one restore covers ([`RestoreOptions`] without the
+/// paths and flags that do not change what is written).
+#[derive(Debug, Clone, Default)]
+pub struct RestoreSelection {
+    /// Only these tables (refused when the dump does not hold one).
+    pub tables: Option<Vec<String>>,
+    /// Not these tables (refused when the dump does not hold one).
+    pub exclude_tables: Vec<String>,
+    /// No rows.
+    pub schema_only: bool,
+    /// No definitions; the tables must exist in the target.
+    pub data_only: bool,
+    /// Tables that already exist in the target.
+    pub existing: RestoreExisting,
+}
+
+impl RestoreSelection {
+    /// The selection a [`RestoreOptions`] asks for.
+    pub fn from_options(opts: &RestoreOptions) -> Self {
+        Self {
+            tables: opts.tables.clone(),
+            exclude_tables: opts.exclude_tables.clone(),
+            schema_only: opts.schema_only,
+            data_only: opts.data_only,
+            existing: opts.existing,
+        }
+    }
+
+    /// True when only part of the dump's tables is restored, so the
+    /// database-wide objects (sequences, views) are left out.
+    fn narrows_tables(&self) -> bool {
+        self.tables.is_some() || !self.exclude_tables.is_empty()
+    }
 }
 
 impl Default for RestoreOptions {
@@ -2152,6 +2545,10 @@ impl Default for RestoreOptions {
             verbose: false,
             connection: None,
             validate_constraints: true,
+            exclude_tables: Vec::new(),
+            schema_only: false,
+            data_only: false,
+            existing: RestoreExisting::Refuse,
         }
     }
 }

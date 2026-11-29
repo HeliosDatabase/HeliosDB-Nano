@@ -1,6 +1,6 @@
 //! Restore command implementation
 
-use crate::storage::{DumpCompressionType, DumpManager, RestoreOptions};
+use crate::storage::{DumpCompressionType, DumpManager, RestoreExisting, RestoreOptions};
 use crate::{Config, EmbeddedDatabase, Error, Result};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -31,6 +31,18 @@ pub struct RestoreCommand {
     /// Config file (`-c/--config`): its `[encryption]` section creates (or
     /// opens) the target directory encrypted at rest.
     pub config: Option<PathBuf>,
+    /// Only these tables of the dump (`--tables` / `--table`).
+    pub tables: Option<Vec<String>>,
+    /// Not these tables of the dump (`--exclude-table`).
+    pub exclude_tables: Vec<String>,
+    /// Definitions only, no rows.
+    pub schema_only: bool,
+    /// Rows only, into tables the target already holds.
+    pub data_only: bool,
+    /// Drop the target's tables the dump recreates first.
+    pub clean: bool,
+    /// Keep the target's tables the dump would recreate.
+    pub if_not_exists: bool,
 }
 
 impl RestoreCommand {
@@ -40,6 +52,20 @@ impl RestoreCommand {
             println!("{}", "HeliosDB Restore Utility".bold());
             println!();
         }
+
+        if self.schema_only && self.data_only {
+            return Err(Error::config("--schema-only and --data-only cannot be used together"));
+        }
+        if self.clean && self.if_not_exists {
+            return Err(Error::config("--clean and --if-not-exists cannot be used together"));
+        }
+        let existing = if self.clean {
+            RestoreExisting::Clean
+        } else if self.if_not_exists {
+            RestoreExisting::IfNotExists
+        } else {
+            RestoreExisting::Refuse
+        };
 
         // Verify input file exists
         if !self.input.exists() {
@@ -91,11 +117,15 @@ impl RestoreCommand {
         let options = RestoreOptions {
             input_path: self.input.clone(),
             target: Some(target_dir.clone()),
-            tables: None,
+            tables: self.tables.clone(),
             verify: self.verify,
             verbose: self.verbose,
             connection: self.connection.clone(),
             validate_constraints: !self.no_validate,
+            exclude_tables: self.exclude_tables.clone(),
+            schema_only: self.schema_only,
+            data_only: self.data_only,
+            existing,
         };
 
         if self.verbose {
@@ -170,7 +200,7 @@ impl RestoreCommand {
         println!("  Duration: {}", format_duration(report.duration_ms));
         if !report.validation_warnings.is_empty() {
             println!();
-            println!("{}", "Constraint warnings:".yellow().bold());
+            println!("{}", "Warnings:".yellow().bold());
             for warning in &report.validation_warnings {
                 println!("  - {}", warning);
             }
