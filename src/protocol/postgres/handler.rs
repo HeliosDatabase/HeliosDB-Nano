@@ -5089,6 +5089,8 @@ where
         // this engine's own statement and keeps its tag.
         } else if pg_first_word_is(trimmed, "SHOW") && !crate::sql::Parser::is_show_branches(trimmed) {
             "SHOW".to_string()
+        } else if let Some(tag) = super::command_tags::utility_tag(trimmed) {
+            tag
         } else {
             format!("OK {}", affected)
         }
@@ -5692,6 +5694,7 @@ pub(super) fn datatype_to_oid(dt: &crate::DataType) -> i32 {
         // (the row and `get_type_oid`), which is how a pgvector client resolves
         // an extension type anyway.
         crate::DataType::Vector(_) => 25,
+        crate::DataType::Array(inner) => super::param_infer::array_oid_of(datatype_to_oid(inner)).unwrap_or(705),
         _ => 705, // Unknown
     }
 }
