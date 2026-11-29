@@ -2,6 +2,7 @@
 //! Catalog names of other databases as aliases of the `hdb_*` dictionary, on
 //! the embedded route: the alias map, name resolution and the SQLite family.
 
+use heliosdb_nano::session::IsolationLevel;
 use heliosdb_nano::{EmbeddedDatabase, Value};
 
 fn s(v: &Value) -> String {
@@ -180,4 +181,36 @@ fn sqlite_master_joins_and_filters_like_a_table() {
         ),
         "1"
     );
+}
+
+/// A role reads an alias without a privilege on anything, and is shown the
+/// objects of the relations it may see: not the creating statement of a table
+/// it holds nothing on, nor that table's indexes.
+#[test]
+fn a_role_reads_sqlite_master_and_sees_only_its_relations() {
+    let db = db();
+    db.execute("CREATE ROLE da_app LOGIN").unwrap();
+    db.execute("CREATE TABLE da_granted (id INT)").unwrap();
+    db.execute("CREATE TABLE da_hidden (id INT, secret TEXT)").unwrap();
+    db.execute("CREATE INDEX da_hidden_secret ON da_hidden (secret)")
+        .unwrap();
+    db.execute("GRANT SELECT ON da_granted TO da_app").unwrap();
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT name FROM sqlite_master WHERE name LIKE 'da\\_%' ORDER BY name"
+        ),
+        vec![vec!["da_granted"], vec!["da_hidden"], vec!["da_hidden_secret"]]
+    );
+    let app = db.create_session("da_app", IsolationLevel::ReadCommitted).unwrap();
+    for sql in [
+        "SELECT name FROM sqlite_master WHERE name LIKE 'da\\_%' ORDER BY name",
+        "SELECT object_name FROM hdb_schema_objects WHERE object_name LIKE 'da\\_%' ORDER BY object_name",
+    ] {
+        let (seen, _) = db
+            .query_with_columns_for_session(app, sql)
+            .unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+        let seen: Vec<String> = seen.iter().map(|r| s(&r.values[0])).collect();
+        assert_eq!(seen, vec!["da_granted"], "`{sql}`");
+    }
 }

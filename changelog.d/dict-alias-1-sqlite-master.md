@@ -8,4 +8,4 @@ statement the SQL dump writes (NULL for a trigger), `rootpage` a stable number. 
 qualifier (`"information_schema"."TABLES"`, `heliosdb.pg_catalog.pg_class`), and a
 `pg_catalog`-qualified name that is no dictionary name no longer reads a user table or view of
 that name (`pg_catalog.users` is an error, as in PostgreSQL). `hdb_dictionary` gives each alias
-its family. Tested in `tests/dict_alias.rs`.
+its family. A role is shown the objects of the relations it owns or holds a privilege on. Tested in `tests/dict_alias.rs`.
