@@ -11329,12 +11329,6 @@ impl EmbeddedDatabase {
                                             })? = new_val;
                                         }
 
-                                        // RLS: the post-assignment row must satisfy the
-                                        // UPDATE policy's WITH CHECK — an ERROR on
-                                        // violation, not a filter (so an upsert cannot
-                                        // hand a row to another tenant). Same position as
-                                        // the FK/CHECK/UNIQUE re-validation below: all are
-                                        // gates the row must clear before it is written.
                                         if let Some(trg) = &trg_update {
                                             if !self.trigger_before_row(
                                                 trg,
@@ -11345,6 +11339,12 @@ impl EmbeddedDatabase {
                                                 continue;
                                             }
                                         }
+                                        // RLS: the post-assignment row must satisfy the
+                                        // UPDATE policy's WITH CHECK — an ERROR on
+                                        // violation, not a filter (so an upsert cannot
+                                        // hand a row to another tenant). Same position as
+                                        // the FK/CHECK/UNIQUE re-validation below: all are
+                                        // gates the row must clear before it is written.
                                         Self::enforce_rls_with_check(rls_guard_update.as_ref(), &existing_tuple)?;
 
                                         // The DO UPDATE mutated an existing row —
@@ -23518,8 +23518,6 @@ impl EmbeddedDatabase {
                                 })? = new_val;
                             }
 
-                            // RLS WITH CHECK on the post-assignment row — an ERROR on
-                            // violation, not a filter (see the text family's leg).
                             if let (Some(trg), Some(txn)) = (&trg_update, active_txn) {
                                 if !self.trigger_before_row(
                                     trg,
@@ -23530,6 +23528,8 @@ impl EmbeddedDatabase {
                                     continue;
                                 }
                             }
+                            // RLS WITH CHECK on the post-assignment row — an ERROR on
+                            // violation, not a filter (see the text family's leg).
                             Self::enforce_rls_with_check(rls_guard_update.as_ref(), &updated_tuple)?;
 
                             // The DO UPDATE mutated an existing row —
@@ -24093,14 +24093,14 @@ impl EmbeddedDatabase {
                             }
                         }
 
-                        // RLS WITH CHECK on the POST-assignment row — an ERROR on
-                        // violation, unlike USING above which filters (ROADMAP_V5
-                        // §1.1). Mirrors the text family's Update arm.
                         if let (Some(trg), Some(txn)) = (&trg, active_txn) {
                             if !self.trigger_before_row(trg, Some(&old_tuple), Some(&mut tuple), txn)? {
                                 continue;
                             }
                         }
+                        // RLS WITH CHECK on the POST-assignment row — an ERROR on
+                        // violation, unlike USING above which filters (ROADMAP_V5
+                        // §1.1). Mirrors the text family's Update arm.
                         Self::enforce_rls_with_check(rls_guard.as_ref(), &tuple)?;
 
                         // FK validation on UPDATE — KanttBan #15 fix.
