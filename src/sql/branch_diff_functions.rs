@@ -221,6 +221,21 @@ pub fn is_dry_run(options: &[MergeOption]) -> bool {
 /// `(source, target)` of a `MERGE BRANCH … WITH (dry_run = true)`, else `None`
 /// (a statement that does not parse is left to the ordinary path, which reports it).
 pub fn parse_dry_run(sql: &str) -> Option<(String, String)> {
+    // Asked of every statement that starts with MERGE, the row `MERGE INTO t
+    // USING …` included: by its words first, without allocating. Only a
+    // statement `parse_merge_branch_sql` is for reaches it: it cuts the text at
+    // the length of the prefix it expects, whatever the text is.
+    let mut words = sql.split_ascii_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("MERGE") {
+        return None;
+    }
+    let mut word = words.next()?;
+    if word.eq_ignore_ascii_case("DATABASE") {
+        word = words.next()?;
+    }
+    if !word.eq_ignore_ascii_case("BRANCH") || !crate::sql::Parser::is_merge_branch(sql) {
+        return None;
+    }
     let (source, target, options) = crate::sql::Parser::parse_merge_branch_sql(sql).ok()?;
     match crate::sql::phase3::BranchingParser::parse_merge_branch(source, target, options.as_deref()).ok()? {
         crate::sql::LogicalPlan::MergeBranch {

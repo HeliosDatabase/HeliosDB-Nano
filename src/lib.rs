@@ -3701,6 +3701,15 @@ impl EmbeddedDatabase {
         if statement.binds_the_session() && self.session_has_open_transaction(session_id) {
             return Err(Error::branch_switch_in_transaction());
         }
+        // A dry run reads rows, and says who may (`branch_diff_functions::dry_run`):
+        // the wire listeners call this before any entry point has put the
+        // session's login and backend on the thread, and with neither the
+        // check would see an unrestricted caller.
+        let _context = if matches!(statement, BranchStatement::MergeDryRun(..)) {
+            Some(self.session_statement_context_guard(session_id)?)
+        } else {
+            None
+        };
         let session_lock = self.session_manager.get_session(session_id)?;
         let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
         self.apply_branch_statement(&scoped, statement).map(Some)
@@ -5545,7 +5554,7 @@ impl EmbeddedDatabase {
 
     /// What makes a statement's result unfit for the result cache
     /// ([`Self::query_is_non_deterministic`]): text it contains in any ASCII case.
-    const NON_DETERMINISTIC_MARKERS: [&[u8]; 30] = [
+    const NON_DETERMINISTIC_MARKERS: [&[u8]; 32] = [
         // GH#40: `pg_notify` sends a notification on every call.
         b"PG_NOTIFY".as_slice(),
         // GH#47: a setting is written, and read, on every call.
@@ -5623,6 +5632,13 @@ impl EmbeddedDatabase {
         b"HELIOSDB_ARCHIVED_WAL".as_slice(),
         b"HELIOSDB_ARCHIVE_GAPS".as_slice(),
         b"HELIOSDB_RECOVERY_WINDOW".as_slice(),
+        // The branch diff functions read a branch's own rows and the fork
+        // point: a write on the branch moves neither the result cache's
+        // epoch on main nor the storage generation, so a cached diff would
+        // keep listing what the branch had changed before. (The first also
+        // covers `hdb_branch_diff_summary`.)
+        b"HDB_BRANCH_DIFF".as_slice(),
+        b"PG_COMPARE_BRANCHES".as_slice(),
     ];
 
     /// Check if a SQL statement is a transaction control statement.
@@ -31369,13 +31385,9 @@ impl EmbeddedDatabase {
         strategy: storage::MergeStrategy,
     ) -> Result<storage::MergeResult> {
         self.refuse_write_on_physical_standby("merge_branch")?;
-        let result = self.storage.merge_branch_with_fk_policy(
-            source,
-            target,
-            strategy,
-            false,
-            self.merge_fk_policy(),
-        );
+        let result = self
+            .storage
+            .merge_branch_with_fk_policy(source, target, strategy, false, self.merge_fk_policy());
         // As `plan_invalidates_sql_caches` does for `MERGE BRANCH`: the merge
         // wrote rows outside every DML-path invalidation.
         self.invalidate_plan_cache();
