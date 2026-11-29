@@ -93,24 +93,20 @@ fn a_non_public_schema_qualifier_does_not_resolve() {
 }
 
 // ===========================================================================
-// GAP: the `RETURNS <type> RETURN <expr>` spelling registers, but its body is
-// stored as the literal text `RETURN <expr>`, which is not a SQL statement.
+// GAP: the `RETURNS <type> RETURN <expr>` spelling is not run. It used to
+// register and fail at every call; it is now refused when the function is
+// created (the routine body check), with the rewrite to use.
 // ===========================================================================
 
 #[test]
-fn the_returns_return_expr_form_registers_but_cannot_execute() {
+fn the_returns_return_expr_form_is_refused_at_create() {
     let db = db();
-    db.execute("CREATE FUNCTION g_retexpr(x INTEGER) RETURNS INTEGER RETURN x * 2")
-        .expect("the `RETURNS <type> RETURN <expr>` form must still be accepted");
-    assert!(db.function_registry.function_exists("g_retexpr"), "it registers");
-
-    // It RESOLVES (so this is not an "unknown function"); it fails when the
-    // stored body is handed to the executor.
-    let err = err_of(&db, "SELECT g_retexpr(21)");
-    assert!(
-        !err.contains("Unknown scalar function"),
-        "the function resolves — the failure is its body, got: {err}"
-    );
+    let err = db
+        .execute("CREATE FUNCTION g_retexpr(x INTEGER) RETURNS INTEGER RETURN x * 2")
+        .expect_err("the `RETURNS <type> RETURN <expr>` form is refused at creation")
+        .to_string();
+    assert!(err.contains("RETURN <expression>` is not supported"), "got: {err}");
+    assert!(!db.function_registry.function_exists("g_retexpr"), "nothing registers");
 }
 
 // ===========================================================================

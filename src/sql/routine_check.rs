@@ -9,7 +9,8 @@
 use super::functions::FunctionRegistry;
 use super::interpolate::interpolate_sql_placeholders;
 use super::parser::Parser;
-use super::procedural::ProceduralParser;
+use super::procedural::ProceduralStatement;
+use super::routine_cache::parsed_block;
 use crate::{Error, Result};
 
 /// Languages the engine runs.
@@ -26,6 +27,11 @@ pub fn validate_routine_body(kind: &str, name: &str, language: &str, body: &str,
         return Ok(());
     }
     match lang.as_str() {
+        "sql" if body.trim().is_empty() => Ok(()),
+        "sql" if starts_with_return(body) => Err(Error::query_execution(format!(
+            "{kind} '{name}': the SQL-standard body `RETURN <expression>` is not supported; \
+             write it as AS $$ SELECT <expression> $$ [0A000]"
+        ))),
         "sql" => {
             // `$1` / `$name` are placeholders at call time; parse with a literal in their place.
             let text = interpolate_sql_placeholders(body, |_| Some("NULL".to_string()));
@@ -35,11 +41,18 @@ pub fn validate_routine_body(kind: &str, name: &str, language: &str, body: &str,
                 .map_err(|e| Error::query_execution(format!("{kind} '{name}': syntax error in its SQL body: {e}")))
         }
         "plpgsql" => {
-            let block = ProceduralParser::new(body).parse_block().map_err(|e| {
+            // Parsed through the body cache: the first call finds it there.
+            let block = parsed_block(body).map_err(|e| {
                 Error::query_execution(format!("{kind} '{name}': syntax error in its PL/pgSQL body: {e}"))
             })?;
             if is_function {
                 FunctionRegistry::reject_unevaluable_constructs(name, &block)?;
+            } else if returns_a_value(&block.statements)
+                || block.exception_handlers.iter().any(|h| returns_a_value(&h.body))
+            {
+                return Err(Error::query_execution(format!(
+                    "{kind} '{name}': RETURN cannot have a parameter in a procedure [42804]"
+                )));
             }
             Ok(())
         }
@@ -47,5 +60,81 @@ pub fn validate_routine_body(kind: &str, name: &str, language: &str, body: &str,
             "language \"{other}\" does not exist (supported: {}) [42704]",
             SUPPORTED_LANGUAGES.join(", ")
         ))),
+    }
+}
+
+/// Does the body start with the keyword `RETURN` (the SQL-standard
+/// `RETURNS t RETURN expr` form, stored as that text)?
+fn starts_with_return(body: &str) -> bool {
+    let head = body.trim_start();
+    head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("RETURN"))
+        && head
+            .get(6..7)
+            .is_some_and(|c| c.starts_with(|c: char| c.is_whitespace() || c == '('))
+}
+
+/// Does any statement, at any depth, `RETURN` a value?
+fn returns_a_value(statements: &[ProceduralStatement]) -> bool {
+    statements.iter().any(|statement| match statement {
+        ProceduralStatement::Return { value } => value.is_some(),
+        ProceduralStatement::If {
+            then_block,
+            elsif_branches,
+            else_block,
+            ..
+        } => {
+            returns_a_value(then_block)
+                || elsif_branches.iter().any(|(_, body)| returns_a_value(body))
+                || else_block.as_deref().is_some_and(returns_a_value)
+        }
+        ProceduralStatement::Case {
+            when_branches,
+            else_block,
+        }
+        | ProceduralStatement::SimpleCase {
+            when_branches,
+            else_block,
+            ..
+        } => {
+            when_branches.iter().any(|(_, body)| returns_a_value(body))
+                || else_block.as_deref().is_some_and(returns_a_value)
+        }
+        ProceduralStatement::Loop { body, .. }
+        | ProceduralStatement::While { body, .. }
+        | ProceduralStatement::ForNumeric { body, .. }
+        | ProceduralStatement::ForQuery { body, .. } => returns_a_value(body),
+        ProceduralStatement::Block(block) => {
+            returns_a_value(&block.statements) || block.exception_handlers.iter().any(|h| returns_a_value(&h.body))
+        }
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_return_form_is_recognised() {
+        assert!(starts_with_return("RETURN x * 2"));
+        assert!(starts_with_return("  return(1)"));
+        assert!(!starts_with_return("RETURNING"));
+        assert!(!starts_with_return("SELECT 1"));
+    }
+
+    #[test]
+    fn a_procedure_that_returns_a_value_is_refused() {
+        let e = validate_routine_body(
+            "Procedure",
+            "p",
+            "plpgsql",
+            "BEGIN IF 1 = 1 THEN RETURN 1; END IF; END",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("RETURN cannot have a parameter in a procedure"), "{e}");
+        validate_routine_body("Procedure", "p", "plpgsql", "BEGIN RETURN; END", false).unwrap();
     }
 }

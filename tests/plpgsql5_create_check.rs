@@ -114,3 +114,24 @@ fn show(d: &EmbeddedDatabase, sql: &str) -> String {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_procedure_returning_a_value_is_refused_at_create() {
+    let d = db();
+    let e = err(
+        &d,
+        "CREATE PROCEDURE pc_ret() LANGUAGE plpgsql AS $$ BEGIN IF 1 = 1 THEN RETURN 5; END IF; END $$",
+    );
+    assert!(e.contains("RETURN cannot have a parameter in a procedure"), "{e}");
+    // A bare RETURN leaves a procedure.
+    d.execute("CREATE PROCEDURE pc_ret_ok() LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$")
+        .unwrap();
+    d.execute("CALL pc_ret_ok()").unwrap();
+}
+
+#[test]
+fn the_sql_standard_return_body_is_refused_at_create_with_the_rewrite() {
+    let d = db();
+    let e = err(&d, "CREATE FUNCTION pc_rx(x INTEGER) RETURNS INTEGER RETURN x * 2");
+    assert!(e.contains("AS $$ SELECT <expression> $$"), "{e}");
+}
