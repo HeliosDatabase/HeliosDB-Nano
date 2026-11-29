@@ -26404,10 +26404,19 @@ impl EmbeddedDatabase {
     /// # Arguments
     ///
     /// * `path` - Path to the dump file
-    /// * `_tables` - List of table names to restore
-    pub fn restore_tables(&mut self, path: &std::path::Path, _tables: Vec<&str>) -> Result<()> {
-        // Stub for test
-        self.restore_from_dump(path)
+    /// * `tables` - The tables to restore; a name the dump does not hold is refused
+    pub fn restore_tables(&mut self, path: &std::path::Path, tables: Vec<&str>) -> Result<()> {
+        self.refuse_write_on_physical_standby("restore_tables")?;
+        self.storage.refuse_while_a_merge_is_unfinished("restore")?;
+        let tables: Vec<String> = tables.into_iter().map(str::to_string).collect();
+        let dump_manager = self.dump_manager.clone();
+        dump_manager.restore_tables_from_dump(path, self, &tables)
+    }
+
+    /// Verify a dump file (recorded checksum and every section) without
+    /// restoring it. Returns the names of the tables it holds.
+    pub fn verify_dump(&self, path: &std::path::Path) -> Result<Vec<String>> {
+        self.dump_manager.verify_dump(path)
     }
 
     /// Read dump metadata without restoring

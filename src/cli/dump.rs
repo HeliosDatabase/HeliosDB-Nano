@@ -242,3 +242,21 @@ fn format_duration(ms: u64) -> String {
         format!("{} ms", ms)
     }
 }
+
+/// `heliosdb-nano dump verify <FILE>`: check a binary dump's recorded checksum
+/// and every section without restoring it.
+pub fn verify_dump_file(path: &std::path::Path) -> Result<()> {
+    let manager = DumpManager::new(
+        path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
+        DumpCompressionType::Zstd,
+    );
+    let tables = manager.verify_dump(path)?;
+    println!(
+        "{} {} ({} tables: {})",
+        "OK".green(),
+        path.display(),
+        tables.len(),
+        tables.join(", ")
+    );
+    Ok(())
+}

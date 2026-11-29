@@ -359,6 +359,33 @@ pub trait DatabaseInterface: Send + Sync {
     fn get_schema_objects(&self) -> Result<SchemaObjects> {
         Ok(SchemaObjects::default())
     }
+
+    /// Open one read snapshot for a whole dump, so every table's rows come from
+    /// the same commit point. `None` (the default) reads current rows.
+    fn open_dump_snapshot(&self) -> Result<Option<DumpSnapshot>> {
+        Ok(None)
+    }
+
+    /// The rows of `table` at `snapshot`, or current rows when there is none.
+    fn scan_table_at_dump_snapshot(&self, table: &str, snapshot: Option<&DumpSnapshot>) -> Result<Vec<Tuple>> {
+        let _ = snapshot;
+        self.scan_table(table)
+    }
+}
+
+/// A read snapshot held open while a dump runs ([`DatabaseInterface::open_dump_snapshot`]).
+pub struct DumpSnapshot {
+    /// The snapshot timestamp the rows are read at.
+    pub timestamp: u64,
+    /// Whatever keeps the snapshot readable (it is released on drop).
+    _hold: Box<dyn std::any::Any>,
+}
+
+impl DumpSnapshot {
+    /// A snapshot at `timestamp`, kept readable for as long as `hold` lives.
+    pub fn new(timestamp: u64, hold: Box<dyn std::any::Any>) -> Self {
+        Self { timestamp, _hold: hold }
+    }
 }
 
 /// Database interface for restore operations
@@ -641,6 +668,7 @@ impl DumpManager {
         let write_ddl = !options.data_only;
         let write_data = !options.schema_only;
         let w = |e: std::io::Error| Error::storage(format!("Failed to write SQL dump: {}", e));
+        let snapshot = db.open_dump_snapshot()?;
 
         // Header. Every line is a `--` comment, so the whole block is attached
         // to the first statement by the script splitter and stripped off again
@@ -788,7 +816,7 @@ impl DumpManager {
                 // (DICTIONARY / CAS / columnar) back to the stored value.
                 // `sql_text::value_literal` still refuses a `DictRef`/`CasRef`/
                 // `ColumnarRef` outright rather than emitting a placeholder.
-                let rows = db.scan_table(table)?;
+                let rows = db.scan_table_at_dump_snapshot(table, snapshot.as_ref())?;
                 if rows.is_empty() {
                     continue;
                 }
@@ -907,6 +935,7 @@ impl DumpManager {
             &opts.input_path,
             db,
             RestoreValidation::from_validate_flag(opts.validate_constraints),
+            opts.tables.as_deref(),
         )?;
 
         let duration_ms = start_time.elapsed().as_millis() as u64;
@@ -963,6 +992,9 @@ impl DumpManager {
         // with the compression the FILE was written with, not whatever the
         // restoring manager happens to be configured with (HDB-003 1b).
         metadata.compression = Some(self.compression);
+
+        // One snapshot for every table's rows.
+        let snapshot = db.open_dump_snapshot()?;
 
         // Get all tables
         let tables = db.list_tables()?;
@@ -1024,7 +1056,7 @@ impl DumpManager {
             uncompressed_bytes += Self::write_table_constraints(&mut writer, db, table)?;
 
             // Scan and write rows
-            let rows = db.scan_table(table)?;
+            let rows = db.scan_table_at_dump_snapshot(table, snapshot.as_ref())?;
             let row_count = rows.len() as u64;
             total_rows += row_count;
 
@@ -1362,8 +1394,28 @@ impl DumpManager {
     /// # Returns
     /// Ok(()) on success
     pub fn restore_from_dump<D: DatabaseRestoreInterface>(&self, input_path: &Path, db: &mut D) -> Result<()> {
-        self.restore_from_dump_stats(input_path, db, RestoreValidation::Strict)
+        self.restore_from_dump_stats(input_path, db, RestoreValidation::Strict, None)
             .map(|_| ())
+    }
+
+    /// Restore exactly the named tables from a dump: their definitions, rows,
+    /// constraints, indexes, identity columns, policies and comments. A name the
+    /// dump does not hold is refused before anything is written. Views and
+    /// sequences are database-wide objects and are not part of a table restore.
+    pub fn restore_tables_from_dump<D: DatabaseRestoreInterface>(
+        &self,
+        input_path: &Path,
+        db: &mut D,
+        tables: &[String],
+    ) -> Result<()> {
+        self.restore_from_dump_stats(input_path, db, RestoreValidation::Strict, Some(tables))
+            .map(|_| ())
+    }
+
+    /// Verify a dump file without restoring it: the recorded checksum and every
+    /// section's structure. Returns the table names it holds.
+    pub fn verify_dump(&self, path: &Path) -> Result<Vec<String>> {
+        super::verify::verify_dump_file(path).map(|layout| layout.tables)
     }
 
     /// [`Self::restore_from_dump`] plus the counters `restore` reports.
@@ -1376,11 +1428,31 @@ impl DumpManager {
         input_path: &Path,
         db: &mut D,
         validation: RestoreValidation,
+        only: Option<&[String]>,
     ) -> Result<RestoreStats> {
         info!("Starting restore from {}", input_path.display());
 
-        // Validate dump first
-        self.validate_dump(input_path)?;
+        // Verify the whole file (checksum and structure) before anything is
+        // written; a damaged file is refused with the section named.
+        if !input_path.exists() {
+            return Err(Error::storage("Dump file does not exist"));
+        }
+        let layout = super::verify::verify_dump_file(input_path)?;
+        if let Some(only) = only {
+            let missing: Vec<&str> = only
+                .iter()
+                .filter(|t| !layout.tables.iter().any(|d| d == *t))
+                .map(String::as_str)
+                .collect();
+            if !missing.is_empty() {
+                return Err(Error::query_execution(format!(
+                    "table(s) not in the dump: {} (the dump holds: {})",
+                    missing.join(", "),
+                    layout.tables.join(", ")
+                )));
+            }
+        }
+        let wanted = |table: &str| only.is_none_or(|o| o.iter().any(|t| t == table));
 
         // Ask the target whether it can be restored into AT ALL, before the
         // first table is created — a refusal here leaves the target untouched.
@@ -1543,12 +1615,12 @@ impl DumpManager {
                 crate::sql::TableConstraints::default()
             };
 
-            // Create table
-            db.create_table(&table, schema)?;
-
-            // Restore indexes
-            for index in indexes {
-                db.create_index(&table, &index)?;
+            let restore_this = wanted(table.as_str());
+            if restore_this {
+                db.create_table(&table, schema)?;
+                for index in indexes {
+                    db.create_index(&table, &index)?;
+                }
             }
 
             // Read row count
@@ -1572,6 +1644,13 @@ impl DumpManager {
                     break;
                 }
 
+                if !restore_this {
+                    reader
+                        .seek_relative(i64::from(batch_len))
+                        .map_err(|e| Error::storage(format!("Failed to skip batch: {}", e)))?;
+                    continue;
+                }
+
                 let mut batch_bytes = vec![0u8; batch_len as usize];
                 reader
                     .read_exact(&mut batch_bytes)
@@ -1590,6 +1669,10 @@ impl DumpManager {
                 for row in batch {
                     db.insert_row(&table, row)?;
                 }
+            }
+
+            if !restore_this {
+                continue;
             }
 
             if rows_read != row_count {
@@ -1624,8 +1707,17 @@ impl DumpManager {
 
         // v10.12: sequences, identity columns, indexes and views — after the
         // rows and the constraints, so a UNIQUE index validates the data.
-        if let Some(objects) = &schema_objects {
-            db.restore_schema_objects(objects)?;
+        if let Some(mut objects) = schema_objects {
+            if only.is_some() {
+                objects.sequences.clear();
+                objects.views.clear();
+                objects.not_carried.clear();
+                objects.identity_columns.retain(|(t, _)| wanted(t.as_str()));
+                objects.indexes.retain(|i| wanted(i.table.as_str()));
+                objects.row_security.retain(|r| wanted(r.table.as_str()));
+                objects.comments.retain(|c| c.table.as_deref().is_some_and(wanted));
+            }
+            db.restore_schema_objects(&objects)?;
         }
 
         // Phase C: validate the restored rows against the COMPLETE graph.
@@ -1717,9 +1809,9 @@ impl DumpManager {
             return Err(Error::storage(format!("Unsupported dump version: {}", version)));
         }
 
-        // Verify checksum
+        // Verify the recorded checksum and every section's structure.
         drop(reader);
-        let _checksum = self.calculate_checksum(path)?;
+        super::verify::verify_dump_file(path)?;
 
         debug!("Dump file validation passed: {}", path.display());
 

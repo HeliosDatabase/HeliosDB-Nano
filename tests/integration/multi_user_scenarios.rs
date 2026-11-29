@@ -302,7 +302,6 @@ fn test_dump_during_active_transactions() -> Result<()> {
 }
 
 #[test]
-#[ignore = "TODO: Dump snapshot isolation not yet implemented - dump captures updates made during dump"]
 fn test_dump_snapshot_consistency() -> Result<()> {
     let db = Arc::new(EmbeddedDatabase::new_in_memory()?);
     let temp_dir = TempDir::new().unwrap();

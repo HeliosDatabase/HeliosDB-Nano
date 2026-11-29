@@ -4,7 +4,7 @@ pub mod dump;
 pub mod import_export;
 pub mod restore;
 
-pub use dump::DumpCommand;
+pub use dump::{verify_dump_file, DumpCommand};
 pub use restore::RestoreCommand;
 
 /// An encrypted data directory opened without a configuration fails with a

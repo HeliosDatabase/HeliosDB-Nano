@@ -1878,6 +1878,10 @@ enum Commands {
         /// Write the rows only; --format sql only
         #[arg(long)]
         data_only: bool,
+
+        /// `dump verify <FILE>`: check a dump without restoring it
+        #[command(subcommand)]
+        action: Option<DumpAction>,
     },
 
     /// Restore database from dump file
@@ -1924,6 +1928,16 @@ enum Commands {
     CodeGraph {
         #[command(subcommand)]
         action: CodeGraphAction,
+    },
+}
+
+/// Sub-actions for `heliosdb-nano dump`.
+#[derive(Subcommand)]
+enum DumpAction {
+    /// Verify a binary dump (recorded checksum and every section) without restoring it
+    Verify {
+        /// The dump file
+        file: PathBuf,
     },
 }
 
@@ -2478,7 +2492,11 @@ async fn run(cli: Cli) -> Result<()> {
             tables,
             schema_only,
             data_only,
+            action,
         } => {
+            if let Some(DumpAction::Verify { file }) = action {
+                return heliosdb_nano::cli::verify_dump_file(&file);
+            }
             use heliosdb_nano::cli::DumpCommand;
             let cmd = DumpCommand {
                 output,
