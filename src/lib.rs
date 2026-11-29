@@ -2759,6 +2759,9 @@ enum BranchStatement {
     /// the others are: the params family has no grammar for it, and this gate is
     /// in both families, the query path and the wire listeners. It binds nothing.
     AbortMerge(String),
+    /// `MERGE BRANCH x INTO y WITH (dry_run = true)`: the merge's diff rows,
+    /// nothing written. Answered here so both families return its rows.
+    MergeDryRun(String, String),
 }
 
 impl BranchStatement {
@@ -3566,7 +3569,11 @@ impl EmbeddedDatabase {
                 if !starts_with_icase(trimmed, "MERGE ") {
                     return Ok(None);
                 }
-                Ok(sql::Parser::parse_merge_branch_abort(trimmed).map(BranchStatement::AbortMerge))
+                if let Some(name) = sql::Parser::parse_merge_branch_abort(trimmed) {
+                    return Ok(Some(BranchStatement::AbortMerge(name)));
+                }
+                Ok(sql::branch_diff_functions::parse_dry_run(trimmed)
+                    .map(|(source, target)| BranchStatement::MergeDryRun(source, target)))
             }
             Some(b'S' | b's' | b'R' | b'r') => {
                 // Only a SET / SHOW / RESET that names `heliosdb.branch` is one of
@@ -3671,6 +3678,10 @@ impl EmbeddedDatabase {
                         .collect(),
                     Self::typed_result_schema("tables_possibly_changed", DataType::Text),
                 ))
+            }
+            BranchStatement::MergeDryRun(source, target) => {
+                let (schema, rows) = sql::branch_diff_functions::dry_run(&self.storage, &source, &target)?;
+                Ok((rows, schema))
             }
         }
     }
@@ -31307,11 +31318,14 @@ impl EmbeddedDatabase {
         options: &[sql::logical_plan::MergeOption],
     ) -> Result<storage::MergeResult> {
         use sql::logical_plan::MergeOption;
-        if options
-            .iter()
-            .any(|option| matches!(option, MergeOption::ConflictResolution(_)))
-        {
-            return Err(Error::execution("MERGE BRANCH conflict_resolution is not implemented: merges are last-writer-wins and conflicts are never detected. Remove the option to merge with those semantics."));
+        if sql::branch_diff_functions::is_dry_run(options) {
+            self.storage.compare_branches(source, target, None)?;
+            return Ok(storage::MergeResult {
+                merge_timestamp: 0,
+                merged_keys: 0,
+                conflicts: Vec::new(),
+                completed: false,
+            });
         }
         let drop_source = options
             .iter()
@@ -31323,7 +31337,7 @@ impl EmbeddedDatabase {
         let result = self.storage.merge_branch_with_fk_policy(
             source,
             target,
-            storage::MergeStrategy::default(),
+            sql::branch_diff_functions::merge_strategy(options),
             drop_source,
             self.merge_fk_policy(),
         );

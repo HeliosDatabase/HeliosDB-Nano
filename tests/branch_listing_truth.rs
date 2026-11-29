@@ -48,11 +48,13 @@ fn pg_branch_stats_reports_changed_rows_or_null() {
 
 #[test]
 fn pg_compare_branches_is_gone_or_names_its_replacement() {
+    // It compares now (an alias of hdb_branch_diff); without its two branch
+    // names it says what it takes.
     let db = db_with_changed_branch();
     let err = db
         .query("SELECT * FROM pg_compare_branches()", &[])
-        .expect_err("pg_compare_branches compares nothing");
-    assert!(err.to_string().contains("not implemented"), "{err}");
+        .expect_err("pg_compare_branches needs two branch names");
+    assert!(err.to_string().contains("takes two branch names"), "{err}");
 }
 
 #[test]

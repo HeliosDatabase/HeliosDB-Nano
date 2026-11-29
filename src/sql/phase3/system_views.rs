@@ -4239,13 +4239,12 @@ impl SystemViewRegistry {
             "pg_stat_activity" => Ok(Self::execute_pg_stat_activity(storage)),
             "pg_mv_staleness" => Self::execute_pg_mv_staleness(storage),
             "pg_vector_index_stats" => Self::execute_pg_vector_index_stats(storage),
-            // v10.2: this view never compared anything; it could only error,
-            // with or without arguments, and the message suggested a call
-            // that also failed. It now says plainly that nothing is compared.
+            // Read as a view (no arguments) it has no branches to compare: the
+            // table function `pg_compare_branches(source, target [, table])`,
+            // an alias of `hdb_branch_diff`, does the comparing.
             "pg_compare_branches" => Err(Error::query_execution(
-                "pg_compare_branches is not implemented: it compares nothing, with or without arguments. \
-                 There is no SQL branch diff in this release; MERGE BRANCH moves the branch's own changes \
-                 without conflict detection",
+                "pg_compare_branches takes two branch names: SELECT * FROM pg_compare_branches('source', 'target') \
+                 (the same as hdb_branch_diff)",
             )),
             "pg_branch_stats" => Self::execute_pg_branch_stats(storage),
             "pg_class" => Self::execute_pg_class(storage),

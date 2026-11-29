@@ -3375,6 +3375,15 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                 }
                 Ok(Box::new(UnnestOperator::new(values, Arc::new(schema))))
             }
+            name if crate::sql::branch_diff_functions::is_branch_diff_function(name) => {
+                let storage = executor
+                    .storage()
+                    .ok_or_else(|| Error::execution("No storage engine available"))?;
+                let rows = crate::sql::branch_diff_functions::rows(storage, name, args, executor.parameters())?;
+                let schema = crate::sql::branch_diff_functions::schema(name, alias.as_deref())
+                    .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
+                Ok(Box::new(MaterializedOperator::new(rows, Arc::new(schema))))
+            }
             _ => Err(Error::query_execution(format!(
                 "Unknown table function: {}",
                 function_name

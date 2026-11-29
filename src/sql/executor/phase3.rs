@@ -539,29 +539,15 @@ fn handle_merge_branch(
     tracing::info!("Executing MERGE BRANCH {} INTO {} WITH {:?}", source, target, options);
 
     if let Some(storage) = executor.storage() {
-        // `conflict_resolution` parses and maps to a MergeStrategy, and
-        // `StorageEngine::merge_branch` then ignores it: that function takes
-        // `_strategy` and returns a hard-coded `conflicts: Vec::new()`, so it
-        // never detects a conflict and never applies a strategy. Merging is
-        // last-writer-wins.
-        //
-        // Accepting the option would therefore be a silent no-op — the caller
-        // asks for 'target_wins', gets 'branch_wins', and is told the merge
-        // completed with 0 conflicts. Fail loudly instead until conflict
-        // detection exists. `delete_branch_after` IS honoured (below) and stays
-        // accepted.
-        if options
-            .iter()
-            .any(|o| matches!(o, crate::sql::logical_plan::MergeOption::ConflictResolution(_)))
-        {
-            return Err(Error::execution(
-                "MERGE BRANCH conflict_resolution is not implemented: merges are last-writer-wins \
-                 and conflicts are never detected. Remove the option to merge with those semantics.",
-            ));
+        // A dry run reports what the merge would carry and its conflicts, and
+        // changes nothing.
+        if crate::sql::branch_diff_functions::is_dry_run(options) {
+            let (schema, rows) = crate::sql::branch_diff_functions::dry_run(storage, source, target)?;
+            return Ok(Box::new(MaterializedOperator::new(rows, schema)));
         }
 
         // Determine merge strategy from options
-        let strategy = resolve_merge_strategy(options);
+        let strategy = crate::sql::branch_diff_functions::merge_strategy(options);
 
         // Perform the merge. Sprinter 6bc4a4040eb7 (B4 fix pass): a drop that would be
         // refused is refused before the merge lands, under the merge's close of the
@@ -1239,33 +1225,6 @@ fn handle_system_view(executor: &Executor, name: &str) -> Result<Box<dyn Physica
     // Convert tuples to a materialized operator
     // Since we have all the data, we can return a simple in-memory result set
     Ok(Box::new(MaterializedOperator::new(tuples, Arc::new(schema))))
-}
-
-/// Resolve merge strategy from SQL options
-fn resolve_merge_strategy(options: &[crate::sql::logical_plan::MergeOption]) -> crate::storage::MergeStrategy {
-    use crate::sql::logical_plan::{ConflictResolution, MergeOption};
-    use crate::storage::MergeStrategy;
-
-    // Default strategy
-    let mut strategy = MergeStrategy::Auto;
-
-    for option in options {
-        match option {
-            MergeOption::ConflictResolution(resolution) => {
-                strategy = match resolution {
-                    ConflictResolution::BranchWins => MergeStrategy::Theirs,
-                    ConflictResolution::TargetWins => MergeStrategy::Ours,
-                    ConflictResolution::Fail => MergeStrategy::Manual,
-                };
-            }
-            MergeOption::DeleteBranchAfter(_) => {
-                // This option doesn't affect merge strategy
-                // Branch deletion is handled separately after successful merge
-            }
-        }
-    }
-
-    strategy
 }
 
 /// Check if source branch should be deleted after merge

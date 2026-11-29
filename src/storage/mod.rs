@@ -7,6 +7,8 @@
 // Spec R5.5: the storage half of one ALTER TABLE statement as one write group.
 pub(crate) mod alter_batch;
 mod branch;
+/// What a branch changed, and a merge's conflict strategy.
+pub mod branch_diff;
 // sprinter 6bc4a4040eb7 (phase B3): the branch CATALOG overlay — a branch's own
 // definitions (and drops) of tables, `bmeta:{level}:table:{t}`, resolved
 // through the session's chain by every catalog reader.
