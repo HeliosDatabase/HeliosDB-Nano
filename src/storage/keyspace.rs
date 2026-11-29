@@ -90,6 +90,10 @@ pub enum KeyClass {
     MetaEnumType,
     /// `meta:identity:{table}` — identity-column list.
     MetaIdentity,
+    /// `meta:attoptions:{table}` — per-column options (`SET STATISTICS`).
+    MetaColumnOptions,
+    /// `meta:comment:{kind}:{name}` — a `COMMENT ON` text.
+    MetaComment,
     /// `meta:partchild:{parent}` / `meta:partparent:{child}` — partition links;
     /// `meta:partkey:{parent}` / `meta:partbound:{child}` — partition key and bound.
     MetaPartition,
@@ -103,6 +107,14 @@ pub enum KeyClass {
     MetaRole,
     /// `meta:acl:{type}:{object}:{grantee}` — stored grants.
     MetaAcl,
+    /// `meta:policy:{table-id}:{policy}`, `meta:rowsec:{table-id}`,
+    /// `meta:relowner:{table-id}` and `meta:viewsec:{view}` — row-level
+    /// security: a policy, a table's ENABLE / FORCE switches, a table's owner
+    /// (`rls::record`), a view read with its owner's rights (`rls::view`).
+    MetaRowSecurity,
+    /// `meta:tenant:{uuid}` — a registered tenant; `meta:tenantplan:{plan}`
+    /// — a tenant plan (`rls::record`).
+    MetaTenant,
     /// `meta:function:{name}` — user-defined function definition.
     MetaFunction,
     /// `meta:procedure:{name}` — stored procedure definition.
@@ -300,6 +312,10 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:enum_type:", KeyClass::MetaEnumType),
     // storage/catalog.rs:4175 `identity_key`
     (b"meta:identity:", KeyClass::MetaIdentity),
+    // storage/catalog_column_options.rs `column_options_key`
+    (b"meta:attoptions:", KeyClass::MetaColumnOptions),
+    // storage/catalog_comments.rs `comment_key`
+    (b"meta:comment:", KeyClass::MetaComment),
     // storage/catalog.rs:4250 `partition_children_key`
     (b"meta:partchild:", KeyClass::MetaPartition),
     // storage/catalog.rs:4254 `partition_parent_key`
@@ -316,6 +332,18 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:role:", KeyClass::MetaRole),
     // storage/catalog.rs:4648 `acl_key`
     (b"meta:acl:", KeyClass::MetaAcl),
+    // rls/record.rs `POLICY_PREFIX`
+    (b"meta:policy:", KeyClass::MetaRowSecurity),
+    // rls/record.rs `ROWSEC_PREFIX`
+    (b"meta:rowsec:", KeyClass::MetaRowSecurity),
+    // rls/record.rs `OWNER_PREFIX`
+    (b"meta:relowner:", KeyClass::MetaRowSecurity),
+    // rls/view.rs `VIEW_PREFIX`
+    (b"meta:viewsec:", KeyClass::MetaRowSecurity),
+    // rls/record.rs `TENANT_PREFIX`
+    (b"meta:tenant:", KeyClass::MetaTenant),
+    // rls/record.rs `PLAN_PREFIX`
+    (b"meta:tenantplan:", KeyClass::MetaTenant),
     // storage/materialized_view.rs:555 `mv_metadata_key`
     (b"meta:mv:", KeyClass::MetaMv),
     // lib.rs:5772 `FUNCTION_META_PREFIX`
@@ -601,6 +629,8 @@ mod tests {
         (b"meta:database:app_db", KeyClass::MetaDatabase, None),
         (b"meta:enum_type:mood", KeyClass::MetaEnumType, None),
         (b"meta:identity:users", KeyClass::MetaIdentity, None),
+        (b"meta:attoptions:users", KeyClass::MetaColumnOptions, None),
+        (b"meta:comment:table:users", KeyClass::MetaComment, None),
         (b"meta:partchild:events", KeyClass::MetaPartition, None),
         (b"meta:partparent:events_2026", KeyClass::MetaPartition, None),
         (b"meta:partkey:events", KeyClass::MetaPartition, None),
@@ -611,6 +641,21 @@ mod tests {
         (b"meta:role:app_user", KeyClass::MetaRole, None),
         (b"meta:role_oid_next", KeyClass::MetaRole, None),
         (b"meta:acl:table:users:app_user", KeyClass::MetaAcl, None),
+        (
+            b"meta:policy:00000000000000ab:own_rows",
+            KeyClass::MetaRowSecurity,
+            None,
+        ),
+        (b"meta:policy:@users:own_rows", KeyClass::MetaRowSecurity, None),
+        (b"meta:rowsec:00000000000000ab", KeyClass::MetaRowSecurity, None),
+        (b"meta:relowner:00000000000000ab", KeyClass::MetaRowSecurity, None),
+        (b"meta:viewsec:all_docs", KeyClass::MetaRowSecurity, None),
+        (
+            b"meta:tenant:6f9619ff-8b86-d011-b42d-00c04fc964ff",
+            KeyClass::MetaTenant,
+            None,
+        ),
+        (b"meta:tenantplan:starter", KeyClass::MetaTenant, None),
         (b"meta:function:double_it", KeyClass::MetaFunction, None),
         (b"meta:procedure:log_it", KeyClass::MetaProcedure, None),
         (b"meta:col_storage:users:bio", KeyClass::MetaColStorage, None),

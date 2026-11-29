@@ -509,6 +509,9 @@ impl EmbeddedDatabase {
         let mut parent_lock = None;
         let partition_of = if let Some(spec) = &spec {
             let parent = self.partition_planner_name(&spec.parent);
+            if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
+                gate.require_relation_owner(&parent)?;
+            }
             // The bound is checked against the partitions the parent has while
             // no other statement can add one.
             parent_lock = Some(self.partition_lock(&[parent.as_str()], "CREATE TABLE … PARTITION OF")?);
@@ -745,6 +748,10 @@ impl EmbeddedDatabase {
 
     /// `ALTER TABLE parent ATTACH PARTITION child { FOR VALUES … | DEFAULT }`.
     pub(crate) fn partition_attach(&self, parent: &str, child: &str, statement: &str) -> Result<u64> {
+        if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
+            gate.require_relation_owner(parent)?;
+            gate.require_relation_owner(child)?;
+        }
         let bound_text = text_after_partition_name(statement);
         let meta = self.storage.catalog();
         if self.storage.is_branch_active() {
@@ -907,6 +914,9 @@ impl EmbeddedDatabase {
     /// `ALTER TABLE parent DETACH PARTITION child`: the partition becomes an
     /// ordinary table again and keeps its rows.
     pub(crate) fn partition_detach(&self, parent: &str, child: &str, statement: &str) -> Result<u64> {
+        if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
+            gate.require_relation_owner(parent)?;
+        }
         let tail = text_after_partition_name(statement);
         if tail.eq_ignore_ascii_case("CONCURRENTLY") || tail.eq_ignore_ascii_case("FINALIZE") {
             self.partition_notice(
@@ -978,6 +988,9 @@ impl EmbeddedDatabase {
             return Ok(None);
         }
         let name = self.partition_planner_name(raw_name);
+        if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
+            gate.require_relation_owner(&name)?;
+        }
         let meta = self.storage.catalog();
         if !meta.table_exists(&name)? {
             return Err(Error::query_execution(format!(

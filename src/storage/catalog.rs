@@ -2,6 +2,12 @@
 //!
 //! Handles table schemas, row IDs, and metadata storage in RocksDB.
 
+#[path = "catalog_column_options.rs"]
+mod column_options;
+#[path = "catalog_comments.rs"]
+mod comments;
+pub use comments::StoredComment;
+
 use super::compression::{CompressionConfig, CompressionStats};
 use super::statistics::TableStatistics;
 use super::StorageEngine;
@@ -410,12 +416,11 @@ pub fn is_reserved_role_name(name: &str) -> bool {
 
 /// A persisted SQL role (`CREATE ROLE` / `CREATE USER`).
 ///
-/// *** NOT A SECURITY BOUNDARY. *** No code path consults these attribute
-/// bits to authorise anything: `rolsuper`, `rolbypassrls` and friends are
-/// recorded so `pg_roles` / `pg_authid` can report what was asked for, and
-/// nothing else reads them. `password` is likewise stored verbatim and is
-/// NOT wired into wire authentication (`AuthManager` still knows only the
-/// `--password` users); it is never emitted by any catalog view.
+/// The attribute bits are reported by `pg_roles` / `pg_authid` and decide
+/// what the role may do (`crate::privileges`): `rolsuper` bypasses every
+/// check, `rolcreaterole` / `rolcreatedb` allow role and database DDL,
+/// `rolinherit` passes on the privileges of the roles it is a member of.
+/// `password` holds a verifier; it is never emitted by any catalog view.
 ///
 /// FIELD DISCIPLINE: this struct is bincode-encoded, which is positional.
 /// New fields must be APPENDED at the end (and old records re-read only by a
@@ -465,8 +470,9 @@ impl RoleRecord {
 /// One grantee's privilege set on one object, as recorded by `GRANT` /
 /// `REVOKE`.
 ///
-/// *** STORED, INTROSPECTABLE, NOT ENFORCED. *** No DML choke point reads
-/// this. A row here means "somebody ran GRANT", never "access is restricted".
+/// Enforced by `crate::privileges`, which also keeps column grants, owners
+/// and role memberships as records of other object types in this namespace
+/// (see `crate::privileges::catalog`).
 ///
 /// FIELD DISCIPLINE: bincode-positional, append-only — see `RoleRecord`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1190,6 +1196,13 @@ impl<'a> Catalog<'a> {
         );
         ddl.put(Self::table_counter_key(table_name), &counter_value)?;
         ddl.put(Self::table_incarnation_key(table_name), &incarnation_value)?;
+        // 5.0: the creating role owns the table (`rls::store`); no record means
+        // the bootstrap superuser.
+        if let Some(owner) =
+            crate::rls::store::creating_role().filter(|_| !crate::sql::temp_tables::is_temp_key(table_name))
+        {
+            ddl.put(crate::rls::record::owner_key(incarnation), owner.as_bytes())?;
+        }
         // Sprinter 6bc4a4040eb7 (B4 fix pass): this table's row ids start over, so
         // whatever history is left under its name goes first: a drop or rename that
         // stopped part way, or an earlier release's. Until the batch is written the
@@ -3281,6 +3294,9 @@ impl<'a> Catalog<'a> {
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<Vec<String>> {
         batch.delete(Self::table_metadata_key(table_name));
+        // 5.0: the table's owner, row-security switches and policies go with
+        // it (read before its id is deleted just below).
+        crate::rls::store::stage_table_drop(self.storage, table_name, batch);
         // sprinter 6bc4a4040eb7 (B3 fix pass): a later CREATE of the name is
         // another table, with another id.
         batch.delete(Self::table_incarnation_key(table_name));
@@ -3293,6 +3309,8 @@ impl<'a> Catalog<'a> {
         batch.delete(Self::table_constraints_key(table_name));
         batch.delete(Self::table_statistics_key(table_name));
         batch.delete(Self::identity_key(table_name));
+        batch.delete(Self::column_options_key(table_name));
+        self.stage_table_comments_drop(table_name, batch);
         batch.delete(super::index_snapshot::art_snapshot_key(table_name));
         batch.delete(super::index_snapshot::art_snapshot_marker_key(table_name));
 
@@ -3962,6 +3980,7 @@ impl<'a> Catalog<'a> {
     /// Spec R5.3: [`Self::drop_index_definition`], staged into the statement's batch.
     pub(crate) fn stage_index_definition_drop(index_name: &str, ddl: &mut super::DdlBatch<'_>) {
         ddl.delete(Self::index_metadata_key(index_name));
+        Self::stage_object_comment_drop("index", index_name, ddl);
     }
 
     /// The current tagged on-disk form of an index definition (magic, version
@@ -5821,6 +5840,16 @@ impl<'a> Catalog<'a> {
             put(batch, Self::identity_key(new), value)?;
             batch.delete(Self::identity_key(old));
         }
+        // The columns' options (`SET STATISTICS`).
+        if let Some(options) = self.storage.get(&Self::column_options_key(old))? {
+            put(batch, Self::column_options_key(new), options)?;
+            batch.delete(Self::column_options_key(old));
+        }
+        // The comments on the table, its columns and its constraints.
+        for (from, to, value) in self.table_comment_moves(old, new) {
+            batch.delete(from);
+            put(batch, to, value)?;
+        }
 
         // Partition registry — reverse link: `old` is itself a child of `parent`.
         // Rewrite `parent`'s child-list entry old→new and move the reverse link,
@@ -7490,17 +7519,11 @@ impl<'a> Catalog<'a> {
     // -------------------------------------------------------------------
     // SQL ROLES + ACL RECORDS (HC4 storage slice).
     //
-    // *** NO PRIVILEGE IS ENFORCED ANYWHERE IN THIS BUILD. ***
-    //
-    // These records exist so that `CREATE/ALTER/DROP ROLE` and
-    // `GRANT`/`REVOKE` stop being silent no-ops and so the catalog views
-    // (`pg_roles` / `pg_user` / `pg_authid` /
-    // `information_schema.table_privileges` / `role_table_grants`) report
-    // what was actually asked for instead of two fabricated all-privilege
-    // superusers and permanently-empty grant views. NOTHING reads an
-    // `AclRecord` to decide whether a statement is allowed — there is no
-    // check at any DML choke point. Treat this as an introspection catalog,
-    // never as a security boundary.
+    // These records are what `CREATE/ALTER/DROP ROLE` and `GRANT`/`REVOKE`
+    // write, what the catalog views (`pg_roles` / `pg_user` / `pg_authid` /
+    // `information_schema.table_privileges` / `role_table_grants`) report,
+    // and what `crate::privileges` reads to decide whether a statement is
+    // allowed.
     //
     // Storage follows the existing `meta:`-prefix pattern exactly
     // (`register_schema`, `save_sequence`, `register_enum_type`,
@@ -7694,7 +7717,8 @@ impl<'a> Catalog<'a> {
     /// already-held privilege has its grantable flag OR-ed with `grantable`
     /// (PostgreSQL: re-granting WITH GRANT OPTION upgrades, never downgrades).
     ///
-    /// STORES ONLY. Nothing consults the result to authorise a statement.
+    /// Stores only: who may issue the grant is decided by the caller
+    /// (`crate::privileges::statement`).
     pub fn grant_privileges(
         &self,
         object_type: &str,

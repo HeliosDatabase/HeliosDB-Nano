@@ -2244,8 +2244,7 @@ async fn wire_check_constraints_expose_the_clause() {
 // These cover the paths the embedded suite CANNOT reach: the catalog
 // interceptor's psql `\du` response, the command tags, and the SET intercept.
 //
-// None of this is enforcement. HeliosDB stores and reports roles and grants;
-// it checks no privilege anywhere.
+// Enforcement of what these record has its own suites (`tests/privilege_*.rs`).
 // ---------------------------------------------------------------------------
 
 /// SQLSTATE codes carried by every ErrorResponse in a byte stream.
@@ -2389,8 +2388,9 @@ async fn wire_role_ddl_command_tags() {
 }
 
 /// `SET ROLE <x>` used to be acked with `SET` and zero effect — telling a
-/// client it had dropped to a restricted identity when it had not. It now
-/// errors 0A000. `SET ROLE NONE` stays a genuine no-op ack.
+/// client it had dropped to a restricted identity when it had not. It is run
+/// on the session now (5.0; through 4.42 it was refused with 0A000): a role
+/// that does not exist is 42704, never an ack. `SET ROLE NONE` acks.
 #[tokio::test]
 async fn wire_set_role_errors_but_set_role_none_still_acks() {
     let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
@@ -2404,8 +2404,8 @@ async fn wire_set_role_errors_but_set_role_none_still_acks() {
         let out = drain(&mut client).await;
         assert_eq!(
             sqlstates(&out),
-            vec!["0A000".to_string()],
-            "{sql} must raise feature_not_supported, not a silent SET ack"
+            vec!["42704".to_string()],
+            "{sql} names a role that does not exist: undefined_object, not a silent SET ack"
         );
         assert!(
             !command_tags(&out).iter().any(|t| t == "SET"),
@@ -14173,6 +14173,8 @@ async fn row_security_off_is_42501_for_a_role_without_bypassrls_over_the_wire() 
         .unwrap();
     db.execute("INSERT INTO rso VALUES (1, 'alice'), (2, 'bob')").unwrap();
     db.execute("CREATE ROLE plain LOGIN").unwrap();
+    // 5.0: privileges are enforced, so the role is granted what the test reads.
+    db.execute("GRANT SELECT ON rso TO plain").unwrap();
     let tenant = db
         .tenant_manager
         .register_tenant("rso".to_string(), IsolationMode::SharedSchema);
@@ -14303,7 +14305,12 @@ async fn server_version_is_one_value_on_every_surface() {
         .await,
         "160000"
     );
-    for name in ["max_connections", "shared_buffers", "statement_timeout", "timezone"] {
+    for (name, listed) in [
+        ("max_connections", "max_connections"),
+        ("shared_buffers", "shared_buffers"),
+        ("statement_timeout", "statement_timeout"),
+        ("timezone", "TimeZone"),
+    ] {
         let shown = rs_scalar(&mut handler, &mut client, &format!("SHOW {name}")).await;
         assert!(!shown.starts_with("ERROR"), "SHOW {name}: {shown}");
         assert_eq!(
@@ -14315,7 +14322,7 @@ async fn server_version_is_one_value_on_every_surface() {
             rs_scalar(
                 &mut handler,
                 &mut client,
-                &format!("SELECT setting FROM pg_settings WHERE name = '{name}'")
+                &format!("SELECT setting FROM pg_settings WHERE name = '{listed}'")
             )
             .await,
             shown,
@@ -14402,16 +14409,17 @@ async fn partition_ddl_delivers_no_warning_and_detach_concurrently_a_notice() {
 
 /// The HeliosProxy contract: `SHOW ALL` is one text row per setting
 /// (`name, setting, description`) holding the seven names a proxy tracks,
-/// each value equal to `SHOW <name>`, and it follows SET, RESET and
-/// DISCARD ALL on the same connection.
+/// spelled as PostgreSQL spells them (`DateStyle`, `TimeZone`; the proxy
+/// compares names case-sensitively), each value equal to `SHOW <name>`, and it
+/// follows SET, RESET and DISCARD ALL on the same connection.
 #[tokio::test]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 async fn show_all_follows_set_reset_and_discard_all() {
     const TRACKED: [&str; 7] = [
         "search_path",
         "row_security",
-        "datestyle",
-        "timezone",
+        "DateStyle",
+        "TimeZone",
         "client_encoding",
         "standard_conforming_strings",
         "server_version",
@@ -14438,7 +14446,7 @@ async fn show_all_follows_set_reset_and_discard_all() {
             .into_iter()
             .map(|row| {
                 let text = |i: usize| String::from_utf8_lossy(row[i].as_ref().unwrap()).to_string();
-                (text(0).to_lowercase(), text(1))
+                (text(0), text(1))
             })
             .collect()
     }
@@ -14486,6 +14494,48 @@ async fn show_all_follows_set_reset_and_discard_all() {
         assert_eq!(all[name], start[name], "after DISCARD ALL: {name}");
         let shown = rs_scalar(&mut handler, &mut client, &format!("SHOW {name}")).await;
         assert_eq!(all[name], shown, "after DISCARD ALL: SHOW ALL vs SHOW {name}");
+    }
+}
+
+/// The HeliosProxy contract, continued: the CommandComplete tag of `SHOW ALL`
+/// and `SHOW <name>` is exactly `SHOW`, as PostgreSQL sends, on the simple and
+/// the extended protocol (4.42.0 sent `SELECT n` on the simple protocol).
+#[tokio::test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+async fn show_command_tag_is_show_on_both_protocols() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let (mut handler, mut client) = test_handler(db);
+    let statements = [
+        "SHOW ALL",
+        "show all;",
+        "SHOW TimeZone",
+        "SHOW search_path",
+        "SHOW row_security",
+        "SHOW work_mem",
+        "SHOW server_version",
+        "SHOW idle_session_timeout",
+    ];
+    for sql in statements {
+        handler.handle_single_query(sql).await.unwrap();
+        let out = drain(&mut client).await;
+        assert!(error_sqlstate(&out).is_none(), "simple {sql}");
+        assert_eq!(command_tags(&out), vec!["SHOW".to_string()], "simple {sql}");
+    }
+    for (i, sql) in statements.iter().enumerate() {
+        let stmt = format!("s_tag{i}");
+        let portal = format!("p_tag{i}");
+        handler
+            .handle_parse_extended(stmt.clone(), (*sql).to_string(), vec![])
+            .await
+            .unwrap();
+        handler
+            .handle_bind_extended(portal.clone(), stmt, vec![], vec![], vec![])
+            .await
+            .unwrap();
+        handler.handle_execute_extended(portal, 0).await.unwrap();
+        let out = drain(&mut client).await;
+        assert!(error_sqlstate(&out).is_none(), "extended {sql}");
+        assert_eq!(command_tags(&out), vec!["SHOW".to_string()], "extended {sql}");
     }
 }
 

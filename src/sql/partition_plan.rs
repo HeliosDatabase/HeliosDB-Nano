@@ -445,7 +445,8 @@ fn has_partition_scan(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Explain { input, .. } => has_partition_scan(input),
+        | LogicalPlan::Explain { input, .. }
+        | LogicalPlan::ViewAsOwner { input, .. } => has_partition_scan(input),
         LogicalPlan::Join { left, right, .. }
         | LogicalPlan::Union { left, right, .. }
         | LogicalPlan::Intersect { left, right, .. }
@@ -601,6 +602,13 @@ fn rewrite<'p>(
             limit_param: *limit_param,
             offset_param: *offset_param,
         }),
+        LogicalPlan::ViewAsOwner { input, view, owner } => {
+            rewrite(input, &fresh, storage, params)?.map(|new| LogicalPlan::ViewAsOwner {
+                input: Box::new(new),
+                view: view.clone(),
+                owner: owner.clone(),
+            })
+        }
         LogicalPlan::With { ctes, query, recursive } => {
             let main = rewrite(query, &fresh, storage, params)?;
             let mut changed = main.is_some();

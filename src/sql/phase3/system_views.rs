@@ -12,6 +12,9 @@
 #[path = "../../catalog_columns_scope_tests.rs"]
 mod catalog_columns_scope_tests;
 
+#[path = "comment_views.rs"]
+pub(crate) mod comment_views;
+
 use crate::storage::{art_index::ArtIndexType, StorageEngine};
 use crate::{Column, ColumnStorageMode, DataType, Error, Result, Schema, Tuple, Value};
 use std::collections::{HashMap, HashSet};
@@ -619,6 +622,8 @@ impl SystemViewRegistry {
                     // prints it (`FOR VALUES …` / `DEFAULT`); NULL for every
                     // other relation.
                     sv_col("relpartbound", DataType::Text),
+                    // 5.0: `ALTER TABLE … FORCE ROW LEVEL SECURITY`.
+                    sv_col("relforcerowsecurity", DataType::Boolean),
                     // True for a partition of a partitioned table.
                     sv_col("relispartition", DataType::Boolean),
                 ],
@@ -723,6 +728,8 @@ impl SystemViewRegistry {
                     sv_col("attgenerated", DataType::Text),
                     sv_col("atthasdef", DataType::Boolean),
                     sv_col("attcollation", DataType::Int4),
+                    // `ALTER COLUMN … SET STATISTICS n`; -1 is the default.
+                    sv_col("attstattarget", DataType::Int4),
                 ],
             },
             description: "Catalog of table columns and their attributes".to_string(),
@@ -2342,8 +2349,7 @@ impl SystemViewRegistry {
             schema: Schema {
                 columns: crate::sql::acl_views::pg_user_columns(),
             },
-            description: "Login roles from the persisted role catalog (attributes are recorded, NOT enforced)"
-                .to_string(),
+            description: "Login roles from the persisted role catalog".to_string(),
         });
 
         // pg_roles — PG's authoritative role list (different shape from
@@ -2354,14 +2360,13 @@ impl SystemViewRegistry {
         // HC4: these rows used to be two FABRICATED all-privilege superusers.
         // They are now the two virtual built-ins (kept for compatibility, and
         // as meaningless as before) PLUS every persisted role with its REAL
-        // attribute bits. The bits describe what CREATE ROLE asked for; NOTHING
-        // enforces them.
+        // attribute bits, which `crate::privileges` enforces.
         self.register_view(SystemViewSchema {
             name: "pg_roles".to_string(),
             schema: Schema {
                 columns: crate::sql::acl_views::pg_roles_columns(),
             },
-            description: "Persisted role catalog (attributes are recorded, NOT enforced)".to_string(),
+            description: "Persisted role catalog".to_string(),
         });
 
         // pg_authid — `pg_roles`'s twin. Previously it existed ONLY in the dead
@@ -2373,7 +2378,7 @@ impl SystemViewRegistry {
             schema: Schema {
                 columns: crate::sql::acl_views::pg_authid_columns(),
             },
-            description: "Persisted role catalog; rolpassword is always masked (NOT enforced)".to_string(),
+            description: "Persisted role catalog; rolpassword is always masked".to_string(),
         });
 
         // ---- information_schema privilege / role views (HC4) ---------------
@@ -2381,20 +2386,20 @@ impl SystemViewRegistry {
         // `table_privileges` and `role_table_grants` are POPULATED from stored
         // GRANT records. The remaining eight are registered shape-correct and
         // EMPTY, deliberately and for stated reasons:
-        //   * column_privileges / role_column_grants — column-level grants are
-        //     rejected at plan time, so there are none to report;
+        //   * column_privileges / role_column_grants — column grants are
+        //     stored and enforced, and not surfaced in these views yet;
         //   * usage_privileges / role_usage_grants / role_routine_grants — no
         //     sequence/routine grant surface in these views yet;
         //   * applicable_roles / enabled_roles /
-        //     administrable_role_authorizations — role MEMBERSHIP is rejected
-        //     at plan time and there is no session identity, so an empty set is
-        //     the truthful answer.
+        //     administrable_role_authorizations — role membership is stored
+        //     and enforced, and not surfaced in these views yet.
+        // `docs/compatibility/information_schema.md` lists them as empty.
         // Registering them here also closes a route divergence: they answered
         // (empty) on the PG wire and were UNKNOWN RELATIONS on the embedded /
         // REPL / Python routes.
         //
-        // *** A ROW IN table_privileges MEANS "SOMEBODY RAN GRANT". IT DOES NOT
-        // MEAN ACCESS IS RESTRICTED — nothing in this build enforces it. ***
+        // A row in table_privileges is a stored GRANT, which
+        // `crate::privileges` enforces.
         for name in [
             "information_schema.table_privileges",
             "information_schema.role_table_grants",
@@ -2409,7 +2414,7 @@ impl SystemViewRegistry {
                 schema: Schema {
                     columns: crate::sql::acl_views::table_privileges_columns(),
                 },
-                description: "SQL-standard privilege view over stored GRANTs (recorded, NOT enforced)".to_string(),
+                description: "SQL-standard privilege view over stored GRANTs".to_string(),
             });
         }
         for name in [
@@ -2426,7 +2431,7 @@ impl SystemViewRegistry {
                         sv_col("is_grantable", DataType::Text),
                     ],
                 },
-                description: "Role-membership view — always empty (HeliosDB has no role membership)".to_string(),
+                description: "Role-membership view (always empty: memberships are not surfaced here yet)".to_string(),
             });
         }
 
@@ -2711,7 +2716,7 @@ impl SystemViewRegistry {
                     sv_col("description", DataType::Text),
                 ],
             },
-            description: "PG-compat object descriptions (empty — Nano doesn't store COMMENT ON)".to_string(),
+            description: "The comments stored by COMMENT ON, by object id".to_string(),
         });
 
         self.register_view(SystemViewSchema {
@@ -2728,7 +2733,7 @@ impl SystemViewRegistry {
                     sv_col("with_check", DataType::Text),
                 ],
             },
-            description: "PG-compat RLS policies view (empty — Nano RLS via TenantManager)".to_string(),
+            description: "Row-level security policies".to_string(),
         });
 
         self.register_view(SystemViewSchema {
@@ -2745,7 +2750,7 @@ impl SystemViewRegistry {
                     sv_col("polwithcheck", DataType::Text),
                 ],
             },
-            description: "PG-compat RLS policy catalogue (empty stub)".to_string(),
+            description: "Row-level security policy catalogue".to_string(),
         });
 
         self.register_view(SystemViewSchema {
@@ -2975,6 +2980,11 @@ impl SystemViewRegistry {
                     sv_col("state_change", DataType::Timestamp),
                     sv_col("state", DataType::Text),
                     sv_col("query", DataType::Text),
+                    // Who is administering: the listener the session arrived
+                    // on and how it logged in (`crate::admin`). After
+                    // PostgreSQL's columns, so positions before them hold.
+                    sv_col("listener", DataType::Text),
+                    sv_col("auth_method", DataType::Text),
                 ],
             },
             description: "One row per live backend (connection), joinable on pg_backend_pid()".to_string(),
@@ -4206,6 +4216,11 @@ impl SystemViewRegistry {
                         Value::Null
                     },
                     Value::Null, // query
+                    // Shown for every backend, like `usename`: who is on the
+                    // admin path is what an operator reads this view for.
+                    b.listener.map_or(Value::Null, |name| Value::String(name.to_string())),
+                    b.auth_method
+                        .map_or(Value::Null, |name| Value::String(name.to_string())),
                 ])
             })
             .collect()
@@ -4258,16 +4273,15 @@ impl SystemViewRegistry {
             "pg_namespace" => Self::execute_pg_namespace(storage),
             // HC4: role/privilege views are built by `sql::acl_views`, the
             // single row-builder shared with the PG-wire surface. They report
-            // the persisted role/ACL catalog. They do NOT report enforcement —
-            // this build enforces no SQL privilege anywhere.
+            // the persisted role/ACL catalog, which `crate::privileges`
+            // enforces.
             "pg_user" => crate::sql::acl_views::pg_user_rows(&storage.catalog()),
             "pg_roles" => crate::sql::acl_views::pg_roles_rows(&storage.catalog()),
             "pg_authid" => crate::sql::acl_views::pg_authid_rows(&storage.catalog()),
             "information_schema.table_privileges" => crate::sql::acl_views::table_privileges_rows(&storage.catalog()),
             "information_schema.role_table_grants" => crate::sql::acl_views::role_table_grants_rows(&storage.catalog()),
-            // Empty BY CONSTRUCTION, each for a reason stated at registration:
-            // column-level grants and role membership are both rejected at plan
-            // time, and there is no session identity to filter by.
+            // Empty, each for the reason stated at registration: what they
+            // would report is stored and enforced, and not surfaced here yet.
             "information_schema.column_privileges"
             | "information_schema.role_column_grants"
             | "information_schema.usage_privileges"
@@ -4306,8 +4320,13 @@ impl SystemViewRegistry {
             // NOT another wire-side fixed-shape copy.
             "pg_inherits" => Self::execute_pg_inherits(storage),
             "pg_partitioned_table" => Self::execute_pg_partitioned_table(storage),
-            "pg_proc" | "pg_description" | "pg_policies" | "pg_policy" | "pg_publication" | "pg_statistic_ext" => {
-                Ok(vec![])
+            "pg_description" => comment_views::execute_pg_description(storage),
+            "pg_proc" | "pg_publication" | "pg_statistic_ext" => Ok(vec![]),
+            // 5.0: policies are stored with the database (`crate::rls`).
+            "pg_policies" => crate::rls::catalog::pg_policies_rows(storage),
+            "pg_policy" => {
+                let tables = storage.catalog().list_tables()?;
+                crate::rls::catalog::pg_policy_rows(storage, &|table| pg_table_oid_by_name(&tables, table))
             }
             // Empty for the reasons given at registration (HDB-011): no range
             // subtypes are registered, and enum types cannot be enumerated
@@ -4653,6 +4672,7 @@ impl SystemViewRegistry {
     fn execute_pg_class(storage: &StorageEngine) -> Result<Vec<Tuple>> {
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
+        let switches = crate::rls::catalog::table_switches(storage)?;
         let mut results = Vec::new();
 
         for (idx, table_name) in tables.iter().enumerate() {
@@ -4667,6 +4687,7 @@ impl SystemViewRegistry {
                 Some(_) => crate::storage::partition_catalog::bound_text(storage, table_name)?,
                 None => None,
             };
+            let security = switches.get(table_name).copied().unwrap_or_default();
             let tuple = Tuple::new(vec![
                 Value::Int4(oid),       // oid
                 Value::String(relname), // relname
@@ -4678,9 +4699,10 @@ impl SystemViewRegistry {
                 // relkind: p = partitioned table, r = ordinary table
                 Value::String(if partitioned { "p" } else { "r" }.to_string()),
                 Value::Int4(oid),                                        // relfilenode
-                Value::Boolean(false), // relrowsecurity (Nano RLS is via TenantManager, not pg_catalog)
+                Value::Boolean(security.enabled),                        // relrowsecurity
                 bound.clone().map(Value::String).unwrap_or(Value::Null), // relpartbound
-                Value::Boolean(bound.is_some()), // relispartition
+                Value::Boolean(security.forced),                         // relforcerowsecurity
+                Value::Boolean(bound.is_some()),                         // relispartition
             ]);
             results.push(tuple);
         }
@@ -4696,6 +4718,7 @@ impl SystemViewRegistry {
                 Value::Int4(oid),
                 Value::Boolean(false),
                 Value::Null,           // relpartbound
+                Value::Boolean(false), // relforcerowsecurity
                 Value::Boolean(false), // relispartition
             ]));
         }
@@ -4720,6 +4743,7 @@ impl SystemViewRegistry {
                 Value::Int4(oid),
                 Value::Boolean(false),
                 Value::Null,           // relpartbound
+                Value::Boolean(false), // relforcerowsecurity
                 Value::Boolean(false), // relispartition
             ]));
         }
@@ -4745,6 +4769,7 @@ impl SystemViewRegistry {
                 Value::Int4(oid),                     // relfilenode
                 Value::Boolean(false),                // relrowsecurity
                 Value::Null,                          // relpartbound
+                Value::Boolean(false),                // relforcerowsecurity
                 Value::Boolean(false),                // relispartition
             ]));
         }
@@ -4765,6 +4790,7 @@ impl SystemViewRegistry {
                     Value::Int4(oid),
                     Value::Boolean(false),
                     Value::Null,           // relpartbound
+                    Value::Boolean(false), // relforcerowsecurity
                     Value::Boolean(false), // relispartition
                 ]));
             }
@@ -4787,6 +4813,7 @@ impl SystemViewRegistry {
                 Value::Int4(0),                 // relfilenode (a view has no storage)
                 Value::Boolean(false),          // relrowsecurity
                 Value::Null,                    // relpartbound
+                Value::Boolean(false),          // relforcerowsecurity
                 Value::Boolean(false),          // relispartition
             ]));
         }
@@ -4838,6 +4865,7 @@ impl SystemViewRegistry {
             // right rows. Empty / missing record → no identity cols
             // → every column gets attidentity = ''.
             let identity_cols = catalog.list_identity_columns(table_name).unwrap_or_default();
+            let statistics_targets = catalog.column_statistics_targets(table_name).unwrap_or_default();
 
             match catalog.get_table_schema(table_name) {
                 Ok(schema) => {
@@ -4849,20 +4877,23 @@ impl SystemViewRegistry {
                             _ => 0,
                         };
                         let has_default = column.default_expr.is_some() || is_identity_col;
+                        let is_generated =
+                            crate::generated_columns::is_generated_default(column.default_expr.as_deref());
                         let tuple = Tuple::new(vec![
-                            Value::Int4(table_oid),                                                  // attrelid
-                            Value::String(column.name.clone()),                                      // attname
-                            Value::Int4(type_oid),                                                   // atttypid
-                            Value::Int4(-1),                                                         // attlen
-                            Value::Boolean(!column.nullable),                                        // attnotnull
-                            Value::Int4((col_idx + 1) as i32),                                       // attnum
-                            Value::Int4(-1),                                                         // atttypmod
-                            Value::Boolean(false),                                                   // attisdropped
-                            Value::Int4(ndims),                                                      // attndims
-                            Value::String(if is_identity_col { "d".into() } else { String::new() }), // attidentity
-                            Value::String(String::new()),                                            // attgenerated
-                            Value::Boolean(has_default),                                             // atthasdef
+                            Value::Int4(table_oid),                                                   // attrelid
+                            Value::String(column.name.clone()),                                       // attname
+                            Value::Int4(type_oid),                                                    // atttypid
+                            Value::Int4(-1),                                                          // attlen
+                            Value::Boolean(!column.nullable),                                         // attnotnull
+                            Value::Int4((col_idx + 1) as i32),                                        // attnum
+                            Value::Int4(-1),                                                          // atttypmod
+                            Value::Boolean(false),                                                    // attisdropped
+                            Value::Int4(ndims),                                                       // attndims
+                            Value::String(if is_identity_col { "d".into() } else { String::new() }),  // attidentity
+                            Value::String(if is_generated { "s".into() } else { String::new() }),     // attgenerated
+                            Value::Boolean(has_default),                                              // atthasdef
                             Value::Int4(0), // attcollation (default)
+                            Value::Int4(statistics_targets.get(&column.name).copied().unwrap_or(-1)), // attstattarget
                         ]);
                         results.push(tuple);
                     }
@@ -4901,6 +4932,7 @@ impl SystemViewRegistry {
                     Value::String(String::new()),       // attgenerated
                     Value::Boolean(false),              // atthasdef
                     Value::Int4(0),                     // attcollation
+                    Value::Int4(-1),                    // attstattarget
                 ]));
             }
         }
@@ -5207,7 +5239,10 @@ impl SystemViewRegistry {
                     }
                 }
                 for check in constraints.check_constraints {
-                    if crate::sql::partition::is_internal_constraint(&check.name) {
+                    // A generated column's own CHECK is part of the column.
+                    if crate::sql::partition::is_internal_constraint(&check.name)
+                        || crate::generated_columns::is_implicit_check_of(storage, &name, &check.expression)
+                    {
                         continue;
                     }
                     if emitted.insert(check.name.clone()) {
@@ -5495,7 +5530,9 @@ impl SystemViewRegistry {
             };
             let (constraint_schema, _bare_table) = crate::sql::Planner::split_schema_key(&table_key);
             for check in &constraints.check_constraints {
-                if crate::sql::partition::is_internal_constraint(&check.name) {
+                if crate::sql::partition::is_internal_constraint(&check.name)
+                    || crate::generated_columns::is_implicit_check_of(storage, &table_key, &check.expression)
+                {
                     continue;
                 }
                 let check_clause = crate::sql::logical_plan::default_expr_json_to_sql(&check.expression)
@@ -5929,7 +5966,9 @@ impl SystemViewRegistry {
             }
 
             for check in constraints.check_constraints {
-                if crate::sql::partition::is_internal_constraint(&check.name) {
+                if crate::sql::partition::is_internal_constraint(&check.name)
+                    || crate::generated_columns::is_implicit_check(&check.expression, &schema)
+                {
                     continue;
                 }
                 push_pg_constraint_row(
@@ -6037,8 +6076,11 @@ impl SystemViewRegistry {
                                 Value::Null,
                             )
                         };
+                        let generation = crate::generated_columns::generation_sql(column.default_expr.as_deref());
                         let column_default = if is_identity_col {
                             Value::String(format!("nextval('{table_name}_{}_seq'::regclass)", column.name,))
+                        } else if generation.is_some() {
+                            Value::Null
                         } else {
                             column
                                 .default_expr
@@ -6061,8 +6103,8 @@ impl SystemViewRegistry {
                             Value::String(is_nullable.to_string()), // is_nullable
                             Value::String(data_type),               // data_type
                             Value::String(pg_type_name),            // udt_name
-                            Value::String("NEVER".into()),          // is_generated
-                            Value::Null,                            // generation_expression
+                            Value::String(if generation.is_some() { "ALWAYS" } else { "NEVER" }.into()), // is_generated
+                            generation.map_or(Value::Null, Value::String), // generation_expression
                             is_identity_str,                        // is_identity
                             id_gen,                                 // identity_generation
                             id_start,                               // identity_start

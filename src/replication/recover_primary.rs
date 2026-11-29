@@ -3007,6 +3007,14 @@ fn rewind_census(dir: &Path, export_dir: &Path) -> Result<RewindCensus, String> 
             census.excluded.push(name);
             continue;
         }
+        // The admin socket of the server that runs on this directory (a
+        // switchover's preflight takes this census on a running primary), or
+        // one a crashed server left: neither the store's nor a user's file,
+        // and out of the stage's census like one.
+        if crate::admin::is_admin_socket_entry(&name, &metadata) {
+            census.excluded.push(name);
+            continue;
+        }
         return Err(format!(
             "{name} is not the database's: a rewind keeps the store's own RocksDB files and a user's regular files \
              beside them, and removes only what is primary-local (its history and fence records, RocksDB's WAL \

@@ -1019,6 +1019,17 @@ fn causes_implicit_commit(sql: &str) -> bool {
     false
 }
 
+/// `SET NODE ALIAS …` (only a build with `ha-tier1` has the statement).
+#[cfg(feature = "ha-tier1")]
+fn is_set_node_alias(sql: &str) -> bool {
+    crate::sql::Parser::is_set_node_alias(sql)
+}
+
+#[cfg(not(feature = "ha-tier1"))]
+fn is_set_node_alias(_sql: &str) -> bool {
+    false
+}
+
 #[inline]
 fn starts_with_icase(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len()
@@ -1208,6 +1219,8 @@ pub struct MySqlHandler<S: AsyncRead + AsyncWrite + Unpin + Send> {
     username: Option<String>,
     current_database: Option<String>,
     in_transaction: bool,
+    /// First word of the statement being run, for the wording of a privilege refusal.
+    statement_verb: String,
     prepared_statements: HashMap<u32, PreparedStatement>,
     next_stmt_id: u32,
     last_row_count: u64,
@@ -1317,8 +1330,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         tls_kx_group: Option<String>,
     ) -> Self {
         let session_id = database
-            .create_wire_session("mysql_wire")
+            .create_network_session("mysql_wire")
             .expect("wire session creation is infallible");
+        // This listener has no login: its sessions are never an
+        // administrator's (`crate::admin`).
+        let _ = database.set_session_origin(session_id, crate::admin::SessionOrigin::mysql());
         Self {
             database,
             stream,
@@ -1332,6 +1348,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             username: None,
             current_database: None,
             in_transaction: false,
+            statement_verb: String::new(),
             prepared_statements: HashMap::new(),
             next_stmt_id: 1,
             last_row_count: 0,
@@ -1893,6 +1910,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // Apply MySQL-to-PostgreSQL SQL translation
         let translated = super::translator::translate(&raw_sql);
         let sql = translated.as_str();
+        self.statement_verb = crate::privileges::mysql::statement_verb(sql);
 
         // Always log CREATE TABLE translation at INFO level for diagnostics
         let is_create = raw_sql.to_ascii_uppercase().contains("CREATE TABLE");
@@ -1966,8 +1984,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             };
         }
 
+        // Privileges: `SET ROLE` runs on this session (it switches, or is
+        // refused); never the blanket acknowledgement below.
+        if starts_with_icase(trimmed, "SET ") && crate::privileges::statement::is_access_statement(trimmed) {
+            return self.execute_dml(trimmed).await;
+        }
+
         // ---- SET (session variables) — acknowledge silently ----
-        if starts_with_icase(trimmed, "SET ") {
+        // `SET NODE ALIAS` is a server-control statement, not a session
+        // variable: it goes to the engine, which refuses a session that may
+        // not administer (this listener's sessions never may).
+        if starts_with_icase(trimmed, "SET ") && !is_set_node_alias(trimmed) {
             return self.send_ok(0, 0).await;
         }
 
@@ -2137,6 +2164,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     async fn send_statement_error(&mut self, msg: &str) -> Result<()> {
         if self.in_transaction {
             let _ = self.database.clear_session_transaction_failure(self.session_id);
+        }
+        // A privilege refusal is reported in MySQL's own code and wording; the
+        // administrator refusal (`crate::admin`) keeps its own text, which
+        // names the admin session it needs.
+        let user = self.username.clone().unwrap_or_default();
+        let admin_refusal = msg.contains(crate::admin::ADMIN_REQUIRED_MARKER);
+        if let Some((code, state, text)) = (!admin_refusal)
+            .then(|| crate::privileges::mysql::translate(msg, &user, &self.statement_verb))
+            .flatten()
+        {
+            return self.send_error(code, state, &text).await;
         }
         let (code, state) = map_error_code(msg);
         self.send_error(code, state, msg).await
@@ -2655,8 +2693,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             // `GRANT USAGE ON *.*` baseline plus one line per recorded grant
             // for this user and for the `public` pseudo-role.
             //
-            // Still not an enforcement claim — HeliosDB checks no privilege on
-            // any path. These lines describe what GRANT recorded, nothing more.
+            // These lines describe what GRANT recorded, which
+            // `crate::privileges` enforces.
             let user = self.username.clone().unwrap_or_else(|| "root".to_string());
             // Scope the catalog borrow so it ends before the `&mut self` send.
             let lines = {

@@ -349,6 +349,9 @@ impl DatabaseInterface for EmbeddedDatabase {
             }
         }
 
+        // The stored comments, as the statements that make them again.
+        objects.comments = crate::comments::comment_dump_entries(&self.storage)?;
+
         // User indexes from their durable definitions. A name a UNIQUE
         // constraint owns is carried by the table DDL already.
         let mut vector_names: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -460,6 +463,25 @@ impl DatabaseInterface for EmbeddedDatabase {
             objects.views.push(ViewDump {
                 name: meta.view_name,
                 query_sql: meta.query_sql,
+            });
+        }
+
+        // Row-level security: every table's policies and switches.
+        for table in &tables {
+            let statements = crate::rls::dump::statements(&self.storage, &|name| name == table)?;
+            if !statements.is_empty() {
+                objects.row_security.push(crate::storage::dump::RowSecurityDump {
+                    table: table.clone(),
+                    statements,
+                });
+            }
+        }
+
+        // Views with a recorded owner, and views read with their owner's rights.
+        for (view, statements) in crate::rls::view::dump_statements(&self.storage)? {
+            objects.row_security.push(crate::storage::dump::RowSecurityDump {
+                table: view,
+                statements,
             });
         }
 
@@ -937,6 +959,22 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
         }
         for view in &objects.views {
             self.execute(&sql_text::view_ddl(view))?;
+        }
+        for comment in &objects.comments {
+            self.execute(&comment.statement)?;
+        }
+        // Last, after the rows. A statement that fails (a policy naming a role
+        // that does not exist here) fails the restore: a table restored without
+        // one of its policies would show rows the dump's database hid.
+        for table in &objects.row_security {
+            for statement in &table.statements {
+                self.execute(statement).map_err(|e| {
+                    Error::query_execution(format!(
+                        "restoring the row-level security of table \"{}\" failed at `{statement}`: {e}",
+                        table.table
+                    ))
+                })?;
+            }
         }
         Ok(())
     }

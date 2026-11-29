@@ -283,8 +283,7 @@ impl PgCatalog {
                          views), columns, schemata, views, key_column_usage, \
                          table_constraints, constraint_column_usage, \
                          referential_constraints, check_constraints, sequences, \
-                         table_privileges and role_table_grants — the last two report \
-                         STORED grants; HeliosDB does NOT enforce SQL privileges. \
+                         table_privileges and role_table_grants. \
                          These resolve but are ALWAYS EMPTY: view_table_usage, \
                          view_column_usage, routines, parameters, triggers, domains, \
                          character_sets, collations, column_privileges, \
@@ -1294,7 +1293,7 @@ impl PgCatalog {
         // registry uses for `pg_roles` / `pg_user` / `pg_authid` — so `\du` and
         // `SELECT * FROM pg_roles` can never disagree. The two virtual built-ins
         // are still listed (compatibility), followed by every persisted role
-        // with its REAL attribute bits. Those bits are RECORDED, NOT ENFORCED.
+        // with its REAL attribute bits.
         if q.contains("pg_catalog.pg_roles") && q.contains("rolname") && q.contains("rolsuper") {
             let schema = Schema::new(crate::sql::acl_views::psql_du_columns());
             let rows = crate::sql::acl_views::psql_du_rows(&catalog)?;
@@ -1398,8 +1397,10 @@ impl PgCatalog {
             ]);
             let target_oid = Self::extract_relchecks_oid(q);
             let table_names = catalog.list_tables()?;
+            let switches = crate::rls::catalog::table_switches(&db.storage)?;
             let mut rows = Vec::new();
             for (ti, name) in table_names.iter().enumerate() {
+                let security = switches.get(name).copied().unwrap_or_default();
                 let table_oid = (16384 + ti) as i32;
                 if let Some(t) = target_oid {
                     if t != table_oid {
@@ -1428,8 +1429,8 @@ impl PgCatalog {
                     Value::Boolean(has_index),                                 // relhasindex
                     Value::Boolean(false),                                     // relhasrules
                     Value::Boolean(false),                                     // relhastriggers
-                    Value::Boolean(false),                                     // relrowsecurity
-                    Value::Boolean(false),                                     // relforcerowsecurity
+                    Value::Boolean(security.enabled),                          // relrowsecurity
+                    Value::Boolean(security.forced),                           // relforcerowsecurity
                     Value::Boolean(false),                                     // relhasoids
                     Value::Boolean(is_partition),                              // relispartition
                     Value::String(String::new()),                              // (literal '' from psql query)
