@@ -32,6 +32,55 @@ fn print_query_table(db: &EmbeddedDatabase, title: &str, sql: &str, empty_msg: &
     Ok(())
 }
 
+/// `text` as an SQL string literal: single-quoted, embedded quotes doubled.
+fn sql_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The words after `\branch`: `diff <source> <target> [<table>]` or
+/// `merge <source> <target> [--dry-run] [--strategy <s>]`.
+fn parse_branch_command(args: &[String]) -> Option<MetaCommand> {
+    const USAGE: &str = "Usage: \\branch diff <source> <target> [<table>]\n       \\branch merge <source> <target> [--dry-run] [--strategy fail|source_wins|target_wins]";
+    let usage = || {
+        eprintln!("{USAGE}");
+        None
+    };
+    let (Some(verb), Some(source), Some(target)) = (args.first(), args.get(1), args.get(2)) else {
+        return usage();
+    };
+    let rest = args.get(3..).unwrap_or_default();
+    match verb.as_str() {
+        "diff" if rest.len() <= 1 => Some(MetaCommand::BranchDiff {
+            source: source.clone(),
+            target: target.clone(),
+            table: rest.first().cloned(),
+        }),
+        "merge" => {
+            let mut dry_run = false;
+            let mut strategy = None;
+            let mut words = rest.iter();
+            while let Some(word) = words.next() {
+                if word == "--dry-run" {
+                    dry_run = true;
+                } else if word == "--strategy" {
+                    strategy = Some(words.next()?.clone());
+                } else if let Some(value) = word.strip_prefix("--strategy=") {
+                    strategy = Some(value.to_string());
+                } else {
+                    return usage();
+                }
+            }
+            Some(MetaCommand::BranchMerge {
+                source: source.clone(),
+                target: target.clone(),
+                dry_run,
+                strategy,
+            })
+        }
+        _ => usage(),
+    }
+}
+
 /// What a role made in the shell is and is not.
 const ROLE_NOTICE: &str = "A role made here is a catalog record, not a login: it cannot connect, and no privilege is\nenforced from it. The accounts a server accepts come from the server's own authentication settings.";
 
@@ -73,6 +122,26 @@ pub enum MetaCommand {
     ListBranches,
     /// \use `<branch>` - Switch to database branch
     UseBranch(String),
+    /// \branch diff `<source>` `<target>` [`<table>`] - What a branch changed
+    BranchDiff {
+        /// The branch whose changes are listed.
+        source: String,
+        /// The branch they are compared with.
+        target: String,
+        /// Only this table.
+        table: Option<String>,
+    },
+    /// \branch merge `<source>` `<target>` [--dry-run] [--strategy `<s>`]
+    BranchMerge {
+        /// The branch merged.
+        source: String,
+        /// The branch merged into.
+        target: String,
+        /// Report only, change nothing.
+        dry_run: bool,
+        /// `fail`, `source_wins` or `target_wins`; the default when `None`.
+        strategy: Option<String>,
+    },
     /// \snapshots - List time-travel snapshots
     ListSnapshots,
     /// \dmv - List materialized views
@@ -421,6 +490,10 @@ impl MetaCommand {
 
             // v2.0 Feature commands
             Some("branches") => Some(MetaCommand::ListBranches),
+            Some("branch") => {
+                let args = quoted()?;
+                parse_branch_command(args.get(1..).unwrap_or_default())
+            }
             Some("use" | "switch") => {
                 let args = quoted()?;
                 if let Some(branch) = args.get(1) {
@@ -1566,6 +1639,62 @@ impl MetaCommand {
                 )?;
                 println!("{}", "Switch branches with: \\use <branch_name>".dimmed());
                 println!();
+                Ok(MetaCommandResult::Continue)
+            }
+
+            MetaCommand::BranchDiff { source, target, table } => {
+                let mut arguments = vec![sql_literal(source), sql_literal(target)];
+                if let Some(table) = table {
+                    arguments.push(sql_literal(table));
+                }
+                let arguments = arguments.join(", ");
+                print_query_table(
+                    db,
+                    &format!("Changes of {source} against {target}:"),
+                    &format!("SELECT * FROM hdb_branch_diff_summary({}, {})", sql_literal(source), sql_literal(target)),
+                    "(no changes)",
+                )?;
+                print_query_table(
+                    db,
+                    "Rows:",
+                    &format!(
+                        "SELECT table_name, row_key, change, conflict, base_row, source_row, target_row, note \
+                         FROM hdb_branch_diff({arguments})"
+                    ),
+                    "(no changed rows)",
+                )?;
+                Ok(MetaCommandResult::Continue)
+            }
+
+            MetaCommand::BranchMerge {
+                source,
+                target,
+                dry_run,
+                strategy,
+            } => {
+                let mut options = Vec::new();
+                if let Some(strategy) = strategy {
+                    options.push(format!("strategy = {}", sql_literal(strategy)));
+                }
+                if *dry_run {
+                    options.push("dry_run = true".to_string());
+                }
+                let mut sql = format!("MERGE BRANCH {source} INTO {target}");
+                if !options.is_empty() {
+                    sql.push_str(&format!(" WITH ({})", options.join(", ")));
+                }
+                if *dry_run {
+                    print_query_table(
+                        db,
+                        &format!("What merging {source} into {target} would do (nothing written):"),
+                        &sql,
+                        "(nothing to merge)",
+                    )?;
+                } else {
+                    db.execute(&sql)?;
+                    println!("Merged {} into {}", source.cyan(), target.cyan());
+                    println!();
+                }
                 Ok(MetaCommandResult::Continue)
             }
 

@@ -118,3 +118,35 @@ fn sql_and_rest_agree_on_the_rows() {
     let json = heliosdb_nano::sql::branch_diff_functions::diff_json(&comparison);
     assert_eq!(rows.len(), json["rows"].as_array().unwrap().len());
 }
+
+#[test]
+fn shell_branch_commands_parse() {
+    use heliosdb_nano::repl::MetaCommand;
+    assert_eq!(
+        MetaCommand::parse("\\branch diff dev main"),
+        Some(MetaCommand::BranchDiff {
+            source: "dev".into(),
+            target: "main".into(),
+            table: None
+        })
+    );
+    assert_eq!(
+        MetaCommand::parse("\\branch diff dev main orders"),
+        Some(MetaCommand::BranchDiff {
+            source: "dev".into(),
+            target: "main".into(),
+            table: Some("orders".into())
+        })
+    );
+    assert_eq!(
+        MetaCommand::parse("\\branch merge dev main --dry-run --strategy target_wins"),
+        Some(MetaCommand::BranchMerge {
+            source: "dev".into(),
+            target: "main".into(),
+            dry_run: true,
+            strategy: Some("target_wins".into())
+        })
+    );
+    assert_eq!(MetaCommand::parse("\\branch merge dev"), None);
+    assert_eq!(MetaCommand::parse("\\branch merge dev main --force"), None);
+}

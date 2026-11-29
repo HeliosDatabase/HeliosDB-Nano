@@ -193,9 +193,21 @@ impl HelpManager {
         Self::print_command("DROP BRANCH <name>", "Delete a branch");
         Self::print_example("DROP BRANCH old-feature");
 
+        println!("\n{}", "Compare and Merge:".yellow());
+        Self::print_entries(Category::Branching, "Compare and Merge");
+
         println!("\n{}", "Merging:".yellow());
-        Self::print_command("MERGE BRANCH <source> INTO <target>", "Merge branches");
+        Self::print_command("MERGE BRANCH <source> INTO <target>", "Merge branches; refuses rows both sides changed");
         Self::print_example("MERGE BRANCH dev INTO main");
+        Self::print_command(
+            "MERGE BRANCH <s> INTO <t> WITH (strategy = '...')",
+            "fail (default), source_wins or target_wins",
+        );
+        Self::print_example("MERGE BRANCH dev INTO main WITH (dry_run = true)");
+        Self::print_command(
+            "SELECT * FROM hdb_branch_diff('<s>', '<t>')",
+            "The rows a branch changed; hdb_branch_diff_summary for counts",
+        );
         Self::print_command(
             "MERGE BRANCH <source> ABORT",
             "Abandon an unfinished merge; lists the tables it may have partially changed",
