@@ -359,8 +359,11 @@ impl Planner {
             | LogicalPlan::AlterRole { .. }
             | LogicalPlan::GrantPrivileges { .. }
             | LogicalPlan::RevokePrivileges { .. }
+            | LogicalPlan::AccessControl(_)
             | LogicalPlan::Noop
             | LogicalPlan::Notification(_)
+            | LogicalPlan::RowSecurity(_)
+            | LogicalPlan::ViewAsOwner { .. }
             | LogicalPlan::CreateExtension { .. }
             | LogicalPlan::DropExtension { .. }
             | LogicalPlan::CreateDatabase { .. }
@@ -370,6 +373,7 @@ impl Planner {
             | LogicalPlan::AlterTableDropColumn { .. }
             | LogicalPlan::AlterTableRenameColumn { .. }
             | LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | LogicalPlan::AlterTableAlterColumn { .. }
             | LogicalPlan::AlterTableRename { .. }
             | LogicalPlan::AlterTableSetSchema { .. }
             | LogicalPlan::AlterTableAddForeignKey { .. }

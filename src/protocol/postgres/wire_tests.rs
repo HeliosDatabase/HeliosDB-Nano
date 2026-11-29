@@ -2243,8 +2243,7 @@ async fn wire_check_constraints_expose_the_clause() {
 // These cover the paths the embedded suite CANNOT reach: the catalog
 // interceptor's psql `\du` response, the command tags, and the SET intercept.
 //
-// None of this is enforcement. HeliosDB stores and reports roles and grants;
-// it checks no privilege anywhere.
+// Enforcement of what these record has its own suites (`tests/privilege_*.rs`).
 // ---------------------------------------------------------------------------
 
 /// SQLSTATE codes carried by every ErrorResponse in a byte stream.
@@ -2388,8 +2387,9 @@ async fn wire_role_ddl_command_tags() {
 }
 
 /// `SET ROLE <x>` used to be acked with `SET` and zero effect — telling a
-/// client it had dropped to a restricted identity when it had not. It now
-/// errors 0A000. `SET ROLE NONE` stays a genuine no-op ack.
+/// client it had dropped to a restricted identity when it had not. It is run
+/// on the session now (5.0; through 4.42 it was refused with 0A000): a role
+/// that does not exist is 42704, never an ack. `SET ROLE NONE` acks.
 #[tokio::test]
 async fn wire_set_role_errors_but_set_role_none_still_acks() {
     let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
@@ -2403,8 +2403,8 @@ async fn wire_set_role_errors_but_set_role_none_still_acks() {
         let out = drain(&mut client).await;
         assert_eq!(
             sqlstates(&out),
-            vec!["0A000".to_string()],
-            "{sql} must raise feature_not_supported, not a silent SET ack"
+            vec!["42704".to_string()],
+            "{sql} names a role that does not exist: undefined_object, not a silent SET ack"
         );
         assert!(
             !command_tags(&out).iter().any(|t| t == "SET"),
@@ -14090,14 +14090,26 @@ fn listen_notify_between_two_wire_connections() {
 // ---------------------------------------------------------------------------
 
 /// Simple-query one-row answer of `sql`, or the ErrorResponse's SQLSTATE.
+///
+/// The future is boxed, so a test that awaits this many times keeps a pointer
+/// per call in its own stack frame, not a copy of the handler's future. In a
+/// debug build those copies made `server_version_is_one_value_on_every_surface`
+/// a 1.3 MB frame, which with the query under it filled the 2 MB stack of a
+/// test thread.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-async fn rs_scalar(handler: &mut PgConnectionHandler<DuplexStream>, client: &mut DuplexStream, sql: &str) -> String {
-    handler.handle_single_query(sql).await.unwrap();
-    let out = drain(client).await;
-    if let Some(code) = error_sqlstate(&out) {
-        return format!("ERROR {code}");
-    }
-    first_data_row_text(&out).unwrap_or_else(|| panic!("no row for {sql}"))
+fn rs_scalar<'a>(
+    handler: &'a mut PgConnectionHandler<DuplexStream>,
+    client: &'a mut DuplexStream,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + 'a>> {
+    Box::pin(async move {
+        handler.handle_single_query(sql).await.unwrap();
+        let out = drain(client).await;
+        if let Some(code) = error_sqlstate(&out) {
+            return format!("ERROR {code}");
+        }
+        first_data_row_text(&out).unwrap_or_else(|| panic!("no row for {sql}"))
+    })
 }
 
 /// The SQLSTATE of the first ErrorResponse in `bytes`, if any.
@@ -14160,6 +14172,8 @@ async fn row_security_off_is_42501_for_a_role_without_bypassrls_over_the_wire() 
         .unwrap();
     db.execute("INSERT INTO rso VALUES (1, 'alice'), (2, 'bob')").unwrap();
     db.execute("CREATE ROLE plain LOGIN").unwrap();
+    // 5.0: privileges are enforced, so the role is granted what the test reads.
+    db.execute("GRANT SELECT ON rso TO plain").unwrap();
     let tenant = db
         .tenant_manager
         .register_tenant("rso".to_string(), IsolationMode::SharedSchema);

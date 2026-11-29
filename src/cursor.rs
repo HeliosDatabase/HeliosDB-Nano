@@ -53,14 +53,19 @@ fn count_closed(engine: u64, n: usize) {
 pub struct CursorIdentity {
     /// The session's user.
     pub user: String,
+    /// Effective role (`SET ROLE` / `SET SESSION AUTHORIZATION`), when overridden.
+    pub effective_role: Option<String>,
     /// The tenant the session was bound to, if any.
     pub tenant: Option<crate::tenant::TenantId>,
 }
 
 impl CursorIdentity {
     pub(crate) fn of(scoped: &SessionScopedState) -> Self {
+        let access = scoped.access();
+        let effective_role = access.role().or_else(|| access.authorization()).map(|r| r.to_string());
         Self {
             user: scoped.username(),
+            effective_role,
             tenant: scoped.tenant_id(),
         }
     }

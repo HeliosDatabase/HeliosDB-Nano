@@ -680,367 +680,487 @@ struct Applied {
     label: &'static str,
 }
 
+/// Check privileges for a `MERGE INTO` statement from its SQL text (used by
+/// `Gate::statement` during `EXPLAIN` / `PREPARE` / `privilege_precheck`).
+pub(crate) fn check_sql_privileges(gate: &crate::privileges::gate::Gate<'_>, sql: &str) -> Result<()> {
+    let syntax = parse(sql)?;
+    let current_schema = crate::SESSION_SCHEMA_OVERRIDE.with(|c| c.borrow().clone());
+    let search_path = if crate::SESSION_SCHEMA_OVERRIDE_ACTIVE.with(|c| c.get()) {
+        crate::session_search_path_tls()
+    } else {
+        Vec::new()
+    };
+    let compiled = compile_merge_with(gate.storage(), current_schema, search_path, &syntax, None)?;
+    check_compiled_privileges(gate, &compiled)
+}
+
+fn check_compiled_privileges(gate: &crate::privileges::gate::Gate<'_>, m: &Compiled) -> Result<()> {
+    use crate::privileges::gate::RequiredColumns;
+
+    gate.statement(&m.source_plan)?;
+
+    let mut target_read_cols: Vec<String> = Vec::new();
+    let mut collect_expr = |expr: &LogicalExpr| -> Result<()> {
+        gate.walk_expr_only(expr)?;
+        let _ = map_column_refs(expr.clone(), &mut |table, name| {
+            if let Some(index) = m.combined.get_qualified_column_index(table.as_deref(), &name) {
+                if index < m.n_target {
+                    if let Some(col) = m.target_schema.columns.get(index) {
+                        target_read_cols.push(col.name.clone());
+                    }
+                }
+            }
+            LogicalExpr::Column { table, name }
+        });
+        Ok(())
+    };
+
+    collect_expr(&m.on)?;
+    for clause in &m.clauses {
+        if let Some(pred) = &clause.predicate {
+            collect_expr(pred)?;
+        }
+        match &clause.action {
+            Action::DoNothing | Action::Delete | Action::InsertDefaults => {}
+            Action::Update(sets) => {
+                for (_, val) in sets {
+                    if let Some(expr) = val {
+                        collect_expr(expr)?;
+                    }
+                }
+            }
+            Action::Insert { values, .. } => {
+                for val in values.iter().flatten() {
+                    collect_expr(val)?;
+                }
+            }
+        }
+    }
+    if let Some(ret) = &m.returning {
+        for expr in &ret.exprs {
+            gate.walk_expr_only(expr)?;
+            let _ = map_column_refs(expr.clone(), &mut |table, name| {
+                if let Some(index) = ret.input.get_qualified_column_index(table.as_deref(), &name) {
+                    if index < m.n_target {
+                        if let Some(col) = m.target_schema.columns.get(index) {
+                            target_read_cols.push(col.name.clone());
+                        }
+                    }
+                }
+                LogicalExpr::Column { table, name }
+            });
+        }
+    }
+
+    let select_cols = if target_read_cols.is_empty() {
+        RequiredColumns::AnyColumn
+    } else {
+        RequiredColumns::named(target_read_cols)
+    };
+    gate.require_relation(&m.target, "SELECT", &select_cols)?;
+
+    for clause in &m.clauses {
+        match &clause.action {
+            Action::DoNothing => {}
+            Action::Delete => {
+                gate.require_relation(&m.target, "DELETE", &RequiredColumns::TableWide)?;
+            }
+            Action::Update(sets) => {
+                let cols = RequiredColumns::named(sets.iter().map(|(c, _)| c.clone()));
+                gate.require_relation(&m.target, "UPDATE", &cols)?;
+            }
+            Action::Insert {
+                columns: Some(cols), ..
+            } => {
+                gate.require_relation(&m.target, "INSERT", &RequiredColumns::named(cols.iter().cloned()))?;
+            }
+            Action::Insert { columns: None, .. } | Action::InsertDefaults => {
+                gate.require_relation(&m.target, "INSERT", &RequiredColumns::AllColumns)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compile_merge_with(
+    storage: &storage::StorageEngine,
+    current_schema: Option<String>,
+    search_path: Vec<String>,
+    syntax: &MergeSyntax,
+    db: Option<&EmbeddedDatabase>,
+) -> Result<Compiled> {
+    let catalog = storage.catalog();
+    let planner = crate::sql::Planner::with_catalog(&catalog)
+        .with_current_schema(current_schema.clone())
+        .with_search_path(search_path.clone());
+    let target = planner.resolve_table_ref(&syntax.target);
+    let display_name = syntax.target.to_string();
+
+    // The target is a base table. A view or a materialized view has a
+    // schema too, so without this a MERGE into one would run against
+    // nothing and report success.
+    if storage.view_catalog().view_exists(&target)? {
+        return Err(Error::Raised {
+            sqlstate: "42809".to_string(),
+            message: format!("cannot execute MERGE on relation \"{display_name}\""),
+            detail: Some("This operation is not supported for views.".to_string()),
+            hint: None,
+        });
+    }
+    if storage.mv_catalog().view_exists(&target)? {
+        return Err(Error::Raised {
+            sqlstate: "42809".to_string(),
+            message: format!("cannot execute MERGE on relation \"{display_name}\""),
+            detail: Some("This operation is not supported for materialized views.".to_string()),
+            hint: None,
+        });
+    }
+    let target_schema = catalog.get_table_schema(&target)?;
+    let bare_target = target.rsplit('.').next().unwrap_or(&target).to_string();
+    let target_label = syntax.target_alias.clone().unwrap_or(bare_target);
+
+    // The source: whatever follows USING, read as a query of its own.
+    let source_sql = if syntax.with_prefix.is_empty() {
+        format!("SELECT * FROM {}", syntax.source_sql)
+    } else {
+        format!("{} SELECT * FROM {}", syntax.with_prefix, syntax.source_sql)
+    };
+    let statement = match db {
+        Some(db) => db.parse_cached(&source_sql)?.0,
+        None => crate::sql::Parser::new().parse_one(&source_sql)?,
+    };
+    let source_plan = crate::sql::Planner::with_catalog(&catalog)
+        .with_sql(source_sql.clone())
+        .with_current_schema(current_schema)
+        .with_search_path(search_path)
+        .statement_to_plan(statement)?;
+    let source_schema = source_plan.schema();
+    let source_label = syntax.source_name.clone().unwrap_or_default();
+    if !source_label.is_empty() && source_label == target_label {
+        return Err(Error::sql_state(
+            "42712",
+            format!("table name \"{source_label}\" specified more than once"),
+        ));
+    }
+
+    let n_target = target_schema.columns.len();
+    let n_source = source_schema.columns.len();
+    let mut columns: Vec<Column> = Vec::with_capacity(n_target + n_source);
+    for column in &target_schema.columns {
+        let mut column = column.clone();
+        column.source_table = Some(target_label.clone());
+        column.source_table_name = Some(target_label.clone());
+        columns.push(column);
+    }
+    for column in &source_schema.columns {
+        let mut column = column.clone();
+        let label = (!source_label.is_empty()).then(|| source_label.clone());
+        column.source_table = label.clone();
+        column.source_table_name = label;
+        column.primary_key = false;
+        columns.push(column);
+    }
+    let combined = Schema { columns };
+    let binder = Binder {
+        planner: &planner,
+        schema: &combined,
+        n_target,
+        n_source,
+        target_label: &target_label,
+        source_label: &source_label,
+    };
+
+    let on = binder.bind(&syntax.on, Sides::Both, "the ON condition")?;
+    let mut equi = Vec::new();
+    let mut parts = Vec::new();
+    conjuncts(&syntax.on, &mut parts);
+    for part in parts {
+        let Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::Eq,
+            right,
+        } = part
+        else {
+            continue;
+        };
+        let (Ok(l), Ok(r)) = (
+            binder.bind(left, Sides::Both, "the ON condition"),
+            binder.bind(right, Sides::Both, "the ON condition"),
+        ) else {
+            continue;
+        };
+        for (column_side, value_side) in [(&l, &r), (&r, &l)] {
+            let LogicalExpr::Column { table, name } = column_side else {
+                continue;
+            };
+            let Some(index) = combined.get_qualified_column_index(table.as_deref(), name) else {
+                continue;
+            };
+            if index >= n_target || binder.sides_used(value_side).0 {
+                continue;
+            }
+            let family = combined
+                .columns
+                .get(index)
+                .and_then(|c| column_key_family(&c.data_type));
+            if family.is_some() {
+                equi.push((index, value_side.clone()));
+                break;
+            }
+        }
+    }
+
+    let mut clauses = Vec::with_capacity(syntax.clauses.len());
+    for clause in &syntax.clauses {
+        let sides = match clause.kind {
+            ClauseKind::Matched => Sides::Both,
+            ClauseKind::NotMatchedByTarget => Sides::SourceOnly,
+            ClauseKind::NotMatchedBySource => Sides::TargetOnly,
+        };
+        let predicate = match &clause.predicate {
+            Some(expr) => Some(binder.bind(expr, sides, "a WHEN condition")?),
+            None => None,
+        };
+        let action = match &clause.action {
+            ActionSyntax::DoNothing => Action::DoNothing,
+            ActionSyntax::Delete => Action::Delete,
+            ActionSyntax::InsertDefaults => Action::InsertDefaults,
+            ActionSyntax::Update(sets) => {
+                let mut seen = HashSet::new();
+                let mut out = Vec::with_capacity(sets.len());
+                for (ident, value) in sets {
+                    let name = crate::sql::Planner::normalize_ident(ident);
+                    let column = target_schema.get_column(&name).ok_or_else(|| {
+                        Error::sql_state(
+                            "42703",
+                            format!("column \"{name}\" of relation \"{display_name}\" does not exist"),
+                        )
+                    })?;
+                    if !seen.insert(name.clone()) {
+                        return Err(syntax_error(format!("multiple assignments to same column \"{name}\"")));
+                    }
+                    let value = if is_default_keyword(value) {
+                        None
+                    } else {
+                        Some(binder.bind(value, sides, "a SET expression")?)
+                    };
+                    out.push((column.name.clone(), value));
+                }
+                Action::Update(out)
+            }
+            ActionSyntax::Insert { columns, values } => {
+                let names: Option<Vec<String>> = if columns.is_empty() {
+                    None
+                } else {
+                    let mut names = Vec::with_capacity(columns.len());
+                    for ident in columns {
+                        let name = crate::sql::Planner::normalize_ident(ident);
+                        if target_schema.get_column(&name).is_none() {
+                            return Err(Error::sql_state(
+                                "42703",
+                                format!("column \"{name}\" of relation \"{display_name}\" does not exist"),
+                            ));
+                        }
+                        names.push(name);
+                    }
+                    Some(names)
+                };
+                let expected = names.as_ref().map_or(n_target, Vec::len);
+                if values.len() > expected || (names.is_some() && values.len() != expected) {
+                    return Err(syntax_error(format!(
+                        "MERGE: INSERT has {} value(s) for {} column(s)",
+                        values.len(),
+                        expected
+                    )));
+                }
+                let mut out = Vec::with_capacity(values.len());
+                for value in values {
+                    out.push(if is_default_keyword(value) {
+                        None
+                    } else {
+                        Some(binder.bind(value, sides, "an INSERT value")?)
+                    });
+                }
+                Action::Insert {
+                    columns: names,
+                    values: out,
+                }
+            }
+        };
+        clauses.push(Clause {
+            kind: clause.kind,
+            predicate,
+            action,
+        });
+    }
+
+    let returning = match &syntax.returning {
+        None => None,
+        Some(items) => Some(bind_merge_returning(
+            items,
+            &planner,
+            &combined,
+            n_target,
+            n_source,
+            &target_label,
+            &source_label,
+        )?),
+    };
+
+    let pk = target_schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.primary_key)
+        .map(|(index, _)| index)
+        .collect();
+
+    Ok(Compiled {
+        target,
+        target_schema,
+        source_plan,
+        combined: Arc::new(combined),
+        n_target,
+        n_source,
+        on,
+        equi,
+        clauses,
+        returning,
+        pk,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_merge_returning(
+    items: &[ast::SelectItem],
+    planner: &crate::sql::Planner<'_>,
+    combined: &Schema,
+    n_target: usize,
+    n_source: usize,
+    target_label: &str,
+    source_label: &str,
+) -> Result<Returning> {
+    let mut input = combined.clone();
+    input.columns.push(Column::new(ACTION_COLUMN, DataType::Text));
+    let binder = Binder {
+        planner,
+        schema: &input,
+        n_target,
+        n_source,
+        target_label,
+        source_label,
+    };
+    let column_ref = |index: usize| -> Option<(LogicalExpr, Column)> {
+        let column = input.columns.get(index)?;
+        let mut out = column.clone();
+        out.primary_key = false;
+        out.default_expr = None;
+        Some((
+            LogicalExpr::Column {
+                table: column.source_table.clone(),
+                name: column.name.clone(),
+            },
+            out,
+        ))
+    };
+    let mut exprs = Vec::new();
+    let mut output = Vec::new();
+    for item in items {
+        match item {
+            // `*`: the source's columns, then the target's.
+            ast::SelectItem::Wildcard(_) => {
+                for index in (n_target..n_target + n_source).chain(0..n_target) {
+                    if let Some((expr, column)) = column_ref(index) {
+                        exprs.push(expr);
+                        output.push(column);
+                    }
+                }
+            }
+            ast::SelectItem::QualifiedWildcard(name, _) => {
+                let label = name
+                    .0
+                    .last()
+                    .map(crate::sql::Planner::normalize_ident)
+                    .unwrap_or_default();
+                let range = if label == target_label {
+                    0..n_target
+                } else if !source_label.is_empty() && label == source_label {
+                    n_target..n_target + n_source
+                } else {
+                    return Err(Error::sql_state(
+                        "42P01",
+                        format!("missing FROM-clause entry for table \"{label}\""),
+                    ));
+                };
+                for index in range {
+                    if let Some((expr, column)) = column_ref(index) {
+                        exprs.push(expr);
+                        output.push(column);
+                    }
+                }
+            }
+            ast::SelectItem::UnnamedExpr(expr) | ast::SelectItem::ExprWithAlias { expr, .. } => {
+                let mut expr = expr.clone();
+                let mut calls_action = false;
+                let _ = ast::visit_expressions_mut(&mut expr, |e: &mut Expr| {
+                    if let Expr::Function(function) = e {
+                        let name = function.name.0.last().map(|i| i.value.to_ascii_lowercase());
+                        let no_args =
+                            matches!(&function.args, ast::FunctionArguments::List(list) if list.args.is_empty());
+                        if name.as_deref() == Some("merge_action") && no_args {
+                            *e = Expr::Identifier(ast::Ident::with_quote('"', ACTION_COLUMN));
+                            calls_action = true;
+                        }
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+                let name = match item {
+                    ast::SelectItem::ExprWithAlias { alias, .. } => crate::sql::Planner::normalize_ident(alias),
+                    _ => match &expr {
+                        Expr::Identifier(ident) if calls_action && ident.value == ACTION_COLUMN => {
+                            "merge_action".to_string()
+                        }
+                        Expr::Identifier(ident) => crate::sql::Planner::normalize_ident(ident),
+                        Expr::CompoundIdentifier(parts) => parts
+                            .last()
+                            .map(crate::sql::Planner::normalize_ident)
+                            .unwrap_or_else(|| "?column?".to_string()),
+                        Expr::Function(function) => function
+                            .name
+                            .0
+                            .last()
+                            .map(|i| i.value.to_lowercase())
+                            .unwrap_or_else(|| "?column?".to_string()),
+                        _ => "?column?".to_string(),
+                    },
+                };
+                let bound = binder.bind(&expr, Sides::Both, "the RETURNING list")?;
+                let mut column = bound.to_column(name, &input);
+                column.primary_key = false;
+                column.source_table = None;
+                column.source_table_name = None;
+                exprs.push(bound);
+                output.push(column);
+            }
+        }
+    }
+    Ok(Returning {
+        exprs,
+        output: Schema { columns: output },
+        input: Arc::new(input),
+    })
+}
+
 impl EmbeddedDatabase {
     /// Resolve a parsed MERGE against the catalog as this session sees it.
     fn compile_merge(&self, syntax: &MergeSyntax) -> Result<Compiled> {
-        let catalog = self.storage.catalog();
-        let planner = crate::sql::Planner::with_catalog(&catalog)
-            .with_current_schema(self.current_schema())
-            .with_search_path(self.current_search_path());
-        let target = planner.resolve_table_ref(&syntax.target);
-        let display_name = syntax.target.to_string();
-
-        // The target is a base table. A view or a materialized view has a
-        // schema too, so without this a MERGE into one would run against
-        // nothing and report success.
-        if self.storage.view_catalog().view_exists(&target)? {
-            return Err(Error::Raised {
-                sqlstate: "42809".to_string(),
-                message: format!("cannot execute MERGE on relation \"{display_name}\""),
-                detail: Some("This operation is not supported for views.".to_string()),
-                hint: None,
-            });
-        }
-        if self.storage.mv_catalog().view_exists(&target)? {
-            return Err(Error::Raised {
-                sqlstate: "42809".to_string(),
-                message: format!("cannot execute MERGE on relation \"{display_name}\""),
-                detail: Some("This operation is not supported for materialized views.".to_string()),
-                hint: None,
-            });
-        }
-        let target_schema = catalog.get_table_schema(&target)?;
-        let bare_target = target.rsplit('.').next().unwrap_or(&target).to_string();
-        let target_label = syntax.target_alias.clone().unwrap_or(bare_target);
-
-        // The source: whatever follows USING, read as a query of its own.
-        let source_sql = if syntax.with_prefix.is_empty() {
-            format!("SELECT * FROM {}", syntax.source_sql)
-        } else {
-            format!("{} SELECT * FROM {}", syntax.with_prefix, syntax.source_sql)
-        };
-        let (statement, _) = self.parse_cached(&source_sql)?;
-        let source_plan = crate::sql::Planner::with_catalog(&catalog)
-            .with_sql(source_sql.clone())
-            .with_current_schema(self.current_schema())
-            .with_search_path(self.current_search_path())
-            .statement_to_plan(statement)?;
-        let source_schema = source_plan.schema();
-        let source_label = syntax.source_name.clone().unwrap_or_default();
-        if !source_label.is_empty() && source_label == target_label {
-            return Err(Error::sql_state(
-                "42712",
-                format!("table name \"{source_label}\" specified more than once"),
-            ));
-        }
-
-        let n_target = target_schema.columns.len();
-        let n_source = source_schema.columns.len();
-        let mut columns: Vec<Column> = Vec::with_capacity(n_target + n_source);
-        for column in &target_schema.columns {
-            let mut column = column.clone();
-            column.source_table = Some(target_label.clone());
-            column.source_table_name = Some(target_label.clone());
-            columns.push(column);
-        }
-        for column in &source_schema.columns {
-            let mut column = column.clone();
-            let label = (!source_label.is_empty()).then(|| source_label.clone());
-            column.source_table = label.clone();
-            column.source_table_name = label;
-            column.primary_key = false;
-            columns.push(column);
-        }
-        let combined = Schema { columns };
-        let binder = Binder {
-            planner: &planner,
-            schema: &combined,
-            n_target,
-            n_source,
-            target_label: &target_label,
-            source_label: &source_label,
-        };
-
-        let on = binder.bind(&syntax.on, Sides::Both, "the ON condition")?;
-        let mut equi = Vec::new();
-        let mut parts = Vec::new();
-        conjuncts(&syntax.on, &mut parts);
-        for part in parts {
-            let Expr::BinaryOp {
-                left,
-                op: ast::BinaryOperator::Eq,
-                right,
-            } = part
-            else {
-                continue;
-            };
-            let (Ok(l), Ok(r)) = (
-                binder.bind(left, Sides::Both, "the ON condition"),
-                binder.bind(right, Sides::Both, "the ON condition"),
-            ) else {
-                continue;
-            };
-            for (column_side, value_side) in [(&l, &r), (&r, &l)] {
-                let LogicalExpr::Column { table, name } = column_side else {
-                    continue;
-                };
-                let Some(index) = combined.get_qualified_column_index(table.as_deref(), name) else {
-                    continue;
-                };
-                if index >= n_target || binder.sides_used(value_side).0 {
-                    continue;
-                }
-                let family = combined
-                    .columns
-                    .get(index)
-                    .and_then(|c| column_key_family(&c.data_type));
-                if family.is_some() {
-                    equi.push((index, value_side.clone()));
-                    break;
-                }
-            }
-        }
-
-        let mut clauses = Vec::with_capacity(syntax.clauses.len());
-        for clause in &syntax.clauses {
-            let sides = match clause.kind {
-                ClauseKind::Matched => Sides::Both,
-                ClauseKind::NotMatchedByTarget => Sides::SourceOnly,
-                ClauseKind::NotMatchedBySource => Sides::TargetOnly,
-            };
-            let predicate = match &clause.predicate {
-                Some(expr) => Some(binder.bind(expr, sides, "a WHEN condition")?),
-                None => None,
-            };
-            let action = match &clause.action {
-                ActionSyntax::DoNothing => Action::DoNothing,
-                ActionSyntax::Delete => Action::Delete,
-                ActionSyntax::InsertDefaults => Action::InsertDefaults,
-                ActionSyntax::Update(sets) => {
-                    let mut seen = HashSet::new();
-                    let mut out = Vec::with_capacity(sets.len());
-                    for (ident, value) in sets {
-                        let name = crate::sql::Planner::normalize_ident(ident);
-                        let column = target_schema.get_column(&name).ok_or_else(|| {
-                            Error::sql_state(
-                                "42703",
-                                format!("column \"{name}\" of relation \"{display_name}\" does not exist"),
-                            )
-                        })?;
-                        if !seen.insert(name.clone()) {
-                            return Err(syntax_error(format!("multiple assignments to same column \"{name}\"")));
-                        }
-                        let value = if is_default_keyword(value) {
-                            None
-                        } else {
-                            Some(binder.bind(value, sides, "a SET expression")?)
-                        };
-                        out.push((column.name.clone(), value));
-                    }
-                    Action::Update(out)
-                }
-                ActionSyntax::Insert { columns, values } => {
-                    let names: Option<Vec<String>> = if columns.is_empty() {
-                        None
-                    } else {
-                        let mut names = Vec::with_capacity(columns.len());
-                        for ident in columns {
-                            let name = crate::sql::Planner::normalize_ident(ident);
-                            if target_schema.get_column(&name).is_none() {
-                                return Err(Error::sql_state(
-                                    "42703",
-                                    format!("column \"{name}\" of relation \"{display_name}\" does not exist"),
-                                ));
-                            }
-                            names.push(name);
-                        }
-                        Some(names)
-                    };
-                    let expected = names.as_ref().map_or(n_target, Vec::len);
-                    if values.len() > expected || (names.is_some() && values.len() != expected) {
-                        return Err(syntax_error(format!(
-                            "MERGE: INSERT has {} value(s) for {} column(s)",
-                            values.len(),
-                            expected
-                        )));
-                    }
-                    let mut out = Vec::with_capacity(values.len());
-                    for value in values {
-                        out.push(if is_default_keyword(value) {
-                            None
-                        } else {
-                            Some(binder.bind(value, sides, "an INSERT value")?)
-                        });
-                    }
-                    Action::Insert {
-                        columns: names,
-                        values: out,
-                    }
-                }
-            };
-            clauses.push(Clause {
-                kind: clause.kind,
-                predicate,
-                action,
-            });
-        }
-
-        let returning = match &syntax.returning {
-            None => None,
-            Some(items) => Some(self.bind_merge_returning(
-                items,
-                &planner,
-                &combined,
-                n_target,
-                n_source,
-                &target_label,
-                &source_label,
-            )?),
-        };
-
-        let pk = target_schema
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, column)| column.primary_key)
-            .map(|(index, _)| index)
-            .collect();
-
-        Ok(Compiled {
-            target,
-            target_schema,
-            source_plan,
-            combined: Arc::new(combined),
-            n_target,
-            n_source,
-            on,
-            equi,
-            clauses,
-            returning,
-            pk,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn bind_merge_returning(
-        &self,
-        items: &[ast::SelectItem],
-        planner: &crate::sql::Planner<'_>,
-        combined: &Schema,
-        n_target: usize,
-        n_source: usize,
-        target_label: &str,
-        source_label: &str,
-    ) -> Result<Returning> {
-        let mut input = combined.clone();
-        input.columns.push(Column::new(ACTION_COLUMN, DataType::Text));
-        let binder = Binder {
-            planner,
-            schema: &input,
-            n_target,
-            n_source,
-            target_label,
-            source_label,
-        };
-        let column_ref = |index: usize| -> Option<(LogicalExpr, Column)> {
-            let column = input.columns.get(index)?;
-            let mut out = column.clone();
-            out.primary_key = false;
-            out.default_expr = None;
-            Some((
-                LogicalExpr::Column {
-                    table: column.source_table.clone(),
-                    name: column.name.clone(),
-                },
-                out,
-            ))
-        };
-        let mut exprs = Vec::new();
-        let mut output = Vec::new();
-        for item in items {
-            match item {
-                // `*`: the source's columns, then the target's.
-                ast::SelectItem::Wildcard(_) => {
-                    for index in (n_target..n_target + n_source).chain(0..n_target) {
-                        if let Some((expr, column)) = column_ref(index) {
-                            exprs.push(expr);
-                            output.push(column);
-                        }
-                    }
-                }
-                ast::SelectItem::QualifiedWildcard(name, _) => {
-                    let label = name
-                        .0
-                        .last()
-                        .map(crate::sql::Planner::normalize_ident)
-                        .unwrap_or_default();
-                    let range = if label == target_label {
-                        0..n_target
-                    } else if !source_label.is_empty() && label == source_label {
-                        n_target..n_target + n_source
-                    } else {
-                        return Err(Error::sql_state(
-                            "42P01",
-                            format!("missing FROM-clause entry for table \"{label}\""),
-                        ));
-                    };
-                    for index in range {
-                        if let Some((expr, column)) = column_ref(index) {
-                            exprs.push(expr);
-                            output.push(column);
-                        }
-                    }
-                }
-                ast::SelectItem::UnnamedExpr(expr) | ast::SelectItem::ExprWithAlias { expr, .. } => {
-                    let mut expr = expr.clone();
-                    let mut calls_action = false;
-                    let _ = ast::visit_expressions_mut(&mut expr, |e: &mut Expr| {
-                        if let Expr::Function(function) = e {
-                            let name = function.name.0.last().map(|i| i.value.to_ascii_lowercase());
-                            let no_args =
-                                matches!(&function.args, ast::FunctionArguments::List(list) if list.args.is_empty());
-                            if name.as_deref() == Some("merge_action") && no_args {
-                                *e = Expr::Identifier(ast::Ident::with_quote('"', ACTION_COLUMN));
-                                calls_action = true;
-                            }
-                        }
-                        ControlFlow::<()>::Continue(())
-                    });
-                    let name = match item {
-                        ast::SelectItem::ExprWithAlias { alias, .. } => crate::sql::Planner::normalize_ident(alias),
-                        _ => match &expr {
-                            Expr::Identifier(ident) if calls_action && ident.value == ACTION_COLUMN => {
-                                "merge_action".to_string()
-                            }
-                            Expr::Identifier(ident) => crate::sql::Planner::normalize_ident(ident),
-                            Expr::CompoundIdentifier(parts) => parts
-                                .last()
-                                .map(crate::sql::Planner::normalize_ident)
-                                .unwrap_or_else(|| "?column?".to_string()),
-                            Expr::Function(function) => function
-                                .name
-                                .0
-                                .last()
-                                .map(|i| i.value.to_lowercase())
-                                .unwrap_or_else(|| "?column?".to_string()),
-                            _ => "?column?".to_string(),
-                        },
-                    };
-                    let bound = binder.bind(&expr, Sides::Both, "the RETURNING list")?;
-                    let mut column = bound.to_column(name, &input);
-                    column.primary_key = false;
-                    column.source_table = None;
-                    column.source_table_name = None;
-                    exprs.push(bound);
-                    output.push(column);
-                }
-            }
-        }
-        Ok(Returning {
-            exprs,
-            output: Schema { columns: output },
-            input: Arc::new(input),
-        })
+        compile_merge_with(
+            &self.storage,
+            self.current_schema(),
+            self.current_search_path(),
+            syntax,
+            Some(self),
+        )
     }
 
     /// The columns a `MERGE … RETURNING` answers with; `None` for a MERGE
@@ -1072,6 +1192,9 @@ impl EmbeddedDatabase {
     ) -> Result<(u64, Vec<Tuple>)> {
         let syntax = parse(sql)?;
         let compiled = self.compile_merge(&syntax)?;
+        if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
+            check_compiled_privileges(&gate, &compiled)?;
+        }
         // One statement, one unit: whatever an action changed is undone when
         // a later one fails, also inside a transaction block that goes on.
         self.savepoint_establish(txn, STATEMENT_SAVEPOINT);
@@ -1087,15 +1210,70 @@ impl EmbeddedDatabase {
     fn run_merge(&self, m: &Compiled, params: &[Value], txn: &storage::Transaction) -> Result<(u64, Vec<Tuple>)> {
         let source_rows = self.query_plan_with_params(&m.source_plan, params, Some(txn))?;
 
-        // The target as this transaction sees it, read once.
+        // The target as this transaction sees it, read once and filtered by
+        // any applicable SELECT row-level security policies.
         let branch_view = self.storage.branch_view()?;
-        let target_rows: Vec<Tuple> = match &branch_view {
+        let mut target_rows: Vec<Tuple> = match &branch_view {
             Some(view) => view.scan(Some(txn), &m.target, &m.target_schema)?,
             None => {
                 let base = self.storage.scan_table_branch_aware(&m.target)?;
                 txn.merge_with_write_set_shaped(&m.target, base, &self.storage.row_shape(&m.target, m.n_target)?)?
             }
         };
+        if self.has_effective_tenant_context() {
+            let identity = self.rls_identity();
+            if let Some(select_rls) = self.rls_table_predicate(
+                &m.target,
+                crate::rls::PolicyCommand::Select,
+                crate::rls::rewrite::Side::Using,
+                &identity,
+            )? {
+                let target_arc = Arc::new(m.target_schema.clone());
+                let target_eval = Evaluator::with_parameters(Arc::clone(&target_arc), params.to_vec());
+                let has_subquery = crate::sql::Executor::expr_contains_subquery(&select_rls.expr);
+                let expr = if has_subquery {
+                    self.apply_rls_to_expr(select_rls.expr)?
+                } else {
+                    select_rls.expr
+                };
+                let correlated = has_subquery && Self::dml_predicate_is_correlated(&expr, &m.target_schema, &m.target);
+                let ready = if has_subquery && !correlated {
+                    let probe = Tuple::new(vec![Value::Null; m.n_target]);
+                    Some(self.materialize_scalar_subqueries_for_row(
+                        &expr,
+                        &probe,
+                        &m.target_schema,
+                        &m.target,
+                        &[],
+                        None,
+                    )?)
+                } else {
+                    None
+                };
+                let mut visible = Vec::with_capacity(target_rows.len());
+                for row in target_rows {
+                    let passed = if let Some(ready_expr) = &ready {
+                        truthy(&target_eval.evaluate(ready_expr, &row)?)
+                    } else if correlated {
+                        let bound = self.materialize_scalar_subqueries_for_row(
+                            &expr,
+                            &row,
+                            &m.target_schema,
+                            &m.target,
+                            &[],
+                            None,
+                        )?;
+                        truthy(&target_eval.evaluate(&bound, &row)?)
+                    } else {
+                        truthy(&target_eval.evaluate(&expr, &row)?)
+                    };
+                    if passed {
+                        visible.push(row);
+                    }
+                }
+                target_rows = visible;
+            }
+        }
 
         let evaluator = Evaluator::with_parameters(Arc::clone(&m.combined), params.to_vec());
         let null_target = vec![Value::Null; m.n_target];

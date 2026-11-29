@@ -2389,12 +2389,19 @@ impl Touched {
             | KeyClass::MetaDatabase
             | KeyClass::MetaEnumType
             | KeyClass::MetaIdentity
+            | KeyClass::MetaColumnOptions
+            | KeyClass::MetaComment
             | KeyClass::MetaPartition
             | KeyClass::MetaSequence
             | KeyClass::MetaSeqState
             | KeyClass::MetaMv
             | KeyClass::MetaRole
             | KeyClass::MetaAcl
+            // Row-level security and the tenant registry: catalog bytes. The
+            // generation bump they cause is what makes the policy store read
+            // them again (`rls::store`).
+            | KeyClass::MetaRowSecurity
+            | KeyClass::MetaTenant
             | KeyClass::MetaFunction
             | KeyClass::MetaProcedure
             | KeyClass::MetaColStorage

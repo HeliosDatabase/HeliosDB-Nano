@@ -83,7 +83,7 @@ ships. "P3", "P4" and "P5" are phases of the physical standby plan.
 | Incarnation, `RESETLOGS` | The dataset **history id** (`NANO-PRIMARY-HISTORY.json`, kept across promotions) plus the **epoch** (`repl:epoch` in the dataset, `pg_control_checkpoint().timeline_id`; 1 until the first promotion, one more per promotion) — see [Promotion and the epoch](#promotion-and-the-epoch) |
 | Protection modes | `[replication] sync_mode`: `async` is Maximum Performance; `semi-sync` with `sync_timeout_action = "warn"` behaves like Maximum Availability. Maximum Protection has no equivalent (`fail` reports an error but never stops the primary) |
 | `NET_TIMEOUT` | `[replication] sync_timeout_ms` |
-| `SWITCHOVER TO` (graceful, both roles in one command) | `SWITCHOVER TO '<standby>'` on the PRIMARY's PostgreSQL port: the standby is promoted online (it fences the primary first: nothing it committed is lost) and the old primary is demoted in-process into its standby — see [SWITCHOVER](#switchover-both-roles-in-one-command). Offline: `heliosdb-nano promote --data-dir DIR` on the stopped standby, then `recover --from-primary` on the old primary |
+| `SWITCHOVER TO` (graceful, both roles in one command) | `SWITCHOVER TO '<standby>'` on the PRIMARY, in an administrator's session (its admin socket, or TLS as a superuser role with a password): the standby is promoted online (it fences the primary first: nothing it committed is lost) and the old primary is demoted in-process into its standby — see [SWITCHOVER](#switchover-both-roles-in-one-command). Offline: `heliosdb-nano promote --data-dir DIR` on the stopped standby, then `recover --from-primary` on the old primary |
 | `REINSTATE DATABASE` (flashback the old primary into a standby) | `heliosdb-nano recover --from-primary --data-dir OLD_PRIMARY --primary-host NEW_PRIMARY`: the old primary's directory is **rewound** in place by fast-forward — only what diverged after the promotion travels (see [Rewinding a former primary](#rewinding-a-former-primary)) |
 | `FAILOVER TO` (old primary lost) | `heliosdb-nano promote --data-dir DIR --force`: promotes even when the old primary cannot be fenced (it is fenced all the same if it answers); writes it committed past the standby are lost |
 | Fast-start failover, observer | None: promotion is the operator's (or the orchestration's) decision |
@@ -1129,12 +1129,13 @@ epoch says which incarnation of the history a node is at).
 | `FAILOVER TO` | `pg_promote()` with the old primary lost | `SELECT pg_promote(true, N)` with `[replication] promote_without_fence = "allow"` (the default), or `promote --data-dir DIR --force` (`--no-fence` for a rehearsal on a cloned directory) |
 | Reinstate the old primary | `pg_rewind` | `recover --from-primary` on its directory: rewound in place by fast-forward (`--full --replace` for a full copy instead) |
 | `SWITCHOVER TO` | `pg_promote(true, N)` on the standby, then `pg_rewind` and a restart of the old primary | `SWITCHOVER TO '<standby>'` on the primary: both, in one command, in-process |
-| — | `pg_promote(wait, seconds)` | `SELECT pg_promote(wait, wait_seconds)` on the running standby's PostgreSQL port |
+| — | `pg_promote(wait, seconds)` | `SELECT pg_promote(wait, wait_seconds)` on the running standby, in an administrator's session (its admin socket, or TLS as a superuser role with a password) |
 
 ### Online: `SELECT pg_promote(wait, wait_seconds)`
 
 ```sql
--- on the RUNNING standby's PostgreSQL port
+-- on the RUNNING standby, in an administrator's session: its admin socket,
+-- or TLS as a superuser role with a password (42501 otherwise)
 SELECT pg_promote(true, 60);   -- t once it serves as the primary
 SELECT pg_promote(false, 60);  -- t at once: the promotion was started
 SELECT pg_promote(true);       -- wait_seconds defaults to 60
@@ -1279,7 +1280,10 @@ replication_port`): it is the port it serves its standbys on once promoted.
 **HeliosDB Proxy.** Proxy promotes by sending exactly `SELECT pg_promote(true,
 N)` to the standby it chose and, right after the `t`, opening a fresh
 connection that must answer `pg_is_in_recovery() = f` (it polls every 500 ms
-within `N`). Point Proxy's promotion at it:
+within `N`). The session that sends it must be an administrator's: from another
+host that is a TLS connection as a superuser role with a password (the standby
+started with `--tls-cert` / `--tls-key` and `--auth scram-sha-256`); a `trust`
+or plaintext session is refused with 42501. Point Proxy's promotion at it:
 
 ```toml
 # HeliosDB Proxy
@@ -1295,11 +1299,12 @@ strictly highest `timeline_id`.
 
 ### SWITCHOVER: both roles in one command
 
-Oracle Data Guard's `SWITCHOVER`, run on the PRIMARY's PostgreSQL port, by a
-superuser session (the built-in `postgres` / `helios` roles, or a role created
-`SUPERUSER`; SQLSTATE 42501 otherwise — under `trust` authentication a
-session's role is the name its client sent, so only a password, md5 or
-scram-sha-256 listener makes this a boundary):
+Oracle Data Guard's `SWITCHOVER`, run on the PRIMARY by an administrator's
+session: on the server's admin socket (`<data-dir>/.s.hdb.admin`, the server's
+own operating-system user as role `postgres`, no password), or over TLS as a
+superuser role that logged in with SCRAM or a password. Any other session —
+plain TCP, `trust` — is refused with SQLSTATE 42501 (see
+[the admin socket and who may administer](authentication.md#the-admin-socket-and-who-may-administer)):
 
 ```sql
 -- on the primary
@@ -1766,8 +1771,8 @@ The test suites are listed in the [HA testing guide](ha_testing.md).
   cannot be rewound (`--replace` then swaps it in).
 - **`SWITCHOVER` is answered by the server's PostgreSQL session** on the
   primary, over the simple query protocol (not the embedded API or a
-  prepared statement), for a superuser session (42501 otherwise; under `trust`
-  authentication the session's role is its client's claim). The primary must
+  prepared statement), for an administrator's session (the admin socket, or
+  TLS as a superuser role with a password; 42501 otherwise). The primary must
   have no MySQL listener and no `--dump-on-shutdown` (a standby serves
   neither). The other standbys of the old primary are not re-pointed: each is
   rebuilt against the new primary (`recover --from-primary`, a fast-forward).

@@ -90,14 +90,15 @@ that no longer matches the primary.
 ## Promotion: the epoch, the fence and the records
 
 A standby becomes a primary only through a promotion asked of it: `SELECT
-pg_promote(true, N)` on the RUNNING standby, or `heliosdb-nano promote` on its
-STOPPED directory (see
+pg_promote(true, N)` on the RUNNING standby (in an administrator's session: its
+admin socket, or TLS as a superuser role with a password), or `heliosdb-nano
+promote` on its STOPPED directory (see
 [Promotion and the epoch](physical-standby.md#promotion-and-the-epoch)). Both
 convert the directory the same way, under the same record. A standby's data
 directory is otherwise refused as a primary or standalone database, so
 restarting a standby with `--replication-role primary` does not promote it.
-The SQL `SWITCHOVER TO '<standby>'` statement, run on the PRIMARY's
-PostgreSQL port, swaps the two roles in one command (spec R3b, see
+The SQL `SWITCHOVER TO '<standby>'` statement, run on the PRIMARY in an
+administrator's session, swaps the two roles in one command (spec R3b, see
 [SWITCHOVER](physical-standby.md#switchover-both-roles-in-one-command)): the
 standby is asked over its replication session to promote itself online, it
 fences this primary, and this primary is then demoted in-process into its
