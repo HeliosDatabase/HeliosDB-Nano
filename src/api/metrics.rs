@@ -39,7 +39,7 @@ static SOURCES: RwLock<Vec<Source>> = RwLock::new(Vec::new());
 
 /// Set who may read `/metrics` (the server, at start and on reload).
 pub fn configure(token: Option<String>, allow_loopback: bool) {
-    STARTED.get_or_init(Instant::now);
+    let _ = STARTED.get_or_init(Instant::now);
     if let Ok(mut slot) = TOKEN.write() {
         *slot = token.filter(|t| !t.is_empty());
     }
