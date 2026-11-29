@@ -137,8 +137,8 @@ pub use ddl_batch::DdlBatch;
 pub use dirty_tracker::{Change, ChangeType, DirtyTracker, DirtyTrackerError};
 pub use dump::{
     CompressionType as DumpCompressionType, DumpManager, DumpMetadata, DumpMode, DumpOptions, DumpOutputFormat,
-    DumpReport, DumpType, RestoreOptions, RestoreReport, RestoreValidation, SqlDialect as DumpSqlDialect,
-    SqlDumpOptions,
+    DumpReport, DumpType, RestoreExisting, RestoreOptions, RestoreReport, RestoreSelection, RestoreValidation,
+    SqlDialect as DumpSqlDialect, SqlDumpOptions,
 };
 pub use engine::{
     is_rocksdb_name, DirectBulkLoadResult, LogicalCatchup, StorageEngine, StorageStats, SynchronousCommitOverrideGuard,

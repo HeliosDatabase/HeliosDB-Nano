@@ -31,12 +31,15 @@ pub struct DumpCommand {
     pub format: String,
     /// v10.13: `nano` (default) or `postgres`; `--format sql` only.
     pub dialect: String,
-    /// v10.13: only these tables; `--format sql` only.
+    /// Only these tables (`--tables` / `--table`), both formats.
     pub tables: Option<Vec<String>>,
-    /// v10.13: DDL only; `--format sql` only.
+    /// Definitions only, no rows, both formats.
     pub schema_only: bool,
-    /// v10.13: rows only; `--format sql` only.
+    /// Rows only; `--format sql` only (a binary dump always carries the
+    /// definitions: restore it with `--data-only` instead).
     pub data_only: bool,
+    /// Tables left out (`--exclude-table`), both formats.
+    pub exclude_tables: Vec<String>,
 }
 
 impl DumpCommand {
@@ -62,9 +65,19 @@ impl DumpCommand {
             }
         };
         if format == DumpOutputFormat::Binary {
-            if dialect != DumpSqlDialect::Nano || self.tables.is_some() || self.schema_only || self.data_only {
+            if dialect != DumpSqlDialect::Nano {
+                return Err(Error::config("--dialect applies to --format sql only"));
+            }
+            if self.data_only {
                 return Err(Error::config(
-                    "--dialect, --tables, --schema-only and --data-only apply to --format sql only",
+                    "--data-only applies to --format sql; a binary dump always carries the definitions, \
+                     restore it with --data-only instead",
+                ));
+            }
+            if self.append && (self.tables.is_some() || !self.exclude_tables.is_empty() || self.schema_only) {
+                return Err(Error::config(
+                    "--append writes the changed tables; --tables, --exclude-table and --schema-only apply to a \
+                     full dump",
                 ));
             }
         } else if self.append {
@@ -149,6 +162,7 @@ impl DumpCommand {
             connection: self.connection.clone(),
             format,
             sql,
+            exclude_tables: self.exclude_tables.clone(),
         };
 
         if self.verbose {

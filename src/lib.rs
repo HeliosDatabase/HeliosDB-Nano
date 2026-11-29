@@ -26391,12 +26391,11 @@ impl EmbeddedDatabase {
     /// # Arguments
     ///
     /// * `path` - File path where the dump will be written
-    /// * `tables` - List of table names to include in the dump
+    /// * `tables` - The tables to dump; a name the database does not hold is refused
     pub fn dump_tables(&self, path: &std::path::Path, tables: Vec<&str>) -> Result<storage::DumpMetadata> {
-        // This is a stub for the test - full filtering logic would be in DumpManager
-        // For now we just dump everything as the DumpManager doesn't support filtering yet
-        // In a real implementation, we'd pass the filter to DumpManager
-        self.dump_full(path)
+        let tables: Vec<String> = tables.into_iter().map(str::to_string).collect();
+        self.dump_manager
+            .create_full_dump_selected(path, self, Some(&tables), &[], false)
     }
 
     /// Restore specific tables from a dump (partial restore)

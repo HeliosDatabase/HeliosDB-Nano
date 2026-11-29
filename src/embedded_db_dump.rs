@@ -890,6 +890,18 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
         Ok(())
     }
 
+    fn existing_tables(&self) -> Result<Vec<String>> {
+        self.storage.catalog().list_tables()
+    }
+
+    /// `--clean`: through `DROP TABLE`, so its indexes, constraints and
+    /// policies go with it exactly as they do for the statement.
+    fn drop_table_for_restore(&mut self, table: &str) -> Result<()> {
+        use crate::storage::dump::sql_text;
+        self.execute(&format!("DROP TABLE {}", sql_text::quote_ident(table)))?;
+        Ok(())
+    }
+
     fn take_restore_warnings(&mut self) -> Vec<String> {
         RESTORE_WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
     }

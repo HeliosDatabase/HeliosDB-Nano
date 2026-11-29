@@ -1867,15 +1867,20 @@ enum Commands {
         #[arg(long, default_value = "nano", value_name = "nano|postgres")]
         dialect: String,
 
-        /// Only these tables (comma-separated); --format sql only
-        #[arg(long, value_delimiter = ',', value_name = "T1,T2")]
+        /// Only these tables (comma-separated or repeated)
+        #[arg(long, alias = "table", value_delimiter = ',', value_name = "T1,T2")]
         tables: Option<Vec<String>>,
 
-        /// Write the DDL only; --format sql only
-        #[arg(long)]
+        /// Leave these tables out (comma-separated or repeated)
+        #[arg(long = "exclude-table", value_delimiter = ',', value_name = "T1,T2")]
+        exclude_table: Vec<String>,
+
+        /// Write the definitions only, no rows
+        #[arg(long, conflicts_with = "data_only")]
         schema_only: bool,
 
-        /// Write the rows only; --format sql only
+        /// Write the rows only; --format sql only (restore a binary dump with
+        /// --data-only instead)
         #[arg(long)]
         data_only: bool,
 
@@ -1919,6 +1924,31 @@ enum Commands {
         /// Verbose output
         #[arg(short, long)]
         verbose: bool,
+
+        /// Restore only these tables of the dump (comma-separated or repeated)
+        #[arg(long, alias = "table", value_delimiter = ',', value_name = "T1,T2")]
+        tables: Option<Vec<String>>,
+
+        /// Do not restore these tables of the dump (comma-separated or repeated)
+        #[arg(long = "exclude-table", value_delimiter = ',', value_name = "T1,T2")]
+        exclude_table: Vec<String>,
+
+        /// Restore the definitions only, no rows
+        #[arg(long, conflicts_with = "data_only")]
+        schema_only: bool,
+
+        /// Restore the rows only, into tables that already exist in the target
+        #[arg(long)]
+        data_only: bool,
+
+        /// Drop the target's tables that the dump recreates, then restore them
+        #[arg(long, conflicts_with = "if_not_exists")]
+        clean: bool,
+
+        /// Keep the target's tables that the dump would recreate (definition
+        /// and rows) and restore the others
+        #[arg(long)]
+        if_not_exists: bool,
     },
 
     /// Code-graph (FR 2+) management. Opt-in on binaries built with
@@ -2490,6 +2520,7 @@ async fn run(cli: Cli) -> Result<()> {
             format,
             dialect,
             tables,
+            exclude_table,
             schema_only,
             data_only,
             action,
@@ -2512,6 +2543,7 @@ async fn run(cli: Cli) -> Result<()> {
                 tables,
                 schema_only,
                 data_only,
+                exclude_tables: exclude_table,
             };
             cmd.execute()
         }
@@ -2523,6 +2555,12 @@ async fn run(cli: Cli) -> Result<()> {
             connection,
             config,
             verbose,
+            tables,
+            exclude_table,
+            schema_only,
+            data_only,
+            clean,
+            if_not_exists,
         } => {
             use heliosdb_nano::cli::RestoreCommand;
             let cmd = RestoreCommand {
@@ -2533,6 +2571,12 @@ async fn run(cli: Cli) -> Result<()> {
                 verbose,
                 no_validate,
                 config,
+                tables,
+                exclude_tables: exclude_table,
+                schema_only,
+                data_only,
+                clean,
+                if_not_exists,
             };
             cmd.execute()
         }
@@ -4214,6 +4258,7 @@ async fn start_server(
             connection: None,
             format: heliosdb_nano::storage::DumpOutputFormat::Binary,
             sql: Default::default(),
+            exclude_tables: Vec::new(),
         };
 
         let dumped = match dump_db.as_ref() {
@@ -4391,6 +4436,7 @@ fn run_repl(args: ReplArgs) -> Result<()> {
                 connection: None,
                 format: heliosdb_nano::storage::DumpOutputFormat::Binary,
                 sql: Default::default(),
+                exclude_tables: Vec::new(),
             };
             if let Err(e) = dump_manager.dump(&dump_options, &db) {
                 eprintln!("ERROR: cannot dump the database: {e}");
@@ -4430,6 +4476,7 @@ fn run_repl(args: ReplArgs) -> Result<()> {
             connection: None,
             format: heliosdb_nano::storage::DumpOutputFormat::Binary,
             sql: Default::default(),
+            exclude_tables: Vec::new(),
         };
 
         // Perform dump using the shell's database reference
