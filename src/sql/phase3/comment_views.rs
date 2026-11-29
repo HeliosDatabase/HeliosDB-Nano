@@ -7,7 +7,8 @@
 //! catalog view lists (a function, a sequence, an extension, an object that does
 //! not exist) is stored and carried by dumps, and has no row here.
 
-use super::{pg_index_oid, pg_table_oid, pg_view_oid, sorted_art_indexes, sorted_views};
+use super::{sorted_art_indexes, sorted_views};
+use crate::sql::dict::oid::{DictOids, OidScope};
 use crate::storage::StorageEngine;
 use crate::{Result, Tuple, Value};
 
@@ -35,7 +36,8 @@ pub fn descriptions(storage: &StorageEngine) -> Result<Vec<Description>> {
         return Ok(Vec::new());
     }
     let tables = catalog.list_tables()?;
-    let table_oid = |name: &str| tables.iter().position(|table| table == name).map(pg_table_oid);
+    let oids = DictOids::load(storage, OidScope::Relations)?;
+    let table_oid = |name: &str| oids.table(name);
     let indexes = sorted_art_indexes(storage);
     let views = sorted_views(storage)?;
     let mut out = Vec::new();
@@ -66,16 +68,18 @@ pub fn descriptions(storage: &StorageEngine) -> Result<Vec<Description>> {
                 }
             }
             "index" => {
-                if let Some(position) = indexes.iter().position(|(name, _, _, _)| name == &comment.name) {
-                    push(pg_index_oid(position), PG_CLASS_OID, 0, &comment.text);
+                if let Some((name, table, _, _)) = indexes.iter().find(|(name, _, _, _)| name == &comment.name) {
+                    if let Some(oid) = oids.index(table, name) {
+                        push(oid, PG_CLASS_OID, 0, &comment.text);
+                    }
                 }
             }
             "view" => {
-                let position = views.iter().position(|(schema, name, _)| {
+                let found = views.iter().find(|(schema, name, _)| {
                     (comment.name == *name && schema == "public") || comment.name == format!("{schema}.{name}")
                 });
-                if let Some(position) = position {
-                    push(pg_view_oid(position), PG_CLASS_OID, 0, &comment.text);
+                if let Some(oid) = found.and_then(|(schema, name, _)| oids.view(schema, name)) {
+                    push(oid, PG_CLASS_OID, 0, &comment.text);
                 }
             }
             "schema" => {
@@ -94,7 +98,8 @@ pub fn descriptions(storage: &StorageEngine) -> Result<Vec<Description>> {
     // Constraints, by the ids `pg_constraint` gives them.
     let constraint_comments: Vec<_> = comments.iter().filter(|c| c.kind == "constraint").collect();
     if !constraint_comments.is_empty() {
-        if let Ok(rows) = super::SystemViewRegistry::execute_pg_constraint(storage) {
+        if let Ok(rows) = super::SystemViewRegistry::execute_pg_constraint(&crate::sql::dict::DictContext::new(storage))
+        {
             for row in rows {
                 let (Some(Value::Int4(oid)), Some(Value::String(name)), Some(Value::Int4(relid))) = (
                     row.values.first(),
@@ -103,14 +108,10 @@ pub fn descriptions(storage: &StorageEngine) -> Result<Vec<Description>> {
                 ) else {
                     continue;
                 };
-                let Some(table) = tables
-                    .iter()
-                    .enumerate()
-                    .find(|(index, _)| pg_table_oid(*index) == *relid)
-                else {
+                let Some(table) = tables.iter().find(|table| oids.table(table) == Some(*relid)) else {
                     continue;
                 };
-                let key = format!("{}:{}", table.1, name);
+                let key = format!("{table}:{name}");
                 if let Some(comment) = constraint_comments.iter().find(|c| c.name == key) {
                     push(*oid, PG_CONSTRAINT_CLASS_OID, 0, &comment.text);
                 }

@@ -394,6 +394,22 @@ impl<'a> Gate<'a> {
         }
     }
 
+    /// True if the caller may see the relation in the dictionary, as
+    /// PostgreSQL's `information_schema` decides: a superuser sees every
+    /// relation, a role one it owns or holds any privilege on (a grant on one
+    /// of its columns included), and a session its own temporary tables.
+    pub(crate) fn may_see_relation(&self, relation: &str) -> bool {
+        if self.superuser || is_temp_relation(relation) {
+            return true;
+        }
+        if self.is_anonymous() {
+            return false;
+        }
+        catalog::privileges_of(TABLE)
+            .iter()
+            .any(|privilege| self.relation_allowed(&self.identities, relation, privilege, &RequiredColumns::AnyColumn))
+    }
+
     /// True if the caller holds `privilege` on the relation (for the
     /// `has_table_privilege` family).
     pub(crate) fn relation_privilege(&self, relation: &str, privilege: &str, columns: &RequiredColumns) -> bool {
@@ -1010,7 +1026,12 @@ impl<'g, 'a> Walk<'g, 'a> {
         if self.ctes.iter().any(|(name, _)| name.eq_ignore_ascii_case(table_name)) {
             return Self::free_rel(qualifier, columns);
         }
-        if crate::sql::phase3::SystemViewRegistry::shared().is_system_view(table_name) {
+        // A dictionary view is read without a privilege: a registered system
+        // view, or the scan an alias of one expands to (it carries the marked
+        // name of its canonical view and has no table). A user table of an
+        // earlier release that has the name of a system view is the relation
+        // the statement reads, and is checked like any other table.
+        if crate::sql::dict::reserved::names_dictionary_view_in(table_name, Some(self.gate.storage)) {
             return Self::free_rel(qualifier, columns);
         }
         if let Some(chain) = super::views::chain_of(schema) {

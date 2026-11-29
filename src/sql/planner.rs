@@ -258,7 +258,7 @@ impl<'a> Planner<'a> {
     /// set-if-true: the item's own answer is the last word, whatever a factor
     /// nested inside its body left behind. Called only on a success path, so
     /// an error cannot leave the flag set for the next factor.
-    fn set_written_select_list_of_factor(&self, written_select_list: bool) {
+    pub(crate) fn set_written_select_list_of_factor(&self, written_select_list: bool) {
         self.written_select_list_of_last_factor.set(written_select_list);
     }
 
@@ -589,7 +589,7 @@ impl<'a> Planner<'a> {
     /// AUTHOR-WRITTEN select list named both of them (GH#29 c12, M1/M3); a
     /// duplicate a wildcard expanded reads the first slot, as v4.31.1
     /// answered. Every other column of the entry resolves through the alias.
-    fn stamp_derived_plan(plan: LogicalPlan, alias: &str, column_list: &[String]) -> Result<LogicalPlan> {
+    pub(crate) fn stamp_derived_plan(plan: LogicalPlan, alias: &str, column_list: &[String]) -> Result<LogicalPlan> {
         let schema = plan.schema();
         let inner_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
         if column_list.len() > inner_names.len() {
@@ -1597,25 +1597,12 @@ impl<'a> Planner<'a> {
     /// schema's `pg_namespace.oid`. Built-in namespaces use PostgreSQL's fixed
     /// OIDs (`pg_catalog`=11, `information_schema`=13183, `public`=2200); a user
     /// schema hashes to a deterministic OID above PG's FirstNormalObjectId
-    /// (16384). The hash is derived from the name alone (fixed-key
-    /// `DefaultHasher`, deterministic across restarts) so a schema keeps the
+    /// (16384). The hash is derived from the name alone (`sql::dict::oid`, the
+    /// same in every build and every process) so a schema keeps the
     /// SAME oid regardless of which OTHER schemas exist — unlike sequential
     /// assignment, which renumbers survivors when a schema is added or dropped.
     pub(crate) fn schema_name_to_oid(schema: &str) -> i32 {
-        match schema {
-            "pg_catalog" => 11,
-            "information_schema" => 13_183,
-            "public" => 2200,
-            other => {
-                use std::collections::hash_map::DefaultHasher;
-                use std::hash::{Hash, Hasher};
-                let mut hasher = DefaultHasher::new();
-                other.hash(&mut hasher);
-                // 0..=999_999 fits i32; the +16_384 base keeps it clear of the
-                // reserved built-in OIDs above (max here ≈ 1_016_383).
-                16_384 + (hasher.finish() % 1_000_000) as i32
-            }
-        }
+        super::dict::oid::schema_oid(schema)
     }
 
     /// Resolve a table REFERENCE (read / DML / FK target / DROP) to its storage
@@ -1747,7 +1734,12 @@ impl<'a> Planner<'a> {
     ///   engine-internal evaluation with no connection to own the table.
     ///   Refused rather than quietly demoted to a permanent table, which is the
     ///   exact behaviour this item exists to remove.
-    fn resolve_create_target(&self, name: &sqlparser::ast::ObjectName, temporary: bool) -> Result<String> {
+    fn resolve_create_target(
+        &self,
+        name: &sqlparser::ast::ObjectName,
+        temporary: bool,
+        if_not_exists: bool,
+    ) -> Result<String> {
         let qualified = name.0.len() >= 2;
         let base = Self::normalize_object_name(name);
         if temporary {
@@ -1779,9 +1771,19 @@ impl<'a> Planner<'a> {
             // after planning and decline to admit. Arming only at
             // `Catalog::create_table` would be one step too late.
             super::temp_tables::note_temp_table_planned(self.catalog.map(|c| c.storage()));
+            super::dict::reserved::refuse_reserved_name(&bare)?;
             return Ok(format!("{namespace}.{bare}"));
         }
         let key = self.resolve_table_create(name);
+        // `CREATE TABLE IF NOT EXISTS` of a table an earlier release made under
+        // a name that is reserved now is a no-op, as for any existing table.
+        let exists_already = if_not_exists
+            && self
+                .catalog
+                .is_some_and(|catalog| catalog.table_exists(&key).unwrap_or(false));
+        if !exists_already {
+            super::dict::reserved::refuse_reserved_name(&key)?;
+        }
         if super::temp_tables::is_temp_key(&key) {
             return Err(Error::query_execution(
                 super::temp_tables::reserved_temp_schema_message(&key),
@@ -1949,6 +1951,16 @@ impl<'a> Planner<'a> {
         if let Some(rest) = name.strip_prefix("pg_catalog.") {
             return Some(rest.to_string());
         }
+        // `hdb.<view>` is the schema-qualified spelling of the dictionary view
+        // `hdb_<view>`.
+        // Only when `hdb_<view>` is a dictionary name: any other `hdb.<table>`
+        // stays a table of a user schema called `hdb`.
+        if let Some(rest) = name.strip_prefix("hdb.") {
+            let canonical = format!("hdb_{rest}");
+            if super::dict::is_dictionary_name(&canonical) {
+                return Some(canonical);
+            }
+        }
         None
     }
 
@@ -2031,7 +2043,8 @@ impl<'a> Planner<'a> {
                 // the byte-identical path a plain `CREATE TABLE t (…)` takes
                 // and produced a durable, globally-visible table — a statement
                 // returning success for a promise it did not keep.
-                let name = self.resolve_create_target(&create_table.name, create_table.temporary)?;
+                let name =
+                    self.resolve_create_target(&create_table.name, create_table.temporary, create_table.if_not_exists)?;
                 // CTAS branches FIRST. `create_table.columns` is EMPTY for
                 // `CREATE TABLE t AS SELECT …`, so the ordinary path below
                 // would build a zero-column table and drop `create_table.query`
@@ -2108,6 +2121,7 @@ impl<'a> Planner<'a> {
                         },
                         sqlparser::ast::ObjectType::Table => {
                             let name = self.resolve_table_ref(name);
+                            super::dict::reserved::refuse_engine_table_ddl(&name, "DROP TABLE")?;
                             if cascade {
                                 LogicalPlan::DropTableCascade { name, if_exists }
                             } else {
@@ -2500,6 +2514,8 @@ impl<'a> Planner<'a> {
                 options,
                 ..
             } => {
+                // A view cannot take a name the system dictionary keeps (42939).
+                super::dict::reserved::refuse_reserved_name(&Self::normalize_nontable_name(&name))?;
                 // Check if this is a materialized view
                 if materialized {
                     // Convert the query to a logical plan
@@ -3413,7 +3429,7 @@ impl<'a> Planner<'a> {
             return self.query_to_plan(query);
         };
 
-        let name = self.resolve_create_target(&into.name, into.temporary)?;
+        let name = self.resolve_create_target(&into.name, into.temporary, false)?;
         let query_plan = self.query_to_plan(query)?;
         Ok(LogicalPlan::CreateTableAs {
             name,
@@ -4409,10 +4425,19 @@ impl<'a> Planner<'a> {
                 use crate::sql::phase3::SystemViewRegistry;
                 let registry = SystemViewRegistry::shared();
 
-                if registry.is_system_view(&table_name) {
+                // An alias of a dictionary view plans as its projection over
+                // the canonical view's scan.
+                if let Some(plan) = self.dictionary_alias_to_plan(&table_name, name, alias.as_ref(), self.catalog)? {
+                    return Ok(plan);
+                }
+
+                let dictionary_name = super::dict::reserved::canonical_scan_target(&table_name).unwrap_or(&table_name);
+                if registry.is_system_view(dictionary_name)
+                    && super::dict::reserved::names_dictionary_view(&table_name, self.catalog)
+                {
                     let schema = Arc::new(
                         registry
-                            .get_schema(&table_name)
+                            .get_schema(dictionary_name)
                             .cloned()
                             .unwrap_or_else(|| Schema { columns: vec![] }),
                     );
@@ -7782,6 +7807,9 @@ impl<'a> Planner<'a> {
         if operations.is_empty() {
             return Err(Error::query_execution("ALTER TABLE requires an operation"));
         }
+        // An engine-owned table is not altered by a user statement (42501),
+        // the row-level-security switches below included.
+        super::dict::reserved::refuse_engine_table_ddl(&table_name, "ALTER TABLE")?;
         // 5.0: ENABLE / DISABLE / FORCE / NO FORCE ROW LEVEL SECURITY.
         if let Some(plan) = crate::rls::command::plan_table_switches(&table_name, &operations)? {
             return Ok(plan);
@@ -7992,6 +8020,7 @@ impl<'a> Planner<'a> {
             // from the session — see `resolve_rename_target`.
             AlterTableOperation::RenameTable { table_name: new_name } => {
                 let new_table_name = Self::resolve_rename_target(&table_name, source_name, &new_name)?;
+                super::dict::reserved::refuse_reserved_name(&new_table_name)?;
                 Ok(LogicalPlan::AlterTableRename {
                     table_name,
                     new_table_name,
