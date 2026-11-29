@@ -3662,6 +3662,7 @@ impl EmbeddedDatabase {
             // One row per table the abandoned merge may have partially changed:
             // nothing undoes that, so the statement says what to look at.
             BranchStatement::AbortMerge(name) => {
+                sql::branch_diff_functions::refuse_unless_superuser(&self.storage, "merge a branch")?;
                 // Up front, in the standard words: its primary's merge replicates.
                 self.refuse_write_on_physical_standby("MERGE BRANCH ... ABORT")?;
                 let tables = self.storage.abort_branch_merge(&name)?;
@@ -3705,7 +3706,10 @@ impl EmbeddedDatabase {
         // the wire listeners call this before any entry point has put the
         // session's login and backend on the thread, and with neither the
         // check would see an unrestricted caller.
-        let _context = if matches!(statement, BranchStatement::MergeDryRun(..)) {
+        let _context = if matches!(
+            statement,
+            BranchStatement::MergeDryRun(..) | BranchStatement::AbortMerge(..)
+        ) {
             Some(self.session_statement_context_guard(session_id)?)
         } else {
             None

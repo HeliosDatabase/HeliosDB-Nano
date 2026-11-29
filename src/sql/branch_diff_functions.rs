@@ -98,7 +98,7 @@ fn text_arg(function: &str, expr: &LogicalExpr, params: &[Value]) -> Result<Stri
 /// A diff shows every row a branch changed and the target's row, whatever the
 /// caller's grants on those tables: like `MERGE BRANCH` (which the privilege
 /// gate reserves to superusers), it is refused to a role that is not one.
-fn refuse_unless_superuser(storage: &StorageEngine, action: &str) -> Result<()> {
+pub(crate) fn refuse_unless_superuser(storage: &StorageEngine, action: &str) -> Result<()> {
     match crate::privileges::gate::Gate::current(storage)? {
         Some(gate) if !gate.is_superuser() => Err(crate::privileges::gate::denied_to(&format!(
             "{action}: must be superuser"

@@ -206,6 +206,11 @@ fn diff_and_dry_run_are_refused_to_a_role_that_is_not_superuser() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("permission denied"), "{err}");
+    let err = db
+        .query_in_session(session, "MERGE BRANCH b ABORT", &[])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("permission denied to merge a branch"), "{err}");
     // A superuser role may.
     db.execute("CREATE ROLE boss LOGIN SUPERUSER").unwrap();
     let boss = db.create_session("boss", IsolationLevel::ReadCommitted).unwrap();
