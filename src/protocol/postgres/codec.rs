@@ -225,6 +225,8 @@ pub(super) fn encode_binary(value: &Value, codec: &ColumnCodec) -> Result<Vec<u8
                 .map_err(|_| refuse()),
             _ => Err(refuse()),
         },
+        // Date/time, interval, json/jsonb, bpchar, vector and arrays (5.0).
+        dt if super::wire_types::has_encoder(dt) => super::wire_types::encode(value, dt).ok_or_else(refuse),
         // No binary encoder for this declared type: `wire_plan` never grants
         // format 1 to it, so this is unreachable through the plan — and stays
         // closed if a caller ever hands a hand-built codec.
@@ -384,7 +386,7 @@ fn effective_result_format(data_type: &DataType, result_formats: &[i16], column_
 /// `numeric` field and, with no encoder, was handed the text form under
 /// format 0 — well-formed for a client that reads Describe(Portal), wrong
 /// bytes for one that decodes by the format it requested.
-fn datatype_has_binary_result(data_type: &DataType) -> bool {
+pub(super) fn datatype_has_binary_result(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Boolean
@@ -398,7 +400,7 @@ fn datatype_has_binary_result(data_type: &DataType) -> bool {
             | DataType::Text
             | DataType::Varchar(_)
             | DataType::Uuid
-    )
+    ) || super::wire_types::has_encoder(data_type)
 }
 
 #[cfg(test)]
@@ -430,14 +432,17 @@ mod tests {
 
     #[test]
     fn binary_is_granted_only_where_an_encoder_exists() {
-        // int4 and numeric have binary encoders; the two timestamp types do not.
+        // int4, numeric and (since 5.0) both timestamp types have binary encoders.
         let plan = wire_plan(&schema(), &[1]);
-        assert_eq!(plan.iter().map(|c| c.format).collect::<Vec<_>>(), vec![1, 1, 0, 0]);
+        assert_eq!(plan.iter().map(|c| c.format).collect::<Vec<_>>(), vec![1, 1, 1, 1]);
         assert!(!all_text(&plan));
         let plan = wire_plan(&schema(), &[1, 1, 0, 1]);
-        assert_eq!(plan.iter().map(|c| c.format).collect::<Vec<_>>(), vec![1, 1, 0, 0]);
+        assert_eq!(plan.iter().map(|c| c.format).collect::<Vec<_>>(), vec![1, 1, 0, 1]);
+        // A type with no encoder stays text under a binary request.
+        let tsv = Schema::new(vec![Column::new("d", DataType::TsVector)]);
+        assert_eq!(wire_plan(&tsv, &[1])[0].format, 0);
         let plan = wire_plan(&schema(), &[1, 0, 0, 1]);
-        assert_eq!(plan.iter().map(|c| c.format).collect::<Vec<_>>(), vec![1, 0, 0, 0]);
+        assert_eq!(plan.iter().map(|c| c.format).collect::<Vec<_>>(), vec![1, 0, 0, 1]);
     }
 
     #[test]

@@ -80,6 +80,7 @@ pub mod server;
 pub mod sessions;
 pub mod ssl;
 pub mod timeouts;
+mod wire_types; // binary forms of date/time, json, arrays; array text form
 #[cfg(test)]
 mod wire_tests;
 

@@ -4559,29 +4559,9 @@ where
                     self.write_buf.put_slice(s.as_bytes());
                 }
                 Value::Array(arr) => {
-                    let val_length_pos = self.write_buf.len();
-                    self.write_buf.put_i32(0);
-                    self.write_buf.put_u8(b'{');
-                    for (i, v) in arr.iter().enumerate() {
-                        if i > 0 {
-                            self.write_buf.put_u8(b',');
-                        }
-                        match v {
-                            Value::String(s) => {
-                                self.write_buf.put_u8(b'"');
-                                self.write_buf.put_slice(s.as_bytes());
-                                self.write_buf.put_u8(b'"');
-                            }
-                            Value::Null => self.write_buf.put_slice(b"NULL"),
-                            other => {
-                                let s = other.to_string();
-                                self.write_buf.put_slice(s.as_bytes());
-                            }
-                        }
-                    }
-                    self.write_buf.put_u8(b'}');
-                    let val_len = (self.write_buf.len() - val_length_pos - 4) as i32;
-                    self.write_buf[val_length_pos..val_length_pos + 4].copy_from_slice(&val_len.to_be_bytes());
+                    let s = super::wire_types::array_text(arr);
+                    self.write_buf.put_i32(s.len() as i32);
+                    self.write_buf.put_slice(s.as_bytes());
                 }
                 Value::Vector(v) => {
                     // pgvector text format: [1.0,2.0,3.0]. Through v4.29.0 this
@@ -5766,26 +5746,7 @@ pub(super) fn tuple_to_pg_values(tuple: &Tuple) -> Vec<Option<Vec<u8>>> {
                     };
                     Some(s.into_bytes())
                 }
-                Value::Array(arr) => {
-                    let mut buf = String::with_capacity(arr.len() * 8 + 2);
-                    buf.push('{');
-                    for (i, v) in arr.iter().enumerate() {
-                        if i > 0 {
-                            buf.push(',');
-                        }
-                        match v {
-                            Value::String(s) => {
-                                buf.push('"');
-                                buf.push_str(s);
-                                buf.push('"');
-                            }
-                            Value::Null => buf.push_str("NULL"),
-                            other => buf.push_str(&other.to_string()),
-                        }
-                    }
-                    buf.push('}');
-                    Some(buf.into_bytes())
-                }
+                Value::Array(arr) => Some(super::wire_types::array_text(arr).into_bytes()),
                 Value::Vector(v) => {
                     // pgvector text format: [1.0,2.0,3.0] (see the fast encoder).
                     let mut buf = String::with_capacity(v.len() * 8 + 2);
