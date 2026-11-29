@@ -4575,13 +4575,18 @@ impl StorageEngine {
         // RocksDB doesn't support true in-memory mode with DB::open. Prefer
         // Linux tmpfs so `Config::in_memory()` does not silently benchmark or
         // run against disk-backed `/tmp`; fall back to the platform default.
+        // Owner-only (0700): the store holds the data in plain form.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("heliosdb-nano-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
         let temp_dir = if cfg!(target_os = "linux") && std::path::Path::new("/dev/shm").is_dir() {
-            tempfile::Builder::new()
-                .prefix("heliosdb-nano-")
-                .tempdir_in("/dev/shm")
-                .or_else(|_| tempfile::Builder::new().prefix("heliosdb-nano-").tempdir())
+            builder.tempdir_in("/dev/shm").or_else(|_| builder.tempdir())
         } else {
-            tempfile::Builder::new().prefix("heliosdb-nano-").tempdir()
+            builder.tempdir()
         }
         .map_err(|e| Error::storage(format!("Failed to create temp dir: {}", e)))?;
 

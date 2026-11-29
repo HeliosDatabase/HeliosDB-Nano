@@ -655,3 +655,20 @@ fn a_socket_mode_that_is_not_octal_permission_bits_refuses_the_start() {
         "refused before the database opened"
     );
 }
+
+#[test]
+fn socket_keys_in_server_config_section_are_loaded_and_validated() {
+    let (cfg, warnings) = heliosdb_nano::config::Config::load_report(
+        r#"
+[server]
+admin_socket = "/tmp/hdb-test.admin"
+pg_socket_mode = "0770"
+mysql_socket_mode = "0700"
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(cfg.server.admin_socket.as_deref(), Some("/tmp/hdb-test.admin"));
+    assert_eq!(cfg.server.pg_socket_mode_bits().unwrap(), 0o770);
+    assert_eq!(cfg.server.mysql_socket_mode_bits().unwrap(), 0o700);
+}
