@@ -39,6 +39,7 @@ use tracing::{debug, info, warn};
 use crate::EmbeddedDatabase;
 
 use super::auth::{McpAuth, Scope};
+use super::principal::McpSession;
 use super::rpc::{handle_rpc_with_db, RpcRequest, RpcResponse};
 
 /// State injected into the MCP routes. Holds the database handle plus
@@ -50,6 +51,9 @@ use super::rpc::{handle_rpc_with_db, RpcRequest, RpcResponse};
 pub struct McpState {
     pub db: Arc<EmbeddedDatabase>,
     pub auth: McpAuth,
+    /// The session every request runs in when its token maps to none
+    /// (`None`: the legacy unbound path, as the caller's own identity).
+    pub session: Option<Arc<McpSession>>,
 }
 
 impl McpState {
@@ -57,6 +61,7 @@ impl McpState {
         Self {
             db,
             auth: McpAuth::Disabled,
+            session: None,
         }
     }
 
@@ -64,6 +69,36 @@ impl McpState {
         self.auth = auth;
         self
     }
+
+    /// Run every request in `session` (bound to its role) unless its bearer
+    /// token maps to a session of its own ([`McpAuth::RoleTokens`]).
+    pub fn with_session(mut self, session: McpSession) -> Self {
+        self.session = Some(Arc::new(session));
+        self
+    }
+
+    /// The session a request with `auth_header` runs in.
+    fn session_for(&self, auth_header: Option<&str>) -> Option<Arc<McpSession>> {
+        self.auth.session_for(auth_header).or_else(|| self.session.clone())
+    }
+}
+
+/// Answer one JSON-RPC request in `session` (or unbound).
+fn dispatch(db: &EmbeddedDatabase, session: Option<&Arc<McpSession>>, req: RpcRequest) -> RpcResponse {
+    match session {
+        Some(session) => super::principal::rpc_in_session(db, session, req),
+        None => handle_rpc_with_db(db, req),
+    }
+}
+
+fn refused_call(id: serde_json::Value, refusal: &super::tools::ToolOutcome) -> RpcResponse {
+    RpcResponse::success(
+        id,
+        serde_json::json!({
+            "isError": true,
+            "content": [ { "type": "text", "text": refusal.payload.to_string() } ]
+        }),
+    )
 }
 
 /// Build a stand-alone `Router<()>` carrying every MCP route. Use this
@@ -115,6 +150,8 @@ pub async fn handle_post(
             .into_response();
     }
 
+    let session = state.session_for(auth_header);
+
     // Streaming progress over the paired SSE channel: opt in by
     // sending both `Mcp-Session-Id` (matching an open SSE
     // connection) AND `_meta.progressToken`. Any tools/call meeting
@@ -134,7 +171,7 @@ pub async fn handle_post(
             // dispatch then streamed that tool call's progress — query text
             // and hit counts included — into the other router's client.
             if let Some(sse_tx) = super::session::sender_for(state.db.storage.instance_id(), &sid) {
-                let resp = dispatch_streaming_post(state.db.clone(), req, tok, sse_tx).await;
+                let resp = dispatch_streaming_post(state.db.clone(), session.as_ref(), req, tok, sse_tx).await;
                 return Json(resp).into_response();
             }
         }
@@ -142,7 +179,7 @@ pub async fn handle_post(
 
     // sprinter ccebc95977f1: the dispatch runs its tool synchronously, off
     // the async worker (`runtime_offload`); the engine calls inside nest.
-    let resp = crate::runtime_offload::offload_statement(|| handle_rpc_with_db(state.db.as_ref(), req));
+    let resp = crate::runtime_offload::offload_statement(|| dispatch(state.db.as_ref(), session.as_ref(), req));
     Json(resp).into_response()
 }
 
@@ -152,11 +189,11 @@ pub async fn handle_post(
 /// final tools/call response.
 async fn dispatch_streaming_post(
     db: std::sync::Arc<crate::EmbeddedDatabase>,
+    session: Option<&Arc<McpSession>>,
     req: RpcRequest,
     progress_token: serde_json::Value,
     sse_tx: tokio::sync::mpsc::UnboundedSender<axum::response::sse::Event>,
 ) -> RpcResponse {
-    use super::streaming::call_tool_streaming;
     let id = req.id.clone().unwrap_or(serde_json::Value::Null);
     let name = req.params.get("name").and_then(|v| v.as_str()).map(str::to_string);
     let args = req.params.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
@@ -164,7 +201,10 @@ async fn dispatch_streaming_post(
         return RpcResponse::error(id, -32000, "tools/call requires 'name'");
     };
 
-    let (mut rx, handle) = call_tool_streaming(Some(db), name, args);
+    let (mut rx, handle, slot) = match super::principal::start_streaming(db, session, name, args) {
+        Ok(started) => started,
+        Err(refusal) => return refused_call(id, &refusal),
+    };
     while let Some(ev) = rx.recv().await {
         let mut params = serde_json::json!({
             "progressToken": progress_token,
@@ -197,6 +237,7 @@ async fn dispatch_streaming_post(
     let outcome = handle
         .await
         .unwrap_or_else(|e| super::tools::ToolOutcome::err(format!("tool task panicked: {e}")));
+    drop(slot);
     RpcResponse::success(
         id,
         serde_json::json!({
@@ -225,10 +266,13 @@ pub async fn handle_ws_upgrade(
     if let Err(e) = state.auth.check(auth_header, Scope::Write) {
         return (e.status(), e.message()).into_response();
     }
-    ws.on_upgrade(move |socket| handle_ws(socket, state)).into_response()
+    // The session is fixed for the connection by the token it upgraded with.
+    let session = state.session_for(auth_header);
+    ws.on_upgrade(move |socket| handle_ws(socket, state, session))
+        .into_response()
 }
 
-async fn handle_ws(mut socket: WebSocket, state: McpState) {
+async fn handle_ws(mut socket: WebSocket, state: McpState, session: Option<Arc<McpSession>>) {
     info!("mcp ws client connected");
     while let Some(msg) = socket.recv().await {
         let frame = match msg {
@@ -240,7 +284,7 @@ async fn handle_ws(mut socket: WebSocket, state: McpState) {
         };
         match frame {
             Message::Text(text) => {
-                if !dispatch_ws_text(&mut socket, &state, &text).await {
+                if !dispatch_ws_text(&mut socket, &state, session.as_ref(), &text).await {
                     break;
                 }
             }
@@ -261,7 +305,12 @@ async fn handle_ws(mut socket: WebSocket, state: McpState) {
 
 /// Returns `true` if the connection should stay open, `false` if
 /// downstream sends failed and we should disconnect.
-async fn dispatch_ws_text(socket: &mut WebSocket, state: &McpState, text: &str) -> bool {
+async fn dispatch_ws_text(
+    socket: &mut WebSocket,
+    state: &McpState,
+    session: Option<&Arc<McpSession>>,
+    text: &str,
+) -> bool {
     let parsed: serde_json::Result<RpcRequest> = serde_json::from_str(text);
     let req = match parsed {
         Ok(r) => r,
@@ -278,12 +327,12 @@ async fn dispatch_ws_text(socket: &mut WebSocket, state: &McpState, text: &str) 
     // tools/call response is sent.
     if req.method == "tools/call" {
         if let Some(token) = extract_progress_token(&req.params) {
-            return dispatch_streaming_tools_call(socket, state, req, token).await;
+            return dispatch_streaming_tools_call(socket, state, session, req, token).await;
         }
     }
 
     // sprinter ccebc95977f1: see the POST route above.
-    let resp = crate::runtime_offload::offload_statement(|| super::rpc::handle_rpc_with_db(state.db.as_ref(), req));
+    let resp = crate::runtime_offload::offload_statement(|| dispatch(state.db.as_ref(), session, req));
     let json = serde_json::to_string(&resp).unwrap_or_else(|e| {
         format!(r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32603,"message":"serialize: {e}"}}}}"#)
     });
@@ -305,11 +354,10 @@ fn extract_progress_token(params: &serde_json::Value) -> Option<serde_json::Valu
 async fn dispatch_streaming_tools_call(
     socket: &mut WebSocket,
     state: &McpState,
+    session: Option<&Arc<McpSession>>,
     req: RpcRequest,
     progress_token: serde_json::Value,
 ) -> bool {
-    use super::streaming::call_tool_streaming;
-
     // Pull tool name + arguments from the JSON-RPC params shape.
     let name = req.params.get("name").and_then(|v| v.as_str()).map(str::to_string);
     let args = req.params.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
@@ -324,7 +372,14 @@ async fn dispatch_streaming_tools_call(
         return socket.send(Message::Text(err.to_string())).await.is_ok();
     };
 
-    let (mut rx, handle) = call_tool_streaming(Some(state.db.clone()), name, args);
+    let (mut rx, handle, slot) = match super::principal::start_streaming(state.db.clone(), session, name, args) {
+        Ok(started) => started,
+        Err(refusal) => {
+            let resp = refused_call(id, &refusal);
+            let text = serde_json::to_string(&resp).unwrap_or_default();
+            return socket.send(Message::Text(text)).await.is_ok();
+        }
+    };
 
     // Forward progress events as JSON-RPC notifications until the
     // handler completes.
@@ -356,6 +411,7 @@ async fn dispatch_streaming_tools_call(
     let outcome = handle
         .await
         .unwrap_or_else(|e| super::tools::ToolOutcome::err(format!("tool task panicked: {e}")));
+    drop(slot);
     let resp = serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,

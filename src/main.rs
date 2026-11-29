@@ -1925,6 +1925,32 @@ enum Commands {
         #[command(subcommand)]
         action: CodeGraphAction,
     },
+
+    /// MCP server for AI agents (`--features mcp-endpoint`).
+    #[cfg(feature = "mcp-endpoint")]
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+}
+
+/// Sub-actions for `heliosdb-nano mcp`.
+#[cfg(feature = "mcp-endpoint")]
+#[derive(Subcommand)]
+enum McpAction {
+    /// Serve MCP over stdin/stdout, every tool call running as `--role`
+    /// (a role with LOGIN; not a superuser unless `[mcp] allow_superuser`).
+    Serve {
+        /// Data directory of the database.
+        #[arg(short, long)]
+        data_dir: PathBuf,
+        /// The database role the agent works as. Required: there is no default.
+        #[arg(long)]
+        role: String,
+        /// Configuration file (`[mcp]` policy and caps).
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
 }
 
 /// Sub-actions for `heliosdb-nano code-graph`.
@@ -1954,7 +1980,14 @@ fn main() -> Result<()> {
     // Initialize tracing. Default to WARN when RUST_LOG is unset so
     // operator-facing diagnostics (e.g. the slow-query log) are visible
     // out of the box instead of silently filtered (D3).
+    // `mcp serve` speaks JSON-RPC on stdout: its log goes to stderr.
+    let log_writer = if std::env::args().nth(1).as_deref() == Some("mcp") {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
+    };
     tracing_subscriber::fmt()
+        .with_writer(log_writer)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
@@ -2539,6 +2572,10 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
         },
+        #[cfg(feature = "mcp-endpoint")]
+        Commands::Mcp {
+            action: McpAction::Serve { data_dir, role, config },
+        } => heliosdb_nano::mcp::serve::serve_stdio(&data_dir, config.as_deref(), &role).await,
     }
 }
 
@@ -2822,6 +2859,8 @@ async fn start_server(
     // have no access to it — which is part of why `[api]` was a dead config
     // section: nothing downstream of this point could read it.
     let api_config = db_config.api.clone();
+    #[cfg(feature = "mcp-endpoint")]
+    heliosdb_nano::mcp::principal::install_process_config(db_config.mcp.clone());
 
     // ------------------------------------------------------------------
     // P0: resolve the HTTP exposure policy BEFORE any service starts.
@@ -8938,19 +8977,15 @@ async fn run_http_listener_with_replication(
     #[cfg(feature = "mcp-endpoint")]
     let app = {
         let http_addr = listener.local_addr()?;
-        let state = if let Some(token) = mcp_token {
-            heliosdb_nano::mcp::McpState::new(db)
-                .with_auth(heliosdb_nano::mcp::McpAuth::BearerToken(std::sync::Arc::from(token)))
-        } else {
-            heliosdb_nano::mcp::McpState::new(db)
+        // `[[mcp.tokens]]` maps each bearer token to a role (src/mcp/principal.rs).
+        let state = heliosdb_nano::mcp::principal::mount_state(db, mcp_token);
+        let bind_result = match &state {
+            Ok(_) if allow_remote_mcp => Ok(()),
+            Ok(state) => heliosdb_nano::mcp::bind_safety_check(http_addr, &state.auth),
+            Err(e) => Err(e.clone()),
         };
-        let bind_result = if allow_remote_mcp {
-            Ok(())
-        } else {
-            heliosdb_nano::mcp::bind_safety_check(http_addr, &state.auth)
-        };
-        match bind_result {
-            Ok(()) => {
+        match bind_result.and_then(|()| state) {
+            Ok(state) => {
                 tracing::info!("MCP endpoint mounted at http://{}/mcp", http_addr);
                 heliosdb_nano::mcp::attach_mcp_routes(app, state)
             }

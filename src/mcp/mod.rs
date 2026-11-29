@@ -33,6 +33,7 @@ pub mod protocol;
 pub mod resources;
 pub mod result_cache;
 pub mod rpc;
+pub mod serve;
 pub mod server;
 pub mod session;
 pub mod streaming;

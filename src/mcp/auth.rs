@@ -43,6 +43,21 @@ pub enum McpAuth {
     /// This does not encode scopes; a matching token authorizes both
     /// read and write MCP methods.
     BearerToken(Arc<str>),
+    /// Static bearer tokens, each mapped to exactly one MCP session bound
+    /// to a database role (`[mcp] tokens = [{ token_file, role }]`). A
+    /// request whose token maps to no role is refused.
+    RoleTokens(Arc<[RoleToken]>),
+}
+
+/// One bearer token and the role-bound session its requests run in.
+#[derive(Clone)]
+pub struct RoleToken {
+    pub token: Arc<str>,
+    pub session: Arc<super::principal::McpSession>,
+}
+
+fn bearer(header_value: Option<&str>) -> Option<&str> {
+    header_value.and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
 }
 
 impl std::fmt::Debug for McpAuth {
@@ -51,6 +66,7 @@ impl std::fmt::Debug for McpAuth {
             McpAuth::Disabled => write!(f, "McpAuth::Disabled"),
             McpAuth::Jwt(_) => write!(f, "McpAuth::Jwt(<manager>)"),
             McpAuth::BearerToken(_) => write!(f, "McpAuth::BearerToken(<redacted>)"),
+            McpAuth::RoleTokens(t) => write!(f, "McpAuth::RoleTokens({} x <redacted>)", t.len()),
         }
     }
 }
@@ -110,7 +126,38 @@ impl McpAuth {
                     )))
                 }
             }
+            McpAuth::RoleTokens(_) => {
+                if bearer(header_value).is_none() {
+                    return Err(AuthError::MissingToken);
+                }
+                if self.session_for(header_value).is_some() {
+                    Ok(None)
+                } else {
+                    Err(AuthError::InvalidToken(Error::config(
+                        "bearer token mismatch".to_string(),
+                    )))
+                }
+            }
         }
+    }
+}
+
+impl McpAuth {
+    /// The role-bound session the request's bearer token maps to
+    /// ([`McpAuth::RoleTokens`] only). Every configured token is compared,
+    /// in constant time each, so the match position does not show in timing.
+    pub fn session_for(&self, header_value: Option<&str>) -> Option<Arc<super::principal::McpSession>> {
+        let McpAuth::RoleTokens(tokens) = self else {
+            return None;
+        };
+        let presented = bearer(header_value)?;
+        let mut found = None;
+        for entry in tokens.iter() {
+            if crate::git_integration::webhooks::ct_eq_secret(presented, entry.token.as_ref()) && found.is_none() {
+                found = Some(Arc::clone(&entry.session));
+            }
+        }
+        found
     }
 }
 
@@ -160,7 +207,7 @@ pub fn bind_safety_check(addr: SocketAddr, auth: &McpAuth) -> Result<(), String>
              McpAuth::BearerToken(...), or bind to 127.0.0.1 / [::1] / \
              a Unix socket instead."
         )),
-        McpAuth::Jwt(_) | McpAuth::BearerToken(_) => Ok(()),
+        McpAuth::Jwt(_) | McpAuth::BearerToken(_) | McpAuth::RoleTokens(_) => Ok(()),
     }
 }
 

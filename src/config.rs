@@ -146,6 +146,9 @@ pub struct Config {
     /// BaaS REST API configuration (v3.2.0)
     #[serde(default)]
     pub api: ApiConfig,
+    /// MCP server: the role it runs as, its tokens, policy and caps (`[mcp]`)
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -175,6 +178,7 @@ impl Default for Config {
             dump: DumpConfig::default(),
             resource_quotas: ResourceQuotaConfig::default(),
             api: ApiConfig::default(),
+            mcp: McpConfig::default(),
         }
     }
 }
@@ -221,6 +225,7 @@ const KNOWN_SECTIONS: &[&str] = &[
     "dump",
     "resource_quotas",
     "api",
+    "mcp",
 ];
 
 /// Keys that the configuration file accepts and that no code acts on, with
@@ -5031,4 +5036,46 @@ mod byte_size_tests {
         assert!(parse_byte_size_or_unlimited("").is_err());
         assert!(parse_byte_size_or_unlimited("limitless").is_err());
     }
+}
+
+/// `[mcp]`: how an MCP server runs. Every MCP session runs as a database role:
+/// the stdio server as `mcp serve --role <name>`, the HTTP mount as the role
+/// its bearer token maps to (`tokens`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Allow a superuser role to serve MCP.
+    pub allow_superuser: bool,
+    /// Allow several statements in one `query` call.
+    pub allow_batches: bool,
+    /// Bearer tokens of the HTTP mount, each mapped to exactly one role.
+    pub tokens: Vec<McpTokenConfig>,
+    /// Maximum rows one tool call returns (the rest is cut, `truncated: true`).
+    pub max_rows: Option<usize>,
+    /// Maximum bytes of rows one tool call returns.
+    pub max_bytes: Option<usize>,
+    /// Maximum tool calls over a session's life.
+    pub max_calls: Option<u64>,
+    /// Maximum tool calls of one session running at once.
+    pub max_concurrent: Option<usize>,
+    /// Per-role statement-class policy: `[mcp.role.<name>] allow = [...]`.
+    #[serde(rename = "role")]
+    pub roles: std::collections::BTreeMap<String, McpRoleConfig>,
+}
+
+/// One `[[mcp.tokens]]` entry: a file holding the bearer token, and its role.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct McpTokenConfig {
+    pub token_file: PathBuf,
+    pub role: String,
+}
+
+/// `[mcp.role.<name>]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct McpRoleConfig {
+    /// Statement classes the role may run through MCP: any of `select`,
+    /// `insert`, `update`, `delete`, `ddl`, `branch`. Absent: all.
+    pub allow: Option<Vec<String>>,
 }

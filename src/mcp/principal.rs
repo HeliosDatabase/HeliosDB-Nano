@@ -365,6 +365,175 @@ pub fn rpc_in_session(
     }
 }
 
+const STATEMENT_CLASSES: &[&str] = &["select", "insert", "update", "delete", "ddl", "branch"];
+
+/// Build the session `role` serves MCP in, from `[mcp]`: the role is checked
+/// (exists, LOGIN, superuser only when allowed), its `[mcp.role.<name>]`
+/// statement classes and the caps are applied.
+///
+/// # Errors
+/// A refusal for the operator: the role does not fit, or the policy names a
+/// class that does not exist.
+pub fn session_from_config(
+    db: &EmbeddedDatabase,
+    config: &crate::config::McpConfig,
+    role: &str,
+) -> Result<McpSession, GovError> {
+    check_role(db, role, config.allow_superuser)?;
+    let mut policy = match config.roles.get(role).and_then(|r| r.allow.as_ref()) {
+        Some(classes) => {
+            let mut lowered = Vec::with_capacity(classes.len());
+            for class in classes {
+                let class = class.trim().to_ascii_lowercase();
+                if !STATEMENT_CLASSES.contains(&class.as_str()) {
+                    return Err(role_refusal(format!(
+                        "[mcp.role.{role}] allow names an unknown statement class \"{class}\" (known: {})",
+                        STATEMENT_CLASSES.join(", ")
+                    )));
+                }
+                lowered.push(class);
+            }
+            StatementPolicy::with_classes(lowered)
+        }
+        None => StatementPolicy::allow_all(),
+    };
+    policy.allow_batches = config.allow_batches;
+    let defaults = Caps::default();
+    Ok(McpSession::new(Some(role))
+        .with_allow_superuser(config.allow_superuser)
+        .with_policy(policy)
+        .with_caps(Caps {
+            max_rows: config.max_rows.unwrap_or(defaults.max_rows),
+            max_bytes: config.max_bytes.unwrap_or(defaults.max_bytes),
+        })
+        .with_limits(SessionLimits {
+            max_calls: config.max_calls,
+            max_concurrent: config.max_concurrent,
+        }))
+}
+
+/// The HTTP mount's authenticator from `[[mcp.tokens]]`: each token file is
+/// read (trimmed; an empty file is refused) and mapped to a session of its
+/// role. `None` when no token is configured.
+///
+/// # Errors
+/// A refusal for the operator: a token file cannot be read or is empty, two
+/// entries share a token, or a role does not fit.
+pub fn auth_from_config(
+    db: &EmbeddedDatabase,
+    config: &crate::config::McpConfig,
+) -> Result<Option<super::auth::McpAuth>, GovError> {
+    if config.tokens.is_empty() {
+        return Ok(None);
+    }
+    let mut entries: Vec<super::auth::RoleToken> = Vec::with_capacity(config.tokens.len());
+    for entry in &config.tokens {
+        let text = std::fs::read_to_string(&entry.token_file).map_err(|e| {
+            role_refusal(format!(
+                "[mcp] token_file {} cannot be read: {e}",
+                entry.token_file.display()
+            ))
+        })?;
+        let token = text.trim();
+        if token.is_empty() {
+            return Err(role_refusal(format!(
+                "[mcp] token_file {} is empty",
+                entry.token_file.display()
+            )));
+        }
+        if entries.iter().any(|e| e.token.as_ref() == token) {
+            return Err(role_refusal(
+                "[mcp] two tokens are the same: a token maps to exactly one role".into(),
+            ));
+        }
+        let session = session_from_config(db, config, &entry.role)?;
+        entries.push(super::auth::RoleToken {
+            token: Arc::from(token),
+            session: Arc::new(session),
+        });
+    }
+    Ok(Some(super::auth::McpAuth::RoleTokens(entries.into())))
+}
+
+static PROCESS_CONFIG: std::sync::OnceLock<crate::config::McpConfig> = std::sync::OnceLock::new();
+
+/// Record the `[mcp]` section of the configuration the server started with
+/// (once; a second call is ignored).
+pub fn install_process_config(config: crate::config::McpConfig) {
+    let _ = PROCESS_CONFIG.set(config);
+}
+
+/// The `[mcp]` section recorded at start (defaults when none was).
+#[must_use]
+pub fn process_config() -> crate::config::McpConfig {
+    PROCESS_CONFIG.get().cloned().unwrap_or_default()
+}
+
+/// The state of the HTTP mount: with `[[mcp.tokens]]`, every request runs as
+/// the role its token maps to and a token that maps to none is refused;
+/// otherwise the single `--mcp-token` (or no authentication) as before.
+///
+/// # Errors
+/// A sentence for the operator; the caller does not mount MCP then.
+pub fn mount_state(
+    db: Arc<EmbeddedDatabase>,
+    legacy_token: Option<String>,
+) -> Result<super::axum_routes::McpState, String> {
+    let config = process_config();
+    match auth_from_config(&db, &config) {
+        Ok(Some(auth)) => {
+            if legacy_token.is_some() {
+                return Err(
+                    "both --mcp-token and [[mcp.tokens]] are set: use [[mcp.tokens]], which maps \
+                            each token to a role"
+                        .into(),
+                );
+            }
+            Ok(super::axum_routes::McpState::new(db).with_auth(auth))
+        }
+        Ok(None) => Ok(match legacy_token {
+            Some(token) => {
+                super::axum_routes::McpState::new(db).with_auth(super::auth::McpAuth::BearerToken(Arc::from(token)))
+            }
+            None => super::axum_routes::McpState::new(db),
+        }),
+        Err(e) => Err(format!("MCP cannot start: {}", e.message)),
+    }
+}
+
+/// A streaming tool call started in a session: the progress receiver, the
+/// handle of the worker, and the admitted slot (hold it until the handle
+/// resolves).
+pub type StreamingCall = (
+    tokio::sync::mpsc::UnboundedReceiver<super::progress::ProgressEvent>,
+    tokio::task::JoinHandle<ToolOutcome>,
+    Option<CallSlot>,
+);
+
+/// Start a streaming tool call in `session` (`None`: the legacy unbound
+/// path). The session and its role are bound only while the call is handed
+/// to its worker thread, which takes them along.
+///
+/// # Errors
+/// The refusal envelope when the session does not admit the call.
+pub fn start_streaming(
+    db: Arc<EmbeddedDatabase>,
+    session: Option<&Arc<McpSession>>,
+    name: String,
+    args: serde_json::Value,
+) -> Result<StreamingCall, ToolOutcome> {
+    let Some(session) = session else {
+        let (rx, handle) = super::streaming::call_tool_streaming(Some(db), name, args);
+        return Ok((rx, handle, None));
+    };
+    let slot = session.admit(Some(db.as_ref()), &name)?;
+    let (rx, handle) = {
+        let _binding = slot.enter();
+        super::streaming::call_tool_streaming(Some(db), name, args)
+    };
+    Ok((rx, handle, Some(slot)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
