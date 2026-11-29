@@ -828,6 +828,14 @@ impl ProjectionPruningRule {
         }
     }
 
+    /// Is there a scalar, `IN` or `EXISTS` subquery anywhere inside `expr`?
+    fn contains_subquery(expr: &LogicalExpr) -> bool {
+        match expr {
+            LogicalExpr::ScalarSubquery { .. } | LogicalExpr::InSubquery { .. } | LogicalExpr::Exists { .. } => true,
+            other => SelectionPushdownRule::walk_children_any(other, Self::contains_subquery),
+        }
+    }
+
     /// Prune projection to only include used columns
     fn prune_projection(
         &self,
@@ -836,6 +844,16 @@ impl ProjectionPruningRule {
         aliases: Vec<String>,
         source_alias: Option<String>,
     ) -> Result<Option<LogicalPlan>> {
+        // A subquery in the select list may read the outer row
+        // (`SELECT id, (SELECT COUNT(*) FROM acct AS a WHERE a.grp = acct.grp)
+        // FROM acct`). `collect_used_columns` does not descend into sub-plans,
+        // so pruning would drop `grp` from the scan: the executor then no
+        // longer sees an outer column to bind, runs the subquery once, and the
+        // real-name fallback reads `acct.grp` as the inner `a.grp` (the
+        // whole-table count on every row). Keep every column instead.
+        if exprs.iter().any(Self::contains_subquery) {
+            return Ok(None);
+        }
         // Collect columns actually used
         let mut used_columns = HashSet::new();
         for expr in &exprs {

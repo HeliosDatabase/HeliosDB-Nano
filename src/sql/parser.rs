@@ -113,9 +113,8 @@ impl Parser {
     }
 
     /// Strip SQL comments from input: line comments (`-- …`, the newline is
-    /// kept) and block comments (`/* … */`, replaced by one space so tokens do
-    /// not merge; not nested, because the MySQL wire and the SQLite dialect
-    /// share this parser and neither nests them).
+    /// kept) and block comments (`/* … */`, nested as in PostgreSQL, replaced by one
+    /// space so tokens do not merge).
     ///
     /// v01.5: text inside a literal is data and is copied as is: `'…'` (with
     /// `''`), `"…"`, `E'…'` (a backslash escapes the next character) and
@@ -195,12 +194,19 @@ impl Parser {
                     }
                 }
                 b'/' if at(i + 1) == Some(b'*') => {
+                    // Block comments nest, as in PostgreSQL.
                     i += 2;
-                    while at(i).is_some() && !(at(i) == Some(b'*') && at(i + 1) == Some(b'/')) {
-                        i += 1;
-                    }
-                    if at(i).is_some() {
-                        i += 2;
+                    let mut depth = 1usize;
+                    while depth > 0 && at(i).is_some() {
+                        if at(i) == Some(b'/') && at(i + 1) == Some(b'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if at(i) == Some(b'*') && at(i + 1) == Some(b'/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
                     }
                     out.push(b' ');
                 }
@@ -5659,6 +5665,7 @@ mod tests {
         assert_eq!(strip("SELECT a$$ FROM t -- c"), "SELECT a$$ FROM t ");
         assert_eq!(strip("SELECT $1 -- c"), "SELECT $1 ");
         assert_eq!(strip("SELECT 1 /* c */ + 2"), "SELECT 1   + 2");
+        assert_eq!(strip("SELECT 1 /* a /* b */ ; c */ AS z"), "SELECT 1   AS z");
         // An ordinary string: the backslash does not escape (standard strings).
         assert_eq!(strip("SELECT 'a\\' -- c"), "SELECT 'a\\' ");
         // Nothing to strip: borrowed, unchanged.

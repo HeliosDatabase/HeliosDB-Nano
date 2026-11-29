@@ -53,7 +53,6 @@ fn query_both(db: &EmbeddedDatabase, text: &str) -> Vec<Vec<i64>> {
 }
 
 #[test]
-#[ignore = "known limit in 4.42.0: without a bound parameter the select-list subquery still reads the outer table's name as its own aliased table (whole-table result); the bound-parameter family is right"]
 fn select_list_scalar() {
     let db = db();
     let got = query_both(
@@ -137,7 +136,6 @@ fn update_set() {
 }
 
 #[test]
-#[ignore = "known limit in 4.42.0: this correlated subquery in JOIN … ON is accepted (no rows) instead of refused with 0A000"]
 fn join_on_is_refused_0a000() {
     let db = db();
     let err = db
