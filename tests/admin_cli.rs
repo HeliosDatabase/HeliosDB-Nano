@@ -37,13 +37,16 @@ fn bad_argument_gives_exit_code_2() {
     assert_eq!(out.status.code(), Some(2));
 }
 
-struct Server(Child, tempfile::TempDir);
+struct Server {
+    child: Child,
+    _dir: tempfile::TempDir,
+}
 
 impl Drop for Server {
     fn drop(&mut self) {
         // SAFETY: `kill` with a pid this test owns and a standard signal.
-        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
-        let _ = self.0.wait();
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let _ = self.child.wait();
     }
 }
 
@@ -56,12 +59,14 @@ fn commands_run_through_the_admin_socket() {
         .arg("--data-dir")
         .arg(&data)
         .args(["--listen", "127.0.0.1", "--port", &ports::free_port().to_string(), "--http-port", "0", "--auth", "trust"])
+        .env_remove("HELIOSDB_NANO_READY_FILE")
+        .env_remove("HELIOSDB_PASSWORD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let _server = Server(child, dir);
+    let _server = Server { child, _dir: dir };
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let out = bin().args(["branch", "list", "-d"]).arg(&data).output().unwrap();
