@@ -9550,6 +9550,14 @@ impl EmbeddedDatabase {
             ));
         }
         sql::udf_bridge::install_on(&self.storage, &bridge);
+        sql::dict::reserved::warn_about_shadowing_tables(&self.storage);
+        // What the system views read besides storage: routines, triggers, tenants.
+        sql::dict::context::install_sources(
+            &self.storage,
+            &self.function_registry,
+            &self.trigger_registry,
+            &self.tenant_manager,
+        );
         Ok(self)
     }
 
@@ -17535,6 +17543,9 @@ impl EmbeddedDatabase {
         if new_key == old_key {
             return Ok(0);
         }
+
+        // A move cannot give a relation the name of a dictionary view.
+        sql::dict::reserved::refuse_reserved_name(&new_key)?;
 
         let is_table = catalog.get_table_schema(old_key).is_ok();
         let is_view = !is_table && self.storage.view_catalog().view_exists(old_key)?;
