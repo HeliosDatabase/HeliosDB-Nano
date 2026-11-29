@@ -507,6 +507,15 @@ impl EmbeddedDatabase {
                 },
             }
         }
+        // A stored generated column follows the row the BEFORE UPDATE triggers
+        // left (PostgreSQL computes it after them). The UPDATE plan assigned it
+        // from the SET list; the INSERT arms recompute it themselves after this
+        // call.
+        if inner.op == TriggerOp::Update {
+            if let Some(row) = new.as_deref_mut() {
+                crate::generated_columns::recompute_row(&inner.schema, row)?;
+            }
+        }
         Ok(true)
     }
 
