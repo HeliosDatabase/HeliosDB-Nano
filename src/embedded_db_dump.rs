@@ -287,7 +287,6 @@ impl DatabaseInterface for EmbeddedDatabase {
 
     /// v10.12: everything a restore needs beyond tables, rows and constraints.
     fn get_schema_objects(&self) -> Result<SchemaObjects> {
-        use crate::storage::dump::sql_text::quote_ident;
         let catalog = self.storage.catalog();
         let tables = catalog.list_tables()?;
         let listed: std::collections::HashSet<&str> = tables.iter().map(String::as_str).collect();
@@ -327,119 +326,10 @@ impl DatabaseInterface for EmbeddedDatabase {
         // The stored comments, as the statements that make them again.
         objects.comments = crate::comments::comment_dump_entries(&self.storage)?;
 
-        // User indexes from their durable definitions. A name a UNIQUE
-        // constraint owns is carried by the table DDL already.
-        let mut vector_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut vectors = self.storage.vector_indexes().list_all_metadata();
-        vectors.sort_by(|a, b| a.table_name.cmp(&b.table_name).then(a.name.cmp(&b.name)));
-        for (name, definition) in catalog.list_index_definitions()? {
-            if !listed.contains(definition.table_name.as_str()) {
-                continue;
-            }
-            let constraint_names: Vec<String> = catalog
-                .load_table_constraints(&definition.table_name)
-                .map(|c| c.unique_constraints.into_iter().map(|u| u.name).collect())
-                .unwrap_or_default();
-            if constraint_names.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
-                continue;
-            }
-            let tag = definition.index_type.as_deref();
-            if tag == Some("expression") {
-                for option in &definition.options {
-                    if let crate::sql::logical_plan::IndexOption::Expression { method, key, .. } = option {
-                        objects.indexes.push(IndexDump {
-                            table: definition.table_name.clone(),
-                            name: name.clone(),
-                            unique: false,
-                            method: method.clone(),
-                            key: key.clone(),
-                            with_options: String::new(),
-                        });
-                    }
-                }
-                continue;
-            }
-            match crate::storage::index_family(tag) {
-                Some(crate::storage::IndexFamily::Art) => {
-                    let unique =
-                        crate::sql::executor::ddl::unique_index_columns(&definition.options, &definition.column_name);
-                    let columns = unique.clone().unwrap_or_else(|| vec![definition.column_name.clone()]);
-                    let key: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-                    objects.indexes.push(IndexDump {
-                        table: definition.table_name.clone(),
-                        name,
-                        unique: unique.is_some(),
-                        method: if tag == Some("hash") { "hash" } else { "btree" }.to_string(),
-                        key: key.join(", "),
-                        with_options: String::new(),
-                    });
-                }
-                Some(crate::storage::IndexFamily::DdlOnly) => {
-                    objects.indexes.push(IndexDump {
-                        table: definition.table_name.clone(),
-                        name,
-                        unique: false,
-                        method: tag.unwrap_or("gin").to_string(),
-                        key: quote_ident(&definition.column_name),
-                        with_options: String::new(),
-                    });
-                }
-                // Vector indexes come from the vector manager below, which
-                // knows the distance metric.
-                Some(crate::storage::IndexFamily::Vector) => {
-                    vector_names.insert(name);
-                }
-                None => objects.not_carried.push(format!(
-                    "index {name} on {}: index type {:?} is not known to this build",
-                    definition.table_name,
-                    tag.unwrap_or("")
-                )),
-            }
-        }
-        for meta in vectors {
-            if !listed.contains(meta.table_name.as_str()) {
-                continue;
-            }
-            vector_names.remove(&meta.name);
-            let opclass = crate::sql::phase3::system_views::vector_index_opclass(&meta);
-            let pq = matches!(meta.index_type, crate::storage::VectorIndexType::Quantized(_))
-                || matches!(&meta.index_type, crate::storage::VectorIndexType::Persistent(cfg) if cfg.pq_enabled);
-            if pq {
-                objects.not_carried.push(format!(
-                    "index {}: product quantization; restored as a plain HNSW index",
-                    meta.name
-                ));
-            }
-            objects.indexes.push(IndexDump {
-                table: meta.table_name.clone(),
-                name: meta.name.clone(),
-                unique: false,
-                method: "hnsw".to_string(),
-                key: format!("{} {}", quote_ident(&meta.column_name), opclass),
-                with_options: String::new(),
-            });
-        }
-
-        // Plain views, oldest first (a view may read an earlier one).
-        let views = self.storage.view_catalog();
-        let mut defs = Vec::new();
-        for name in views.list_views()? {
-            let meta = views.get_view(&name)?;
-            defs.push(meta);
-        }
-        defs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.view_name.cmp(&b.view_name)));
-        for meta in defs {
-            if meta.creator_schema.is_some() {
-                objects.not_carried.push(format!(
-                    "view {}: created under a non-default search_path; restored as written, resolved against public",
-                    meta.view_name
-                ));
-            }
-            objects.views.push(ViewDump {
-                name: meta.view_name,
-                query_sql: meta.query_sql,
-            });
-        }
+        // User indexes and plain views.
+        let (indexes, views) = user_index_and_view_dumps(&self.storage, &listed, &mut objects.not_carried)?;
+        objects.indexes = indexes;
+        objects.views = views;
 
         // Row-level security: every table's policies and switches.
         for table in &tables {
@@ -477,6 +367,135 @@ impl DatabaseInterface for EmbeddedDatabase {
         }
         Ok(objects)
     }
+}
+
+/// The user indexes and plain views of `storage`, as the statements that make
+/// them again: what a dump writes, and the `sql` text the SQLite catalog
+/// names show. Indexes on tables outside `listed` are skipped; what cannot be
+/// written as SQL goes to `not_carried`.
+pub(crate) fn user_index_and_view_dumps(
+    storage: &crate::storage::StorageEngine,
+    listed: &std::collections::HashSet<&str>,
+    not_carried: &mut Vec<String>,
+) -> Result<(Vec<IndexDump>, Vec<ViewDump>)> {
+    use crate::storage::dump::sql_text::quote_ident;
+    let catalog = storage.catalog();
+    let mut indexes = Vec::new();
+    let mut view_dumps = Vec::new();
+    // User indexes from their durable definitions. A name a UNIQUE
+    // constraint owns is carried by the table DDL already.
+    let mut vector_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut vectors = storage.vector_indexes().list_all_metadata();
+    vectors.sort_by(|a, b| a.table_name.cmp(&b.table_name).then(a.name.cmp(&b.name)));
+    for (name, definition) in catalog.list_index_definitions()? {
+        if !listed.contains(definition.table_name.as_str()) {
+            continue;
+        }
+        let constraint_names: Vec<String> = catalog
+            .load_table_constraints(&definition.table_name)
+            .map(|c| c.unique_constraints.into_iter().map(|u| u.name).collect())
+            .unwrap_or_default();
+        if constraint_names.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let tag = definition.index_type.as_deref();
+        if tag == Some("expression") {
+            for option in &definition.options {
+                if let crate::sql::logical_plan::IndexOption::Expression { method, key, .. } = option {
+                    indexes.push(IndexDump {
+                        table: definition.table_name.clone(),
+                        name: name.clone(),
+                        unique: false,
+                        method: method.clone(),
+                        key: key.clone(),
+                        with_options: String::new(),
+                    });
+                }
+            }
+            continue;
+        }
+        match crate::storage::index_family(tag) {
+            Some(crate::storage::IndexFamily::Art) => {
+                let unique =
+                    crate::sql::executor::ddl::unique_index_columns(&definition.options, &definition.column_name);
+                let columns = unique.clone().unwrap_or_else(|| vec![definition.column_name.clone()]);
+                let key: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+                indexes.push(IndexDump {
+                    table: definition.table_name.clone(),
+                    name,
+                    unique: unique.is_some(),
+                    method: if tag == Some("hash") { "hash" } else { "btree" }.to_string(),
+                    key: key.join(", "),
+                    with_options: String::new(),
+                });
+            }
+            Some(crate::storage::IndexFamily::DdlOnly) => {
+                indexes.push(IndexDump {
+                    table: definition.table_name.clone(),
+                    name,
+                    unique: false,
+                    method: tag.unwrap_or("gin").to_string(),
+                    key: quote_ident(&definition.column_name),
+                    with_options: String::new(),
+                });
+            }
+            // Vector indexes come from the vector manager below, which
+            // knows the distance metric.
+            Some(crate::storage::IndexFamily::Vector) => {
+                vector_names.insert(name);
+            }
+            None => not_carried.push(format!(
+                "index {name} on {}: index type {:?} is not known to this build",
+                definition.table_name,
+                tag.unwrap_or("")
+            )),
+        }
+    }
+    for meta in vectors {
+        if !listed.contains(meta.table_name.as_str()) {
+            continue;
+        }
+        vector_names.remove(&meta.name);
+        let opclass = crate::sql::phase3::system_views::vector_index_opclass(&meta);
+        let pq = matches!(meta.index_type, crate::storage::VectorIndexType::Quantized(_))
+            || matches!(&meta.index_type, crate::storage::VectorIndexType::Persistent(cfg) if cfg.pq_enabled);
+        if pq {
+            not_carried.push(format!(
+                "index {}: product quantization; restored as a plain HNSW index",
+                meta.name
+            ));
+        }
+        indexes.push(IndexDump {
+            table: meta.table_name.clone(),
+            name: meta.name.clone(),
+            unique: false,
+            method: "hnsw".to_string(),
+            key: format!("{} {}", quote_ident(&meta.column_name), opclass),
+            with_options: String::new(),
+        });
+    }
+
+    // Plain views, oldest first (a view may read an earlier one).
+    let views = storage.view_catalog();
+    let mut defs = Vec::new();
+    for name in views.list_views()? {
+        let meta = views.get_view(&name)?;
+        defs.push(meta);
+    }
+    defs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.view_name.cmp(&b.view_name)));
+    for meta in defs {
+        if meta.creator_schema.is_some() {
+            not_carried.push(format!(
+                "view {}: created under a non-default search_path; restored as written, resolved against public",
+                meta.view_name
+            ));
+        }
+        view_dumps.push(ViewDump {
+            name: meta.view_name,
+            query_sql: meta.query_sql,
+        });
+    }
+    Ok((indexes, view_dumps))
 }
 
 impl DatabaseRestoreInterface for EmbeddedDatabase {

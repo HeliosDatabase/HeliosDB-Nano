@@ -488,7 +488,7 @@ fn hdb_dictionary_lists_every_system_view() {
             vec!["heliosdb_features", "alias", "hdb_features", "legacy"],
             vec!["information_schema.tables", "view", "NULL", "information_schema"],
             vec!["pg_class", "view", "NULL", "postgresql"],
-            vec!["sqlite_master", "view", "NULL", "sqlite"],
+            vec!["sqlite_master", "alias", "hdb_schema_objects", "sqlite"],
         ]
     );
     let total: i64 = one(&db, "SELECT count(*) FROM hdb_dictionary").parse().unwrap();

@@ -14,7 +14,7 @@
 //! NULL, never 0.
 
 use super::context::DictContext;
-use super::oid::{DictOids, OidScope};
+use super::oid::{stable_oid, DictOids, OidClass, OidScope};
 use crate::privileges::catalog::{FUNCTION, TABLE};
 use crate::privileges::gate::{routine_key, Gate};
 use crate::sql::logical_plan::{ParamMode, TriggerEvent, TriggerFor, TriggerTiming};
@@ -547,6 +547,10 @@ const CUSTOM: &[(&str, &str)] = &[
         "hdb_storage_stats",
         "Engine-level counters: one row per component and metric",
     ),
+    (
+        "hdb_schema_objects",
+        "One row per user table, index, view, materialized view and trigger, with the SQL that creates it",
+    ),
 ];
 
 fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
@@ -664,6 +668,15 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
             ]
         }
         "hdb_storage_stats" => vec![("component", t.clone()), ("metric", t.clone()), ("value", t.clone())],
+        "hdb_schema_objects" => vec![
+            ("object_type", t.clone()),
+            ("schema_name", t.clone()),
+            ("object_name", t.clone()),
+            ("table_name", t.clone()),
+            ("rootpage", DataType::Int4),
+            ("sql", t.clone()),
+            ("is_temporary", b),
+        ],
         _ => return None,
     };
     Some(Schema {
@@ -714,6 +727,7 @@ pub(crate) fn produce(registry: &SystemViewRegistry, name: &str, ctx: &DictConte
         "hdb_tenants" => Ok(tenants(ctx)),
         "hdb_branches" => branches(registry, ctx),
         "hdb_storage_stats" => storage_stats(registry, ctx),
+        "hdb_schema_objects" => schema_objects(ctx),
         _ => return None,
     })
 }
@@ -1257,6 +1271,137 @@ fn stat_row(component: &str, metric: &Value, value: &Value) -> Tuple {
             Value::String(text(value))
         },
     ])
+}
+
+/// One row of `hdb_schema_objects`. An object is reported in the schema of the
+/// table it belongs to (an index or trigger name carries no schema of its
+/// own), and is temporary when that table is the session's temporary table.
+fn schema_object_row(object_type: &str, key: &str, table_key: &str, class: OidClass, sql: Option<String>) -> Tuple {
+    let (_, object_name) = crate::sql::Planner::split_schema_key(key);
+    let (schema_name, table_name) = crate::sql::Planner::split_schema_key(table_key);
+    let is_temporary = crate::sql::temp_tables::is_temp_key(table_key);
+    Tuple::new(vec![
+        Value::String(object_type.to_string()),
+        Value::String(schema_name),
+        Value::String(object_name),
+        Value::String(table_name),
+        Value::Int4(stable_oid(class, key)),
+        sql.map_or(Value::Null, Value::String),
+        Value::Boolean(is_temporary),
+    ])
+}
+
+/// The bare name a temporary table is created under: its key without the
+/// session's `pg_temp_<n>` schema, which no statement may spell.
+fn temporary_bare_name(table_key: &str) -> Option<String> {
+    crate::sql::temp_tables::is_temp_key(table_key).then(|| crate::sql::Planner::split_schema_key(table_key).1)
+}
+
+/// The user's schema objects, each with the statement that creates it again
+/// (the text a SQL dump writes). Engine tables and hidden storage are left
+/// out; the table holding a materialized view's rows is listed as the view.
+/// The calling session's temporary tables are listed (`is_temporary`), with
+/// `CREATE TEMPORARY TABLE` text; `Catalog::list_tables` never shows another
+/// session's. A trigger's `sql` is NULL: its statement text is not kept.
+///
+/// A role is shown the objects of the relations it may see (it owns them or
+/// holds a privilege on them), as in `hdb_tables`: the statement that creates
+/// a table is not shown to a role that cannot see the table.
+fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+    use crate::storage::dump::sql_text;
+    let storage = ctx.storage();
+    let catalog = storage.catalog();
+    let tables = catalog.list_tables()?;
+    let visibility = Visibility::of(ctx)?;
+    let mut rows = Vec::new();
+    let mut listed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for table in &tables {
+        match is_internal_relation(table) {
+            Some(InternalKind::MaterializedViewData) => {
+                let view = materialized_view_of(table).unwrap_or(table.as_str());
+                if !visibility.sees(view) {
+                    continue;
+                }
+                let definition = storage.mv_catalog().get_view(view).ok().map(|mv| {
+                    format!(
+                        "CREATE MATERIALIZED VIEW {} AS {};",
+                        sql_text::quote_table_name(view),
+                        mv.query_text.trim().trim_end_matches(';')
+                    )
+                });
+                rows.push(schema_object_row("view", view, view, OidClass::View, definition));
+            }
+            None | Some(InternalKind::SessionTemp) => {
+                // An index is listed with its table: `listed` is what the
+                // index listing below is limited to.
+                if !visibility.sees(table) {
+                    continue;
+                }
+                listed.insert(table.as_str());
+                let temporary = temporary_bare_name(table);
+                let sql = catalog.get_table_schema(table).ok().and_then(|schema| {
+                    let constraints = catalog.load_table_constraints(table).unwrap_or_default();
+                    let identity = catalog.list_identity_columns(table).unwrap_or_default();
+                    let written = temporary.as_deref().unwrap_or(table.as_str());
+                    let ddl = sql_text::table_ddl_with_identity(written, &schema, &constraints, &identity).ok()?;
+                    let temporary_ddl = temporary
+                        .as_ref()
+                        .and_then(|_| ddl.strip_prefix("CREATE TABLE "))
+                        .map(|rest| format!("CREATE TEMPORARY TABLE {rest}"));
+                    Some(temporary_ddl.unwrap_or(ddl))
+                });
+                rows.push(schema_object_row("table", table, table, OidClass::Table, sql));
+            }
+            Some(_) => {}
+        }
+    }
+    let mut not_carried = Vec::new();
+    let (indexes, views) = crate::embedded_db_dump::user_index_and_view_dumps(storage, &listed, &mut not_carried)?;
+    for index in &indexes {
+        // An index of a temporary table is created on its bare name.
+        let sql = match temporary_bare_name(&index.table) {
+            Some(bare) => sql_text::index_dump_ddl(&crate::storage::dump::IndexDump {
+                table: bare,
+                ..index.clone()
+            }),
+            None => sql_text::index_dump_ddl(index),
+        };
+        rows.push(schema_object_row(
+            "index",
+            &index.name,
+            &index.table,
+            OidClass::Index,
+            Some(sql),
+        ));
+    }
+    for view in &views {
+        if !visibility.sees(&view.name) {
+            continue;
+        }
+        let sql = sql_text::view_ddl(view);
+        rows.push(schema_object_row(
+            "view",
+            &view.name,
+            &view.name,
+            OidClass::View,
+            Some(sql),
+        ));
+    }
+    if let Some(registry) = ctx.triggers() {
+        for trigger in registry.list_all_triggers()? {
+            if !visibility.sees(&trigger.table_name) {
+                continue;
+            }
+            rows.push(schema_object_row(
+                "trigger",
+                &trigger.name,
+                &trigger.table_name,
+                OidClass::Routine,
+                None,
+            ));
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

@@ -27,11 +27,11 @@ pub mod views;
 #[cfg(test)]
 mod registry_tests;
 
-pub use alias::{alias_for, DictAlias};
+pub use alias::{alias_for, AliasWire, CatalogDialect, DictAlias};
 pub use context::DictContext;
 
 /// Whether `name` is a name of the dictionary: a registered system view or an
 /// alias of one.
 pub fn is_dictionary_name(name: &str) -> bool {
-    crate::sql::phase3::SystemViewRegistry::shared().is_system_view(name) || alias_for(name).is_some()
+    crate::sql::phase3::SystemViewRegistry::shared().is_system_view(name) || alias::is_alias_name(name)
 }

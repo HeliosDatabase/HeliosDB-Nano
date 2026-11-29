@@ -3082,6 +3082,11 @@ impl EmbeddedDatabase {
             // filled (B1 had already taken the result cache and the literal
             // fast paths off a branch). Main sessions pay one thread-local read.
             || self.storage.is_branch_active()
+            // A statement planned in the MySQL catalog dialect resolves a
+            // dialect-switched name (`information_schema.tables`) to another
+            // shape: its plan must not be shared with, or taken from, a
+            // session of the other dialect.
+            || sql::dict::alias::catalog_dialect() != sql::dict::alias::CatalogDialect::PostgreSql
     }
 
     /// Update the embedded session's current schema and the hot-path atomic
