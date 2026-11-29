@@ -98,7 +98,8 @@ pub fn descriptions(storage: &StorageEngine) -> Result<Vec<Description>> {
     // Constraints, by the ids `pg_constraint` gives them.
     let constraint_comments: Vec<_> = comments.iter().filter(|c| c.kind == "constraint").collect();
     if !constraint_comments.is_empty() {
-        if let Ok(rows) = super::SystemViewRegistry::execute_pg_constraint(&crate::sql::dict::DictContext::new(storage)) {
+        if let Ok(rows) = super::SystemViewRegistry::execute_pg_constraint(&crate::sql::dict::DictContext::new(storage))
+        {
             for row in rows {
                 let (Some(Value::Int4(oid)), Some(Value::String(name)), Some(Value::Int4(relid))) = (
                     row.values.first(),
