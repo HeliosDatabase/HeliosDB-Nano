@@ -741,6 +741,21 @@ impl FunctionRegistry {
         ProceduralExecutor::execute_routine(&block, &mut ctx)?;
         Ok(())
     }
+
+    /// Run an anonymous PL/pgSQL block (`DO`): a procedure with no name and
+    /// no parameters, under the same loop and statement-time limits.
+    pub fn execute_anonymous_block(
+        &self,
+        block: &ProceduralBlock,
+        sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
+    ) -> Result<()> {
+        let schema = Arc::new(crate::Schema { columns: vec![] });
+        let evaluator = Evaluator::new(schema);
+        let mut ctx = ExecutionContext::new(&evaluator, sql_executor);
+        self.apply_procedural_limits(&mut ctx);
+        ProceduralExecutor::execute_routine(block, &mut ctx)?;
+        Ok(())
+    }
 }
 
 impl Default for FunctionRegistry {

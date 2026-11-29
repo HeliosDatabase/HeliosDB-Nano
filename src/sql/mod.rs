@@ -11,6 +11,7 @@ pub(crate) mod alter_column_plan; // ALTER TABLE … ALTER COLUMN forms and the 
 pub mod compiled; // RAG-native compiled query plan cache (idea 4)
 pub mod constraints;
 pub(crate) mod default_volatility; // Spec R5.2: a column DEFAULT's volatility, and its one evaluation rule
+pub mod do_block; // `DO $$ … $$` pre-parse (both executor families)
 pub mod evaluator;
 pub mod executor;
 pub mod features;

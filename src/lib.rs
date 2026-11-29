@@ -2879,6 +2879,8 @@ impl EmbeddedDatabase {
                 // `pg_class` rows and which rows a cached read may hold.
                 | sql::LogicalPlan::RowSecurity(_)
                 | sql::LogicalPlan::AccessControl(_)
+                // A DO block may run DDL.
+                | sql::LogicalPlan::Do { .. }
                 // Routine DDL. Again NOT about plan shape: `udf_bridge` makes a
                 // user-defined function CALLABLE from the evaluator, and
                 // `query_is_non_deterministic` only knows the built-in volatile
@@ -7890,6 +7892,21 @@ impl EmbeddedDatabase {
         Ok(0)
     }
 
+    /// `DO [LANGUAGE plpgsql] $$ … $$`, both executor families: the block runs
+    /// through the procedural interpreter on the caller's transaction, with the
+    /// same statement runner as a procedure body (`execute_call_plan`). Its
+    /// tree is parsed once per text (`sql::routine_cache`).
+    fn execute_do_plan(&self, language: &str, body: &str, txn: &storage::Transaction) -> Result<u64> {
+        sql::do_block::check_language(language)?;
+        // A block may run DDL and other effects a retry would repeat (as CALL).
+        storage::layout_epochs::note_side_effect("a DO block ran");
+        let block = sql::routine_cache::parsed_block(body)
+            .map_err(|e| Error::sql_parse(format!("syntax error in DO block: {e}")))?;
+        let sql_executor = |body_sql: &str| self.execute_routine_body_in_transaction(body_sql, txn);
+        self.function_registry.execute_anonymous_block(&block, sql_executor)?;
+        Ok(0)
+    }
+
     /// Shared by CALL and a scalar body's lexically borrowed caller. These
     /// helpers stage against the supplied transaction without re-locking its
     /// session/global slot or committing it independently.
@@ -10526,6 +10543,10 @@ impl EmbeddedDatabase {
             // in a shared helper because `parameterized_plan_cached` (the PARAMS
             // family / extended protocol) needs the identical pre-parse.
             plan
+        } else if let Some((language, body)) = sql::do_block::parse_do(sql)? {
+            // `DO $$ … $$`: no sqlparser grammar; the params family has the
+            // same pre-parse (`try_preparse_executor_ddl`).
+            sql::LogicalPlan::Do { language, body }
         } else if let Some(plan) = Self::try_parse_ha_command(sql)? {
             // HA Switchover commands (ha-tier1 feature)
             plan
@@ -12961,6 +12982,7 @@ impl EmbeddedDatabase {
                 // runs on it.
                 self.execute_call_plan(name, args, &[], txn)
             }
+            sql::LogicalPlan::Do { language, body } => self.execute_do_plan(language, body, txn),
             sql::LogicalPlan::AlterColumnStorage {
                 table_name,
                 column_name,
@@ -21537,6 +21559,9 @@ impl EmbeddedDatabase {
         if starts_with_icase(head, "MERGE") && sql::Parser::is_merge_branch(sql) {
             return Ok(Some(Self::plan_merge_branch(sql)?));
         }
+        if let Some((language, body)) = sql::do_block::parse_do(sql)? {
+            return Ok(Some(sql::LogicalPlan::Do { language, body }));
+        }
         if starts_with_icase(head, "REFRESH") && sql::Parser::is_refresh_materialized_view(sql) {
             let (name, concurrent, incremental) = sql::Parser::parse_refresh_materialized_view_sql(sql)?;
             return Ok(Some(sql::LogicalPlan::RefreshMaterializedView {
@@ -22503,6 +22528,7 @@ impl EmbeddedDatabase {
                     // now runs on the caller's transaction and never re-enters
                     // that funnel, so the CALL itself has to say so.
                     | sql::LogicalPlan::Call { .. }
+                    | sql::LogicalPlan::Do { .. }
             )
         {
             self.invalidate_result_cache();
@@ -22691,7 +22717,9 @@ impl EmbeddedDatabase {
         plan: &sql::LogicalPlan,
         session_txn: Option<&storage::Transaction>,
     ) -> bool {
-        matches!(plan, sql::LogicalPlan::Call { .. }) && session_txn.is_none() && !self.global_txn_visible()
+        matches!(plan, sql::LogicalPlan::Call { .. } | sql::LogicalPlan::Do { .. })
+            && session_txn.is_none()
+            && !self.global_txn_visible()
     }
 
     /// Run one params-family plan inside an implicit statement transaction —
@@ -24671,6 +24699,29 @@ impl EmbeddedDatabase {
                     )));
                 };
                 let count = self.execute_call_plan(name, args, params, caller_txn)?;
+                Ok((count, Vec::new()))
+            }
+            sql::LogicalPlan::Do { language, body } => {
+                // Params family: the caller's transaction is found as for `CALL`
+                // above (an autocommit DO gets an implicit one first:
+                // `params_call_needs_implicit_transaction`).
+                let mut _do_txn_guard = None;
+                let caller_txn: Option<&storage::Transaction> = match session_txn {
+                    Some(txn) => Some(txn),
+                    None if !GLOBAL_TXN_LOCK_HELD.with(|held| held.get()) => {
+                        _do_txn_guard = self.lock_owned_global_txn();
+                        _do_txn_guard.as_ref().and_then(|guard| guard.as_ref())
+                    }
+                    None => None,
+                };
+                let Some(caller_txn) = caller_txn else {
+                    return Err(Error::query_execution(
+                        "the DO block was NOT executed: it must run inside the calling transaction, \
+                         and this caller is already holding the global transaction lock across its \
+                         statement (a trigger body, or a re-entrant call)",
+                    ));
+                };
+                let count = self.execute_do_plan(language, body, caller_txn)?;
                 Ok((count, Vec::new()))
             }
             // ---- Routine DDL, params family ----

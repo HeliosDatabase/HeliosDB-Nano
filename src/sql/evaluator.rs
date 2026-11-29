@@ -1355,7 +1355,7 @@ impl Evaluator {
                     "  pg_catalog.pg_type / pg_tables / pg_indexes: yes\n",
                     "  Keyset pagination (row constructor <,<=,=) : yes\n",
                     "  Dollar-quoted strings $$text$$             : yes\n",
-                    "  DO $$ plain-SQL body $$                    : yes (no PL/pgSQL control flow)\n",
+                    "  DO $$ … $$ blocks                          : yes (PL/pgSQL interpreter)\n",
                     "  Multi-statement simple query (Q message)   : yes\n",
                     "  Case-folding of unquoted identifiers       : yes (lowercase, PG-compatible)\n",
                     "  CREATE SEQUENCE / nextval / currval / setval: yes\n",
@@ -1363,7 +1363,7 @@ impl Evaluator {
                     "                                               session scope needs a connection —\n",
                     "                                               PG/MySQL wire or create_session())\n",
                     "  GIN / GiST indexes                         : DDL accepted, no backing store yet\n",
-                    "  PL/pgSQL control flow (IF/LOOP/RAISE)      : no — use procedures\n",
+                    "  PL/pgSQL control flow (IF/LOOP) in DO      : yes ($-sigil variables)\n",
                     "  Language-specific FTS stemmers             : no — tokenize + lowercase only\n",
                 )
                 .to_string(),

@@ -5386,6 +5386,14 @@ impl<'a> Executor<'a> {
                     name
                 )))
             }
+            LogicalPlan::Do { .. } => {
+                // Same reason as `Call`: only `EmbeddedDatabase::execute_do_plan` runs a
+                // block, and both executor families dispatch `Do` there first.
+                Err(Error::query_execution(
+                    "the DO block was NOT executed: this execution path cannot run it. Issue DO \
+                     through execute() or execute_params() (DO returns no rows, so it is not a query).",
+                ))
+            }
 
             // HA Operations (ha-tier1 feature)
             #[cfg(feature = "ha-tier1")]

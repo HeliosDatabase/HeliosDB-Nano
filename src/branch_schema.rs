@@ -548,6 +548,7 @@ impl EmbeddedDatabase {
                 | LogicalPlan::Delete { .. }
                 | LogicalPlan::Truncate { .. }
                 | LogicalPlan::Call { .. }
+                | LogicalPlan::Do { .. }
                 | LogicalPlan::MergeBranch { .. }
         ) || schema_statement_name(plan).is_some()
     }
