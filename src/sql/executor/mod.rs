@@ -2806,8 +2806,13 @@ impl<'a> Executor<'a> {
     /// materialises from the registry — the same rows a plain `SELECT *`
     /// returns. This is the ONE place that rule lives; do not re-derive it
     /// per fast path.
+    ///
+    /// The scan an alias of a dictionary view expands to carries the marked
+    /// name of its canonical view (`sql::dict::reserved::CANONICAL_SCAN_MARKER`):
+    /// it is registry-backed too, and has no physical table either.
     fn is_registry_backed_system_view(table_name: &str) -> bool {
-        crate::sql::phase3::SystemViewRegistry::shared().is_system_view(table_name)
+        let name = crate::sql::dict::reserved::canonical_scan_target(table_name).unwrap_or(table_name);
+        crate::sql::phase3::SystemViewRegistry::shared().is_system_view(name)
     }
 
     fn fast_path_storage_table_name(&self, table_name: &str) -> Result<String> {
