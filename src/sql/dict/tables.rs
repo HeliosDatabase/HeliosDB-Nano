@@ -18,9 +18,9 @@ const TABLE_OWNER: &str = "heliosdb";
 ///
 /// `hasindexes` is true when the table has a primary key, a unique column or
 /// any index; `hastriggers` when a trigger is defined on it (false when the
-/// context has no trigger registry); `hasrules` and `rowsecurity` are false:
-/// there are no rules, and row-level security is not a property of a table in
-/// this engine's catalog.
+/// context has no trigger registry); `hasrules` is false: there are no rules;
+/// `rowsecurity` is the table's row-level-security switch, the value
+/// `pg_class.relrowsecurity` reports.
 pub(crate) fn pg_tables_rows(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
     let storage = ctx.storage();
     let catalog = storage.catalog();
@@ -46,6 +46,8 @@ pub(crate) fn pg_tables_rows(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
         None => HashSet::new(),
     };
 
+    let switches = crate::rls::catalog::table_switches(storage)?;
+
     let mut rows = Vec::new();
     for table in catalog.list_tables()? {
         if is_internal_relation(&table).is_some_and(|kind| kind.is_hidden_storage()) {
@@ -60,14 +62,14 @@ pub(crate) fn pg_tables_rows(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
                 .get_table_schema(&table)
                 .is_ok_and(|schema| schema.columns.iter().any(|column| column.primary_key || column.unique));
         rows.push(Tuple::new(vec![
-            Value::String(schema_name),                     // schemaname
-            Value::String(table_name),                      // tablename
-            Value::String(TABLE_OWNER.to_string()),         // tableowner
-            Value::Null,                                    // tablespace
-            Value::Boolean(has_indexes),                    // hasindexes
-            Value::Boolean(false),                          // hasrules
-            Value::Boolean(with_triggers.contains(&table)), // hastriggers
-            Value::Boolean(false),                          // rowsecurity
+            Value::String(schema_name),                                                    // schemaname
+            Value::String(table_name),                                                     // tablename
+            Value::String(TABLE_OWNER.to_string()),                                        // tableowner
+            Value::Null,                                                                   // tablespace
+            Value::Boolean(has_indexes),                                                   // hasindexes
+            Value::Boolean(false),                                                         // hasrules
+            Value::Boolean(with_triggers.contains(&table)),                                // hastriggers
+            Value::Boolean(switches.get(&table).is_some_and(|security| security.enabled)), // rowsecurity
         ]));
     }
     Ok(rows)
