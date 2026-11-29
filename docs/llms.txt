@@ -268,11 +268,15 @@ plus a read and two keys the first time. So keep few branches live: 100 live bra
 `UPDATE` about 16 times slower. With none, one atomic load per write. Separately, `DELETE` with time travel on now
 writes a delete event per row, branch or no branch, so `AS OF` can return it.
 
-> MERGE — moves rows, but has NO conflict detection. `MERGE BRANCH x INTO main`
-> does merge, and always did (pinned by tests/branch_merge_surface_tests.rs).
-> It is LAST-WRITER-WINS: if main and the branch changed the same row, one value
-> silently wins with no warning. `WITH (conflict_resolution = …)` errors as not
-> implemented; `WITH (delete_branch_after = true)` works.
+> MERGE — three-way into main. `SELECT * FROM hdb_branch_diff('x', 'main')` lists the rows
+> the branch changed, with the row at the fork point, the branch's and main's, and whether it
+> conflicts (`hdb_branch_diff_summary` gives counts). `MERGE BRANCH x INTO main` refuses rows both
+> sides changed differently (the default, `strategy = 'fail'`; breaking change in 5.0);
+> `WITH (strategy = 'source_wins' | 'target_wins')` resolves them, `WITH (dry_run = true)` returns
+> the diff and writes nothing. Conflicts are detected only into main, from a branch of main, with
+> time travel on; otherwise the default merge is last-writer-wins (the branch wins) and `fail` /
+> `target_wins` are refused (0A000). `strategy = 'manual'` is refused (0A000).
+> `WITH (delete_branch_after = true)` works.
 > It carries the branch's own changes and schema changes, never what the branch only
 > copied, so a row the target changed after the fork stays the target's unless the
 > branch changed that same row. It is refused when the target's definition of a table
@@ -369,8 +373,8 @@ automatically after `git clone`; install globally with
   DDL is not transactional).
 - heliosdb-nano-branches — fork-test-discard agent sandboxes: `CREATE
   DATABASE BRANCH … FROM main` (AS OF optional), `USE BRANCH`,
-  `SHOW BRANCHES`, `DROP DATABASE BRANCH`; merge works but is last-writer-wins
-  — see the MERGE note above.
+  `SHOW BRANCHES`, `DROP DATABASE BRANCH`; `hdb_branch_diff`, and a merge that
+  refuses conflicting rows by default — see the MERGE note above.
 - heliosdb-nano-time-travel — `SELECT … AS OF TIMESTAMP '…'`, snapshot
   listing, bad-UPDATE recovery recipes. `\snapshots`.
 - heliosdb-nano-backup — `heliosdb-nano dump`/`restore`, zstd/gzip/brotli,

@@ -316,7 +316,7 @@ UPDATE orders SET currency = 'EUR' WHERE customer_country = 'DE';
 
 -- 4b. Alternative: MERGE it back. Carries the column and the branch's own rows; refused
 --     if main changed the table's definition since the fork. Rows both changed are
---     last-writer-wins.
+--     refused (see them with WITH (dry_run = true)) unless a strategy is named.
 -- USE BRANCH main;
 -- MERGE BRANCH migration_v3_to_v4 INTO main WITH (delete_branch_after = true);
 -- SELECT currency, COUNT(*) FROM orders GROUP BY currency;
@@ -365,8 +365,9 @@ DROP DATABASE BRANCH agent_run_42;       -- always discard at end
 ```
 This is the recommended pattern for letting an LLM execute SQL against a real DB
 without write risk to `main` — and the primary reason branches exist. Agent runs
-should fork, test, and discard; **they should not merge**, because an agent cannot
-verify a last-writer-wins outcome.
+should fork, test, and discard. If an agent merges, it should dry-run first
+(`MERGE BRANCH … WITH (dry_run = true)` or `hdb_branch_diff`) and keep the default
+`fail` strategy, so a row main changed meanwhile is never silently overwritten.
 
 ### Recipe 5: A/B experiment routing (`ha-ab-testing` feature)
 With `--features ha-ab-testing`, branches can be wired to traffic-split experiment
@@ -402,9 +403,11 @@ rules. See `docs/guides/ha_cluster_tutorial.md` and the `heliosdb-nano-server` s
   of service; a statement that starts on the branch meanwhile is refused at once
   with SQLSTATE `55006` ("is being dropped or merged; retry"), and a session bound
   to a branch that is gone gets `3D000` until it `USE`s another branch.
-- **The REST merge route** (`POST /v1/branches/:name/merge`) accepts only
-  `strategy` `auto` (default) or `theirs`; `manual` and `ours` are refused with 422,
-  because the merge is last-writer-wins with the source winning.
+- **The REST merge route** (`POST /v1/branches/:name/merge`) takes `strategy` `auto`
+  (default), `manual` (= `fail`), `theirs` (= `source_wins`) or `ours` (= `target_wins`);
+  `GET /v1/branches/:name/diff?target=main` returns the diff as JSON. In the shell:
+  `\branch diff dev main`, `\branch merge dev main --dry-run --strategy target_wins`.
+  MCP: `heliosdb_branch_diff`, and `strategy` / `dry_run` on `heliosdb_branch_merge`.
 
 ### Fixed in v4.18.0 — do not work around these any more
 - **A branch that ever had a child could not be dropped.** The parent's children list

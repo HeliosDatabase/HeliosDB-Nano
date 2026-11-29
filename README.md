@@ -522,10 +522,12 @@ longer for a 10,000-row `DELETE` (debug build).
 - **REST and MCP** are scoped: `/v1/branches/:name/…` and an MCP call that names a branch run on it alone.
   `heliosdb_branch_drop` exists.
 
-> **⚠️ `MERGE BRANCH` moves rows, but does not detect conflicts.**
-> Merging is **last-writer-wins**: if `main` and the branch both changed the same
-> row, one value silently wins and you get no warning. Merge strategies are not
-> implemented — `WITH (conflict_resolution = …)` errors with *not implemented*.
+> **`MERGE BRANCH` into main is three-way.** `SELECT * FROM hdb_branch_diff('dev', 'main')`
+> lists what the branch changed against its fork point. A row both `main` and the branch
+> changed differently is a conflict: the merge refuses it by default (`strategy = 'fail'`),
+> `WITH (strategy = 'source_wins' | 'target_wins')` resolves it, `WITH (dry_run = true)`
+> reports and writes nothing. Conflicts are detected into main, from a branch of main,
+> with time travel on; into another branch the merge is still last-writer-wins.
 > `WITH (delete_branch_after = true)` is honoured and works; on a branch with a child it is refused
 > (`2BP01`) before anything is merged.
 >
