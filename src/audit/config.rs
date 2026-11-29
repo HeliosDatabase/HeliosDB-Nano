@@ -75,7 +75,12 @@ pub struct AuditConfig {
 
 fn default_file_events() -> Vec<super::chain::EventClass> {
     use super::chain::EventClass;
-    vec![EventClass::Connection, EventClass::Ddl, EventClass::Role, EventClass::Admin]
+    vec![
+        EventClass::Connection,
+        EventClass::Ddl,
+        EventClass::Role,
+        EventClass::Admin,
+    ]
 }
 
 impl Default for AuditConfig {

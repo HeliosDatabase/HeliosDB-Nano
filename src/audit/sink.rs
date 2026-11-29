@@ -162,7 +162,9 @@ pub fn classify(sql: &str) -> Option<EventClass> {
 /// UPDATE, TABLE, ON and the object word of CREATE/ALTER/DROP. Lower-cased,
 /// quotes and schema qualifiers kept as written.
 pub fn objects(sql: &str) -> Vec<String> {
-    const BEFORE: [&str; 9] = ["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "ON", "VIEW", "INDEX", "EXISTS"];
+    const BEFORE: [&str; 9] = [
+        "FROM", "JOIN", "INTO", "UPDATE", "TABLE", "ON", "VIEW", "INDEX", "EXISTS",
+    ];
     let words: Vec<&str> = sql
         .split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',' || c == ';')
         .filter(|w| !w.is_empty())
@@ -174,7 +176,10 @@ pub fn objects(sql: &str) -> Vec<String> {
             continue;
         }
         let upper = name.to_ascii_uppercase();
-        if matches!(upper.as_str(), "IF" | "NOT" | "EXISTS" | "ONLY" | "SELECT" | "CONCURRENTLY") {
+        if matches!(
+            upper.as_str(),
+            "IF" | "NOT" | "EXISTS" | "ONLY" | "SELECT" | "CONCURRENTLY"
+        ) {
             continue;
         }
         let name = name.trim_matches('"').to_ascii_lowercase();

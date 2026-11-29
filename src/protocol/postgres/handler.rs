@@ -550,6 +550,10 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     /// abandons every remaining statement after the first error. Cleared at the
     /// start of each batch.
     statement_error_reported: bool,
+    /// The SQLSTATE of the last `ErrorResponse` this connection sent: the
+    /// outcome the audit log records for a statement that answered its own
+    /// error (`crate::audit::sink`).
+    last_error_code: String,
     /// HDB-004: true while the session transaction that the multi-statement
     /// simple-query loop opened for the batch — PostgreSQL's *implicit
     /// transaction block* — is live. The wire-visible `transaction_status`
@@ -749,6 +753,7 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
             write_buf: BytesMut::with_capacity(4096),
             suppress_ready_for_query: false,
             statement_error_reported: false,
+            last_error_code: String::new(),
             implicit_transaction: false,
             awaiting_sync_after_error: false,
             notify_mailbox: None,
@@ -787,6 +792,7 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
             write_buf: BytesMut::with_capacity(4096),
             suppress_ready_for_query: false,
             statement_error_reported: false,
+            last_error_code: String::new(),
             implicit_transaction: false,
             awaiting_sync_after_error: false,
             notify_mailbox: None,
@@ -889,6 +895,7 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
             write_buf: BytesMut::with_capacity(4096),
             suppress_ready_for_query: false,
             statement_error_reported: false,
+            last_error_code: String::new(),
             implicit_transaction: false,
             awaiting_sync_after_error: false,
             notify_mailbox: None,
@@ -938,6 +945,7 @@ where
             write_buf: BytesMut::with_capacity(4096),
             suppress_ready_for_query: false,
             statement_error_reported: false,
+            last_error_code: String::new(),
             implicit_transaction: false,
             awaiting_sync_after_error: false,
             notify_mailbox: None,
@@ -1085,7 +1093,30 @@ where
             None => self.startup().await?,
         }
 
-        self.run_message_loop().await
+        let result = self.run_message_loop().await;
+        let outcome = match &result {
+            Ok(()) => "ok",
+            Err(e) => sqlstate_for_error(e),
+        };
+        if let Err(e) = crate::audit::sink::record_connection(&self.audit_context(), "disconnect", "", outcome) {
+            tracing::error!("audit log: disconnect not recorded: {e}");
+        }
+        result
+    }
+
+    /// Who this connection's audit records are about.
+    pub(super) fn audit_context(&self) -> crate::audit::sink::Context {
+        let session = self
+            .database
+            .session_backend_pid(self.session_id)
+            .ok()
+            .and_then(|pid| u64::try_from(pid).ok())
+            .unwrap_or(self.session_id.0);
+        crate::audit::sink::Context {
+            session,
+            role: self.username.clone().unwrap_or_default(),
+            ..Default::default()
+        }
     }
 
     /// Startup and authentication (the pre-`ReadyForQuery` half of the
@@ -1113,7 +1144,20 @@ where
             // client that sees one may believe the session is usable.
             let _ = self.send_error_message("FATAL", code, &wire_message, None, None).await;
             let _ = self.flush().await;
+            if let Err(audit) =
+                crate::audit::sink::record_connection(&self.audit_context(), "login failed", &wire_message, code)
+            {
+                tracing::error!("audit log: failed login not recorded: {audit}");
+            }
             return Err(e);
+        }
+        let detail = format!(
+            "listener {}, authentication {}",
+            self.admin.listener.as_str(),
+            self.admin.auth.map_or("none", crate::admin::AuthKind::as_str)
+        );
+        if let Err(e) = crate::audit::sink::record_connection(&self.audit_context(), "connect", &detail, "ok") {
+            tracing::error!("audit log: connection not recorded: {e}");
         }
         Ok(())
     }
@@ -2011,7 +2055,7 @@ where
                     .await?;
             }
             FrontendMessage::Execute { portal_name, max_rows } => {
-                self.handle_execute_extended(portal_name, max_rows).await?;
+                self.handle_execute_audited(portal_name, max_rows).await?;
             }
             FrontendMessage::Describe { target, name } => {
                 self.handle_describe_extended(target, name).await?;
@@ -2767,6 +2811,85 @@ where
     // SAFETY: results[0] is guarded by !results.is_empty() check.
     #[allow(clippy::indexing_slicing)]
     pub(super) async fn handle_single_query(&mut self, query: &str) -> Result<()> {
+        let statement = pg_skip_leading_comments(query);
+        let class = crate::audit::sink::active().and_then(|_| crate::audit::sink::classify(statement));
+        if class.is_none() {
+            return self.handle_single_query_unaudited(query).await;
+        }
+        // A synchronous class (ddl, role) does not run when its record could
+        // not be written (`[audit] on_error = "refuse"`).
+        if let Err(e) = crate::audit::sink::preflight(class) {
+            return Err(Error::query_execution(e.to_string()));
+        }
+        let reported_before = self.begin_audited_statement();
+        let result = self.handle_single_query_unaudited(query).await;
+        self.finish_audited_statement(statement, &result, reported_before);
+        result
+    }
+
+    /// Extended-protocol `Execute` with its audit record. The statement text
+    /// is the prepared one (parameters as `$n`, values not recorded).
+    /// `SET ROLE` and the other statements `Execute` hands to the
+    /// simple-query path are recorded there, once.
+    async fn handle_execute_audited(&mut self, portal_name: String, max_rows: i32) -> Result<()> {
+        let statement = if crate::audit::sink::active().is_some() {
+            self.prepared_statements
+                .get_portal(&portal_name)
+                .ok()
+                .flatten()
+                .and_then(|portal| {
+                    self.prepared_statements
+                        .get_statement(&portal.statement_name)
+                        .ok()
+                        .flatten()
+                })
+                .map(|prepared| pg_skip_leading_comments(&prepared.query).to_string())
+        } else {
+            None
+        };
+        let class = statement
+            .as_deref()
+            .and_then(crate::audit::sink::classify)
+            .filter(|class| *class != crate::audit::chain::EventClass::Connection);
+        let Some(statement) = statement.filter(|_| class.is_some()) else {
+            return self.handle_execute_extended(portal_name, max_rows).await;
+        };
+        if let Err(e) = crate::audit::sink::preflight(class) {
+            return Err(Error::query_execution(e.to_string()));
+        }
+        let reported_before = self.begin_audited_statement();
+        let result = self.handle_execute_extended(portal_name, max_rows).await;
+        self.finish_audited_statement(&statement, &result, reported_before);
+        result
+    }
+
+    /// Reset the error tracking an audited statement reads; returns what
+    /// [`Self::finish_audited_statement`] restores.
+    fn begin_audited_statement(&mut self) -> bool {
+        let reported_before = self.statement_error_reported;
+        self.statement_error_reported = false;
+        self.last_error_code.clear();
+        reported_before
+    }
+
+    /// Append the record of a statement that ran. Its answer is on the wire
+    /// already: a record that cannot be written now is logged and counted
+    /// (`/metrics`), not turned into a second answer; `preflight` is what
+    /// refuses beforehand.
+    fn finish_audited_statement(&mut self, statement: &str, result: &Result<()>, reported_before: bool) {
+        let outcome = match result {
+            Err(e) => sqlstate_for_error(e).to_string(),
+            Ok(()) if self.statement_error_reported && !self.last_error_code.is_empty() => self.last_error_code.clone(),
+            Ok(()) if self.statement_error_reported => "error".to_string(),
+            Ok(()) => "ok".to_string(),
+        };
+        self.statement_error_reported |= reported_before;
+        if let Err(e) = crate::audit::sink::record_statement(&self.audit_context(), statement, &outcome, 0) {
+            tracing::error!("audit log: statement not recorded: {e}");
+        }
+    }
+
+    async fn handle_single_query_unaudited(&mut self, query: &str) -> Result<()> {
         tracing::debug!("Simple query: {}", query);
         // v01.1: every classification below reads the first word, so a leading
         // `/* … */` or `-- …` comment (Hibernate use_sql_comments, EF Core
@@ -4837,6 +4960,7 @@ where
         // this statement already reported an error — even though it is about to
         // return `Ok(())`. See `handle_query`.
         self.statement_error_reported = true;
+        code.clone_into(&mut self.last_error_code);
         self.send_message(BackendMessage::ErrorResponse {
             severity: severity.to_string(),
             code: code.to_string(),
@@ -7946,6 +8070,7 @@ mod failed_transaction_state_tests {
                 write_buf: BytesMut::with_capacity(4096),
                 suppress_ready_for_query: false,
                 statement_error_reported: false,
+                last_error_code: String::new(),
                 implicit_transaction: false,
                 awaiting_sync_after_error: false,
                 notify_mailbox: None,
@@ -8095,6 +8220,7 @@ mod show_branches_wire_tests {
                 write_buf: BytesMut::with_capacity(4096),
                 suppress_ready_for_query: false,
                 statement_error_reported: false,
+                last_error_code: String::new(),
                 implicit_transaction: false,
                 awaiting_sync_after_error: false,
                 notify_mailbox: None,
@@ -8757,6 +8883,7 @@ mod md5_auth_wire_tests {
                 write_buf: BytesMut::with_capacity(4096),
                 suppress_ready_for_query: false,
                 statement_error_reported: false,
+                last_error_code: String::new(),
                 implicit_transaction: false,
                 awaiting_sync_after_error: false,
                 notify_mailbox: None,

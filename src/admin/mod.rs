@@ -275,7 +275,9 @@ pub fn refusal_message(session: &SessionInfo, action: &str) -> Option<String> {
     };
     let what = format!("{action} (listener {})", session.listener.as_str());
     if let Err(e) = crate::audit::sink::record_admin(&ctx, &what, refused.is_some()) {
-        return Some(format!("permission denied to run {action}: the audit log could not record it ({e})"));
+        return Some(format!(
+            "permission denied to run {action}: the audit log could not record it ({e})"
+        ));
     }
     refused.map(|why| {
         format!(
