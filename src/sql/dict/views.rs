@@ -791,11 +791,13 @@ fn stat_row(component: &str, metric: &Value, value: &Value) -> Tuple {
     ])
 }
 
-/// One row of `hdb_schema_objects`.
+/// One row of `hdb_schema_objects`. An object is reported in the schema of the
+/// table it belongs to (an index or trigger name carries no schema of its
+/// own), and is temporary when that table is the session's temporary table.
 fn schema_object_row(object_type: &str, key: &str, table_key: &str, class: OidClass, sql: Option<String>) -> Tuple {
-    let (schema_name, object_name) = crate::sql::Planner::split_schema_key(key);
-    let (_, table_name) = crate::sql::Planner::split_schema_key(table_key);
-    let is_temporary = schema_name.starts_with("pg_temp");
+    let (_, object_name) = crate::sql::Planner::split_schema_key(key);
+    let (schema_name, table_name) = crate::sql::Planner::split_schema_key(table_key);
+    let is_temporary = crate::sql::temp_tables::is_temp_key(table_key);
     Tuple::new(vec![
         Value::String(object_type.to_string()),
         Value::String(schema_name),
@@ -807,10 +809,18 @@ fn schema_object_row(object_type: &str, key: &str, table_key: &str, class: OidCl
     ])
 }
 
+/// The bare name a temporary table is created under: its key without the
+/// session's `pg_temp_<n>` schema, which no statement may spell.
+fn temporary_bare_name(table_key: &str) -> Option<String> {
+    crate::sql::temp_tables::is_temp_key(table_key).then(|| crate::sql::Planner::split_schema_key(table_key).1)
+}
+
 /// The user's schema objects, each with the statement that creates it again
 /// (the text a SQL dump writes). Engine tables and hidden storage are left
 /// out; the table holding a materialized view's rows is listed as the view.
-/// A trigger's `sql` is NULL: its statement text is not kept.
+/// The calling session's temporary tables are listed (`is_temporary`), with
+/// `CREATE TEMPORARY TABLE` text; `Catalog::list_tables` never shows another
+/// session's. A trigger's `sql` is NULL: its statement text is not kept.
 fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
     use crate::storage::dump::sql_text;
     use crate::storage::internal_relations::{materialized_view_of, InternalKind};
@@ -832,22 +842,35 @@ fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
                 });
                 rows.push(schema_object_row("view", view, view, OidClass::View, definition));
             }
-            Some(_) => {}
-            None => {
+            None | Some(InternalKind::SessionTemp) => {
                 listed.insert(table.as_str());
+                let temporary = temporary_bare_name(table);
                 let sql = catalog.get_table_schema(table).ok().and_then(|schema| {
                     let constraints = catalog.load_table_constraints(table).unwrap_or_default();
                     let identity = catalog.list_identity_columns(table).unwrap_or_default();
-                    sql_text::table_ddl_with_identity(table, &schema, &constraints, &identity).ok()
+                    let written = temporary.as_deref().unwrap_or(table.as_str());
+                    let ddl = sql_text::table_ddl_with_identity(written, &schema, &constraints, &identity).ok()?;
+                    Some(match (&temporary, ddl.strip_prefix("CREATE TABLE ")) {
+                        (Some(_), Some(rest)) => format!("CREATE TEMPORARY TABLE {rest}"),
+                        _ => ddl,
+                    })
                 });
                 rows.push(schema_object_row("table", table, table, OidClass::Table, sql));
             }
+            Some(_) => {}
         }
     }
     let mut not_carried = Vec::new();
     let (indexes, views) = crate::embedded_db_dump::user_index_and_view_dumps(storage, &listed, &mut not_carried)?;
     for index in &indexes {
-        let sql = sql_text::index_dump_ddl(index);
+        // An index of a temporary table is created on its bare name.
+        let sql = match temporary_bare_name(&index.table) {
+            Some(bare) => sql_text::index_dump_ddl(&crate::storage::dump::IndexDump {
+                table: bare,
+                ..index.clone()
+            }),
+            None => sql_text::index_dump_ddl(index),
+        };
         rows.push(schema_object_row(
             "index",
             &index.name,
