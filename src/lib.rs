@@ -4791,6 +4791,12 @@ impl EmbeddedDatabase {
             .storage
             .statement_timeout_ms
             .or(self.config.storage.query_timeout_ms)
+            .or(self
+                .config
+                .performance
+                .query_timeout_secs
+                .filter(|secs| *secs > 0)
+                .map(|secs| secs.saturating_mul(1000)))
     }
 
     // =====================================================================
