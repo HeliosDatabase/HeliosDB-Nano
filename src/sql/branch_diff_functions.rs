@@ -274,3 +274,21 @@ pub fn diff_json(comparison: &BranchComparison) -> serde_json::Value {
         "rows": rows,
     })
 }
+
+/// The engine strategy of a strategy name, as `MERGE BRANCH … WITH (strategy =
+/// …)` spells it (for the callers that take it as a word: the MCP tool).
+pub fn strategy_named(name: &str) -> Result<MergeStrategy> {
+    match name.trim().to_lowercase().as_str() {
+        "fail" => Ok(MergeStrategy::Manual),
+        "source_wins" | "branch_wins" => Ok(MergeStrategy::Theirs),
+        "target_wins" => Ok(MergeStrategy::Ours),
+        "manual" => Err(Error::query_execution(format!(
+            "merge strategy 'manual' {}: use 'fail' with a dry run to list the conflicts, then 'source_wins' \
+             or 'target_wins'",
+            crate::error::BRANCH_STATEMENT_UNSUPPORTED_MARKER
+        ))),
+        other => Err(Error::query_execution(format!(
+            "Invalid strategy: {other} (expected 'fail', 'source_wins' or 'target_wins')"
+        ))),
+    }
+}

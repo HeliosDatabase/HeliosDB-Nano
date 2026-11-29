@@ -150,3 +150,41 @@ fn shell_branch_commands_parse() {
     assert_eq!(MetaCommand::parse("\\branch merge dev"), None);
     assert_eq!(MetaCommand::parse("\\branch merge dev main --force"), None);
 }
+
+#[cfg(feature = "mcp-endpoint")]
+#[test]
+fn mcp_branch_tools_diff_and_merge_with_a_strategy() {
+    use heliosdb_nano::mcp::tools::call_tool;
+    use serde_json::json;
+    let db = conflicting();
+    let diff = call_tool(
+        Some(db.as_ref()),
+        "heliosdb_branch_diff",
+        json!({ "source": "b", "target": "main" }),
+    );
+    assert!(!diff.is_error, "{:?}", diff.payload);
+    assert_eq!(diff.payload["conflicts"], 1, "{:?}", diff.payload);
+
+    let dry = call_tool(
+        Some(db.as_ref()),
+        "heliosdb_branch_merge",
+        json!({ "source": "b", "dry_run": true }),
+    );
+    assert!(!dry.is_error, "{:?}", dry.payload);
+    assert_eq!(v(&db, 1), "a", "a dry run writes nothing");
+
+    let refused = call_tool(
+        Some(db.as_ref()),
+        "heliosdb_branch_merge",
+        json!({ "source": "b", "strategy": "fail" }),
+    );
+    assert!(refused.is_error);
+    let merged = call_tool(
+        Some(db.as_ref()),
+        "heliosdb_branch_merge",
+        json!({ "source": "b", "strategy": "target_wins" }),
+    );
+    assert!(!merged.is_error, "{:?}", merged.payload);
+    assert_eq!(v(&db, 1), "b1");
+    assert_eq!(v(&db, 2), "m2");
+}
