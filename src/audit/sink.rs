@@ -131,27 +131,34 @@ pub fn classify(sql: &str) -> Option<EventClass> {
         .filter(|w| !w.is_empty())
         .map(str::to_ascii_uppercase);
     let first = words.next()?;
-    let second = words.next().unwrap_or_default();
-    let third = words.next().unwrap_or_default();
     match first.as_str() {
         "GRANT" | "REVOKE" => Some(EventClass::Role),
         "CREATE" | "ALTER" | "DROP" => {
-            let object = if matches!(second.as_str(), "OR" | "IF" | "UNIQUE" | "TEMP" | "TEMPORARY") {
-                third
-            } else {
-                second
-            };
+            // The object word, past the modifiers PostgreSQL allows before it
+            // (`CREATE OR REPLACE`, `DROP … IF EXISTS` comes after it).
+            let object = words
+                .find(|w| {
+                    !matches!(
+                        w.as_str(),
+                        "OR" | "REPLACE" | "UNIQUE" | "TEMP" | "TEMPORARY" | "GLOBAL" | "LOCAL" | "UNLOGGED"
+                    )
+                })
+                .unwrap_or_default();
             match object.as_str() {
                 "ROLE" | "USER" | "GROUP" | "POLICY" => Some(EventClass::Role),
                 _ => Some(EventClass::Ddl),
             }
         }
         "TRUNCATE" | "COMMENT" | "RENAME" | "REINDEX" => Some(EventClass::Ddl),
-        "SET" | "RESET" => match second.as_str() {
-            "ROLE" => Some(EventClass::Connection),
-            "SESSION" if third == "AUTHORIZATION" => Some(EventClass::Connection),
-            _ => None,
-        },
+        "SET" | "RESET" => {
+            let second = words.next().unwrap_or_default();
+            let third = words.next().unwrap_or_default();
+            match second.as_str() {
+                "ROLE" => Some(EventClass::Connection),
+                "SESSION" if third == "AUTHORIZATION" => Some(EventClass::Connection),
+                _ => None,
+            }
+        }
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "UPSERT" | "REPLACE" => Some(EventClass::Write),
         "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "EXPLAIN" => Some(EventClass::Read),
         _ => None,
@@ -171,7 +178,10 @@ pub fn objects(sql: &str) -> Vec<String> {
         .collect();
     let mut out: Vec<String> = Vec::new();
     for pair in words.windows(2) {
-        let (kw, name) = (pair[0].to_ascii_uppercase(), pair[1]);
+        let [kw, name] = pair else {
+            continue;
+        };
+        let (kw, name) = (kw.to_ascii_uppercase(), *name);
         if !BEFORE.contains(&kw.as_str()) {
             continue;
         }
@@ -316,6 +326,8 @@ mod tests {
         assert_eq!(classify("insert into t values (1)"), Some(EventClass::Write));
         assert_eq!(classify("select 1"), Some(EventClass::Read));
         assert_eq!(classify("BEGIN"), None);
+        assert_eq!(classify("CREATE UNIQUE INDEX i ON t (a)"), Some(EventClass::Ddl));
+        assert_eq!(classify("SET SESSION AUTHORIZATION r"), Some(EventClass::Connection));
     }
 
     #[test]
