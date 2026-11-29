@@ -197,11 +197,21 @@ impl SessionOrigin {
         }
     }
 
-    /// A MySQL session: that listener has no login.
+    /// A MySQL session before authentication completes.
     pub const fn mysql() -> Self {
         Self {
             listener: Listener::Mysql,
-            auth: Some(AuthKind::Trust),
+            auth: None,
+            peer_verified: false,
+            peer_is_owner: false,
+        }
+    }
+
+    /// A MySQL session after authentication succeeded with `auth`.
+    pub const fn mysql_authenticated(auth: AuthKind) -> Self {
+        Self {
+            listener: Listener::Mysql,
+            auth: Some(auth),
             peer_verified: false,
             peer_is_owner: false,
         }
