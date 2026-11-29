@@ -552,6 +552,9 @@ fn decode_binary_parameter(data: &[u8], type_oid: i32) -> Result<Value> {
     if let Some(elem) = super::param_infer::element_oid_of(type_oid) {
         return super::array_params::decode_binary(data, elem);
     }
+    if let Some(decoded) = super::wire_types::decode_binary_param(data, type_oid) {
+        return decoded;
+    }
     match type_oid {
         16 => {
             // Boolean (1 byte)

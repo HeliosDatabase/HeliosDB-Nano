@@ -220,6 +220,58 @@ fn push_array_element(text: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Binary bind parameters of the types whose receive form [`super::prepared`] does not read
+/// itself: `interval`, `json`, `jsonb` and `bpchar`. `None` for any other type.
+pub(super) fn decode_binary_param(data: &[u8], type_oid: i32) -> Option<crate::Result<Value>> {
+    let bad = |what: &str| crate::Error::protocol(format!("Invalid binary {what} parameter"));
+    Some(match type_oid {
+        1186 => {
+            // interval_recv: microseconds (i64), days (i32), months (i32). A month is 30 days,
+            // the same convention PostgreSQL uses to compare intervals.
+            let time = data
+                .get(0..8)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(i64::from_be_bytes);
+            let days = data
+                .get(8..12)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(i32::from_be_bytes);
+            let months = data
+                .get(12..16)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(i32::from_be_bytes);
+            match (time, days, months, data.len()) {
+                (Some(t), Some(d), Some(m), 16) => (i64::from(m) * 30 + i64::from(d))
+                    .checked_mul(DAY_MICROS)
+                    .and_then(|dm| dm.checked_add(t))
+                    .map(Value::Interval)
+                    .ok_or_else(|| bad("interval")),
+                _ => Err(bad("interval")),
+            }
+        }
+        114 | 3802 => {
+            // jsonb_recv: a version byte (only 1 exists) before the text.
+            let text = if type_oid == 3802 {
+                match data.split_first() {
+                    Some((&1, rest)) => rest,
+                    _ => return Some(Err(bad("jsonb"))),
+                }
+            } else {
+                data
+            };
+            std::str::from_utf8(text)
+                .ok()
+                .filter(|t| serde_json::from_str::<serde_json::Value>(t).is_ok())
+                .map(|t| Value::Json(t.to_string()))
+                .ok_or_else(|| bad("json"))
+        }
+        1042 => std::str::from_utf8(data)
+            .map(|t| Value::String(t.to_string()))
+            .map_err(|_| bad("character")),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
@@ -340,5 +392,28 @@ mod tests {
         assert_eq!(array_text(&nested), "{{1,2},{3,NULL}}");
         assert_eq!(array_text(&[Value::Boolean(true), Value::Boolean(false)]), "{t,f}");
         assert_eq!(array_text(&[]), "{}");
+    }
+
+    #[test]
+    fn binary_params_interval_json_jsonb() {
+        let mut iv = Vec::new();
+        iv.extend_from_slice(&5i64.to_be_bytes());
+        iv.extend_from_slice(&be32(1));
+        iv.extend_from_slice(&be32(1));
+        assert_eq!(
+            decode_binary_param(&iv, 1186).unwrap().unwrap(),
+            Value::Interval(31 * DAY_MICROS + 5)
+        );
+        assert!(decode_binary_param(&iv[..12], 1186).unwrap().is_err());
+        assert_eq!(
+            decode_binary_param(b"\x01{\"a\":1}", 3802).unwrap().unwrap(),
+            Value::Json("{\"a\":1}".into())
+        );
+        assert!(decode_binary_param(b"{\"a\":1}", 3802).unwrap().is_err());
+        assert_eq!(
+            decode_binary_param(b"[1]", 114).unwrap().unwrap(),
+            Value::Json("[1]".into())
+        );
+        assert!(decode_binary_param(b"x", 23).is_none());
     }
 }
