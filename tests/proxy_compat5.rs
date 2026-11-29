@@ -334,7 +334,6 @@ async fn item6_statement_splitter_knows_quotes_and_comments() {
 }
 
 #[tokio::test]
-#[ignore = "5.0 package sql-correct: a nested block comment after the first token ends at the first */"]
 async fn item6_nested_block_comment_inside_a_statement() {
     let client = connect(server().await).await;
     for sql in ["SELECT 1 /* a /* b */ ; c */ AS z", "SELECT 1 AS z /* x /* y */ z */"] {
