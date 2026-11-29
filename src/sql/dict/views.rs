@@ -14,7 +14,7 @@
 //! NULL, never 0.
 
 use super::context::DictContext;
-use super::oid::{DictOids, OidScope};
+use super::oid::{stable_oid, DictOids, OidClass, OidScope};
 use crate::sql::phase3::system_views::{SystemViewRegistry, SystemViewSchema};
 use crate::storage::internal_relations::{engine_schema_and_name, is_internal_relation};
 use crate::{Column, ColumnStorageMode, DataType, Result, Schema, Tuple, Value};
@@ -427,12 +427,28 @@ fn project(registry: &SystemViewRegistry, projection: &Projection, ctx: &DictCon
 /// Views with their own producer: a join, or state only the context holds.
 const CUSTOM: &[(&str, &str)] = &[
     ("hdb_schemas", "One row per schema"),
-    ("hdb_tables", "One row per table, including the engine's internal tables"),
-    ("hdb_materialized_views", "One row per materialized view, with staleness and last refresh"),
+    (
+        "hdb_tables",
+        "One row per table, including the engine's internal tables",
+    ),
+    (
+        "hdb_materialized_views",
+        "One row per materialized view, with staleness and last refresh",
+    ),
     ("hdb_triggers", "One row per trigger"),
     ("hdb_tenants", "One row per tenant"),
-    ("hdb_branches", "One row per branch, with its parent, state and statistics"),
-    ("hdb_storage_stats", "Engine-level counters: one row per component and metric"),
+    (
+        "hdb_branches",
+        "One row per branch, with its parent, state and statistics",
+    ),
+    (
+        "hdb_storage_stats",
+        "Engine-level counters: one row per component and metric",
+    ),
+    (
+        "hdb_schema_objects",
+        "One row per user table, index, view, materialized view and trigger, with the SQL that creates it",
+    ),
 ];
 
 fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
@@ -504,6 +520,15 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
             ]
         }
         "hdb_storage_stats" => vec![("component", t.clone()), ("metric", t.clone()), ("value", t.clone())],
+        "hdb_schema_objects" => vec![
+            ("object_type", t.clone()),
+            ("schema_name", t.clone()),
+            ("object_name", t.clone()),
+            ("table_name", t.clone()),
+            ("rootpage", DataType::Int4),
+            ("sql", t.clone()),
+            ("is_temporary", b),
+        ],
         _ => return None,
     };
     Some(Schema {
@@ -550,6 +575,7 @@ pub(crate) fn produce(registry: &SystemViewRegistry, name: &str, ctx: &DictConte
         "hdb_tenants" => Ok(tenants(ctx)),
         "hdb_branches" => branches(registry, ctx),
         "hdb_storage_stats" => storage_stats(registry, ctx),
+        "hdb_schema_objects" => schema_objects(ctx),
         _ => return None,
     })
 }
@@ -588,9 +614,9 @@ fn tables(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
             Some((schema, bare)) => (schema.to_string(), bare.to_string()),
             None => crate::sql::Planner::split_schema_key(&table),
         };
-        let columns = catalog
-            .get_table_schema(&table)
-            .map_or(Value::Null, |schema| Value::Int4(i32::try_from(schema.columns.len()).unwrap_or(i32::MAX)));
+        let columns = catalog.get_table_schema(&table).map_or(Value::Null, |schema| {
+            Value::Int4(i32::try_from(schema.columns.len()).unwrap_or(i32::MAX))
+        });
         rows.push(Tuple::new(vec![
             oids.table(&table).map_or(Value::Null, Value::Int4),
             Value::String(schema_name),
@@ -718,7 +744,11 @@ fn storage_stats(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> Result
     let mut rows = Vec::new();
     let cache = Rel::read(registry, "heliosdb_row_cache_stats", ctx)?;
     for row in &cache.rows {
-        rows.push(stat_row("row_cache", &cache.get(row, "metric"), &cache.get(row, "value")));
+        rows.push(stat_row(
+            "row_cache",
+            &cache.get(row, "metric"),
+            &cache.get(row, "value"),
+        ));
     }
     let volume = Rel::read(registry, "heliosdb_write_volume", ctx)?;
     for row in &volume.rows {
@@ -759,4 +789,93 @@ fn stat_row(component: &str, metric: &Value, value: &Value) -> Tuple {
             Value::String(text(value))
         },
     ])
+}
+
+/// One row of `hdb_schema_objects`.
+fn schema_object_row(object_type: &str, key: &str, table_key: &str, class: OidClass, sql: Option<String>) -> Tuple {
+    let (schema_name, object_name) = crate::sql::Planner::split_schema_key(key);
+    let (_, table_name) = crate::sql::Planner::split_schema_key(table_key);
+    let is_temporary = schema_name.starts_with("pg_temp");
+    Tuple::new(vec![
+        Value::String(object_type.to_string()),
+        Value::String(schema_name),
+        Value::String(object_name),
+        Value::String(table_name),
+        Value::Int4(stable_oid(class, key)),
+        sql.map_or(Value::Null, Value::String),
+        Value::Boolean(is_temporary),
+    ])
+}
+
+/// The user's schema objects, each with the statement that creates it again
+/// (the text a SQL dump writes). Engine tables and hidden storage are left
+/// out; the table holding a materialized view's rows is listed as the view.
+/// A trigger's `sql` is NULL: its statement text is not kept.
+fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+    use crate::storage::dump::sql_text;
+    use crate::storage::internal_relations::{materialized_view_of, InternalKind};
+    let storage = ctx.storage();
+    let catalog = storage.catalog();
+    let tables = catalog.list_tables()?;
+    let mut rows = Vec::new();
+    let mut listed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for table in &tables {
+        match is_internal_relation(table) {
+            Some(InternalKind::MaterializedViewData) => {
+                let view = materialized_view_of(table).unwrap_or(table.as_str());
+                let definition = storage.mv_catalog().get_view(view).ok().map(|mv| {
+                    format!(
+                        "CREATE MATERIALIZED VIEW {} AS {};",
+                        sql_text::quote_table_name(view),
+                        mv.query_text.trim().trim_end_matches(';')
+                    )
+                });
+                rows.push(schema_object_row("view", view, view, OidClass::View, definition));
+            }
+            Some(_) => {}
+            None => {
+                listed.insert(table.as_str());
+                let sql = catalog.get_table_schema(table).ok().and_then(|schema| {
+                    let constraints = catalog.load_table_constraints(table).unwrap_or_default();
+                    let identity = catalog.list_identity_columns(table).unwrap_or_default();
+                    sql_text::table_ddl_with_identity(table, &schema, &constraints, &identity).ok()
+                });
+                rows.push(schema_object_row("table", table, table, OidClass::Table, sql));
+            }
+        }
+    }
+    let mut not_carried = Vec::new();
+    let (indexes, views) = crate::embedded_db_dump::user_index_and_view_dumps(storage, &listed, &mut not_carried)?;
+    for index in &indexes {
+        let sql = sql_text::index_dump_ddl(index);
+        rows.push(schema_object_row(
+            "index",
+            &index.name,
+            &index.table,
+            OidClass::Index,
+            Some(sql),
+        ));
+    }
+    for view in &views {
+        let sql = sql_text::view_ddl(view);
+        rows.push(schema_object_row(
+            "view",
+            &view.name,
+            &view.name,
+            OidClass::View,
+            Some(sql),
+        ));
+    }
+    if let Some(registry) = ctx.triggers() {
+        for trigger in registry.list_all_triggers()? {
+            rows.push(schema_object_row(
+                "trigger",
+                &trigger.name,
+                &trigger.table_name,
+                OidClass::Routine,
+                None,
+            ));
+        }
+    }
+    Ok(rows)
 }

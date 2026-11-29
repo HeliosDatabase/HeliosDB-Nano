@@ -780,72 +780,6 @@ impl SystemViewRegistry {
             description: "Catalog of data types".to_string(),
         });
 
-        // sqlite_master - SQLite-shaped catalog for sqlite3-driven Python apps.
-        // Only the columns sqlite3 callers actually inspect.
-        self.register_view(SystemViewSchema {
-            name: "sqlite_master".to_string(),
-            schema: Schema {
-                columns: vec![
-                    Column {
-                        name: "type".to_string(),
-                        data_type: DataType::Text,
-                        nullable: false,
-                        primary_key: false,
-                        source_table: None,
-                        source_table_name: None,
-                        default_expr: None,
-                        unique: false,
-                        storage_mode: ColumnStorageMode::Default,
-                    },
-                    Column {
-                        name: "name".to_string(),
-                        data_type: DataType::Text,
-                        nullable: false,
-                        primary_key: false,
-                        source_table: None,
-                        source_table_name: None,
-                        default_expr: None,
-                        unique: false,
-                        storage_mode: ColumnStorageMode::Default,
-                    },
-                    Column {
-                        name: "tbl_name".to_string(),
-                        data_type: DataType::Text,
-                        nullable: false,
-                        primary_key: false,
-                        source_table: None,
-                        source_table_name: None,
-                        default_expr: None,
-                        unique: false,
-                        storage_mode: ColumnStorageMode::Default,
-                    },
-                    Column {
-                        name: "rootpage".to_string(),
-                        data_type: DataType::Int4,
-                        nullable: false,
-                        primary_key: false,
-                        source_table: None,
-                        source_table_name: None,
-                        default_expr: None,
-                        unique: false,
-                        storage_mode: ColumnStorageMode::Default,
-                    },
-                    Column {
-                        name: "sql".to_string(),
-                        data_type: DataType::Text,
-                        nullable: true,
-                        primary_key: false,
-                        source_table: None,
-                        source_table_name: None,
-                        default_expr: None,
-                        unique: false,
-                        storage_mode: ColumnStorageMode::Default,
-                    },
-                ],
-            },
-            description: "SQLite-compatible catalog (drop-in for sqlite3 apps)".to_string(),
-        });
-
         // pg_namespace - Schemas
         self.register_view(SystemViewSchema {
             name: "pg_namespace".to_string(),
@@ -4278,7 +4212,6 @@ impl SystemViewRegistry {
             // from the catalog. A driver's `LEFT OUTER JOIN pg_range` / enum
             // introspection needs the RELATION to exist, not rows in it.
             "pg_range" | "pg_enum" => Ok(vec![]),
-            "sqlite_master" => Self::execute_sqlite_master(ctx),
             "pg_index" => Self::execute_pg_index(ctx),
             "pg_constraint" => Self::execute_pg_constraint(ctx),
             "information_schema.columns" => Self::execute_information_schema_columns(ctx, None),
@@ -4706,43 +4639,6 @@ impl SystemViewRegistry {
             ]));
         }
 
-        Ok(results)
-    }
-
-    /// Execute sqlite_master view — SQLite-shaped catalog rows for each
-    /// user table / materialised view. The `sql` column is best-effort:
-    /// most sqlite3 callers only filter on `type` and `name`.
-    fn execute_sqlite_master(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
-        let storage = ctx.storage();
-        let catalog = storage.catalog();
-        let tables = catalog.list_tables()?;
-        let mut results = Vec::new();
-        for table_name in tables {
-            // sqlite3 applications expect their own tables: no engine table, no
-            // bookkeeping. The table that stores a materialized view's rows is
-            // listed as that view, under the view's name. A user table called
-            // `mv_<x>` is a table.
-            let internal = is_internal_relation(&table_name);
-            let (kind, name, sql_decl) = match internal {
-                Some(InternalKind::MaterializedViewData) => {
-                    let view = materialized_view_of(&table_name).unwrap_or(&table_name).to_string();
-                    let sql_decl = format!("CREATE MATERIALIZED VIEW {view} AS ...");
-                    ("view", view, sql_decl)
-                }
-                Some(kind) if kind.is_engine_table() || kind.is_hidden_storage() => continue,
-                _ => {
-                    let sql_decl = format!("CREATE TABLE {table_name} (...)");
-                    ("table", table_name, sql_decl)
-                }
-            };
-            results.push(Tuple::new(vec![
-                Value::String(kind.to_string()),
-                Value::String(name.clone()),
-                Value::String(name),
-                Value::Int4(0),
-                Value::String(sql_decl),
-            ]));
-        }
         Ok(results)
     }
 

@@ -120,7 +120,7 @@ pub(crate) fn register(registry: &mut SystemViewRegistry) {
 
 /// The rows of `hdb_dictionary`, ordered by name.
 pub(crate) fn dictionary_rows(registry: &SystemViewRegistry) -> Vec<Tuple> {
-    let mut rows: Vec<(String, &'static str, Option<String>, String)> = registry
+    let mut rows: Vec<(String, &'static str, Option<String>, DictFamily, String)> = registry
         .described_views()
         .into_iter()
         .map(|(name, description)| {
@@ -129,26 +129,54 @@ pub(crate) fn dictionary_rows(registry: &SystemViewRegistry) -> Vec<Tuple> {
             } else {
                 description.to_string()
             };
-            (name.to_string(), "view", None, description)
+            let family = family_of(name);
+            (name.to_string(), "view", None, family, description)
         })
         .collect();
+    // One row per alias name. A name with one entry per wire names the
+    // canonical view of the embedded and PostgreSQL route, and the
+    // description says what the MySQL wire reads.
+    let mut listed = std::collections::HashSet::new();
     for alias in super::alias::ALIASES {
+        if !listed.insert(alias.alias) {
+            continue;
+        }
+        let entries = super::alias::alias_entries(alias.alias);
+        let main =
+            super::alias::alias_for_dialect(alias.alias, super::alias::CatalogDialect::PostgreSql).unwrap_or(alias);
+        let mut description = format!("Alias of {}", main.canonical);
+        if let Some(mysql) = entries
+            .iter()
+            .find(|entry| entry.wire == super::alias::AliasWire::MySql)
+        {
+            if main.wire == super::alias::AliasWire::MySql {
+                description = format!("Alias of {} on the MySQL wire only", mysql.canonical);
+            } else {
+                description = format!(
+                    "{description}; on the MySQL wire, of {} in the MySQL shape",
+                    mysql.canonical
+                );
+            }
+        }
+        if main.family == DictFamily::Legacy {
+            description.push_str(" (name of an earlier release, deprecated)");
+        }
         rows.push((
             alias.alias.to_string(),
             "alias",
-            Some(alias.canonical.to_string()),
-            format!("Alias of {}", alias.canonical),
+            Some(main.canonical.to_string()),
+            main.family,
+            description,
         ));
     }
     rows.sort_by_key(|row| row.0.clone());
     rows.into_iter()
-        .map(|(name, kind, canonical, description)| {
-            let family = family_of(&name).as_str();
+        .map(|(name, kind, canonical, family, description)| {
             Tuple::new(vec![
                 Value::String(name),
                 Value::String(kind.to_string()),
                 canonical.map_or(Value::Null, Value::String),
-                Value::String(family.to_string()),
+                Value::String(family.as_str().to_string()),
                 Value::String(description),
             ])
         })
@@ -212,8 +240,25 @@ mod tests {
         assert_eq!(names, sorted, "ordered by name, no name twice");
         assert_eq!(
             rows.len(),
-            registry.list_views().len() + super::super::alias::ALIASES.len()
+            registry.list_views().len()
+                + super::super::alias::ALIASES
+                    .iter()
+                    .map(|alias| alias.alias)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
         );
+        for alias in super::super::alias::ALIASES {
+            let row = rows
+                .iter()
+                .find(|row| text(&row.values[0]) == alias.alias)
+                .expect("every alias is listed");
+            assert_eq!(text(&row.values[1]), "alias");
+            assert!(
+                !matches!(row.values[2], Value::Null),
+                "{} names its canonical view",
+                alias.alias
+            );
+        }
         for view in registry.list_views() {
             assert!(names.iter().any(|name| name == view), "{view} is missing");
         }

@@ -4422,6 +4422,29 @@ impl<'a> Planner<'a> {
                 // — WHERE / JOIN / projection / aliases all "just
                 // work" because the same operators handle them as for
                 // user tables.
+                // A dictionary name resolves whatever its case, quoting or
+                // qualifier (`"information_schema"."TABLES"`,
+                // `heliosdb.pg_catalog.pg_class`, `main.sqlite_master`,
+                // `db.information_schema.tables`), unless a user table has the
+                // exact key the name resolved to. A `pg_catalog`-qualified name
+                // that is no dictionary name names nothing: `pg_catalog.users`
+                // never reaches the user table `users`.
+                let table_name = match super::dict::alias::dictionary_key(&name.0) {
+                    Some(key)
+                        if key != table_name
+                            && !self
+                                .catalog
+                                .is_some_and(|catalog| catalog.table_exists(&table_name).unwrap_or(false)) =>
+                    {
+                        key
+                    }
+                    Some(_) => table_name,
+                    None if super::dict::alias::qualified_by_pg_catalog(&name.0) => {
+                        format!("pg_catalog.{table_name}")
+                    }
+                    None => table_name,
+                };
+
                 use crate::sql::phase3::SystemViewRegistry;
                 let registry = SystemViewRegistry::shared();
 
