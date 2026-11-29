@@ -269,15 +269,18 @@ pub fn is_admin_session(session: &SessionInfo) -> bool {
 /// fails under `[audit] on_error = "refuse"` the action is refused.
 pub fn refusal_message(session: &SessionInfo, action: &str) -> Option<String> {
     let refused = refusal(session);
-    let ctx = crate::audit::sink::Context {
-        role: session.role.clone(),
-        ..Default::default()
-    };
-    let what = format!("{action} (listener {})", session.listener.as_str());
-    if let Err(e) = crate::audit::sink::record_admin(&ctx, &what, refused.is_some()) {
-        return Some(format!(
-            "permission denied to run {action}: the audit log could not record it ({e})"
-        ));
+    // Nothing is built for the record while no log is installed.
+    if crate::audit::sink::active().is_some() {
+        let ctx = crate::audit::sink::Context {
+            role: session.role.clone(),
+            ..Default::default()
+        };
+        let what = format!("{action} (listener {})", session.listener.as_str());
+        if let Err(e) = crate::audit::sink::record_admin(&ctx, &what, refused.is_some()) {
+            return Some(format!(
+                "permission denied to run {action}: the audit log could not record it ({e})"
+            ));
+        }
     }
     refused.map(|why| {
         format!(

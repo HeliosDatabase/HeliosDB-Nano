@@ -2809,19 +2809,22 @@ where
     /// log is installed (`crate::audit::sink`). The statement itself is run
     /// by [`Self::handle_single_query_unaudited`].
     pub(super) async fn handle_single_query(&mut self, query: &str) -> Result<()> {
+        // No log, or one that does not record this statement's class: one
+        // atomic load, then the statement.
         let statement = pg_skip_leading_comments(query);
-        let class = crate::audit::sink::active().and_then(|_| crate::audit::sink::classify(statement));
-        if class.is_none() {
-            return self.handle_single_query_unaudited(query).await;
-        }
+        let class = crate::audit::sink::recorded_class(statement);
         // A synchronous class (ddl, role) does not run when its record could
         // not be written (`[audit] on_error = "refuse"`).
         if let Err(e) = crate::audit::sink::preflight(class) {
             return Err(Error::query_execution(e.to_string()));
         }
-        let reported_before = self.begin_audited_statement();
+        let reported_before = class.map(|_| self.begin_audited_statement());
+        // ONE await of the statement for both cases: a second call site would
+        // put a second copy of its (large) future into this one.
         let result = self.handle_single_query_unaudited(query).await;
-        self.finish_audited_statement(statement, &result, reported_before);
+        if let Some(reported_before) = reported_before {
+            self.finish_audited_statement(statement, &result, reported_before);
+        }
         result
     }
 
@@ -2830,34 +2833,25 @@ where
     /// `SET ROLE` and the other statements `Execute` hands to the
     /// simple-query path are recorded there, once.
     async fn handle_execute_audited(&mut self, portal_name: String, max_rows: i32) -> Result<()> {
-        let statement = if crate::audit::sink::active().is_some() {
-            self.prepared_statements
-                .get_portal(&portal_name)
-                .ok()
-                .flatten()
-                .and_then(|portal| {
-                    self.prepared_statements
-                        .get_statement(&portal.statement_name)
-                        .ok()
-                        .flatten()
-                })
-                .map(|prepared| pg_skip_leading_comments(&prepared.query).to_string())
-        } else {
-            None
-        };
-        let class = statement
-            .as_deref()
-            .and_then(crate::audit::sink::classify)
-            .filter(|class| *class != crate::audit::chain::EventClass::Connection);
-        let Some(statement) = statement.filter(|_| class.is_some()) else {
-            return self.handle_execute_extended(portal_name, max_rows).await;
-        };
-        if let Err(e) = crate::audit::sink::preflight(class) {
+        // The statement text is fetched only while a log is installed, and
+        // kept only when the log records its class.
+        let audited = crate::audit::sink::active()
+            .and_then(|_| self.prepared_statements.portal_query(&portal_name))
+            .and_then(|query| {
+                let statement = pg_skip_leading_comments(&query);
+                crate::audit::sink::recorded_class(statement)
+                    .filter(|class| *class != crate::audit::chain::EventClass::Connection)
+                    .map(|class| (statement.to_string(), class))
+            });
+        if let Err(e) = crate::audit::sink::preflight(audited.as_ref().map(|(_, class)| *class)) {
             return Err(Error::query_execution(e.to_string()));
         }
-        let reported_before = self.begin_audited_statement();
+        let reported_before = audited.as_ref().map(|_| self.begin_audited_statement());
+        // ONE await for both cases (see `handle_single_query`).
         let result = self.handle_execute_extended(portal_name, max_rows).await;
-        self.finish_audited_statement(&statement, &result, reported_before);
+        if let (Some((statement, _)), Some(reported_before)) = (audited, reported_before) {
+            self.finish_audited_statement(&statement, &result, reported_before);
+        }
         result
     }
 
