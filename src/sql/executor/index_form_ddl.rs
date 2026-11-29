@@ -3,7 +3,7 @@
 //! and an expression index (`… (lower(email))`), UNIQUE or not.
 //!
 //! One statement, one write group: the tree is registered hidden, filled from
-//! the committed rows, and revealed when its definition is written. A UNIQUE
+//! the committed rows read after it, and revealed when its definition is written. A UNIQUE
 //! index whose rows already repeat a key is not created (23505).
 
 use std::sync::Arc;
@@ -67,20 +67,6 @@ pub(super) fn try_create(
         None
     };
 
-    // The rows the index is built from. An expression that cannot be evaluated
-    // for one of them fails the statement before anything is registered.
-    let tuples = storage.scan_table_with_schema(table_name, &schema)?;
-    if let Some(form) = &form {
-        for tuple in &tuples {
-            form.strict_key_for_tuple(&schema, tuple).map_err(|e| {
-                Error::query_execution(format!(
-                    "could not create index \"{}\": evaluating its key for an existing row failed: {}",
-                    name, e
-                ))
-            })?;
-        }
-    }
-
     // Spec R5.3: the definition and its WAL entry are ONE group; the index is
     // hidden until it is written, and goes again if it is not.
     let mut ddl = crate::storage::DdlBatch::new(storage);
@@ -99,6 +85,25 @@ pub(super) fn try_create(
     };
     registered.map_err(|e| Error::query_execution(format!("Failed to create index: {}", e)))?;
     super::ddl::drop_index_unless_written(art, name, &mut ddl);
+
+    // The rows the index is built from, read once the index is registered (as
+    // `ddl::create_art_secondary_index` does): a row committed from here on is
+    // maintained by its writer, so none falls between the scan and the
+    // registration. An expression that cannot be evaluated for one of them
+    // fails the statement, and the index goes again.
+    // (An early return drops the batch unwritten; its abort hook drops the index.)
+    let tuples = storage.scan_table_with_schema(table_name, &schema)?;
+    if let Some(form) = &form {
+        for tuple in &tuples {
+            form.strict_key_for_tuple(&schema, tuple).map_err(|e| {
+                let _ = art.drop_index(name);
+                Error::query_execution(format!(
+                    "could not create index \"{}\": evaluating its key for an existing row failed: {}",
+                    name, e
+                ))
+            })?;
+        }
+    }
 
     let backfilled = if shape.unique {
         art.backfill_unique_index(name, &schema, &tuples).map_err(|e| {
