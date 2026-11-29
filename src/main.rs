@@ -1306,7 +1306,9 @@ enum ConfigCommand {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Administrative commands (`branch`, `ha`, `maintenance`, `mv`, `session`): run `<group> --help`.
+    // Administrative commands (`branch`, `ha`, `maintenance`, `mv`, `session`, `user`,
+    // `database`): any word that is not a subcommand above or below lands here, and
+    // `cli::admin` parses it with the parser it builds from `admin::commands`.
     #[command(external_subcommand)]
     Admin(Vec<String>),
     /// Install/follow a closed physical receiver; never exposes SQL or serving readiness.

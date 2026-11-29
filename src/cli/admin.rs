@@ -14,6 +14,28 @@ pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NO_SERVER: i32 = 3;
 
+/// The program's own top-level subcommands (`src/main.rs`, `Commands`). An
+/// administrative group must not take one of these names: clap matches the
+/// built-in subcommand first, and the group would never be reached.
+pub const BUILT_IN_SUBCOMMANDS: &[&str] = &[
+    "resync",
+    "recover",
+    "recover-wal",
+    "promote",
+    "standby",
+    "archive",
+    "start",
+    "stop",
+    "config",
+    "status",
+    "init",
+    "repl",
+    "dump",
+    "restore",
+    "code-graph",
+    "help",
+];
+
 /// Whether `word` names an administrative group.
 pub fn is_group(word: &str) -> bool {
     commands::groups().contains(&word)
@@ -212,6 +234,7 @@ pub fn run(_args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::admin::client::AdminRows;
@@ -227,6 +250,13 @@ mod tests {
             build_command()
                 .try_get_matches_from(argv)
                 .unwrap_or_else(|e| panic!("{}: {e}", c.cli_path()));
+        }
+    }
+
+    #[test]
+    fn no_group_shadows_a_built_in_subcommand() {
+        for group in commands::groups() {
+            assert!(!BUILT_IN_SUBCOMMANDS.contains(&group), "group {group} is a built-in subcommand");
         }
     }
 
