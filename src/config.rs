@@ -107,8 +107,8 @@ pub struct Config {
     /// Performance configuration
     #[serde(default)]
     pub performance: PerformanceConfig,
-    /// Audit configuration
-    #[serde(default)]
+    /// Audit configuration (off unless `[audit] enabled = true`)
+    #[serde(default = "crate::audit::AuditConfig::disabled")]
     pub audit: crate::audit::AuditConfig,
     /// Optimizer configuration (v2.1)
     #[serde(default)]
@@ -162,7 +162,7 @@ impl Default for Config {
             server: ServerConfig::default(),
             replication: ReplicationConfig::default(),
             performance: PerformanceConfig::default(),
-            audit: crate::audit::AuditConfig::default(),
+            audit: crate::audit::AuditConfig::disabled(),
             optimizer: OptimizerConfig::default(),
             authentication: AuthenticationConfig::default(),
             compression: CompressionConfig::default(),
@@ -316,7 +316,7 @@ impl Config {
                 wal_enabled: false, // No WAL needed for in-memory mode
                 ..Default::default()
             },
-            audit: crate::audit::AuditConfig::default(),
+            audit: crate::audit::AuditConfig::disabled(),
             ..Default::default()
         }
     }

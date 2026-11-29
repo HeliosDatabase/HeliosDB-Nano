@@ -263,8 +263,21 @@ pub fn is_admin_session(session: &SessionInfo) -> bool {
 
 /// The refusal of `action` for `session` (what [`require_admin`] answers);
 /// `None` when it is an admin session.
+///
+/// Every decision is a record of the audit log's `admin` class
+/// (`crate::audit::sink`), written before the statement runs; when that write
+/// fails under `[audit] on_error = "refuse"` the action is refused.
 pub fn refusal_message(session: &SessionInfo, action: &str) -> Option<String> {
-    refusal(session).map(|why| {
+    let refused = refusal(session);
+    let ctx = crate::audit::sink::Context {
+        role: session.role.clone(),
+        ..Default::default()
+    };
+    let what = format!("{action} (listener {})", session.listener.as_str());
+    if let Err(e) = crate::audit::sink::record_admin(&ctx, &what, refused.is_some()) {
+        return Some(format!("permission denied to run {action}: the audit log could not record it ({e})"));
+    }
+    refused.map(|why| {
         format!(
             "permission denied to run {action}: {why}. {action} {ADMIN_REQUIRED_MARKER}: connect through the \
              server's admin socket as the operating-system user that runs the server (role \

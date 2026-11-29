@@ -6,8 +6,41 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuditConfig {
-    /// Enable audit logging
+    /// Enable audit logging. In a configuration file it is off unless the
+    /// `[audit]` section says `enabled = true`; a server with it on appends
+    /// the hash-chained file log ([`super::chain`], [`super::sink`]).
+    #[serde(default)]
     pub enabled: bool,
+
+    /// Directory of the file log's segments (default `<data dir>/audit`).
+    pub log_path: Option<std::path::PathBuf>,
+
+    /// Event classes the file log records (empty = all). Default:
+    /// connection, ddl, role, admin.
+    pub events: Vec<super::chain::EventClass>,
+
+    /// Record only statements of these roles (empty = every role).
+    pub roles: Vec<String>,
+
+    /// Record only statements that name one of these tables (empty = every
+    /// statement). Connection records are never filtered by table.
+    pub tables: Vec<String>,
+
+    /// What a failed write of the file log does: `refuse` fails the audited
+    /// statement, `continue` counts the failure and lets it proceed.
+    pub on_error: super::chain::OnError,
+
+    /// Replace string and numeric literals in recorded statements with `?`.
+    pub redact_literals: bool,
+
+    /// Rotate a segment at this many bytes.
+    pub max_segment_bytes: u64,
+
+    /// Rotate a segment older than this many seconds (0 = never by age).
+    pub max_segment_age_secs: u64,
+
+    /// Keep at most this many segments (0 = keep all).
+    pub max_segments: usize,
 
     /// Log DDL operations (CREATE, DROP, ALTER)
     pub log_ddl: bool,
@@ -40,10 +73,24 @@ pub struct AuditConfig {
     pub capture_metadata: MetadataCapture,
 }
 
+fn default_file_events() -> Vec<super::chain::EventClass> {
+    use super::chain::EventClass;
+    vec![EventClass::Connection, EventClass::Ddl, EventClass::Role, EventClass::Admin]
+}
+
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            log_path: None,
+            events: default_file_events(),
+            roles: Vec::new(),
+            tables: Vec::new(),
+            on_error: super::chain::OnError::Refuse,
+            redact_literals: false,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segment_age_secs: 0,
+            max_segments: 0,
             log_ddl: true,
             log_dml: true,
             log_select: false, // Too verbose by default
@@ -55,6 +102,40 @@ impl Default for AuditConfig {
             max_query_length: 10000, // 10KB
             capture_metadata: MetadataCapture::default(),
         }
+    }
+}
+
+impl AuditConfig {
+    fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// The `[audit]` section of a configuration that does not set it: off.
+    /// (`Default` keeps `enabled = true` for the in-database `AuditLogger`,
+    /// whose callers construct it explicitly.)
+    pub fn disabled() -> Self {
+        Self::default().with_enabled(false)
+    }
+
+    /// The chain writer settings for a server whose data directory is
+    /// `data_dir`; `None` when there is neither a `log_path` nor a data
+    /// directory to put the log in.
+    pub fn chain_config(&self, data_dir: Option<&std::path::Path>) -> Option<super::chain::ChainConfig> {
+        let dir = match (&self.log_path, data_dir) {
+            (Some(p), _) => p.clone(),
+            (None, Some(d)) => d.join("audit"),
+            (None, None) => return None,
+        };
+        let mut cfg = super::chain::ChainConfig::new(dir);
+        cfg.max_segment_bytes = self.max_segment_bytes.max(1);
+        cfg.max_segment_age =
+            (self.max_segment_age_secs > 0).then(|| std::time::Duration::from_secs(self.max_segment_age_secs));
+        cfg.max_segments = self.max_segments;
+        cfg.on_error = self.on_error;
+        cfg.redact_literals = self.redact_literals;
+        cfg.events = self.events.clone();
+        Some(cfg)
     }
 }
 
@@ -73,6 +154,7 @@ impl AuditConfig {
             enable_checksums: false,
             max_query_length: 5000,
             capture_metadata: MetadataCapture::minimal(),
+            ..Self::default()
         }
     }
 
@@ -90,6 +172,7 @@ impl AuditConfig {
             enable_checksums: true,
             max_query_length: 50000,
             capture_metadata: MetadataCapture::verbose(),
+            ..Self::default()
         }
     }
 
@@ -107,6 +190,7 @@ impl AuditConfig {
             enable_checksums: true, // Tamper detection is critical
             max_query_length: 10000,
             capture_metadata: MetadataCapture::compliance(),
+            ..Self::default()
         }
     }
 
