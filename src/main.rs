@@ -3096,8 +3096,10 @@ async fn start_server(
     #[cfg(feature = "ha-tier1")]
     let node_config = db_config.clone();
 
-    // The audit log's settings (taken before the configuration is moved).
+    // The audit log's and the monitoring key's settings (taken before the
+    // configuration is moved).
     let audit_config = db_config.audit.clone();
+    let observability_config = db_config.observability.clone();
 
     // Open database (in-memory mode avoids disk I/O for all operations)
     let db = if let Some(db) = standby_db {
@@ -3126,6 +3128,12 @@ async fn start_server(
             Ok(false) => {}
             Err(error) => return Err(Error::config(format!("start refused: [audit] log: {error}"))),
         }
+        // `GET /metrics` (`heliosdb_nano::api::metrics`): 403 to everyone
+        // unless a monitoring key is configured or loopback is allowed.
+        let metrics_token = observability_config
+            .resolve_metrics_token()
+            .map_err(|error| Error::config(format!("start refused: [observability] metrics_token_file: {error}")))?;
+        heliosdb_nano::api::metrics::configure(metrics_token, observability_config.metrics_allow_loopback);
     }
     // Spec P5.1 §11.A: a fenced primary's directory opened fenced (its write
     // gate); every surface of the process says so before any listener
