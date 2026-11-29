@@ -1006,6 +1006,7 @@ mod tests {
             in_declaring_transaction: true,
             identity: CursorIdentity {
                 user: "u".to_string(),
+                effective_role: None,
                 tenant: None,
             },
             created_micros: 0,
@@ -1201,6 +1202,7 @@ mod tests {
         let schema = Arc::new(Schema { columns: vec![] });
         let who = CursorIdentity {
             user: "u".to_string(),
+            effective_role: None,
             tenant: None,
         };
         let open = |name: &str, holdable: bool, in_txn: bool| {
@@ -1240,6 +1242,7 @@ mod tests {
         assert_eq!(cursors.len(), 2);
         let other = CursorIdentity {
             user: "someone else".to_string(),
+            effective_role: None,
             tenant: None,
         };
         let err = cursors.fetch("held", Direction::Next, &other).unwrap_err();

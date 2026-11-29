@@ -27,6 +27,8 @@ pub(crate) mod normalize;
 pub mod numeric_special; // PG NaN/±Infinity semantics for String-backed Value::Numeric
 pub mod params;
 pub mod parser;
+pub mod partition; // Declarative partitioning: key, bounds, routing, hash, pruning
+pub mod partition_plan; // Scans of partitioned tables and partition pruning
 pub mod planner;
 pub mod procedural;
 pub mod query_cache;

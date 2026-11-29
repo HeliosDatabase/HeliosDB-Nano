@@ -1114,16 +1114,18 @@ async fn partition_of_and_attach_detach_over_the_wire() {
     let rows = data_rows(&drain(&mut client).await);
     assert_eq!(rows.len(), 1, "child SELECT must return the inserted row");
 
-    // ATTACH / DETACH PARTITION accepted as no-ops with "ALTER TABLE" tags.
+    // DETACH then ATTACH PARTITION, each with an "ALTER TABLE" tag. (The
+    // order was ATTACH then DETACH while both were no-ops; attaching a table
+    // that is a partition already is an error now.)
     let (mut handler, mut client) = test_handler(Arc::clone(&db));
-    handler
-        .handle_single_query("ALTER TABLE w_parent ATTACH PARTITION w_child FOR VALUES FROM (0) TO (100)")
-        .await
-        .expect("attach");
     handler
         .handle_single_query("ALTER TABLE w_parent DETACH PARTITION w_child")
         .await
         .expect("detach");
+    handler
+        .handle_single_query("ALTER TABLE w_parent ATTACH PARTITION w_child FOR VALUES FROM (0) TO (100)")
+        .await
+        .expect("attach");
     let tags = command_tags(&drain(&mut client).await);
     assert_eq!(
         tags.iter().filter(|t| *t == "ALTER TABLE").count(),
@@ -1336,10 +1338,9 @@ async fn set_constraints_defers_fk_over_wire() {
     for stmt in [
         "CREATE SCHEMA fkpart9w",
         "SET search_path TO fkpart9w",
-        "CREATE TABLE pk (a int PRIMARY KEY) PARTITION BY LIST (a)",
-        "CREATE TABLE pk1 PARTITION OF pk FOR VALUES IN (1, 2) PARTITION BY LIST (a)",
-        "CREATE TABLE pk11 PARTITION OF pk1 FOR VALUES IN (1)",
-        "CREATE TABLE pk3 PARTITION OF pk FOR VALUES IN (3)",
+        // An ordinary parent: since 5.0 a foreign key referencing a
+        // partitioned table is refused (0A000); the subject is SET CONSTRAINTS.
+        "CREATE TABLE pk (a int PRIMARY KEY)",
         "CREATE TABLE fk (a int REFERENCES pk DEFERRABLE INITIALLY IMMEDIATE)",
     ] {
         handler.handle_single_query(stmt).await.expect("setup stmt");
@@ -1361,7 +1362,7 @@ async fn set_constraints_defers_fk_over_wire() {
         "BEGIN",
         "SET CONSTRAINTS ALL DEFERRED",
         "INSERT INTO fk VALUES (1)", // child first — accepted only because deferral armed
-        "INSERT INTO pk VALUES (1)", // parent gains a=1 (lands in the partition)
+        "INSERT INTO pk VALUES (1)", // parent gains a=1
         "COMMIT",                    // deferred check finds fkpart9w.pk(a)=1
     ] {
         handler
@@ -14373,20 +14374,17 @@ fn notices(bytes: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// v07.3: every partitioning DDL shape delivers one WARNING notice, before
-/// its CommandComplete, on the simple and the extended protocol; a plain
-/// CREATE TABLE delivers none.
+/// Partitioning DDL does what it says now, so it warns of nothing (it used to
+/// deliver a "schema only" WARNING with every statement). The one notice left:
+/// `DETACH PARTITION … CONCURRENTLY` says it ran as a plain DETACH, before its
+/// CommandComplete.
 #[tokio::test]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-async fn partition_ddl_delivers_one_warning_notice() {
+async fn partition_ddl_delivers_no_warning_and_detach_concurrently_a_notice() {
     let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
     let (mut handler, mut client) = test_handler(db);
-    handler
-        .handle_single_query("CREATE TABLE pn_plain (a INT)")
-        .await
-        .unwrap();
-    assert!(notices(&drain(&mut client).await).is_empty(), "plain CREATE: no notice");
     for sql in [
+        "CREATE TABLE pn_plain (a INT)",
         "CREATE TABLE pn_parent (a INT) PARTITION BY RANGE (a)",
         "CREATE TABLE pn_child PARTITION OF pn_parent FOR VALUES FROM (0) TO (10)",
         "ALTER TABLE pn_parent DETACH PARTITION pn_child",
@@ -14395,17 +14393,23 @@ async fn partition_ddl_delivers_one_warning_notice() {
     ] {
         handler.handle_single_query(sql).await.unwrap();
         let out = drain(&mut client).await;
-        let got = notices(&out);
-        assert_eq!(got.len(), 1, "{sql}: {got:?}");
-        assert_eq!(got[0].0, "WARNING");
-        assert!(got[0].1.contains("schema only"), "{sql}: {got:?}");
-        // Before CommandComplete.
-        let kinds: Vec<u8> = parse_messages(&out).into_iter().map(|(t, _)| t).collect();
-        let n = kinds.iter().position(|k| *k == b'N').unwrap();
-        let c = kinds.iter().position(|k| *k == b'C').unwrap();
-        assert!(n < c, "{sql}: notice after CommandComplete {kinds:?}");
+        assert!(notices(&out).is_empty(), "{sql}: {:?}", notices(&out));
+        assert!(error_fields(&out).is_empty(), "{sql}: {:?}", error_fields(&out));
     }
-    // Extended protocol.
+    handler
+        .handle_single_query("ALTER TABLE pn_parent DETACH PARTITION pn_child CONCURRENTLY")
+        .await
+        .unwrap();
+    let out = drain(&mut client).await;
+    let got = notices(&out);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, "NOTICE");
+    assert!(got[0].1.contains("plain DETACH PARTITION"), "{got:?}");
+    let kinds: Vec<u8> = parse_messages(&out).into_iter().map(|(t, _)| t).collect();
+    let n = kinds.iter().position(|k| *k == b'N').unwrap();
+    let c = kinds.iter().position(|k| *k == b'C').unwrap();
+    assert!(n < c, "notice after CommandComplete {kinds:?}");
+    // Extended protocol: no notice either.
     handler
         .handle_parse_extended(
             "pn".into(),
@@ -14419,8 +14423,7 @@ async fn partition_ddl_delivers_one_warning_notice() {
         .await
         .unwrap();
     handler.handle_execute_extended("pnp".into(), 0).await.unwrap();
-    let got = notices(&drain(&mut client).await);
-    assert_eq!(got.len(), 1, "extended: {got:?}");
+    assert!(notices(&drain(&mut client).await).is_empty());
 }
 
 /// The HeliosProxy contract: `SHOW ALL` is one text row per setting

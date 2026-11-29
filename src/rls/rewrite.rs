@@ -776,7 +776,8 @@ impl<'a> Rewriter<'a> {
                 // column outside the projection resolves. `Scan::schema()` and
                 // `FilteredScan::schema()` are the same function, so nothing
                 // above the leaf sees a different arity or column set.
-                if let Some(rls_predicate) = self.rls_read_predicate(&table_name)? {
+                let policy_table = crate::sql::partition_plan::policy_table_of_scan(&table_name, alias.as_deref());
+                if let Some(rls_predicate) = self.rls_read_predicate(policy_table)? {
                     return Ok(sql::LogicalPlan::FilteredScan {
                         table_name,
                         alias,
@@ -879,7 +880,8 @@ impl<'a> Rewriter<'a> {
                 // Same rule, same parse (see `rls_read_predicate`): the policy
                 // becomes part of this scan's own predicate. AND-merged with
                 // any predicate already pushed here by the optimizer.
-                if let Some(rls_predicate) = self.rls_read_predicate(&table_name)? {
+                let policy_table = crate::sql::partition_plan::policy_table_of_scan(&table_name, alias.as_deref());
+                if let Some(rls_predicate) = self.rls_read_predicate(policy_table)? {
                     // Combine existing predicate with RLS predicate using AND
                     let combined_predicate = if let Some(existing) = predicate {
                         Some(sql::LogicalExpr::BinaryExpr {

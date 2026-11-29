@@ -22,7 +22,7 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
 /// PostgreSQL catalog emulator
 pub struct PgCatalog {
     /// Reference to the database for real catalog queries
-    database: Option<Arc<EmbeddedDatabase>>,
+    pub(super) database: Option<Arc<EmbeddedDatabase>>,
 }
 
 impl PgCatalog {
@@ -321,7 +321,24 @@ impl PgCatalog {
             // query", so Describe comes from the shared plan and Bind parameters
             // stay typed.
             return Ok(None);
+        } else if matchable.contains("pg_get_partkeydef") {
+            // psql's `\d` on a partitioned table: `pg_get_partkeydef('<oid>'::
+            // pg_catalog.oid)`, a cast the planner does not read. Any other
+            // call goes to the planner, which evaluates the function.
+            if let Some(answer) = self.psql_partition_query(&query_lower)? {
+                return Ok(Some(answer));
+            }
+            return Ok(None);
+        } else if matchable.contains("pg_inherits") && !matchable.contains("regclass") {
+            // A query on pg_inherits without a regclass cast is answered by
+            // the system view, which lists every partition.
+            return Ok(None);
         } else if matchable.contains("pg_inherits") {
+            // psql's `\d`: the partitions of a partitioned table, and the
+            // table and bound of a partition.
+            if let Some(answer) = self.psql_partition_query(&query_lower)? {
+                return Ok(Some(answer));
+            }
             // KanttBan #22 slice 5 regression carve-out: pg_inherits
             // is registered in the SystemViewRegistry but psql's `\d`
             // sub-queries against it use `c.oid::pg_catalog.regclass`
@@ -1302,22 +1319,26 @@ impl PgCatalog {
                     .unwrap_or(false)
                     || !Self::manual_art_indexes_for(db, name).is_empty()
                     || !Self::vector_indexes_for(db, name).is_empty();
+                // 'p' for a partitioned table, and whether the table is a partition.
+                let storage = &db.storage;
+                let partitioned = crate::storage::partition_catalog::key_record(storage, name)?.is_some();
+                let is_partition = crate::storage::partition_catalog::parent_of(storage, name)?.is_some();
                 rows.push(Tuple::new(vec![
-                    Value::Int2(0),                   // relchecks
-                    Value::String("r".into()),        // relkind = ordinary table
-                    Value::Boolean(has_index),        // relhasindex
-                    Value::Boolean(false),            // relhasrules
-                    Value::Boolean(false),            // relhastriggers
-                    Value::Boolean(security.enabled), // relrowsecurity
-                    Value::Boolean(security.forced),  // relforcerowsecurity
-                    Value::Boolean(false),            // relhasoids
-                    Value::Boolean(false),            // relispartition
-                    Value::String(String::new()),     // (literal '' from psql query)
-                    Value::Int4(0),                   // reltablespace = pg_default
-                    Value::String(String::new()),     // CASE reloftype → ''
-                    Value::String("p".into()),        // relpersistence = permanent
-                    Value::String("d".into()),        // relreplident = default
-                    Value::String("heap".into()),     // am.amname
+                    Value::Int2(0),                                            // relchecks
+                    Value::String(if partitioned { "p" } else { "r" }.into()), // relkind
+                    Value::Boolean(has_index),                                 // relhasindex
+                    Value::Boolean(false),                                     // relhasrules
+                    Value::Boolean(false),                                     // relhastriggers
+                    Value::Boolean(security.enabled),                          // relrowsecurity
+                    Value::Boolean(security.forced),                           // relforcerowsecurity
+                    Value::Boolean(false),                                     // relhasoids
+                    Value::Boolean(is_partition),                              // relispartition
+                    Value::String(String::new()),                              // (literal '' from psql query)
+                    Value::Int4(0),                                            // reltablespace = pg_default
+                    Value::String(String::new()),                              // CASE reloftype → ''
+                    Value::String("p".into()),                                 // relpersistence = permanent
+                    Value::String("d".into()),                                 // relreplident = default
+                    Value::String("heap".into()),                              // am.amname
                 ]));
             }
             return Ok(Some((schema, rows)));

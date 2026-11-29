@@ -340,32 +340,48 @@ fn insert_data_rows(
         );
     }
 
+    // A partitioned table or a partition: the rows go through an INSERT
+    // statement, which stores each row in its partition and checks the bound
+    // of a partition written to directly.
+    if state.db.partition_involved(&table_name) {
+        if request.return_ids {
+            return Err(ApiError::bad_request(format!(
+                "row ids are not returned for '{}', which is a partitioned table or a partition: insert without \
+                 return_ids",
+                table_name
+            )));
+        }
+        let rows = request
+            .rows
+            .iter()
+            .map(|row| row_values(row, &schema))
+            .collect::<Result<Vec<_>, _>>()?;
+        let inserted = state
+            .db
+            .with_request_branch_scope(&branch_name, || {
+                state.db.partition_insert_values(&table_name, &schema, rows)
+            })
+            .map_err(|e| {
+                error!("Failed to insert data: {}", e);
+                ApiError::from(e)
+            })?;
+        info!("Inserted {} rows into table '{}'", inserted, table_name);
+        return Ok((
+            StatusCode::CREATED,
+            Json(InsertDataResponse {
+                inserted,
+                row_ids: None,
+                message: format!("Successfully inserted {} row(s)", inserted),
+            }),
+        ));
+    }
+
     let mut inserted_count = 0u64;
     let mut row_ids = Vec::new();
 
     // Insert each row
     for row in &request.rows {
-        // Build tuple from row data
-        let mut tuple_values = Vec::new();
-
-        for column in &schema.columns {
-            let value = if let Some(json_val) = row.get(&column.name) {
-                // Convert JSON value to our Value type
-                json_to_value(json_val, &column.data_type)
-                    .map_err(|e| ApiError::bad_request(format!("Invalid value for column '{}': {}", column.name, e)))?
-            } else if column.nullable {
-                Value::Null
-            } else {
-                return Err(ApiError::bad_request(format!(
-                    "Missing required column: {}",
-                    column.name
-                )));
-            };
-
-            tuple_values.push(value);
-        }
-
-        let tuple = Tuple::new(tuple_values);
+        let tuple = Tuple::new(row_values(row, &schema)?);
 
         // Insert the tuple — on `:name` (request-scoped binding, B1): this
         // storage call reads the session binding the scope installs. B1 second
@@ -405,6 +421,31 @@ fn insert_data_rows(
     info!("Inserted {} rows into table '{}'", inserted_count, table_name);
 
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// The values of one REST row, in the order of `schema`'s columns: a missing
+/// nullable column is NULL, a missing required one is refused.
+fn row_values(
+    row: &std::collections::HashMap<String, serde_json::Value>,
+    schema: &crate::Schema,
+) -> Result<Vec<Value>, ApiError> {
+    let mut values = Vec::with_capacity(schema.columns.len());
+    for column in &schema.columns {
+        let value = if let Some(json_val) = row.get(&column.name) {
+            // Convert JSON value to our Value type
+            json_to_value(json_val, &column.data_type)
+                .map_err(|e| ApiError::bad_request(format!("Invalid value for column '{}': {}", column.name, e)))?
+        } else if column.nullable {
+            Value::Null
+        } else {
+            return Err(ApiError::bad_request(format!(
+                "Missing required column: {}",
+                column.name
+            )));
+        };
+        values.push(value);
+    }
+    Ok(values)
 }
 
 /// Update data in a table

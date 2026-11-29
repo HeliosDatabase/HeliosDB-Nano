@@ -599,8 +599,12 @@ pub fn table_ddl_with_identity(
     }
 
     for check in &constraints.check_constraints {
-        // A generated column's own CHECK comes back with the column.
-        if crate::generated_columns::is_implicit_check(&check.expression, schema) {
+        // The implicit constraints of partitioning are written as PARTITION BY
+        // and ATTACH PARTITION, not as CHECKs; a generated column's own CHECK
+        // comes back with the column.
+        if crate::sql::partition::is_internal_constraint(&check.name)
+            || crate::generated_columns::is_implicit_check(&check.expression, schema)
+        {
             continue;
         }
         // BLOCK 1: the CHECK body is rendered by the DUMP renderer, which

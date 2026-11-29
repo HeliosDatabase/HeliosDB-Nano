@@ -621,16 +621,14 @@ impl SystemViewRegistry {
                     // hid this; now that pg_class flows through the
                     // planner, the column needs to actually exist.
                     sv_col("relrowsecurity", DataType::Boolean),
-                    // Round-3 PARTITION BY Stage-0: partition-bound text for a
-                    // partition child. The pgrust corpus reads
-                    // `SELECT relname, relpartbound FROM pg_class WHERE …`. At
-                    // Stage 0 the flatten keeps no typed bound, so every row
-                    // reports NULL (nullable text, exactly what PostgreSQL
-                    // returns for a non-partition relation); Stage 1 fills real
-                    // `pg_get_expr`-style bounds for partition children.
+                    // The bound of a partition, as `pg_get_expr(relpartbound, oid)`
+                    // prints it (`FOR VALUES …` / `DEFAULT`); NULL for every
+                    // other relation.
                     sv_col("relpartbound", DataType::Text),
                     // 5.0: `ALTER TABLE … FORCE ROW LEVEL SECURITY`.
                     sv_col("relforcerowsecurity", DataType::Boolean),
+                    // True for a partition of a partitioned table.
+                    sv_col("relispartition", DataType::Boolean),
                 ],
             },
             description: "Catalog of tables, indexes, sequences, and views".to_string(),
@@ -2735,7 +2733,22 @@ impl SystemViewRegistry {
                     sv_col("inhseqno", DataType::Int4),
                 ],
             },
-            description: "PG-compat inheritance catalogue (empty — Nano has no inheritance)".to_string(),
+            description: "PG-compat inheritance catalogue: one row per partition of a partitioned table".to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
+            name: "pg_partitioned_table".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("partrelid", DataType::Int4),
+                    sv_col("partstrat", DataType::Text),
+                    sv_col("partnatts", DataType::Int2),
+                    sv_col("partdefid", DataType::Int4),
+                    sv_col("partattrs", DataType::Text),
+                    sv_col("partexprs", DataType::Text),
+                ],
+            },
+            description: "PG-compat catalogue of partitioned tables: strategy and key columns".to_string(),
         });
 
         self.register_view(SystemViewSchema {
@@ -3774,6 +3787,18 @@ const PG_PUBLIC_NAMESPACE_OID: i32 = 2200;
 /// `*_catalog` columns can never drift apart.
 const HELIOS_CATALOG_NAME: &str = "heliosdb";
 
+/// The table `pg_class` lists under `oid`, if any.
+pub(crate) fn pg_table_name_for_oid(storage: &StorageEngine, oid: i64) -> Option<String> {
+    let target = i32::try_from(oid).ok()?;
+    let oids = DictOids::load(storage, OidScope::Tables).ok()?;
+    storage
+        .catalog()
+        .list_tables()
+        .ok()?
+        .into_iter()
+        .find(|table| oids.table(table) == Some(target))
+}
+
 /// Spec R5.3 (review F11): how many more builds `pg_indexes` makes looking for two
 /// consecutive ones that agree before it answers with the last.
 const PG_INDEXES_READ_ATTEMPTS: usize = 3;
@@ -4226,12 +4251,10 @@ impl SystemViewRegistry {
             "pg_sequences" => Self::execute_pg_sequences(ctx),
             "pg_attrdef" => Self::execute_pg_attrdef(ctx),
             "pg_matviews" => Self::execute_pg_matviews(ctx),
-            // Still empty: comments on objects are not stored, there is no
-            // inheritance, publication or extended statistics, and the policy
-            // views are not yet read from the tenant manager the context now
-            // carries.
+            "pg_inherits" => Self::execute_pg_inherits(ctx.storage()),
+            "pg_partitioned_table" => Self::execute_pg_partitioned_table(ctx.storage()),
             "pg_description" => comment_views::execute_pg_description(ctx.storage()),
-            "pg_inherits" | "pg_publication" | "pg_statistic_ext" => Ok(vec![]),
+            "pg_publication" | "pg_statistic_ext" => Ok(vec![]),
             // 5.0: policies are stored with the database (`crate::rls`).
             "pg_policies" => crate::rls::catalog::pg_policies_rows(ctx.storage()),
             "pg_policy" => {
@@ -4508,6 +4531,71 @@ impl SystemViewRegistry {
         Ok(results)
     }
 
+    /// `pg_inherits`: one row per partition, pointing at its partitioned table.
+    fn execute_pg_inherits(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+        let tables = storage.catalog().list_tables()?;
+        let oids = DictOids::load(storage, OidScope::Tables)?;
+        let mut rows = Vec::new();
+        for table in &tables {
+            let Some(child_oid) = oids.table(table) else {
+                continue;
+            };
+            let Some(parent) = crate::storage::partition_catalog::parent_of(storage, table)? else {
+                continue;
+            };
+            let Some(parent_oid) = oids.table(&parent) else {
+                continue;
+            };
+            rows.push(Tuple::new(vec![
+                Value::Int4(child_oid),
+                Value::Int4(parent_oid),
+                Value::Int4(1),
+            ]));
+        }
+        Ok(rows)
+    }
+
+    /// `pg_partitioned_table`: strategy and key of every partitioned table.
+    fn execute_pg_partitioned_table(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+        let tables = storage.catalog().list_tables()?;
+        let oids = DictOids::load(storage, OidScope::Tables)?;
+        let mut rows = Vec::new();
+        for table in &tables {
+            let Some(table_oid) = oids.table(table) else {
+                continue;
+            };
+            let Some(record) = crate::storage::partition_catalog::key_record(storage, table)? else {
+                continue;
+            };
+            let schema = storage.catalog().get_table_schema(table)?;
+            let attrs: Vec<String> = record
+                .key
+                .columns
+                .iter()
+                .filter_map(|c| schema.columns.iter().position(|s| s.name == *c))
+                .map(|i| (i + 1).to_string())
+                .collect();
+            let default_oid = crate::storage::partition_catalog::partitioned_table(storage, table)?
+                .and_then(|t| {
+                    t.partitions
+                        .iter()
+                        .find(|p| p.bound.is_default())
+                        .map(|p| p.name.clone())
+                })
+                .and_then(|name| oids.table(&name))
+                .unwrap_or(0);
+            rows.push(Tuple::new(vec![
+                Value::Int4(table_oid),
+                Value::String(record.key.strategy.pg_char().to_string()),
+                Value::Int2(i16::try_from(record.key.columns.len()).unwrap_or(i16::MAX)),
+                Value::Int4(default_oid),
+                Value::String(attrs.join(" ")),
+                Value::Null,
+            ]));
+        }
+        Ok(rows)
+    }
+
     /// Execute pg_class() system view
     ///
     /// Returns information about all tables, indexes, sequences, and views
@@ -4527,6 +4615,11 @@ impl SystemViewRegistry {
             // non-`public` table; `relname` is the BARE table (PostgreSQL keeps
             // the schema in `relnamespace`, not `relname`), so two coexisting
             // `a.t` / `b.t` both surface as `relname = 't'`.
+            let partitioned = crate::storage::partition_catalog::key_record(storage, table_name)?.is_some();
+            let bound = match crate::storage::partition_catalog::parent_of(storage, table_name)? {
+                Some(_) => crate::storage::partition_catalog::bound_text(storage, table_name)?,
+                None => None,
+            };
             let security = switches.get(table_name).copied().unwrap_or_default();
             //
             // The table that stores a materialized view's rows is that view's
@@ -4540,7 +4633,7 @@ impl SystemViewRegistry {
                     }
                     _ => {
                         let (schema, name) = crate::sql::Planner::split_schema_key(table_name);
-                        (schema, name, "r")
+                        (schema, name, if partitioned { "p" } else { "r" })
                     }
                 };
             let tuple = Tuple::new(vec![
@@ -4550,12 +4643,13 @@ impl SystemViewRegistry {
                 // to 2200; a `s.t` key maps to s's oid), via the shared map that
                 // also fills pg_namespace.oid so JOINs line up.
                 Value::Int4(crate::sql::Planner::schema_name_to_oid(&relschema)),
-                Value::Int4(oid + 1000),            // reltype
-                Value::String(relkind.to_string()), // relkind (r = table, m = materialized view)
-                Value::Int4(oid),                   // relfilenode
-                Value::Boolean(security.enabled),   // relrowsecurity
-                Value::Null,                        // relpartbound (Stage-0 flatten keeps no typed bound)
-                Value::Boolean(security.forced),    // relforcerowsecurity
+                Value::Int4(oid + 1000),                                 // reltype
+                Value::String(relkind.to_string()),                      // relkind (r = table, p = partitioned, m = mv)
+                Value::Int4(oid),                                        // relfilenode
+                Value::Boolean(security.enabled),                        // relrowsecurity
+                bound.clone().map(Value::String).unwrap_or(Value::Null), // relpartbound
+                Value::Boolean(security.forced),                         // relforcerowsecurity
+                Value::Boolean(bound.is_some()),                         // relispartition
             ]);
             results.push(tuple);
         }
@@ -4574,6 +4668,7 @@ impl SystemViewRegistry {
                 Value::Boolean(false),
                 Value::Null,           // relpartbound
                 Value::Boolean(false), // relforcerowsecurity
+                Value::Boolean(false), // relispartition
             ]));
         }
 
@@ -4600,6 +4695,7 @@ impl SystemViewRegistry {
                 Value::Boolean(false),
                 Value::Null,           // relpartbound
                 Value::Boolean(false), // relforcerowsecurity
+                Value::Boolean(false), // relispartition
             ]));
         }
 
@@ -4625,6 +4721,7 @@ impl SystemViewRegistry {
                 Value::Boolean(false),                // relrowsecurity
                 Value::Null,                          // relpartbound
                 Value::Boolean(false),                // relforcerowsecurity
+                Value::Boolean(false),                // relispartition
             ]));
         }
         for table_name in &tables {
@@ -4646,6 +4743,7 @@ impl SystemViewRegistry {
                     Value::Boolean(false),
                     Value::Null,           // relpartbound
                     Value::Boolean(false), // relforcerowsecurity
+                    Value::Boolean(false), // relispartition
                 ]));
             }
         }
@@ -4670,6 +4768,7 @@ impl SystemViewRegistry {
                 Value::Boolean(false),          // relrowsecurity
                 Value::Null,                    // relpartbound
                 Value::Boolean(false),          // relforcerowsecurity
+                Value::Boolean(false),          // relispartition
             ]));
         }
 
@@ -5078,7 +5177,9 @@ impl SystemViewRegistry {
                 }
                 for check in constraints.check_constraints {
                     // A generated column's own CHECK is part of the column.
-                    if crate::generated_columns::is_implicit_check_of(storage, &name, &check.expression) {
+                    if crate::sql::partition::is_internal_constraint(&check.name)
+                        || crate::generated_columns::is_implicit_check_of(storage, &name, &check.expression)
+                    {
                         continue;
                     }
                     if emitted.insert(check.name.clone()) {
@@ -5379,7 +5480,9 @@ impl SystemViewRegistry {
             };
             let (constraint_schema, _bare_table) = crate::sql::Planner::split_schema_key(&table_key);
             for check in &constraints.check_constraints {
-                if crate::generated_columns::is_implicit_check_of(storage, &table_key, &check.expression) {
+                if crate::sql::partition::is_internal_constraint(&check.name)
+                    || crate::generated_columns::is_implicit_check_of(storage, &table_key, &check.expression)
+                {
                     continue;
                 }
                 let check_clause = crate::sql::logical_plan::default_expr_json_to_sql(&check.expression)
@@ -5816,7 +5919,9 @@ impl SystemViewRegistry {
             }
 
             for check in constraints.check_constraints {
-                if crate::generated_columns::is_implicit_check(&check.expression, &schema) {
+                if crate::sql::partition::is_internal_constraint(&check.name)
+                    || crate::generated_columns::is_implicit_check(&check.expression, &schema)
+                {
                     continue;
                 }
                 push_pg_constraint_row(

@@ -60,6 +60,7 @@
 
 pub mod auth;
 pub mod catalog;
+mod catalog_partitions; // psql's \d questions about partitions
 pub mod certs;
 mod codec; // ONE wire plan behind RowDescription and DataRow (GH#23)
 pub(crate) mod copy;
@@ -77,6 +78,8 @@ pub mod server;
 // termination (FATAL 57P01) a fence or a promotion ends them with.
 #[cfg(test)]
 mod dict_core_wire_tests;
+#[cfg(test)]
+mod partition_wire_tests;
 pub mod sessions;
 pub mod ssl;
 pub mod timeouts;

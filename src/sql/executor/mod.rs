@@ -871,6 +871,9 @@ impl<'a> Executor<'a> {
         // place, which is what a nested storage-less evaluation wants.
         let _seq_ns = self.storage.map(crate::sql::sequences::EngineScope::enter);
         let build_start = Instant::now();
+        // Partitions the predicates on the partition key exclude are not scanned.
+        let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
+        let plan = pruned.as_deref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let build_elapsed = build_start.elapsed();
@@ -922,6 +925,8 @@ impl<'a> Executor<'a> {
         // open last. `None` (a storage-less executor) leaves any outer scope in
         // place, which is what a nested storage-less evaluation wants.
         let _seq_ns = self.storage.map(crate::sql::sequences::EngineScope::enter);
+        let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
+        let plan = pruned.as_deref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let schema = operator.schema();
@@ -4046,6 +4051,10 @@ impl<'a> Executor<'a> {
                 storage.refuse_main_catalog_write_on_branch(statement)?;
             }
         }
+        // The scan of a partitioned table, over the partitions it has now.
+        if let Some(operator) = self.current_partition_operator(plan)? {
+            return Ok(operator);
+        }
         let operator = self.plan_to_operator_inner(plan)?;
         match plan {
             LogicalPlan::Project {
@@ -4053,6 +4062,20 @@ impl<'a> Executor<'a> {
                 ..
             } => Ok(Box::new(project::SourceAliasOperator::new(operator, alias))),
             _ => Ok(operator),
+        }
+    }
+
+    /// The operator of the scan of a partitioned table, over the partitions
+    /// it has now (`None` for any other plan). Out of line, so the frame of
+    /// the recursive [`Self::plan_to_operator`] keeps no plan of its own.
+    #[inline(never)]
+    fn current_partition_operator(&mut self, plan: &LogicalPlan) -> Result<Option<Box<dyn PhysicalOperator>>> {
+        let Some(storage) = self.storage else {
+            return Ok(None);
+        };
+        match crate::sql::partition_plan::current_partition_scan(plan, storage, &self.parameters)? {
+            Some(current) => self.plan_to_operator(&current).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -4369,33 +4392,45 @@ impl<'a> Executor<'a> {
                 let scan_info = match input.as_ref() {
                     LogicalPlan::Scan {
                         table_name,
+                        alias,
                         schema,
                         projection,
                         ..
-                    } => Some((table_name, schema, projection)),
-                    LogicalPlan::Project { input: inner, .. } => {
+                    } => Some((table_name, alias.as_ref(), schema, projection, None)),
+                    LogicalPlan::Project {
+                        input: inner, exprs, ..
+                    } => {
                         if let LogicalPlan::Scan {
                             table_name,
+                            alias,
                             schema,
                             projection,
                             ..
                         } = inner.as_ref()
                         {
-                            Some((table_name, schema, projection))
+                            Some((table_name, alias.as_ref(), schema, projection, Some(exprs.as_slice())))
                         } else {
                             None
                         }
                     }
                     _ => None,
                 };
-                if let Some((table_name, schema, projection)) = scan_info {
+                if let Some((table_name, alias, schema, projection, proj_exprs)) = scan_info {
+                    let source_name = alias.unwrap_or(table_name);
+                    let actual_schema = scan::schema_with_source(schema.as_ref(), source_name, table_name);
+                    let correlated_project = proj_exprs.is_some_and(|exprs| {
+                        exprs
+                            .iter()
+                            .any(|e| self.expr_has_correlated_subquery(e, &actual_schema))
+                    });
                     if let Some(storage) = self.storage {
                         // sprinter 6bc4a4040eb7 (B3 fourth fix pass): this pushdown
                         // walks main's `data:` keys. On a branch the rows are the
                         // view's: its own, its deletions and what it inherits, so
                         // `SELECT … LIMIT n` there takes the generic path below. It
                         // used to answer with main's rows.
-                        if self.get_cte(table_name).is_none()
+                        if !correlated_project
+                            && self.get_cte(table_name).is_none()
                             && !storage.is_branch_active()
                             && !Self::is_registry_backed_system_view(table_name)
                         {
@@ -4491,38 +4526,45 @@ impl<'a> Executor<'a> {
                     }
                     if let Some((sort_exprs, sort_asc, sort_input, project_wrap)) = Self::extract_sort_for_topk(input) {
                         let sort_input_op = self.plan_to_operator(sort_input)?;
-                        let topk: Box<dyn PhysicalOperator> = Box::new(TopKOperator::new(
-                            sort_input_op,
-                            sort_exprs,
-                            sort_asc,
-                            k,
-                            self.parameters.clone(),
-                            self.timeout_ctx.clone(),
-                        )?);
-                        // Re-wrap with the Project on top, if we stripped one.
-                        let after_project: Box<dyn PhysicalOperator> = match project_wrap {
-                            Some((exprs, aliases, distinct, distinct_on)) => {
-                                let materialised: Vec<crate::sql::LogicalExpr> = exprs
-                                    .iter()
-                                    .map(|e| self.materialize_subqueries(e))
-                                    .collect::<Result<Vec<_>>>()?;
-                                Box::new(
-                                    ProjectOperator::new_with_distinct_on(
-                                        topk,
-                                        materialised,
-                                        aliases,
-                                        distinct,
-                                        distinct_on,
-                                        self.parameters.clone(),
+                        let sort_schema = sort_input_op.schema();
+                        let correlated_project = project_wrap.as_ref().is_some_and(|(exprs, ..)| {
+                            exprs.iter().any(|e| self.expr_has_correlated_subquery(e, &sort_schema))
+                        });
+                        if !correlated_project {
+                            let topk: Box<dyn PhysicalOperator> = Box::new(TopKOperator::new(
+                                sort_input_op,
+                                sort_exprs,
+                                sort_asc,
+                                k,
+                                self.parameters.clone(),
+                                self.timeout_ctx.clone(),
+                            )?);
+                            // Re-wrap with the Project on top, if we stripped one.
+                            let after_project: Box<dyn PhysicalOperator> = match project_wrap {
+                                Some((exprs, aliases, distinct, distinct_on)) => {
+                                    let materialised: Vec<crate::sql::LogicalExpr> = exprs
+                                        .iter()
+                                        .map(|e| self.materialize_subqueries(e))
+                                        .collect::<Result<Vec<_>>>()?;
+                                    Box::new(
+                                        ProjectOperator::new_with_distinct_on(
+                                            topk,
+                                            materialised,
+                                            aliases,
+                                            distinct,
+                                            distinct_on,
+                                            self.parameters.clone(),
+                                        )
+                                        .with_timeout(self.timeout_ctx.clone()),
                                     )
+                                }
+                                None => topk,
+                            };
+                            return Ok(Box::new(
+                                LimitOperator::new(after_project, *limit, *offset)
                                     .with_timeout(self.timeout_ctx.clone()),
-                                )
-                            }
-                            None => topk,
-                        };
-                        return Ok(Box::new(
-                            LimitOperator::new(after_project, *limit, *offset).with_timeout(self.timeout_ctx.clone()),
-                        ));
+                            ));
+                        }
                     }
                 }
                 let input_op = self.plan_to_operator(input)?;

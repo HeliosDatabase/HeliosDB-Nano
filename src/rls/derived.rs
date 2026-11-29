@@ -270,9 +270,10 @@ pub fn scanned_tables(plan: &LogicalPlan) -> Vec<String> {
 }
 
 fn collect_tables(plan: &LogicalPlan, tables: &mut Vec<String>) {
-    if let LogicalPlan::Scan { table_name, .. } | LogicalPlan::FilteredScan { table_name, .. } = plan {
-        if !tables.contains(table_name) {
-            tables.push(table_name.clone());
+    if let LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } = plan {
+        let governed = crate::sql::partition_plan::policy_table_of_scan(table_name, alias.as_deref());
+        if !tables.iter().any(|t| t == governed) {
+            tables.push(governed.to_string());
         }
     }
     let Some((inputs, exprs)) = parts(plan) else { return };
@@ -367,17 +368,20 @@ fn walk(plan: &LogicalPlan, table: &str, columns: &[String]) -> Result<bool, Ref
     match plan {
         P::Scan {
             table_name,
+            alias,
             schema,
             projection,
             ..
         }
         | P::FilteredScan {
             table_name,
+            alias,
             schema,
             projection,
             ..
         } => {
-            if table_name != table {
+            let governed = crate::sql::partition_plan::policy_table_of_scan(table_name, alias.as_deref());
+            if governed != table {
                 return Ok(false);
             }
             for column in columns {

@@ -170,6 +170,25 @@ struct SchemaObjectsWithoutRowSecurity {
     not_carried: Vec<String>,
 }
 
+/// The partitioning of one table in a dump: a partitioned table has a
+/// strategy and key columns, a partition has a parent and a bound. A table can
+/// be both.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PartitionDump {
+    /// The table.
+    pub table: String,
+    /// `RANGE`, `LIST` or `HASH`, for a partitioned table.
+    pub strategy: Option<String>,
+    /// Its partition key columns.
+    pub key_columns: Vec<String>,
+    /// The partitioned table holds rows of its own that are not in a partition.
+    pub unrouted_rows: bool,
+    /// The partitioned table this table is a partition of.
+    pub parent: Option<String>,
+    /// The partition's bound, as SQL (`FOR VALUES …` or `DEFAULT`).
+    pub bound: Option<String>,
+}
+
 impl SchemaObjects {
     /// Decode the schema-objects section of a dump, of this format or the one
     /// before row-level security was carried.
@@ -388,6 +407,12 @@ pub trait DatabaseInterface: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The partitioned tables and partitions of the database. Defaulted to
+    /// none, like [`Self::get_schema_objects`].
+    fn get_partitions(&self) -> Result<Vec<PartitionDump>> {
+        Ok(Vec::new())
+    }
+
     /// Open one read snapshot for a whole dump, so every table's rows come from
     /// the same commit point. `None` (the default) reads current rows.
     fn open_dump_snapshot(&self) -> Result<Option<DumpSnapshot>> {
@@ -532,6 +557,18 @@ pub trait DatabaseRestoreInterface {
         }
         Err(Error::storage(
             "this restore target cannot recreate the dump's triggers",
+        ))
+    }
+
+    /// Recreate the dump's partitioned tables: called after the tables, their
+    /// rows and their constraints are restored. Defaulted like
+    /// [`Self::restore_schema_objects`].
+    fn restore_partitions(&mut self, partitions: &[PartitionDump]) -> Result<()> {
+        if partitions.is_empty() {
+            return Ok(());
+        }
+        Err(Error::storage(
+            "this restore target cannot recreate the dump's partitioned tables",
         ))
     }
 }
@@ -887,6 +924,10 @@ impl DumpManager {
             writeln!(writer).map_err(w)?;
         }
 
+        // Partitioned tables: PARTITION BY on the table, ATTACH PARTITION for
+        // each partition once every table exists.
+        let partitions = db.get_partitions()?;
+        let mut attach_statements: Vec<String> = Vec::new();
         // Phase 1 — schemas. Collected FKs are held back for phase 3.
         let mut deferred_foreign_keys: Vec<String> = Vec::new();
         for (table, schema) in &schemas {
@@ -909,12 +950,35 @@ impl DumpManager {
             // it cannot spell: a dump whose first statement does not parse
             // restores nothing at all, so the export must stop here, naming
             // the constraint, instead of producing that file (HDB-005).
-            writeln!(
-                writer,
-                "{}",
-                sql_text::table_ddl_with_identity(table, schema, &constraints, objects.identity_for(table))?
-            )
-            .map_err(w)?;
+            let mut ddl = sql_text::table_ddl_with_identity(table, schema, &constraints, objects.identity_for(table))?;
+            if let Some(partition) = partitions.iter().find(|p| p.table == *table) {
+                if let Some(strategy) = &partition.strategy {
+                    let key: Vec<String> = partition.key_columns.iter().map(|c| sql_text::quote_ident(c)).collect();
+                    let clause = format!(" PARTITION BY {} ({})", strategy, key.join(", "));
+                    ddl = match ddl.trim_end().strip_suffix(';') {
+                        Some(body) => format!("{body}{clause};"),
+                        None => format!("{ddl}{clause}"),
+                    };
+                }
+                if let (Some(parent), Some(bound)) = (&partition.parent, &partition.bound) {
+                    if in_dump(parent) {
+                        attach_statements.push(format!(
+                            "ALTER TABLE {} ATTACH PARTITION {} {};",
+                            sql_text::quote_table_name(parent),
+                            sql_text::quote_table_name(table),
+                            bound
+                        ));
+                    }
+                }
+            }
+            writeln!(writer, "{}", ddl).map_err(w)?;
+        }
+        if write_ddl && !attach_statements.is_empty() {
+            writeln!(writer).map_err(w)?;
+            writeln!(writer, "-- Partitions").map_err(w)?;
+            for statement in &attach_statements {
+                writeln!(writer, "{}", statement).map_err(w)?;
+            }
         }
         if write_ddl {
             writeln!(writer).map_err(w)?;
@@ -1320,6 +1384,25 @@ impl DumpManager {
             writer
                 .write_all(&bytes)
                 .map_err(|e| Error::storage(format!("Failed to write the triggers: {}", e)))?;
+            uncompressed_bytes += bytes.len() as u64;
+        }
+        // The partitioned tables and their partitions, when there are any.
+        let mut partitions = db.get_partitions()?;
+        if narrows {
+            partitions.retain(|p| selected(&p.table));
+        }
+        if !partitions.is_empty() {
+            let bytes = bincode::serialize(&partitions)
+                .map_err(|e| Error::storage(format!("Failed to serialize partitions: {}", e)))?;
+            writer
+                .write_all(b"PART")
+                .map_err(|e| Error::storage(format!("Failed to write partition marker: {}", e)))?;
+            writer
+                .write_all(&(bytes.len() as u32).to_le_bytes())
+                .map_err(|e| Error::storage(format!("Failed to write partitions length: {}", e)))?;
+            writer
+                .write_all(&bytes)
+                .map_err(|e| Error::storage(format!("Failed to write partitions: {}", e)))?;
             uncompressed_bytes += bytes.len() as u64;
         }
 
@@ -1813,6 +1896,7 @@ impl DumpManager {
         let mut schema_objects: Option<SchemaObjects> = None;
         // The TRGS section; replayed last.
         let mut trigger_statements: Vec<TriggerDump> = Vec::new();
+        let mut partitions: Vec<PartitionDump> = Vec::new();
 
         // Read tables until end marker
         loop {
@@ -1868,6 +1952,19 @@ impl DumpManager {
                         .map_err(|e| Error::storage(format!("Failed to read the triggers: {}", e)))?;
                     trigger_statements = bincode::deserialize(&bytes)
                         .map_err(|e| Error::storage(format!("Failed to deserialize the triggers: {}", e)))?;
+                    continue;
+                }
+                b"PART" => {
+                    let mut len_bytes = [0u8; 4];
+                    reader
+                        .read_exact(&mut len_bytes)
+                        .map_err(|e| Error::storage(format!("Failed to read partitions length: {}", e)))?;
+                    let mut bytes = vec![0u8; u32::from_le_bytes(len_bytes) as usize];
+                    reader
+                        .read_exact(&mut bytes)
+                        .map_err(|e| Error::storage(format!("Failed to read partitions: {}", e)))?;
+                    partitions = bincode::deserialize(&bytes)
+                        .map_err(|e| Error::storage(format!("Failed to deserialize partitions: {}", e)))?;
                     continue;
                 }
                 _ => {
@@ -2061,6 +2158,12 @@ impl DumpManager {
             } else {
                 db.restore_trigger_statements(&trigger_statements)?;
             }
+        }
+        // The partitioned tables: the tables, their rows and their constraints
+        // are in; the partition records make them one table again.
+        if !selection.data_only && !partitions.is_empty() {
+            partitions.retain(|p| wanted(&p.table));
+            db.restore_partitions(&partitions)?;
         }
 
         // Phase C: validate the restored rows against the COMPLETE graph.

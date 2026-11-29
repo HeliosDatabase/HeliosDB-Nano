@@ -323,6 +323,31 @@ impl DatabaseInterface for EmbeddedDatabase {
         catalog.load_table_constraints(table)
     }
 
+    fn get_partitions(&self) -> Result<Vec<crate::storage::dump::PartitionDump>> {
+        use crate::storage::partition_catalog as partitions;
+        let mut out = Vec::new();
+        for table in self.storage.catalog().list_tables()? {
+            let key = partitions::key_record(&self.storage, &table)?;
+            let parent = partitions::parent_of(&self.storage, &table)?;
+            if key.is_none() && parent.is_none() {
+                continue;
+            }
+            let bound = match &parent {
+                Some(_) => partitions::bound_text(&self.storage, &table)?,
+                None => None,
+            };
+            out.push(crate::storage::dump::PartitionDump {
+                strategy: key.as_ref().map(|k| k.key.strategy.keyword().to_string()),
+                key_columns: key.as_ref().map(|k| k.key.columns.clone()).unwrap_or_default(),
+                unrouted_rows: key.as_ref().is_some_and(|k| k.unrouted_rows),
+                parent,
+                bound,
+                table,
+            });
+        }
+        Ok(out)
+    }
+
     /// v10.12: everything a restore needs beyond tables, rows and constraints.
     fn get_schema_objects(&self) -> Result<SchemaObjects> {
         let catalog = self.storage.catalog();
@@ -930,6 +955,59 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
     /// v10.12: through the same SQL the SQL dump writes, so the two formats
     /// recreate identical objects — and a UNIQUE index runs the normal
     /// `CREATE UNIQUE INDEX` validation over the restored rows.
+    fn restore_partitions(&mut self, partitions: &[crate::storage::dump::PartitionDump]) -> Result<()> {
+        use crate::sql::partition::{PartitionKey, PartitionStrategy};
+        use crate::storage::partition_catalog::{self as records, PartitionKeyRecord};
+        if partitions.is_empty() {
+            return Ok(());
+        }
+        let exists = |table: &str| self.storage.catalog().table_exists(table).unwrap_or(false);
+        let mut ddl = crate::storage::DdlBatch::new(&self.storage);
+        for partition in partitions {
+            if !exists(&partition.table) {
+                continue;
+            }
+            if let Some(strategy) = &partition.strategy {
+                let strategy = match strategy.as_str() {
+                    "RANGE" => PartitionStrategy::Range,
+                    "LIST" => PartitionStrategy::List,
+                    "HASH" => PartitionStrategy::Hash,
+                    other => {
+                        return Err(Error::storage(format!(
+                            "the dump names partition strategy \"{other}\" for \"{}\", which this build does not know",
+                            partition.table
+                        )))
+                    }
+                };
+                let record = PartitionKeyRecord {
+                    key: PartitionKey {
+                        strategy,
+                        columns: partition.key_columns.clone(),
+                    },
+                    unrouted_rows: partition.unrouted_rows,
+                };
+                records::stage_key_record(&partition.table, &record, &mut ddl)?;
+            }
+        }
+        ddl.commit()?.wait_replicated();
+        // The links one at a time: a batch reads a parent's partition list as
+        // it was before the batch.
+        for partition in partitions {
+            let (Some(parent), Some(bound)) = (&partition.parent, &partition.bound) else {
+                continue;
+            };
+            if !exists(&partition.table) || !exists(parent) {
+                continue;
+            }
+            let mut ddl = crate::storage::DdlBatch::new(&self.storage);
+            records::stage_partition(parent, &partition.table, bound, &mut ddl)?;
+            ddl.commit()?.wait_replicated();
+        }
+        records::forget(&self.storage);
+        self.invalidate_plan_cache();
+        Ok(())
+    }
+
     fn restore_schema_objects(&mut self, objects: &SchemaObjects) -> Result<()> {
         use crate::storage::dump::sql_text;
         for line in &objects.not_carried {

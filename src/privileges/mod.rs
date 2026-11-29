@@ -144,9 +144,6 @@ impl EmbeddedDatabase {
                 return self.privilege_precheck(&body);
             }
         }
-        if crate::sql::Parser::is_partition_attach_detach_statement(sql) {
-            return Err(gate::denied_to("attach or detach a partition: must be superuser"));
-        }
         utility::check(self, &gate, &stripped)?;
         match self.parameterized_plan_stamped(sql) {
             Ok(stamped) => gate.statement(&stamped.plan),

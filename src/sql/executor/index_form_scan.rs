@@ -974,6 +974,13 @@ pub(super) fn try_ordered_topk(
     {
         return Ok(None);
     }
+    if spec.project_wrap.as_ref().is_some_and(|(exprs, ..)| {
+        exprs
+            .iter()
+            .any(|e| executor.expr_has_correlated_subquery(e, &actual_schema))
+    }) {
+        return Ok(None);
+    }
     let materialized = spec.predicate.map(|p| executor.materialize_subqueries(p)).transpose()?;
     let residual = materialized.as_ref().map(|predicate| {
         let evaluator = crate::sql::Evaluator::with_parameters(actual_schema.clone(), executor.parameters().to_vec());

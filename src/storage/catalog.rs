@@ -2949,6 +2949,15 @@ impl<'a> Catalog<'a> {
             }
             records.push((owner, constraints));
         }
+        // A partition's drop writes its parent's list of partitions back: the
+        // parent is locked too, as a statement that adds a partition locks it.
+        for (name, _) in targets {
+            if let Some(bytes) = self.storage.get(&Self::partition_parent_key(name))? {
+                if let Ok(parent) = bincode::deserialize::<String>(&bytes) {
+                    tables.push(parent);
+                }
+            }
+        }
         tables.sort_unstable();
         tables.dedup();
         for table in &tables {
@@ -3418,6 +3427,10 @@ impl<'a> Catalog<'a> {
                 ),
             }
             batch.delete(Self::partition_parent_key(table_name));
+        }
+        // The partition key and bound records go with the table.
+        for key in super::partition_catalog::record_keys_of(table_name) {
+            batch.delete(key);
         }
         let children = match self.storage.get(&Self::partition_children_key(table_name))? {
             Some(bytes) => {
@@ -5844,6 +5857,12 @@ impl<'a> Catalog<'a> {
         }
         for cc in constraints.check_constraints.iter_mut() {
             cc.table_name = new.to_string();
+            // A partition's bound constraint names the partition.
+            if cc.name == crate::sql::partition::BOUND_CONSTRAINT_NAME {
+                if let Some(renamed) = crate::sql::partition::rename_in_bound_check(&cc.expression, new) {
+                    cc.expression = renamed;
+                }
+            }
         }
         if !constraints.foreign_keys.is_empty()
             || !constraints.unique_constraints.is_empty()
@@ -5893,7 +5912,8 @@ impl<'a> Catalog<'a> {
                 .map_err(|e| Error::query_execution(format!("partition-child serialize: {e}")))?;
             put(batch, Self::partition_children_key(&parent), value)?;
             batch.delete(Self::partition_parent_key(old));
-            let pv = bincode::serialize(new)
+            // The moved child's link still names its parent.
+            let pv = bincode::serialize(&parent)
                 .map_err(|e| Error::query_execution(format!("partition-parent serialize: {e}")))?;
             put(batch, Self::partition_parent_key(new), pv)?;
         }
@@ -5913,6 +5933,17 @@ impl<'a> Catalog<'a> {
             put(batch, Self::partition_children_key(new), value)?;
             batch.delete(Self::partition_children_key(old));
         }
+        // The partition key and bound records move with the name.
+        for (from, to) in super::partition_catalog::record_keys_of(old)
+            .into_iter()
+            .zip(super::partition_catalog::record_keys_of(new))
+        {
+            if let Some(bytes) = self.storage.get(&from)? {
+                put(batch, to, bytes)?;
+                batch.delete(from);
+            }
+        }
+        super::partition_catalog::forget(self.storage);
         Ok(constraint_tables)
     }
 

@@ -13,7 +13,7 @@ mod verify;
 pub use format::{CompressionType, DumpFormat, DumpMetadata as FormatMetadata, DUMP_MAGIC_NUMBER, DUMP_VERSION};
 pub use manager::{
     CommentDump, DatabaseInterface, DatabaseRestoreInterface, DirtyTracker, DumpManager, DumpMetadata, DumpMode,
-    DumpOptions, DumpOutputFormat, DumpReport, DumpSnapshot, DumpType, IndexDump, IndexMetadata, RestoreExisting,
-    RestoreOptions, RestoreReport, RestoreSelection, RestoreValidation, RowSecurityDump, SchemaObjects, SequenceDump,
-    SqlDialect, SqlDumpOptions, TriggerDump, ViewDump,
+    DumpOptions, DumpOutputFormat, DumpReport, DumpSnapshot, DumpType, IndexDump, IndexMetadata, PartitionDump,
+    RestoreExisting, RestoreOptions, RestoreReport, RestoreSelection, RestoreValidation, RowSecurityDump,
+    SchemaObjects, SequenceDump, SqlDialect, SqlDumpOptions, TriggerDump, ViewDump,
 };

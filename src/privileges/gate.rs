@@ -1062,9 +1062,11 @@ impl<'g, 'a> Walk<'g, 'a> {
     }
 
     fn leaf_relation(&mut self, table_name: &str, alias: Option<&str>, schema: &Arc<crate::Schema>) -> Scope {
+        let governed = crate::sql::partition_plan::policy_table_of_scan(table_name, alias);
+        let effective_alias = if governed != table_name { None } else { alias };
         let columns: Vec<String> = schema.columns.iter().map(|c| c.name.to_ascii_lowercase()).collect();
-        let qualifier = normalize_column(alias.unwrap_or_else(|| display_name(table_name)));
-        if self.ctes.iter().any(|(name, _)| name.eq_ignore_ascii_case(table_name)) {
+        let qualifier = normalize_column(effective_alias.unwrap_or_else(|| display_name(governed)));
+        if self.ctes.iter().any(|(name, _)| name.eq_ignore_ascii_case(governed)) {
             return Self::free_rel(qualifier, columns);
         }
         // A dictionary view is read without a privilege: a registered system
@@ -1072,14 +1074,14 @@ impl<'g, 'a> Walk<'g, 'a> {
         // name of its canonical view and has no table). A user table of an
         // earlier release that has the name of a system view is the relation
         // the statement reads, and is checked like any other table.
-        if crate::sql::dict::reserved::names_dictionary_view_in(table_name, Some(self.gate.storage)) {
+        if crate::sql::dict::reserved::names_dictionary_view_in(governed, Some(self.gate.storage)) {
             return Self::free_rel(qualifier, columns);
         }
         if let Some(chain) = super::views::chain_of(schema) {
             // Planned inside a view body: the innermost view's owner answers
             // for the base relation, each outer view's owner for the view it
             // reads, and the caller for the outermost view only.
-            let mut inner = table_name.to_string();
+            let mut inner = governed.to_string();
             for view in &chain {
                 let result = self.gate.require_for_definer(view, &inner);
                 self.refuse(result);
@@ -1088,16 +1090,16 @@ impl<'g, 'a> Walk<'g, 'a> {
             self.require(&inner, "SELECT", RequiredColumns::TableWide);
             return Self::free_rel(qualifier, columns);
         }
-        self.require(table_name, "SELECT", RequiredColumns::AnyColumn);
+        self.require(governed, "SELECT", RequiredColumns::AnyColumn);
         Scope {
             rels: vec![ScopeRel {
-                table: Some(table_name.to_string()),
+                table: Some(governed.to_string()),
                 qualifier,
                 columns,
             }],
             free_names: Vec::new(),
             synthetic: false,
-            raw: vec![table_name.to_string()],
+            raw: vec![governed.to_string()],
         }
     }
 
