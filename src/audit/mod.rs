@@ -1,13 +1,13 @@
-//! Audit logging system for HeliosDB Lite
+//! Audit logging system
 //!
 //! Provides comprehensive audit trails for all DDL and DML operations.
-//! Supports compliance requirements (SOC2, HIPAA, GDPR) with tamper-proof logging.
+//! Supports compliance requirements (SOC2, HIPAA, GDPR) with a tamper-evident file log ([`chain`], installed by a server through [`sink`]).
 //!
 //! # Features
 //!
 //! - DDL operation logging (CREATE, DROP, ALTER)
 //! - DML operation logging (INSERT, UPDATE, DELETE, SELECT)
-//! - Tamper-proof append-only log
+//! - Tamper-evident append-only file log (SHA-256 hash chain)
 //! - Cryptographic checksums
 //! - Async logging for performance
 //! - Configurable log retention
@@ -35,10 +35,12 @@
 //! # }
 //! ```
 
+pub mod chain;
 mod config;
 mod events;
 mod logger;
 mod query;
+pub mod sink;
 
 pub use config::AuditConfig;
 pub use events::{AuditEvent, AuditMetadata, OperationType};

@@ -735,7 +735,7 @@ reports `C.UTF-8`). See the SQL dialect notes in `docs/llms.txt`.
 - **Agentic SQL hooks**: `predict`, `infer`, `generate`, and preview-only self-driving optimizer plans
 - **Backup/Restore**: Compressed dumps (zstd/gzip/brotli)
 - **Import/Export**: CSV, JSON, JSONL, Parquet, Arrow, SQL
-- **Audit logging**: Tamper-proof trail (SHA-256 checksums)
+- **Audit logging**: tamper-evident trail (SHA-256 hash chain, `heliosdb-nano audit verify`; see docs/guides/audit.md)
 - **Encryption**: AES-256-GCM at rest, FIPS 140-3 mode — see [what is and isn't encrypted](#encryption-at-rest) before relying on it
 - **Unix domain socket listeners** for both PostgreSQL (`--pg-socket-dir /tmp`) and MySQL (`--mysql-socket /tmp/heliosdb.sock`) — PHP `mysqli` / WordPress embedded-mode and libpq defaults work out of the box. The PostgreSQL UDS enforces the same `AuthManager` as the TCP listener; the MySQL UDS is trust-only and, like `--mysql`, refuses to start when a PostgreSQL credential is configured (see [MySQL and Unix-socket authentication](#mysql-and-unix-socket-authentication))
 

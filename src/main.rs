@@ -1351,6 +1351,10 @@ enum Commands {
     /// offline: list, verify, gaps, prune. Reads the files only and takes no
     /// database lock.
     Archive(ArchiveArgs),
+    /// The tamper-evident audit log (`[audit] enabled = true`) offline:
+    /// `audit verify` walks its hash chain and reports the first broken link.
+    /// Exit status: 0 the chain verifies, 1 an error, 2 a broken link.
+    Audit(AuditArgs),
     /// Start the database server
     Start {
         /// Data directory (required unless --memory is used)
@@ -2444,6 +2448,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Promote(args) => run_promote(args).await,
         Commands::Standby(args) => run_standby_command(args).await,
         Commands::Archive(args) => run_archive_command(args),
+        Commands::Audit(args) => run_audit_command(args),
         Commands::Stop {
             ref pid_file,
             ref data_dir,
@@ -3153,6 +3158,11 @@ async fn start_server(
     #[cfg(feature = "ha-tier1")]
     let node_config = db_config.clone();
 
+    // The audit log's and the monitoring key's settings (taken before the
+    // configuration is moved).
+    let audit_config = db_config.audit.clone();
+    let observability_config = db_config.observability.clone();
+
     // Open database (in-memory mode avoids disk I/O for all operations)
     let db = if let Some(db) = standby_db {
         db
@@ -3164,6 +3174,29 @@ async fn start_server(
         Arc::new(EmbeddedDatabase::with_config(db_config)?)
     };
     println!("      Database initialized successfully");
+    // `[audit] enabled = true`: the tamper-evident file log every listener
+    // appends to (`heliosdb_nano::audit::sink`). One that cannot be opened
+    // refuses the start: a server asked to audit does not run unaudited.
+    {
+        let audit_dir = (!memory_mode).then_some(data_dir.as_path());
+        let node = ha_config.node_id.clone().unwrap_or_default();
+        match heliosdb_nano::audit::sink::install(&audit_config, audit_dir, &node) {
+            Ok(true) => println!(
+                "      Audit log: {}",
+                heliosdb_nano::audit::sink::active_dir()
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_default()
+            ),
+            Ok(false) => {}
+            Err(error) => return Err(Error::config(format!("start refused: [audit] log: {error}"))),
+        }
+        // `GET /metrics` (`heliosdb_nano::api::metrics`): 403 to everyone
+        // unless a monitoring key is configured or loopback is allowed.
+        let metrics_token = observability_config
+            .resolve_metrics_token()
+            .map_err(|error| Error::config(format!("start refused: [observability] metrics_token_file: {error}")))?;
+        heliosdb_nano::api::metrics::configure(metrics_token, observability_config.metrics_allow_loopback);
+    }
     // Spec P5.1 §11.A: a fenced primary's directory opened fenced (its write
     // gate); every surface of the process says so before any listener
     // accepts a session — read-only, `fenced`, `/ready` 503.
@@ -10566,6 +10599,99 @@ struct ArchiveLocationArgs {
     /// [encryption] key supply the defaults.
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
+}
+
+/// `heliosdb-nano audit …`.
+#[derive(clap::Args, Debug)]
+struct AuditArgs {
+    #[command(subcommand)]
+    action: AuditAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum AuditAction {
+    /// Walk the audit log's hash chain from its oldest kept record and report
+    /// the first record whose content does not match its hash, whose link to
+    /// the record before it is broken (a record deleted, replaced or a segment
+    /// truncated in the middle), or whose sequence number skips.
+    Verify {
+        /// The log's directory (default: <data dir>/audit, or [audit]
+        /// log_path of --config).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// The server's data directory.
+        #[arg(short, long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        /// The server's config file: its [audit] log_path and [storage] path.
+        #[arg(short, long, value_name = "FILE")]
+        config: Option<PathBuf>,
+        /// Count only records whose sequence number is at least this (the
+        /// chain is still walked from the start).
+        #[arg(long)]
+        from: Option<u64>,
+        /// Count only records whose sequence number is at most this.
+        #[arg(long)]
+        to: Option<u64>,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn run_audit_command(args: AuditArgs) -> Result<()> {
+    use heliosdb_nano::audit::chain::{verify, VerifyReport};
+    let AuditAction::Verify {
+        dir,
+        data_dir,
+        config,
+        from,
+        to,
+        json,
+    } = args.action;
+    let config = config.as_ref().map(Config::from_file).transpose()?;
+    let dir = dir
+        .or_else(|| config.as_ref().and_then(|c| c.audit.log_path.clone()))
+        .or_else(|| data_dir.map(|d| d.join("audit")))
+        .or_else(|| {
+            config
+                .as_ref()
+                .and_then(|c| c.storage.path.clone())
+                .map(|d| d.join("audit"))
+        })
+        .ok_or_else(|| Error::config("audit verify: give --dir, --data-dir or --config"))?;
+    let report = verify(&dir, from, to).map_err(|e| Error::io(format!("{}: {e}", dir.display())))?;
+    let code = match &report {
+        VerifyReport::Ok { records } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "dir": dir.display().to_string(), "records": records })
+                );
+            } else {
+                println!("audit log {}: chain verifies ({records} records)", dir.display());
+            }
+            0
+        }
+        VerifyReport::Broken { segment, line, reason } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "dir": dir.display().to_string(),
+                        "segment": segment,
+                        "line": line,
+                        "reason": reason,
+                    })
+                );
+            } else {
+                println!("audit log {}: BROKEN at {segment} line {line}: {reason}", dir.display());
+            }
+            2
+        }
+    };
+    exit_with(code);
+    Ok(())
 }
 
 /// `heliosdb-nano archive …` (spec P3.1 §5).

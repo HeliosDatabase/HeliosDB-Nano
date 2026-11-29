@@ -7,6 +7,7 @@ pub mod change_notifier;
 pub mod handlers;
 pub mod http_auth;
 pub mod jwt;
+pub mod metrics;
 pub mod middleware;
 pub mod models;
 pub mod oauth;

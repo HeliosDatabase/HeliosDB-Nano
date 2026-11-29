@@ -281,6 +281,14 @@ impl PreparedStatementManager {
     }
 
     /// Get a portal
+    /// The query text of the statement the portal `name` is bound to, without
+    /// copying the portal's parameters (the audit log asks for every Execute).
+    pub fn portal_query(&self, name: &str) -> Option<String> {
+        let statement_name = self.portals.read().ok()?.get(name)?.statement_name.clone();
+        let query = self.statements.read().ok()?.get(&statement_name)?.query.clone();
+        Some(query)
+    }
+
     pub fn get_portal(&self, name: &str) -> Result<Option<Portal>> {
         use crate::error::LockResultExt;
         let portals = self

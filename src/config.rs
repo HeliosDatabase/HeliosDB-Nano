@@ -107,8 +107,8 @@ pub struct Config {
     /// Performance configuration
     #[serde(default)]
     pub performance: PerformanceConfig,
-    /// Audit configuration
-    #[serde(default)]
+    /// Audit configuration (off unless `[audit] enabled = true`)
+    #[serde(default = "crate::audit::AuditConfig::disabled")]
     pub audit: crate::audit::AuditConfig,
     /// Optimizer configuration (v2.1)
     #[serde(default)]
@@ -146,6 +146,49 @@ pub struct Config {
     /// BaaS REST API configuration (v3.2.0)
     #[serde(default)]
     pub api: ApiConfig,
+    /// Monitoring: who may read `GET /metrics`.
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
+}
+
+/// `[observability]`: the monitoring key `GET /metrics` requires. Without a
+/// key (and without `metrics_allow_loopback`) the endpoint answers 403.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ObservabilityConfig {
+    /// The monitoring key, sent as `Authorization: Bearer <key>` or
+    /// `X-Monitoring-Key: <key>`. Prefer `metrics_token_file`.
+    pub metrics_token: Option<String>,
+    /// A file whose first line is the monitoring key.
+    pub metrics_token_file: Option<PathBuf>,
+    /// Serve `/metrics` without a key to a client on the loopback address.
+    pub metrics_allow_loopback: bool,
+}
+
+impl std::fmt::Debug for ObservabilityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservabilityConfig")
+            .field("metrics_token", &self.metrics_token.as_ref().map(|_| "<redacted>"))
+            .field("metrics_token_file", &self.metrics_token_file)
+            .field("metrics_allow_loopback", &self.metrics_allow_loopback)
+            .finish()
+    }
+}
+
+impl ObservabilityConfig {
+    /// The monitoring key: `metrics_token`, else the first line of
+    /// `metrics_token_file`. An empty key is no key.
+    pub fn resolve_metrics_token(&self) -> std::io::Result<Option<String>> {
+        let token = match (&self.metrics_token, &self.metrics_token_file) {
+            (Some(token), _) => Some(token.trim().to_string()),
+            (None, Some(path)) => std::fs::read_to_string(path)?
+                .lines()
+                .next()
+                .map(|line| line.trim().to_string()),
+            (None, None) => None,
+        };
+        Ok(token.filter(|t| !t.is_empty()))
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -162,7 +205,7 @@ impl Default for Config {
             server: ServerConfig::default(),
             replication: ReplicationConfig::default(),
             performance: PerformanceConfig::default(),
-            audit: crate::audit::AuditConfig::default(),
+            audit: crate::audit::AuditConfig::disabled(),
             optimizer: OptimizerConfig::default(),
             authentication: AuthenticationConfig::default(),
             compression: CompressionConfig::default(),
@@ -175,6 +218,7 @@ impl Default for Config {
             dump: DumpConfig::default(),
             resource_quotas: ResourceQuotaConfig::default(),
             api: ApiConfig::default(),
+            observability: ObservabilityConfig::default(),
         }
     }
 }
@@ -221,6 +265,7 @@ const KNOWN_SECTIONS: &[&str] = &[
     "dump",
     "resource_quotas",
     "api",
+    "observability",
 ];
 
 /// Keys that the configuration file accepts and that no code acts on, with
@@ -316,7 +361,7 @@ impl Config {
                 wal_enabled: false, // No WAL needed for in-memory mode
                 ..Default::default()
             },
-            audit: crate::audit::AuditConfig::default(),
+            audit: crate::audit::AuditConfig::disabled(),
             ..Default::default()
         }
     }

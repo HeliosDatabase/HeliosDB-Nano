@@ -646,6 +646,36 @@ async fn guard(
         }
     }
 
+    // `GET /metrics` is gated by the monitoring key alone (`super::metrics`):
+    // fail closed, 403 without it, never the API's credentials.
+    if req.method() == Method::GET && path == "/metrics" {
+        let peer = match peer_key(&req) {
+            PeerKey::Addr(ip) => Some(ip),
+            PeerKey::Unknown => None,
+        };
+        return if super::metrics::authorized(req.headers(), peer) {
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(super::metrics::CONTENT_TYPE),
+                )],
+                super::metrics::render(),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::FORBIDDEN,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                )],
+                "metrics endpoint requires a valid monitoring key\n",
+            )
+                .into_response()
+        };
+    }
+
     // Privileges: the statements of the request are checked as the account it
     // names. Under trust nothing verifies the name, as on a trust wire listener.
     if !policy.is_required() {
