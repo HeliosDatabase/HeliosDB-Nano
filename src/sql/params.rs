@@ -132,6 +132,14 @@ pub static PARAMS: &[ParamDef] = &[
         None,
     ),
     p(
+        "check_function_bodies",
+        "Client Connection Defaults / Statement Behavior",
+        "Check routine bodies during CREATE FUNCTION and CREATE PROCEDURE.",
+        User,
+        "bool",
+        None,
+    ),
+    p(
         "client_encoding",
         "Client Connection Defaults / Locale and Formatting",
         "Sets the client's character set encoding (always UTF8 here).",
@@ -752,6 +760,14 @@ pub fn current_value(name: &str) -> Option<String> {
 /// Is row security on for the statement running on this thread (default on)?
 pub fn row_security_enabled() -> bool {
     crate::session_guc_tls("row_security")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
+/// Are routine bodies checked at `CREATE FUNCTION` / `CREATE PROCEDURE` for
+/// the statement running on this thread (default on)?
+pub fn check_function_bodies_enabled() -> bool {
+    crate::session_guc_tls("check_function_bodies")
         .and_then(|value| value.as_bool())
         .unwrap_or(true)
 }

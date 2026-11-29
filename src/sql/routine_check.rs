@@ -3,7 +3,8 @@
 //! A body that can never run is reported when the routine is created, not at
 //! the first call. Only what can be decided from the text alone is checked:
 //! the language, the syntax of every statement, and (for functions) PL/pgSQL
-//! constructs the interpreter refuses inside a function.
+//! constructs the interpreter refuses inside a function. The session setting
+//! `check_function_bodies` turns the body check off.
 
 use super::functions::FunctionRegistry;
 use super::interpolate::interpolate_sql_placeholders;
@@ -15,8 +16,15 @@ use crate::{Error, Result};
 pub const SUPPORTED_LANGUAGES: &[&str] = &["sql", "plpgsql"];
 
 /// Validate a routine body. `is_function` selects the stricter function gate.
+///
+/// With `check_function_bodies = off` (as `pg_dump` scripts set it) only the
+/// language is checked, as in PostgreSQL; the body is then checked by its
+/// first call.
 pub fn validate_routine_body(kind: &str, name: &str, language: &str, body: &str, is_function: bool) -> Result<()> {
     let lang = language.to_lowercase();
+    if SUPPORTED_LANGUAGES.contains(&lang.as_str()) && !super::params::check_function_bodies_enabled() {
+        return Ok(());
+    }
     match lang.as_str() {
         "sql" => {
             // `$1` / `$name` are placeholders at call time; parse with a literal in their place.

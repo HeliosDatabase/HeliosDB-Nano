@@ -74,3 +74,43 @@ fn valid_plpgsql_function_still_created() {
     d.execute("CREATE FUNCTION pc_v(x int) RETURNS int AS $$ BEGIN RETURN $x + 1; END; $$ LANGUAGE plpgsql")
         .unwrap();
 }
+
+#[test]
+fn check_function_bodies_off_skips_the_body_check() {
+    let d = db();
+    assert_eq!(show(&d, "SHOW check_function_bodies"), "on");
+    d.execute("SET check_function_bodies = off").unwrap();
+    assert_eq!(show(&d, "SHOW check_function_bodies"), "off");
+    // Accepted: the body is checked by its first call instead.
+    d.execute("CREATE PROCEDURE pc_off() LANGUAGE sql AS $$ INSERTT INTO t VALUES (9) $$")
+        .unwrap();
+    assert!(d.execute("CALL pc_off()").is_err());
+    // The language is still checked, as in PostgreSQL.
+    let e = err(
+        &d,
+        "CREATE FUNCTION pc_off_pl(x int) RETURNS int AS $$ SELECT 1 $$ LANGUAGE plperl",
+    );
+    assert!(e.contains("language \"plperl\" does not exist"), "{e}");
+    d.execute("RESET check_function_bodies").unwrap();
+    let e = err(
+        &d,
+        "CREATE PROCEDURE pc_on_again() LANGUAGE sql AS $$ INSERTT INTO t VALUES (9) $$",
+    );
+    assert!(e.contains("syntax error"), "{e}");
+}
+
+#[test]
+fn check_function_bodies_takes_a_boolean() {
+    let d = db();
+    let e = err(&d, "SET check_function_bodies = maybe");
+    assert!(e.contains("requires a Boolean value"), "{e}");
+    d.execute_params("SET check_function_bodies = false", &[]).unwrap();
+}
+
+fn show(d: &EmbeddedDatabase, sql: &str) -> String {
+    let rows = d.query(sql, &[]).unwrap();
+    match &rows[0].values[0] {
+        heliosdb_nano::Value::String(s) => s.clone(),
+        other => panic!("{other:?}"),
+    }
+}
