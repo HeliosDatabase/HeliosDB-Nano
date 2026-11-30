@@ -258,10 +258,54 @@ fn db_tools() -> Vec<ToolDescriptor> {
                 "type": "object",
                 "properties": {
                     "sql":       { "type": "string" },
+                    "params":    { "type": "array", "items": {}, "default": [] },
                     "timestamp": { "type": "string", "description": "ISO-8601 timestamp" },
                     "branch":    { "type": "string", "default": "main" }
                 },
                 "required": ["sql", "timestamp"]
+            }),
+        },
+        ToolDescriptor {
+            name: "session_open",
+            description: "Open an isolated, expiring `_mcp_*` database branch for the current MCP session.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "from_branch":     { "type": "string", "default": "main" },
+                    "label":           { "type": "string" },
+                    "expires_in_secs": { "type": "integer", "default": 3600 },
+                    "expires_in_ms":   { "type": "integer" }
+                }
+            }),
+        },
+        ToolDescriptor {
+            name: "session_diff",
+            description: "Inspect row and table changes made inside the session's governed branch.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "table": { "type": "string" }
+                }
+            }),
+        },
+        ToolDescriptor {
+            name: "session_merge",
+            description: "Merge the session's governed branch into its parent after verifying role privileges and zero conflicts.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean", "default": false }
+                }
+            }),
+        },
+        ToolDescriptor {
+            name: "session_close",
+            description: "Close and optionally drop the session's governed branch.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "drop": { "type": "boolean", "default": true }
+                }
             }),
         },
     ]
@@ -394,7 +438,7 @@ pub fn call_tool(db: Option<&EmbeddedDatabase>, name: &str, args: JsonValue) -> 
     let epoch_before = db.map(|d| d.result_cache_epoch());
 
     // Cache-hit short-circuit. Read-only tools only.
-    if let Some(cached) = result_cache::try_get(database, epoch_before, name, &args) {
+    if let Some(cached) = result_cache::try_get_with_db(db, database, epoch_before, name, &args) {
         return cached;
     }
 
@@ -403,7 +447,7 @@ pub fn call_tool(db: Option<&EmbeddedDatabase>, name: &str, args: JsonValue) -> 
     // Populate cache (no-op for non-read-only tools, error outcomes, or when
     // the database was written while the handler ran).
     let epoch_now = db.map(|d| d.result_cache_epoch());
-    result_cache::insert(database, epoch_before, epoch_now, name, &args, &outcome);
+    result_cache::insert_with_db(db, database, epoch_before, epoch_now, name, &args, &outcome);
 
     // Bump generation on writes — invalidates everything cached so far.
     if !outcome.is_error && result_cache::writes(name) {
@@ -427,13 +471,35 @@ fn call_tool_inner(db: Option<&EmbeddedDatabase>, name: &str, args: JsonValue) -
         "heliosdb_branch_diff" => require_db(db, "heliosdb_branch_diff", |d| do_branch_diff(d, args)),
         "heliosdb_search" => require_db(db, "heliosdb_search", |d| do_search(d, args)),
         "heliosdb_time_travel" => require_db(db, "heliosdb_time_travel", |d| do_time_travel(d, args)),
+        "session_open" => require_db(db, "session_open", |d| do_session_open(d, args)),
+        "session_diff" => require_db(db, "session_diff", |d| do_session_diff(d, args)),
+        "session_merge" => require_db(db, "session_merge", |d| do_session_merge(d, args)),
+        "session_close" => require_db(db, "session_close", |d| do_session_close(d, args)),
 
-        "heliosdb_bm25_index" => do_bm25_index(args),
-        "heliosdb_hybrid_search" => do_hybrid_search(args),
-        "heliosdb_graph_add_edge" => do_graph_add_edge(args),
-        "heliosdb_graph_traverse" => do_graph_traverse(args),
-        "heliosdb_graph_path" => do_graph_path(args),
-        "heliosdb_embed_and_store" => do_embed_and_store(args),
+        "heliosdb_bm25_index" => match db {
+            Some(d) => super::durable_tools::bm25_index(d, args),
+            None => do_bm25_index(args),
+        },
+        "heliosdb_hybrid_search" => match db {
+            Some(d) => super::durable_tools::hybrid_search_durable(d, args),
+            None => do_hybrid_search(args),
+        },
+        "heliosdb_graph_add_edge" => match db {
+            Some(d) => super::durable_tools::graph_add_edge(d, args),
+            None => do_graph_add_edge(args),
+        },
+        "heliosdb_graph_traverse" => match db {
+            Some(d) => super::durable_tools::graph_traverse_durable(d, args),
+            None => do_graph_traverse(args),
+        },
+        "heliosdb_graph_path" => match db {
+            Some(d) => super::durable_tools::graph_path_durable(d, args),
+            None => do_graph_path(args),
+        },
+        "heliosdb_embed_and_store" => match db {
+            Some(d) => super::durable_tools::embed_and_store(d, args),
+            None => do_embed_and_store(args),
+        },
 
         other => super::auto_register::try_call(db, other, args)
             .unwrap_or_else(|| ToolOutcome::err(format!("unknown tool '{other}'"))),
@@ -480,29 +546,29 @@ struct QueryInput {
     sql: String,
     #[serde(default)]
     params: Vec<JsonValue>,
-    #[serde(default = "default_branch")]
-    branch: String,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SchemaInput {
     table: String,
-    #[serde(default = "default_branch")]
-    branch: String,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ListTablesInput {
-    #[serde(default = "default_branch")]
-    branch: String,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CreateTableInput {
     name: String,
     columns: Vec<ColumnDef>,
-    #[serde(default = "default_branch")]
-    branch: String,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -520,8 +586,8 @@ struct ColumnDef {
 struct InsertInput {
     table: String,
     rows: Vec<serde_json::Map<String, JsonValue>>,
-    #[serde(default = "default_branch")]
-    branch: String,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -562,18 +628,22 @@ struct SearchInput {
     vector: Vec<f32>,
     #[serde(default = "default_vector_column")]
     vector_column: String,
+    #[serde(default)]
+    metric: Option<String>,
     #[serde(default = "default_top_k")]
     top_k: usize,
-    #[serde(default = "default_branch")]
-    branch: String,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TimeTravelInput {
     sql: String,
+    #[serde(default)]
+    params: Vec<JsonValue>,
     timestamp: String,
-    #[serde(default = "default_branch")]
-    branch: String,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 fn default_branch() -> String {
@@ -592,7 +662,7 @@ fn default_true() -> bool {
 // ---- DB-backed handlers ------------------------------------------------
 
 fn kept_len(p: &JsonValue) -> usize {
-    p["rows"].as_array().map_or(0, Vec::len)
+    p.get("rows").and_then(JsonValue::as_array).map_or(0, Vec::len)
 }
 
 fn do_query(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
@@ -603,9 +673,12 @@ fn do_query(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     if let Err(e) = super::principal::current_policy().check(&input.sql) {
         return governed::refusal(&e);
     }
+    let effective_branch = match super::principal::resolve_branch(db, input.branch.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return governed::engine_error("query failed", &e),
+    };
     let params: Vec<Value> = input.params.iter().map(json_to_value).collect();
-    let run = |d: &EmbeddedDatabase| d.query_params(&input.sql, &params);
-    let rows = match with_branch(db, &input.branch, run) {
+    let rows = match super::principal::query_params_in_context(db, Some(&effective_branch), &input.sql, &params) {
         Ok(r) => r,
         Err(e) => return governed::engine_error("query failed", &e),
     };
@@ -614,7 +687,7 @@ fn do_query(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         super::principal::current_caps(),
     );
     let mut payload = json!({
-        "branch": input.branch,
+        "branch": effective_branch,
         "row_count": rows.len(),
         "rows": kept,
     });
@@ -628,21 +701,22 @@ fn do_schema(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
-    // A role-bound session sees the columns of a table it may read: the
-    // probe runs through the gate, and a refusal reads the same whether the
-    // table is missing or forbidden.
+    let qtable = match governed::quote_ident(&input.table) {
+        Ok(t) => t,
+        Err(e) => return governed::refusal(&e),
+    };
+    let effective_branch = match super::principal::resolve_branch(db, input.branch.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return governed::engine_error("schema lookup failed", &e),
+    };
     if super::principal::role_bound() {
-        let qtable = match governed::quote_ident(&input.table) {
-            Ok(t) => t,
-            Err(e) => return governed::refusal(&e),
-        };
         let probe = format!("SELECT * FROM {qtable} LIMIT 0");
-        if let Err(e) = with_branch(db, &input.branch, |d| d.query(&probe, &[])) {
+        if let Err(e) = super::principal::query_params_in_context(db, Some(&effective_branch), &probe, &[]) {
             return governed::engine_error("schema lookup failed", &e);
         }
     }
     let lookup = |d: &EmbeddedDatabase| d.storage.catalog().get_table_schema(&input.table);
-    let schema = match with_branch(db, &input.branch, lookup) {
+    let schema = match with_branch(db, &effective_branch, lookup) {
         Ok(s) => s,
         Err(e) => return governed::engine_error("schema lookup failed", &e),
     };
@@ -660,7 +734,7 @@ fn do_schema(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         .collect();
     ToolOutcome::ok(json!({
         "table": input.table,
-        "branch": input.branch,
+        "branch": effective_branch,
         "columns": cols,
     }))
 }
@@ -670,24 +744,27 @@ fn do_list_tables(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
+    let effective_branch = match super::principal::resolve_branch(db, input.branch.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return governed::engine_error("list tables failed", &e),
+    };
     let run = |d: &EmbeddedDatabase| d.storage.catalog().list_tables();
-    let names = match with_branch(db, &input.branch, run) {
+    let names = match with_branch(db, &effective_branch, run) {
         Ok(r) => r,
-        Err(e) => return ToolOutcome::err(format!("list tables failed: {e}")),
+        Err(e) => return governed::engine_error("list tables failed", &e),
     };
     let mut user_tables: Vec<String> = names
         .into_iter()
-        .filter(|n| !crate::storage::internal_relations::is_hidden_storage_table(n))
+        .filter(|n| !crate::storage::internal_relations::is_hidden_storage_table(n) && !n.starts_with("_helios_mcp_"))
         .collect();
-    // A role-bound session lists only the tables it holds a privilege on.
     if super::principal::role_bound() {
-        user_tables.retain(|t| visible_to_role(db, &input.branch, t));
+        user_tables.retain(|t| visible_to_role(db, &effective_branch, t));
     }
-    ToolOutcome::ok(json!({ "branch": input.branch, "tables": user_tables }))
+    ToolOutcome::ok(json!({ "branch": effective_branch, "tables": user_tables }))
 }
 
 /// True when the running role holds any table privilege on `table`. Asked
-/// through SQL, so the answer is the gate's; any failure hides the table.
+/// through SQL in the session, so the answer is the gate's; any failure hides the table.
 fn visible_to_role(db: &EmbeddedDatabase, branch: &str, table: &str) -> bool {
     let Ok(quoted) = governed::quote_ident(table) else {
         return false;
@@ -695,7 +772,7 @@ fn visible_to_role(db: &EmbeddedDatabase, branch: &str, table: &str) -> bool {
     let params = vec![Value::String(quoted)];
     let sql = "SELECT has_table_privilege($1, 'SELECT,INSERT,UPDATE,DELETE') \
                OR has_any_column_privilege($1, 'SELECT,INSERT,UPDATE')";
-    match with_branch(db, branch, |d| d.query_params(sql, &params)) {
+    match super::principal::query_params_in_context(db, Some(branch), sql, &params) {
         Ok(rows) => rows
             .first()
             .and_then(|t| t.values.first())
@@ -729,11 +806,17 @@ fn do_create_table(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Err(e) => return governed::refusal(&e),
     };
     let sql = format!("CREATE TABLE {qname} ({})", columns.join(", "));
-    let run = |d: &EmbeddedDatabase| d.execute(&sql);
-    match with_branch(db, &input.branch, run) {
+    if let Err(e) = super::principal::current_policy().check(&sql) {
+        return governed::refusal(&e);
+    }
+    let effective_branch = match super::principal::resolve_branch(db, input.branch.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return governed::engine_error("create table failed", &e),
+    };
+    match super::principal::execute_sql_in_context(db, Some(&effective_branch), &sql) {
         Ok(_) => ToolOutcome::ok(json!({
             "table": input.name,
-            "branch": input.branch,
+            "branch": effective_branch,
             "created": true,
         })),
         Err(e) => governed::engine_error("create table failed", &e),
@@ -759,32 +842,34 @@ fn do_insert(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
             }
         }
     }
-    let run = |d: &EmbeddedDatabase| -> crate::Result<usize> {
-        let mut inserted = 0usize;
-        for row in &input.rows {
-            // Every key passed `quote_ident` above.
-            let columns: Vec<String> = row.keys().filter_map(|k| governed::quote_ident(k).ok()).collect();
-            let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
-            let values: Vec<Value> = row.values().map(json_to_value).collect();
-            let sql = format!(
-                "INSERT INTO {} ({}) VALUES ({})",
-                qtable,
-                columns.join(", "),
-                placeholders.join(", ")
-            );
-            d.execute_params(&sql, &values)?;
-            inserted += 1;
-        }
-        Ok(inserted)
-    };
-    match with_branch(db, &input.branch, run) {
-        Ok(n) => ToolOutcome::ok(json!({
-            "table": input.table,
-            "branch": input.branch,
-            "inserted": n,
-        })),
-        Err(e) => governed::engine_error("insert failed", &e),
+    if let Err(e) = super::principal::current_policy().check(&format!("INSERT INTO {qtable} VALUES (1)")) {
+        return governed::refusal(&e);
     }
+    let effective_branch = match super::principal::resolve_branch(db, input.branch.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return governed::engine_error("insert failed", &e),
+    };
+    let mut inserted = 0usize;
+    for row in &input.rows {
+        let columns: Vec<String> = row.keys().filter_map(|k| governed::quote_ident(k).ok()).collect();
+        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
+        let values: Vec<Value> = row.values().map(json_to_value).collect();
+        let sql = format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            qtable,
+            columns.join(", "),
+            placeholders.join(", ")
+        );
+        if let Err(e) = super::principal::execute_params_in_context(db, Some(&effective_branch), &sql, &values) {
+            return governed::engine_error("insert failed", &e);
+        }
+        inserted += 1;
+    }
+    ToolOutcome::ok(json!({
+        "table": input.table,
+        "branch": effective_branch,
+        "inserted": inserted,
+    }))
 }
 
 fn do_branch_create(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
@@ -894,27 +979,41 @@ fn do_search(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
-    let (col, tbl) = match (
+    let (col, tbl, dist_fn) = match (
         governed::quote_ident(&input.vector_column),
         governed::quote_ident(&input.table),
+        governed::distance_function(input.metric.as_deref()),
     ) {
-        (Ok(c), Ok(t)) => (c, t),
-        (Err(e), _) | (_, Err(e)) => return governed::refusal(&e),
+        (Ok(c), Ok(t), Ok(f)) => (c, t, f),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return governed::refusal(&e),
     };
+    let caps = super::principal::current_caps();
     let sql = format!(
-        "SELECT *, vector_distance({col}, $1) AS distance \
+        "SELECT *, {dist_fn}({col}, $1) AS distance \
          FROM {tbl} ORDER BY distance LIMIT {k}",
-        k = input.top_k.min(super::principal::current_caps().max_rows),
+        k = input.top_k.min(caps.max_rows.max(1)),
     );
+    if let Err(e) = super::principal::current_policy().check(&sql) {
+        return governed::refusal(&e);
+    }
+    let effective_branch = match super::principal::resolve_branch(db, input.branch.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return governed::engine_error("search failed", &e),
+    };
     let params = vec![Value::Vector(input.vector)];
-    let run = |d: &EmbeddedDatabase| d.query_params(&sql, &params);
-    match with_branch(db, &input.branch, run) {
-        Ok(rows) => ToolOutcome::ok(json!({
-            "table": input.table,
-            "branch": input.branch,
-            "count": rows.len(),
-            "results": rows.iter().map(tuple_to_json).collect::<Vec<_>>(),
-        })),
+    match super::principal::query_params_in_context(db, Some(&effective_branch), &sql, &params) {
+        Ok(rows) => {
+            let (kept, truncated) = governed::cap_rows(rows.iter().map(tuple_to_json).collect(), caps);
+            let kept_count = kept.len();
+            let mut payload = json!({
+                "table": input.table,
+                "branch": effective_branch,
+                "count": kept_count,
+                "results": kept,
+            });
+            governed::mark_truncated(&mut payload, truncated, kept_count);
+            ToolOutcome::ok(payload)
+        }
         Err(e) => governed::engine_error("search failed", &e),
     }
 }
@@ -924,37 +1023,33 @@ fn do_time_travel(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
-    // Nano rewrites `AS OF TIMESTAMP 'iso'` natively; splice it onto the
-    // user's SQL so the query runs against the historical snapshot.
-    if let Err(e) = governed::StatementPolicy::with_classes(["select"]).check(&input.sql) {
-        return governed::refusal(&e);
-    }
     if let Err(e) = super::principal::current_policy().check(&input.sql) {
         return governed::refusal(&e);
     }
-    // The clause is appended after the statement: a comment would swallow it
-    // and the query would read the present instead of the past.
-    if input.sql.contains("--") || input.sql.contains("/*") {
-        return governed::refusal(&governed::GovError {
-            code: "invalid_input",
-            sqlstate: "22023",
-            message: "comments are not allowed in a time-travel query".into(),
-        });
-    }
-    let ts = match governed::timestamp_literal(&input.timestamp) {
-        Ok(t) => t,
+    let ts_dt = match governed::parse_timestamp_param(&input.timestamp) {
+        Ok(dt) => dt,
         Err(e) => return governed::refusal(&e),
     };
-    let rewritten = format!("{} AS OF TIMESTAMP '{}'", input.sql.trim().trim_end_matches(';'), ts);
-    let run = |d: &EmbeddedDatabase| d.query(&rewritten, &[]);
-    match with_branch(db, &input.branch, run) {
+    let mut params: Vec<Value> = input.params.iter().map(json_to_value).collect();
+    let ts_param_idx = params.len() + 1;
+    let rewritten = match governed::rewrite_time_travel_with_param(&input.sql, ts_param_idx) {
+        Ok(s) => s,
+        Err(e) => return governed::refusal(&e),
+    };
+    params.push(Value::Timestamp(ts_dt));
+
+    let effective_branch = match super::principal::resolve_branch(db, input.branch.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return governed::engine_error("time-travel query failed", &e),
+    };
+    match super::principal::query_params_in_context(db, Some(&effective_branch), &rewritten, &params) {
         Ok(rows) => {
             let (kept, truncated) = governed::cap_rows(
                 rows.iter().map(tuple_to_json).collect(),
                 super::principal::current_caps(),
             );
             let mut payload = json!({
-                "branch": input.branch,
+                "branch": effective_branch,
                 "timestamp": input.timestamp,
                 "count": rows.len(),
                 "rows": kept,
@@ -965,6 +1060,26 @@ fn do_time_travel(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         }
         Err(e) => governed::engine_error("time-travel query failed", &e),
     }
+}
+
+fn do_session_open(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let session = super::principal::current().unwrap_or_else(|| Arc::new(super::principal::McpSession::new(None)));
+    super::session_branch::open_for_session(db, &session, args)
+}
+
+fn do_session_diff(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let session = super::principal::current().unwrap_or_else(|| Arc::new(super::principal::McpSession::new(None)));
+    super::session_branch::diff_for_session(db, &session, args)
+}
+
+fn do_session_merge(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let session = super::principal::current().unwrap_or_else(|| Arc::new(super::principal::McpSession::new(None)));
+    super::session_branch::merge_for_session(db, &session, args)
+}
+
+fn do_session_close(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let session = super::principal::current().unwrap_or_else(|| Arc::new(super::principal::McpSession::new(None)));
+    super::session_branch::close_for_session(db, &session, args)
 }
 
 // ---- In-process tool input structs ------------------------------------

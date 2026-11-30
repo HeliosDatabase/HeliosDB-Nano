@@ -173,18 +173,35 @@ fn the_result_cache_does_not_cross_principals() {
 
 #[test]
 fn tools_that_work_past_the_gates_are_refused() {
+    // BM25 and graph tools are now SQL-backed when `db` is supplied (so they
+    // fail with 42501 when the role lacks CREATE/INSERT privileges); raw
+    // ungoverned branch tools remain refused in favour of `session_*` tools.
     let db = db();
     let s = session("agent");
     for (tool, args) in [
-        ("heliosdb_bm25_index", json!({ "name": "i", "documents": [] })),
-        ("heliosdb_graph_add_edge", json!({ "from": "a", "to": "b" })),
         ("heliosdb_branch_create", json!({ "name": "b1" })),
         ("heliosdb_branch_drop", json!({ "name": "b1" })),
         ("heliosdb_branch_list", json!({})),
+        ("heliosdb_branch_merge", json!({ "source": "b1" })),
+        ("heliosdb_branch_diff", json!({ "source": "b1" })),
     ] {
         let r = call_tool_in_session(Some(&db), &s, tool, args);
         assert!(r.is_error, "{tool}");
         assert_eq!(r.payload["code"], "tool_unavailable", "{tool}");
+    }
+    for (tool, args) in [
+        ("heliosdb_bm25_index", json!({ "name": "i", "documents": [] })),
+        (
+            "heliosdb_graph_add_edge",
+            json!({
+                "from": "00000000-0000-0000-0000-000000000001",
+                "to": "00000000-0000-0000-0000-000000000002"
+            }),
+        ),
+    ] {
+        let r = call_tool_in_session(Some(&db), &s, tool, args);
+        assert!(r.is_error, "{tool}");
+        assert_eq!(r.payload["code"], "permission_or_missing", "{tool}");
     }
 }
 

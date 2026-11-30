@@ -125,6 +125,7 @@ pub fn read_only(tool_name: &str) -> bool {
             | "heliosdb_hybrid_search"
             | "heliosdb_graph_traverse"
             | "heliosdb_graph_path"
+            | "session_diff"
             // LSP-shaped tools — all reads against `_hdb_code_*`
             | "helios_lsp_definition"
             | "helios_lsp_references"
@@ -157,6 +158,9 @@ pub fn writes(tool_name: &str) -> bool {
             | "heliosdb_branch_create"
             | "heliosdb_branch_merge"
             | "heliosdb_branch_drop"
+            | "session_open"
+            | "session_merge"
+            | "session_close"
             | "heliosdb_graph_add_edge"
             | "heliosdb_embed_and_store"
             | "heliosdb_bm25_index"
@@ -180,33 +184,44 @@ fn canonicalise(v: &JsonValue) -> JsonValue {
     }
 }
 
-/// `database` is `StorageEngine::instance_id` for a DB-backed tool and `None`
-/// for an in-process one. Ids are never reused within a process, so an entry
-/// cached for a database that has since been dropped can never be handed to a
-/// later database — see `StorageEngine::instance_id`.
-///
-/// The key also names who asks: the role an MCP session is bound to, or the
-/// account of the HTTP request (`privileges::request::account`). Two roles
-/// with different grants or row policies never share an answer. The branch is
-/// part of the arguments.
-fn cache_key(database: Option<u64>, tool_name: &str, args: &JsonValue) -> String {
-    let who = crate::privileges::request::account();
-    let who = who.as_deref().unwrap_or("");
+/// Keyed by `(database, role, branch, row_security, tool_name, canonical_args)`
+/// so two roles, branches, or `row_security` states never share cached rows.
+fn cache_key_with_db(
+    db: Option<&crate::EmbeddedDatabase>,
+    database: Option<u64>,
+    tool_name: &str,
+    args: &JsonValue,
+) -> String {
+    let who = super::principal::current()
+        .and_then(|s| s.role().map(str::to_string))
+        .or_else(|| crate::privileges::request::account().map(|a| a.to_string()))
+        .unwrap_or_default();
+    let branch = super::principal::current_effective_branch(args.get("branch").and_then(|v| v.as_str()));
+    let row_security = super::principal::current_row_security(db);
+    let canon = canonicalise(args);
     match database {
-        Some(id) => format!("db{id}::as={who}::{tool_name}::{}", canonicalise(args)),
-        None => format!("nodb::as={who}::{tool_name}::{}", canonicalise(args)),
+        Some(id) => format!("db{id}::role={who}::branch={branch}::rowsec={row_security}::{tool_name}::{canon}"),
+        None => format!("nodb::role={who}::branch={branch}::rowsec={row_security}::{tool_name}::{canon}"),
     }
 }
 
-/// Look up `(database, tool_name, args)` in the cache. Returns `None` for
-/// non-read-only tools, on miss, on TTL expiry, on generation-mismatch and
-/// when the database was written since the entry was computed (`epoch` is the
-/// database's current engine epoch, `None` for in-process tools).
+/// Look up `(database, tool_name, args)` in the cache.
+#[allow(dead_code)]
 pub(crate) fn try_get(database: Option<u64>, epoch: DbEpoch, tool_name: &str, args: &JsonValue) -> Option<ToolOutcome> {
+    try_get_with_db(None, database, epoch, tool_name, args)
+}
+
+pub(crate) fn try_get_with_db(
+    db: Option<&crate::EmbeddedDatabase>,
+    database: Option<u64>,
+    epoch: DbEpoch,
+    tool_name: &str,
+    args: &JsonValue,
+) -> Option<ToolOutcome> {
     if !read_only(tool_name) {
         return None;
     }
-    let key = cache_key(database, tool_name, args);
+    let key = cache_key_with_db(db, database, tool_name, args);
     let mut guard = CACHE.lock().ok()?;
     if guard.disabled {
         return None;
@@ -236,13 +251,21 @@ pub(crate) fn try_get(database: Option<u64>, epoch: DbEpoch, tool_name: &str, ar
     Some(entry.outcome)
 }
 
-/// Insert `(database, tool_name, args, outcome)` into the cache. No-op for
-/// non-read-only tools or for error outcomes (transient errors
-/// shouldn't poison-pill the cache). `epoch_before` is the engine epoch read
-/// BEFORE the handler ran and `epoch_now` the one read after it: when they
-/// differ a write happened while the handler was computing, so the outcome may
-/// mix old and new state and is not published.
+/// Insert `(database, tool_name, args, outcome)` into the cache.
+#[allow(dead_code)]
 pub(crate) fn insert(
+    database: Option<u64>,
+    epoch_before: DbEpoch,
+    epoch_now: DbEpoch,
+    tool_name: &str,
+    args: &JsonValue,
+    outcome: &ToolOutcome,
+) {
+    insert_with_db(None, database, epoch_before, epoch_now, tool_name, args, outcome);
+}
+
+pub(crate) fn insert_with_db(
+    db: Option<&crate::EmbeddedDatabase>,
     database: Option<u64>,
     epoch_before: DbEpoch,
     epoch_now: DbEpoch,
@@ -253,7 +276,7 @@ pub(crate) fn insert(
     if !read_only(tool_name) || outcome.is_error || epoch_before != epoch_now {
         return;
     }
-    let key = cache_key(database, tool_name, args);
+    let key = cache_key_with_db(db, database, tool_name, args);
     let mut guard = match CACHE.lock() {
         Ok(g) => g,
         Err(_) => return,
