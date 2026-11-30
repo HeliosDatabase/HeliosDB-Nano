@@ -2409,9 +2409,7 @@ async fn run(cli: Cli) -> Result<()> {
                             record.reason
                         );
                         replication.role = record.replication.role.clone();
-                        if let Some(host) = record.replication.primary_host {
-                            replication.primary_host = Some(host);
-                        }
+                        replication.primary_host = record.replication.primary_host.clone();
                         // A standby that followed over TLS keeps doing so (a
                         // restart never drops to plaintext): TLS, its CA and
                         // server name, unless the command line names its own.
@@ -2423,6 +2421,8 @@ async fn run(cli: Cli) -> Result<()> {
                             if replication.primary_tls_server_name.is_none() {
                                 replication.primary_tls_server_name = record.replication.primary_tls_server_name;
                             }
+                        } else if record.replication.role != "standby" {
+                            replication.primary_tls = None;
                         }
                     }
                 }
@@ -3415,6 +3415,13 @@ async fn start_server(
     server_runtime_config.mark_server_active();
     #[cfg(unix)]
     heliosdb_nano::runtime_config::spawn_sighup_reload(Arc::clone(&server_runtime_config));
+    #[cfg(feature = "ha-tier1")]
+    if !memory_mode {
+        match heliosdb_nano::replication::online_ops::membership::load_refused_standbys(&data_dir) {
+            Ok(ids) => heliosdb_nano::replication::ha_state::ha_state().set_refused_standbys(ids),
+            Err(err) => tracing::warn!("could not load refused standbys deny-list: {err}"),
+        }
+    }
     // Spec P5.1 §11.A: a fenced primary's directory opened fenced (its write
     // gate); every surface of the process says so before any listener
     // accepts a session — read-only, `fenced`, `/ready` 503.
@@ -3706,6 +3713,9 @@ async fn start_server(
             data_dir: (!memory_mode).then(|| data_dir.clone()),
             switchover: node_switchover.clone(),
             active_archive: Arc::clone(&active_archive),
+            pg_addr,
+            tls_cert: tls_cert.clone(),
+            tls_key: tls_key.clone(),
         }));
     }
     drop(service_requests_tx);
@@ -4423,6 +4433,13 @@ async fn start_server(
                             (Err(error), _, _) => Err(error.to_string()),
                         };
                         let _ = reply.send(served);
+                    }
+                    #[cfg(feature = "ha-tier1")]
+                    Some(ServiceRequest::TakeStandby { reply }) => {
+                        if let Some(forward) = serving_forward.take() {
+                            forward.abort();
+                        }
+                        let _ = reply.send(standby_runtime.take());
                     }
                     #[cfg(not(feature = "ha-tier1"))]
                     Some(request) => match request {},
@@ -6523,7 +6540,7 @@ enum GateOutcome {
 /// A physical standby's runtime, owned by `start_server` (see the section
 /// comment). Dropping it asks the supervisor to stop.
 #[cfg(feature = "ha-tier1")]
-struct StandbyRuntime {
+pub(crate) struct StandbyRuntime {
     posture: heliosdb_nano::standby_posture::PostureHandle,
     /// The serving database, once the store is attached.
     store: tokio::sync::watch::Receiver<Option<std::sync::Arc<EmbeddedDatabase>>>,
@@ -6989,6 +7006,83 @@ impl StandbyRuntime {
             }
         }
     }
+
+    /// Cleanly detach and close the standby's store so `ALTER REPLICATION SET PRIMARY`
+    /// can fast-forward/tail-verify the directory and start a fresh [`StandbyRuntime`].
+    pub(crate) async fn close_for_repoint(
+        mut self,
+        serving: &tokio::sync::watch::Sender<std::sync::Arc<EmbeddedDatabase>>,
+        services: &tokio::sync::mpsc::UnboundedSender<ServiceRequest>,
+    ) -> std::result::Result<(), String> {
+        use heliosdb_nano::protocol::postgres::sessions::{
+            registry, TerminateCause, TerminateScope, TERMINATE_DRAIN_TIMEOUT,
+        };
+        heliosdb_nano::replication::promote::online::uninstall();
+        self.promotion = None;
+        let detached = self.store_tx.send_replace(None);
+        let placeholder_id = self.placeholder.storage.instance_id();
+        drop(serving.send_replace(std::sync::Arc::clone(&self.placeholder)));
+
+        let (generation, targets) = registry().push_scoped(
+            TerminateCause::Promotion,
+            TerminateScope::NotServedBy(placeholder_id),
+            "terminating connection: standby is re-pointing to a new primary; reconnect".to_string(),
+        );
+        let _ = registry().drain(generation, targets, TERMINATE_DRAIN_TIMEOUT).await;
+        if let Some(ref db) = detached {
+            let store_id = db.storage.instance_id();
+            let deadline = tokio::time::Instant::now() + DEMOTION_STEP_BOUND;
+            while !registry().holders_of(store_id).is_empty() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("PostgreSQL sessions still hold the standby store after 60 s".to_string());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+
+        let supervisor = {
+            let mut slot = self.control.supervisor.lock();
+            self.control.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            slot.take()
+        };
+        if let Some(supervisor) = supervisor {
+            let _ = supervisor.stop.send(true);
+            if tokio::time::timeout(DEMOTION_STEP_BOUND, supervisor.task)
+                .await
+                .is_err()
+            {
+                return Err("the physical standby receiver did not stop within 60 s".to_string());
+            }
+        }
+        let (done, stopped) = tokio::sync::oneshot::channel();
+        if services.send(ServiceRequest::StopCascade { done }).is_ok() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), stopped).await;
+        }
+
+        if let Some(database) = detached {
+            let handles = StoreHandles::of(&database);
+            let deadline = tokio::time::Instant::now() + DEMOTION_STEP_BOUND;
+            while std::sync::Arc::strong_count(&database) > 1 {
+                if tokio::time::Instant::now() >= deadline {
+                    let holders = std::sync::Arc::strong_count(&database) - 1;
+                    return Err(release_diagnostics(holders, &handles, DEMOTION_STEP_BOUND));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if let Some(ref plan) = self.plan {
+                plan.tracker.release_live_readers();
+            }
+            drop(self);
+            close_off_worker(database);
+            while !handles.closed() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(release_diagnostics(0, &handles, DEMOTION_STEP_BOUND));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "ha-tier1")]
@@ -7193,6 +7287,10 @@ enum ServiceRequest {
         ha: Box<HAConfig>,
         config: Box<Config>,
         reply: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    },
+    #[cfg(feature = "ha-tier1")]
+    TakeStandby {
+        reply: tokio::sync::oneshot::Sender<Option<StandbyRuntime>>,
     },
 }
 
@@ -8285,6 +8383,413 @@ impl NodeSwitchover {
             }
         }
         Err(last)
+    }
+
+    /// Derive effective config + HA config for `SET ROLE PRIMARY` on a running standalone node.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn evaluate_role_primary(
+        &self,
+        runtime_config: Option<&heliosdb_nano::runtime_config::RuntimeConfig>,
+        pg_addr: std::net::SocketAddr,
+        tls_cert: Option<&PathBuf>,
+        tls_key: Option<&PathBuf>,
+        create_export: bool,
+    ) -> (
+        Vec<heliosdb_nano::replication::online_ops::CheckRow>,
+        Option<(
+            HAConfig,
+            Option<heliosdb_nano::replication::physical_tls::ReplicationServerTls>,
+            BoundReplication,
+        )>,
+    ) {
+        use heliosdb_nano::replication::online_ops::CheckRow;
+        let mut rows = Vec::new();
+        let mut base_config = self.config.clone();
+        let mut base_ha = self.ha.clone();
+        if let Some(rc) = runtime_config {
+            let live = rc.live();
+            if live.replication.token_file.is_some() {
+                base_config.replication.token_file = live.replication.token_file.clone();
+                base_ha.token_file = live.replication.token_file.clone();
+            }
+            base_config.replication.replication_port = live.replication.replication_port;
+            base_ha.replication_port = live.replication.replication_port;
+            base_config.replication.sync_mode = live.replication.sync_mode.clone();
+            base_ha.sync_mode = live.replication.sync_mode.clone();
+            base_config.replication.min_acks = live.replication.min_acks;
+            base_ha.min_acks = live.replication.min_acks;
+            base_config.replication.sync_timeout_ms = live.replication.sync_timeout_ms;
+            base_ha.sync_timeout_ms = live.replication.sync_timeout_ms;
+            base_config.replication.sync_timeout_action = live.replication.sync_timeout_action.clone();
+            base_ha.sync_timeout_action = live.replication.sync_timeout_action.clone();
+        }
+
+        let Some(ref tok_path) = base_config.replication.token_file else {
+            rows.push(CheckRow {
+                check: "token_file",
+                ok: false,
+                detail: "physical replication requires --replication-token-file or [replication] token_file"
+                    .to_string(),
+            });
+            return (rows, None);
+        };
+        match heliosdb_nano::replication::read_replication_token(tok_path) {
+            Ok(_) => rows.push(CheckRow {
+                check: "token_file",
+                ok: true,
+                detail: format!("replication token verified ({})", tok_path.display()),
+            }),
+            Err(err) => {
+                rows.push(CheckRow {
+                    check: "token_file",
+                    ok: false,
+                    detail: format!("invalid replication token {}: {err}", tok_path.display()),
+                });
+                return (rows, None);
+            }
+        }
+
+        let plan = PrimaryPlan {
+            data_dir: self.data_dir.clone(),
+            config: base_config,
+            ha: base_ha,
+            tls_cert: tls_cert.cloned(),
+            tls_key: tls_key.cloned(),
+            tls_post_quantum: self.tls_post_quantum,
+        };
+        let (_cfg, ha, tls) = match plan.derive(create_export) {
+            Ok(derived) => {
+                rows.push(CheckRow {
+                    check: "tls_and_source",
+                    ok: true,
+                    detail: format!(
+                        "physical source configuration valid ({})",
+                        if tls_cert.is_some() || plan.ha.replication_tls.tls_cert_path.is_some() {
+                            "TLS"
+                        } else {
+                            "plaintext loopback"
+                        }
+                    ),
+                });
+                derived
+            }
+            Err(err) => {
+                rows.push(CheckRow {
+                    check: "tls_and_source",
+                    ok: false,
+                    detail: err.to_string(),
+                });
+                return (rows, None);
+            }
+        };
+
+        let bound = match bind_primary_replication(&ha, pg_addr, tls.is_some()).await {
+            Ok(bound) => {
+                rows.push(CheckRow {
+                    check: "replication_port",
+                    ok: true,
+                    detail: format!("replication listener {} available", bound.address),
+                });
+                bound
+            }
+            Err(err) => {
+                rows.push(CheckRow {
+                    check: "replication_port",
+                    ok: false,
+                    detail: err.to_string(),
+                });
+                return (rows, None);
+            }
+        };
+
+        rows.push(CheckRow {
+            check: "wal_retention",
+            ok: true,
+            detail: "checkpoint bootstrap and live WAL streaming active immediately; extended RocksDB wal_retention_secs/wal_retention_size_mb apply on next restart".to_string(),
+        });
+
+        (rows, Some((ha, tls, bound)))
+    }
+
+    pub(crate) async fn execute_set_role_primary(
+        self: &std::sync::Arc<Self>,
+        ha: HAConfig,
+        tls: Option<heliosdb_nano::replication::physical_tls::ReplicationServerTls>,
+        bound: BoundReplication,
+    ) -> std::result::Result<(String, String), String> {
+        let Some(store) = self.store.lock().clone() else {
+            return Err("this server holds no database store".to_string());
+        };
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.services
+            .send(ServiceRequest::ServePrimary {
+                engine: std::sync::Arc::clone(&store.storage),
+                ha: Box::new(ha),
+                tls,
+                listener: Some(bound),
+                reply,
+            })
+            .map_err(|_| "the server's main loop is gone".to_string())?;
+        let endpoint = answer
+            .await
+            .map_err(|_| "the server's main loop did not answer".to_string())??
+            .unwrap_or_else(|| "none".to_string());
+
+        let http_holds = self.http_holds_store.load(std::sync::atomic::Ordering::Acquire);
+        self.serve_store(std::sync::Arc::clone(&store), http_holds);
+
+        let epoch = store.storage.replication_epoch();
+        let binding = heliosdb_nano::replication::role_override::binding_at(&self.data_dir, epoch)?;
+        let role = heliosdb_nano::replication::role_override::RoleOverride::primary(
+            binding,
+            format!("ALTER REPLICATION SET ROLE PRIMARY: serving on {endpoint}"),
+        );
+        heliosdb_nano::replication::role_override::write_role_override(&self.data_dir, &role)?;
+
+        Ok((
+            "primary".to_string(),
+            format!(
+                "replication listener opened on {endpoint}; checkpoint bootstrap and live WAL streaming active (extended RocksDB WAL retention settings apply on next restart)"
+            ),
+        ))
+    }
+
+    pub(crate) async fn execute_set_role_standalone(&self) -> std::result::Result<(String, String), String> {
+        let Some(store) = self.store.lock().clone() else {
+            return Err("this server holds no database store".to_string());
+        };
+        let _ = heliosdb_nano::replication::history::load_or_create_primary_history(&self.data_dir)
+            .map_err(|e| e.to_string())?;
+        let (done, stopped) = tokio::sync::oneshot::channel();
+        self.services
+            .send(ServiceRequest::StopPrimary { done })
+            .map_err(|_| "the server's main loop is gone".to_string())?;
+        let _ = tokio::time::timeout(DEMOTION_STEP_BOUND, stopped)
+            .await
+            .map_err(|_| "stopping the replication source timed out".to_string())?;
+
+        heliosdb_nano::replication::promote::switchover::uninstall();
+        let state = heliosdb_nano::replication::ha_state::ha_state();
+        state.set_replication_serving(false);
+        state.set_sequence_source(None);
+        state.update_role_metadata(
+            heliosdb_nano::replication::ha_state::HARole::Standalone,
+            None,
+            self.ha.replication_port,
+        );
+        heliosdb_nano::standby_posture::clear_node_status();
+
+        let epoch = store.storage.replication_epoch();
+        let binding = heliosdb_nano::replication::role_override::binding_at(&self.data_dir, epoch)?;
+        let role = heliosdb_nano::replication::role_override::RoleOverride::standalone(
+            binding,
+            "ALTER REPLICATION SET ROLE STANDALONE: stopped replication listener",
+        );
+        heliosdb_nano::replication::role_override::write_role_override(&self.data_dir, &role)?;
+        Ok((
+            "standalone".to_string(),
+            "stopped replication listener and WAL archiver; node role persisted as standalone".to_string(),
+        ))
+    }
+
+    /// Preflight probe for `ALTER REPLICATION [CHECK] SET PRIMARY '<endpoint>'` on a standby.
+    pub(crate) async fn probe_repoint_target(
+        &self,
+        endpoint: &str,
+        standby_epoch: u64,
+    ) -> std::result::Result<(uuid::Uuid, u64, bool), String> {
+        use heliosdb_nano::replication::checkpoint_transfer::physical_stage_history;
+        use heliosdb_nano::replication::physical_wire::{
+            PeerRole, PhysicalClient, ReceiverIdentity, WireLimits, WireSyncMode,
+        };
+        let standby_history = physical_stage_history(&self.data_dir).map_err(|e| {
+            format!(
+                "{} is not an installed physical standby ({e}); run `heliosdb-nano recover --from-primary --primary-host {endpoint} --replace --data-dir {} --then stop`",
+                self.data_dir.display(),
+                self.data_dir.display()
+            )
+        })?;
+        let pair_tls = self.ha.replication_tls.primary_tls == Some(true);
+        let (sources, transport) = self
+            .follow_transport(endpoint, pair_tls)
+            .map_err(|e| format!("cannot follow {endpoint}: {e}"))?;
+        let token = self.token().map_err(|e| e.to_string())?;
+        let limits = WireLimits {
+            frame_timeout: std::time::Duration::from_secs(3),
+            operation_timeout: std::time::Duration::from_secs(5),
+            ..physical_wire_limits(&self.ha.physical)
+        };
+        let identity = ReceiverIdentity {
+            node_id: uuid::Uuid::new_v4(),
+            role: PeerRole::Resync,
+            epoch: heliosdb_nano::replication::epoch::INITIAL_EPOCH,
+            pg_port: 0,
+            sync_mode: WireSyncMode::Async,
+        };
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let mut last = String::from("no address");
+        for source in sources {
+            match PhysicalClient::connect_replication(
+                source,
+                &transport,
+                &token,
+                identity.hello(None, None),
+                limits,
+                shutdown.clone(),
+            )
+            .await
+            {
+                Ok(client) => {
+                    let ok = client.hello_ok().clone();
+                    let _ = client.close().await;
+                    if ok.history != standby_history {
+                        return Err(format!(
+                            "target primary {endpoint} serves dataset history {}, whereas this standby follows {standby_history}: diverged dataset history is refused; stop this node and rebuild with `heliosdb-nano recover --from-primary --primary-host {endpoint} --replace --data-dir {} --then stop`",
+                            ok.history,
+                            self.data_dir.display()
+                        ));
+                    }
+                    if ok.epoch < standby_epoch {
+                        return Err(format!(
+                            "target primary {endpoint} serves older epoch {} < this standby's epoch {standby_epoch}; point at the current primary or rebuild offline with `heliosdb-nano recover --from-primary --primary-host {endpoint} --replace --data-dir {} --then stop`",
+                            ok.epoch,
+                            self.data_dir.display()
+                        ));
+                    }
+                    return Ok((standby_history, ok.epoch, transport.tls.is_some()));
+                }
+                Err(err) => last = err.to_string(),
+            }
+        }
+        Err(format!("cannot connect to target primary {endpoint}: {last}"))
+    }
+
+    /// Execute `ALTER REPLICATION SET PRIMARY '<endpoint>'` on a running standby.
+    pub(crate) async fn execute_repoint(
+        &self,
+        endpoint: &str,
+        history: uuid::Uuid,
+        pair_tls: bool,
+    ) -> std::result::Result<(String, u64, String), String> {
+        use heliosdb_nano::replication::recover_primary::{
+            recover_from_primary, DirectoryState, PrimaryRecoverOptions,
+        };
+        let data_dir = self.resolved_data_dir()?;
+        let (sources, transport) = self
+            .follow_transport(endpoint, pair_tls)
+            .map_err(|e| format!("cannot follow {endpoint}: {e}"))?;
+        let token = self.token().map_err(|e| e.to_string())?;
+
+        let (take_tx, take_rx) = tokio::sync::oneshot::channel();
+        self.services
+            .send(ServiceRequest::TakeStandby { reply: take_tx })
+            .map_err(|_| "the server's main loop is gone".to_string())?;
+        let runtime = take_rx
+            .await
+            .map_err(|_| "the server's main loop did not answer".to_string())?
+            .ok_or_else(|| "this node is not running a physical standby runtime".to_string())?;
+
+        runtime.close_for_repoint(&self.serving, &self.services).await?;
+
+        let mut stage = data_dir.as_os_str().to_os_string();
+        stage.push(".repoint-stage");
+        let mut config = self.config.clone();
+        config.storage.path = Some(data_dir.clone());
+        config.storage.memory_only = false;
+        let options = PrimaryRecoverOptions {
+            data_dir: data_dir.clone(),
+            layout: DirectoryState::Physical { history },
+            config: config.clone(),
+            primary_host: endpoint.to_string(),
+            sources,
+            transport,
+            token,
+            wire: physical_wire_limits(&self.ha.physical),
+            full: false,
+            no_full_copy: true,
+            full_copy_threshold: 100,
+            leaf_bytes: 4 * 1024 * 1024,
+            replace: false,
+            stage_dir: PathBuf::from(stage),
+        };
+
+        if let Err(err) = recover_from_primary(&options, &mut |line| info!("{line}")).await {
+            // Restore standby runtime on previous configuration so listeners stay coherent.
+            let prev_ha = Box::new(self.ha.clone());
+            let prev_cfg = Box::new(config);
+            let (r_tx, r_rx) = tokio::sync::oneshot::channel();
+            if self
+                .services
+                .send(ServiceRequest::ServeStandby {
+                    ha: prev_ha,
+                    config: prev_cfg,
+                    reply: r_tx,
+                })
+                .is_ok()
+            {
+                let _ = r_rx.await;
+            }
+            return Err(format!(
+                "online standby re-point to {endpoint} refused ({err}); rebuild offline if diverged with `heliosdb-nano recover --from-primary --primary-host {endpoint} --replace --data-dir {} --then stop`",
+                data_dir.display()
+            ));
+        }
+
+        let binding = heliosdb_nano::replication::role_override::current_binding(&data_dir)?
+            .ok_or_else(|| format!("{} holds no store after re-point", data_dir.display()))?;
+        let new_epoch = binding.epoch;
+        let follow_tls = pair_tls.then(|| {
+            (
+                self.ha.replication_tls.primary_tls_ca_path.clone(),
+                self.ha.replication_tls.primary_tls_server_name.clone(),
+            )
+        });
+        let role = heliosdb_nano::replication::role_override::RoleOverride::standby(
+            endpoint.to_string(),
+            follow_tls,
+            binding,
+            format!("ALTER REPLICATION SET PRIMARY '{endpoint}' (epoch {new_epoch})"),
+        );
+        heliosdb_nano::replication::role_override::write_role_override(&data_dir, &role)?;
+
+        let mut ha = self.ha.clone();
+        ha.role = "standby".to_string();
+        ha.primary_host = Some(endpoint.to_string());
+        ha.archive_sources = None;
+        if pair_tls {
+            ha.replication_tls.primary_tls = Some(true);
+        }
+        config.replication.role = "standby".to_string();
+        config.replication.primary_host = Some(endpoint.to_string());
+        if pair_tls {
+            config.replication.primary_tls = Some(true);
+        }
+
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.services
+            .send(ServiceRequest::ServeStandby {
+                ha: Box::new(ha),
+                config: Box::new(config),
+                reply,
+            })
+            .map_err(|_| "the server's main loop is gone".to_string())?;
+        answer
+            .await
+            .map_err(|_| "the server's main loop did not answer".to_string())??;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            if heliosdb_nano::standby_posture::standby().is_some_and(|h| h.snapshot().ready()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        Ok((
+            endpoint.to_string(),
+            new_epoch,
+            format!("following primary {endpoint} at epoch {new_epoch} (persisted beside data directory)"),
+        ))
     }
 
     /// The data directory, resolved (the rewind's stage checks refuse a `..`

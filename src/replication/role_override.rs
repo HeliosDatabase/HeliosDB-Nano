@@ -152,17 +152,29 @@ impl RoleOverride {
         }
     }
 
+    /// The override of a node transitioned back to standalone mode (`ALTER REPLICATION SET ROLE STANDALONE`).
+    pub fn standalone(directory: DirectoryBinding, reason: impl Into<String>) -> Self {
+        Self {
+            replication: ReplicationRole {
+                role: "standalone".to_string(),
+                ..ReplicationRole::default()
+            },
+            directory,
+            reason: reason.into(),
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         let role = &self.replication;
         let shape = match (role.role.as_str(), &role.primary_host) {
-            ("primary", None) => role.primary_tls.is_none() && role.primary_tls_ca_path.is_none(),
+            ("primary" | "standalone", None) => role.primary_tls.is_none() && role.primary_tls_ca_path.is_none(),
             ("standby", Some(host)) => !host.trim().is_empty() && host.len() <= 512,
             _ => false,
         };
         if !shape {
             return Err(format!(
-                "a role override is role = \"primary\" (no primary_host, no primary TLS) or role = \"standby\" with \
-                 its primary_host, not {role:?}"
+                "a role override is role = \"primary\" | \"standalone\" (no primary_host, no primary TLS) or role = \
+                 \"standby\" with its primary_host, not {role:?}"
             ));
         }
         let directory = &self.directory;

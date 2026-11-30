@@ -4,13 +4,19 @@ use crate::NodeSwitchover;
 use heliosdb_nano::replication::fence::SharedArchive;
 use heliosdb_nano::replication::ha_state::{ha_state, HARole};
 use heliosdb_nano::replication::history::read_primary_history;
+use heliosdb_nano::replication::online_ops::membership::{
+    evaluate_admit_standby, evaluate_refuse_standby, evaluate_remove_standby, execute_admit_standby,
+    execute_refuse_standby, execute_remove_standby,
+};
 use heliosdb_nano::replication::online_ops::operator_fence::{
     evaluate_fence_checks, evaluate_unfence_checks, execute_operator_fence, execute_operator_unfence,
 };
+use heliosdb_nano::replication::online_ops::statement::TargetRole;
 use heliosdb_nano::replication::online_ops::{CheckRow, NodeOpsHost, OnlineOpError};
 use heliosdb_nano::replication::promote::switchover::{self, DemotionHost, DemotionPlan};
 use heliosdb_nano::runtime_config::RuntimeConfig;
 use heliosdb_nano::EmbeddedDatabase;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -23,12 +29,94 @@ pub(crate) struct ServerNodeOps {
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) switchover: Option<Arc<NodeSwitchover>>,
     pub(crate) active_archive: Arc<parking_lot::Mutex<Option<SharedArchive>>>,
+    pub(crate) pg_addr: SocketAddr,
+    pub(crate) tls_cert: Option<PathBuf>,
+    pub(crate) tls_key: Option<PathBuf>,
 }
 
 impl ServerNodeOps {
     fn pair_uses_tls(switchover: &NodeSwitchover) -> bool {
         switchover.ha.replication_tls.primary_tls == Some(true)
             || heliosdb_nano::standby_posture::node_block().is_some_and(|b| b.tls)
+    }
+
+    async fn evaluate_set_primary(
+        &self,
+        primary_host: &str,
+    ) -> (Vec<CheckRow>, Option<(Arc<NodeSwitchover>, Uuid, u64, bool)>) {
+        let mut rows = Vec::new();
+        let target = primary_host.trim();
+        if target.is_empty() {
+            rows.push(CheckRow {
+                check: "target_primary",
+                ok: false,
+                detail: "target primary endpoint must not be empty".to_string(),
+            });
+            return (rows, None);
+        }
+
+        let role = ha_state().get_role();
+        if role != HARole::Standby {
+            rows.push(CheckRow {
+                check: "role",
+                ok: false,
+                detail: format!(
+                    "ALTER REPLICATION SET PRIMARY runs on a physical standby; this node's role is {} (use DEMOTE TO '<host:port>' on a primary)",
+                    role.as_str()
+                ),
+            });
+            return (rows, None);
+        }
+        rows.push(CheckRow {
+            check: "role",
+            ok: true,
+            detail: "node role is standby".to_string(),
+        });
+
+        let Some(ref switchover) = self.switchover else {
+            rows.push(CheckRow {
+                check: "standby_runtime",
+                ok: false,
+                detail: "online standby re-pointing is not available on an archive-only or in-memory standby"
+                    .to_string(),
+            });
+            return (rows, None);
+        };
+        rows.push(CheckRow {
+            check: "standby_runtime",
+            ok: true,
+            detail: "physical standby supervisor ready".to_string(),
+        });
+
+        let standby_epoch = {
+            let db = Arc::clone(&self.serving_db.borrow());
+            if db.storage.is_physical_standby() {
+                db.storage.replication_epoch()
+            } else {
+                heliosdb_nano::standby_posture::standby().map_or(1, |h| h.snapshot().epoch)
+            }
+        };
+
+        match switchover.probe_repoint_target(target, standby_epoch).await {
+            Ok((history, target_epoch, pair_tls)) => {
+                rows.push(CheckRow {
+                    check: "target_primary",
+                    ok: true,
+                    detail: format!(
+                        "verified target {target} serving dataset {history} at epoch {target_epoch} (standby epoch {standby_epoch})"
+                    ),
+                });
+                (rows, Some((Arc::clone(switchover), history, target_epoch, pair_tls)))
+            }
+            Err(err) => {
+                rows.push(CheckRow {
+                    check: "target_primary",
+                    ok: false,
+                    detail: err,
+                });
+                (rows, None)
+            }
+        }
     }
 
     async fn evaluate_demote(
@@ -251,6 +339,254 @@ impl NodeOpsHost for ServerNodeOps {
 
     fn placeholder_for_release(&self) -> Option<Arc<EmbeddedDatabase>> {
         self.placeholder.clone()
+    }
+
+    async fn check_role(&self, target: TargetRole) -> Vec<CheckRow> {
+        let current = ha_state().get_role();
+        let is_standby_store = self.serving_db.borrow().storage.is_physical_standby();
+        if current == HARole::Standby || is_standby_store {
+            return vec![CheckRow {
+                check: "role",
+                ok: false,
+                detail: "this node is a physical standby; use `SELECT pg_promote(true, 60)` to promote it".to_string(),
+            }];
+        }
+        let Some(ref switchover) = self.switchover else {
+            return vec![CheckRow {
+                check: "persistence",
+                ok: false,
+                detail: "online role transitions require a persistent server data directory".to_string(),
+            }];
+        };
+
+        match target {
+            TargetRole::Primary => {
+                if current == HARole::Primary {
+                    return vec![CheckRow {
+                        check: "role",
+                        ok: true,
+                        detail: "already serving as primary (idempotent)".to_string(),
+                    }];
+                }
+                let (mut rows, bound) = switchover
+                    .evaluate_role_primary(
+                        self.runtime_config.as_deref(),
+                        self.pg_addr,
+                        self.tls_cert.as_ref(),
+                        self.tls_key.as_ref(),
+                        false,
+                    )
+                    .await;
+                drop(bound);
+                rows.insert(
+                    0,
+                    CheckRow {
+                        check: "role",
+                        ok: true,
+                        detail: "transitioning standalone -> primary".to_string(),
+                    },
+                );
+                rows
+            }
+            TargetRole::Standalone => {
+                if current == HARole::Standalone {
+                    return vec![CheckRow {
+                        check: "role",
+                        ok: true,
+                        detail: "already running in standalone mode (idempotent)".to_string(),
+                    }];
+                }
+                let standbys = ha_state().standby_count();
+                if standbys > 0 {
+                    return vec![
+                        CheckRow {
+                            check: "role",
+                            ok: true,
+                            detail: "node role is primary".to_string(),
+                        },
+                        CheckRow {
+                            check: "attached_standbys",
+                            ok: false,
+                            detail: format!(
+                                "refusing SET ROLE STANDALONE: {standbys} standby(s) are still registered; stop or REMOVE STANDBY them first"
+                            ),
+                        },
+                    ];
+                }
+                vec![
+                    CheckRow {
+                        check: "role",
+                        ok: true,
+                        detail: "transitioning primary -> standalone".to_string(),
+                    },
+                    CheckRow {
+                        check: "attached_standbys",
+                        ok: true,
+                        detail: "0 standbys attached".to_string(),
+                    },
+                ]
+            }
+        }
+    }
+
+    async fn set_role(&self, target: TargetRole) -> std::result::Result<(String, String), OnlineOpError> {
+        let current = ha_state().get_role();
+        let is_standby_store = self.serving_db.borrow().storage.is_physical_standby();
+        if current == HARole::Standby || is_standby_store {
+            return Err(OnlineOpError {
+                sqlstate: "55000",
+                message: "this node is a physical standby; use `SELECT pg_promote(true, 60)` to promote it".to_string(),
+                hint: None,
+            });
+        }
+        let Some(ref switchover) = self.switchover else {
+            return Err(OnlineOpError {
+                sqlstate: "55000",
+                message: "online role transitions require a persistent server data directory".to_string(),
+                hint: None,
+            });
+        };
+
+        match target {
+            TargetRole::Primary => {
+                if current == HARole::Primary {
+                    return Ok((
+                        "primary".to_string(),
+                        "already serving as primary (idempotent)".to_string(),
+                    ));
+                }
+                let (rows, prepared) = switchover
+                    .evaluate_role_primary(
+                        self.runtime_config.as_deref(),
+                        self.pg_addr,
+                        self.tls_cert.as_ref(),
+                        self.tls_key.as_ref(),
+                        true,
+                    )
+                    .await;
+                let Some((ha, tls, bound)) = prepared else {
+                    let msg = rows
+                        .into_iter()
+                        .find(|r| !r.ok)
+                        .map_or_else(|| "SET ROLE PRIMARY preflight failed".to_string(), |r| r.detail);
+                    return Err(OnlineOpError {
+                        sqlstate: "55000",
+                        message: msg,
+                        hint: None,
+                    });
+                };
+                switchover
+                    .execute_set_role_primary(ha, tls, bound)
+                    .await
+                    .map_err(|message| OnlineOpError {
+                        sqlstate: "55000",
+                        message,
+                        hint: None,
+                    })
+            }
+            TargetRole::Standalone => {
+                if current == HARole::Standalone {
+                    return Ok((
+                        "standalone".to_string(),
+                        "already running in standalone mode (idempotent)".to_string(),
+                    ));
+                }
+                let standbys = ha_state().standby_count();
+                if standbys > 0 {
+                    return Err(OnlineOpError {
+                        sqlstate: "55000",
+                        message: format!(
+                            "refusing SET ROLE STANDALONE: {standbys} standby(s) are still registered; stop or REMOVE STANDBY them first"
+                        ),
+                        hint: None,
+                    });
+                }
+                switchover
+                    .execute_set_role_standalone()
+                    .await
+                    .map_err(|message| OnlineOpError {
+                        sqlstate: "55000",
+                        message,
+                        hint: None,
+                    })
+            }
+        }
+    }
+
+    async fn check_remove_standby(&self, target: &str, force: bool) -> Vec<CheckRow> {
+        evaluate_remove_standby(target, force).0
+    }
+
+    async fn remove_standby(&self, target: &str, force: bool) -> std::result::Result<(String, String), OnlineOpError> {
+        let dir = self.data_dir.clone();
+        let target = target.to_string();
+        tokio::task::spawn_blocking(move || execute_remove_standby(dir.as_deref(), &target, force))
+            .await
+            .map_err(|e| OnlineOpError {
+                sqlstate: "55000",
+                message: format!("remove standby worker failed: {e}"),
+                hint: None,
+            })?
+    }
+
+    async fn check_refuse_standby(&self, target: &str) -> Vec<CheckRow> {
+        evaluate_refuse_standby(self.data_dir.as_deref(), target).0
+    }
+
+    async fn refuse_standby(&self, target: &str) -> std::result::Result<(String, String), OnlineOpError> {
+        let dir = self.data_dir.clone();
+        let target = target.to_string();
+        tokio::task::spawn_blocking(move || execute_refuse_standby(dir.as_deref(), &target))
+            .await
+            .map_err(|e| OnlineOpError {
+                sqlstate: "55000",
+                message: format!("refuse standby worker failed: {e}"),
+                hint: None,
+            })?
+    }
+
+    async fn check_admit_standby(&self, target: &str) -> Vec<CheckRow> {
+        evaluate_admit_standby(self.data_dir.as_deref(), target).0
+    }
+
+    async fn admit_standby(&self, target: &str) -> std::result::Result<(String, String), OnlineOpError> {
+        let dir = self.data_dir.clone();
+        let target = target.to_string();
+        tokio::task::spawn_blocking(move || execute_admit_standby(dir.as_deref(), &target))
+            .await
+            .map_err(|e| OnlineOpError {
+                sqlstate: "55000",
+                message: format!("admit standby worker failed: {e}"),
+                hint: None,
+            })?
+    }
+
+    async fn check_set_primary(&self, primary_host: &str) -> Vec<CheckRow> {
+        self.evaluate_set_primary(primary_host).await.0
+    }
+
+    async fn set_primary(&self, primary_host: &str) -> std::result::Result<(String, u64, String), OnlineOpError> {
+        let target = primary_host.trim().to_string();
+        let (rows, checked) = self.evaluate_set_primary(&target).await;
+        let Some((switchover, history, _target_epoch, pair_tls)) = checked else {
+            let msg = rows
+                .into_iter()
+                .find(|r| !r.ok)
+                .map_or_else(|| "SET PRIMARY preflight failed".to_string(), |r| r.detail);
+            return Err(OnlineOpError {
+                sqlstate: "55000",
+                message: msg,
+                hint: None,
+            });
+        };
+        switchover
+            .execute_repoint(&target, history, pair_tls)
+            .await
+            .map_err(|message| OnlineOpError {
+                sqlstate: "55000",
+                message,
+                hint: None,
+            })
     }
 
     async fn check_fence(&self) -> Vec<CheckRow> {
