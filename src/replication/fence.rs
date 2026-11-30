@@ -68,13 +68,14 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use super::archiver::ArchiveService;
-use super::history::{read_record_in, write_new_record_in, HistoryError};
+use super::history::{read_record_in, remove_record_in, write_new_record_in, HistoryError};
 use super::physical_wire::{Fenced, Refusal, RefuseCode, SourceFence};
 use crate::standby_posture::{
-    format_unix_secs, note_fence_incomplete, note_fenced, note_fencing, primary_fenced_write_message, FenceStatus,
+    format_unix_secs, note_fence_incomplete, note_fenced, note_fencing, operator_fenced_write_message,
+    primary_fenced_write_message, FenceStatus,
 };
 use crate::storage::replication_records::fenced_rebuild_hint;
-pub use crate::storage::replication_records::{FencedRecord, FENCED_FILE};
+pub use crate::storage::replication_records::{FencedRecord, OperatorFenceRecord, FENCED_FILE, OPERATOR_FENCE_FILE};
 use crate::storage::StorageEngine;
 
 const FORMAT: u32 = crate::storage::replication_records::RECORD_FORMAT;
@@ -109,6 +110,18 @@ pub fn read_fenced_record(dir: &Path) -> Result<Option<FencedRecord>, String> {
     }
 }
 
+/// Read the operator-fence record (`NANO-OPERATOR-FENCE.json`) of `dir`, if present.
+pub fn read_operator_fence_record(dir: &Path) -> Result<Option<OperatorFenceRecord>, String> {
+    match read_record_in::<OperatorFenceRecord>(dir, OPERATOR_FENCE_FILE) {
+        Ok(Some(record)) => record.validate().map(|()| Some(record)),
+        Ok(None) => Ok(None),
+        Err(error) => Err(format!(
+            "{} carries {OPERATOR_FENCE_FILE}, which cannot be read ({error}): it was fenced by an operator",
+            dir.display()
+        )),
+    }
+}
+
 /// Spec P5.1 §11.A: the refusal of a STANDBY-role start over a fenced
 /// primary's directory (a primary-role start serves it fenced instead).
 pub fn fenced_start_refusal(dir: &Path, record: &FencedRecord) -> String {
@@ -134,7 +147,7 @@ fn unix_secs() -> u64 {
 /// — on the async runtime, without holding the caller — drain them, closing
 /// those that do not go. Sessions opened after the fence are no targets:
 /// they were told `default_transaction_read_only = on` and are served reads.
-fn push_session_termination(by_epoch: u64, at: u64) {
+pub(crate) fn push_session_termination(by_epoch: u64, at: u64) {
     use crate::protocol::postgres::sessions::{registry, TerminateCause, TERMINATE_DRAIN_TIMEOUT};
     let message = crate::standby_posture::fence_termination_message(by_epoch, at);
     let (generation, targets) = registry().push(TerminateCause::Fence, message);
@@ -181,6 +194,22 @@ impl Applied {
 /// session. Returns the record; `None` when `dir` carries none.
 pub fn note_fenced_at_open(engine: &StorageEngine, dir: &Path) -> Result<Option<FencedRecord>, String> {
     let Some(record) = read_fenced_record(dir)? else {
+        if let Some(op_rec) = read_operator_fence_record(dir)? {
+            if !engine.write_gate().is_fenced() {
+                engine
+                    .write_gate()
+                    .fence(operator_fenced_write_message(op_rec.epoch, op_rec.fenced_at));
+            }
+            super::ha_state::ha_state().set_read_only(true);
+            note_fenced(FenceStatus {
+                epoch: op_rec.epoch,
+                by_epoch: op_rec.epoch,
+                by_node: Uuid::nil(),
+                at: op_rec.fenced_at,
+                final_sequence: Some(op_rec.final_sequence),
+                incomplete: None,
+            });
+        }
         return Ok(None);
     };
     if !engine.write_gate().is_fenced() {
@@ -362,8 +391,10 @@ impl Inner {
             None => unix_secs(),
         };
         // Step 1: the gate. From here on no write is admitted, and every
-        // surface says `fencing` (spec §11.D).
-        engine.write_gate().fence(primary_fenced_write_message(epoch, at));
+        // surface says `fencing` (spec §11.D). Upgrades any prior operator fence.
+        engine
+            .write_gate()
+            .upgrade_fence_reason(primary_fenced_write_message(epoch, at));
         super::ha_state::ha_state().set_read_only(true);
         note_fencing(self.epoch, epoch, node, at);
         // Spec P5.2 §1: every PostgreSQL session opened before the fence is
@@ -411,6 +442,8 @@ impl Inner {
                 ))
             }
         }
+        // Supersedes any prior operator fence record.
+        let _ = remove_record_in(&self.data_dir, OPERATOR_FENCE_FILE);
         // Step 4.
         note_fenced(FenceStatus {
             epoch: self.epoch,

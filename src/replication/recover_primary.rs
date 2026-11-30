@@ -101,7 +101,7 @@ use super::checkpoint_transfer::{
 };
 use super::epoch::{read_directory_epoch, read_epoch, INITIAL_EPOCH};
 use super::fast_forward::{hash_file, local_leaf_digests, BATCH_LEAVES};
-use super::fence::{read_fenced_record, FENCED_FILE};
+use super::fence::{read_fenced_record, FENCED_FILE, OPERATOR_FENCE_FILE};
 use super::history::{is_record_temporary, remove_record_in, PRIMARY_HISTORY_FILE};
 use super::physical::{
     directory_rewind_record, FastForwardRecord, FastForwardWriter, PhysicalCursor, RewindRecord, RewindStoreState,
@@ -222,7 +222,10 @@ pub fn rewind_left_unchanged(data_dir: &Path) -> bool {
         return false;
     }
     let carries = |name: &str| fs::symlink_metadata(data_dir.join(name)).is_ok();
-    if !carries(FENCED_FILE) || !carries(PRIMARY_HISTORY_FILE) || carries(PHYSICAL_MARKER_FILE) {
+    if !(carries(FENCED_FILE) || carries(OPERATOR_FENCE_FILE))
+        || !carries(PRIMARY_HISTORY_FILE)
+        || carries(PHYSICAL_MARKER_FILE)
+    {
         return false;
     }
     match rocksdb::DB::list_cf(&rocksdb::Options::default(), data_dir) {
@@ -2959,8 +2962,9 @@ fn rewind_census(dir: &Path, export_dir: &Path) -> Result<RewindCensus, String> 
             census.excluded.push(name);
             continue;
         }
-        if [FENCED_FILE, PRIMARY_HISTORY_FILE].contains(&name.as_str())
+        if [FENCED_FILE, OPERATOR_FENCE_FILE, PRIMARY_HISTORY_FILE].contains(&name.as_str())
             || is_record_temporary(&name, FENCED_FILE)
+            || is_record_temporary(&name, OPERATOR_FENCE_FILE)
             || is_record_temporary(&name, PRIMARY_HISTORY_FILE)
         {
             census.excluded.push(name);
@@ -3158,7 +3162,7 @@ fn convert_files(
     for lease in &census.stale_exports {
         gone(fs::remove_dir_all(lease), lease)?;
     }
-    for record in [FENCED_FILE, PRIMARY_HISTORY_FILE] {
+    for record in [FENCED_FILE, OPERATOR_FENCE_FILE, PRIMARY_HISTORY_FILE] {
         remove_record_in(dir, record).map_err(|error| format!("{record} cannot be removed: {error}"))?;
     }
     fs::File::open(dir)

@@ -7,6 +7,7 @@
 //! instance are refused with SQLSTATE `55000` explaining that online HA
 //! operations run on a server node.
 
+pub mod operator_fence;
 pub mod settings;
 pub mod statement;
 

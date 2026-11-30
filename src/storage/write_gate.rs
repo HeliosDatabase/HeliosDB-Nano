@@ -211,10 +211,10 @@ pub struct WriteGate {
     /// writes pay one false load, without a map lock or batch walk.
     has_unavailable_tables: AtomicBool,
     unavailable_tables: parking_lot::RwLock<std::collections::HashMap<String, String>>,
-    /// Spec P5.1: raised once, never lowered, by [`Self::fence`].
+    /// Spec P5.1: raised by [`Self::fence`]; lowered only by an explicit operator [`Self::unfence`].
     fenced: AtomicBool,
     /// The refusal a fenced gate answers; set before `fenced` is raised.
-    fence_reason: OnceLock<String>,
+    fence_reason: parking_lot::RwLock<Option<String>>,
     /// Writes past the gate whose RocksDB call has not returned yet. A write
     /// that goes through the freeze hook leaves this count once it holds the
     /// hook's registry ([`Self::write_frozen`]), which then answers for it.
@@ -892,7 +892,7 @@ impl WriteGate {
             has_unavailable_tables: AtomicBool::new(false),
             unavailable_tables: parking_lot::RwLock::new(std::collections::HashMap::new()),
             fenced: AtomicBool::new(false),
-            fence_reason: OnceLock::new(),
+            fence_reason: parking_lot::RwLock::new(None),
             in_flight: AtomicU64::new(0),
             row_lock_detector: AtomicBool::new(false),
             freeze_active: Arc::new(AtomicBool::new(false)),
@@ -1063,9 +1063,9 @@ impl WriteGate {
     }
 
     /// The refusal a fenced gate answers every write with.
-    pub fn fence_reason(&self) -> Option<&str> {
+    pub fn fence_reason(&self) -> Option<String> {
         if self.is_fenced() {
-            self.fence_reason.get().map(String::as_str)
+            self.fence_reason.read().clone()
         } else {
             None
         }
@@ -1078,8 +1078,28 @@ impl WriteGate {
     /// already past the gate are not interrupted: [`Self::wait_for_writes`]
     /// waits for them.
     pub fn fence(&self, reason: impl Into<String>) -> bool {
-        let _ = self.fence_reason.set(reason.into());
+        {
+            let mut guard = self.fence_reason.write();
+            if guard.is_none() {
+                *guard = Some(reason.into());
+            }
+        }
         !self.fenced.swap(true, Ordering::SeqCst)
+    }
+
+    /// Replace an operator fence's reason when a subsequent standby promotion
+    /// supersedes this primary.
+    pub fn upgrade_fence_reason(&self, reason: impl Into<String>) {
+        *self.fence_reason.write() = Some(reason.into());
+        self.fenced.store(true, Ordering::SeqCst);
+    }
+
+    /// Lower an operator fence (`UNFENCE`) after safety checks verified no
+    /// standby was promoted past this node's epoch.
+    pub fn unfence(&self) -> bool {
+        let was_fenced = self.fenced.swap(false, Ordering::SeqCst);
+        *self.fence_reason.write() = None;
+        was_fenced
     }
 
     /// Wait until no write that passed the gate before the fence is still in
@@ -1582,8 +1602,8 @@ impl WriteGate {
         self.refusals.fetch_add(1, Ordering::Relaxed);
         Error::primary_fenced_write_refused(
             self.fence_reason
-                .get()
-                .cloned()
+                .read()
+                .clone()
                 .unwrap_or_else(|| crate::error::PRIMARY_FENCED_WRITE_REFUSED.to_string()),
         )
     }
@@ -2087,7 +2107,7 @@ mod tests {
             GateMode::Open,
             "the open mode is unchanged; the fence is a state of its own"
         );
-        assert_eq!(gate.fence_reason(), Some(reason.as_str()));
+        assert_eq!(gate.fence_reason().as_deref(), Some(reason.as_str()));
 
         let error = gate.check().unwrap_err();
         assert!(error.is_primary_fenced_write_refusal(), "{error:?}");

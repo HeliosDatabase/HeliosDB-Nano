@@ -33,6 +33,8 @@ use uuid::Uuid;
 
 /// The durable record of a fence, in the fenced primary's data directory.
 pub const FENCED_FILE: &str = "NANO-FENCED.json";
+/// The durable record of a reversible operator `FENCE`, in the node's data directory.
+pub const OPERATOR_FENCE_FILE: &str = "NANO-OPERATOR-FENCE.json";
 /// The dirty record of a promotion in progress, in the standby's directory.
 pub const PROMOTION_FILE: &str = "NANO-PROMOTION.json";
 /// The format both records are written in.
@@ -69,6 +71,41 @@ impl FencedRecord {
             || self.fenced_by_epoch <= self.epoch
         {
             return Err(format!("{FENCED_FILE} is malformed: {self:?}"));
+        }
+        Ok(())
+    }
+}
+
+/// The content of [`OPERATOR_FENCE_FILE`], written by an operator `FENCE`
+/// statement without bumping the node's replication epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorFenceRecord {
+    pub format: u32,
+    /// Dataset history if initialized (`None` on a standalone node with no history file).
+    #[serde(default)]
+    pub history: Option<Uuid>,
+    /// The node's own epoch at the moment it was fenced.
+    pub epoch: u64,
+    /// Unix seconds.
+    pub fenced_at: u64,
+    /// Durable RocksDB sequence after draining writes and fsyncing WAL.
+    pub final_sequence: u64,
+    /// Node IDs of standbys attached at fence time (`UNFENCE` checks they reconnected).
+    #[serde(default)]
+    pub attached_standbys: Vec<Uuid>,
+    /// Human-readable reason.
+    pub reason: String,
+}
+
+impl OperatorFenceRecord {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.format != RECORD_FORMAT
+            || self.epoch == 0
+            || self.history.is_some_and(|h| h.is_nil())
+            || self.reason.trim().is_empty()
+        {
+            return Err(format!("{OPERATOR_FENCE_FILE} is malformed: {self:?}"));
         }
         Ok(())
     }
@@ -133,6 +170,29 @@ pub(crate) fn fenced_record_at_open(dir: &Path) -> Result<Option<FencedRecord>, 
     }
     let bytes = std::fs::read(&path).map_err(|error| unreadable(error.to_string()))?;
     let record: FencedRecord = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+    record.validate().map_err(unreadable)?;
+    Ok(Some(record))
+}
+
+/// The operator-fence record a WRITABLE engine open of `dir` must honour when
+/// [`OPERATOR_FENCE_FILE`] is present.
+pub(crate) fn operator_fence_record_at_open(dir: &Path) -> Result<Option<OperatorFenceRecord>, String> {
+    let path = dir.join(OPERATOR_FENCE_FILE);
+    if !present(&path)? {
+        return Ok(None);
+    }
+    let unreadable = |why: String| {
+        format!(
+            "{} carries {OPERATOR_FENCE_FILE}, which cannot be read ({why}): it was fenced by an operator",
+            dir.display()
+        )
+    };
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| unreadable(error.to_string()))?;
+    if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
+        return Err(unreadable("not a regular file of a record's size".to_string()));
+    }
+    let bytes = std::fs::read(&path).map_err(|error| unreadable(error.to_string()))?;
+    let record: OperatorFenceRecord = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
     record.validate().map_err(unreadable)?;
     Ok(Some(record))
 }

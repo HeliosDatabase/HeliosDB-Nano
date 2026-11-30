@@ -3069,6 +3069,9 @@ impl StorageEngine {
         if super::replication_records::fenced_record_at_open(path)
             .map_err(Error::storage)?
             .is_some()
+            || super::replication_records::operator_fence_record_at_open(path)
+                .map_err(Error::storage)?
+                .is_some()
         {
             return Err(Error::storage("WAL adoption refuses a fenced primary directory"));
         }
@@ -3092,6 +3095,9 @@ impl StorageEngine {
         if super::replication_records::fenced_record_at_open(path)
             .map_err(Error::storage)?
             .is_some()
+            || super::replication_records::operator_fence_record_at_open(path)
+                .map_err(Error::storage)?
+                .is_some()
         {
             return Err(Error::storage("WAL adoption refuses a fenced primary directory"));
         }
@@ -4242,6 +4248,11 @@ impl StorageEngine {
         } else {
             None
         };
+        let operator_fenced = if mode.engine_may_write() && fenced.is_none() {
+            super::replication_records::operator_fence_record_at_open(&db_path).map_err(Error::storage)?
+        } else {
+            None
+        };
         if let Some(record) = &fenced {
             gate.fence(crate::standby_posture::primary_fenced_write_message(
                 record.fenced_by_epoch,
@@ -4254,10 +4265,21 @@ impl StorageEngine {
                 record.fenced_by_epoch,
                 super::replication_records::fenced_rebuild_hint(&db_path)
             );
+        } else if let Some(op_rec) = &operator_fenced {
+            gate.fence(crate::standby_posture::operator_fenced_write_message(
+                op_rec.epoch,
+                op_rec.fenced_at,
+            ));
+            warn!(
+                "{} carries an operator fence from {} at epoch {}: it opens read-only (writes refused) until UNFENCE or DEMOTE",
+                db_path.display(),
+                crate::standby_posture::format_unix_secs(op_rec.fenced_at),
+                op_rec.epoch
+            );
         }
         // Whether this open writes on the engine's behalf: a primary's, unless
         // it is fenced.
-        let writes = mode.engine_may_write() && fenced.is_none();
+        let writes = mode.engine_may_write() && fenced.is_none() && operator_fenced.is_none();
 
         // Load the key material BEFORE any RocksDB open. A missing or malformed
         // key must fail without creating a database or taking any handle;

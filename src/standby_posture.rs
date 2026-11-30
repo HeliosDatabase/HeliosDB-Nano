@@ -1159,8 +1159,32 @@ impl FenceStatus {
         }
     }
 
+    /// Whether this fence is a reversible operator `FENCE` (no higher epoch, nil promotion id).
+    pub fn is_operator_fence(&self) -> bool {
+        self.by_node.is_nil() && self.by_epoch == self.epoch
+    }
+
     /// The block's `reason`.
     pub fn reason(&self) -> String {
+        if self.is_operator_fence() {
+            return match (&self.incomplete, self.final_sequence) {
+                (Some(why), _) => format!(
+                    "operator fence incomplete (epoch {}, since {}): {why}; writes stay refused and this node is not ready",
+                    self.epoch,
+                    format_unix_secs(self.at)
+                ),
+                (None, Some(final_sequence)) => format!(
+                    "fenced by operator at {} at epoch {} (final sequence {final_sequence}); this node serves reads only until UNFENCE or DEMOTE",
+                    format_unix_secs(self.at),
+                    self.epoch
+                ),
+                (None, None) => format!(
+                    "operator fencing at epoch {} since {}: draining in-flight writes",
+                    self.epoch,
+                    format_unix_secs(self.at)
+                ),
+            };
+        }
         match (&self.incomplete, self.final_sequence) {
             (Some(why), _) => format!(
                 "fence incomplete (by epoch {}, since {}): {why}; writes stay refused and this node is not ready; \
@@ -1186,7 +1210,11 @@ impl FenceStatus {
     /// The refusal every write on the fenced primary receives (it starts
     /// with [`crate::error::PRIMARY_FENCED_WRITE_REFUSED`], SQLSTATE 25006).
     pub fn write_refusal(&self) -> String {
-        primary_fenced_write_message(self.by_epoch, self.at)
+        if self.is_operator_fence() {
+            operator_fenced_write_message(self.epoch, self.at)
+        } else {
+            primary_fenced_write_message(self.by_epoch, self.at)
+        }
     }
 
     /// The FATAL 57P01 text a session opened before the fence is ended with
@@ -1195,6 +1223,16 @@ impl FenceStatus {
     pub fn termination(&self) -> String {
         fence_termination_message(self.by_epoch, self.at)
     }
+}
+
+/// Write refusal text for an operator `FENCE` (starts with [`crate::error::PRIMARY_FENCED_WRITE_REFUSED`]).
+pub fn operator_fenced_write_message(epoch: u64, at: u64) -> String {
+    format!(
+        "{} at {} at epoch {epoch} by an operator FENCE; this node serves reads only — run UNFENCE to resume writes, \
+         or DEMOTE TO '<host:port>' to follow a promoted primary",
+        crate::error::PRIMARY_FENCED_WRITE_REFUSED,
+        format_unix_secs(at)
+    )
 }
 
 /// The text of [`FenceStatus::write_refusal`], for a fence by `by_epoch` at
@@ -1224,7 +1262,11 @@ static FENCE: RwLock<Option<FenceStatus>> = RwLock::new(None);
 pub fn note_fencing(epoch: u64, by_epoch: u64, by_node: Uuid, at: u64) {
     {
         let mut fence = FENCE.write();
-        if fence.as_ref().is_some_and(FenceStatus::complete) {
+        let is_promotion = !by_node.is_nil() && by_epoch > epoch;
+        if fence
+            .as_ref()
+            .is_some_and(|f| f.complete() && !(is_promotion && f.is_operator_fence()))
+        {
             return;
         }
         *fence = Some(FenceStatus {
@@ -1254,7 +1296,10 @@ pub fn note_fence_incomplete(reason: impl Into<String>) {
 pub fn note_fenced(status: FenceStatus) -> bool {
     {
         let mut fence = FENCE.write();
-        if fence.as_ref().is_some_and(FenceStatus::complete) || status.final_sequence.is_none() {
+        let upgrading_operator =
+            !status.is_operator_fence() && fence.as_ref().is_some_and(FenceStatus::is_operator_fence);
+        if (fence.as_ref().is_some_and(FenceStatus::complete) && !upgrading_operator) || status.final_sequence.is_none()
+        {
             return false;
         }
         *fence = Some(FenceStatus {
@@ -1264,6 +1309,17 @@ pub fn note_fenced(status: FenceStatus) -> bool {
     }
     FENCED.store(true, Ordering::SeqCst);
     true
+}
+
+/// Lower an operator `FENCE` (`UNFENCE`) when no promotion fence superseded it.
+pub fn clear_operator_fence() -> bool {
+    let mut fence = FENCE.write();
+    if fence.as_ref().is_some_and(|f| !f.is_operator_fence()) {
+        return false;
+    }
+    let cleared = fence.take();
+    FENCED.store(false, Ordering::SeqCst);
+    cleared.is_some()
 }
 
 /// Whether this process's primary is fenced or being fenced: writes are
@@ -1446,21 +1502,30 @@ pub fn epoch_and_previous(engine: Option<&StorageEngine>) -> (u64, u64) {
 /// Spec P5.1: a fenced primary is never ready either.
 pub fn require_ready(engine: Option<&StorageEngine>) -> crate::Result<bool> {
     if let Some(fence) = fence_status() {
-        return Err(crate::Error::Generic(if fence.complete() {
-            format!(
-                "{} at {} by epoch {} (a standby was promoted; this node serves reads only)",
-                crate::error::PRIMARY_FENCED_NOT_READY,
-                format_unix_secs(fence.at),
-                fence.by_epoch
-            )
-        } else {
-            format!(
-                "{} by epoch {}, and the fence is not complete ({})",
-                crate::error::PRIMARY_FENCED_NOT_READY,
-                fence.by_epoch,
-                fence.reason()
-            )
-        }));
+        return Err(crate::Error::Generic(
+            if fence.is_operator_fence() && fence.complete() {
+                format!(
+                    "{} at {} at epoch {} by an operator FENCE (this node serves reads only until UNFENCE or DEMOTE)",
+                    crate::error::PRIMARY_FENCED_NOT_READY,
+                    format_unix_secs(fence.at),
+                    fence.epoch
+                )
+            } else if fence.complete() {
+                format!(
+                    "{} at {} by epoch {} (a standby was promoted; this node serves reads only)",
+                    crate::error::PRIMARY_FENCED_NOT_READY,
+                    format_unix_secs(fence.at),
+                    fence.by_epoch
+                )
+            } else {
+                format!(
+                    "{} by epoch {}, and the fence is not complete ({})",
+                    crate::error::PRIMARY_FENCED_NOT_READY,
+                    fence.by_epoch,
+                    fence.reason()
+                )
+            },
+        ));
     }
     match standby() {
         Some(handle) => {
@@ -1523,14 +1588,20 @@ pub fn status_block(engine: &StorageEngine) -> ReplicationBlock {
                 reason: None,
                 progress: None,
             },
-            None => primary_block(
-                "standalone",
-                engine_sequence(engine),
-                engine.replication_epoch(),
-                None,
-                "async".to_string(),
-                false,
-            ),
+            None => {
+                let mut block = primary_block(
+                    "standalone",
+                    engine_sequence(engine),
+                    engine.replication_epoch(),
+                    None,
+                    "async".to_string(),
+                    false,
+                );
+                if let Some(fence) = fence_status() {
+                    fence_block(&mut block, &fence);
+                }
+                block
+            }
         },
     }
 }

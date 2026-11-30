@@ -3595,7 +3595,7 @@ async fn start_server(
     // serving watch (never holding it themselves), and an empty placeholder
     // stands in while there is none.
     #[cfg(feature = "ha-tier1")]
-    let demotable = !guarded_standby && !memory_mode && ha_role == "primary" && ha_config.physical.enabled;
+    let demotable = !guarded_standby && !memory_mode;
     #[cfg(not(feature = "ha-tier1"))]
     let demotable = false;
     #[cfg(feature = "ha-tier1")]
@@ -3691,6 +3691,9 @@ async fn start_server(
         })?;
     }
     #[cfg(feature = "ha-tier1")]
+    let active_archive: Arc<parking_lot::Mutex<Option<heliosdb_nano::replication::fence::SharedArchive>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    #[cfg(feature = "ha-tier1")]
     {
         let ops_placeholder = node_switchover
             .as_ref()
@@ -3700,6 +3703,9 @@ async fn start_server(
             serving_db: serving_db_rx.clone(),
             placeholder: ops_placeholder,
             runtime_config: (!memory_mode).then(|| Arc::clone(&server_runtime_config)),
+            data_dir: (!memory_mode).then(|| data_dir.clone()),
+            switchover: node_switchover.clone(),
+            active_archive: Arc::clone(&active_archive),
         }));
     }
     drop(service_requests_tx);
@@ -3739,9 +3745,16 @@ async fn start_server(
     } else {
         if !guarded_standby {
             let _ = configure_ha_node(&ha_config, &pg_addr.ip().to_string(), pg_addr.port())?;
+            if db.storage.write_gate().is_fenced() {
+                heliosdb_nano::replication::ha_state::ha_state().set_read_only(true);
+            }
         }
         None
     };
+    #[cfg(feature = "ha-tier1")]
+    if let Some(ref source) = physical_source {
+        *active_archive.lock() = source.archive.clone();
+    }
     // Spec R3b: a primary serving its replication port can be switched over.
     #[cfg(feature = "ha-tier1")]
     if let (true, Some(_), Some(switchover)) = (demotable, physical_source.as_ref(), node_switchover.as_ref()) {
@@ -3750,6 +3763,8 @@ async fn start_server(
             "this primary can be switched over in-process: SWITCHOVER TO '<standby>' on its PostgreSQL port (SWITCHOVER \
              CHECK TO '<standby>' lists the checks)"
         );
+    } else if let (true, None, Some(switchover)) = (demotable, physical_source.as_ref(), node_switchover.as_ref()) {
+        switchover.hold_store(Arc::clone(&db), http_addr.is_some());
     }
     // Spec P3.2 §4: a cascading standby binds its replication port now (a
     // conflict refuses the start) and serves it once its store is attached.
@@ -3813,7 +3828,7 @@ async fn start_server(
         allow_remote_mcp: ha_config.allow_remote_mcp,
         api: api_config.clone(),
         policy: std::sync::Arc::clone(&http_auth_policy),
-        replicating: ha_role != "standalone",
+        replicating: !memory_mode,
         cascading,
         isolated: demotable,
     });
@@ -4267,6 +4282,7 @@ async fn start_server(
                     Prepared::Primary { prepared, reply } => match prepared {
                         Ok(source) => {
                             let endpoint = source.as_ref().map(|source| source.address.to_string());
+                            *active_archive.lock() = source.as_ref().and_then(|s| s.archive.clone());
                             if let Some(source) = source {
                                 services.start(ServiceKind::Primary, move |stop| {
                                     Box::pin(serve_physical_source(Some(source), stop))
@@ -4333,6 +4349,7 @@ async fn start_server(
                     // Spec R3b: a switchover demotes this primary.
                     #[cfg(feature = "ha-tier1")]
                     Some(ServiceRequest::StopPrimary { done }) => {
+                        *active_archive.lock() = None;
                         services.stop(ServiceKind::Primary, Some(done));
                     }
                     #[cfg(feature = "ha-tier1")]
@@ -8161,25 +8178,25 @@ impl HttpPlan {
 /// (`replication::promote::switchover::install`) while the node serves as a
 /// primary, with its store in [`Self::store`].
 #[cfg(feature = "ha-tier1")]
-struct NodeSwitchover {
-    data_dir: PathBuf,
+pub(crate) struct NodeSwitchover {
+    pub(crate) data_dir: PathBuf,
     /// The node's database configuration as `start` resolved it.
-    config: Config,
-    ha: HAConfig,
-    tls_post_quantum: bool,
+    pub(crate) config: Config,
+    pub(crate) ha: HAConfig,
+    pub(crate) tls_post_quantum: bool,
     /// The empty database the listeners serve while there is no store.
-    placeholder: std::sync::Arc<EmbeddedDatabase>,
+    pub(crate) placeholder: std::sync::Arc<EmbeddedDatabase>,
     /// What every new PostgreSQL connection is served by.
-    serving: tokio::sync::watch::Sender<std::sync::Arc<EmbeddedDatabase>>,
-    services: tokio::sync::mpsc::UnboundedSender<ServiceRequest>,
+    pub(crate) serving: tokio::sync::watch::Sender<std::sync::Arc<EmbeddedDatabase>>,
+    pub(crate) services: tokio::sync::mpsc::UnboundedSender<ServiceRequest>,
     /// The primary's store while this node serves as one.
-    store: parking_lot::Mutex<Option<std::sync::Arc<EmbeddedDatabase>>>,
+    pub(crate) store: parking_lot::Mutex<Option<std::sync::Arc<EmbeddedDatabase>>>,
     /// Why this node cannot be demoted in-process, if it cannot.
-    blocked: Option<String>,
+    pub(crate) blocked: Option<String>,
     /// The HTTP task serves the store (a node started as a primary): it is
     /// started again, health-only, before the store is released — and with
     /// its full surface when a demotion stops and the store is served again.
-    http_holds_store: std::sync::atomic::AtomicBool,
+    pub(crate) http_holds_store: std::sync::atomic::AtomicBool,
 }
 
 /// How long a demotion waits for the sessions of the store to go, and for
@@ -8200,12 +8217,74 @@ const DEMOTION_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_s
 impl NodeSwitchover {
     /// This node serves `store` as the primary (a start, or an online
     /// promotion's reopen) and can be switched over from now on.
-    fn serve_store(self: &std::sync::Arc<Self>, store: std::sync::Arc<EmbeddedDatabase>, http_holds_store: bool) {
+    pub(crate) fn serve_store(
+        self: &std::sync::Arc<Self>,
+        store: std::sync::Arc<EmbeddedDatabase>,
+        http_holds_store: bool,
+    ) {
         *self.store.lock() = Some(store);
         self.http_holds_store
             .store(http_holds_store, std::sync::atomic::Ordering::Release);
         heliosdb_nano::replication::promote::switchover::install(std::sync::Arc::clone(self)
             as std::sync::Arc<dyn heliosdb_nano::replication::promote::switchover::DemotionHost>);
+    }
+
+    pub(crate) fn hold_store(&self, store: std::sync::Arc<EmbeddedDatabase>, http_holds_store: bool) {
+        *self.store.lock() = Some(store);
+        self.http_holds_store
+            .store(http_holds_store, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Probe `endpoint` for `DEMOTE [CHECK] TO '<endpoint>'`: verifies matching
+    /// `history` and returns `(target_epoch, fenceable)`.
+    pub(crate) async fn probe_demote_target(
+        &self,
+        endpoint: &str,
+        history: uuid::Uuid,
+        pair_tls: bool,
+    ) -> std::result::Result<(u64, bool), String> {
+        use heliosdb_nano::replication::physical_wire::{
+            PeerRole, PhysicalClient, ReceiverIdentity, WireLimits, WireSyncMode,
+        };
+        let (sources, transport) = self
+            .follow_transport(endpoint, pair_tls)
+            .map_err(|error| error.to_string())?;
+        let token = self.token().map_err(|error| error.to_string())?;
+        let limits = WireLimits {
+            frame_timeout: std::time::Duration::from_secs(3),
+            operation_timeout: std::time::Duration::from_secs(5),
+            ..physical_wire_limits(&self.ha.physical)
+        };
+        let identity = ReceiverIdentity {
+            node_id: uuid::Uuid::new_v4(),
+            role: PeerRole::Resync,
+            epoch: heliosdb_nano::replication::epoch::INITIAL_EPOCH,
+            pg_port: 0,
+            sync_mode: WireSyncMode::Async,
+        };
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let mut last = String::from("no address");
+        for source in sources {
+            match PhysicalClient::connect_replication(
+                source,
+                &transport,
+                &token,
+                identity.hello(Some(history), None),
+                limits,
+                shutdown.clone(),
+            )
+            .await
+            {
+                Ok(client) => {
+                    let epoch = client.hello_ok().epoch;
+                    let fenceable = client.fenceable();
+                    let _ = client.close().await;
+                    return Ok((epoch, fenceable));
+                }
+                Err(error) => last = error.to_string(),
+            }
+        }
+        Err(last)
     }
 
     /// The data directory, resolved (the rewind's stage checks refuse a `..`
@@ -12931,24 +13010,36 @@ async fn run_standby_verify(args: StandbyVerifyArgs) -> Result<()> {
 /// resume sessions on its replication port, every write refused.
 #[cfg(feature = "ha-tier1")]
 fn fenced_or_promoting_refusal(data_dir: &std::path::Path, role: &str) -> Option<String> {
-    use heliosdb_nano::replication::fence::{fenced_start_refusal, read_fenced_record, FENCED_FILE};
+    use heliosdb_nano::replication::fence::{
+        fenced_start_refusal, read_fenced_record, FENCED_FILE, OPERATOR_FENCE_FILE,
+    };
     if let Some(reason) = heliosdb_nano::replication::promote::refuse_promoting_directory(data_dir) {
         return Some(reason);
     }
     if let Some(reason) = interrupted_rewind_refusal(data_dir) {
         return Some(reason);
     }
-    if role != "standby" || std::fs::symlink_metadata(data_dir.join(FENCED_FILE)).is_err() {
+    if role != "standby" {
         return None;
     }
-    Some(match read_fenced_record(data_dir) {
-        Ok(Some(record)) => fenced_start_refusal(data_dir, &record),
-        Ok(None) | Err(_) => format!(
-            "this directory is a primary that was fenced ({FENCED_FILE}); it is not a standby's and cannot be \
-             started as one; {}",
+    if std::fs::symlink_metadata(data_dir.join(FENCED_FILE)).is_ok() {
+        return Some(match read_fenced_record(data_dir) {
+            Ok(Some(record)) => fenced_start_refusal(data_dir, &record),
+            Ok(None) | Err(_) => format!(
+                "this directory is a primary that was fenced ({FENCED_FILE}); it is not a standby's and cannot be \
+                 started as one; {}",
+                heliosdb_nano::storage::replication_records::fenced_rebuild_hint(data_dir)
+            ),
+        });
+    }
+    if std::fs::symlink_metadata(data_dir.join(OPERATOR_FENCE_FILE)).is_ok() {
+        return Some(format!(
+            "this directory was fenced by an operator ({OPERATOR_FENCE_FILE}); it is not a standby's and cannot be \
+             started as one; start it in its original role to UNFENCE or DEMOTE it, or {}",
             heliosdb_nano::storage::replication_records::fenced_rebuild_hint(data_dir)
-        ),
-    })
+        ));
+    }
+    None
 }
 
 /// Spec R3a (Sprinter 1c8963417a35): why `start` (any role) refuses a former
@@ -12961,10 +13052,14 @@ fn fenced_or_promoting_refusal(data_dir: &std::path::Path, role: &str) -> Option
 #[cfg(feature = "ha-tier1")]
 fn interrupted_rewind_refusal(data_dir: &std::path::Path) -> Option<String> {
     use heliosdb_nano::replication::checkpoint_transfer::PHYSICAL_MARKER_FILE;
-    use heliosdb_nano::replication::fence::FENCED_FILE;
+    use heliosdb_nano::replication::fence::{FENCED_FILE, OPERATOR_FENCE_FILE};
     use heliosdb_nano::replication::history::{PRIMARY_HISTORY_FILE, STANDBY_BINDING_FILE};
     let carries = |name: &str| std::fs::symlink_metadata(data_dir.join(name)).is_ok();
-    if carries(PHYSICAL_MARKER_FILE) && !carries(PRIMARY_HISTORY_FILE) && !carries(FENCED_FILE) {
+    if carries(PHYSICAL_MARKER_FILE)
+        && !carries(PRIMARY_HISTORY_FILE)
+        && !carries(FENCED_FILE)
+        && !carries(OPERATOR_FENCE_FILE)
+    {
         return None;
     }
     // A 4.41.x logical standby's directory gets its own refusal (the
@@ -13261,7 +13356,9 @@ fn primary_directory_layout(
 ) -> Result<Option<heliosdb_nano::replication::recover_primary::DirectoryState>> {
     use heliosdb_nano::replication::checkpoint_transfer::PHYSICAL_MARKER_FILE;
     use heliosdb_nano::replication::epoch::{epoch_of, read_directory_epoch};
-    use heliosdb_nano::replication::fence::{read_fenced_record, FENCED_FILE};
+    use heliosdb_nano::replication::fence::{
+        read_fenced_record, read_operator_fence_record, FENCED_FILE, OPERATOR_FENCE_FILE,
+    };
     use heliosdb_nano::replication::history::{read_primary_history, PRIMARY_HISTORY_FILE};
     use heliosdb_nano::replication::recover_primary::DirectoryState;
     let carries = |name: &str| std::fs::symlink_metadata(data_dir.join(name)).is_ok();
@@ -13293,6 +13390,26 @@ fn primary_directory_layout(
             fenced: true,
             epoch: store_epoch()?,
         }));
+    }
+    if carries(OPERATOR_FENCE_FILE) {
+        let record = read_operator_fence_record(data_dir)
+            .map_err(|error| Error::config(format!("recover refused: {error}")))?
+            .ok_or_else(|| {
+                Error::config(format!(
+                    "recover refused: {OPERATOR_FENCE_FILE} vanished while it was read"
+                ))
+            })?;
+        let history = match record.history {
+            Some(h) => Some(h),
+            None => read_primary_history(data_dir).map_err(|e| Error::config(format!("recover refused: {e}")))?,
+        };
+        if let Some(history) = history {
+            return Ok(Some(DirectoryState::Primary {
+                history,
+                fenced: true,
+                epoch: store_epoch()?,
+            }));
+        }
     }
     if carries(PRIMARY_HISTORY_FILE) && !carries(PHYSICAL_MARKER_FILE) {
         let identity_refusal = |problem: String| {
