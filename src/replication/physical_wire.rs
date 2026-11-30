@@ -1939,6 +1939,10 @@ pub struct SourceIdentity {
 pub trait SessionObserver: Send + Sync {
     /// The source's written physical sequence (`HelloOk`, `HeartbeatAck`).
     fn barrier(&self) -> u64;
+    /// If `Some(reason)`, refuse `hello` during handshake (`ALTER REPLICATION REFUSE STANDBY`).
+    fn refused(&self, _hello: &Hello) -> Option<String> {
+        None
+    }
     /// A receiver passed authentication and its `Hello` was accepted. The
     /// returned session lives exactly as long as the wire session.
     fn admit(&self, peer: Option<SocketAddr>, hello: &Hello) -> Box<dyn ObservedSession>;
@@ -1955,6 +1959,11 @@ pub trait ObservedSession: Send {
     /// A poll was served from `origin` (spec P3.2 §1). Does nothing by
     /// default.
     fn served(&mut self, _origin: PollOrigin) {}
+
+    /// Per-session cancellation watch (`REMOVE STANDBY` / `REFUSE STANDBY`).
+    fn cancel_watch(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
 
     /// Spec R3b (Sprinter bbba90ddfc61): a `SWITCHOVER TO` waiting to be
     /// delivered to this session's receiver, taken (once) when its next poll
@@ -2937,6 +2946,10 @@ where
         return close_session(&mut io, &limits, &mut shutdown).await;
     }
     let hello = Hello::decode(&hello.payload)?;
+    if let Some(reason) = source.observer.refused(&hello) {
+        let refusal = Refusal::new(RefuseCode::AuthFailed, reason);
+        return Err(refuse(&mut io, refusal, &limits, &mut shutdown).await);
+    }
     if let Some(history) = hello.history.filter(|history| *history != identity.history) {
         let refusal = Refusal::new(
             RefuseCode::HistoryMismatch,
@@ -2956,6 +2969,32 @@ where
     }
     // Registered from here until this function returns, however it returns.
     let mut observed = source.observer.admit(peer, &hello);
+    struct AbortGuard(Option<tokio::task::AbortHandle>);
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+        }
+    }
+    let mut _cancel_forwarder = AbortGuard(None);
+    let mut shutdown = if let Some(mut cancel_rx) = observed.cancel_watch() {
+        let mut parent = shutdown;
+        let initial = *parent.borrow() || *cancel_rx.borrow();
+        let (merged_tx, merged_rx) = watch::channel(initial);
+        if !initial {
+            let task = tokio::spawn(async move {
+                tokio::select! {
+                    _ = parent.changed() => { let _ = merged_tx.send(true); }
+                    _ = cancel_rx.changed() => { let _ = merged_tx.send(true); }
+                }
+            });
+            _cancel_forwarder = AbortGuard(Some(task.abort_handle()));
+        }
+        merged_rx
+    } else {
+        shutdown
+    };
     let ok = HelloOk {
         node_id: identity.node_id,
         history: identity.history,

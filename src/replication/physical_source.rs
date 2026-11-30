@@ -1471,6 +1471,8 @@ struct RegisteredSession {
     standby: StandbyHandle,
     /// In the source's session census while it lives (spec R1).
     _census: CensusEntry,
+    _cancel_guard: super::ha_state::SessionCancelGuard,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
     /// Spec R3b: a receiver that offered `CAP_PROMOTE` — a `SWITCHOVER TO`
     /// of this primary can be delivered on this session.
     promotable: Option<crate::replication::promote::switchover::PromotableSession>,
@@ -1484,6 +1486,10 @@ impl ObservedSession for RegisteredSession {
 
     fn served(&mut self, origin: PollOrigin) {
         self.standby.note_source(origin == PollOrigin::Archive);
+    }
+
+    fn cancel_watch(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        Some(self.cancel_rx.clone())
     }
 
     fn promote_request(&mut self) -> Option<PromoteRequest> {
@@ -1502,6 +1508,17 @@ impl ObservedSession for RegisteredSession {
 impl SessionObserver for StandbyRegistryObserver {
     fn barrier(&self) -> u64 {
         (self.barrier)()
+    }
+
+    fn refused(&self, hello: &Hello) -> Option<String> {
+        if ha_state().is_standby_refused(hello.node_id) {
+            Some(format!(
+                "standby {} is on this primary's deny-list (ALTER REPLICATION REFUSE STANDBY); run `ALTER REPLICATION ADMIT STANDBY '{}'` to re-admit it",
+                hello.node_id, hello.node_id
+            ))
+        } else {
+            None
+        }
     }
 
     fn admit(&self, peer: Option<SocketAddr>, hello: &Hello) -> Box<dyn ObservedSession> {
@@ -1534,6 +1551,7 @@ impl SessionObserver for StandbyRegistryObserver {
                     hello.capabilities & CAP_TLS != 0,
                 )
             });
+        let (_cancel_guard, cancel_rx) = ha_state().register_session_cancel(hello.node_id);
         let standby = ha_state().register_standby(StandbyRegistration {
             node_id: hello.node_id,
             address,
@@ -1551,6 +1569,8 @@ impl SessionObserver for StandbyRegistryObserver {
         Box::new(RegisteredSession {
             standby,
             _census: entry,
+            _cancel_guard,
+            cancel_rx,
             promotable,
         })
     }

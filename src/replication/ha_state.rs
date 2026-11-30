@@ -458,6 +458,30 @@ pub struct HAStateRegistry {
     max_standby_lag_ms: AtomicU64,
     /// Online-reloadable `on_unrecoverable == "exit"` flag on standbys.
     exit_on_unrecoverable: AtomicBool,
+    /// Persistent standby deny-list enforced during replication handshake (`REFUSE STANDBY` / `ADMIT STANDBY`).
+    refused_standbys: parking_lot::RwLock<std::collections::HashSet<Uuid>>,
+    /// Active per-standby wire session cancel senders (`REMOVE STANDBY` / `REFUSE STANDBY`).
+    #[allow(clippy::type_complexity)]
+    session_cancels: parking_lot::Mutex<HashMap<Uuid, Vec<(u64, tokio::sync::watch::Sender<bool>)>>>,
+    next_cancel_id: AtomicU64,
+}
+
+/// Guard removing a standby session's cancel sender when the session ends.
+pub struct SessionCancelGuard {
+    node_id: Uuid,
+    id: u64,
+}
+
+impl Drop for SessionCancelGuard {
+    fn drop(&mut self) {
+        let mut map = ha_state().session_cancels.lock();
+        if let Some(list) = map.get_mut(&self.node_id) {
+            list.retain(|(cid, _)| *cid != self.id);
+            if list.is_empty() {
+                map.remove(&self.node_id);
+            }
+        }
+    }
 }
 
 impl HAStateRegistry {
@@ -481,6 +505,9 @@ impl HAStateRegistry {
             degraded_at: AtomicU64::new(0),
             max_standby_lag_ms: AtomicU64::new(30_000),
             exit_on_unrecoverable: AtomicBool::new(false),
+            refused_standbys: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            session_cancels: parking_lot::Mutex::new(HashMap::new()),
+            next_cancel_id: AtomicU64::new(1),
         }
     }
 
@@ -660,6 +687,82 @@ impl HAStateRegistry {
             self.registry.notify();
         }
         removed
+    }
+
+    /// Replace the in-memory refused-standby deny-list (loaded at server startup).
+    pub fn set_refused_standbys(&self, ids: std::collections::HashSet<Uuid>) {
+        *self.refused_standbys.write() = ids;
+    }
+
+    /// Snapshot of currently refused standby node IDs.
+    pub fn refused_standbys(&self) -> std::collections::HashSet<Uuid> {
+        self.refused_standbys.read().clone()
+    }
+
+    /// Whether `node_id` is on the standby deny-list.
+    pub fn is_standby_refused(&self, node_id: Uuid) -> bool {
+        self.refused_standbys.read().contains(&node_id)
+    }
+
+    /// Add `node_id` to the standby deny-list and disconnect any active sessions for it.
+    pub fn refuse_standby_id(&self, node_id: Uuid) -> bool {
+        let added = self.refused_standbys.write().insert(node_id);
+        let _ = self.disconnect_standby_sessions(node_id);
+        added
+    }
+
+    /// Remove `node_id` from the standby deny-list.
+    pub fn admit_standby_id(&self, node_id: Uuid) -> bool {
+        self.refused_standbys.write().remove(&node_id)
+    }
+
+    /// Register a per-session cancellation watch for `node_id`.
+    pub fn register_session_cancel(&self, node_id: Uuid) -> (SessionCancelGuard, tokio::sync::watch::Receiver<bool>) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let id = self.next_cancel_id.fetch_add(1, Ordering::AcqRel);
+        self.session_cancels.lock().entry(node_id).or_default().push((id, tx));
+        (SessionCancelGuard { node_id, id }, rx)
+    }
+
+    /// Cancel all active replication wire sessions belonging to `node_id`.
+    pub fn disconnect_standby_sessions(&self, node_id: Uuid) -> usize {
+        let senders: Vec<tokio::sync::watch::Sender<bool>> = self
+            .session_cancels
+            .lock()
+            .get(&node_id)
+            .map(|v| v.iter().map(|(_, tx)| tx.clone()).collect())
+            .unwrap_or_default();
+        let count = senders.len();
+        for tx in senders {
+            let _ = tx.send(true);
+        }
+        count
+    }
+
+    /// Resolve a standby target string (UUID or connected peer `host:port`).
+    pub fn resolve_standby_target(&self, target: &str) -> std::result::Result<(Uuid, Option<StandbyInfo>), String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("standby identifier must not be empty".to_string());
+        }
+        let standbys = self.get_standbys();
+        if let Ok(uuid) = Uuid::parse_str(trimmed) {
+            let found = standbys.into_iter().find(|s| s.node_id == uuid);
+            return Ok((uuid, found));
+        }
+        let matches: Vec<StandbyInfo> = standbys
+            .into_iter()
+            .filter(|s| s.address.eq_ignore_ascii_case(trimmed))
+            .collect();
+        match matches.as_slice() {
+            [only] => Ok((only.node_id, Some(only.clone()))),
+            [] => Err(format!(
+                "unknown standby '{trimmed}': specify a valid standby node UUID or the address of a connected standby"
+            )),
+            _ => Err(format!(
+                "ambiguous standby address '{trimmed}': specify its exact node_id from pg_replication_standbys"
+            )),
+        }
     }
 
     /// Whether a commit on this node may have to wait for standbys: a
