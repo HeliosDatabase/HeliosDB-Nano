@@ -59,12 +59,9 @@ PRAGMA results with the SQLite-shaped schema directly.
   directories, that startup cost can be material. A storage-level index
   column family would make opens O(small).
 - **`STRFTIME` / `JULIANDAY` engine functions** — intentionally not
-  added. The PostgreSQL surface (`TO_CHAR`, `EXTRACT`, `DATE_TRUNC`,
+  added. The PostgreSQL surface (`TO_CHAR`, `TO_NUMBER`, `EXTRACT`, `DATE_TRUNC`,
   `DATE_PART`, `AGE`, `MAKE_DATE`, `MAKE_TIMESTAMP`, etc.) is the
   canonical home. SDKs can rewrite SQLite-specific names if desired.
-- **Numeric `TO_CHAR(123.45, '9,999.00')`** — engine support is
-  date/timestamp only today. Numeric formatting can be done at the
-  client layer.
 
 ## See also
 

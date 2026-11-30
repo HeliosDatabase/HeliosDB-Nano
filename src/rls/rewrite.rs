@@ -1015,6 +1015,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::DropTable { .. }
             | sql::LogicalPlan::DropMulti { .. }
             | sql::LogicalPlan::Truncate { .. }
+            | sql::LogicalPlan::TruncateTables { .. }
             | sql::LogicalPlan::Update { .. }
             | sql::LogicalPlan::Delete { .. }
             | sql::LogicalPlan::CreateIndex { .. }

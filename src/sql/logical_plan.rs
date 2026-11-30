@@ -1484,6 +1484,17 @@ pub enum LogicalPlan {
         /// The code between the quotes.
         body: String,
     },
+
+    /// Multi-table `TRUNCATE a, b [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
+    /// APPEND-ONLY — see [`LogicalPlan::Noop`].
+    TruncateTables {
+        /// Resolved table keys.
+        table_names: Vec<String>,
+        /// Reset serial/identity counters and owned sequences (`RESTART IDENTITY`).
+        restart_identity: bool,
+        /// Cascade truncation to tables referencing these tables via foreign keys.
+        cascade: bool,
+    },
 }
 
 /// What one `ALTER TABLE … ALTER COLUMN` clause does to its column.
@@ -2624,7 +2635,7 @@ impl LogicalPlan {
             Self::Intersect { .. } => "Intersect",
             Self::Except { .. } => "Except",
             Self::With { .. } => "CTE",
-            Self::Truncate { .. } => "Truncate",
+            Self::Truncate { .. } | Self::TruncateTables { .. } => "Truncate",
             Self::CreateBranch { .. } => "CreateBranch",
             Self::MergeBranch { .. } => "MergeBranch",
             Self::MergeInto { .. } => "MergeInto",
@@ -2738,7 +2749,7 @@ impl LogicalPlan {
             LogicalPlan::CreateTableAs { .. } => Arc::new(Schema { columns: vec![] }),
             LogicalPlan::DropTable { .. } | LogicalPlan::DropTableCascade { .. } => Arc::new(Schema { columns: vec![] }),
             LogicalPlan::DropMulti { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Truncate { .. } => {
+            LogicalPlan::Truncate { .. } | LogicalPlan::TruncateTables { .. } => {
                 // Truncate doesn't have output schema
                 Arc::new(Schema { columns: vec![] })
             }
@@ -2903,6 +2914,24 @@ impl LogicalPlan {
             } => {
                 if let Some(schema) = crate::sql::branch_diff_functions::schema(function_name, alias.as_deref()) {
                     return Arc::new(schema);
+                }
+                if matches!(
+                    function_name.as_str(),
+                    "json_each" | "json_each_text" | "jsonb_each" | "jsonb_each_text"
+                ) {
+                    use crate::DataType;
+                    let val_type = match function_name.as_str() {
+                        "json_each" => DataType::Json,
+                        "jsonb_each" => DataType::Jsonb,
+                        _ => DataType::Text,
+                    };
+                    let src = alias.clone().unwrap_or_else(|| function_name.clone());
+                    return Arc::new(Schema {
+                        columns: vec![
+                            crate::Column::new("key", DataType::Text).with_source_table(&src),
+                            crate::Column::new("value", val_type).with_source_table(&src),
+                        ],
+                    });
                 }
                 // Table functions produce a virtual table with a single column
                 use crate::DataType;

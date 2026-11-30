@@ -1,0 +1,2 @@
+- Implement PostgreSQL numeric format templates for `TO_CHAR(numeric/int/float, fmt)` and `TO_NUMBER(text, fmt)` (`9`, `0`, `.`, `,`, `FM`, `PR`, `S`, `MI`, `PL`, `SG`, `RN`/`rn`, `TH`/`th`, `EEEE`, `V`, `D`, `G`, `L`, `$`), rejecting unsupported tokens explicitly.
+- Add `FM`, `TM`, and `TH`/`th` modifiers and strict template token validation to date/timestamp `TO_CHAR`, `TO_DATE`, and `TO_TIMESTAMP`.

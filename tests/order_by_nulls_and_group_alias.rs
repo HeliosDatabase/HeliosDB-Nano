@@ -75,6 +75,16 @@ fn an_explicit_null_placement_is_obeyed_in_both_directions() {
 #[test]
 fn without_the_clause_the_order_is_what_it_was() {
     let db = nulls();
+    // Default null_ordering is 'postgres': ASC puts NULLs last, DESC puts NULLs first.
+    assert_eq!(
+        column(&db, "SELECT v FROM t ORDER BY v"),
+        [Some(10), Some(20), Some(30), N, N]
+    );
+    assert_eq!(
+        column(&db, "SELECT v FROM t ORDER BY v DESC"),
+        [N, N, Some(30), Some(20), Some(10)]
+    );
+    db.execute("SET null_ordering = 'legacy'").unwrap();
     assert_eq!(
         column(&db, "SELECT v FROM t ORDER BY v"),
         [N, N, Some(10), Some(20), Some(30)]
@@ -126,7 +136,14 @@ fn the_placement_holds_for_later_keys_ordinals_aliases_and_limits() {
         column(&db, "SELECT v FROM t ORDER BY v ASC NULLS LAST LIMIT 4"),
         [Some(10), Some(20), Some(30), N]
     );
-    assert_eq!(column(&db, "SELECT v FROM t ORDER BY v LIMIT 3"), [N, N, Some(10)]);
+    assert_eq!(
+        column(&db, "SELECT v FROM t ORDER BY v LIMIT 3"),
+        [Some(10), Some(20), Some(30)]
+    );
+    assert_eq!(
+        column(&db, "SELECT v FROM t ORDER BY v NULLS FIRST LIMIT 3"),
+        [N, N, Some(10)]
+    );
 }
 
 #[test]

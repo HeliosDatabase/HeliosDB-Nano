@@ -386,11 +386,62 @@ where
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<()> {
-        if let TableFactor::Table { name, alias, .. } = table_factor {
-            let alias = alias.as_ref().map(|a| normalize_ident(&a.name));
-            self.scope.push(name, alias, self.lookup);
+        match table_factor {
+            TableFactor::Table { name, alias, .. } => {
+                let alias = alias.as_ref().map(|a| normalize_ident(&a.name));
+                self.scope.push(name, alias, self.lookup);
+            }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias: Some(a),
+            } => {
+                if let Some(mut cols) = collect_twj_columns(table_with_joins, self.lookup) {
+                    for (col, rename) in cols.iter_mut().zip(a.columns.iter()) {
+                        col.name = normalize_ident(&rename.name);
+                    }
+                    self.scope.relations.push(Relation {
+                        names: vec![normalize_ident(&a.name)],
+                        schema: Schema { columns: cols },
+                        catalog: false,
+                    });
+                }
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
+    }
+}
+
+fn collect_twj_columns<L>(twj: &sqlparser::ast::TableWithJoins, lookup: &L) -> Option<Vec<crate::Column>>
+where
+    L: Fn(&ObjectName) -> Option<(Schema, bool)>,
+{
+    let mut cols = collect_factor_columns(&twj.relation, lookup)?;
+    for join in &twj.joins {
+        cols.extend(collect_factor_columns(&join.relation, lookup)?);
+    }
+    Some(cols)
+}
+
+fn collect_factor_columns<L>(factor: &TableFactor, lookup: &L) -> Option<Vec<crate::Column>>
+where
+    L: Fn(&ObjectName) -> Option<(Schema, bool)>,
+{
+    match factor {
+        TableFactor::Table { name, .. } => Some(lookup(name)?.0.columns),
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => {
+            let mut cols = collect_twj_columns(table_with_joins, lookup)?;
+            if let Some(a) = alias {
+                for (col, rename) in cols.iter_mut().zip(a.columns.iter()) {
+                    col.name = normalize_ident(&rename.name);
+                }
+            }
+            Some(cols)
+        }
+        _ => None,
     }
 }
 

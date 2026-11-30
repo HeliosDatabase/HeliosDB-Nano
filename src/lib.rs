@@ -2940,6 +2940,7 @@ impl EmbeddedDatabase {
                 | sql::LogicalPlan::CreateTrigger { .. }
                 | sql::LogicalPlan::DropTrigger { .. }
                 | sql::LogicalPlan::Truncate { .. }
+                | sql::LogicalPlan::TruncateTables { .. }
                 | sql::LogicalPlan::CreateMaterializedView { .. }
                 | sql::LogicalPlan::DropMaterializedView { .. }
                 // Regular (non-materialized) views are INLINED into query plans
@@ -3101,6 +3102,11 @@ impl EmbeddedDatabase {
             // shape: its plan must not be shared with, or taken from, a
             // session of the other dialect.
             || sql::dict::alias::catalog_dialect() != sql::dict::alias::CatalogDialect::PostgreSql
+    }
+
+    #[inline]
+    fn shared_sql_cache_bypassed(&self) -> bool {
+        self.current_schema_is_set() || !sql::params::null_ordering_is_postgres()
     }
 
     /// Update the embedded session's current schema and the hot-path atomic
@@ -5571,6 +5577,7 @@ impl EmbeddedDatabase {
         self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || crate::privileges::access::role_override_active()
+            || !sql::params::null_ordering_is_postgres()
     }
 
     /// Drop cached query results if the storage catalog changed since the last cache
@@ -7638,6 +7645,113 @@ impl EmbeddedDatabase {
             }
         }
         Ok(truncated_row_ids.len() as u64)
+    }
+
+    fn execute_truncate_tables_in_txn(
+        &self,
+        txn: Option<&storage::Transaction>,
+        table_names: &[String],
+        restart_identity: bool,
+        cascade: bool,
+        skip_fast_paths: bool,
+    ) -> Result<()> {
+        let targets = sql::truncate_plan::expand_truncate_targets(&self.storage, table_names, cascade)?;
+        let catalog = self.storage.catalog();
+        for table_name in &targets {
+            let schema = catalog.get_table_schema(table_name)?;
+            let _trg = self.trigger_statement(table_name, sql::trigger_exec::TriggerOp::Truncate, &[], &schema, txn)?;
+            if let Some(view) = self.storage.branch_view()? {
+                view.truncate(txn, table_name, &schema)?;
+            } else if let Some(active_txn) = txn {
+                self.truncate_main_in_transaction(active_txn, table_name, skip_fast_paths)?;
+            } else {
+                let mut executor =
+                    sql::Executor::with_storage(&self.storage).with_timeout(self.effective_statement_timeout_ms());
+                executor.execute(&sql::LogicalPlan::TruncateTables {
+                    table_names: std::slice::from_ref(table_name).to_vec(),
+                    restart_identity,
+                    cascade: false,
+                })?;
+                continue;
+            }
+            if restart_identity {
+                sql::truncate_plan::restart_table_identities(&self.storage, table_name)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_update_assignment_value(
+        &self,
+        value_expr: &sql::LogicalExpr,
+        col_name: &str,
+        old_tuple: &Tuple,
+        schema: &Schema,
+        table_name: &str,
+        params: &[Value],
+        txn: Option<&storage::Transaction>,
+        evaluator: &sql::Evaluator,
+    ) -> Result<(usize, Value)> {
+        let col_index = evaluator
+            .schema()
+            .get_column_index(col_name)
+            .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
+        let target_col = schema
+            .get_column_at(col_index)
+            .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
+
+        if matches!(value_expr, sql::LogicalExpr::DefaultValue) {
+            if self
+                .storage
+                .catalog()
+                .is_identity_column(table_name, &target_col.name)?
+            {
+                let row_id = if let Some(active_txn) = txn {
+                    let id = self.storage.next_row_id_volatile(table_name);
+                    self.storage
+                        .stage_row_counter_in_transaction(table_name, id, active_txn)?;
+                    id
+                } else {
+                    self.storage.next_row_id(table_name)?
+                };
+                crate::note_session_lastval(row_id as i64);
+                let filled = match target_col.data_type {
+                    DataType::Int2 => Value::Int2(row_id as i16),
+                    DataType::Int4 => Value::Int4(row_id as i32),
+                    DataType::Int8 => Value::Int8(row_id as i64),
+                    DataType::Float4 => Value::Float4(row_id as f32),
+                    DataType::Float8 => Value::Float8(row_id as f64),
+                    DataType::Numeric => Value::Numeric(row_id.to_string()),
+                    _ => crate::pk_autofill_value(table_name, target_col, row_id)?,
+                };
+                return Ok((col_index, filled));
+            }
+            return Ok((col_index, Value::Null));
+        }
+
+        let bound =
+            self.materialize_scalar_subqueries_for_row(value_expr, old_tuple, schema, table_name, params, txn)?;
+        let mut new_value = evaluator.evaluate(&bound, old_tuple)?;
+        let target_type = &target_col.data_type;
+        let needs_cast = !matches!(&new_value, Value::Null)
+            && !matches!(
+                (&new_value, target_type),
+                (Value::Int2(_), DataType::Int2)
+                    | (Value::Int4(_), DataType::Int4)
+                    | (Value::Int8(_), DataType::Int8)
+                    | (Value::Float4(_), DataType::Float4)
+                    | (Value::Float8(_), DataType::Float8)
+                    | (Value::String(_), DataType::Text | DataType::Varchar(_))
+                    | (Value::Boolean(_), DataType::Boolean)
+                    | (Value::Json(_), DataType::Json | DataType::Jsonb)
+                    | (Value::Timestamp(_), DataType::Timestamp | DataType::Timestamptz)
+                    | (Value::Date(_), DataType::Date)
+            );
+        if needs_cast {
+            new_value = evaluator.cast_value(new_value, target_type)?;
+        }
+        Ok((col_index, new_value))
     }
 
     fn replay_art_undo(&self, undo_entries: Vec<ArtUndoOp>) {
@@ -10473,7 +10587,7 @@ impl EmbeddedDatabase {
         // so under a non-`public` schema they would write to the wrong table.
         // Yield to the full planner path (which resolves via `current_schema()`)
         // whenever a schema is active. The default public path is unaffected.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
         // INSERT fast paths write MVCC version keys, so versioned session-txn
         // snapshot reads stay correct while they run; they only need to yield
         // when versioning is off. UPDATE/DELETE fast paths write no version
@@ -12309,48 +12423,16 @@ impl EmbeddedDatabase {
                         // Create new tuple with updated values
                         let mut new_tuple = old_tuple.clone();
                         for (col_name, value_expr) in assignments {
-                            // Resolve any scalar subqueries (including
-                            // correlated ones) against the outer row
-                            // first — substitutes `outer_table.col`
-                            // refs with literals and executes the
-                            // plan once per row. No-op for expressions
-                            // without subqueries.
-                            let bound = self.materialize_scalar_subqueries_for_row(
+                            let (col_index, new_value) = self.evaluate_update_assignment_value(
                                 value_expr,
+                                col_name,
                                 &old_tuple,
                                 &schema,
                                 table_name,
                                 &[],
                                 Some(txn),
+                                &evaluator,
                             )?;
-                            let mut new_value = evaluator.evaluate(&bound, &old_tuple)?;
-                            let col_index = evaluator
-                                .schema()
-                                .get_column_index(col_name)
-                                .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
-                            // Auto-cast SET values to target column type (B34).
-                            let target_col = schema
-                                .get_column_at(col_index)
-                                .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
-                            let target_type = &target_col.data_type;
-                            let needs_cast = !matches!(&new_value, Value::Null)
-                                && !matches!(
-                                    (&new_value, target_type),
-                                    (Value::Vector(_), DataType::Vector(_))
-                                        | (Value::Int2(_), DataType::Int2)
-                                        | (Value::Int4(_), DataType::Int4)
-                                        | (Value::Int8(_), DataType::Int8)
-                                        | (Value::Float4(_), DataType::Float4)
-                                        | (Value::Float8(_), DataType::Float8)
-                                        | (Value::String(_), DataType::Text | DataType::Varchar(_))
-                                        | (Value::Boolean(_), DataType::Boolean)
-                                        | (Value::Json(_), DataType::Json | DataType::Jsonb)
-                                        | (Value::Timestamp(_), DataType::Timestamp | DataType::Timestamptz)
-                                        | (Value::Date(_), DataType::Date)
-                                );
-                            if needs_cast {
-                                new_value = evaluator.cast_value(new_value, target_type)?;
-                            }
                             *new_tuple
                                 .values
                                 .get_mut(col_index)
@@ -13049,43 +13131,27 @@ impl EmbeddedDatabase {
             sql::LogicalPlan::ReleaseSavepoint { ref name } => Self::savepoint_release(txn, name).map(|()| 0),
             sql::LogicalPlan::RollbackToSavepoint { ref name } => self.savepoint_rollback_to(txn, name).map(|()| 0),
             sql::LogicalPlan::Truncate { ref table_name } => {
-                // TRUNCATE within a transaction: buffer all row deletes in write set
-                // so they can be rolled back if the transaction is aborted
-                let catalog = self.storage.catalog();
-                let schema = catalog.get_table_schema(table_name)?;
-                // TRUNCATE fires statement-level triggers only.
-                let _trg = self.trigger_statement(
-                    table_name,
-                    sql::trigger_exec::TriggerOp::Truncate,
-                    &[],
-                    &schema,
+                self.execute_truncate_tables_in_txn(
                     Some(txn),
+                    std::slice::from_ref(table_name),
+                    false,
+                    false,
+                    skip_fast_paths,
                 )?;
-                // sprinter 6bc4a4040eb7 (B2): on a branch TRUNCATE empties the
-                // table ON THE BRANCH only — a staged tombstone for every row the
-                // branch sees, the branch's own images dropped — and leaves main,
-                // main's ART, its columnar side data and the logical WAL alone.
-                // This arm used to stage deletes of MAIN's `data:` keys and clear
-                // main's ART indexes: TRUNCATE on a branch destroyed main's rows.
-                if let Some(view) = self.storage.branch_view()? {
-                    let count = view.truncate(Some(txn), table_name, &schema)?;
-                    tracing::debug!(
-                        table = table_name.as_str(),
-                        branch = view.name(),
-                        rows = count,
-                        "TRUNCATE staged branch tombstones in txn"
-                    );
-                    return Ok(0);
-                }
-                // sprinter 6bc4a4040eb7 (B2 follow-up): main's in-transaction
-                // TRUNCATE is ONE body both executor families run
-                // (`truncate_main_in_transaction`) — the params family's
-                // in-transaction arm used to fall through to
-                // `ddl::handle_truncate`, which deletes at once. Only an explicit
-                // transaction (`skip_fast_paths`) needs the per-row index undo.
-                self.truncate_main_in_transaction(txn, table_name, skip_fast_paths)?;
-                // DDL-like contract (PostgreSQL parity): TRUNCATE reports no
-                // affected-row count, in or out of a transaction.
+                Ok(0)
+            }
+            sql::LogicalPlan::TruncateTables {
+                ref table_names,
+                restart_identity,
+                cascade,
+            } => {
+                self.execute_truncate_tables_in_txn(
+                    Some(txn),
+                    table_names,
+                    *restart_identity,
+                    *cascade,
+                    skip_fast_paths,
+                )?;
                 Ok(0)
             }
             sql::LogicalPlan::CreateDatabase { name, if_not_exists } => {
@@ -15887,7 +15953,7 @@ impl EmbeddedDatabase {
         // is shared across sessions; under a non-`public` `search_path` the same
         // SQL maps to different schemas per session, so bypass the cache (build
         // fresh from the already-schema-resolved `plan`). Public path unchanged.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
         let cache_key = format!("\0fast_param_insert\0{sql}");
         if !schema_active {
             if let Some(spec) = self.fast_param_insert_cache.get(&cache_key) {
@@ -21511,7 +21577,7 @@ impl EmbeddedDatabase {
         // never be read by, or written for, another. Bypass it entirely (plan
         // fresh) so the shared cache stays public-schema-only — the invariant
         // that lets the default public path keep using it unchanged.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
         let cache_key = format!("\0params\0{sql}");
         if !schema_active {
             if let Some(stamped) = self.plan_cache.get_stamped(&cache_key) {
@@ -21584,7 +21650,7 @@ impl EmbeddedDatabase {
         // (`Planner::resolve_create_target`). Admitting on the stale sample
         // would publish one connection's private target to every other
         // connection that sends the same statement text.
-        if !schema_active && !self.current_schema_is_set() {
+        if !schema_active && !self.shared_sql_cache_bypassed() {
             self.plan_cache_put_if_current(cache_key, std::sync::Arc::clone(&plan), plan_generation, layout.clone());
         }
         Ok(StampedPlan { plan, layout })
@@ -21641,7 +21707,7 @@ impl EmbeddedDatabase {
     /// The plan [`Self::parameterized_plan_cached`] would answer from its
     /// cache, without planning on a miss (sprinter ccebc95977f1).
     fn cached_parameterized_plan(&self, sql: &str) -> Option<std::sync::Arc<sql::LogicalPlan>> {
-        if self.current_schema_is_set() {
+        if self.shared_sql_cache_bypassed() {
             return None;
         }
         self.plan_cache.get(&format!("\0params\0{sql}"))
@@ -21665,7 +21731,7 @@ impl EmbeddedDatabase {
             return self.try_fast_prepared_select_with_schema(&name, &params);
         }
         if !starts_with_icase(trimmed, "SELECT")
-            || self.current_schema_is_set()
+            || self.shared_sql_cache_bypassed()
             || Self::query_is_non_deterministic(sql)
             || !Self::query_normalization_enabled()
             || self.in_transaction()
@@ -21706,7 +21772,11 @@ impl EmbeddedDatabase {
     /// index entry another transaction removes between this check and the
     /// probe turns a miss into that scan fallback, on the worker.
     fn plan_is_bounded_point_read(&self, plan: &sql::LogicalPlan, params: &[Value]) -> bool {
-        if self.in_transaction() || self.has_effective_tenant_context() || self.storage.is_branch_active() {
+        if self.in_transaction()
+            || self.has_effective_tenant_context()
+            || self.storage.is_branch_active()
+            || !sql::params::null_ordering_is_postgres()
+        {
             return false;
         }
         let plan = match plan {
@@ -22027,7 +22097,7 @@ impl EmbeddedDatabase {
         // so under a non-`public` `search_path` they would touch the wrong
         // table. Yield to `execute_plan_with_params`, which runs the
         // schema-resolved plan. The default public path is unchanged.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
         if !schema_active {
             if let Some(result) = self.try_autocommit_fast_update_delete_params_cached(sql, params) {
                 let count = result?;
@@ -22761,7 +22831,8 @@ impl EmbeddedDatabase {
             sql::LogicalPlan::InsertSelect { .. }
             | sql::LogicalPlan::Update { .. }
             | sql::LogicalPlan::Delete { .. }
-            | sql::LogicalPlan::Truncate { .. } => true,
+            | sql::LogicalPlan::Truncate { .. }
+            | sql::LogicalPlan::TruncateTables { .. } => true,
             _ => false,
         };
         statement_writes_rows && !self.global_txn_visible()
@@ -24315,48 +24386,9 @@ impl EmbeddedDatabase {
                         let old_tuple = tuple.clone();
                         let mut tuple = tuple;
                         for (col_name, value_expr) in assignments {
-                            // Every SET expression reads the row as it was before
-                            // the statement (as the text family's arm does), so
-                            // `SET a = a + 1, b = a` gives `b` the old `a`.
-                            let bound = self.materialize_scalar_subqueries_for_row(
-                                value_expr, &old_tuple, &schema, table_name, params, active_txn,
+                            let (col_index, new_value) = self.evaluate_update_assignment_value(
+                                value_expr, col_name, &old_tuple, &schema, table_name, params, active_txn, &evaluator,
                             )?;
-                            let mut new_value = evaluator.evaluate(&bound, &old_tuple)?;
-                            let col_index = evaluator
-                                .schema()
-                                .get_column_index(col_name)
-                                .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
-                            // Auto-cast SET values to the target
-                            // column type (B34). Drizzle binds
-                            // JavaScript `Date`s as ISO 8601 strings
-                            // against TIMESTAMP columns — without an
-                            // explicit cast the storage layer ended
-                            // up persisting NULL. INSERT already does
-                            // this; UPDATE must match.
-                            let target_col = schema
-                                .get_column_at(col_index)
-                                .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
-                            let target_type = &target_col.data_type;
-                            let needs_cast = match (&new_value, target_type) {
-                                (Value::Null, _) => false,
-                                (Value::Vector(_), DataType::Vector(_)) => true,
-                                (Value::String(_), DataType::Vector(_)) => true,
-                                (Value::String(_), DataType::Json | DataType::Jsonb) => true,
-                                (Value::Int2(_), DataType::Int2) => false,
-                                (Value::Int4(_), DataType::Int4) => false,
-                                (Value::Int8(_), DataType::Int8) => false,
-                                (Value::Float4(_), DataType::Float4) => false,
-                                (Value::Float8(_), DataType::Float8) => false,
-                                (Value::String(_), DataType::Text | DataType::Varchar(_)) => false,
-                                (Value::Boolean(_), DataType::Boolean) => false,
-                                (Value::Json(_), DataType::Json | DataType::Jsonb) => false,
-                                (Value::Timestamp(_), DataType::Timestamp | DataType::Timestamptz) => false,
-                                (Value::Date(_), DataType::Date) => false,
-                                _ => true,
-                            };
-                            if needs_cast {
-                                new_value = evaluator.cast_value(new_value, target_type)?;
-                            }
                             if let Some(slot) = tuple.values.get_mut(col_index) {
                                 *slot = new_value;
                             }
@@ -25109,13 +25141,18 @@ impl EmbeddedDatabase {
             // ROLLBACK` over the extended protocol restored nothing. Spec R5.4
             // (decision 10): an autocommit main TRUNCATE runs in its own implicit
             // transaction now and comes here too, so it is one write group.
-            sql::LogicalPlan::Truncate { table_name }
+            sql::LogicalPlan::Truncate { .. } | sql::LogicalPlan::TruncateTables { .. }
                 if self.storage.is_branch_active() || session_txn.is_some() || self.global_txn_visible() =>
             {
-                let schema = self.storage.catalog().get_table_schema(table_name)?;
-                // The global slot only when this caller owns it and does not
-                // already hold its mutex (a trigger body re-entering from
-                // `execute()`), exactly as the InsertSelect arm decides.
+                let (table_names, restart_identity, cascade) = match plan {
+                    sql::LogicalPlan::Truncate { table_name } => (std::slice::from_ref(table_name), false, false),
+                    sql::LogicalPlan::TruncateTables {
+                        table_names,
+                        restart_identity,
+                        cascade,
+                    } => (table_names.as_slice(), *restart_identity, *cascade),
+                    _ => unreachable!(),
+                };
                 let can_read_global_txn = self.global_txn_visible() && !GLOBAL_TXN_LOCK_HELD.with(|held| held.get());
                 let mut _txn_guard = None;
                 let active_txn: Option<&storage::Transaction> = match session_txn {
@@ -25126,38 +25163,8 @@ impl EmbeddedDatabase {
                     }
                     None => None,
                 };
-                // TRUNCATE fires statement-level triggers only.
-                let _trg = self.trigger_statement(
-                    table_name,
-                    sql::trigger_exec::TriggerOp::Truncate,
-                    &[],
-                    &schema,
-                    active_txn,
-                )?;
-                if let Some(view) = self.storage.branch_view()? {
-                    view.truncate(active_txn, table_name, &schema)?;
-                    return Ok((0, Vec::new()));
-                }
-                match active_txn {
-                    // Spec R5.3 / R5.4: one body for both families. An autocommit
-                    // statement's own transaction (the params family's implicit one,
-                    // decision 10) clears the indexes once, after its commit is
-                    // written, as the text family's autocommit TRUNCATE does; a
-                    // session or global transaction removes each row with an undo
-                    // entry, which a ROLLBACK replays.
-                    Some(txn) => {
-                        self.truncate_main_in_transaction(txn, table_name, !txn.is_statement_scoped())?;
-                    }
-                    None => {
-                        // The global transaction is this caller's but its mutex
-                        // is already held on this thread (a trigger body
-                        // re-entering from `execute()`): the autocommit route,
-                        // exactly as the catch-all runs it.
-                        let mut executor = sql::Executor::with_storage(&self.storage)
-                            .with_timeout(self.effective_statement_timeout_ms());
-                        executor.execute(plan)?;
-                    }
-                }
+                let explicit = active_txn.is_some_and(|txn| !txn.is_statement_scoped());
+                self.execute_truncate_tables_in_txn(active_txn, table_names, restart_identity, cascade, explicit)?;
                 Ok((0, Vec::new()))
             }
             _ => {
@@ -25473,7 +25480,7 @@ impl EmbeddedDatabase {
         // public-schema-only. The literal fast paths already yield under this
         // same condition (`fast_select_lookup` / `try_fast_count_pk_query`), so
         // the default public path (`schema_active == false`) is unchanged.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
 
         // Preserve the v3.37 hot-result-cache behavior for repeated embedded
         // COUNT(*) probes. The COUNT fast path below is still the cold path,
@@ -25909,7 +25916,11 @@ impl EmbeddedDatabase {
         //   * Nothing is cached here that could go stale: the normalized path
         //     deliberately does not populate the result cache (see below), and
         //     the plan cache is invalidated on DDL for every path alike.
-        if self.in_transaction() || self.has_effective_tenant_context() || self.storage.is_branch_active() {
+        if self.in_transaction()
+            || self.has_effective_tenant_context()
+            || self.storage.is_branch_active()
+            || !sql::params::null_ordering_is_postgres()
+        {
             return None;
         }
 
@@ -26114,7 +26125,7 @@ impl EmbeddedDatabase {
         // of them (plan fresh below) — the shared caches stay public-only so no
         // session ever serves another's schema-resolved plan. The default
         // public path (`schema_active == false`) is untouched.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
 
         // A2: literal normalization → shared parameterized plan. A repeated
         // point read that differs only in its WHERE literals reuses one cached
@@ -28914,6 +28925,13 @@ impl EmbeddedDatabase {
                 .session_manager
                 .get_session(session_id)
                 .is_ok_and(|session| session.read().scoped.holds_temp_tables())
+    }
+
+    pub(crate) fn session_null_ordering_is_legacy(&self, session_id: crate::session::SessionId) -> bool {
+        self.session_manager.get_session(session_id).is_ok_and(|session| {
+            let scoped = &session.read().scoped;
+            scoped.is_mysql_wire() || scoped.null_ordering_is_postgres() == Some(false)
+        })
     }
 
     /// sprinter 6bc4a4040eb7 (phase B3): publish session `session_id`'s
@@ -35090,6 +35108,23 @@ impl EmbeddedDatabase {
                 negated,
             } => {
                 let rows = self.run_bound_subquery(subquery, outer_row, outer_schema, outer_table, params, txn)?;
+                if let Some((op, all, real_left)) = sql::quantified::unpack_subquery_lhs(inner) {
+                    let materialized_left = self.materialize_scalar_subqueries_for_row(
+                        real_left,
+                        outer_row,
+                        outer_schema,
+                        outer_table,
+                        params,
+                        txn,
+                    )?;
+                    return Ok(sql::quantified::pack_materialized_subquery_quantified(
+                        sql::planner::QUANTIFIED_MARKER_FUNCTION,
+                        op,
+                        all,
+                        materialized_left,
+                        rows,
+                    ));
+                }
                 let inner = self.materialize_scalar_subqueries_for_row(
                     inner,
                     outer_row,
@@ -35549,6 +35584,110 @@ impl EmbeddedDatabase {
                     outer_schema,
                     outer_table,
                 )),
+            },
+            LogicalExpr::Exists { subquery, negated } => LogicalExpr::Exists {
+                subquery: Box::new(Self::bind_outer_refs_in_subquery(
+                    subquery,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                negated: *negated,
+            },
+            LogicalExpr::InSubquery {
+                expr: inner,
+                subquery,
+                negated,
+            } => LogicalExpr::InSubquery {
+                expr: Box::new(Self::bind_outer_refs_in_expr(
+                    inner,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                subquery: Box::new(Self::bind_outer_refs_in_subquery(
+                    subquery,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                negated: *negated,
+            },
+            LogicalExpr::Cast { expr: inner, data_type } => LogicalExpr::Cast {
+                expr: Box::new(Self::bind_outer_refs_in_expr(
+                    inner,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                data_type: data_type.clone(),
+            },
+            LogicalExpr::InList {
+                expr: inner,
+                list,
+                negated,
+            } => LogicalExpr::InList {
+                expr: Box::new(Self::bind_outer_refs_in_expr(
+                    inner,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                list: list
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+                negated: *negated,
+            },
+            LogicalExpr::InSet {
+                expr: inner,
+                values,
+                negated,
+            } => LogicalExpr::InSet {
+                expr: Box::new(Self::bind_outer_refs_in_expr(
+                    inner,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                values: values.clone(),
+                negated: *negated,
+            },
+            LogicalExpr::ScalarFunction { fun, args } => LogicalExpr::ScalarFunction {
+                fun: fun.clone(),
+                args: args
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+            },
+            LogicalExpr::Case {
+                expr: operand,
+                when_then,
+                else_result,
+            } => LogicalExpr::Case {
+                expr: operand
+                    .as_deref()
+                    .map(|e| Box::new(Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))),
+                when_then: when_then
+                    .iter()
+                    .map(|(w, t)| {
+                        (
+                            Self::bind_outer_refs_in_expr(w, outer_row, outer_schema, outer_table),
+                            Self::bind_outer_refs_in_expr(t, outer_row, outer_schema, outer_table),
+                        )
+                    })
+                    .collect(),
+                else_result: else_result
+                    .as_deref()
+                    .map(|e| Box::new(Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))),
+            },
+            LogicalExpr::AggregateFunction { fun, args, distinct } => LogicalExpr::AggregateFunction {
+                fun: fun.clone(),
+                args: args
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+                distinct: *distinct,
             },
             other => other.clone(),
         }
@@ -47439,8 +47578,8 @@ mod tests {
 
     #[test]
     fn test_order_by_with_nulls() {
-        // NULL ordering: NULLs sort first in ASC (before non-null values).
-        // This matches the engine behavior: (Null, _) => Ordering::Less.
+        // Default `null_ordering` is `'postgres'`: NULLs sort last in ASC and first in DESC;
+        // `'legacy'` preserves NULLs first in ASC and last in DESC.
         let db = EmbeddedDatabase::new_in_memory().unwrap();
         db.execute("CREATE TABLE pg_nullsort (id INT, score INT)").unwrap();
         db.execute("INSERT INTO pg_nullsort VALUES (1, 50)").unwrap();
@@ -47449,30 +47588,33 @@ mod tests {
         db.execute("INSERT INTO pg_nullsort VALUES (4, NULL)").unwrap();
         db.execute("INSERT INTO pg_nullsort VALUES (5, 70)").unwrap();
 
-        // ASC: NULLs come first, then 30, 50, 70
         let rows = db
             .query("SELECT id, score FROM pg_nullsort ORDER BY score ASC, id ASC", &[])
             .unwrap();
         assert_eq!(rows.len(), 5);
-        // First two rows should be NULLs (ids 2 and 4, ordered by id)
-        assert_eq!(rows[0].get(1).unwrap(), &Value::Null);
-        assert_eq!(rows[1].get(1).unwrap(), &Value::Null);
-        // Then non-nulls in ascending order
-        assert_eq!(rows[2].get(1).unwrap(), &Value::Int4(30));
-        assert_eq!(rows[3].get(1).unwrap(), &Value::Int4(50));
-        assert_eq!(rows[4].get(1).unwrap(), &Value::Int4(70));
+        assert_eq!(rows[0].get(1).unwrap(), &Value::Int4(30));
+        assert_eq!(rows[1].get(1).unwrap(), &Value::Int4(50));
+        assert_eq!(rows[2].get(1).unwrap(), &Value::Int4(70));
+        assert_eq!(rows[3].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows[4].get(1).unwrap(), &Value::Null);
 
-        // DESC: non-nulls descending, then NULLs last
         let rows_desc = db
             .query("SELECT id, score FROM pg_nullsort ORDER BY score DESC, id ASC", &[])
             .unwrap();
         assert_eq!(rows_desc.len(), 5);
-        assert_eq!(rows_desc[0].get(1).unwrap(), &Value::Int4(70));
-        assert_eq!(rows_desc[1].get(1).unwrap(), &Value::Int4(50));
-        assert_eq!(rows_desc[2].get(1).unwrap(), &Value::Int4(30));
-        // Last two should be NULLs
-        assert_eq!(rows_desc[3].get(1).unwrap(), &Value::Null);
-        assert_eq!(rows_desc[4].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_desc[0].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_desc[1].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_desc[2].get(1).unwrap(), &Value::Int4(70));
+        assert_eq!(rows_desc[3].get(1).unwrap(), &Value::Int4(50));
+        assert_eq!(rows_desc[4].get(1).unwrap(), &Value::Int4(30));
+
+        db.execute("SET null_ordering = 'legacy'").unwrap();
+        let rows_leg = db
+            .query("SELECT id, score FROM pg_nullsort ORDER BY score ASC, id ASC", &[])
+            .unwrap();
+        assert_eq!(rows_leg[0].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_leg[1].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_leg[2].get(1).unwrap(), &Value::Int4(30));
     }
 
     // --- Combined pagination tests ---

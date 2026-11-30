@@ -1,0 +1,5 @@
+- Support multi-table `TRUNCATE a, b` with `RESTART IDENTITY | CONTINUE IDENTITY` and `CASCADE | RESTRICT` foreign-key enforcement.
+- Support aliased parenthesized joins `FROM (a JOIN b ON ...) AS j [(c1, ...)]`.
+- Support named arguments (`=>` and `:=`) for table-valued functions (`generate_series`, `unnest`, `json_each`, `json_each_text`, `jsonb_each`, `jsonb_each_text`, `hdb_branch_diff`, `pg_compare_branches`, `hdb_branch_diff_summary`).
+- Support `UPDATE ... SET col = DEFAULT` on serial/identity columns to allocate the next generated value.
+- Support quantified `<op> ANY(subquery)`, `<op> ALL(subquery)`, `LIKE ANY`/`ILIKE ANY`/`NOT LIKE ALL`/`NOT ILIKE ALL`, and row-constructor `(a, b) = ANY(SELECT ...)` comparisons with three-valued NULL semantics.

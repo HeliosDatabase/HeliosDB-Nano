@@ -753,6 +753,8 @@ pub(super) struct OrderedTopkSpec<'p> {
     pub(super) index_name: String,
     /// Total index entries (== table row count, per the completeness gate).
     entry_count: u64,
+    /// True when `NULLS LAST` was requested (`[IsNull(col), col]` ASC).
+    nulls_last: bool,
     /// Encoded iteration bounds from a range predicate on the sort column.
     lower: Option<(Vec<u8>, bool)>,
     upper: Option<(Vec<u8>, bool)>,
@@ -1018,7 +1020,54 @@ impl<'a> Executor<'a> {
         }
 
         let spec_input = if project_wrap.is_some() { input } else { sort_input };
-        if let Some(spec) = self.direct_topk_project_spec(spec_input, &sort_exprs)? {
+        let (effective_sort_exprs, effective_asc) = if sort_exprs
+            .iter()
+            .any(|e| matches!(e, crate::sql::LogicalExpr::IsNull { is_null: true, .. }))
+        {
+            let base_scan = match spec_input {
+                LogicalPlan::Project { input, .. } => match input.as_ref() {
+                    LogicalPlan::Sort { input, .. } => input.as_ref(),
+                    other => other,
+                },
+                other => other,
+            };
+            if let Some((_, scan_schema)) = self.direct_topk_scan_schema(base_scan)? {
+                let mut stripped_exprs = Vec::with_capacity(sort_exprs.len());
+                let mut stripped_asc = Vec::with_capacity(asc.len());
+                let mut idx = 0usize;
+                while let (Some(expr), Some(&dir)) = (sort_exprs.get(idx), asc.get(idx)) {
+                    if let crate::sql::LogicalExpr::IsNull {
+                        expr: inner,
+                        is_null: true,
+                    } = expr
+                    {
+                        if sort_exprs.get(idx + 1) == Some(inner.as_ref()) {
+                            if let crate::sql::LogicalExpr::Column { table, name } = inner.as_ref() {
+                                if let Some(col_idx) = scan_schema.get_qualified_column_index(table.as_deref(), name) {
+                                    if scan_schema
+                                        .columns
+                                        .get(col_idx)
+                                        .is_some_and(|c| !c.nullable || c.primary_key)
+                                    {
+                                        idx += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    stripped_exprs.push(expr.clone());
+                    stripped_asc.push(dir);
+                    idx += 1;
+                }
+                (stripped_exprs, stripped_asc)
+            } else {
+                (sort_exprs, asc)
+            }
+        } else {
+            (sort_exprs, asc)
+        };
+        if let Some(spec) = self.direct_topk_project_spec(spec_input, &effective_sort_exprs)? {
             if self.txn_forces_slow_reads_for_table(&spec.table_name) {
                 return Ok(None);
             }
@@ -1027,7 +1076,7 @@ impl<'a> Executor<'a> {
                 &spec.scan_schema,
                 &spec.output_columns,
                 &spec.sort_columns,
-                &asc,
+                &effective_asc,
                 limit.saturating_add(offset),
             )? {
                 tuples
@@ -1036,7 +1085,7 @@ impl<'a> Executor<'a> {
                 &spec.scan_schema,
                 &spec.output_columns,
                 &spec.sort_columns,
-                &asc,
+                &effective_asc,
                 limit.saturating_add(offset),
             )? {
                 tuples
@@ -1079,16 +1128,24 @@ impl<'a> Executor<'a> {
         let Some((sort_exprs, sort_asc, sort_input, project_wrap)) = Self::extract_sort_for_topk(input) else {
             return Ok(None);
         };
-        // Single ascending key only; DESC needs reverse iteration (future work).
-        if sort_exprs.len() != 1 || sort_asc.len() != 1 || !sort_asc[0] {
-            return Ok(None);
-        }
+        // Single ascending key: either `[col]` (NULLS FIRST) or `[IsNull(col), col]` (NULLS LAST).
+        let (sort_expr_col, nulls_last) = match (sort_exprs.as_slice(), sort_asc.as_slice()) {
+            ([col_expr], [true]) => (col_expr, false),
+            (
+                [LogicalExpr::IsNull {
+                    expr: inner,
+                    is_null: true,
+                }, col_expr],
+                [true, true],
+            ) if inner.as_ref() == col_expr => (col_expr, true),
+            _ => return Ok(None),
+        };
         if let Some((_, _, distinct, distinct_on)) = &project_wrap {
             if *distinct || distinct_on.is_some() {
                 return Ok(None);
             }
         }
-        let LogicalExpr::Column { name: sort_column, .. } = &sort_exprs[0] else {
+        let LogicalExpr::Column { name: sort_column, .. } = sort_expr_col else {
             return Ok(None);
         };
 
@@ -1199,6 +1256,7 @@ impl<'a> Executor<'a> {
             column_name: column.name.clone(),
             index_name,
             entry_count,
+            nulls_last,
             lower,
             upper,
         }))
@@ -1236,6 +1294,7 @@ impl<'a> Executor<'a> {
             column_name,
             index_name,
             entry_count,
+            nulls_last,
             lower,
             upper,
         } = spec;
@@ -1337,26 +1396,36 @@ impl<'a> Executor<'a> {
                     continue;
                 }
                 non_null.push(tuple);
-                if nulls_complete && null_head.len() + non_null.len() >= k_target {
+                if nulls_last {
+                    if non_null.len() >= k_target {
+                        break;
+                    }
+                } else if nulls_complete && null_head.len() + non_null.len() >= k_target {
                     break;
                 }
             }
-            // Enough rows only counts as done once every NULL row is in hand
-            // (`nulls_complete`), or when NULLs alone already fill the top-k:
-            // empty-string keys sort BEFORE the NULL key, so a batch can hit
-            // `k_target` on ""-rows while NULL rows (which precede them in
-            // the output) are still unfetched beyond `fetch_k`.
             if exhausted
                 || fetch_k >= total
-                || (null_head.len() + non_null.len() >= k_target && (nulls_complete || null_head.len() >= k_target))
+                || (nulls_last && non_null.len() >= k_target)
+                || (!nulls_last
+                    && null_head.len() + non_null.len() >= k_target
+                    && (nulls_complete || null_head.len() >= k_target))
             {
                 break;
             }
             fetch_k = fetch_k.saturating_mul(4).min(total);
         }
-        // NULLS FIRST (engine ASC semantics), then values in index order.
-        let mut ordered = null_head;
-        ordered.append(&mut non_null);
+        let mut ordered = if nulls_last {
+            let mut out = non_null;
+            if out.len() < k_target {
+                out.append(&mut null_head);
+            }
+            out
+        } else {
+            let mut out = null_head;
+            out.append(&mut non_null);
+            out
+        };
         ordered.truncate(k_target);
 
         tracing::debug!(
@@ -2134,6 +2203,16 @@ impl<'a> Executor<'a> {
                 let results = subquery_executor.execute(subquery)?;
 
                 // Materialize the inner expression as well
+                if let Some((op, all, real_left)) = super::quantified::unpack_subquery_lhs(inner_expr) {
+                    let materialized_left = self.materialize_subqueries_inner(real_left, refuse_correlated_scalar)?;
+                    return Ok(super::quantified::pack_materialized_subquery_quantified(
+                        super::planner::QUANTIFIED_MARKER_FUNCTION,
+                        op,
+                        all,
+                        materialized_left,
+                        results,
+                    ));
+                }
                 let materialized_inner = self.materialize_subqueries_inner(inner_expr, refuse_correlated_scalar)?;
 
                 // Use HashSet for large IN lists (O(1) lookup instead of O(N) linear scan)
@@ -2734,9 +2813,29 @@ impl<'a> Executor<'a> {
                         .any(|e| Self::nested_expr_names_outer(e, &mut names, outer))
                 }) || Self::plan_has_free_outer_ref(input, outer)
             }
-            LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => Self::plan_has_free_outer_ref(input, outer),
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                let extra_hit = Self::level_visible_names(input).is_some_and(|mut names| {
+                    group_by
+                        .iter()
+                        .chain(aggr_exprs.iter())
+                        .chain(having.iter())
+                        .any(|e| match e {
+                            crate::sql::LogicalExpr::AggregateFunction { args, .. } => args
+                                .iter()
+                                .any(|arg| Self::nested_expr_names_outer(arg, &mut names, outer)),
+                            other => Self::nested_expr_names_outer(other, &mut names, outer),
+                        })
+                });
+                extra_hit || Self::plan_has_free_outer_ref(input, outer)
+            }
+            LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
+                Self::plan_has_free_outer_ref(input, outer)
+            }
             _ => false,
         }
     }
@@ -2891,9 +2990,32 @@ impl<'a> Executor<'a> {
                 }
                 Self::bind_plan_mut(input, outer, row);
             }
-            LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => Self::bind_plan_mut(input, outer, row),
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                if let Some(mut names) = Self::level_visible_names(input) {
+                    for e in group_by
+                        .iter_mut()
+                        .chain(aggr_exprs.iter_mut())
+                        .chain(having.iter_mut())
+                    {
+                        if let crate::sql::LogicalExpr::AggregateFunction { args, .. } = e {
+                            for arg in args.iter_mut() {
+                                Self::bind_nested_expr_mut(arg, &mut names, outer, row);
+                            }
+                        } else {
+                            Self::bind_nested_expr_mut(e, &mut names, outer, row);
+                        }
+                    }
+                }
+                Self::bind_plan_mut(input, outer, row);
+            }
+            LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
+                Self::bind_plan_mut(input, outer, row)
+            }
             _ => {}
         }
     }
@@ -2933,6 +3055,16 @@ impl<'a> Executor<'a> {
                 negated,
             } => {
                 let results = run(subquery)?;
+                if let Some((op, all, real_left)) = super::quantified::unpack_subquery_lhs(inner_expr) {
+                    let materialized_left = self.materialize_subqueries_with_outer(real_left, outer, row)?;
+                    return Ok(super::quantified::pack_materialized_subquery_quantified(
+                        super::planner::QUANTIFIED_MARKER_FUNCTION,
+                        op,
+                        all,
+                        materialized_left,
+                        results,
+                    ));
+                }
                 let materialized_inner = self.materialize_subqueries_with_outer(inner_expr, outer, row)?;
                 let list: Vec<E> = results
                     .iter()
@@ -3148,6 +3280,9 @@ impl<'a> Executor<'a> {
         else {
             return Ok(None);
         };
+        if args.len() != 1 {
+            return Ok(None);
+        }
         let Some(arg) = args.first() else {
             return Ok(None);
         };
@@ -3391,6 +3526,63 @@ impl<'a> Executor<'a> {
     /// EMPTY result. The bind vector is threaded here for the same reason it is
     /// threaded in `AggregateOperator::new`: this pushdown path serves the
     /// params family too, and nothing substitutes `$n` before execution there.
+    /// Build an outer-correlation schema for a grouped/aggregated result row
+    /// (`[group_0.., agg_0..]`) by restoring each `GROUP BY` column's original
+    /// name and `source_table` metadata from `input_schema`.
+    fn aggregate_having_outer_schema(
+        input_schema: &Schema,
+        group_by: &[crate::sql::LogicalExpr],
+        output_schema: &Schema,
+    ) -> Schema {
+        let mut columns = output_schema.columns.clone();
+        for (i, gb_expr) in group_by.iter().enumerate() {
+            let Some(out_col) = columns.get_mut(i) else {
+                continue;
+            };
+            if let crate::sql::LogicalExpr::Column { table, name } = gb_expr {
+                let idx = input_schema
+                    .get_qualified_column_index(table.as_deref(), name)
+                    .or_else(|| input_schema.get_column_index(name));
+                if let Some(in_col) = idx.and_then(|pos| input_schema.columns.get(pos)) {
+                    *out_col = in_col.clone();
+                } else {
+                    out_col.name = name.clone();
+                    if table.is_some() {
+                        out_col.source_table = table.clone();
+                    }
+                }
+            }
+        }
+        Schema { columns }
+    }
+
+    /// Derive the outer-correlation schema when a `Project` sits directly (or
+    /// via `Sort`/`Limit`) above an `Aggregate`, so correlated subqueries in
+    /// the post-aggregate `SELECT` list can resolve outer `GROUP BY` columns.
+    fn project_outer_schema(&self, input: &LogicalPlan, input_schema: &Arc<Schema>) -> Arc<Schema> {
+        let mut at = input;
+        loop {
+            match at {
+                LogicalPlan::Sort { input: inner, .. } | LogicalPlan::Limit { input: inner, .. } => {
+                    at = inner.as_ref();
+                }
+                LogicalPlan::Aggregate {
+                    input: agg_input,
+                    group_by,
+                    ..
+                } => {
+                    let raw_schema = if let Some((scan_schema, visible)) = Self::base_scan_rel(agg_input) {
+                        Arc::new(scan::schema_with_source(scan_schema.as_ref(), &visible, &visible))
+                    } else {
+                        agg_input.schema()
+                    };
+                    return Arc::new(Self::aggregate_having_outer_schema(&raw_schema, group_by, input_schema));
+                }
+                _ => return Arc::clone(input_schema),
+            }
+        }
+    }
+
     fn apply_having_post_filter(
         &mut self,
         tuples: Vec<crate::Tuple>,
@@ -3442,7 +3634,9 @@ impl<'a> Executor<'a> {
             return Ok(None);
         }
 
-        if predicate.is_some_and(Self::expr_contains_subquery) {
+        if predicate.is_some_and(Self::expr_contains_subquery)
+            || having.as_ref().is_some_and(Self::expr_contains_subquery)
+        {
             return Ok(None);
         }
         let predicate = predicate
@@ -3546,7 +3740,9 @@ impl<'a> Executor<'a> {
             return Ok(None);
         }
 
-        if predicate.is_some_and(Self::expr_contains_subquery) {
+        if predicate.is_some_and(Self::expr_contains_subquery)
+            || having.as_ref().is_some_and(Self::expr_contains_subquery)
+        {
             return Ok(None);
         }
         let predicate = predicate
@@ -3747,6 +3943,9 @@ impl<'a> Executor<'a> {
         let LogicalExpr::AggregateFunction { fun, args, distinct } = expr else {
             return None;
         };
+        if args.len() != 1 {
+            return None;
+        }
         let arg = args.first()?;
         match fun {
             AggregateFunction::Count if !distinct && matches!(arg, LogicalExpr::Wildcard) => {
@@ -4280,6 +4479,7 @@ impl<'a> Executor<'a> {
 
                     let input_op = self.plan_to_operator(input)?;
                     let input_schema = input_op.schema();
+                    let outer_schema = self.project_outer_schema(input, &input_schema);
                     // Correlated scalar subquery in a projection (e.g.
                     // `SELECT id, (SELECT COUNT(*) FROM p WHERE p.fk = t.id) FROM t`):
                     // evaluate per outer row, binding the subquery's free outer refs.
@@ -4287,7 +4487,7 @@ impl<'a> Executor<'a> {
                         && distinct_on.is_none()
                         && exprs
                             .iter()
-                            .any(|e| self.expr_has_correlated_subquery(e, &input_schema))
+                            .any(|e| self.expr_has_correlated_subquery(e, &outer_schema))
                     {
                         use crate::sql::TypeInference;
                         let columns = aliases
@@ -4316,7 +4516,7 @@ impl<'a> Executor<'a> {
                             }
                             let mut values = Vec::with_capacity(exprs.len());
                             for e in exprs.iter() {
-                                let bound = self.materialize_subqueries_with_outer(e, &input_schema, &row)?;
+                                let bound = self.materialize_subqueries_with_outer(e, &outer_schema, &row)?;
                                 values.push(evaluator.evaluate(&bound, &row)?);
                             }
                             let mut t = Tuple::new(values);
@@ -4801,10 +5001,42 @@ impl<'a> Executor<'a> {
                     return Ok(op);
                 }
                 let input_op = self.plan_to_operator(input)?;
-                // Materialize any subqueries in the HAVING expression — the Filter
-                // and Project paths already do this, but HAVING was passed raw, so a
-                // (sub)query in HAVING reached the evaluator as an opaque node, erred,
-                // and silently dropped every group (bug A1/Defect-2).
+                let input_schema = input_op.schema();
+                let output_schema = AggregateOperator::output_schema(group_by, aggr_exprs, &input_schema);
+                let having_outer_schema = Self::aggregate_having_outer_schema(&input_schema, group_by, &output_schema);
+                if let Some(having_expr) = having {
+                    if self.expr_has_correlated_subquery(having_expr, &having_outer_schema) {
+                        let mut agg_op = AggregateOperator::new(
+                            input_op,
+                            group_by.clone(),
+                            aggr_exprs.clone(),
+                            None,
+                            self.parameters.clone(),
+                            self.timeout_ctx.clone(),
+                        )?;
+                        let having_evaluator = crate::sql::Evaluator::with_parameters(
+                            Arc::new(having_outer_schema.clone()),
+                            self.parameters.clone(),
+                        );
+                        let mut kept = Vec::new();
+                        while let Some(tuple) = agg_op.next()? {
+                            if let Some(ref ctx) = self.timeout_ctx {
+                                ctx.check_timeout()?;
+                            }
+                            let bound =
+                                self.materialize_subqueries_with_outer(having_expr, &having_outer_schema, &tuple)?;
+                            let rewritten = AggregateOperator::rewrite_having_expr(&bound, aggr_exprs);
+                            if matches!(
+                                having_evaluator.evaluate(&rewritten, &tuple)?,
+                                crate::Value::Boolean(true)
+                            ) {
+                                kept.push(tuple);
+                            }
+                        }
+                        return Ok(Box::new(scan::MaterializedOperator::new(kept, output_schema)));
+                    }
+                }
+                // Materialize any uncorrelated subqueries in the HAVING expression.
                 let having = having.as_ref().map(|h| self.materialize_subqueries(h)).transpose()?;
                 Ok(Box::new(AggregateOperator::new(
                     input_op,
@@ -5503,6 +5735,11 @@ impl<'a> Executor<'a> {
                 ))
             }
             LogicalPlan::Truncate { table_name } => ddl::handle_truncate(self, table_name),
+            LogicalPlan::TruncateTables {
+                table_names,
+                restart_identity,
+                cascade,
+            } => ddl::handle_truncate_tables(self, table_names, *restart_identity, *cascade),
             LogicalPlan::CreateBranch { .. }
             | LogicalPlan::DropBranch { .. }
             | LogicalPlan::MergeBranch { .. }

@@ -568,6 +568,15 @@ impl<'a> Gate<'a> {
                 }
                 self.require_relation(table_name, "TRUNCATE", &RequiredColumns::TableWide)
             }
+            P::TruncateTables { table_names, .. } => {
+                for table_name in table_names {
+                    if is_temp_relation(table_name) || !relation_exists(self.storage, table_name) {
+                        continue;
+                    }
+                    self.require_relation(table_name, "TRUNCATE", &RequiredColumns::TableWide)?;
+                }
+                Ok(())
+            }
             P::CreateIndex { table_name, .. }
             | P::AlterColumnStorage { table_name, .. }
             | P::AlterTableAddColumn { table_name, .. }

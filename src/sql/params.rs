@@ -367,6 +367,14 @@ pub static PARAMS: &[ParamDef] = &[
         None,
     ),
     p(
+        "null_ordering",
+        "Query Tuning / Other",
+        "Sets default NULL ordering ('postgres' or 'legacy').",
+        User,
+        "enum",
+        None,
+    ),
+    p(
         "optimizer",
         "Query Tuning",
         "Enables the cost-based optimizer.",
@@ -792,6 +800,21 @@ pub fn check_function_bodies_enabled() -> bool {
     crate::session_guc_tls("check_function_bodies")
         .and_then(|value| value.as_bool())
         .unwrap_or(true)
+}
+
+/// True when default NULL ordering follows PostgreSQL rules (`NULLS LAST` for
+/// `ASC`, `NULLS FIRST` for `DESC`). MySQL wire sessions always use the MySQL
+/// rule (`false`) unless explicit `NULLS FIRST` / `NULLS LAST` is specified.
+pub fn null_ordering_is_postgres() -> bool {
+    if let Some(state) = crate::session_scoped_state_tls() {
+        if state.is_mysql_wire() {
+            return false;
+        }
+        if let Some(pg) = state.null_ordering_is_postgres() {
+            return pg;
+        }
+    }
+    !default_value("null_ordering").is_some_and(|v| v.as_string().eq_ignore_ascii_case("legacy"))
 }
 
 /// `SHOW ALL`: `(name, setting, description)` for every known parameter, with

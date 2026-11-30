@@ -856,7 +856,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         // Spec R5.4 (P11): and for a session holding temp tables, whose bare names
         // resolve to its temp schema first. Planned here, with no session
         // installed, `INSERT INTO t` named the permanent `t` (or none at all).
-        if self.database.session_holds_temp_tables(self.session_id) {
+        if self.database.session_holds_temp_tables(self.session_id)
+            || self.database.session_null_ordering_is_legacy(self.session_id)
+        {
             return None;
         }
         // Spec R5.6: and while the layout epochs it was built under are current; a
@@ -924,8 +926,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         if self.database.session_on_branch(self.session_id) {
             return None;
         }
-        // Spec R5.4 (P11): likewise for a session holding temp tables.
-        if self.database.session_holds_temp_tables(self.session_id) {
+        // Spec R5.4 (P11): likewise for a session holding temp tables, or when
+        // session `null_ordering = 'legacy'` diverges from shared cache default.
+        if self.database.session_holds_temp_tables(self.session_id)
+            || self.database.session_null_ordering_is_legacy(self.session_id)
+        {
             return None;
         }
         let (pinned, epoch) = self.database.wire_parameterized_plan(query).ok()?;

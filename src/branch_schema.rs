@@ -547,6 +547,7 @@ impl EmbeddedDatabase {
                 | LogicalPlan::Update { .. }
                 | LogicalPlan::Delete { .. }
                 | LogicalPlan::Truncate { .. }
+                | LogicalPlan::TruncateTables { .. }
                 | LogicalPlan::Call { .. }
                 | LogicalPlan::MergeInto { .. }
                 | LogicalPlan::Do { .. }
@@ -635,7 +636,30 @@ impl EmbeddedDatabase {
                 }
             }
             LogicalPlan::Truncate { table_name } => {
-                scope.lock_exclusive(self.storage.statement_lock_level(), table_name, "TRUNCATE")?;
+                let targets = crate::sql::truncate_plan::expand_truncate_targets(
+                    &self.storage,
+                    std::slice::from_ref(table_name),
+                    false,
+                )?;
+                let mut refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+                refs.sort_unstable();
+                refs.dedup();
+                let level = self.storage.statement_lock_level();
+                for table in refs {
+                    scope.lock_exclusive(level, table, "TRUNCATE")?;
+                }
+            }
+            LogicalPlan::TruncateTables {
+                table_names, cascade, ..
+            } => {
+                let targets = crate::sql::truncate_plan::expand_truncate_targets(&self.storage, table_names, *cascade)?;
+                let mut refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+                refs.sort_unstable();
+                refs.dedup();
+                let level = self.storage.statement_lock_level();
+                for table in refs {
+                    scope.lock_exclusive(level, table, "TRUNCATE")?;
+                }
             }
             _ => {}
         }
@@ -667,13 +691,34 @@ impl EmbeddedDatabase {
         // Spec R5.1: a TRUNCATE arriving here is `ddl::handle_truncate`'s, which writes
         // at once. Its guard ends with the statement, and this keeps its plan out of
         // the plan cache, whose hit would skip the lock.
-        if let LogicalPlan::Truncate { table_name } = plan {
-            let bound = self.bind_statement_transaction(txn);
-            let level = self.storage.statement_lock_level();
-            let locks = self
-                .storage
-                .lock_tables_exclusive(level, &[table_name.as_str()], "TRUNCATE")?;
-            return Ok((Some(MainDdlGuard::holding(locks, bound)), false));
+        match plan {
+            LogicalPlan::Truncate { table_name } => {
+                let bound = self.bind_statement_transaction(txn);
+                let targets = crate::sql::truncate_plan::expand_truncate_targets(
+                    &self.storage,
+                    std::slice::from_ref(table_name),
+                    false,
+                )?;
+                let mut refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+                refs.sort_unstable();
+                refs.dedup();
+                let level = self.storage.statement_lock_level();
+                let locks = self.storage.lock_tables_exclusive(level, &refs, "TRUNCATE")?;
+                return Ok((Some(MainDdlGuard::holding(locks, bound)), false));
+            }
+            LogicalPlan::TruncateTables {
+                table_names, cascade, ..
+            } => {
+                let bound = self.bind_statement_transaction(txn);
+                let targets = crate::sql::truncate_plan::expand_truncate_targets(&self.storage, table_names, *cascade)?;
+                let mut refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+                refs.sort_unstable();
+                refs.dedup();
+                let level = self.storage.statement_lock_level();
+                let locks = self.storage.lock_tables_exclusive(level, &refs, "TRUNCATE")?;
+                return Ok((Some(MainDdlGuard::holding(locks, bound)), false));
+            }
+            _ => {}
         }
         if schema_statement_name(plan).is_none() {
             return Ok((None, false));

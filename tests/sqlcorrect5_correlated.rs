@@ -105,7 +105,6 @@ fn correlation_through_a_view() {
 }
 
 #[test]
-#[ignore = "5.0 package sql-correct, item 1 open: HAVING materialises its subqueries once (executor/mod.rs Aggregate having, materialize_subqueries), so a correlated subquery there reads acct.grp as the inner a.grp and keeps every group"]
 fn correlation_in_having() {
     let db = db();
     // MAX(id) per group: 2, 5, 6.
@@ -128,7 +127,6 @@ fn update_set_from_a_self_correlated_subquery() {
 }
 
 #[test]
-#[ignore = "5.0 package sql-correct, item 1 open: same known limit as tests/gh_issue_32.rs self_referencing_unaliased_target (an UNALIASED DML target named inside FROM acct AS a matches no row)"]
 fn delete_where_exists_self_correlated() {
     let db = db();
     // A row with a larger id in its group goes: 1, 3, 4.
@@ -143,7 +141,6 @@ fn delete_where_exists_self_correlated() {
 }
 
 #[test]
-#[ignore = "5.0 package sql-correct, item 1 open: same known limit as tests/gh_issue_32.rs self_referencing_unaliased_target (an UNALIASED DML target named inside FROM acct AS a matches no row)"]
 fn delete_where_exists_self_correlated_with_a_parameter() {
     let db = db();
     let count = db
@@ -206,4 +203,71 @@ fn a_subquery_over_the_same_view_names_its_own_rows() {
     // row: the subquery is not correlated and answers 6 on every row.
     let got = rows(db.query("SELECT id, (SELECT MAX(v.id) FROM v) FROM v", &[]).unwrap());
     assert_eq!(got, (1..=6).map(|id| vec![id, 6]).collect::<Vec<_>>());
+}
+
+#[test]
+fn correlation_in_having_with_outer_aggregate() {
+    let db = db();
+    // Group 1: count=2, max=2; Group 2: count=3, max=5; Group 3: count=1, max=6.
+    let got = query_both(
+        &db,
+        "SELECT grp FROM acct GROUP BY grp \
+         HAVING COUNT(*) >= 2 AND (SELECT MAX(a.id) FROM acct AS a WHERE a.grp = acct.grp AND a.n = $1) > 4",
+    );
+    assert_eq!(got, vec![vec![2]]);
+}
+
+#[test]
+fn correlation_in_select_list_with_group_by() {
+    let db = db();
+    let got = query_both(
+        &db,
+        "SELECT grp, (SELECT MAX(a.id) FROM acct AS a WHERE a.grp = acct.grp AND a.n = $1) FROM acct GROUP BY grp",
+    );
+    assert_eq!(got, vec![vec![1, 2], vec![2, 5], vec![3, 6]]);
+}
+
+#[test]
+fn aggregate_over_outer_column_in_correlated_subquery() {
+    let db = db();
+    // SUM(a.id + acct.id):
+    // id=1 (grp 1 = {1,2}): (1+1)+(2+1) = 5
+    // id=2 (grp 1 = {1,2}): (1+2)+(2+2) = 7
+    // id=3 (grp 2 = {3,4,5}): (3+3)+(4+3)+(5+3) = 21
+    // id=4 (grp 2): 24
+    // id=5 (grp 2): 27
+    // id=6 (grp 3 = {6}): 6+6 = 12
+    let got = query_both(
+        &db,
+        "SELECT id, (SELECT SUM(a.id + acct.id) FROM acct AS a WHERE a.grp = acct.grp AND a.n = $1) FROM acct",
+    );
+    assert_eq!(
+        got,
+        vec![
+            vec![1, 5],
+            vec![2, 7],
+            vec![3, 21],
+            vec![4, 24],
+            vec![5, 27],
+            vec![6, 12],
+        ]
+    );
+}
+
+#[test]
+fn three_level_self_correlation_in_delete_and_update() {
+    let db = db();
+    // Same predicate as three_levels_the_innermost_names_the_outermost_row:
+    // rows 1, 3, 4 match.
+    let count = db
+        .execute(
+            "DELETE FROM acct WHERE EXISTS (SELECT 1 FROM acct AS a WHERE a.grp = acct.grp AND a.id <> acct.id \
+             AND EXISTS (SELECT 1 FROM acct AS b WHERE b.grp = a.grp AND b.id > acct.id))",
+        )
+        .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(
+        rows(db.query("SELECT id FROM acct", &[]).unwrap()),
+        vec![vec![2], vec![5], vec![6]]
+    );
 }

@@ -281,34 +281,30 @@ impl WindowOperator {
             }
 
             WindowFunctionType::CumeDist => {
-                // CUME_DIST: count of rows <= current row / total rows
-                // Compare using ORDER BY keys (not args, which are empty for CUME_DIST)
-                let mut result = Vec::with_capacity(len);
-                for i in 0..len {
-                    let current_keys: Vec<Value> = partition
-                        .get(i)
-                        .map(|(_, t)| t)
-                        .map(|t| {
-                            order_by
-                                .iter()
-                                .map(|(e, _)| self.evaluator.evaluate(e, t).unwrap_or(Value::Null))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    let count = partition
-                        .iter()
-                        .filter(|(_, t)| {
-                            let keys: Vec<Value> = order_by
-                                .iter()
-                                .map(|(e, _)| self.evaluator.evaluate(e, t).unwrap_or(Value::Null))
-                                .collect();
-                            // Lexicographic comparison of keys
-                            compare_value_vecs(&keys, &current_keys) != std::cmp::Ordering::Greater
-                        })
-                        .count();
-
-                    result.push(Value::Float8(count as f64 / len as f64));
+                // CUME_DIST: fraction of partition rows <= current row in ORDER BY order.
+                // `partition` is already sorted in exact ORDER BY + NULL placement order,
+                // so every peer sharing identical ORDER BY keys reaches the same last peer.
+                let row_keys: Vec<Vec<Value>> = partition
+                    .iter()
+                    .map(|(_, t)| {
+                        order_by
+                            .iter()
+                            .map(|(e, _)| self.evaluator.evaluate(e, t).unwrap_or(Value::Null))
+                            .collect()
+                    })
+                    .collect();
+                let mut result = vec![Value::Float8(1.0); len];
+                let mut i = 0usize;
+                while i < len {
+                    let mut end = i + 1;
+                    while end < len && row_keys.get(end) == row_keys.get(i) {
+                        end += 1;
+                    }
+                    let cume = Value::Float8(end as f64 / len as f64);
+                    for slot in result.get_mut(i..end).unwrap_or(&mut []) {
+                        *slot = cume.clone();
+                    }
+                    i = end;
                 }
                 Ok(result)
             }
@@ -699,18 +695,6 @@ impl PhysicalOperator for WindowOperator {
     fn schema(&self) -> Arc<Schema> {
         self.schema.clone()
     }
-}
-
-/// Compare two vectors of values lexicographically
-fn compare_value_vecs(a: &[Value], b: &[Value]) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    for (av, bv) in a.iter().zip(b.iter()) {
-        let cmp = compare_values(av, bv);
-        if cmp != Ordering::Equal {
-            return cmp;
-        }
-    }
-    a.len().cmp(&b.len())
 }
 
 /// Compare two values for ordering

@@ -42,7 +42,7 @@ use std::sync::Arc;
 const ANY_ARRAY_MARKER_FUNCTION: &str = "__hdb_any_array";
 /// v01.10: the quantified comparison `x op ANY / ALL (array)`; see
 /// `Planner::quantified_to_logical` and `Evaluator::evaluate_quantified`.
-const QUANTIFIED_MARKER_FUNCTION: &str = "__hdb_quantified";
+pub(crate) const QUANTIFIED_MARKER_FUNCTION: &str = "__hdb_quantified";
 /// v01.10: the marker of an `ANY` / `ALL` shape that is refused (0A000).
 pub const QUANTIFIED_UNSUPPORTED: &str = "this ANY/ALL form is not supported";
 
@@ -387,7 +387,8 @@ impl<'a> Planner<'a> {
             TableFactor::Table { alias, .. }
             | TableFactor::Derived { alias, .. }
             | TableFactor::TableFunction { alias, .. }
-            | TableFactor::UNNEST { alias, .. } => alias.as_ref().map(|a| Self::normalize_ident(&a.name)),
+            | TableFactor::UNNEST { alias, .. }
+            | TableFactor::NestedJoin { alias, .. } => alias.as_ref().map(|a| Self::normalize_ident(&a.name)),
             _ => None,
         };
         let entry = match plan {
@@ -435,7 +436,7 @@ impl<'a> Planner<'a> {
                     _ => None,
                 };
                 match table_factor {
-                    TableFactor::Derived { .. } => {
+                    TableFactor::Derived { .. } | TableFactor::NestedJoin { alias: Some(_), .. } => {
                         RangeEntry::new(ast_alias.into_iter().collect(), Vec::new(), stamped, plan.schema())
                     }
                     TableFactor::Table { .. } => match ast_alias {
@@ -2209,25 +2210,39 @@ impl<'a> Planner<'a> {
                     Ok(LogicalPlan::DropMulti { drops })
                 }
             }
-            Statement::Truncate { table_names, only, .. } => {
+            Statement::Truncate {
+                table_names,
+                only,
+                identity,
+                cascade,
+                ..
+            } => {
                 if table_names.is_empty() {
                     return Err(Error::query_execution("TRUNCATE requires a table name"));
                 }
-                if table_names.len() > 1 {
-                    return Err(Error::query_execution("Multiple table TRUNCATE not supported"));
+                let mut resolved = Vec::with_capacity(table_names.len());
+                for target in &table_names {
+                    let table_name = self.resolve_table_ref(&target.name);
+                    if only {
+                        super::partition_plan::refuse_truncate_only(self.catalog.map(|c| c.storage()), &table_name)?;
+                    }
+                    resolved.push(table_name);
                 }
-                let first_table = table_names
-                    .first()
-                    .ok_or_else(|| Error::query_execution("TRUNCATE requires a table name"))?;
-                // TRUNCATE resolves its target through the session `search_path`
-                // (bare `pk` under `SET search_path TO s` → `s.pk`) — it must
-                // route through the same choke point as DML/DROP, not a raw
-                // `to_string()` that leaves a bare key the schema owns.
-                let table_name = self.resolve_table_ref(&first_table.name);
-                if only {
-                    super::partition_plan::refuse_truncate_only(self.catalog.map(|c| c.storage()), &table_name)?;
+                let restart_identity = matches!(identity, Some(sqlparser::ast::TruncateIdentityOption::Restart));
+                let cascade_flag = matches!(cascade, Some(sqlparser::ast::TruncateCascadeOption::Cascade));
+                if resolved.len() == 1 && !restart_identity && !cascade_flag {
+                    let table_name = resolved
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| Error::query_execution("TRUNCATE requires a table name"))?;
+                    Ok(LogicalPlan::Truncate { table_name })
+                } else {
+                    Ok(LogicalPlan::TruncateTables {
+                        table_names: resolved,
+                        restart_identity,
+                        cascade: cascade_flag,
+                    })
                 }
-                Ok(LogicalPlan::Truncate { table_name })
             }
             Statement::Update {
                 table,
@@ -4240,28 +4255,12 @@ impl<'a> Planner<'a> {
     }
 
     /// Extract function arguments from `TableFunctionArgs` to `Vec<LogicalExpr>`
-    fn extract_table_function_args(&self, tf_args: &sqlparser::ast::TableFunctionArgs) -> Result<Vec<LogicalExpr>> {
-        let mut logical_args = Vec::new();
-        for arg in &tf_args.args {
-            match arg {
-                sqlparser::ast::FunctionArg::Unnamed(arg_expr) => match arg_expr {
-                    sqlparser::ast::FunctionArgExpr::Expr(e) => {
-                        logical_args.push(self.expr_to_logical(e)?);
-                    }
-                    _ => {
-                        return Err(Error::query_execution(
-                            "Unsupported function argument type in table function",
-                        ));
-                    }
-                },
-                _ => {
-                    return Err(Error::query_execution(
-                        "Named arguments are not supported in table functions",
-                    ));
-                }
-            }
-        }
-        Ok(logical_args)
+    fn extract_table_function_args(
+        &self,
+        function_name: &str,
+        tf_args: &sqlparser::ast::TableFunctionArgs,
+    ) -> Result<Vec<LogicalExpr>> {
+        super::table_func_args::resolve_table_function_args(function_name, &tf_args.args, |e| self.expr_to_logical(e))
     }
 
     /// `FROM f(args)` for a scalar `f`: one row, one column holding the value.
@@ -4325,7 +4324,13 @@ impl<'a> Planner<'a> {
     fn is_table_function(name: &str) -> bool {
         matches!(
             name.to_lowercase().as_str(),
-            "generate_series" | "unnest" | "pg_listening_channels"
+            "generate_series"
+                | "unnest"
+                | "pg_listening_channels"
+                | "json_each"
+                | "json_each_text"
+                | "jsonb_each"
+                | "jsonb_each_text"
         ) || crate::sql::branch_diff_functions::is_branch_diff_function(&name.to_lowercase())
     }
 
@@ -4372,7 +4377,7 @@ impl<'a> Planner<'a> {
                 if let Some(tf_args) = args {
                     let lower_name = Self::canonical_table_function_name(&table_name);
                     if Self::is_table_function(&lower_name) {
-                        let logical_args = self.extract_table_function_args(tf_args)?;
+                        let logical_args = self.extract_table_function_args(&lower_name, tf_args)?;
                         let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
                         // Priority #6: `FROM generate_series(1, 10) g(i)`
                         // parses as this Table-with-args shape (not
@@ -4382,12 +4387,18 @@ impl<'a> Planner<'a> {
                             .as_ref()
                             .and_then(|a| a.columns.first())
                             .map(|c| c.name.value.clone());
-                        return Ok(LogicalPlan::TableFunction {
+                        let plan = LogicalPlan::TableFunction {
                             function_name: lower_name,
                             args: logical_args,
-                            alias: table_alias,
+                            alias: table_alias.clone(),
                             column_alias,
-                        });
+                        };
+                        if let Some(a) = alias.as_ref().filter(|a| a.columns.len() > 1) {
+                            let column_list: Vec<String> =
+                                a.columns.iter().map(|c| Self::normalize_ident(&c.name)).collect();
+                            return Self::stamp_derived_plan(plan, &Self::normalize_ident(&a.name), &column_list);
+                        }
+                        return Ok(plan);
                     }
                 }
 
@@ -4676,27 +4687,16 @@ impl<'a> Planner<'a> {
                     Expr::Function(func) => {
                         let func_name = Self::canonical_table_function_name(&func.name.to_string());
                         if Self::is_table_function(&func_name) {
-                            let mut logical_args = Vec::new();
-                            if let sqlparser::ast::FunctionArguments::List(ref arg_list) = func.args {
-                                for arg in &arg_list.args {
-                                    match arg {
-                                        sqlparser::ast::FunctionArg::Unnamed(arg_expr) => {
-                                            if let sqlparser::ast::FunctionArgExpr::Expr(e) = arg_expr {
-                                                logical_args.push(self.expr_to_logical(e)?);
-                                            } else {
-                                                return Err(Error::query_execution(
-                                                    "Unsupported function argument in TABLE() expression",
-                                                ));
-                                            }
-                                        }
-                                        _ => {
-                                            return Err(Error::query_execution(
-                                                "Named arguments not supported in TABLE() expression",
-                                            ));
-                                        }
-                                    }
+                            let logical_args = match &func.args {
+                                sqlparser::ast::FunctionArguments::List(arg_list) => {
+                                    super::table_func_args::resolve_table_function_args(
+                                        &func_name,
+                                        &arg_list.args,
+                                        |e| self.expr_to_logical(e),
+                                    )?
                                 }
-                            }
+                                _ => Vec::new(),
+                            };
                             let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
                             let column_alias = alias
                                 .as_ref()
@@ -4742,21 +4742,18 @@ impl<'a> Planner<'a> {
             TableFactor::NestedJoin {
                 table_with_joins,
                 alias,
-            } => {
-                // Parenthesized join group, e.g. `(a JOIN b ON …) JOIN c ON …`.
-                // a2h's view-body translation emits left-deep nested joins like
-                // this for multi-table views (Pagila / sakila `*_list`). Recurse
-                // to build the inner join sub-plan; the inner table aliases are
-                // preserved so the ON clauses resolve. An explicit alias on the
-                // whole group would re-qualify its columns, which we don't
-                // rewrite yet — reject it rather than silently mis-resolve.
-                if alias.is_some() {
-                    return Err(Error::query_execution(
-                        "Aliased parenthesized join `(… JOIN …) AS alias` is not yet supported",
-                    ));
+            } => match alias {
+                Some(a) => {
+                    let inner_scope = self.push_scope();
+                    let inner_plan = self.table_with_joins_to_plan(table_with_joins)?;
+                    drop(inner_scope);
+                    let column_list: Vec<String> = a.columns.iter().map(|c| Self::normalize_ident(&c.name)).collect();
+                    let stamped = Self::stamp_derived_plan(inner_plan, &Self::normalize_ident(&a.name), &column_list)?;
+                    self.set_written_select_list_of_factor(true);
+                    Ok(stamped)
                 }
-                self.table_with_joins_to_plan(table_with_joins)
-            }
+                None => self.table_with_joins_to_plan(table_with_joins),
+            },
             other => Err(Error::query_execution(format!(
                 "Unsupported table expression: {:?}",
                 other
@@ -5087,10 +5084,12 @@ impl<'a> Planner<'a> {
         let exprs = match &plan {
             LogicalPlan::Project {
                 input,
-                distinct: false,
-                distinct_on: None,
+                distinct,
+                distinct_on,
                 ..
-            } if Self::order_by_resolves_against_schema(&qualified_keys, &Self::runtime_stamped_schema(input)) => {
+            } if (!*distinct || distinct_on.is_some())
+                && Self::order_by_resolves_against_schema(&qualified_keys, &Self::runtime_stamped_schema(input)) =>
+            {
                 qualified_keys
             }
             _ => exprs,
@@ -5103,7 +5102,7 @@ impl<'a> Planner<'a> {
                 distinct,
                 distinct_on,
                 source_alias,
-            } if !distinct && distinct_on.is_none() => {
+            } if !distinct || distinct_on.is_some() => {
                 let input_schema = Self::runtime_stamped_schema(&input);
                 if Self::order_by_resolves_against_schema(&exprs, &input_schema) {
                     return LogicalPlan::Project {
@@ -5209,8 +5208,41 @@ impl<'a> Planner<'a> {
     /// returned the NULLs first. `false` sorts before `true`: ascending puts
     /// the rows that have a value first.
     fn null_placement_key(ascending: bool, nulls_first: Option<bool>) -> Option<bool> {
-        let nulls_first = nulls_first?;
-        (nulls_first != ascending).then_some(!nulls_first)
+        let default_postgres = super::params::null_ordering_is_postgres();
+        let desired_nulls_first = nulls_first.unwrap_or(if default_postgres { !ascending } else { ascending });
+        (desired_nulls_first != ascending).then_some(!desired_nulls_first)
+    }
+
+    fn aggregate_order_by_marker(
+        &self,
+        arg_list: &sqlparser::ast::FunctionArgumentList,
+    ) -> Result<Option<LogicalExpr>> {
+        let mut order_args = Vec::new();
+        for clause in &arg_list.clauses {
+            if let sqlparser::ast::FunctionArgumentClause::OrderBy(order_exprs) = clause {
+                for order_expr in order_exprs {
+                    let expr = self.expr_to_logical(&order_expr.expr)?;
+                    let ascending = order_expr.asc.unwrap_or(true);
+                    if let Some(nulls_asc) = Self::null_placement_key(ascending, order_expr.nulls_first) {
+                        order_args.push(LogicalExpr::Literal(Value::Boolean(nulls_asc)));
+                        order_args.push(LogicalExpr::IsNull {
+                            expr: Box::new(expr.clone()),
+                            is_null: true,
+                        });
+                    }
+                    order_args.push(LogicalExpr::Literal(Value::Boolean(ascending)));
+                    order_args.push(expr);
+                }
+            }
+        }
+        if order_args.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(LogicalExpr::ScalarFunction {
+                fun: "__hdb_agg_order".to_string(),
+                args: order_args,
+            }))
+        }
     }
 
     fn order_by_resolves_against_schema(exprs: &[LogicalExpr], schema: &Schema) -> bool {
@@ -5577,7 +5609,7 @@ impl<'a> Planner<'a> {
 
                 if let Some(fun) = aggr_fun {
                     // Extract args and distinct from FunctionArguments enum
-                    let (args, distinct) = match &func.args {
+                    let (args, distinct, order_marker) = match &func.args {
                         sqlparser::ast::FunctionArguments::List(arg_list) => {
                             let args: Result<Vec<_>> = arg_list
                                 .args
@@ -5604,11 +5636,15 @@ impl<'a> Planner<'a> {
                                 arg_list.duplicate_treatment,
                                 Some(sqlparser::ast::DuplicateTreatment::Distinct)
                             );
-                            (args?, distinct)
+                            let order_marker = self.aggregate_order_by_marker(arg_list)?;
+                            (args?, distinct, order_marker)
                         }
-                        _ => (vec![], false),
+                        _ => (vec![], false, None),
                     };
-                    let args = Self::filter_aggregate_args(args, self.aggregate_filter(func)?.as_ref());
+                    let mut args = Self::filter_aggregate_args(args, self.aggregate_filter(func)?.as_ref());
+                    if let Some(marker) = order_marker {
+                        args.push(marker);
+                    }
 
                     Ok(Some(LogicalExpr::AggregateFunction { fun, args, distinct }))
                 } else {
@@ -5756,21 +5792,26 @@ impl<'a> Planner<'a> {
             }
         };
 
-        let distinct = match &func.args {
-            sqlparser::ast::FunctionArguments::List(arg_list) => {
+        let (distinct, order_marker) = match &func.args {
+            sqlparser::ast::FunctionArguments::List(arg_list) => (
                 matches!(
                     arg_list.duplicate_treatment,
                     Some(sqlparser::ast::DuplicateTreatment::Distinct)
-                )
-            }
-            _ => false,
+                ),
+                self.aggregate_order_by_marker(arg_list)?,
+            ),
+            _ => (false, None),
         };
 
         let value_expr = args
             .first()
             .ok_or_else(|| Error::query_execution("STRING_AGG requires a value argument"))?;
         // Only the value expression; a FILTER folds into it like any aggregate's.
-        let value_args = Self::filter_aggregate_args(vec![value_expr.clone()], self.aggregate_filter(func)?.as_ref());
+        let mut value_args =
+            Self::filter_aggregate_args(vec![value_expr.clone()], self.aggregate_filter(func)?.as_ref());
+        if let Some(marker) = order_marker {
+            value_args.push(marker);
+        }
         Ok(Some(LogicalExpr::AggregateFunction {
             fun: AggregateFunction::StringAgg { delimiter },
             args: value_args,
@@ -5871,29 +5912,21 @@ impl<'a> Planner<'a> {
             .filter_map(|expr| self.expr_to_logical(expr).ok())
             .collect();
 
-        // A RANGE or GROUPS frame measures along its one ordering key: no
-        // NULL-placement key is added beside it (GH#43).
-        let frame_by_rows = spec_ref
-            .window_frame
-            .as_ref()
-            .is_none_or(|frame| matches!(frame.units, sqlparser::ast::WindowFrameUnits::Rows));
         let order_by: Vec<(LogicalExpr, bool)> = spec_ref
             .order_by
             .iter()
             .filter_map(|order_expr| {
                 self.expr_to_logical(&order_expr.expr).ok().map(|expr| {
                     let ascending = order_expr.asc.unwrap_or(true);
-                    let nulls = Self::null_placement_key(ascending, order_expr.nulls_first)
-                        .filter(|_| frame_by_rows)
-                        .map(|nulls_ascending| {
-                            (
-                                LogicalExpr::IsNull {
-                                    expr: Box::new(expr.clone()),
-                                    is_null: true,
-                                },
-                                nulls_ascending,
-                            )
-                        });
+                    let nulls = Self::null_placement_key(ascending, order_expr.nulls_first).map(|nulls_ascending| {
+                        (
+                            LogicalExpr::IsNull {
+                                expr: Box::new(expr.clone()),
+                                is_null: true,
+                            },
+                            nulls_ascending,
+                        )
+                    });
                     nulls.into_iter().chain(std::iter::once((expr, ascending)))
                 })
             })
@@ -6084,8 +6117,6 @@ impl<'a> Planner<'a> {
         };
         let logical_left = self.expr_to_logical(left)?;
 
-        // `x = ANY (SELECT …)` is `x IN (SELECT …)`; the other subquery forms
-        // are refused rather than answered wrongly.
         let subquery = match right {
             Expr::Subquery(q) => Some(q),
             Expr::Nested(inner) => match inner.as_ref() {
@@ -6095,24 +6126,27 @@ impl<'a> Planner<'a> {
             _ => None,
         };
         if let Some(query) = subquery {
-            if !all && op_symbol == "=" {
-                let subquery_plan = self.query_to_plan((**query).clone())?;
+            let subquery_plan = self.query_to_plan((**query).clone())?;
+            if !all && op_symbol == "=" && !matches!(logical_left, LogicalExpr::Tuple { .. }) {
                 return Ok(LogicalExpr::InSubquery {
                     expr: Box::new(logical_left),
                     subquery: Box::new(subquery_plan),
                     negated: false,
                 });
             }
-            return Err(Error::query_execution(format!(
-                "{op_symbol} {quantifier}(subquery): {QUANTIFIED_UNSUPPORTED}"
-            )));
+            return Ok(super::quantified::wrap_subquery_quantified(
+                op_symbol,
+                all,
+                logical_left,
+                subquery_plan,
+            ));
         }
 
         let literal_list = self
             .literal_array_to_list(right)
             .or_else(|_| self.array_expr_to_list(right))
             .ok();
-        if !all && op_symbol == "=" {
+        if !all && op_symbol == "=" && !matches!(logical_left, LogicalExpr::Tuple { .. }) {
             return match literal_list {
                 Some(list) => Ok(LogicalExpr::InList {
                     expr: Box::new(logical_left),
@@ -6129,8 +6163,17 @@ impl<'a> Planner<'a> {
                 }),
             };
         }
-        // Marker arguments: operator, ALL flag, left, then either one array
-        // expression ("array") or the literal elements ("list").
+        self.quantified_marker_expr(op_symbol, all, logical_left, right, literal_list)
+    }
+
+    fn quantified_marker_expr(
+        &self,
+        op_symbol: &str,
+        all: bool,
+        logical_left: LogicalExpr,
+        right: &Expr,
+        literal_list: Option<Vec<LogicalExpr>>,
+    ) -> Result<LogicalExpr> {
         let mut args = vec![
             LogicalExpr::Literal(Value::String(op_symbol.to_string())),
             LogicalExpr::Literal(Value::Boolean(all)),
@@ -6150,6 +6193,77 @@ impl<'a> Planner<'a> {
             fun: QUANTIFIED_MARKER_FUNCTION.to_string(),
             args,
         })
+    }
+
+    fn extract_like_all_rhs(pattern: &Expr) -> Option<&Expr> {
+        let Expr::Function(func) = pattern else {
+            return None;
+        };
+        if func.name.0.len() != 1
+            || !func
+                .name
+                .0
+                .first()
+                .is_some_and(|id| id.value.eq_ignore_ascii_case("all"))
+            || func.over.is_some()
+            || func.filter.is_some()
+        {
+            return None;
+        }
+        let sqlparser::ast::FunctionArguments::List(list) = &func.args else {
+            return None;
+        };
+        let [sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(inner))] = list.args.as_slice()
+        else {
+            return None;
+        };
+        Some(inner)
+    }
+
+    fn like_any_to_logical(
+        &self,
+        expr: &Expr,
+        pattern: &Expr,
+        negated: bool,
+        case_insensitive: bool,
+        all: bool,
+        escape_char: &Option<String>,
+    ) -> Result<LogicalExpr> {
+        if escape_char.is_some() {
+            return Err(Error::query_execution(format!(
+                "LIKE {} ... ESCAPE: {QUANTIFIED_UNSUPPORTED}",
+                if all { "ALL" } else { "ANY" }
+            )));
+        }
+        let op_symbol = match (negated, case_insensitive) {
+            (false, false) => "LIKE",
+            (true, false) => "NOT LIKE",
+            (false, true) => "ILIKE",
+            (true, true) => "NOT ILIKE",
+        };
+        let left_expr = self.expr_to_logical(expr)?;
+        let subquery = match pattern {
+            Expr::Subquery(q) => Some(q),
+            Expr::Nested(inner) => match inner.as_ref() {
+                Expr::Subquery(q) => Some(q),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(query) = subquery {
+            let subquery_plan = self.query_to_plan((**query).clone())?;
+            return Ok(super::quantified::wrap_subquery_quantified(
+                op_symbol,
+                all,
+                left_expr,
+                subquery_plan,
+            ));
+        }
+        let literal_list = self
+            .literal_array_to_list(pattern)
+            .or_else(|_| self.array_expr_to_list(pattern))
+            .ok();
+        self.quantified_marker_expr(op_symbol, all, left_expr, pattern, literal_list)
     }
 
     pub(crate) fn expr_to_logical(&self, expr: &Expr) -> Result<LogicalExpr> {
@@ -6302,14 +6416,38 @@ impl<'a> Planner<'a> {
                 })
             }
 
-            Expr::IsNull(expr) => Ok(LogicalExpr::IsNull {
+            Expr::IsNull(expr) | Expr::IsUnknown(expr) => Ok(LogicalExpr::IsNull {
                 expr: Box::new(self.expr_to_logical(expr)?),
                 is_null: true,
             }),
 
-            Expr::IsNotNull(expr) => Ok(LogicalExpr::IsNull {
+            Expr::IsNotNull(expr) | Expr::IsNotUnknown(expr) => Ok(LogicalExpr::IsNull {
                 expr: Box::new(self.expr_to_logical(expr)?),
                 is_null: false,
+            }),
+
+            Expr::IsTrue(expr) => Ok(LogicalExpr::BinaryExpr {
+                left: Box::new(self.expr_to_logical(expr)?),
+                op: BinaryOperator::IsNotDistinctFrom,
+                right: Box::new(LogicalExpr::Literal(Value::Boolean(true))),
+            }),
+
+            Expr::IsNotTrue(expr) => Ok(LogicalExpr::BinaryExpr {
+                left: Box::new(self.expr_to_logical(expr)?),
+                op: BinaryOperator::IsDistinctFrom,
+                right: Box::new(LogicalExpr::Literal(Value::Boolean(true))),
+            }),
+
+            Expr::IsFalse(expr) => Ok(LogicalExpr::BinaryExpr {
+                left: Box::new(self.expr_to_logical(expr)?),
+                op: BinaryOperator::IsNotDistinctFrom,
+                right: Box::new(LogicalExpr::Literal(Value::Boolean(false))),
+            }),
+
+            Expr::IsNotFalse(expr) => Ok(LogicalExpr::BinaryExpr {
+                left: Box::new(self.expr_to_logical(expr)?),
+                op: BinaryOperator::IsDistinctFrom,
+                right: Box::new(LogicalExpr::Literal(Value::Boolean(false))),
             }),
 
             Expr::IsDistinctFrom(left, right) => Ok(LogicalExpr::BinaryExpr {
@@ -6331,11 +6469,11 @@ impl<'a> Planner<'a> {
                 pattern,
                 escape_char,
             } => {
-                // v01.7: `LIKE ANY (…)` used to be read as a plain LIKE.
                 if *any {
-                    return Err(Error::query_execution(format!(
-                        "Like ANY (...): {QUANTIFIED_UNSUPPORTED}"
-                    )));
+                    return self.like_any_to_logical(expr, pattern, *negated, false, false, escape_char);
+                }
+                if let Some(all_rhs) = Self::extract_like_all_rhs(pattern) {
+                    return self.like_any_to_logical(expr, all_rhs, *negated, false, true, escape_char);
                 }
                 let left_expr = self.expr_to_logical(expr)?;
                 let right_expr = self.expr_to_logical(pattern)?;
@@ -6382,11 +6520,11 @@ impl<'a> Planner<'a> {
                 pattern,
                 escape_char,
             } => {
-                // v01.7: `LIKE ANY (…)` used to be read as a plain LIKE.
                 if *any {
-                    return Err(Error::query_execution(format!(
-                        "ILike ANY (...): {QUANTIFIED_UNSUPPORTED}"
-                    )));
+                    return self.like_any_to_logical(expr, pattern, *negated, true, false, escape_char);
+                }
+                if let Some(all_rhs) = Self::extract_like_all_rhs(pattern) {
+                    return self.like_any_to_logical(expr, all_rhs, *negated, true, true, escape_char);
                 }
                 let left_expr = self.expr_to_logical(expr)?;
                 let right_expr = self.expr_to_logical(pattern)?;
@@ -6694,6 +6832,14 @@ impl<'a> Planner<'a> {
                 // Convert subquery to a logical plan (dereference Box and clone Query)
                 let subquery_plan = self.query_to_plan((**subquery).clone())?;
                 let logical_expr = self.expr_to_logical(expr)?;
+                if matches!(logical_expr, LogicalExpr::Tuple { .. }) {
+                    return Ok(super::quantified::wrap_subquery_quantified(
+                        if *negated { "<>" } else { "=" },
+                        *negated,
+                        logical_expr,
+                        subquery_plan,
+                    ));
+                }
                 Ok(LogicalExpr::InSubquery {
                     expr: Box::new(logical_expr),
                     subquery: Box::new(subquery_plan),
@@ -8857,22 +9003,8 @@ impl<'a> Planner<'a> {
             Some(json) => serde_json::from_str::<LogicalExpr>(json).map_err(|e| {
                 Error::query_execution(format!("cannot apply the DEFAULT of column \"{}\": {e}", column.name))
             }),
-            // sprinter 332da6771914: a SERIAL / IDENTITY column has NO stored
-            // `default_expr` — the value is generated at storage time when the
-            // INSERT omits it — so the NULL below was flatly wrong for it. On a
-            // SERIAL PRIMARY KEY the NULL-PK guard caught it (fail-closed, but
-            // reported as a NOT NULL violation, which is not what the statement
-            // asked for); on any OTHER serial column nothing caught it and
-            // `UPDATE t SET n = DEFAULT` silently NULLed the column. PostgreSQL
-            // substitutes `nextval()` here; that is not implemented, so the
-            // statement is refused rather than guessed at — 0A000
-            // feature_not_supported, the class this codebase already uses for
-            // "the honest answer is an error".
             None if catalog.is_identity_column(table_name, &column.name).unwrap_or(false) => {
-                Err(Error::query_execution(format!(
-                    "SET {} = DEFAULT on a serial column is not supported",
-                    column.name
-                )))
+                Ok(LogicalExpr::DefaultValue)
             }
             None => Ok(LogicalExpr::Literal(Value::Null)),
         }

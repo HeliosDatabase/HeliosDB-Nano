@@ -212,8 +212,28 @@ impl AggregateOperator {
 
         match expr {
             LogicalExpr::AggregateFunction { fun, args, distinct } => {
-                // For now, only support single-argument aggregates
-                if args.len() != 1 {
+                let order_specs = if args.len() == 2 {
+                    if let Some(LogicalExpr::ScalarFunction { fun: mf, args: margs }) = args.get(1) {
+                        if mf == "__hdb_agg_order" && margs.len().is_multiple_of(2) {
+                            let mut specs = Vec::with_capacity(margs.len() / 2);
+                            for [asc_expr, key_expr] in margs.as_chunks::<2>().0 {
+                                let LogicalExpr::Literal(Value::Boolean(asc)) = asc_expr else {
+                                    return Err(Error::query_execution("Malformed aggregate ORDER BY specification"));
+                                };
+                                specs.push((*asc, key_expr));
+                            }
+                            Some(specs)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if args.len() != 1 && order_specs.is_none() {
                     return Err(Error::query_execution(
                         "Aggregate functions must have exactly one argument",
                     ));
@@ -224,20 +244,56 @@ impl AggregateOperator {
                     .ok_or_else(|| Error::query_execution("Aggregate function has no arguments"))?;
 
                 // Special case: COUNT(*)
-                if matches!(fun, AggregateFunction::Count) && matches!(arg_expr, LogicalExpr::Wildcard) {
+                if matches!(fun, AggregateFunction::Count)
+                    && matches!(arg_expr, LogicalExpr::Wildcard)
+                    && order_specs.is_none()
+                {
                     return Ok(Value::Int8(tuples.len() as i64));
                 }
 
-                // Evaluate argument for each tuple
-                let values: Result<Vec<Value>> =
-                    tuples.iter().map(|tuple| evaluator.evaluate(arg_expr, tuple)).collect();
-                let mut values = values?;
-
-                // Handle DISTINCT
-                if *distinct {
-                    values.sort_by(|a, b| compare_values(a, b));
-                    values.dedup();
-                }
+                // Evaluate argument (and sort keys when ORDER BY is present)
+                let mut values: Vec<Value> = if let Some(specs) = order_specs {
+                    let mut keyed: Vec<(Value, Vec<Value>)> = Vec::with_capacity(tuples.len());
+                    for tuple in tuples {
+                        let val = evaluator.evaluate(arg_expr, tuple)?;
+                        let mut keys = Vec::with_capacity(specs.len());
+                        for (_, key_expr) in &specs {
+                            keys.push(evaluator.evaluate(key_expr, tuple)?);
+                        }
+                        keyed.push((val, keys));
+                    }
+                    keyed.sort_by(|(_, ka), (_, kb)| {
+                        for ((asc, _), (a, b)) in specs.iter().zip(ka.iter().zip(kb.iter())) {
+                            let cmp = compare_values(a, b);
+                            if cmp != std::cmp::Ordering::Equal {
+                                return if *asc { cmp } else { cmp.reverse() };
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    });
+                    let vals: Vec<Value> = keyed.into_iter().map(|(v, _)| v).collect();
+                    if *distinct {
+                        let mut deduped = Vec::with_capacity(vals.len());
+                        let mut seen = std::collections::HashSet::with_capacity(vals.len());
+                        for v in vals {
+                            if seen.insert(v.clone()) {
+                                deduped.push(v);
+                            }
+                        }
+                        deduped
+                    } else {
+                        vals
+                    }
+                } else {
+                    let evaluated: Result<Vec<Value>> =
+                        tuples.iter().map(|tuple| evaluator.evaluate(arg_expr, tuple)).collect();
+                    let mut vals = evaluated?;
+                    if *distinct {
+                        vals.sort_by(|a, b| compare_values(a, b));
+                        vals.dedup();
+                    }
+                    vals
+                };
 
                 // Filter out NULLs (except for COUNT)
                 if !matches!(fun, AggregateFunction::Count) {
@@ -468,7 +524,60 @@ impl AggregateOperator {
                 op: *op,
                 expr: Box::new(Self::rewrite_having_expr(inner_expr, aggr_exprs)),
             },
-            // For other expression types, just clone them
+            LogicalExpr::Cast { expr: inner, data_type } => LogicalExpr::Cast {
+                expr: Box::new(Self::rewrite_having_expr(inner, aggr_exprs)),
+                data_type: data_type.clone(),
+            },
+            LogicalExpr::IsNull { expr: inner, is_null } => LogicalExpr::IsNull {
+                expr: Box::new(Self::rewrite_having_expr(inner, aggr_exprs)),
+                is_null: *is_null,
+            },
+            LogicalExpr::Between {
+                expr: inner,
+                low,
+                high,
+                negated,
+            } => LogicalExpr::Between {
+                expr: Box::new(Self::rewrite_having_expr(inner, aggr_exprs)),
+                low: Box::new(Self::rewrite_having_expr(low, aggr_exprs)),
+                high: Box::new(Self::rewrite_having_expr(high, aggr_exprs)),
+                negated: *negated,
+            },
+            LogicalExpr::InList {
+                expr: inner,
+                list,
+                negated,
+            } => LogicalExpr::InList {
+                expr: Box::new(Self::rewrite_having_expr(inner, aggr_exprs)),
+                list: list.iter().map(|e| Self::rewrite_having_expr(e, aggr_exprs)).collect(),
+                negated: *negated,
+            },
+            LogicalExpr::ScalarFunction { fun, args } => LogicalExpr::ScalarFunction {
+                fun: fun.clone(),
+                args: args.iter().map(|e| Self::rewrite_having_expr(e, aggr_exprs)).collect(),
+            },
+            LogicalExpr::Case {
+                expr: operand,
+                when_then,
+                else_result,
+            } => LogicalExpr::Case {
+                expr: operand
+                    .as_deref()
+                    .map(|e| Box::new(Self::rewrite_having_expr(e, aggr_exprs))),
+                when_then: when_then
+                    .iter()
+                    .map(|(w, t)| {
+                        (
+                            Self::rewrite_having_expr(w, aggr_exprs),
+                            Self::rewrite_having_expr(t, aggr_exprs),
+                        )
+                    })
+                    .collect(),
+                else_result: else_result
+                    .as_deref()
+                    .map(|e| Box::new(Self::rewrite_having_expr(e, aggr_exprs))),
+            },
+            // For other expression types (including subqueries), leave untouched.
             _ => expr.clone(),
         }
     }
