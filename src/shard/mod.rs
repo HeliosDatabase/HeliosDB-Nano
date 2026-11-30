@@ -10,6 +10,7 @@ pub mod map;
 pub mod moves;
 pub mod pins;
 pub mod plan;
+pub mod rebalance;
 pub mod reference;
 pub mod statements;
 pub mod views;
@@ -25,34 +26,15 @@ pub(crate) fn moves_view_rows(
     moves::records::moves_view_rows(engine, show_sensitive)
 }
 
-/// Hook returning rows for `hdb_shard_rebalancer` (populated by `rebalance` module in Milestone 3).
+/// Hook returning rows for `hdb_shard_rebalancer`.
 pub(crate) fn rebalancer_view_rows(engine: &crate::storage::StorageEngine) -> Vec<crate::Tuple> {
-    views::default_rebalancer_rows(engine)
+    rebalance::rebalancer_view_rows(engine)
 }
 
-/// Hook executing `ALTER SHARD REBALANCER ...` (wired to `rebalance` module in Milestone 3).
+/// Hook executing `ALTER SHARD REBALANCER ...`.
 pub(crate) fn execute_rebalancer_statement(
     db: &crate::EmbeddedDatabase,
     action: statements::RebalancerAction,
 ) -> crate::Result<Option<(Vec<crate::Tuple>, std::sync::Arc<crate::Schema>)>> {
-    use std::sync::atomic::Ordering;
-    match action {
-        statements::RebalancerAction::Enable => {
-            db.storage
-                .shard_state()
-                .rebalancer_enabled
-                .store(true, Ordering::Release);
-            Ok(None)
-        }
-        statements::RebalancerAction::Disable => {
-            db.storage
-                .shard_state()
-                .rebalancer_enabled
-                .store(false, Ordering::Release);
-            Ok(None)
-        }
-        statements::RebalancerAction::Step | statements::RebalancerAction::Check => {
-            Err(crate::Error::sql_state("0A000", "rebalancer planner is not loaded"))
-        }
-    }
+    rebalance::execute_rebalancer_statement(db, action)
 }

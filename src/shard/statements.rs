@@ -141,6 +141,18 @@ pub fn parse_shard_statement(sql: &str) -> Option<Result<ShardStatement>> {
     None
 }
 
+/// True when `sql` is a shard admin statement that returns result rows (`EXPORT ... FINALIZE`,
+/// `ALTER SHARD REBALANCER CHECK | STEP`).
+pub fn is_row_returning_shard_sql(sql: &str) -> bool {
+    matches!(
+        parse_shard_statement(sql),
+        Some(Ok(ShardStatement::ExportFinalize(_)
+            | ShardStatement::Rebalancer(
+                RebalancerAction::Check | RebalancerAction::Step
+            )))
+    )
+}
+
 fn parse_quoted_or_eq_value(rest: &str, stmt_name: &str) -> Result<String> {
     let mut s = rest.trim();
     if let Some(after_eq) = s.strip_prefix('=') {
@@ -629,6 +641,11 @@ impl EmbeddedDatabase {
     /// Actual bound `SocketAddr` of this database's `NSHRD001` move listener, when active.
     pub fn shard_move_listen_addr(&self) -> Option<std::net::SocketAddr> {
         self.storage.shard_state().bound_move_addr()
+    }
+
+    /// Update the peer primary endpoint list used by the automatic shard rebalancer.
+    pub fn set_shard_peers(&self, peers: Vec<crate::config::ShardPeerConfig>) {
+        *self.storage.shard_state().peers.write() = peers;
     }
 
     pub(crate) fn try_handle_shard_statement(&self, sql: &str) -> Result<Option<u64>> {

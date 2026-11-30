@@ -9579,6 +9579,14 @@ impl EmbeddedDatabase {
             if needs_move_rt {
                 crate::shard::moves::MoveRuntime::ensure_started(&self.storage)?;
             }
+            if self
+                .storage
+                .shard_state()
+                .rebalancer_enabled
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                crate::shard::rebalance::RebalancerRuntime::ensure_started(&self.storage)?;
+            }
         }
         Ok(self)
     }

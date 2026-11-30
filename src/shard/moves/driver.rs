@@ -682,7 +682,7 @@ async fn process_source_request(
             after_row_id,
             max_rows,
         } => {
-            let mut rec = read_move_record(engine.db().as_ref(), move_id)?
+            let rec = read_move_record(engine.db().as_ref(), move_id)?
                 .ok_or_else(|| Error::sql_state("55000", "unknown move_id in CopyOpen"))?;
             if rec.state == MoveState::Aborted {
                 return Err(Error::sql_state("55000", "move was aborted on source"));
@@ -706,11 +706,14 @@ async fn process_source_request(
                     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 }
             }
-            rec.rows_copied = rec.rows_copied.saturating_add(rows.len() as u64);
-            rec.bytes_copied = rec.bytes_copied.saturating_add(batch_bytes);
-            rec.source_position = Some(current_sequence(Some(engine)));
-            rec.updated_at = now_unix_micros();
-            write_move_record(engine, &rec)?;
+            let src_pos = current_sequence(Some(engine));
+            if let Some(mut cur) = read_move_record(engine.db().as_ref(), move_id)? {
+                cur.rows_copied = cur.rows_copied.saturating_add(rows.len() as u64);
+                cur.bytes_copied = cur.bytes_copied.saturating_add(batch_bytes);
+                cur.source_position = Some(src_pos);
+                cur.updated_at = now_unix_micros();
+                write_move_record(engine, &cur)?;
+            }
             Ok(MoveResponse::Rows {
                 table,
                 rows,
@@ -722,23 +725,45 @@ async fn process_source_request(
             ack_through,
             max_entries,
         } => {
-            let mut rec = read_move_record(engine.db().as_ref(), move_id)?
+            // Snapshot whether handover freeze was ALREADY active BEFORE scanning dirty records
+            // so a write committed between `scan_dirty_records` and `Freeze` can never be missed!
+            let was_frozen_before_scan = {
+                let mut guard = runtime.sync.state.lock();
+                let slot = guard.entry(move_id).or_insert_with(|| ActiveMoveSlot {
+                    target_catching_up: true,
+                    target_map_version: 0,
+                    last_poll_at: Some(Instant::now()),
+                    handover: None,
+                    committed_at: None,
+                    committed_summary: None,
+                    failed_reason: None,
+                    done_received: false,
+                });
+                slot.target_catching_up = true;
+                slot.last_poll_at = Some(Instant::now());
+                runtime.sync.cv.notify_all();
+                slot.handover.clone()
+            };
+
+            let rec = read_move_record(engine.db().as_ref(), move_id)?
                 .ok_or_else(|| Error::sql_state("55000", "unknown move_id in DeltaPoll"))?;
             if rec.state == MoveState::Aborted {
                 return Err(Error::sql_state("55000", "move was aborted on source"));
             }
-            if ack_through > rec.acked_dirty_seq {
+            let effective_ack = if ack_through > rec.acked_dirty_seq {
                 delete_dirty_records_through(engine, move_id, ack_through)?;
-                rec.acked_dirty_seq = ack_through;
-            }
+                ack_through
+            } else {
+                rec.acked_dirty_seq
+            };
             let (dirty_batch, remaining_after) = scan_dirty_records(
                 engine.db().as_ref(),
                 move_id,
-                rec.acked_dirty_seq,
+                effective_ack,
                 (max_entries as usize).max(64),
             )?;
 
-            let mut through = rec.acked_dirty_seq;
+            let mut through = effective_ack;
             let mut seen = Vec::new();
             for (seq, entry) in dirty_batch {
                 through = through.max(seq);
@@ -773,28 +798,31 @@ async fn process_source_request(
             }
 
             let src_pos = current_sequence(Some(engine));
-            rec.source_position = Some(src_pos);
-            rec.updated_at = now_unix_micros();
-            write_move_record(engine, &rec)?;
+            // Only update `acked_dirty_seq` / `source_position` when still in `Exporting` so we NEVER
+            // clobber `MoveState::Handover` or `MoveState::Exported` written concurrently by `FINALIZE`!
+            if was_frozen_before_scan.is_none() {
+                let _map_guard = engine.shard_state().map.map_lock.read();
+                if let Some(mut cur) = read_move_record(engine.db().as_ref(), move_id)? {
+                    if cur.state == MoveState::Exporting {
+                        cur.acked_dirty_seq = cur.acked_dirty_seq.max(effective_ack);
+                        cur.source_position = Some(src_pos);
+                        cur.updated_at = now_unix_micros();
+                        write_move_record(engine, &cur)?;
+                    }
+                }
+            }
 
-            let (is_final, handover_pos, target_ver, require_verify) = {
-                let mut guard = runtime.sync.state.lock();
-                let slot = guard.entry(move_id).or_insert_with(|| ActiveMoveSlot {
-                    target_catching_up: true,
-                    target_map_version: 0,
-                    last_poll_at: Some(Instant::now()),
-                    handover: None,
-                    committed_at: None,
-                    committed_summary: None,
-                    failed_reason: None,
-                    done_received: false,
-                });
-                slot.target_catching_up = true;
-                slot.last_poll_at = Some(Instant::now());
-                runtime.sync.cv.notify_all();
-
-                if let Some(ref hp) = slot.handover {
-                    if remaining_after == 0 {
+            let (is_final, handover_pos, target_ver, require_verify) = match was_frozen_before_scan {
+                Some(hp) if remaining_after == 0 => {
+                    // Verify handover wasn't aborted or timed out while we scanned
+                    let still_active = runtime
+                        .sync
+                        .state
+                        .lock()
+                        .get(&move_id)
+                        .and_then(|s| s.handover.as_ref())
+                        .is_some();
+                    if still_active {
                         (
                             true,
                             Some(hp.handover_position),
@@ -804,9 +832,8 @@ async fn process_source_request(
                     } else {
                         (false, None, None, false)
                     }
-                } else {
-                    (false, None, None, false)
                 }
+                _ => (false, None, None, false),
             };
 
             Ok(MoveResponse::Delta {

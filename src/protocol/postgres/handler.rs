@@ -4110,6 +4110,7 @@ where
         let plain_explain = is_plain_explain(trimmed);
         let cte = starts_with_cte(trimmed);
         let row_returning = is_row_returning_sql(trimmed);
+        let is_shard_row_returning = !row_returning && crate::shard::statements::is_row_returning_shard_sql(trimmed);
         let is_dml_returning = !row_returning
             && (starts_with_icase(trimmed, "INSERT")
                 || starts_with_icase(trimmed, "REPLACE")
@@ -4172,7 +4173,7 @@ where
                     }
                 }
             }
-        } else if row_returning {
+        } else if row_returning || is_shard_row_returning {
             let (results, plan_schema) =
                 run_guarded(|| self.database.query_with_schema_for_session(self.session_id, query))?;
             let schema = Self::result_schema_for_rows(&plan_schema, &results);

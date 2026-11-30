@@ -224,6 +224,8 @@ pub struct ShardEngineState {
     pub peers: RwLock<Vec<crate::config::ShardPeerConfig>>,
     pub dirty_seq: AtomicU64,
     pub move_runtime: parking_lot::Mutex<Option<Arc<super::moves::MoveRuntime>>>,
+    pub rebalancer_status: RwLock<super::rebalance::RebalancerStatusSnapshot>,
+    pub rebalancer_runtime: parking_lot::Mutex<Option<Arc<super::rebalance::RebalancerRuntime>>>,
     pub guard_constructions: AtomicU64,
     pub map: ShardMapHolder,
 }
@@ -296,6 +298,8 @@ impl ShardEngineState {
             peers: RwLock::new(cfg.peers.clone()),
             dirty_seq: AtomicU64::new(0),
             move_runtime: parking_lot::Mutex::new(None),
+            rebalancer_status: RwLock::new(super::rebalance::RebalancerStatusSnapshot::default()),
+            rebalancer_runtime: parking_lot::Mutex::new(None),
             guard_constructions: AtomicU64::new(0),
             map: ShardMapHolder::new(),
         }
@@ -312,8 +316,11 @@ impl ShardEngineState {
         *self.bound_move_addr.read()
     }
 
-    /// Stop any background `MoveRuntime` cleanly before engine shutdown.
+    /// Stop any background `MoveRuntime` and `RebalancerRuntime` cleanly before engine shutdown.
     pub fn stop_runtimes(&self) {
+        if let Some(reb) = self.rebalancer_runtime.lock().take() {
+            reb.stop();
+        }
         if let Some(rt) = self.move_runtime.lock().take() {
             rt.stop();
         }
