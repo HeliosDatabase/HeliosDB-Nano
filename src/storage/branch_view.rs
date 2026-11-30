@@ -160,6 +160,12 @@ pub fn branch_tombstone_key(level: u64, table: &str, row_id: u64) -> Vec<u8> {
     format!("bdel:{level}:{table}:{row_id}").into_bytes()
 }
 
+/// Internal version-table name (`__b_{level}_{table}`) under which branch writes record
+/// `v:` / `v_idx:` history so `SELECT ... FROM t AS OF ...` works on branches.
+pub fn branch_version_table_name(level: u64, table: &str) -> String {
+    format!("__b_{level}_{table}")
+}
+
 fn row_prefix(level: u64, table: &str) -> String {
     format!("bdata:{level}:{table}:")
 }
@@ -1248,6 +1254,131 @@ impl<'a> BranchView<'a> {
     /// The branch's id — the level its own writes go to.
     pub fn branch_id(&self) -> u64 {
         self.branch_id
+    }
+
+    /// Reconstruct `table` on this branch at `snapshot_ts`:
+    /// - For `snapshot_ts <= root_fork`: reads `main`'s history at `snapshot_ts` (or empty if
+    ///   `table` was defined isolated on the branch).
+    /// - For `snapshot_ts > root_fork`: starts from `main`'s image at `root_fork` and applies
+    ///   each ancestor level's `__b_{level}_{table}` version history up to its child's fork
+    ///   point (or `snapshot_ts` on the deepest active level).
+    pub fn scan_at_snapshot(&self, table: &str, schema: &Schema, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+        let scope = self.scope(table)?;
+        if !scope.include_main && scope.first_level >= self.chain.len() {
+            return Ok(Vec::new());
+        }
+        let Some(manager) = self.engine.branch_manager() else {
+            return self.engine.scan_table_at_snapshot(table, snapshot_ts);
+        };
+        let mut level_forks: Vec<(u64, u64)> = Vec::with_capacity(self.chain.len());
+        for &lvl in &self.chain {
+            if lvl == super::table_locks::MAIN_LEVEL {
+                continue;
+            }
+            let meta = manager.get_branch_by_id(lvl)?;
+            level_forks.push((lvl, meta.created_from_snapshot));
+        }
+        let Some(&(_, root_fork)) = level_forks.first() else {
+            return self.engine.scan_table_at_snapshot(table, snapshot_ts);
+        };
+
+        if snapshot_ts <= root_fork {
+            if !scope.include_main {
+                return Ok(Vec::new());
+            }
+            return self.engine.scan_table_at_snapshot(table, snapshot_ts);
+        }
+
+        let mut rows_by_id: HashMap<u64, Tuple> = if scope.include_main {
+            self.engine
+                .scan_table_at_snapshot(table, root_fork)?
+                .into_iter()
+                .filter_map(|row| row.row_id.map(|id| (id, row)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let db = self.engine.db();
+        let target_width = schema.columns.len();
+        for (idx, &(lvl, lvl_fork)) in level_forks.iter().enumerate() {
+            if snapshot_ts <= lvl_fork {
+                break;
+            }
+            let upper_ts = level_forks
+                .get(idx + 1)
+                .map(|&(_, next_fork)| next_fork.min(snapshot_ts))
+                .unwrap_or(snapshot_ts);
+            let vtable = branch_version_table_name(lvl, table);
+            let vidx_prefix = format!("v_idx:{vtable}:");
+            let mut candidate_ids: HashSet<u64> = HashSet::new();
+            for item in db.iterator_opt(
+                IteratorMode::From(vidx_prefix.as_bytes(), Direction::Forward),
+                crate::storage::time_travel::bounded_read_options(vidx_prefix.as_bytes()),
+            ) {
+                let (k, _) = item.map_err(|e| Error::storage(format!("branch v_idx scan: {e}")))?;
+                if !k.starts_with(vidx_prefix.as_bytes()) {
+                    break;
+                }
+                if let Some(rest) = k.get(vidx_prefix.len()..) {
+                    if let Some(colon) = rest.iter().position(|&b| b == b':') {
+                        if let Some(rid) = rest
+                            .get(..colon)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            candidate_ids.insert(rid);
+                        }
+                    }
+                }
+            }
+
+            let mut sorted_rids: Vec<u64> = candidate_ids.into_iter().collect();
+            sorted_rids.sort_unstable();
+            for rid in sorted_rids {
+                let row_prefix = format!("v_idx:{vtable}:{rid}:");
+                let seek = format!("{row_prefix}{:020}", u64::MAX - upper_ts);
+                let mut iter = db.iterator_opt(
+                    IteratorMode::From(seek.as_bytes(), Direction::Forward),
+                    crate::storage::time_travel::bounded_read_options(row_prefix.as_bytes()),
+                );
+                let Some(item) = iter.next() else {
+                    continue;
+                };
+                let (k, v) = item.map_err(|e| Error::storage(format!("branch v_idx seek: {e}")))?;
+                if !k.starts_with(row_prefix.as_bytes()) {
+                    continue;
+                }
+                if crate::storage::time_travel::is_delete_event(&v) {
+                    rows_by_id.remove(&rid);
+                    continue;
+                }
+                let Some(raw_be) = v.get(0..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) else {
+                    continue;
+                };
+                let written_ts = u64::from_be_bytes(raw_be) & !(1u64 << 63);
+                let vkey = format!("v:{vtable}:{rid}:{written_ts}");
+                if let Some(raw_val) = db
+                    .get(vkey.as_bytes())
+                    .map_err(|e| Error::storage(format!("branch v get: {e}")))?
+                {
+                    let opened = crate::storage::tde::open(self.engine.key_manager_ref(), &raw_val)?;
+                    let mut tuple: Tuple = bincode::deserialize(&opened)
+                        .map_err(|e| Error::storage(format!("branch historical tuple decode: {e}")))?;
+                    tuple.row_id = Some(rid);
+                    if tuple.values.len() < target_width {
+                        tuple.values.resize(target_width, Value::Null);
+                    } else if tuple.values.len() > target_width {
+                        tuple.values.truncate(target_width);
+                    }
+                    rows_by_id.insert(rid, tuple);
+                }
+            }
+        }
+
+        let mut out: Vec<Tuple> = rows_by_id.into_values().collect();
+        out.sort_by_key(|t| t.row_id);
+        Ok(out)
     }
 
     /// The branch's name.
@@ -2443,6 +2574,8 @@ impl<'a> BranchView<'a> {
             }
             None => {
                 let mut batch = WriteBatch::default();
+                let mut branch_snap = None;
+                let vtable = branch_version_table_name(self.branch_id, table);
                 match image {
                     Some(tuple) => {
                         let value = serialize_tuple(tuple)?;
@@ -2451,10 +2584,35 @@ impl<'a> BranchView<'a> {
                         if clear_tombstone {
                             batch.delete(&tombstone_key);
                         }
+                        if self.engine.time_travel_enabled() {
+                            let commit_ts = self.engine.next_timestamp();
+                            let vkey = format!("v:{vtable}:{row_id}:{commit_ts}");
+                            let ikey = format!("v_idx:{vtable}:{row_id}:{:020}", u64::MAX - commit_ts);
+                            batch.put(vkey.as_bytes(), sealed.as_ref());
+                            batch.put(ikey.as_bytes(), commit_ts.to_be_bytes());
+                            branch_snap = Some(
+                                self.engine
+                                    .snapshot_manager()
+                                    .stage_rewrite_snapshot(&mut batch, commit_ts)?,
+                            );
+                        }
                     }
                     None => {
                         batch.delete(&row_key);
                         batch.put(&tombstone_key, b"");
+                        if self.engine.time_travel_enabled() {
+                            let commit_ts = self.engine.next_timestamp();
+                            let ikey = format!("v_idx:{vtable}:{row_id}:{:020}", u64::MAX - commit_ts);
+                            batch.put(
+                                ikey.as_bytes(),
+                                crate::storage::time_travel::encode_delete_event(commit_ts),
+                            );
+                            branch_snap = Some(
+                                self.engine
+                                    .snapshot_manager()
+                                    .stage_rewrite_snapshot(&mut batch, commit_ts)?,
+                            );
+                        }
                     }
                 }
                 batch.delete(&frozen_key);
@@ -2465,6 +2623,9 @@ impl<'a> BranchView<'a> {
                     batch.put(entry, b"");
                 }
                 self.write_direct_batch(table, batch)?;
+                if let Some(snap) = branch_snap {
+                    self.engine.snapshot_manager().publish_rewrite_snapshot(&vtable, snap);
+                }
                 self.after_direct_write(table, std::iter::once((row_id, image)))
             }
         }

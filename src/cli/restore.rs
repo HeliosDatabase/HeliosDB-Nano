@@ -72,6 +72,10 @@ impl RestoreCommand {
             return Err(Error::io(format!("Dump file not found: {}", self.input.display())));
         }
 
+        if let Some(ref conn) = self.connection {
+            return self.execute_remote(conn);
+        }
+
         // Determine target directory
         let target_dir = self
             .target
@@ -91,11 +95,7 @@ impl RestoreCommand {
         }
 
         // Open database
-        let mut db = if let Some(ref _conn) = self.connection {
-            return Err(Error::config(
-                "Server mode restore not yet implemented. Use --target for embedded mode.".to_string(),
-            ));
-        } else {
+        let mut db = {
             if self.verbose {
                 println!("{}", "Opening target database...".dimmed());
             }
@@ -210,6 +210,97 @@ impl RestoreCommand {
 
         Ok(())
     }
+
+    fn execute_remote(&self, conn: &str) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use crate::admin::client::{locate, AdminClient, AdminLocator};
+            use crate::admin::BOOTSTRAP_SUPERUSER;
+            use std::io::Read as _;
+            use std::time::Duration;
+
+            let trimmed = conn.trim();
+            let stripped = trimmed.strip_prefix("unix://").unwrap_or(trimmed);
+            let p = std::path::Path::new(stripped);
+            let socket_path = if p.is_dir() {
+                locate(AdminLocator::DataDir(p))
+                    .map_err(|e| Error::config(format!("cannot locate admin socket in '{stripped}': {e}")))?
+                    .socket
+            } else {
+                p.to_path_buf()
+            };
+
+            let branch_name = self
+                .target
+                .as_ref()
+                .and_then(|t| t.file_name())
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("restored_{}", chrono::Utc::now().timestamp()));
+
+            let mut client =
+                AdminClient::connect_with_timeout(&socket_path, BOOTSTRAP_SUPERUSER, Duration::from_secs(300))
+                    .map_err(|e| Error::storage(format!("admin socket connection failed: {e}")))?;
+
+            let stage_name = format!("restore-upload-{}.heliodump", uuid::Uuid::new_v4());
+            let mut input_file = std::fs::File::open(&self.input)
+                .map_err(|e| Error::io(format!("cannot open {}: {e}", self.input.display())))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut first = true;
+            let upload_res = (|| -> Result<()> {
+                loop {
+                    let n = input_file
+                        .read(&mut buf)
+                        .map_err(|e| Error::io(format!("read error: {e}")))?;
+                    if n == 0 {
+                        break;
+                    }
+                    let hex = encode_hex_bytes(buf.get(..n).unwrap_or_default());
+                    let mode = if first { "" } else { " APPEND" };
+                    first = false;
+                    let sql = format!("BACKUP STREAM WRITE '{}' HEX '{}'{}", stage_name, hex, mode);
+                    client
+                        .simple_query(&sql)
+                        .map_err(|e| Error::storage(format!("backup stream upload failed: {e}")))?;
+                }
+                let qbranch = branch_name.replace('\'', "''");
+                let restore_sql = format!(
+                    "RESTORE DATABASE FROM '{}' WITH (as_branch = '{}')",
+                    stage_name, qbranch
+                );
+                client
+                    .simple_query(&restore_sql)
+                    .map_err(|e| Error::storage(format!("remote RESTORE DATABASE failed: {e}")))?;
+                Ok(())
+            })();
+
+            let _ = client.simple_query(&format!("BACKUP STREAM DELETE '{}'", stage_name));
+            upload_res?;
+            println!(
+                "{} (restored online into branch '{}')",
+                "Online restore completed!".green().bold(),
+                branch_name
+            );
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = conn;
+            Err(Error::config(
+                "--connection over the local admin socket requires Unix domain sockets",
+            ))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Format number with thousands separators

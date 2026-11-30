@@ -640,8 +640,11 @@ impl ColumnarStore {
                 .map_err(|e| Error::storage(format!("Columnar presence load failed: {}", e)))?,
         };
         match raw {
-            Some(data) => bincode::deserialize(&data)
-                .map_err(|e| Error::storage(format!("Columnar presence deserialize failed: {}", e))),
+            Some(data) => {
+                let plain = super::tde::open_db_ref(db, &key, &data)?;
+                bincode::deserialize(&plain)
+                    .map_err(|e| Error::storage(format!("Columnar presence deserialize failed: {}", e)))
+            }
             None => Ok(BatchPresence::new()),
         }
     }
@@ -659,7 +662,8 @@ impl ColumnarStore {
             let Some(batch_id) = Self::parse_batch_id(&key, prefix.len()) else {
                 continue;
             };
-            let presence: BatchPresence = bincode::deserialize(&value)
+            let plain = super::tde::open_db_ref(db, &key, &value)?;
+            let presence: BatchPresence = bincode::deserialize(&plain)
                 .map_err(|e| Error::storage(format!("Columnar presence deserialize failed: {}", e)))?;
             map.push((batch_id, presence));
         }
@@ -1077,7 +1081,10 @@ impl ColumnarStore {
             .get(&key)
             .map_err(|e| Error::storage(format!("Columnar load failed: {}", e)))?
         {
-            Some(data) => super::typed_batch::decode_column_batch(&data)?,
+            Some(data) => {
+                let plain = super::tde::open_db_ref(db, &key, &data)?;
+                super::typed_batch::decode_column_batch(&plain)?
+            }
             None => ColumnBatch::new(column, batch_id * BATCH_SIZE as u64),
         };
 
@@ -1171,12 +1178,18 @@ impl ColumnarStore {
     ) -> Result<()> {
         let key = Self::batch_key(table, column, batch_id);
         let mut batch = match txn.get(&key)? {
-            Some(data) => super::typed_batch::decode_column_batch(&data)?,
+            Some(data) => {
+                let plain = super::tde::open_db_ref(db, &key, &data)?;
+                super::typed_batch::decode_column_batch(&plain)?
+            }
             None => match db
                 .get(&key)
                 .map_err(|e| Error::storage(format!("Columnar load failed: {}", e)))?
             {
-                Some(data) => super::typed_batch::decode_column_batch(&data)?,
+                Some(data) => {
+                    let plain = super::tde::open_db_ref(db, &key, &data)?;
+                    super::typed_batch::decode_column_batch(&plain)?
+                }
                 None => ColumnBatch::new(column, batch_id * BATCH_SIZE as u64),
             },
         };
@@ -1273,7 +1286,8 @@ impl ColumnarStore {
             .map_err(|e| Error::storage(format!("Columnar load failed: {}", e)))?
         {
             Some(data) => {
-                let batch = super::typed_batch::decode_column_batch(&data)?;
+                let plain = super::tde::open_db_ref(db, &key, &data)?;
+                let batch = super::typed_batch::decode_column_batch(&plain)?;
                 Ok(batch.get(row_id))
             }
             None => Ok(None),
@@ -1353,7 +1367,8 @@ impl ColumnarStore {
                 break;
             }
 
-            let batch = super::typed_batch::decode_column_batch(&value)?;
+            let plain = super::tde::open_db_ref(db, &key, &value)?;
+            let batch = super::typed_batch::decode_column_batch(&plain)?;
             if super::typed_batch::batch_v2_migrate_enabled() {
                 if let Some(batch_id) = Self::parse_batch_id(&key, prefix.len()) {
                     Self::maybe_migrate_v1_batch(db, gate, table, column, batch_id, &value, &batch);
@@ -1394,7 +1409,8 @@ impl ColumnarStore {
                 break;
             }
 
-            let batch = super::typed_batch::decode_column_batch(&value)?;
+            let plain = super::tde::open_db_ref(db, &key, &value)?;
+            let batch = super::typed_batch::decode_column_batch(&plain)?;
             let batch_id = batch.start_row_id / BATCH_SIZE as u64;
             if super::typed_batch::batch_v2_migrate_enabled() {
                 Self::maybe_migrate_v1_batch(db, gate, table, column, batch_id, &value, &batch);
@@ -1424,7 +1440,8 @@ impl ColumnarStore {
             let Some(batch_id) = Self::parse_batch_id(&key, prefix.len()) else {
                 continue;
             };
-            let stats: BatchStats = bincode::deserialize(&value)
+            let plain = super::tde::open_db_ref(db, &key, &value)?;
+            let stats: BatchStats = bincode::deserialize(&plain)
                 .map_err(|e| Error::storage(format!("Columnar stats deserialize failed: {}", e)))?;
             map.insert(batch_id, stats);
         }
@@ -1488,7 +1505,9 @@ impl ColumnarStore {
                 // A manifest entry without a batch should not happen (writes
                 // are atomic); treat it like an absent batch.
                 if let Some(data) = data {
-                    let batch = super::typed_batch::decode_column_batch(&data)?;
+                    let batch_key = Self::batch_key(table, column, *batch_id);
+                    let plain = super::tde::open_db_ref(db, &batch_key, &data)?;
+                    let batch = super::typed_batch::decode_column_batch(&plain)?;
                     if super::typed_batch::batch_v2_migrate_enabled() {
                         Self::maybe_migrate_v1_batch(db, gate, table, column, *batch_id, &data, &batch);
                     }
@@ -1539,7 +1558,8 @@ impl ColumnarStore {
             if pruned.contains(&batch_id) {
                 continue;
             }
-            let batch = super::typed_batch::decode_column_batch(&value)?;
+            let plain = super::tde::open_db_ref(db, &key, &value)?;
+            let batch = super::typed_batch::decode_column_batch(&plain)?;
             if super::typed_batch::batch_v2_migrate_enabled() {
                 Self::maybe_migrate_v1_batch(db, gate, table, column, batch_id, &value, &batch);
             }
@@ -1577,13 +1597,15 @@ impl ColumnarStore {
         {
             return Ok(()); // another scan/writer beat us to it
         }
+        let batch_key = Self::batch_key(table, column, batch_id);
         let Some(data) = db
-            .get(Self::batch_key(table, column, batch_id))
+            .get(&batch_key)
             .map_err(|e| Error::storage(format!("Columnar load failed: {}", e)))?
         else {
             return Ok(()); // batch deleted meanwhile
         };
-        let batch = super::typed_batch::decode_column_batch(&data)?;
+        let plain = super::tde::open_db_ref(db, &batch_key, &data)?;
+        let batch = super::typed_batch::decode_column_batch(&plain)?;
         let stats_data = bincode::serialize(&BatchStats::from_batch(&batch))
             .map_err(|e| Error::storage(format!("Columnar stats serialize failed: {}", e)))?;
         // Spec R5.3: see `backfill_presence_locked`.
@@ -1651,7 +1673,8 @@ impl ColumnarStore {
                 break;
             }
 
-            let batch = super::typed_batch::decode_column_batch(&value)?;
+            let plain = super::tde::open_db_ref(db, &key, &value)?;
+            let batch = super::typed_batch::decode_column_batch(&plain)?;
 
             total_batches += 1;
             total_values += batch.slot_count();

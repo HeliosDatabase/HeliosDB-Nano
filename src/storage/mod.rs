@@ -6,6 +6,8 @@
 
 // Spec R5.5: the storage half of one ALTER TABLE statement as one write group.
 pub(crate) mod alter_batch;
+pub mod backup;
+pub mod backup_sql;
 mod branch;
 /// What a branch changed, and a merge's conflict strategy.
 pub mod branch_diff;
@@ -52,6 +54,7 @@ mod mv_system_views;
 mod mvcc;
 pub mod partition_catalog;
 mod prefix_decode;
+pub mod rename_lineage;
 pub(crate) mod vector_row;
 // Spec P5.1: the replication epoch as a stored value (`repl:epoch`), read by
 // the engine at every open in every build (`replication::epoch` re-exports it

@@ -42,6 +42,13 @@ fn roles(db: &EmbeddedDatabase) {
     db.execute("CREATE ROLE bob LOGIN").unwrap();
 }
 
+fn grant_read(db: &EmbeddedDatabase) {
+    for tbl in ["docs", "plain", "locked"] {
+        db.execute(&format!("GRANT SELECT ON {tbl} TO alice")).unwrap();
+        db.execute(&format!("GRANT SELECT ON {tbl} TO bob")).unwrap();
+    }
+}
+
 fn source() -> EmbeddedDatabase {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     roles(&db);
@@ -63,6 +70,7 @@ fn source() -> EmbeddedDatabase {
     db.execute("CREATE TABLE locked (id INT PRIMARY KEY)").unwrap();
     db.execute("INSERT INTO locked VALUES (1)").unwrap();
     db.execute("ALTER TABLE locked ENABLE ROW LEVEL SECURITY").unwrap();
+    grant_read(&db);
     db
 }
 
@@ -112,6 +120,7 @@ fn a_sql_dump_carries_policies_and_switches() {
     roles(&db);
     db.execute_sql_script(&script)
         .unwrap_or_else(|e| panic!("sql restore failed: {e}\n----\n{script}"));
+    grant_read(&db);
     check_restored(&src, &db);
 }
 
@@ -129,10 +138,23 @@ fn a_binary_dump_carries_policies_and_switches() {
 
 #[test]
 fn a_restore_without_a_role_a_policy_names_fails_loudly() {
+    use heliosdb_nano::storage::dump::{CompressionType, DumpExtraOptions, DumpManager};
     let src = source();
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("dump.heliodump");
-    src.dump_full(&path).unwrap();
+    let mgr = DumpManager::new(dir.path().to_path_buf(), CompressionType::Zstd);
+    mgr.create_full_dump_v4(
+        &path,
+        &src,
+        None,
+        &[],
+        false,
+        &DumpExtraOptions {
+            no_roles: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mut db = EmbeddedDatabase::new_in_memory().unwrap();
     db.execute("CREATE ROLE alice LOGIN").unwrap();
     // `bob` is missing: the restrictive policy that names it cannot be

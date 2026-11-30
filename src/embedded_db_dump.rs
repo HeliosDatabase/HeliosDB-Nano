@@ -413,13 +413,7 @@ impl DatabaseInterface for EmbeddedDatabase {
             });
         }
 
-        if let Ok(mvs) = self.storage.mv_catalog().list_views() {
-            for mv in mvs {
-                objects
-                    .not_carried
-                    .push(format!("materialized view {mv}: definition not carried"));
-            }
-        }
+        // Materialized views are carried in the format-v4 `OBJS` section (`get_extended_objects`).
         // Triggers travel as statements (`get_trigger_statements`); listed
         // here are only the ones a dump cannot carry.
         objects.not_carried.extend(self.trigger_dump()?.1);
@@ -428,6 +422,172 @@ impl DatabaseInterface for EmbeddedDatabase {
 
     fn get_trigger_statements(&self) -> Result<Vec<crate::storage::dump::TriggerDump>> {
         Ok(self.trigger_dump()?.0)
+    }
+
+    fn active_backup_dek(&self) -> Option<[u8; 32]> {
+        self.storage
+            .key_manager_ref()
+            .and_then(|km| km.active_data_key().ok().map(|(_, dek)| dek))
+    }
+
+    fn get_extended_objects(
+        &self,
+        extra: &crate::storage::dump::DumpExtraOptions,
+        snapshot: Option<&DumpSnapshot>,
+    ) -> Result<crate::storage::dump::ExtendedDumpObjects> {
+        use crate::storage::dump::{ExtendedDumpObjects, MaterializedViewDump};
+        use crate::storage::time_travel::bounded_read_options;
+        use rocksdb::{Direction, IteratorMode};
+
+        let mut out = ExtendedDumpObjects::default();
+        let db = self.storage.db();
+
+        let scan_logical_prefix = |prefix: &[u8], dest: &mut Vec<(Vec<u8>, Vec<u8>)>| -> Result<()> {
+            for item in db.iterator_opt(
+                IteratorMode::From(prefix, Direction::Forward),
+                bounded_read_options(prefix),
+            ) {
+                let (k, _) = item.map_err(|e| Error::storage(format!("dump prefix scan failed: {e}")))?;
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                let k_vec = k.to_vec();
+                if let Some(plain) = self.storage.get(&k_vec)? {
+                    dest.push((k_vec, plain));
+                }
+            }
+            Ok(())
+        };
+
+        for prefix in [
+            b"meta:schema:".as_slice(),
+            b"meta:database:".as_slice(),
+            b"meta:enum_type:".as_slice(),
+            b"meta:tenant:".as_slice(),
+            b"meta:tenantplan:".as_slice(),
+            b"meta:function:".as_slice(),
+            b"meta:procedure:".as_slice(),
+        ] {
+            scan_logical_prefix(prefix, &mut out.pre_schema_records)?;
+        }
+        if !extra.no_roles {
+            scan_logical_prefix(b"meta:role:", &mut out.pre_schema_records)?;
+            let role_oid_key = b"meta:role_oid_next".to_vec();
+            if let Some(role_oid) = self.storage.get(&role_oid_key)? {
+                out.pre_schema_records.push((role_oid_key, role_oid));
+            }
+        }
+
+        for prefix in [
+            b"meta:acl:".as_slice(),
+            b"meta:relowner:".as_slice(),
+            b"meta:viewsec:".as_slice(),
+        ] {
+            scan_logical_prefix(prefix, &mut out.post_schema_records)?;
+        }
+
+        if let Ok(mvs) = self.storage.mv_catalog().list_views() {
+            for mv_name in mvs {
+                let mv_key = format!("meta:mv:{mv_name}").into_bytes();
+                if let Some(meta_bytes) = self.storage.get(&mv_key)? {
+                    let mv_meta = self.storage.mv_catalog().get_view(&mv_name)?;
+                    let data_table = format!("__mv_{mv_name}");
+                    let rows = if extra.refresh_mvs_on_restore {
+                        Vec::new()
+                    } else {
+                        self.scan_table_at_dump_snapshot(&data_table, snapshot)
+                            .unwrap_or_default()
+                    };
+                    out.materialized_views.push(MaterializedViewDump {
+                        name: mv_name,
+                        metadata_bytes: meta_bytes,
+                        data_table,
+                        schema: mv_meta.schema,
+                        rows,
+                        refresh_on_restore: extra.refresh_mvs_on_restore,
+                    });
+                }
+            }
+        }
+
+        if extra.with_settings {
+            if let Some(dir) = self.storage.data_dir() {
+                let auto_path = dir.join(crate::runtime_config::AUTO_CONF_FILE);
+                if auto_path.exists() {
+                    if let Ok(contents) = std::fs::read_to_string(&auto_path) {
+                        out.alter_system_toml = Some(contents);
+                    }
+                }
+            }
+        }
+
+        if extra.with_branches {
+            let reg_key = b"branch:registry".to_vec();
+            if let Some(reg) = self.storage.get(&reg_key)? {
+                out.branch_records.push((reg_key, reg));
+            }
+            for prefix in [
+                b"branch:meta:".as_slice(),
+                b"branch:children:".as_slice(),
+                b"bmeta:".as_slice(),
+                b"bdata:".as_slice(),
+                b"bdel:".as_slice(),
+                b"bfrz:".as_slice(),
+            ] {
+                for item in db.iterator_opt(
+                    IteratorMode::From(prefix, Direction::Forward),
+                    bounded_read_options(prefix),
+                ) {
+                    let (k, raw_v) = item.map_err(|e| Error::storage(format!("dump branch scan failed: {e}")))?;
+                    if !k.starts_with(prefix) {
+                        break;
+                    }
+                    let plain = crate::storage::tde::open_ref(self.storage.key_manager_ref(), &k, &raw_v)?;
+                    out.branch_records.push((k.to_vec(), plain.into_owned()));
+                }
+            }
+        }
+
+        if let Some(since_ts) = extra.history_since {
+            for prefix in [
+                b"snapshot:".as_slice(),
+                b"v:".as_slice(),
+                b"v_idx:".as_slice(),
+                b"cath:".as_slice(),
+            ] {
+                for item in db.iterator_opt(
+                    IteratorMode::From(prefix, Direction::Forward),
+                    bounded_read_options(prefix),
+                ) {
+                    let (k, raw_v) = item.map_err(|e| Error::storage(format!("dump history scan failed: {e}")))?;
+                    if !k.starts_with(prefix) {
+                        break;
+                    }
+                    // Filter `v:` and `snapshot:` by `since_ts`.
+                    let include = if k.starts_with(b"v:") {
+                        k.iter()
+                            .rposition(|&b| b == b':')
+                            .and_then(|pos| k.get(pos + 1..))
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .is_some_and(|ts| ts >= since_ts)
+                    } else if let Some(rest) = k.strip_prefix(b"snapshot:") {
+                        std::str::from_utf8(rest)
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .is_some_and(|ts| ts >= since_ts)
+                    } else {
+                        true
+                    };
+                    if include {
+                        let plain = crate::storage::tde::open_ref(self.storage.key_manager_ref(), &k, &raw_v)?;
+                        out.history_records.push((k.to_vec(), plain.into_owned()));
+                    }
+                }
+            }
+        }
+
+        Ok(out)
     }
 }
 
@@ -1061,6 +1221,118 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                 ))
             })?;
         }
+        Ok(())
+    }
+
+    fn active_restore_dek(&self) -> Option<[u8; 32]> {
+        self.storage
+            .key_manager_ref()
+            .and_then(|km| km.active_data_key().ok().map(|(_, dek)| dek))
+    }
+
+    fn restore_extended_pre_schema(&mut self, objects: &crate::storage::dump::ExtendedDumpObjects) -> Result<()> {
+        for (k, v) in &objects.pre_schema_records {
+            self.storage.put(k, v)?;
+            if k.starts_with(b"meta:function:") {
+                if let Ok(mut f) = bincode::deserialize::<crate::sql::StoredFunction>(v) {
+                    f.or_replace = true;
+                    let _ = self.function_registry.register_function(f);
+                }
+            } else if k.starts_with(b"meta:procedure:") {
+                if let Ok(mut p) = bincode::deserialize::<crate::sql::StoredProcedure>(v) {
+                    p.or_replace = true;
+                    let _ = self.function_registry.register_procedure(p);
+                }
+            }
+        }
+        self.storage.bump_schema_generation();
+        self.invalidate_plan_cache();
+        Ok(())
+    }
+
+    fn restore_extended_post_schema(
+        &mut self,
+        objects: &crate::storage::dump::ExtendedDumpObjects,
+        schema_only: bool,
+    ) -> Result<()> {
+        for mv in &objects.materialized_views {
+            if !self.storage.catalog().table_exists(&mv.data_table).unwrap_or(false) {
+                self.storage.catalog().create_table(&mv.data_table, mv.schema.clone())?;
+                if !schema_only && !mv.refresh_on_restore {
+                    for row in &mv.rows {
+                        self.storage.insert_tuple(&mv.data_table, row.clone())?;
+                    }
+                }
+            }
+            let mv_key = format!("meta:mv:{}", mv.name).into_bytes();
+            self.storage.put(&mv_key, &mv.metadata_bytes)?;
+            if !schema_only && mv.refresh_on_restore {
+                let qname = crate::storage::dump::sql_text::quote_table_name(&mv.name);
+                self.execute(&format!("REFRESH MATERIALIZED VIEW {qname}"))?;
+            }
+        }
+
+        for (k, v) in &objects.post_schema_records {
+            self.storage.put(k, v)?;
+        }
+
+        if let Some(toml_str) = &objects.alter_system_toml {
+            if let Some(dir) = self.storage.data_dir() {
+                let auto_path = dir.join(crate::runtime_config::AUTO_CONF_FILE);
+                std::fs::write(&auto_path, toml_str).map_err(|e| {
+                    Error::storage(format!(
+                        "failed to restore {}: {e}",
+                        crate::runtime_config::AUTO_CONF_FILE
+                    ))
+                })?;
+            }
+        }
+
+        if !objects.branch_records.is_empty() {
+            let _allowed = crate::storage::table_locks::allow_unlocked_row_writes("restore branch records");
+            let mut batch = rocksdb::WriteBatch::default();
+            for (k, plain) in &objects.branch_records {
+                let stored = if crate::storage::tde::is_row_value_key(k) || k.starts_with(b"bmeta:") {
+                    crate::storage::tde::seal(self.storage.key_manager_ref(), plain)?
+                } else {
+                    std::borrow::Cow::Borrowed(plain.as_slice())
+                };
+                batch.put(k, stored.as_ref());
+            }
+            self.storage
+                .write_gate()
+                .write(self.storage.db().as_ref(), batch, None)
+                .map_err(|e| Error::storage(format!("failed to restore branch records: {e}")))?;
+            let _ = self.storage.reload_branch_manager();
+        }
+
+        if !objects.history_records.is_empty() {
+            let _allowed = crate::storage::table_locks::allow_unlocked_row_writes("restore history records");
+            let mut batch = rocksdb::WriteBatch::default();
+            for (k, plain) in &objects.history_records {
+                let stored = if k.starts_with(b"v:") || k.starts_with(b"cath:") {
+                    crate::storage::tde::seal(self.storage.key_manager_ref(), plain)?
+                } else {
+                    std::borrow::Cow::Borrowed(plain.as_slice())
+                };
+                batch.put(k, stored.as_ref());
+            }
+            self.storage
+                .write_gate()
+                .write(self.storage.db().as_ref(), batch, None)
+                .map_err(|e| Error::storage(format!("failed to restore history records: {e}")))?;
+            let snapshots = self.storage.snapshot_manager();
+            for (k, plain) in &objects.history_records {
+                if k.starts_with(b"snapshot:") {
+                    if let Ok(ts) = snapshots.ingest_snapshot_record(k, plain) {
+                        self.storage.raise_timestamp(ts);
+                    }
+                }
+            }
+        }
+
+        self.storage.bump_schema_generation();
+        self.invalidate_plan_cache();
         Ok(())
     }
 }

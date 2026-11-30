@@ -2278,13 +2278,8 @@ async fn run(cli: Cli) -> Result<()> {
             // daemon re-exec hands it to the child through the environment.
             let mcp_token = resolve_mcp_token(mcp_token, std::env::var_os("HELIOSDB_MCP_TOKEN"))?;
 
-            // Scheduled dumps are not implemented. Fail hard instead of
-            // silently accepting the flag — a no-op here means an operator
-            // who relied on it has no backups (phantom-backup trap, C13).
-            if dump_schedule.is_some() {
-                return Err(Error::config(
-                    "dump-schedule is not implemented yet; use OS cron with `heliosdb-nano dump`".to_string(),
-                ));
+            if let Some(ref sched) = dump_schedule {
+                heliosdb_nano::storage::backup::parse_schedule_interval(sched)?;
             }
 
             let resolved_data_dir = data_dir.unwrap_or_else(|| PathBuf::from("./heliosdb-data"));
@@ -2302,7 +2297,7 @@ async fn run(cli: Cli) -> Result<()> {
                     &resolved_data_dir,
                 ))?
             };
-            let (file_config, file_doc) = match &config {
+            let (mut file_config, file_doc) = match &config {
                 Some(path) => {
                     let file_text = std::fs::read_to_string(path)?;
                     let content = heliosdb_nano::runtime_config::compose_startup_text(
@@ -2322,6 +2317,11 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 None => (None, None),
             };
+            if let Some(sched) = dump_schedule {
+                let cfg = file_config.get_or_insert_with(Config::default);
+                cfg.dump.auto_dump_enabled = true;
+                cfg.dump.schedule = sched;
+            }
             // Listen address and port: explicit flag > `[server]` key > default.
             // Resolved values (not the raw flags) are forwarded to the daemon
             // child and written into `db_config.server`.
@@ -3374,6 +3374,7 @@ async fn start_server(
         Arc::new(EmbeddedDatabase::with_config(db_config)?)
     };
     println!("      Database initialized successfully");
+    let _backup_scheduler = heliosdb_nano::storage::backup::BackupScheduler::maybe_start(Arc::clone(&db), None)?;
     // `[audit] enabled = true`: the tamper-evident file log every listener
     // appends to (`heliosdb_nano::audit::sink`). One that cannot be opened
     // refuses the start: a server asked to audit does not run unaudited.

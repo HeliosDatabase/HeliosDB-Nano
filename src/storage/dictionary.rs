@@ -138,8 +138,11 @@ impl DictionaryManager {
             .get(&key)
             .map_err(|e| Error::storage(format!("Failed to load dictionary: {}", e)))?
         {
-            Some(data) => bincode::deserialize(&data)
-                .map_err(|e| Error::storage(format!("Failed to deserialize dictionary: {}", e))),
+            Some(data) => {
+                let plain = super::tde::open_db_ref(db, &key, &data)?;
+                bincode::deserialize(&plain)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize dictionary: {}", e)))
+            }
             None => Ok(ColumnDictionary::new()),
         }
     }
@@ -598,7 +601,8 @@ impl DictionaryManager {
     /// A raw transaction may append a dictionary, but must never overwrite IDs
     /// a concurrently committed row already uses. Called under writer_lock.
     pub(crate) fn validate_staged(db: &DB, key: &[u8], proposed: &[u8]) -> Result<()> {
-        let proposed: ColumnDictionary = bincode::deserialize(proposed)
+        let proposed_plain = super::tde::open_db_ref(db, key, proposed)?;
+        let proposed: ColumnDictionary = bincode::deserialize(&proposed_plain)
             .map_err(|e| Error::storage(format!("staged dictionary does not decode: {e}")))?;
         if proposed.value_to_id.len() != proposed.id_to_value.len()
             || proposed
@@ -610,7 +614,8 @@ impl DictionaryManager {
             return Err(Error::storage("staged dictionary has inconsistent IDs"));
         }
         if let Some(raw) = db.get(key)? {
-            let current: ColumnDictionary = bincode::deserialize(&raw)
+            let current_plain = super::tde::open_db_ref(db, key, &raw)?;
+            let current: ColumnDictionary = bincode::deserialize(&current_plain)
                 .map_err(|e| Error::storage(format!("durable dictionary does not decode: {e}")))?;
             if !proposed.id_to_value.starts_with(&current.id_to_value) {
                 return Err(Error::transaction(
@@ -622,8 +627,10 @@ impl DictionaryManager {
     }
 
     pub(crate) fn validate_cached_staged(&self, key: &[u8], proposed: &[u8]) -> Result<()> {
-        let proposed: ColumnDictionary = bincode::deserialize(proposed)
-            .map_err(|e| Error::storage(format!("staged dictionary does not decode: {e}")))?;
+        let Ok(proposed) = bincode::deserialize::<ColumnDictionary>(proposed) else {
+            // Already-sealed frame validated by `validate_staged(db, ...)`.
+            return Ok(());
+        };
         // Include IDs an immediate writer encoded before our writer guard and
         // has not flushed yet; that writer must keep the same mapping later.
         for ((table, column), entry) in self.cache.read().iter() {
@@ -690,7 +697,11 @@ impl DictionaryWriteGroup<'_> {
                     .iter()
                     .find(|(saved, _)| saved == &key)
                     .map(|(_, bytes)| bytes);
-                let durable = db.get(DictionaryManager::dict_key(&key.0, &key.1));
+                let dict_key = DictionaryManager::dict_key(&key.0, &key.1);
+                let durable = db
+                    .get(&dict_key)
+                    .map_err(Error::from)
+                    .and_then(|opt| opt.map(|raw| super::tde::open_db_owned(db, &dict_key, raw)).transpose());
                 match (staged, durable) {
                     (Some(staged), Ok(Some(durable))) if staged.as_slice() == durable.as_slice() => {}
                     (_, Err(_)) => {

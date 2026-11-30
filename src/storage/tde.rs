@@ -34,6 +34,176 @@ use tracing::warn;
 /// database (see [`note_plaintext_passthrough`]).
 static PLAINTEXT_PASSTHROUGH_COUNT: AtomicU64 = AtomicU64::new(0);
 
+static HAS_ENCRYPTED_DBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn db_key_registry() -> &'static parking_lot::RwLock<std::collections::HashMap<usize, std::sync::Weak<KeyManager>>> {
+    static REGISTRY: std::sync::OnceLock<
+        parking_lot::RwLock<std::collections::HashMap<usize, std::sync::Weak<KeyManager>>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Bind (or clear when `None`) the `KeyManager` associated with a raw `DB` handle so
+/// stateless sidecar and persistent-HNSW readers/writers (`&DB`) seal and open transparently.
+pub(crate) fn register_db_key_manager(db: &DB, km: Option<&std::sync::Arc<KeyManager>>) {
+    let addr = std::ptr::from_ref(db) as usize;
+    let mut map = db_key_registry().write();
+    map.retain(|_, weak| weak.strong_count() > 0);
+    match km {
+        Some(arc) => {
+            map.insert(addr, std::sync::Arc::downgrade(arc));
+            HAS_ENCRYPTED_DBS.store(true, Ordering::Release);
+        }
+        None => {
+            map.remove(&addr);
+        }
+    }
+}
+
+/// Look up the `KeyManager` bound to `db` (`None` in 1 relaxed atomic load when no encrypted DB is open).
+#[inline]
+pub(crate) fn key_manager_for_db(db: &DB) -> Option<std::sync::Arc<KeyManager>> {
+    if !HAS_ENCRYPTED_DBS.load(Ordering::Acquire) {
+        return None;
+    }
+    let addr = std::ptr::from_ref(db) as usize;
+    db_key_registry().read().get(&addr).and_then(std::sync::Weak::upgrade)
+}
+
+/// Aggregate `(total_invocations, any_rotation_due)` across all live encrypted `StorageEngine`s for `/metrics`.
+pub(crate) fn aggregate_encryption_metrics() -> (u64, bool) {
+    if !HAS_ENCRYPTED_DBS.load(Ordering::Acquire) {
+        return (0, false);
+    }
+    let mut total_invocations = 0u64;
+    let mut any_due = false;
+    for weak in db_key_registry().read().values() {
+        if let Some(km) = weak.upgrade() {
+            let snap = km.encryption_status(&std::collections::BTreeMap::new());
+            for k in snap {
+                total_invocations = total_invocations.saturating_add(k.invocations);
+                if k.rotation_due {
+                    any_due = true;
+                }
+            }
+        }
+    }
+    (total_invocations, any_due)
+}
+
+/// Borrowed decode helper for callers holding `Option<&KeyManager>` without a row key tag.
+#[inline]
+pub(crate) fn open<'a>(key_manager: Option<&KeyManager>, raw: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    open_ref(key_manager, b"", raw)
+}
+
+/// Sidecar and persistent vector-index key prefixes sealed at the `WriteGate` boundary.
+#[inline]
+pub(crate) fn is_sidecar_or_vector_key(key: &[u8]) -> bool {
+    key.starts_with(b"cas:")
+        || key.starts_with(b"dict:")
+        || key.starts_with(b"col:")
+        || key.starts_with(b"colz:")
+        || key.starts_with(b"colp:")
+        || key.starts_with(b"__vidx:")
+        || key.starts_with(b"vecsnap:")
+        || key.starts_with(b"vecsnapv:")
+}
+
+/// Seal `value` if `db` is encrypted, `key` is a sidecar/vector key, and `value` is not already sealed.
+#[inline]
+pub(crate) fn maybe_seal_sidecar_point<'a>(db: &DB, key: &[u8], value: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    if !is_sidecar_or_vector_key(key) {
+        return Ok(Cow::Borrowed(value));
+    }
+    let Some(km) = key_manager_for_db(db) else {
+        return Ok(Cow::Borrowed(value));
+    };
+    if km.classify_frame_key_id(value).is_some() {
+        return Ok(Cow::Borrowed(value));
+    }
+    Ok(Cow::Owned(km.seal_value(value)?))
+}
+
+/// Inspect `batch` and, if `db` is encrypted and `batch` contains any unsealed sidecar/vector
+/// `put`, return a rebuilt `WriteBatch` with those entries sealed (so plaintext never enters
+/// the RocksDB WAL or SST files).
+pub(crate) fn maybe_seal_sidecar_batch(db: &DB, batch: rocksdb::WriteBatch) -> Result<rocksdb::WriteBatch> {
+    let Some(km) = key_manager_for_db(db) else {
+        return Ok(batch);
+    };
+    struct Detector<'a> {
+        km: &'a KeyManager,
+        needs_seal: bool,
+    }
+    impl rocksdb::WriteBatchIterator for Detector<'_> {
+        fn put(&mut self, key: Box<[u8]>, value: Box<[u8]>) {
+            if !self.needs_seal && is_sidecar_or_vector_key(&key) && self.km.classify_frame_key_id(&value).is_none() {
+                self.needs_seal = true;
+            }
+        }
+        fn delete(&mut self, _key: Box<[u8]>) {}
+    }
+    let mut detector = Detector {
+        km: &km,
+        needs_seal: false,
+    };
+    batch.iterate(&mut detector);
+    if !detector.needs_seal {
+        return Ok(batch);
+    }
+
+    struct Rebuilder<'a> {
+        km: &'a KeyManager,
+        out: rocksdb::WriteBatch,
+        err: Option<Error>,
+    }
+    impl rocksdb::WriteBatchIterator for Rebuilder<'_> {
+        fn put(&mut self, key: Box<[u8]>, value: Box<[u8]>) {
+            if self.err.is_some() {
+                return;
+            }
+            if is_sidecar_or_vector_key(&key) && self.km.classify_frame_key_id(&value).is_none() {
+                match self.km.seal_value(&value) {
+                    Ok(sealed) => self.out.put(&key, &sealed),
+                    Err(e) => self.err = Some(e),
+                }
+            } else {
+                self.out.put(&key, &value);
+            }
+        }
+        fn delete(&mut self, key: Box<[u8]>) {
+            if self.err.is_none() {
+                self.out.delete(&key);
+            }
+        }
+    }
+    let mut rebuilder = Rebuilder {
+        km: &km,
+        out: rocksdb::WriteBatch::default(),
+        err: None,
+    };
+    batch.iterate(&mut rebuilder);
+    if let Some(e) = rebuilder.err {
+        return Err(e);
+    }
+    Ok(rebuilder.out)
+}
+
+/// Borrowed decode against the `KeyManager` bound to `db`.
+#[inline]
+pub(crate) fn open_db_ref<'a>(db: &DB, storage_key: &[u8], raw: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    let km = key_manager_for_db(db);
+    open_ref(km.as_deref(), storage_key, raw)
+}
+
+/// Owned decode against the `KeyManager` bound to `db`.
+#[inline]
+pub(crate) fn open_db_owned(db: &DB, storage_key: &[u8], raw: Vec<u8>) -> Result<Vec<u8>> {
+    let km = key_manager_for_db(db);
+    open_owned(km.as_deref(), storage_key, raw)
+}
+
 /// Keyspaces whose VALUES are user row data and are therefore sealed at the
 /// storage boundary on an encryption-enabled database:
 ///
@@ -141,6 +311,14 @@ pub(crate) fn is_row_value_key(key: &[u8]) -> bool {
         || key.starts_with(b"wal:entries:")
         || key.starts_with(b"bdata:")
         || key.starts_with(b"delta:")
+        || key.starts_with(b"cas:")
+        || key.starts_with(b"dict:")
+        || key.starts_with(b"col:")
+        || key.starts_with(b"colz:")
+        || key.starts_with(b"colp:")
+        || key.starts_with(b"__vidx:")
+        || key.starts_with(b"vecsnap:")
+        || key.starts_with(b"vecsnapv:")
 }
 
 /// Seal a value the caller has already decided must be sealed, whatever its
@@ -156,7 +334,7 @@ pub(crate) fn is_row_value_key(key: &[u8]) -> bool {
 pub(crate) fn seal<'a>(key_manager: Option<&KeyManager>, value: &'a [u8]) -> Result<Cow<'a, [u8]>> {
     match key_manager {
         None => Ok(Cow::Borrowed(value)),
-        Some(km) => Ok(Cow::Owned(crypto::encrypt(km.key(), value)?)),
+        Some(km) => Ok(Cow::Owned(km.seal_value(value)?)),
     }
 }
 
@@ -171,7 +349,7 @@ pub(crate) fn seal<'a>(key_manager: Option<&KeyManager>, value: &'a [u8]) -> Res
 pub(crate) fn seal_owned(key_manager: Option<&KeyManager>, value: Vec<u8>) -> Result<Vec<u8>> {
     match key_manager {
         None => Ok(value),
-        Some(km) => crypto::encrypt(km.key(), &value),
+        Some(km) => km.seal_value(&value),
     }
 }
 
@@ -191,7 +369,7 @@ pub(crate) fn seal_row_value<'a>(
     if !is_row_value_key(storage_key) {
         return Ok(Cow::Borrowed(value));
     }
-    Ok(Cow::Owned(crypto::encrypt(km.key(), value)?))
+    Ok(Cow::Owned(km.seal_value(value)?))
 }
 
 // ==================== Stored-value decode ====================
@@ -229,7 +407,7 @@ fn open_inner(key_manager: Option<&KeyManager>, storage_key: &[u8], raw: &[u8]) 
     let Some(km) = key_manager else {
         return Ok(None);
     };
-    match crypto::try_decrypt(km.key(), raw) {
+    match km.try_open_value(raw) {
         crypto::DecryptAttempt::Authenticated(plaintext) => Ok(Some(plaintext)),
         crypto::DecryptAttempt::Unauthenticated => {
             // Counted and logged ONLY for the keyspaces THIS rule seals. The
@@ -360,6 +538,46 @@ pub(crate) fn open_opt(
 /// path — the whole point is that this one value must be ciphertext under this
 /// exact key.
 const KEY_CHECK_KEY: &[u8] = b"meta:tde:keycheck";
+
+/// Unsealed envelope keyring manifest (`EnvelopeManifest`, where every DEK inside is
+/// AEAD-wrapped under the operator's KEK).
+pub(crate) const ENVELOPE_MANIFEST_KEY: &[u8] = b"meta:tde:envelope";
+
+/// Load and unlock `meta:tde:envelope` into `km` if present on disk.
+pub(crate) fn load_envelope_if_present(db: &DB, km: &KeyManager) -> Result<()> {
+    let Some(raw) = db
+        .get(ENVELOPE_MANIFEST_KEY)
+        .map_err(|e| Error::storage(format!("Failed to read encryption envelope manifest: {e}")))?
+    else {
+        return Ok(());
+    };
+    let manifest: crypto::EnvelopeManifest = bincode::deserialize(&raw)
+        .map_err(|e| Error::encryption(format!("Corrupt encryption envelope manifest: {e}")))?;
+    km.load_envelope_manifest(manifest).map_err(|_| {
+        Error::encryption(format!(
+            "the configured encryption key does not match this database (key source: {:?}). Refusing to \
+             open: continuing would read every stored value as if it were unencrypted and write new values \
+             under a key the existing ones were not sealed with.",
+            km.source()
+        ))
+    })
+}
+
+/// Persist `manifest` at `meta:tde:envelope` alongside a refreshed `meta:tde:keycheck` in one atomic batch.
+pub(crate) fn persist_envelope_manifest(
+    db: &DB,
+    gate: &WriteGate,
+    km: &KeyManager,
+    manifest: &crypto::EnvelopeManifest,
+) -> Result<()> {
+    let encoded = bincode::serialize(manifest)
+        .map_err(|e| Error::storage(format!("Failed to serialize encryption envelope manifest: {e}")))?;
+    let sealed_check = km.seal_value(KEY_CHECK_PLAINTEXT)?;
+    let mut batch = rocksdb::WriteBatch::default();
+    batch.put(ENVELOPE_MANIFEST_KEY, &encoded);
+    batch.put(KEY_CHECK_KEY, &sealed_check);
+    gate.write(db, batch, None)
+}
 
 /// The sealed constant. Its content is not secret; what matters is that it is
 /// FIXED, so decrypting it under the configured key proves that key sealed this
@@ -493,10 +711,7 @@ fn probe_key_against_existing_data(db: &DB, km: &KeyManager) -> Result<KeyEviden
             if !key.starts_with(prefix) {
                 break;
             }
-            if matches!(
-                crypto::try_decrypt(km.key(), &value),
-                crypto::DecryptAttempt::Authenticated(_)
-            ) {
+            if matches!(km.try_open_value(&value), crypto::DecryptAttempt::Authenticated(_)) {
                 return Ok(KeyEvidence::KeyProven);
             }
             if !value_is_recognisable_plaintext(&key, &value) {
@@ -565,14 +780,17 @@ pub(super) fn verify_physical_snapshot_key(db: &DB, key_manager: Option<&KeyMana
 /// the exact fixed constant back. A mismatch is one loud refusal naming the key
 /// SOURCE (never key material).
 fn verify_sentinel(km: &KeyManager, sealed: &[u8]) -> Result<()> {
-    let plaintext = crypto::decrypt(km.key(), sealed).map_err(|_| {
-        Error::encryption(format!(
-            "the configured encryption key does not match this database (key source: {:?}). Refusing to \
-             open: continuing would read every stored value as if it were unencrypted and write new values \
-             under a key the existing ones were not sealed with.",
-            km.source()
-        ))
-    })?;
+    let plaintext = match km.try_open_value(sealed) {
+        crypto::DecryptAttempt::Authenticated(pt) => pt,
+        crypto::DecryptAttempt::Unauthenticated => {
+            return Err(Error::encryption(format!(
+                "the configured encryption key does not match this database (key source: {:?}). Refusing to \
+                 open: continuing would read every stored value as if it were unencrypted and write new values \
+                 under a key the existing ones were not sealed with.",
+                km.source()
+            )));
+        }
+    };
     if plaintext == KEY_CHECK_PLAINTEXT {
         Ok(())
     } else {
@@ -622,6 +840,9 @@ fn require_probe_evidence(db: &DB, km: &KeyManager) -> Result<()> {
 /// Nothing is ever written: the sentinel is installed later, on the writable
 /// handle, by [`verify_or_install_key_check`].
 pub(super) fn verify_key_check_without_install(db: &DB, key_manager: Option<&KeyManager>) -> Result<()> {
+    if let Some(km) = key_manager {
+        load_envelope_if_present(db, km)?;
+    }
     let stored = db
         .get(KEY_CHECK_KEY)
         .map_err(|e| Error::storage(format!("Failed to read the encryption key-check sentinel: {}", e)))?;
@@ -656,6 +877,9 @@ pub(crate) fn verify_or_install_key_check(db: &DB, key_manager: Option<&KeyManag
 /// The key check itself; `installer` is the gate a missing sentinel would be
 /// installed through, or `None` for a handle that must never install one.
 fn check_or_install_key_check(db: &DB, key_manager: Option<&KeyManager>, installer: Option<&WriteGate>) -> Result<()> {
+    if let Some(km) = key_manager {
+        load_envelope_if_present(db, km)?;
+    }
     let stored = db
         .get(KEY_CHECK_KEY)
         .map_err(|e| Error::storage(format!("Failed to read the encryption key-check sentinel: {}", e)))?;

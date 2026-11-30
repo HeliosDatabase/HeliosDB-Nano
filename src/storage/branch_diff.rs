@@ -153,23 +153,64 @@ pub fn row_json(schema: &Schema, row: &Tuple) -> String {
     serde_json::Value::Object(map).to_string()
 }
 
+fn split_branch_as_of<'a>(engine: &StorageEngine, spec: &'a str) -> Result<(&'a str, Option<u64>)> {
+    let trimmed = spec.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let Some(idx) = upper.find(" AS OF ") else {
+        return Ok((trimmed, None));
+    };
+    let branch = trimmed.get(..idx).map(str::trim).unwrap_or(trimmed);
+    let anchor = trimmed.get(idx + 7..).map(str::trim).unwrap_or("");
+    let upper_anchor = anchor.to_ascii_uppercase();
+    let clause = if let Some(rest) = upper_anchor.strip_prefix("SCN ") {
+        let scn = rest
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| Error::query_execution(format!("invalid AS OF SCN '{anchor}': {e}")))?;
+        crate::sql::logical_plan::AsOfClause::Scn(scn)
+    } else if let Some(rest) = upper_anchor
+        .strip_prefix("TRANSACTION ")
+        .or_else(|| upper_anchor.strip_prefix("COMMIT "))
+    {
+        let txn = rest
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| Error::query_execution(format!("invalid AS OF TRANSACTION '{anchor}': {e}")))?;
+        crate::sql::logical_plan::AsOfClause::Transaction(txn)
+    } else if upper_anchor == "NOW" {
+        return Ok((branch, None));
+    } else {
+        let ts_raw = if anchor.len() >= 10 && anchor.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("TIMESTAMP ")) {
+            anchor.get(10..).unwrap_or(anchor).trim()
+        } else {
+            anchor
+        };
+        let unquoted = ts_raw.trim_matches('\'').trim_matches('"');
+        crate::sql::logical_plan::AsOfClause::Timestamp(unquoted.to_string())
+    };
+    let ts = engine.snapshot_manager().resolve_as_of(&clause)?;
+    Ok((branch, Some(ts)))
+}
+
 impl StorageEngine {
-    /// What `source` changed, against `target` (main only in this release), for
-    /// every table or for `only_table`. Read-only.
+    /// What `source` changed, against `target` (accepting optional `<branch> AS OF ...` on either side),
+    /// for every table or for `only_table`. Read-only.
     pub fn compare_branches(&self, source: &str, target: &str, only_table: Option<&str>) -> Result<BranchComparison> {
+        let (source_name, source_as_of) = split_branch_as_of(self, source)?;
+        let (target_name, target_as_of) = split_branch_as_of(self, target)?;
         let manager = self
             .branch_manager()
             .ok_or_else(|| Error::storage("Branch manager not available"))?;
-        let source_meta = manager.get_branch_by_name(source)?;
-        let target_meta = manager.get_branch_by_name(target)?;
+        let source_meta = manager.get_branch_by_name(source_name)?;
+        let target_meta = manager.get_branch_by_name(target_name)?;
         if source_meta.parent_id.is_none() {
             return Err(Error::query_execution(format!(
-                "branch diff {source} against {target}: main has no fork point to compare from; name a branch as the source"
+                "branch diff {source_name} against {target_name}: main has no fork point to compare from; name a branch as the source"
             )));
         }
         if target_meta.parent_id.is_some() {
             return Err(Error::query_execution(format!(
-                "a branch diff or a merge strategy with target \"{target}\" {}: compare against main",
+                "a branch diff or a merge strategy with target \"{target_name}\" {}: compare against main",
                 crate::error::BRANCH_STATEMENT_UNSUPPORTED_MARKER
             )));
         }
@@ -185,11 +226,49 @@ impl StorageEngine {
             if only_table.is_some_and(|only| only != table) {
                 continue;
             }
-            let changed = self.branch_changed_row_ids(source_id, &table)?;
+            let schema = catalog.main_table_schema(&table)?;
+            let source_snap_map: Option<HashMap<u64, Tuple>> = match source_as_of {
+                Some(ts) => {
+                    let mut chain = Vec::new();
+                    let mut cur = Some(source_id);
+                    while let Some(bid) = cur {
+                        let m = manager.get_branch_by_id(bid)?;
+                        if m.parent_id.is_none() {
+                            break;
+                        }
+                        chain.push(bid);
+                        cur = m.parent_id;
+                    }
+                    chain.reverse();
+                    let rows = if chain.is_empty() {
+                        self.scan_table_at_snapshot(&table, ts)?
+                    } else {
+                        let view = super::branch_view::BranchView::for_chain(self, source_name, chain)?;
+                        view.scan_at_snapshot(&table, &schema, ts)?
+                    };
+                    Some(rows.into_iter().filter_map(|r| r.row_id.map(|id| (id, r))).collect())
+                }
+                None => None,
+            };
+            let target_snap_map: Option<HashMap<u64, Tuple>> = match target_as_of {
+                Some(ts) => Some(
+                    self.scan_table_at_snapshot(&table, ts)?
+                        .into_iter()
+                        .filter_map(|r| r.row_id.map(|id| (id, r)))
+                        .collect(),
+                ),
+                None => None,
+            };
+            let mut changed = self.branch_changed_row_ids(source_id, &table)?;
+            if let Some(smap) = &source_snap_map {
+                changed.extend(smap.keys().copied());
+            }
+            if let Some(tmap) = &target_snap_map {
+                changed.extend(tmap.keys().copied());
+            }
             if changed.is_empty() {
                 continue;
             }
-            let schema = catalog.main_table_schema(&table)?;
             let tombstones = self.branch_tombstone_row_ids(source_id, &table)?;
             let base: Option<HashMap<u64, Tuple>> = if three_way {
                 Some(
@@ -201,11 +280,18 @@ impl StorageEngine {
             } else {
                 None
             };
+            if let Some(bmap) = &base {
+                if source_snap_map.is_some() || target_snap_map.is_some() {
+                    changed.extend(bmap.keys().copied());
+                }
+            }
             let mut ids: Vec<u64> = changed.into_iter().collect();
             ids.sort_unstable();
             let mut rows = Vec::new();
             for row_id in ids {
-                let source_row = if tombstones.contains(&row_id) {
+                let source_row = if let Some(smap) = &source_snap_map {
+                    smap.get(&row_id).cloned()
+                } else if tombstones.contains(&row_id) {
                     None
                 } else {
                     let key = branch_view::branch_row_key(source_id, &table, row_id);
@@ -217,9 +303,13 @@ impl StorageEngine {
                         None => None,
                     }
                 };
-                let target_row = match self.get(&Self::build_data_key(&table, row_id))? {
-                    Some(stored) => Some(self.decode_stored_row(&table, &schema, row_id, &stored)?),
-                    None => None,
+                let target_row = if let Some(tmap) = &target_snap_map {
+                    tmap.get(&row_id).cloned()
+                } else {
+                    match self.get(&Self::build_data_key(&table, row_id))? {
+                        Some(stored) => Some(self.decode_stored_row(&table, &schema, row_id, &stored)?),
+                        None => None,
+                    }
                 };
                 let change = match &base {
                     Some(base) => {

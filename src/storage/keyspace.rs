@@ -300,6 +300,12 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:table:", KeyClass::MetaTable),
     // storage/catalog.rs `table_incarnation_key` (sprinter 6bc4a4040eb7, B3 fix pass)
     (b"meta:table_incarnation:", KeyClass::MetaTableIncarnation),
+    // storage/rename_lineage.rs `TABLE_LINEAGE_PREFIX`
+    (b"meta:table_lineage:", KeyClass::MetaTable),
+    // storage/version_gc.rs `TABLE_RETENTION_PREFIX`
+    (b"meta:history_retention:", KeyClass::MetaTable),
+    // storage/backup.rs `BACKUP_RECORD_PREFIX`
+    (b"meta:backup:", KeyClass::MetaDatabase),
     // storage/catalog.rs `attmissing_key` (spec R5.2)
     (b"meta:attmissing:", KeyClass::MetaAttMissing),
     // storage/catalog.rs `table_shape_key` (sprinter 6bc4a4040eb7, B4 fix pass)
@@ -469,8 +475,9 @@ pub const FIXED_KEYS: &[(&[u8], KeyClass)] = &[
     (b"meta:catalog_history_since", KeyClass::CatalogHistory),
     // storage/mv_delta.rs: `LEGACY_DELTA_ID_KEY` (compatibility input)
     (b"meta:delta:last_id", KeyClass::MetaDelta),
-    // storage/tde.rs:366 `KEY_CHECK_KEY`
+    // storage/tde.rs:366 `KEY_CHECK_KEY` & `ENVELOPE_MANIFEST_KEY`
     (b"meta:tde:keycheck", KeyClass::MetaTdeKeyCheck),
+    (b"meta:tde:envelope", KeyClass::MetaTdeKeyCheck),
     // storage/branch.rs:24 `BRANCH_REGISTRY_KEY`
     (b"branch:registry", KeyClass::Branch),
     // storage/branch.rs `LEGACY_PENDING_GC_KEY`: written through 4.41, deleted at open
@@ -491,8 +498,9 @@ pub const FIXED_KEYS: &[(&[u8], KeyClass)] = &[
     (b"repl:epoch", KeyClass::ReplEpoch),
     // replication/physical.rs `LEGACY_CURSOR_KEY`
     (b"__nano_physical_replica_cursor_v1", KeyClass::PhysicalCursor),
-    // storage/version_gc.rs:67 `LOW_WATERMARK_KEY`
+    // storage/version_gc.rs:67 `LOW_WATERMARK_KEY` & `BUDGET_BYTES_KEY`
     (b"vgc:low_watermark", KeyClass::VgcWatermark),
+    (b"vgc:budget_bytes", KeyClass::VgcWatermark),
     // storage/time_travel.rs:52 `ELIDE_SENTINEL_KEY`
     (b"w3_2_elide_used", KeyClass::ElideSentinel),
 ];
@@ -674,6 +682,7 @@ mod tests {
         (b"meta:delta:last_id", KeyClass::MetaDelta, None),
         (b"meta:delta:floor:07", KeyClass::MetaDelta, None),
         (b"meta:tde:keycheck", KeyClass::MetaTdeKeyCheck, None),
+        (b"meta:tde:envelope", KeyClass::MetaTdeKeyCheck, None),
         (b"table_constraints:users", KeyClass::TableConstraints, None),
         (b"constraint:users:users_pkey", KeyClass::TableConstraints, None),
         (b"trigger:users:audit", KeyClass::Trigger, None),
@@ -744,6 +753,10 @@ mod tests {
         (b"repl:epoch", KeyClass::ReplEpoch, None),
         (b"__nano_physical_replica_cursor_v1", KeyClass::PhysicalCursor, None),
         (b"vgc:low_watermark", KeyClass::VgcWatermark, None),
+        (b"vgc:budget_bytes", KeyClass::VgcWatermark, None),
+        (b"meta:table_lineage:1", KeyClass::MetaTable, None),
+        (b"meta:history_retention:users", KeyClass::MetaTable, None),
+        (b"meta:backup:000001", KeyClass::MetaDatabase, None),
         (b"vgc:anchor:00000000001700000000", KeyClass::VgcAnchor, None),
         (b"w3_2_elide_used", KeyClass::ElideSentinel, None),
         (b"change_log:00000000000000000001", KeyClass::ChangeLog, None),

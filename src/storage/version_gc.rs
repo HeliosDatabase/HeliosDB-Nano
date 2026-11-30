@@ -68,8 +68,12 @@ use super::write_gate::WriteGate;
 
 /// Persisted low watermark: highest GC horizon ever applied (u64 BE).
 pub const LOW_WATERMARK_KEY: &[u8] = b"vgc:low_watermark";
+/// Persisted reserved history budget in bytes (`u64` BE; `u64::MAX` = unbounded).
+pub const BUDGET_BYTES_KEY: &[u8] = b"vgc:budget_bytes";
 /// Persisted wallclock→logical-ts anchors: `vgc:anchor:{unix_secs:020}`.
 pub const ANCHOR_PREFIX: &[u8] = b"vgc:anchor:";
+/// Per-table history retention override (`meta:history_retention:{table}` -> `u64` BE secs).
+pub const TABLE_RETENTION_PREFIX: &[u8] = b"meta:history_retention:";
 
 /// Apply collected deletes in batches of this many keys.
 const DELETE_BATCH_KEYS: usize = 1024;
@@ -82,12 +86,70 @@ const MAX_MEMORY_ANCHORS: usize = 4096;
 /// Version-GC runtime configuration (resolved from `StorageConfig`).
 #[derive(Debug, Clone)]
 pub struct VersionGcConfig {
-    /// Retention window in seconds. `None` = infinite = GC disabled.
+    /// Retention window in seconds. `None` = infinite = time-based GC disabled.
     pub retention_secs: Option<u64>,
     /// Background cycle interval in seconds. `0` = no background worker.
     pub interval_secs: u64,
     /// Max versions reclaimed per cycle (latency bound).
     pub max_versions_per_cycle: usize,
+    /// Reserved disk budget in bytes (`None` = unbounded).
+    pub reserved_budget_bytes: Option<u64>,
+    /// Optional percentage of total volume capacity (`0.0..=100.0`).
+    pub reserved_volume_percent: Option<f64>,
+    /// Early warning fill ratio (`0.0..=1.0`, default `0.80`).
+    pub warn_fill_ratio: f64,
+    /// Data directory path (for volume capacity lookup; `None` for in-memory).
+    pub data_dir: Option<std::path::PathBuf>,
+    /// Whether this open is on an existing store (so upgrades keep unbounded if no budget was persisted or overridden).
+    pub existing_store: bool,
+    /// Whether this handle is read-only.
+    pub read_only: bool,
+}
+
+impl Default for VersionGcConfig {
+    fn default() -> Self {
+        Self {
+            retention_secs: None,
+            interval_secs: 0,
+            max_versions_per_cycle: 50_000,
+            reserved_budget_bytes: None,
+            reserved_volume_percent: None,
+            warn_fill_ratio: 0.80,
+            data_dir: None,
+            existing_store: false,
+            read_only: false,
+        }
+    }
+}
+
+/// Statistics returned by on-demand or automatic history segment compaction.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryCompactionStats {
+    pub tables_compacted: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+/// Statistics returned by reserved-budget enforcement.
+#[derive(Debug, Clone, Default)]
+pub struct BudgetPurgeStats {
+    pub budget_bytes: Option<u64>,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub versions_purged: u64,
+    pub warned_fill: bool,
+    pub new_horizon: Option<u64>,
+}
+
+/// Per-table history diagnostics for `hdb_table_stats`.
+#[derive(Debug, Clone, Default)]
+pub struct TableHistoryStats {
+    pub version_keys: u64,
+    pub version_index_keys: u64,
+    pub approx_bytes: u64,
+    pub oldest_version_ts: Option<u64>,
+    pub effective_horizon_ts: u64,
+    pub retention_secs: Option<u64>,
 }
 
 /// Result of one bounded GC cycle.
@@ -131,6 +193,10 @@ pub struct VersionGc {
     gc_lock: Mutex<()>,
     /// In-memory (unix_secs, logical_ts) anchors recorded this process.
     memory_anchors: Mutex<Vec<(i64, u64)>>,
+    /// Effective reserved budget in bytes (`None` = unbounded).
+    effective_budget: RwLock<Option<u64>>,
+    /// Recent warning/purge diagnostic lines for tests and admin views.
+    recent_events: Mutex<Vec<String>>,
 }
 
 impl VersionGc {
@@ -156,6 +222,38 @@ impl VersionGc {
             }
         }
 
+        // Resolve reserved history budget:
+        // - If `vgc:budget_bytes` already exists on disk, load it unless config explicitly
+        //   sets a non-default override.
+        // - On a brand-new directory, persist the configured default (`512 MiB` unless changed).
+        // - On an upgraded existing directory without `vgc:budget_bytes`, preserve unbounded
+        //   (`u64::MAX`) unless the operator explicitly set a non-default budget.
+        let persisted_budget = db
+            .get(BUDGET_BYTES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.get(0..8).and_then(|b| <[u8; 8]>::try_from(b).ok()))
+            .map(u64::from_be_bytes);
+        let default_budget = Some(512 * 1024 * 1024u64);
+        let volume_cap = config
+            .reserved_volume_percent
+            .and_then(|pct| volume_percent_bytes(config.data_dir.as_deref(), pct));
+        let explicit_override =
+            config.reserved_budget_bytes != default_budget || config.reserved_volume_percent.is_some();
+
+        let base_budget = match (persisted_budget, explicit_override, config.existing_store) {
+            (_, true, _) => combine_budgets(config.reserved_budget_bytes, volume_cap),
+            (Some(u64::MAX), false, _) => None,
+            (Some(bytes), false, _) => combine_budgets(Some(bytes), volume_cap),
+            (None, false, true) => None,
+            (None, false, false) => combine_budgets(config.reserved_budget_bytes, volume_cap),
+        };
+
+        if !config.read_only && (persisted_budget.is_none() || explicit_override) {
+            let encoded = base_budget.unwrap_or(u64::MAX).to_be_bytes();
+            let _ = gate.put(&db, BUDGET_BYTES_KEY, encoded, None);
+        }
+
         Self {
             db,
             gate,
@@ -166,6 +264,8 @@ impl VersionGc {
             cursor: Mutex::new(None),
             gc_lock: Mutex::new(()),
             memory_anchors: Mutex::new(Vec::new()),
+            effective_budget: RwLock::new(base_budget),
+            recent_events: Mutex::new(Vec::new()),
         }
     }
 
@@ -194,11 +294,19 @@ impl VersionGc {
     }
 
     /// One bounded GC cycle. Returns what it did; safe to call anytime
-    /// (no-op when retention is infinite or not yet resolvable).
+    /// (no-op when retention and budget are infinite or not yet resolvable).
     pub fn run_cycle(&self) -> Result<VersionGcCycleStats> {
         let _guard = self.gc_lock.lock();
         self.record_time_anchor();
-        self.run_cycle_locked()
+        let mut stats = self.run_cycle_locked()?;
+        let per_table_deleted = self.enforce_per_table_retentions_locked()?;
+        stats.versions_deleted = stats.versions_deleted.saturating_add(per_table_deleted);
+        let purge = self.enforce_reserved_budget_locked()?;
+        stats.versions_deleted = stats.versions_deleted.saturating_add(purge.versions_purged);
+        if stats.horizon.is_none() {
+            stats.horizon = purge.new_horizon;
+        }
+        Ok(stats)
     }
 
     /// `VACUUM VERSIONS`: restart from the beginning of the version
@@ -217,7 +325,391 @@ impl VersionGc {
                 break;
             }
         }
+        total = total.saturating_add(self.enforce_per_table_retentions_locked()?);
+        let purge = self.enforce_reserved_budget_locked()?;
+        total = total.saturating_add(purge.versions_purged);
         Ok(total)
+    }
+
+    /// Current persisted `AS OF` low-watermark horizon (`0` = all history readable).
+    pub fn history_horizon(&self) -> u64 {
+        self.snapshot_manager.gc_low_watermark()
+    }
+
+    /// Effective reserved disk budget in bytes (`None` = unbounded).
+    pub fn reserved_budget_bytes(&self) -> Option<u64> {
+        *self.effective_budget.read()
+    }
+
+    /// Update and persist the reserved history budget (`None` = unbounded).
+    pub fn set_reserved_budget_bytes(&self, bytes: Option<u64>) -> Result<()> {
+        let encoded = bytes.unwrap_or(u64::MAX).to_be_bytes();
+        self.gate
+            .put(&self.db, BUDGET_BYTES_KEY, encoded, None)
+            .map_err(|e| Error::storage(format!("version-gc: failed to persist budget: {e}")))?;
+        *self.effective_budget.write() = bytes;
+        Ok(())
+    }
+
+    /// Return a snapshot of recent warning/purge log events recorded by this collector.
+    pub fn recent_events(&self) -> Vec<String> {
+        self.recent_events.lock().clone()
+    }
+
+    fn record_event(&self, line: String) {
+        let mut events = self.recent_events.lock();
+        events.push(line);
+        if events.len() > 256 {
+            let excess = events.len() - 256;
+            events.drain(0..excess);
+        }
+    }
+
+    /// Persist or clear a per-table `history_retention` override in seconds.
+    pub fn set_table_history_retention(&self, table: &str, retention_secs: Option<u64>) -> Result<()> {
+        let mut key = Vec::with_capacity(TABLE_RETENTION_PREFIX.len() + table.len());
+        key.extend_from_slice(TABLE_RETENTION_PREFIX);
+        key.extend_from_slice(table.as_bytes());
+        match retention_secs {
+            Some(secs) => self
+                .gate
+                .put(&self.db, &key, secs.to_be_bytes(), None)
+                .map_err(|e| Error::storage(format!("version-gc: failed to persist table retention: {e}")))?,
+            None => self
+                .gate
+                .delete(&self.db, &key, None)
+                .map_err(|e| Error::storage(format!("version-gc: failed to clear table retention: {e}")))?,
+        }
+        Ok(())
+    }
+
+    /// Read a table's `history_retention` override in seconds, if set.
+    pub fn get_table_history_retention(&self, table: &str) -> Result<Option<u64>> {
+        let mut key = Vec::with_capacity(TABLE_RETENTION_PREFIX.len() + table.len());
+        key.extend_from_slice(TABLE_RETENTION_PREFIX);
+        key.extend_from_slice(table.as_bytes());
+        let Some(raw) = self
+            .db
+            .get(&key)
+            .map_err(|e| Error::storage(format!("version-gc: table retention read failed: {e}")))?
+        else {
+            return Ok(None);
+        };
+        Ok(raw
+            .get(0..8)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_be_bytes))
+    }
+
+    /// Compact RocksDB SST files covering `v:` and `v_idx:` (for one table or all history).
+    pub fn compact_history(&self, table: Option<&str>) -> Result<HistoryCompactionStats> {
+        let before = match table {
+            Some(t) => self.table_history_stats(t)?.approx_bytes,
+            None => version_storage_stats(&self.db)?.approx_bytes,
+        };
+        let tables_compacted = match table {
+            Some(t) => {
+                let v_start = format!("v:{t}:").into_bytes();
+                let v_end = format!("v:{t};").into_bytes();
+                let idx_start = format!("v_idx:{t}:").into_bytes();
+                let idx_end = format!("v_idx:{t};").into_bytes();
+                self.db.compact_range(Some(v_start.as_slice()), Some(v_end.as_slice()));
+                self.db
+                    .compact_range(Some(idx_start.as_slice()), Some(idx_end.as_slice()));
+                1
+            }
+            None => {
+                self.db.compact_range(Some(b"v:".as_slice()), Some(b"v;".as_slice()));
+                self.db
+                    .compact_range(Some(b"v_idx:".as_slice()), Some(b"v_idx;".as_slice()));
+                list_version_tables(&self.db)?.len().max(1)
+            }
+        };
+        let after = match table {
+            Some(t) => self.table_history_stats(t)?.approx_bytes,
+            None => version_storage_stats(&self.db)?.approx_bytes,
+        };
+        info!(
+            table = table.unwrap_or("*"),
+            tables_compacted,
+            bytes_before = before,
+            bytes_after = after,
+            "version-gc: compacted history segments"
+        );
+        Ok(HistoryCompactionStats {
+            tables_compacted,
+            bytes_before: before,
+            bytes_after: after,
+        })
+    }
+
+    /// Enforce the reserved history disk budget: emit early fill warning when crossing
+    /// `warn_fill_ratio`, auto-compact segments when fill crosses 70%, and purge oldest
+    /// snapshots round-robin across tables when `approx_bytes > budget`.
+    pub fn enforce_reserved_budget(&self) -> Result<BudgetPurgeStats> {
+        let _guard = self.gc_lock.lock();
+        self.record_time_anchor();
+        self.enforce_reserved_budget_locked()
+    }
+
+    fn enforce_reserved_budget_locked(&self) -> Result<BudgetPurgeStats> {
+        let budget_opt = *self.effective_budget.read();
+        let initial = version_storage_stats(&self.db)?;
+        let mut out = BudgetPurgeStats {
+            budget_bytes: budget_opt,
+            bytes_before: initial.approx_bytes,
+            bytes_after: initial.approx_bytes,
+            ..Default::default()
+        };
+        let Some(budget) = budget_opt else {
+            return Ok(out);
+        };
+        if budget == 0 {
+            // Budget 0: purge every unpinned historical version immediately.
+        } else {
+            let fill_ratio = initial.approx_bytes as f64 / budget as f64;
+            let warn_ratio = self.config.warn_fill_ratio.clamp(0.05, 1.0);
+            if fill_ratio >= warn_ratio {
+                out.warned_fill = true;
+                let msg = format!(
+                    "history storage fill {:.1}% ({} / {} bytes) crossed warning threshold {:.1}%",
+                    fill_ratio * 100.0,
+                    initial.approx_bytes,
+                    budget,
+                    warn_ratio * 100.0
+                );
+                warn!("version-gc: {}", msg);
+                self.record_event(msg);
+            }
+            if fill_ratio >= 0.70 || initial.version_keys >= 4096 {
+                let _ = self.compact_history(None);
+            }
+            if initial.approx_bytes <= budget {
+                return Ok(out);
+            }
+        }
+
+        // Over budget: round-robin purge of oldest snapshots across tables in the
+        // reserved space, advancing `vgc:low_watermark` before deleting so `AS OF`
+        // below the purged horizon always fails cleanly naming the horizon.
+        let _allowed = super::table_locks::allow_unlocked_row_writes("version GC budget purge");
+        let max_pin = self.conflict_registry.min_pinned_snapshot().unwrap_or(u64::MAX);
+        let tables = list_version_tables(&self.db)?;
+        if tables.is_empty() {
+            return Ok(out);
+        }
+
+        // Gather per-table purgeable `(oldest_ts, row_prefix, all_versions)` queues, sorted oldest first.
+        let mut per_table_queues: Vec<(String, std::collections::VecDeque<(u64, Vec<u8>, u64)>)> = Vec::new();
+        for tbl in &tables {
+            let queue = collect_table_purgeable_versions(&self.db, tbl, max_pin)?;
+            if !queue.is_empty() {
+                per_table_queues.push((tbl.clone(), queue));
+            }
+        }
+
+        let mut current_bytes = initial.approx_bytes;
+        let mut max_purged_horizon = self.snapshot_manager.gc_low_watermark();
+        let mut batch = WriteBatch::default();
+        let mut batch_ops = 0usize;
+        let mut purged = 0u64;
+
+        while current_bytes > budget && !per_table_queues.is_empty() {
+            let mut progressed = false;
+            for (_, queue) in &mut per_table_queues {
+                if current_bytes <= budget {
+                    break;
+                }
+                let Some((purge_ts, row_prefix, keep_horizon)) = queue.pop_front() else {
+                    continue;
+                };
+                progressed = true;
+                // Advance horizon monotonically to `keep_horizon` BEFORE deleting `purge_ts < keep_horizon`
+                // (or `purge_ts <= keep_horizon` for deleted rows) so no `AS OF` can observe a pruned chain.
+                let candidate_horizon = self.clamp_horizon(keep_horizon)?;
+                if purge_ts > candidate_horizon {
+                    continue;
+                }
+                if candidate_horizon > max_purged_horizon {
+                    max_purged_horizon = candidate_horizon;
+                    self.gate
+                        .put(&self.db, LOW_WATERMARK_KEY, max_purged_horizon.to_be_bytes(), None)
+                        .map_err(|e| Error::storage(format!("version-gc: failed to persist watermark: {e}")))?;
+                    self.snapshot_manager.set_gc_low_watermark(max_purged_horizon);
+                }
+
+                let mut vkey = Vec::with_capacity(row_prefix.len() + 20);
+                vkey.extend_from_slice(&row_prefix);
+                vkey.extend_from_slice(purge_ts.to_string().as_bytes());
+                let mut ikey = Vec::with_capacity(row_prefix.len() + 26);
+                ikey.extend_from_slice(b"v_idx:");
+                if let Some(tail) = row_prefix.get(2..) {
+                    ikey.extend_from_slice(tail);
+                }
+                ikey.extend_from_slice(format!("{:020}", u64::MAX - purge_ts).as_bytes());
+
+                let reclaimed = self
+                    .db
+                    .get(&vkey)
+                    .ok()
+                    .flatten()
+                    .map(|v| (vkey.len() + v.len() + ikey.len() + 8) as u64)
+                    .unwrap_or((vkey.len() + ikey.len() + 8) as u64);
+                batch.delete(&vkey);
+                batch.delete(&ikey);
+                batch_ops += 2;
+                purged += 1;
+                current_bytes = current_bytes.saturating_sub(reclaimed);
+
+                if batch_ops >= DELETE_BATCH_KEYS {
+                    let owned = std::mem::take(&mut batch);
+                    self.gate
+                        .write(&self.db, owned, None)
+                        .map_err(|e| Error::storage(format!("version-gc budget delete batch: {e}")))?;
+                    batch_ops = 0;
+                }
+            }
+            per_table_queues.retain(|(_, q)| !q.is_empty());
+            if !progressed {
+                break;
+            }
+        }
+
+        if batch_ops > 0 {
+            self.gate
+                .write(&self.db, batch, None)
+                .map_err(|e| Error::storage(format!("version-gc budget delete batch: {e}")))?;
+        }
+
+        if purged > 0 {
+            let _ = self.snapshot_manager.gc_old_snapshots();
+            let _ = self.compact_history(None);
+            let after = version_storage_stats(&self.db)?.approx_bytes;
+            out.bytes_after = after;
+            out.versions_purged = purged;
+            out.new_horizon = Some(max_purged_horizon);
+            let msg = format!(
+                "history budget exceeded ({} > {} bytes); purged {} version(s), new history_horizon = {}",
+                initial.approx_bytes, budget, purged, max_purged_horizon
+            );
+            warn!("version-gc: {}", msg);
+            self.record_event(msg);
+        }
+
+        Ok(out)
+    }
+
+    fn enforce_per_table_retentions_locked(&self) -> Result<u64> {
+        let mut deleted_total = 0u64;
+        let iter = self.db.iterator_opt(
+            rocksdb::IteratorMode::From(TABLE_RETENTION_PREFIX, rocksdb::Direction::Forward),
+            super::time_travel::bounded_read_options(TABLE_RETENTION_PREFIX),
+        );
+        let mut overrides: Vec<(String, u64)> = Vec::new();
+        for item in iter {
+            let (key, val) = item.map_err(|e| Error::storage(format!("version-gc table retention scan: {e}")))?;
+            if !key.starts_with(TABLE_RETENTION_PREFIX) {
+                break;
+            }
+            let Some(tbl) = key
+                .get(TABLE_RETENTION_PREFIX.len()..)
+                .and_then(|b| std::str::from_utf8(b).ok())
+            else {
+                continue;
+            };
+            let Some(secs) = val
+                .get(0..8)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(u64::from_be_bytes)
+            else {
+                continue;
+            };
+            overrides.push((tbl.to_string(), secs));
+        }
+
+        let _allowed = super::table_locks::allow_unlocked_row_writes("version GC per-table retention");
+        for (table, secs) in overrides {
+            let cutoff_secs = chrono::Utc::now().timestamp() - secs as i64;
+            let Some(ret_ts) = self.retention_horizon(cutoff_secs)? else {
+                continue;
+            };
+            let horizon = self.clamp_horizon(ret_ts)?;
+            let queue = collect_table_purgeable_versions(&self.db, &table, horizon)?;
+            if queue.is_empty() {
+                continue;
+            }
+            let mut batch = WriteBatch::default();
+            for (purge_ts, row_prefix, keep_ts) in queue {
+                if keep_ts > horizon || purge_ts > horizon {
+                    continue;
+                }
+                let mut vkey = Vec::with_capacity(row_prefix.len() + 20);
+                vkey.extend_from_slice(&row_prefix);
+                vkey.extend_from_slice(purge_ts.to_string().as_bytes());
+                let mut ikey = Vec::with_capacity(row_prefix.len() + 26);
+                ikey.extend_from_slice(b"v_idx:");
+                if let Some(tail) = row_prefix.get(2..) {
+                    ikey.extend_from_slice(tail);
+                }
+                ikey.extend_from_slice(format!("{:020}", u64::MAX - purge_ts).as_bytes());
+                batch.delete(&vkey);
+                batch.delete(&ikey);
+                deleted_total += 1;
+            }
+            if deleted_total > 0 {
+                self.gate
+                    .write(&self.db, batch, None)
+                    .map_err(|e| Error::storage(format!("version-gc per-table delete: {e}")))?;
+            }
+        }
+        Ok(deleted_total)
+    }
+
+    /// Compute history statistics for a single table (`hdb_table_stats`).
+    pub fn table_history_stats(&self, table: &str) -> Result<TableHistoryStats> {
+        let mut stats = TableHistoryStats {
+            effective_horizon_ts: self.history_horizon(),
+            retention_secs: self.get_table_history_retention(table)?,
+            ..Default::default()
+        };
+        let v_prefix = format!("v:{table}:").into_bytes();
+        let iter = self.db.iterator_opt(
+            rocksdb::IteratorMode::From(&v_prefix, rocksdb::Direction::Forward),
+            super::time_travel::bounded_read_options(&v_prefix),
+        );
+        for item in iter {
+            let (key, val) = item.map_err(|e| Error::storage(format!("table history stats scan: {e}")))?;
+            if !key.starts_with(&v_prefix) {
+                break;
+            }
+            stats.version_keys += 1;
+            stats.approx_bytes += (key.len() + val.len()) as u64;
+            if let Some(colon) = key.iter().rposition(|b| *b == b':') {
+                if let Some(ts) = key
+                    .get(colon + 1..)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    if ts >= stats.effective_horizon_ts {
+                        stats.oldest_version_ts = Some(stats.oldest_version_ts.map_or(ts, |prev| prev.min(ts)));
+                    }
+                }
+            }
+        }
+        let idx_prefix = format!("v_idx:{table}:").into_bytes();
+        let idx_iter = self.db.iterator_opt(
+            rocksdb::IteratorMode::From(&idx_prefix, rocksdb::Direction::Forward),
+            super::time_travel::bounded_read_options(&idx_prefix),
+        );
+        for item in idx_iter {
+            let (key, val) = item.map_err(|e| Error::storage(format!("table history idx scan: {e}")))?;
+            if !key.starts_with(&idx_prefix) {
+                break;
+            }
+            stats.version_index_keys += 1;
+            stats.approx_bytes += (key.len() + val.len()) as u64;
+        }
+        Ok(stats)
     }
 
     fn run_cycle_locked(&self) -> Result<VersionGcCycleStats> {
@@ -608,6 +1100,134 @@ pub fn version_storage_stats(db: &DB) -> Result<VersionStorageStats> {
         }
     }
     Ok(stats)
+}
+
+fn combine_budgets(bytes: Option<u64>, volume_cap: Option<u64>) -> Option<u64> {
+    match (bytes, volume_cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn volume_percent_bytes(path: Option<&std::path::Path>, pct: f64) -> Option<u64> {
+    if !(pct > 0.0 && pct <= 100.0) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let check_path = path.unwrap_or_else(|| std::path::Path::new("."));
+        let probe = if check_path.exists() {
+            check_path
+        } else {
+            check_path.parent().unwrap_or_else(|| std::path::Path::new("."))
+        };
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return None;
+        }
+        let total = (stat.f_blocks as u128).saturating_mul(stat.f_frsize as u128);
+        let budget = ((total as f64) * (pct / 100.0)) as u64;
+        Some(budget)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn list_version_tables(db: &DB) -> Result<Vec<String>> {
+    let mut out = std::collections::BTreeSet::new();
+    let iter = db.iterator_opt(
+        rocksdb::IteratorMode::From(b"v:", rocksdb::Direction::Forward),
+        super::time_travel::bounded_read_options(b"v:"),
+    );
+    for item in iter {
+        let (key, _) = item.map_err(|e| Error::storage(format!("version table scan: {e}")))?;
+        if !key.starts_with(b"v:") {
+            break;
+        }
+        let Some(rest) = key.get(2..) else { continue };
+        let Some(last_colon) = rest.iter().rposition(|b| *b == b':') else {
+            continue;
+        };
+        let Some(without_ts) = rest.get(..last_colon) else {
+            continue;
+        };
+        let Some(row_colon) = without_ts.iter().rposition(|b| *b == b':') else {
+            continue;
+        };
+        if let Some(tbl) = without_ts.get(..row_colon).and_then(|b| std::str::from_utf8(b).ok()) {
+            if !tbl.is_empty() {
+                out.insert(tbl.to_string());
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Collect purgeable `(purge_ts, row_prefix, needed_horizon)` tuples for `table` up to `max_pin`,
+/// sorted oldest `purge_ts` first so budget purge evicts the oldest snapshots first.
+fn collect_table_purgeable_versions(
+    db: &DB,
+    table: &str,
+    max_pin: u64,
+) -> Result<std::collections::VecDeque<(u64, Vec<u8>, u64)>> {
+    let prefix_bytes = format!("v:{table}:").into_bytes();
+    let iter = db.iterator_opt(
+        rocksdb::IteratorMode::From(&prefix_bytes, rocksdb::Direction::Forward),
+        super::time_travel::bounded_read_options(&prefix_bytes),
+    );
+    let mut groups: Vec<(Vec<u8>, Vec<u64>)> = Vec::new();
+    for item in iter {
+        let (key, _) = item.map_err(|e| Error::storage(format!("version purge scan: {e}")))?;
+        if !key.starts_with(&prefix_bytes) {
+            break;
+        }
+        let Some(last_colon) = key.iter().rposition(|b| *b == b':') else {
+            continue;
+        };
+        let Some(row_prefix) = key.get(..=last_colon) else {
+            continue;
+        };
+        let Some(ts) = key
+            .get(last_colon + 1..)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if let Some((last_prefix, versions)) = groups.last_mut() {
+            if last_prefix.as_slice() == row_prefix {
+                versions.push(ts);
+                continue;
+            }
+        }
+        groups.push((row_prefix.to_vec(), vec![ts]));
+    }
+
+    let mut candidates: Vec<(u64, Vec<u8>, u64)> = Vec::new();
+    for (row_prefix, mut versions) in groups {
+        versions.sort_unstable();
+        versions.dedup();
+        // Every version `v_i` that has a successor `v_{i+1} <= max_pin` can be purged once
+        // the horizon advances to `v_{i+1}` (keeping `v_{i+1}` as the exact baseline at `v_{i+1}`).
+        for pair in versions.windows(2) {
+            if let [older, newer] = pair {
+                if *newer <= max_pin {
+                    candidates.push((*older, row_prefix.clone(), *newer));
+                }
+            }
+        }
+    }
+    candidates.sort_unstable_by_key(|(older, _, _)| *older);
+    Ok(candidates.into())
 }
 
 fn anchor_key(unix_secs: i64) -> Vec<u8> {

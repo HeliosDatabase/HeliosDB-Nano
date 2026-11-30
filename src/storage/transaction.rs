@@ -3579,9 +3579,6 @@ impl Transaction {
         if let Some(journal) = self.ddl_journal.get() {
             if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
                 journal.settle_commit(&engine, result.is_ok());
-                if result.is_ok() {
-                    let _ = engine.catalog().finish_pending_history_purges();
-                }
             }
         }
 
@@ -4016,6 +4013,92 @@ impl Transaction {
         version_key_buf: &mut Vec<u8>,
         version_index_key_buf: &mut Vec<u8>,
     ) {
+        if let Some(rest) = key.strip_prefix(b"bdata:") {
+            let Some(b_colon) = rest.iter().position(|b| *b == b':') else {
+                return;
+            };
+            let Some(branch_bytes) = rest.get(..b_colon) else {
+                return;
+            };
+            let Some(after_branch) = rest.get(b_colon + 1..) else {
+                return;
+            };
+            let Some(r_colon) = after_branch.iter().rposition(|b| *b == b':') else {
+                return;
+            };
+            let (Some(table_bytes), Some(row_id)) = (after_branch.get(..r_colon), after_branch.get(r_colon + 1..))
+            else {
+                return;
+            };
+            if branch_bytes.is_empty()
+                || table_bytes.is_empty()
+                || row_id.is_empty()
+                || !branch_bytes.iter().all(u8::is_ascii_digit)
+                || !row_id.iter().all(u8::is_ascii_digit)
+            {
+                return;
+            }
+            version_key_buf.clear();
+            version_key_buf.extend_from_slice(b"v:__b_");
+            version_key_buf.extend_from_slice(branch_bytes);
+            version_key_buf.push(b'_');
+            version_key_buf.extend_from_slice(table_bytes);
+            version_key_buf.push(b':');
+            version_key_buf.extend_from_slice(row_id);
+            version_key_buf.push(b':');
+            version_key_buf.extend_from_slice(commit_ts_text);
+            batch.put(&*version_key_buf, val);
+
+            version_index_key_buf.clear();
+            version_index_key_buf.extend_from_slice(b"v_idx:__b_");
+            version_index_key_buf.extend_from_slice(branch_bytes);
+            version_index_key_buf.push(b'_');
+            version_index_key_buf.extend_from_slice(table_bytes);
+            version_index_key_buf.push(b':');
+            version_index_key_buf.extend_from_slice(row_id);
+            version_index_key_buf.push(b':');
+            version_index_key_buf.extend_from_slice(reverse_ts_text);
+            batch.put(&*version_index_key_buf, *commit_ts_bytes);
+            return;
+        }
+        if let Some(rest) = key.strip_prefix(b"bdel:") {
+            let Some(b_colon) = rest.iter().position(|b| *b == b':') else {
+                return;
+            };
+            let (Some(branch_bytes), Some(after_branch)) = (rest.get(..b_colon), rest.get(b_colon + 1..)) else {
+                return;
+            };
+            let Some(r_colon) = after_branch.iter().rposition(|b| *b == b':') else {
+                return;
+            };
+            let (Some(table_bytes), Some(row_id)) = (after_branch.get(..r_colon), after_branch.get(r_colon + 1..))
+            else {
+                return;
+            };
+            if branch_bytes.is_empty()
+                || table_bytes.is_empty()
+                || row_id.is_empty()
+                || !branch_bytes.iter().all(u8::is_ascii_digit)
+                || !row_id.iter().all(u8::is_ascii_digit)
+            {
+                return;
+            }
+            let commit_ts = u64::from_be_bytes(*commit_ts_bytes);
+            version_index_key_buf.clear();
+            version_index_key_buf.extend_from_slice(b"v_idx:__b_");
+            version_index_key_buf.extend_from_slice(branch_bytes);
+            version_index_key_buf.push(b'_');
+            version_index_key_buf.extend_from_slice(table_bytes);
+            version_index_key_buf.push(b':');
+            version_index_key_buf.extend_from_slice(row_id);
+            version_index_key_buf.push(b':');
+            version_index_key_buf.extend_from_slice(reverse_ts_text);
+            batch.put(
+                &*version_index_key_buf,
+                super::time_travel::encode_delete_event(commit_ts),
+            );
+            return;
+        }
         let Some(rest) = key.strip_prefix(b"data:") else {
             return;
         };

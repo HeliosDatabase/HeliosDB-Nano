@@ -228,7 +228,8 @@ fn sql_dump_lists_objects_in_postgres_spelling() {
 
 #[test]
 fn dump_from_previous_format_still_restores() {
-    // A v2 file is a v3 file with no SCHM section: same TABL layout.
+    use heliosdb_nano::storage::dump::DumpMetadata;
+    // A v2 file has no SCHM/OBJS/MANI sections: same TABL layout + ENDD + CRC32 header.
     let src = EmbeddedDatabase::new_in_memory().unwrap();
     src.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)").unwrap();
     src.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')").unwrap();
@@ -236,8 +237,25 @@ fn dump_from_previous_format_still_restores() {
     let path = dir.path().join("v2.heliodump");
     src.dump_full(&path).unwrap();
     let mut bytes = std::fs::read(&path).unwrap();
-    assert_eq!(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 3);
+    assert_eq!(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 4);
+    let hdr_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let mut meta: DumpMetadata = serde_json::from_slice(&bytes[16..16 + hdr_len]).unwrap();
+    // Strip v4-only OBJS/MANI trailer sections so this is a genuine v2 TABL + ENDD file.
+    let body_start = 12 + 8192;
+    let cut = bytes[body_start..]
+        .windows(4)
+        .position(|w| w == b"OBJS" || w == b"MANI")
+        .map(|rel| body_start + rel)
+        .unwrap_or(bytes.len() - 4);
+    bytes.truncate(cut);
+    bytes.extend_from_slice(b"ENDD");
     bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bytes[12..12 + 8192].fill(0);
+    meta.compressed_size = bytes.len() as u64;
+    meta.checksum = format!("{:08x}", crc32fast::hash(&bytes));
+    let hdr_json = serde_json::to_vec(&meta).unwrap();
+    bytes[12..16].copy_from_slice(&(hdr_json.len() as u32).to_le_bytes());
+    bytes[16..16 + hdr_json.len()].copy_from_slice(&hdr_json);
     std::fs::write(&path, &bytes).unwrap();
 
     let mut db = EmbeddedDatabase::new_in_memory().unwrap();

@@ -236,14 +236,8 @@ fn txn_base_tuples(
     // the branch view with this transaction's staged branch writes merged in
     // (read-your-own-writes). B1 refused every in-transaction statement on a
     // branch because this function then read MAIN's snapshot and write set.
-    if as_of_absent {
-        if let Some(view) = storage.branch_view()? {
-            return view.scan(Some(txn), actual_table_name, schema);
-        }
-    } else {
-        // Sprinter 6bc4a4040eb7 (B4): version history is main's. On a branch it would
-        // show what main did after the fork.
-        storage.refuse_statement_on_branch("SELECT … AS OF")?;
+    if let Some(view) = storage.branch_view()? {
+        return view.scan(Some(txn), actual_table_name, schema);
     }
     let snapshot = txn.snapshot_id();
     if as_of_absent
@@ -2666,9 +2660,6 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                         "AS OF / time-travel queries require time_travel_enabled = true",
                     ));
                 }
-                // Sprinter 6bc4a4040eb7 (B4): version history is main's. On a branch
-                // it would show what main did after the fork.
-                storage.refuse_statement_on_branch("SELECT … AS OF")?;
                 tracing::debug!(
                     "Time-travel query on table '{}' (actual: '{}') with AS OF clause: {:?}",
                     table_name,
@@ -2680,6 +2671,7 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
 
                 // Handle VERSIONS BETWEEN separately - returns all versions in range
                 if let crate::sql::logical_plan::AsOfClause::VersionsBetween { start, end } = as_of_clause {
+                    storage.refuse_statement_on_branch("SELECT … VERSIONS BETWEEN")?;
                     tracing::debug!("VERSIONS BETWEEN query: start={:?}, end={:?}", start, end);
 
                     // Resolve start and end to internal LSN timestamps for version lookup
@@ -2758,8 +2750,12 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                     // advance past it while this statement reads history.
                     let _gc_pin = storage.pin_historical_snapshot(snapshot_ts)?;
 
-                    // Scan at historical snapshot (use actual_table_name for MV support)
-                    let result = storage.scan_table_at_snapshot(&actual_table_name, snapshot_ts)?;
+                    // Scan at historical snapshot (branch-aware when session is on a branch)
+                    let result = if let Some(view) = storage.branch_view()? {
+                        view.scan_at_snapshot(&actual_table_name, &schema, snapshot_ts)?
+                    } else {
+                        storage.scan_table_at_snapshot(&actual_table_name, snapshot_ts)?
+                    };
 
                     tracing::debug!(
                         "Time-travel scan returned {} tuples from table '{}' at snapshot {}",
@@ -3158,9 +3154,6 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                         "AS OF / time-travel queries require time_travel_enabled = true",
                     ));
                 }
-                // Sprinter 6bc4a4040eb7 (B4): version history is main's. On a branch
-                // it would show what main did after the fork.
-                storage.refuse_statement_on_branch("SELECT … AS OF")?;
                 tracing::debug!(
                     "Time-travel FilteredScan on table '{}' with AS OF clause: {:?}",
                     table_name,
@@ -3169,20 +3162,14 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
 
                 let snapshot_mgr = storage.snapshot_manager();
 
-                // `VERSIONS BETWEEN` names a RANGE, so `resolve_as_of` rejects
-                // it ("cannot be resolved to a single timestamp") and it needs
-                // the same dedicated branch `handle_scan` has. Any FilteredScan
-                // over a VERSIONS BETWEEN source reaches here — the RLS read
-                // rewrite (which attaches a policy to the scan leaf) and
-                // `StorageFilterPushdownRule` (which rewrites `Filter(Scan)`
-                // without inspecting `as_of`) both produce one. Without this
-                // arm those queries fail where the bare `Scan` succeeds, i.e.
-                // `FilteredScan` would not be a drop-in superset of `Scan`.
                 let versions_range = match as_of_clause {
-                    crate::sql::logical_plan::AsOfClause::VersionsBetween { start, end } => Some((
-                        snapshot_mgr.resolve_timestamp_for_range(start, true)?,
-                        snapshot_mgr.resolve_timestamp_for_range(end, false)?,
-                    )),
+                    crate::sql::logical_plan::AsOfClause::VersionsBetween { start, end } => {
+                        storage.refuse_statement_on_branch("SELECT … VERSIONS BETWEEN")?;
+                        Some((
+                            snapshot_mgr.resolve_timestamp_for_range(start, true)?,
+                            snapshot_mgr.resolve_timestamp_for_range(end, false)?,
+                        ))
+                    }
                     _ => None,
                 };
 
@@ -3226,6 +3213,8 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                         }
                     }
                     version_tuples
+                } else if let Some(view) = storage.branch_view()? {
+                    view.scan_at_snapshot(&actual_table_name, &schema, pin_ts)?
                 } else {
                     storage.scan_table_at_snapshot(&actual_table_name, pin_ts)?
                 };

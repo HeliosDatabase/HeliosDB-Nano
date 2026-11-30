@@ -3253,11 +3253,31 @@ impl StorageEngine {
         *self.replication_census.write() = Some(census);
     }
 
+    /// On-disk storage directory (`None` for in-memory stores).
+    pub fn data_dir(&self) -> Option<&std::path::Path> {
+        self.db_path.as_deref()
+    }
+
+    /// True when opened in volatile in-memory mode (`db_path.is_none()`).
+    pub fn is_in_memory(&self) -> bool {
+        self.db_path.is_none()
+    }
+
+    /// Current RocksDB sequence number / WAL LSN watermark.
+    pub fn current_wal_lsn(&self) -> u64 {
+        self.db.latest_sequence_number()
+    }
+
+    /// Access the engine's MVCC version garbage collector (`VersionGc`).
+    pub fn version_gc(&self) -> &super::version_gc::VersionGc {
+        &self.version_gc
+    }
+
     /// Spec R1 §3 (plan `PHYSICAL_STANDBY_REPLICATION.md` §D5): this store's
     /// standing in physical replication, from its OWN state: its open mode
     /// (a physical standby's — every other mode of a standby's directory is
     /// refused at open) and the census of the replication source serving it.
-    fn key_rotation_standing(&self) -> crate::crypto::KeyRotationStanding {
+    pub(crate) fn key_rotation_standing(&self) -> crate::crypto::KeyRotationStanding {
         use crate::crypto::KeyRotationStanding;
         if self.is_physical_standby() {
             return KeyRotationStanding::physical_standby();
@@ -3280,19 +3300,147 @@ impl StorageEngine {
     /// re-keying is a dump and restore under the new key. Nothing changes
     /// either way.
     pub fn rotate_encryption_key(&self, new_key: crate::crypto::EncryptionKey) -> Result<()> {
-        if let Some(reason) = self.key_rotation_standing().refusal() {
+        self.rotate_key_encryption_key(None, new_key)
+    }
+
+    /// Re-wrap all data encryption keys under `new_kek` (`ALTER SYSTEM ROTATE KEY ENCRYPTION KEY`)
+    /// in one atomic metadata write, touching zero row records on disk.
+    pub fn rotate_key_encryption_key(
+        &self,
+        expected_from: Option<&crate::crypto::EncryptionKey>,
+        new_kek: crate::crypto::EncryptionKey,
+    ) -> Result<()> {
+        let standing = self.key_rotation_standing();
+        if let Some(reason) = standing.refusal() {
             return Err(Error::encryption(reason));
         }
-        if self.key_manager.is_none() {
+        let Some(km) = &self.key_manager else {
             return Err(Error::encryption(
                 "encryption key rotation refused: this store is not encrypted ([encryption] enabled = false)",
             ));
+        };
+        let manifest = km.rotate_kek(expected_from, new_kek, &standing)?;
+        super::tde::persist_envelope_manifest(&self.db, &self.gate, km, &manifest)
+    }
+
+    /// Mint and activate a new data encryption key (`ALTER SYSTEM ROTATE DATA KEY`), persisting
+    /// the KEK-wrapped envelope manifest first (so physical standbys unlock the new DEK before any
+    /// re-encrypted value arrives) and running bounded re-encryption steps until completion or
+    /// `max_steps` (`0` = run only manifest activation so caller/background drives steps).
+    pub fn rotate_data_encryption_key(&self, max_steps: usize) -> Result<u16> {
+        if self.is_physical_standby() || self.physical_snapshot_mode() {
+            return Err(Error::encryption(
+                "data key rotation refused: this dataset is a physical standby or read-only snapshot",
+            ));
         }
-        let _ = new_key;
-        Err(Error::encryption(
-            "encryption key rotation is not available in this build: it would have to re-encrypt every sealed \
-             value, which nothing does yet; re-key by dumping the database and restoring it under the new key",
-        ))
+        let Some(km) = &self.key_manager else {
+            return Err(Error::encryption(
+                "data key rotation refused: this store is not encrypted ([encryption] enabled = false)",
+            ));
+        };
+        let (new_key_id, manifest) = km.rotate_data_key(&crate::crypto::KeyRotationStanding::unreplicated())?;
+        super::tde::persist_envelope_manifest(&self.db, &self.gate, km, &manifest)?;
+        for _ in 0..max_steps {
+            if self.reencrypt_sealed_values_step(128)? {
+                break;
+            }
+        }
+        Ok(new_key_id)
+    }
+
+    /// Advance resumable data-key re-encryption by up to `batch_limit` sealed keys, returning
+    /// `Ok(true)` once the pass reaches the end of the keyspace and retires drained keys.
+    pub fn reencrypt_sealed_values_step(&self, batch_limit: usize) -> Result<bool> {
+        let Some(km) = &self.key_manager else {
+            return Ok(true);
+        };
+        let Some(cursor) = km.reencrypt_cursor() else {
+            return Ok(true);
+        };
+        let mut read_opts = rocksdb::ReadOptions::default();
+        read_opts.set_total_order_seek(true);
+        let mode = if cursor.is_empty() {
+            rocksdb::IteratorMode::Start
+        } else {
+            rocksdb::IteratorMode::From(&cursor, rocksdb::Direction::Forward)
+        };
+
+        let mut wb = rocksdb::WriteBatch::default();
+        let mut rewritten = 0usize;
+        let mut scanned = 0u64;
+        let mut next_cursor: Option<Vec<u8>> = None;
+        let limit = batch_limit.max(1);
+
+        for item in self.db.iterator_opt(mode, read_opts) {
+            let (key, value) = item.map_err(|e| Error::storage(format!("Re-encryption iterator failed: {e}")))?;
+            if !cursor.is_empty() && key.as_ref() == cursor.as_slice() {
+                continue;
+            }
+            scanned = scanned.saturating_add(1);
+            if key.as_ref() == super::tde::ENVELOPE_MANIFEST_KEY || key.as_ref() == b"meta:tde:keycheck" {
+                continue;
+            }
+            if !km.is_sealed_with_active_key(&value) && km.classify_frame_key_id(&value).is_some() {
+                if let crate::crypto::DecryptAttempt::Authenticated(plain) = km.try_open_value(&value) {
+                    let resealed = km.seal_value(&plain)?;
+                    wb.put(&key, &resealed);
+                    rewritten += 1;
+                    if rewritten >= limit {
+                        next_cursor = Some(key.to_vec());
+                        break;
+                    }
+                }
+            }
+        }
+
+        if rewritten > 0 {
+            let _allowed = super::table_locks::allow_unlocked_row_writes(
+                "DEK re-encryption rewrites identical plaintext under active key",
+            );
+            super::layout_epochs::outside_statement(|| self.gate.write(&self.db, wb, None))?;
+        }
+
+        let prev_manifest = km.export_envelope_manifest()?;
+        let done = prev_manifest.reencrypt_values_done.saturating_add(rewritten as u64);
+        let total = prev_manifest.reencrypt_values_total.max(done.saturating_add(scanned));
+        let finished = next_cursor.is_none();
+        let disk_counts = if finished {
+            Some(self.count_on_disk_frames_by_key_id(km)?)
+        } else {
+            None
+        };
+        let updated = km.update_reencrypt_progress(next_cursor, done, total, disk_counts.as_ref())?;
+        super::tde::persist_envelope_manifest(&self.db, &self.gate, km, &updated)?;
+        Ok(finished)
+    }
+
+    fn count_on_disk_frames_by_key_id(
+        &self,
+        km: &crate::crypto::KeyManager,
+    ) -> Result<std::collections::BTreeMap<u16, u64>> {
+        let mut counts = std::collections::BTreeMap::new();
+        let mut read_opts = rocksdb::ReadOptions::default();
+        read_opts.set_total_order_seek(true);
+        for item in self.db.iterator_opt(rocksdb::IteratorMode::Start, read_opts) {
+            let (key, value) = item.map_err(|e| Error::storage(format!("Encryption status scan failed: {e}")))?;
+            if key.as_ref() == super::tde::ENVELOPE_MANIFEST_KEY || key.as_ref() == b"meta:tde:keycheck" {
+                continue;
+            }
+            if let Some(id) = km.classify_frame_key_id(&value) {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Return `hdb_encryption_status` rows describing every KEK/DEK, invocation count, on-disk
+    /// value count, background re-encryption progress, and manual rotation-due state.
+    pub fn encryption_status_rows(&self) -> Result<Vec<crate::crypto::EncryptionKeyStatus>> {
+        let Some(km) = &self.key_manager else {
+            return Ok(Vec::new());
+        };
+        let counts = self.count_on_disk_frames_by_key_id(km)?;
+        Ok(km.encryption_status(&counts))
     }
 
     /// Spec P5.1: the replication epoch this store holds (`repl:epoch`; 1
@@ -4237,6 +4385,13 @@ impl StorageEngine {
         // otherwise the version chain and the fast autocommit `data:` write
         // would disagree with `put`/`put_internal` about the on-disk form.
         let snapshot_manager = {
+            super::tde::register_db_key_manager(&db, key_manager.as_ref());
+            if let Some(km) = &key_manager {
+                km.set_rotation_policy(
+                    u64::from(config.encryption.rotation_interval_days),
+                    crate::crypto::DEFAULT_INVOCATION_WARN_FRACTION,
+                );
+            }
             let mut sm = SnapshotManager::new(Arc::clone(&db), Arc::clone(&gate));
             sm.set_key_manager(key_manager.clone());
             sm.set_current_row_history_codec(Arc::new(EngineCurrentRowHistoryCodec {
@@ -4720,6 +4875,13 @@ impl StorageEngine {
         // Initialize snapshot manager (see the on-disk StorageEngine::open for
         // why it carries the engine's key manager).
         let snapshot_manager = {
+            super::tde::register_db_key_manager(&db, key_manager.as_ref());
+            if let Some(km) = &key_manager {
+                km.set_rotation_policy(
+                    u64::from(config.encryption.rotation_interval_days),
+                    crate::crypto::DEFAULT_INVOCATION_WARN_FRACTION,
+                );
+            }
             let mut sm = SnapshotManager::new_non_durable(Arc::clone(&db), Arc::clone(&gate));
             sm.set_key_manager(key_manager.clone());
             sm.set_current_row_history_codec(Arc::new(EngineCurrentRowHistoryCodec {
@@ -6916,10 +7078,19 @@ impl StorageEngine {
     )> {
         let retention_secs = config.storage.version_retention_secs()?;
         let interval_secs = config.storage.effective_version_gc_interval_secs()?;
+        let existing_store = db.get(b"wal:last_lsn").ok().flatten().is_some();
         let gc_config = super::version_gc::VersionGcConfig {
             retention_secs,
             interval_secs,
             max_versions_per_cycle: config.storage.version_gc_max_per_cycle,
+            reserved_budget_bytes: config.storage.history_reserved_bytes,
+            reserved_volume_percent: config.storage.history_reserved_volume_percent,
+            warn_fill_ratio: config.storage.history_warn_fill_ratio,
+            data_dir: (!config.storage.memory_only)
+                .then(|| config.storage.path.clone())
+                .flatten(),
+            existing_store,
+            read_only,
         };
         let version_gc = Arc::new(super::version_gc::VersionGc::new(
             db,
@@ -19770,6 +19941,11 @@ impl StorageEngine {
 
     fn scan_snapshot_versioned(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
         self.check_table_readable(table_name)?;
+        if let Some((_, epoch_idx, epochs)) =
+            super::rename_lineage::find_epoch_for_as_of(self, table_name, snapshot_ts)?
+        {
+            return super::rename_lineage::scan_renamed_table_as_of(self, table_name, epoch_idx, &epochs, snapshot_ts);
+        }
         let hist_schema = self.catalog().table_schema_as_of(table_name, snapshot_ts)?;
         let target_width = hist_schema.columns.len();
         let layout = self.snapshot_manager.table_layout(table_name)?;
@@ -20366,8 +20542,6 @@ mod tests {
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         );
         let before = *engine.key_manager_arc().unwrap().key();
-        let unattached = engine.rotate_encryption_key([7; 32]).unwrap_err().to_string();
-        assert!(unattached.contains("not available in this build"), "{unattached}");
 
         engine.attach_replication_census(Arc::new(|| {
             vec!["node a at 10.0.0.2:41000 (streaming, applied through 7)".to_string()]
@@ -20387,6 +20561,14 @@ mod tests {
         let serving = engine.rotate_encryption_key([7; 32]).unwrap_err().to_string();
         assert!(serving.contains("serves its replication port"), "{serving}");
         assert_eq!(*engine.key_manager_arc().unwrap().key(), before, "nothing changed");
+
+        let unattached = encrypted_test_engine(
+            "HELIOS_R1_ROTATION_OK_KEY",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        unattached
+            .rotate_encryption_key([7; 32])
+            .expect("unreplicated store allows KEK rotation");
 
         let plain = StorageEngine::open_in_memory(&Config::in_memory()).unwrap();
         let error = plain.rotate_encryption_key([7; 32]).unwrap_err().to_string();

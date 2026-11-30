@@ -873,11 +873,19 @@ fn graph_insert(st: &mut IndexState, row_id: u64, vector: &Vector) -> Result<(El
 /// A fully caught-up graph is reused. Only an unfinished graph publication builds
 /// a replacement in RAM; no gate or durable cursor is touched.
 fn read_state_from_db(db: &DB, index_id: u64, key_manager: Option<&crate::crypto::KeyManager>) -> Result<IndexState> {
+    let fallback_km = if key_manager.is_none() {
+        crate::storage::tde::key_manager_for_db(db)
+    } else {
+        None
+    };
+    let effective_km = key_manager.or(fallback_km.as_deref());
     let p = prefix(index_id);
-    let meta_bytes = db
-        .get(key_meta(&p))
+    let meta_key = key_meta(&p);
+    let meta_raw = db
+        .get(&meta_key)
         .map_err(map_db)?
         .ok_or_else(|| Error::storage(format!("vector-persist: index {index_id} not found")))?;
+    let meta_bytes = crate::storage::tde::open_ref(effective_km, meta_key.as_bytes(), &meta_raw)?;
     let meta: PersistedMeta = de(&meta_bytes)?;
     check_schema_version(&meta)?;
 
@@ -888,7 +896,9 @@ fn read_state_from_db(db: &DB, index_id: u64, key_manager: Option<&crate::crypto
     st.element_count = meta.element_count;
 
     // Reconstruct the quantizer if a codebook was persisted.
-    let pq_active = if let Some(cb_bytes) = db.get(key_pq(&p)).map_err(map_db)? {
+    let pq_key = key_pq(&p);
+    let pq_active = if let Some(cb_raw) = db.get(&pq_key).map_err(map_db)? {
+        let cb_bytes = crate::storage::tde::open_ref(effective_km, pq_key.as_bytes(), &cb_raw)?;
         st.pq = Some(Arc::new(quantizer_from_codebook(&meta.config, &cb_bytes)?));
         true
     } else {
@@ -923,41 +933,48 @@ fn read_state_from_db(db: &DB, index_id: u64, key_manager: Option<&crate::crypto
         match parts.next() {
             Some("meta") | Some("pq") => {}
             Some("tomb") => {
-                let set: Vec<ElementId> = de(&v)?;
+                let plain = crate::storage::tde::open_ref(effective_km, &k, &v)?;
+                let set: Vec<ElementId> = de(&plain)?;
                 st.tombstones = set.into_iter().collect();
             }
             Some("vec") => {
                 let e = parse_id(parts.next())?;
-                let vector = decode_vector(&meta.config, &v)?;
+                let plain = crate::storage::tde::open_ref(effective_km, &k, &v)?;
+                let vector = decode_vector(&meta.config, &plain)?;
                 if !pq_active {
                     st.vectors.insert(e, vector.clone());
                 }
-                full_vectors.insert(e, v.to_vec());
+                full_vectors.insert(e, plain.into_owned());
             }
             Some("code") => {
                 let e = parse_id(parts.next())?;
-                st.codes.insert(e, de::<QuantizedVector>(&v)?);
+                let plain = crate::storage::tde::open_ref(effective_km, &k, &v)?;
+                st.codes.insert(e, de::<QuantizedVector>(&plain)?);
             }
             Some("lvl") => {
                 let e = parse_id(parts.next())?;
-                st.levels.insert(e, de::<u32>(&v)?);
+                let plain = crate::storage::tde::open_ref(effective_km, &k, &v)?;
+                st.levels.insert(e, de::<u32>(&plain)?);
             }
             Some("adj") => {
                 let layer = parse_id(parts.next())? as u32;
                 let e = parse_id(parts.next())?;
-                st.adjacency.insert((layer, e), de::<Vec<ElementId>>(&v)?);
+                let plain = crate::storage::tde::open_ref(effective_km, &k, &v)?;
+                st.adjacency.insert((layer, e), de::<Vec<ElementId>>(&plain)?);
             }
             Some("map") => {
                 let e = parse_id(parts.next())?;
-                st.elem_to_row.insert(e, de::<u64>(&v)?);
+                let plain = crate::storage::tde::open_ref(effective_km, &k, &v)?;
+                st.elem_to_row.insert(e, de::<u64>(&plain)?);
             }
             Some("row_image") => {
                 let row = parse_row_image_suffix(suffix.as_bytes())?;
-                st.row_images.insert(row, decode_row_image(key_manager, &k, &v)?);
+                st.row_images.insert(row, decode_row_image(effective_km, &k, &v)?);
             }
             Some("rmap") => {
                 let row = parse_id(parts.next())?;
-                st.row_to_elem.insert(row, de::<ElementId>(&v)?);
+                let plain = crate::storage::tde::open_ref(effective_km, &k, &v)?;
+                st.row_to_elem.insert(row, de::<ElementId>(&plain)?);
             }
             _ => {}
         }
@@ -1402,14 +1419,33 @@ impl PersistentVectorIndex {
                         .ok_or_else(|| Error::storage("invalid persistent row mapping id"))?;
                     affected.insert(row);
                 }
-                apply_record_to(&mut st, self.index_id, suffix, value)?;
+                let full_key = format!("{}{}", prefix(self.index_id), String::from_utf8_lossy(suffix));
+                let decoded_val = match value {
+                    Some(raw) => {
+                        let km_fb = if self.key_manager.is_none() {
+                            crate::storage::tde::key_manager_for_db(&self.db)
+                        } else {
+                            None
+                        };
+                        let eff = self.key_manager.as_deref().or(km_fb.as_deref());
+                        Some(crate::storage::tde::open_ref(eff, full_key.as_bytes(), raw)?)
+                    }
+                    None => None,
+                };
+                apply_record_to(&mut st, self.index_id, suffix, decoded_val.as_deref())?;
             }
         }
         let mut mismatch = was_rederived;
         for row in affected {
             if let Some(image) = st.row_images.get(&row) {
                 let full = match st.row_to_elem.get(&row) {
-                    Some(element) => self.db.get(key_vec(&prefix(self.index_id), *element)).map_err(map_db)?,
+                    Some(element) => {
+                        let vk = key_vec(&prefix(self.index_id), *element);
+                        match self.db.get(&vk).map_err(map_db)? {
+                            Some(raw) => Some(crate::storage::tde::open_db_owned(&self.db, vk.as_bytes(), raw)?),
+                            None => None,
+                        }
+                    }
                     None => None,
                 };
                 mismatch |= !row_image_matches(&st, row, image, full.as_deref())?;
@@ -1447,7 +1483,13 @@ impl PersistentVectorIndex {
         {
             let mut current = self.state.write();
             let full = match current.row_to_elem.get(&row) {
-                Some(element) => self.db.get(key_vec(&prefix(self.index_id), *element)).map_err(map_db)?,
+                Some(element) => {
+                    let vk = key_vec(&prefix(self.index_id), *element);
+                    match self.db.get(&vk).map_err(map_db)? {
+                        Some(raw) => Some(crate::storage::tde::open_db_owned(&self.db, vk.as_bytes(), raw)?),
+                        None => None,
+                    }
+                }
                 None => None,
             };
             let matches = row_image_matches(&current, row, &image.vector, full.as_deref())?;
@@ -1849,8 +1891,12 @@ impl PersistentVectorIndex {
                 let dist = if let Some(vector) = st.rerank_overrides.get(&c.id) {
                     metric_dist(metric, query, vector)
                 } else {
-                    match self.db.get(key_vec(&p, c.id)).map_err(map_db)? {
-                        Some(bytes) => metric_dist(metric, query, &decode_vector(&st.config, &bytes)?),
+                    let vk = key_vec(&p, c.id);
+                    match self.db.get(&vk).map_err(map_db)? {
+                        Some(bytes) => {
+                            let plain = crate::storage::tde::open_db_ref(&self.db, vk.as_bytes(), &bytes)?;
+                            metric_dist(metric, query, &decode_vector(&st.config, &plain)?)
+                        }
                         None => c.dist,
                     }
                 };
@@ -2005,8 +2051,12 @@ impl PersistentVectorIndex {
             } else if let Some(v) = st.vectors.get(&elem) {
                 v.clone()
             } else {
-                match self.db.get(key_vec(&p, elem)).map_err(map_db)? {
-                    Some(bytes) => decode_vector(&st.config, &bytes)?,
+                let vk = key_vec(&p, elem);
+                match self.db.get(&vk).map_err(map_db)? {
+                    Some(bytes) => {
+                        let plain = crate::storage::tde::open_db_ref(&self.db, vk.as_bytes(), &bytes)?;
+                        decode_vector(&st.config, &plain)?
+                    }
                     None => continue,
                 }
             };

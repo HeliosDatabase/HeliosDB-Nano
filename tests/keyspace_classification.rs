@@ -69,6 +69,12 @@ const ALLOW: &[(&str, &str)] = &[
     // live under `data:__mv_*`.
     ("src/storage/materialized_view.rs", "__mv_"),
     ("src/storage/mv_incremental.rs", "__mv_"),
+    ("src/embedded_db_dump.rs", "__mv_"),
+    // `branch_version_table_name` and `rename_lineage`: internal version-table
+    // names stored inside `v:` / `v_idx:` / `vmeta:` keys, never top-level keys.
+    ("src/storage/branch_view.rs", "__b_"),
+    ("src/storage/rename_lineage.rs", "__inc_"),
+    ("src/storage/table_locks.rs", "__b_"),
     // `source_ref` column values: stored inside `_hdb_graph_*` rows, i.e. under
     // `data:` keys.
     ("src/graph_rag/", "code_symbol:"),

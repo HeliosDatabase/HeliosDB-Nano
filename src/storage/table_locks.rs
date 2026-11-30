@@ -1697,9 +1697,20 @@ pub fn row_key_table(key: &[u8]) -> Option<(u64, &[u8])> {
         return before_last_colon(rest).map(|table| (MAIN_LEVEL, table));
     }
     if let Some(rest) = key.strip_prefix(b"v:".as_slice()) {
-        return before_last_colon(rest)
-            .and_then(before_last_colon)
-            .map(|table| (MAIN_LEVEL, table));
+        return before_last_colon(rest).and_then(before_last_colon).map(|table| {
+            if let Some(after_b) = table.strip_prefix(b"__b_") {
+                if let Some(u) = after_b.iter().position(|&b| b == b'_') {
+                    if let Some(level) = after_b
+                        .get(..u)
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return (level, after_b.get(u + 1..).unwrap_or_default());
+                    }
+                }
+            }
+            (MAIN_LEVEL, table)
+        });
     }
     if let Some(rest) = key.strip_prefix(b"bdata:".as_slice()) {
         let at = rest.iter().position(|byte| *byte == b':')?;

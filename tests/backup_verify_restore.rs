@@ -132,9 +132,14 @@ fn a_section_length_running_past_the_end_names_the_section() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     let err = db.verify_dump(&path).unwrap_err().to_string();
     assert!(
-        err.contains("table section '") || err.contains("schema objects section"),
+        err.contains("table section '") || err.contains("schema objects section") || err.contains("manifest section"),
         "{err}"
     );
+    // Also truncate before `MANI`/`OBJS` so a truncated `TABL` section is verified by name.
+    bytes.truncate(8350);
+    std::fs::write(&path, &bytes).unwrap();
+    let err_tbl = db.verify_dump(&path).unwrap_err().to_string();
+    assert!(err_tbl.contains("table section '"), "{err_tbl}");
 }
 
 /// Delegates to the database, but commits an UPDATE to every table the first

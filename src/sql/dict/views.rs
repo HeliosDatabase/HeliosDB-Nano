@@ -551,6 +551,22 @@ const CUSTOM: &[(&str, &str)] = &[
         "hdb_schema_objects",
         "One row per user table, index, view, materialized view and trigger, with the SQL that creates it",
     ),
+    (
+        "hdb_encryption_status",
+        "Envelope encryption hierarchy, active and retiring data keys, invocation counters, and re-encryption progress",
+    ),
+    (
+        "hdb_backup_progress",
+        "In-flight online BACKUP DATABASE operations with phase and byte progress",
+    ),
+    (
+        "hdb_backups",
+        "Completed, cancelled, and failed online and scheduled backups",
+    ),
+    (
+        "hdb_table_stats",
+        "Per-table row count, MVCC history byte footprint, oldest readable snapshot, and retention setting",
+    ),
 ];
 
 fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
@@ -677,6 +693,52 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
             ("sql", t.clone()),
             ("is_temporary", b),
         ],
+        "hdb_encryption_status" => vec![
+            ("enabled", b.clone()),
+            ("envelope_enabled", b.clone()),
+            ("active_key_id", DataType::Int4),
+            ("kek_fingerprint", t.clone()),
+            ("key_id", DataType::Int4),
+            ("state", t.clone()),
+            ("fingerprint", t.clone()),
+            ("invocations", DataType::Int8),
+            ("invocation_warn_threshold", DataType::Int8),
+            ("rotation_due", b),
+            ("rotation_due_reason", t.clone()),
+            ("reencrypt_percent", DataType::Float8),
+        ],
+        "hdb_backup_progress" => vec![
+            ("backup_id", DataType::Int8),
+            ("format", t.clone()),
+            ("path", t.clone()),
+            ("phase", t.clone()),
+            ("bytes_written", DataType::Int8),
+            ("tables_done", DataType::Int8),
+            ("tables_total", DataType::Int8),
+            ("started_at", DataType::Int8),
+        ],
+        "hdb_backups" => vec![
+            ("backup_id", DataType::Int8),
+            ("started_at", DataType::Int8),
+            ("finished_at", DataType::Int8),
+            ("format", t.clone()),
+            ("path", t.clone()),
+            ("status", t.clone()),
+            ("bytes", DataType::Int8),
+            ("wal_lsn", DataType::Int8),
+            ("encrypted", b.clone()),
+            ("scheduled", b),
+            ("error", t.clone()),
+        ],
+        "hdb_table_stats" => vec![
+            ("table_name", t.clone()),
+            ("row_count", DataType::Int8),
+            ("history_version_keys", DataType::Int8),
+            ("history_bytes", DataType::Int8),
+            ("history_horizon", DataType::Int8),
+            ("oldest_readable_scn", DataType::Int8),
+            ("history_retention_secs", DataType::Int8),
+        ],
         _ => return None,
     };
     Some(Schema {
@@ -728,6 +790,10 @@ pub(crate) fn produce(registry: &SystemViewRegistry, name: &str, ctx: &DictConte
         "hdb_branches" => branches(registry, ctx),
         "hdb_storage_stats" => storage_stats(registry, ctx),
         "hdb_schema_objects" => schema_objects(ctx),
+        "hdb_encryption_status" => Ok(encryption_status_view(ctx)),
+        "hdb_backup_progress" => Ok(backup_progress_view(ctx)),
+        "hdb_backups" => backups_view(ctx),
+        "hdb_table_stats" => table_stats_view(ctx),
         _ => return None,
     })
 }
@@ -1400,6 +1466,123 @@ fn schema_objects(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
                 None,
             ));
         }
+    }
+    Ok(rows)
+}
+
+fn encryption_status_view(ctx: &DictContext<'_>) -> Vec<Tuple> {
+    let storage = ctx.storage();
+    let Some(km) = storage.key_manager_ref() else {
+        return vec![Tuple::new(vec![
+            Value::Boolean(false),
+            Value::Boolean(false),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::String("disabled".to_string()),
+            Value::Null,
+            Value::Int8(0),
+            Value::Int8(0),
+            Value::Boolean(false),
+            Value::Null,
+            Value::Float8(100.0),
+        ])];
+    };
+    let envelope_enabled = km.envelope_enabled();
+    let active_key_id = km.active_key_id();
+    let warn_threshold = km.invocation_warn_threshold();
+    let rows = storage.encryption_status_rows().unwrap_or_default();
+    rows.into_iter()
+        .map(|k| {
+            let reason = if k.rotation_due {
+                if k.invocations >= warn_threshold {
+                    Some("invocation_threshold_reached".to_string())
+                } else {
+                    Some("rotation_interval_days_elapsed".to_string())
+                }
+            } else {
+                None
+            };
+            Tuple::new(vec![
+                Value::Boolean(true),
+                Value::Boolean(envelope_enabled),
+                Value::Int4(i32::from(active_key_id)),
+                Value::String(k.kek_fingerprint),
+                Value::Int4(i32::from(k.key_id)),
+                Value::String(k.state),
+                Value::String(k.fingerprint),
+                Value::Int8(k.invocations as i64),
+                Value::Int8(warn_threshold as i64),
+                Value::Boolean(k.rotation_due),
+                reason.map_or(Value::Null, Value::String),
+                Value::Float8(f64::from(k.reencrypt_percent)),
+            ])
+        })
+        .collect()
+}
+
+fn backup_progress_view(ctx: &DictContext<'_>) -> Vec<Tuple> {
+    crate::storage::backup::active_backup_progress(ctx.storage())
+        .into_iter()
+        .map(|p| {
+            Tuple::new(vec![
+                Value::Int8(p.backup_id as i64),
+                Value::String(p.format),
+                Value::String(p.path),
+                Value::String(p.phase),
+                Value::Int8(p.bytes_written as i64),
+                Value::Int8(p.tables_done as i64),
+                Value::Int8(p.tables_total as i64),
+                Value::Int8(p.started_at_secs as i64),
+            ])
+        })
+        .collect()
+}
+
+fn backups_view(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+    let recs = crate::storage::backup::list_backup_history(ctx.storage())?;
+    Ok(recs
+        .into_iter()
+        .map(|r| {
+            Tuple::new(vec![
+                Value::Int8(r.backup_id as i64),
+                Value::Int8(r.started_at_secs as i64),
+                Value::Int8(r.finished_at_secs as i64),
+                Value::String(r.format),
+                Value::String(r.path),
+                Value::String(r.status),
+                Value::Int8(r.bytes as i64),
+                Value::Int8(r.wal_lsn as i64),
+                Value::Boolean(r.encrypted),
+                Value::Boolean(r.scheduled),
+                r.error.map_or(Value::Null, Value::String),
+            ])
+        })
+        .collect())
+}
+
+fn table_stats_view(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+    let storage = ctx.storage();
+    let visibility = Visibility::of(ctx)?;
+    let vgc = storage.version_gc();
+    let mut rows = Vec::new();
+    for table in storage.catalog().list_tables()? {
+        if crate::storage::internal_relations::is_internal_relation(&table).is_some() || !visibility.sees(&table) {
+            continue;
+        }
+        let row_count = storage.scan_table(&table).map(|r| r.len() as u64).unwrap_or(0);
+        let hstats = vgc.table_history_stats(&table)?;
+        rows.push(Tuple::new(vec![
+            Value::String(table),
+            Value::Int8(row_count as i64),
+            Value::Int8(hstats.version_keys as i64),
+            Value::Int8(hstats.approx_bytes as i64),
+            Value::Int8(hstats.effective_horizon_ts as i64),
+            hstats
+                .oldest_version_ts
+                .map_or(Value::Null, |ts| Value::Int8(ts as i64)),
+            hstats.retention_secs.map_or(Value::Null, |s| Value::Int8(s as i64)),
+        ]));
     }
     Ok(rows)
 }

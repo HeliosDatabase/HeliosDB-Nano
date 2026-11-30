@@ -6,15 +6,14 @@ allowed-tools: Bash(heliosdb-nano *), Bash(psql *), Read
 
 # Database Branching — Fork-Test-Discard Sandboxes
 
-**Verified against HeliosDB-Nano 4.42.0.** Syntax below matches the green test suite
+**Verified against HeliosDB-Nano 5.0.** Syntax below matches the green test suite
 (`tests/branch_sql_integration_tests.rs`, `tests/branch_merge_surface_tests.rs`,
-`tests/branch_session_isolation.rs`, `tests/branch_write_isolation.rs`,
-`tests/branch_schema_isolation.rs`, `tests/branch_fork_point.rs`).
+`tests/branch_merge3_matrix.rs`, `tests/branch_session_isolation.rs`,
+`tests/branch_write_isolation.rs`, `tests/branch_schema_isolation.rs`,
+`tests/branch_fork_point.rs`).
 
-Branches are ephemeral copy-on-write forks. The recommended lifecycle is
-**fork → test → discard**: create a branch, run the risky work there, validate,
-then `DROP` the branch and (if the change passed) re-apply the validated SQL to
-`main`.
+Branches are copy-on-write forks supporting both **fork → test → merge** (three-way
+merge with `'fail'` conflict detection by default) and **fork → test → discard**.
 
 ## A branch is a fork
 
@@ -97,7 +96,7 @@ changed after it. `AS OF NOW` always works, and so does a time after the last su
 time, as it always was. Since 4.42.0 every `UPDATE` and `DELETE` is versioned, the autocommit primary-key fast path
 and the extended protocol's multi-row statements included (before, they recorded no version, and `AS OF` showed such a
 row as of its last versioned write). This is the same for `SELECT … AS OF` and for a branch anchored there.
-`SELECT … AS OF` on a session bound to a branch is refused (`0A000`): only main has history.
+`SELECT … AS OF` on a session bound to a branch reads the parent's history at or before the fork point and the branch's own overlay history after the fork point; `hdb_branch_diff('dev AS OF …', 'main')` accepts `AS OF` on either side.
 
 **A branch created by an earlier release** has no recorded fork point. It reads what its parent held when
 4.42.0 first opened the store, and from then on it is a fork. `AS OF` it was given is not honoured.

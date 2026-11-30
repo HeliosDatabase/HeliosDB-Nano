@@ -8,8 +8,15 @@
 //!   physical standby, spec R1 §3 — [`KeyRotationStanding`])
 
 use crate::config::KeySource;
-use crate::crypto::{derive_key_from_password, EncryptionKey};
+use crate::crypto::envelope::{
+    encrypt_envelope_frame, encrypt_with_nonce, key_fingerprint, split_envelope_frame, try_decrypt_envelope_inner,
+    unlock_manifest, wrap_dek, CounterNonceGenerator, DataKeyState, EncryptionKeyStatus, EnvelopeManifest,
+    RuntimeDataKey, WrappedDataKeyRecord, DEFAULT_INVOCATION_WARN_FRACTION, GCM_INVOCATION_BOUND,
+};
+use crate::crypto::{derive_key_from_password, try_decrypt, DecryptAttempt, EncryptionKey};
 use crate::{Error, Result};
+use parking_lot::RwLock;
+use std::collections::BTreeMap;
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -117,6 +124,106 @@ impl KeyRotationStanding {
             )),
         }
     }
+
+    /// Data-key rotation (`ALTER SYSTEM ROTATE DATA KEY`) wraps the new DEK under the
+    /// shared KEK inside `meta:tde:envelope`, which travels in the physical replication
+    /// stream so standbys follow automatically. Only a standby itself refuses rotating locally.
+    pub fn refusal_for_data_key(&self) -> Option<String> {
+        match &self.kind {
+            Standing::PhysicalStandby => self.refusal(),
+            _ => None,
+        }
+    }
+}
+
+/// Interior-mutable envelope keyring state for KEK/DEK hierarchy and online rotation.
+struct EnvelopeRuntime {
+    kek: Zeroizing<EncryptionKey>,
+    kek_rotated_at_secs: Option<u64>,
+    kek_salt: Option<Vec<u8>>,
+    active_key_id: u16,
+    envelope_enabled: bool,
+    keys: BTreeMap<u16, RuntimeDataKey>,
+    reencrypt_cursor: Option<Vec<u8>>,
+    reencrypt_values_done: u64,
+    reencrypt_values_total: u64,
+    rotation_interval_days: u64,
+    warn_fraction: f64,
+}
+
+impl EnvelopeRuntime {
+    fn new_initial(initial_key: EncryptionKey) -> Self {
+        let now = now_unix_secs();
+        let fp = key_fingerprint(&initial_key);
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            0,
+            RuntimeDataKey {
+                key_id: 0,
+                state: DataKeyState::Active,
+                key: Some(Zeroizing::new(initial_key)),
+                fingerprint: fp,
+                created_at_secs: now,
+                retired_at_secs: None,
+                nonces: CounterNonceGenerator::new(0),
+            },
+        );
+        Self {
+            kek: Zeroizing::new(initial_key),
+            kek_rotated_at_secs: None,
+            kek_salt: None,
+            active_key_id: 0,
+            envelope_enabled: false,
+            keys,
+            reencrypt_cursor: None,
+            reencrypt_values_done: 0,
+            reencrypt_values_total: 0,
+            rotation_interval_days: 90,
+            warn_fraction: DEFAULT_INVOCATION_WARN_FRACTION,
+        }
+    }
+
+    fn export_manifest(&self) -> Result<EnvelopeManifest> {
+        let mut recs = Vec::with_capacity(self.keys.len());
+        for (&id, rt) in &self.keys {
+            let wrapped = match (&rt.state, &rt.key) {
+                (DataKeyState::Retired, _) => None,
+                (_, Some(dek)) => Some(wrap_dek(&self.kek, id, dek)?),
+                (_, None) => {
+                    return Err(Error::encryption(format!(
+                        "Cannot export envelope manifest: non-retired key_id {id} has no key material"
+                    )));
+                }
+            };
+            recs.push(WrappedDataKeyRecord {
+                key_id: id,
+                state: rt.state,
+                wrapped_key: wrapped,
+                fingerprint: rt.fingerprint.clone(),
+                created_at_secs: rt.created_at_secs,
+                retired_at_secs: rt.retired_at_secs,
+                invocations: rt.nonces.invocations(),
+            });
+        }
+        Ok(EnvelopeManifest {
+            format_version: 1,
+            active_key_id: self.active_key_id,
+            kek_fingerprint: key_fingerprint(&self.kek),
+            kek_rotated_at_secs: self.kek_rotated_at_secs,
+            kek_salt: self.kek_salt.clone(),
+            keys: recs,
+            reencrypt_cursor: self.reencrypt_cursor.clone(),
+            reencrypt_values_done: self.reencrypt_values_done,
+            reencrypt_values_total: self.reencrypt_values_total,
+        })
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Key manager for secure encryption key handling
@@ -129,6 +236,8 @@ pub struct KeyManager {
     source: KeySource,
     /// Rotation metadata
     rotation_metadata: Option<KeyRotationMetadata>,
+    /// Envelope keyring (KEK + versioned DEKs + collision-free counter nonces)
+    envelope: RwLock<EnvelopeRuntime>,
 }
 
 impl KeyManager {
@@ -141,7 +250,13 @@ impl KeyManager {
             previous_key: None,
             source: source.clone(),
             rotation_metadata: None,
+            envelope: RwLock::new(EnvelopeRuntime::new_initial(key)),
         })
+    }
+
+    /// Load a raw 256-bit key from any `KeySource` (used by `ALTER SYSTEM ROTATE KEY ENCRYPTION KEY`).
+    pub fn resolve_key_source(source: &KeySource) -> Result<EncryptionKey> {
+        Self::load_key_from_source(source)
     }
 
     /// Load key from the configured source
@@ -221,18 +336,348 @@ impl KeyManager {
         }
 
         let key = derive_key_from_password(password, salt)?;
+        let mut rt = EnvelopeRuntime::new_initial(key);
+        rt.kek_salt = Some(salt.to_vec());
 
         Ok(Self {
             key: Zeroizing::new(key),
             previous_key: None,
             source: KeySource::Environment("password-derived".to_string()),
             rotation_metadata: None,
+            envelope: RwLock::new(rt),
         })
     }
 
     /// Get a reference to the encryption key
     pub fn key(&self) -> &EncryptionKey {
         &self.key
+    }
+
+    /// Configure rotation warning interval (days) and invocation warning fraction (`0.0..=1.0`).
+    pub fn set_rotation_policy(&self, rotation_interval_days: u64, warn_fraction: f64) {
+        let mut guard = self.envelope.write();
+        guard.rotation_interval_days = rotation_interval_days;
+        guard.warn_fraction = warn_fraction.clamp(0.01, 1.0);
+    }
+
+    /// Active DEK `(key_id, key_bytes)` for sealing values and deriving backup keys.
+    pub fn active_data_key(&self) -> Result<(u16, EncryptionKey)> {
+        let guard = self.envelope.read();
+        let active_id = guard.active_key_id;
+        let dek = guard
+            .keys
+            .get(&active_id)
+            .and_then(|rt| rt.key.as_ref().map(|z| **z))
+            .ok_or_else(|| Error::encryption(format!("Active data key {active_id} is unavailable")))?;
+        Ok((active_id, dek))
+    }
+
+    /// Look up any unlocked DEK by `key_id` (used when opening sealed backups).
+    pub fn data_key_by_id(&self, key_id: u16) -> Option<EncryptionKey> {
+        let guard = self.envelope.read();
+        guard
+            .keys
+            .get(&key_id)
+            .and_then(|rt| rt.key.as_ref().map(|z| **z))
+            .or_else(|| (key_id == 0).then_some(*self.key))
+    }
+
+    /// Seal `plaintext` using the active DEK and collision-free `CounterNonceGenerator`.
+    ///
+    /// When `active_key_id == 0` and no envelope rotation has been performed yet, emits a
+    /// standard 4.42.0-compatible frame (`nonce(12) || ct || tag(16)`) with a collision-free
+    /// nonce; once envelope DEKs (`key_id >= 1` or `envelope_enabled`) are active, emits a
+    /// tagged `HENV || key_id || nonce(12) || ct || tag(16)` frame.
+    pub fn seal_value(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let guard = self.envelope.read();
+        let active_id = guard.active_key_id;
+        let envelope_enabled = guard.envelope_enabled || active_id > 0;
+        let warn_threshold = ((GCM_INVOCATION_BOUND as f64) * guard.warn_fraction) as u64;
+        let Some(rt) = guard.keys.get(&active_id) else {
+            return Err(Error::encryption(format!("Active data key {active_id} missing")));
+        };
+        let Some(dek) = rt.key.as_ref() else {
+            return Err(Error::encryption(format!("Active data key {active_id} is retired")));
+        };
+        let dek_copy: EncryptionKey = **dek;
+        let (nonce, invocations) = rt.nonces.next_nonce();
+        let warn_now = rt.nonces.check_and_latch_warning(warn_threshold.max(1));
+        let fp = rt.fingerprint.clone();
+        drop(guard);
+
+        if warn_now {
+            tracing::warn!(
+                key_id = active_id,
+                key_fingerprint = %fp,
+                invocations,
+                warn_threshold,
+                "Data encryption key is approaching its AEAD invocation warning threshold; manual rotation recommended (`ALTER SYSTEM ROTATE DATA KEY`)"
+            );
+        }
+
+        if envelope_enabled {
+            encrypt_envelope_frame(active_id, &dek_copy, &nonce, plaintext)
+        } else {
+            encrypt_with_nonce(&dek_copy, &nonce, plaintext)
+        }
+    }
+
+    /// Attempt to open `raw` against either a tagged `HENV` frame (`key_id` lookup) or a
+    /// legacy untagged `key_id = 0` / `previous_key` frame.
+    #[must_use]
+    pub fn try_open_value(&self, raw: &[u8]) -> DecryptAttempt {
+        if let Some((key_id, aad, inner)) = split_envelope_frame(raw) {
+            let dek_opt = {
+                let guard = self.envelope.read();
+                guard.keys.get(&key_id).and_then(|rt| rt.key.as_ref().map(|z| **z))
+            };
+            if let Some(dek) = dek_opt {
+                return try_decrypt_envelope_inner(&dek, aad, inner);
+            }
+            return DecryptAttempt::Unauthenticated;
+        }
+
+        let key0_opt = {
+            let guard = self.envelope.read();
+            guard.keys.get(&0).and_then(|rt| rt.key.as_ref().map(|z| **z))
+        };
+        if let Some(k0) = key0_opt {
+            if let DecryptAttempt::Authenticated(pt) = try_decrypt(&k0, raw) {
+                return DecryptAttempt::Authenticated(pt);
+            }
+        }
+        if let DecryptAttempt::Authenticated(pt) = try_decrypt(&self.key, raw) {
+            return DecryptAttempt::Authenticated(pt);
+        }
+        if let Some(prev) = &self.previous_key {
+            if let DecryptAttempt::Authenticated(pt) = try_decrypt(prev, raw) {
+                return DecryptAttempt::Authenticated(pt);
+            }
+        }
+        DecryptAttempt::Unauthenticated
+    }
+
+    /// True if `raw` is already sealed under the currently active envelope DEK (`active_key_id`).
+    #[inline]
+    pub fn is_sealed_with_active_key(&self, raw: &[u8]) -> bool {
+        let active_id = self.envelope.read().active_key_id;
+        match split_envelope_frame(raw) {
+            Some((id, _, _)) => id == active_id,
+            None => false,
+        }
+    }
+
+    /// Inspect which `key_id` sealed `raw`, if `raw` is a valid ciphertext under any known key.
+    pub fn classify_frame_key_id(&self, raw: &[u8]) -> Option<u16> {
+        if let Some((key_id, aad, inner)) = split_envelope_frame(raw) {
+            let dek_opt = {
+                let guard = self.envelope.read();
+                guard.keys.get(&key_id).and_then(|rt| rt.key.as_ref().map(|z| **z))
+            };
+            if let Some(dek) = dek_opt {
+                if matches!(
+                    try_decrypt_envelope_inner(&dek, aad, inner),
+                    DecryptAttempt::Authenticated(_)
+                ) {
+                    return Some(key_id);
+                }
+            }
+            return None;
+        }
+        let key0_opt = {
+            let guard = self.envelope.read();
+            guard.keys.get(&0).and_then(|rt| rt.key.as_ref().map(|z| **z))
+        };
+        if let Some(k0) = key0_opt {
+            if matches!(try_decrypt(&k0, raw), DecryptAttempt::Authenticated(_)) {
+                return Some(0);
+            }
+        }
+        None
+    }
+
+    /// Load and unlock a persisted [`EnvelopeManifest`] at database open.
+    pub fn load_envelope_manifest(&self, manifest: EnvelopeManifest) -> Result<()> {
+        let mut guard = self.envelope.write();
+        let unlocked = unlock_manifest(&guard.kek, &manifest)?;
+        guard.active_key_id = manifest.active_key_id;
+        guard.kek_rotated_at_secs = manifest.kek_rotated_at_secs;
+        if manifest.kek_salt.is_some() {
+            guard.kek_salt = manifest.kek_salt;
+        }
+        guard.envelope_enabled = true;
+        guard.keys = unlocked;
+        guard.reencrypt_cursor = manifest.reencrypt_cursor;
+        guard.reencrypt_values_done = manifest.reencrypt_values_done;
+        guard.reencrypt_values_total = manifest.reencrypt_values_total;
+        Ok(())
+    }
+
+    /// Export the current [`EnvelopeManifest`] wrapped under the active KEK.
+    pub fn export_envelope_manifest(&self) -> Result<EnvelopeManifest> {
+        self.envelope.read().export_manifest()
+    }
+
+    /// Currently active DEK identifier (`0` before first `ROTATE DATA KEY`).
+    pub fn active_key_id(&self) -> u16 {
+        self.envelope.read().active_key_id
+    }
+
+    /// Fingerprint of the active KEK.
+    pub fn kek_fingerprint(&self) -> String {
+        key_fingerprint(&self.envelope.read().kek)
+    }
+
+    /// True once envelope DEK wrapping is active (`active_key_id > 0` or KEK rotated).
+    pub fn envelope_enabled(&self) -> bool {
+        let g = self.envelope.read();
+        g.envelope_enabled || g.active_key_id > 0
+    }
+
+    /// Invocation threshold at which `rotation_due` latches for a DEK.
+    pub fn invocation_warn_threshold(&self) -> u64 {
+        let g = self.envelope.read();
+        (((GCM_INVOCATION_BOUND as f64) * g.warn_fraction) as u64).max(1)
+    }
+
+    /// Re-wrap all DEKs (including `key_id = 0` legacy key) under `new_kek` atomically without
+    /// rewriting any row on disk (`ALTER SYSTEM ROTATE KEY ENCRYPTION KEY`).
+    pub fn rotate_kek(
+        &self,
+        expected_from: Option<&EncryptionKey>,
+        new_kek: EncryptionKey,
+        standing: &KeyRotationStanding,
+    ) -> Result<EnvelopeManifest> {
+        if let Some(reason) = standing.refusal() {
+            return Err(Error::encryption(reason));
+        }
+        let mut guard = self.envelope.write();
+        if let Some(expected) = expected_from {
+            if *guard.kek != *expected {
+                return Err(Error::encryption(
+                    "ROTATE KEY ENCRYPTION KEY FROM source does not match the active key-encryption key",
+                ));
+            }
+        }
+        guard.kek = Zeroizing::new(new_kek);
+        guard.kek_rotated_at_secs = Some(now_unix_secs());
+        guard.envelope_enabled = true;
+        guard.export_manifest()
+    }
+
+    /// Mint and activate a new random 256-bit DEK (`ALTER SYSTEM ROTATE DATA KEY`), transitioning
+    /// prior active DEKs to `Retiring` and resetting the resumable background re-encryption cursor.
+    pub fn rotate_data_key(&self, standing: &KeyRotationStanding) -> Result<(u16, EnvelopeManifest)> {
+        if let Some(reason) = standing.refusal_for_data_key() {
+            return Err(Error::encryption(reason));
+        }
+        let mut guard = self.envelope.write();
+        let next_id = guard
+            .keys
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| Error::encryption("Maximum data key ID (65535) reached"))?;
+        for rt in guard.keys.values_mut() {
+            if rt.state == DataKeyState::Active {
+                rt.state = DataKeyState::Retiring;
+            }
+        }
+        let new_dek: EncryptionKey = rand::random();
+        let now = now_unix_secs();
+        let fp = key_fingerprint(&new_dek);
+        guard.keys.insert(
+            next_id,
+            RuntimeDataKey {
+                key_id: next_id,
+                state: DataKeyState::Active,
+                key: Some(Zeroizing::new(new_dek)),
+                fingerprint: fp,
+                created_at_secs: now,
+                retired_at_secs: None,
+                nonces: CounterNonceGenerator::new(0),
+            },
+        );
+        guard.active_key_id = next_id;
+        guard.envelope_enabled = true;
+        guard.reencrypt_cursor = Some(Vec::new());
+        guard.reencrypt_values_done = 0;
+        guard.reencrypt_values_total = 0;
+        let manifest = guard.export_manifest()?;
+        Ok((next_id, manifest))
+    }
+
+    /// Update resumable re-encryption progress and retire any `Retiring` DEK with 0 remaining
+    /// values on disk once a full pass completes (`cursor == None`).
+    pub fn update_reencrypt_progress(
+        &self,
+        cursor: Option<Vec<u8>>,
+        done: u64,
+        total: u64,
+        on_disk_counts: Option<&BTreeMap<u16, u64>>,
+    ) -> Result<EnvelopeManifest> {
+        let mut guard = self.envelope.write();
+        guard.reencrypt_cursor = cursor.clone();
+        guard.reencrypt_values_done = done;
+        guard.reencrypt_values_total = total;
+        if cursor.is_none() {
+            if let Some(counts) = on_disk_counts {
+                let now = now_unix_secs();
+                for (&id, rt) in &mut guard.keys {
+                    if rt.state == DataKeyState::Retiring && counts.get(&id).copied().unwrap_or(0) == 0 {
+                        rt.state = DataKeyState::Retired;
+                        rt.key = None;
+                        rt.retired_at_secs = Some(now);
+                    }
+                }
+            }
+        }
+        guard.export_manifest()
+    }
+
+    /// Read current resumable re-encryption cursor (`Some(cursor)` while re-encryption is active).
+    pub fn reencrypt_cursor(&self) -> Option<Vec<u8>> {
+        self.envelope.read().reencrypt_cursor.clone()
+    }
+
+    /// Snapshot status rows for `hdb_encryption_status` and Prometheus `/metrics`.
+    pub fn encryption_status(&self, on_disk_counts: &BTreeMap<u16, u64>) -> Vec<EncryptionKeyStatus> {
+        let guard = self.envelope.read();
+        let now = now_unix_secs();
+        let kek_fp = key_fingerprint(&guard.kek);
+        let warn_invocations = ((GCM_INVOCATION_BOUND as f64) * guard.warn_fraction) as u64;
+        let max_age_secs = guard.rotation_interval_days.saturating_mul(86_400);
+        let pct = if guard.reencrypt_cursor.is_none() {
+            100u8
+        } else if guard.reencrypt_values_total == 0 {
+            0u8
+        } else {
+            ((guard.reencrypt_values_done.saturating_mul(100)) / guard.reencrypt_values_total).min(99) as u8
+        };
+
+        guard
+            .keys
+            .values()
+            .map(|rt| {
+                let inv = rt.nonces.invocations();
+                let age_due = max_age_secs > 0 && now.saturating_sub(rt.created_at_secs) >= max_age_secs;
+                let inv_due = inv >= warn_invocations.max(1);
+                EncryptionKeyStatus {
+                    key_id: rt.key_id,
+                    state: rt.state.as_str().to_string(),
+                    fingerprint: rt.fingerprint.clone(),
+                    created_at_secs: rt.created_at_secs,
+                    retired_at_secs: rt.retired_at_secs,
+                    invocations: inv,
+                    values_on_disk: on_disk_counts.get(&rt.key_id).copied().unwrap_or(0),
+                    reencrypt_percent: pct,
+                    rotation_due: rt.state == DataKeyState::Active && (age_due || inv_due),
+                    kek_fingerprint: kek_fp.clone(),
+                }
+            })
+            .collect()
     }
 
     /// Get the key source (for auditing)
@@ -249,6 +694,7 @@ impl KeyManager {
             previous_key: None,
             source: KeySource::Environment("generated".to_string()),
             rotation_metadata: None,
+            envelope: RwLock::new(EnvelopeRuntime::new_initial(key)),
         }
     }
 

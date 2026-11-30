@@ -1137,6 +1137,13 @@ impl PhysicalApplier {
     /// dictionaries go again in [`Self::publish`], after the bump, which refuses a fill
     /// that read the old ones and landed in between.
     fn publish_row_reading_state(&self, touched: &Touched, state: &mut ApplierState) {
+        if touched.tde_envelope {
+            if let Some(km) = self.engine.key_manager_arc() {
+                if let Err(error) = crate::storage::tde::load_envelope_if_present(self.writer.db(), &km) {
+                    warn!("physical applier: failed to reload TDE envelope manifest: {}", error);
+                }
+            }
+        }
         if touched.dictionaries {
             self.engine.forget_cached_dictionaries();
         }
@@ -2274,6 +2281,8 @@ struct Touched {
     vgc_watermark: bool,
     /// Spec P5.1: the run wrote (or deleted) `repl:epoch`.
     epoch: bool,
+    /// Envelope keyring manifest (`meta:tde:envelope`) updated on primary (`ROTATE DATA KEY`).
+    tde_envelope: bool,
     /// Catalog keys for the listener.
     catalog: BTreeMap<Vec<u8>, KeyClass>,
     unknown: Vec<Vec<u8>>,
@@ -2481,6 +2490,12 @@ impl Touched {
             // sentinels (checked at open), GC anchors, the legacy counter key,
             // legacy snapshot maps, and the sync change log. Delta allocator
             // evidence below raises volatile state for later promotion.
+            KeyClass::MetaTdeKeyCheck => {
+                if key == crate::storage::tde::ENVELOPE_MANIFEST_KEY {
+                    self.tde_envelope = true;
+                    self.fixes_decoding = true;
+                }
+            }
             KeyClass::WalEntries
             | KeyClass::WalLastLsn
             | KeyClass::WalCheckpoint
@@ -2492,7 +2507,6 @@ impl Touched {
             | KeyClass::IdxSnapMarker
             | KeyClass::VecSnap
             | KeyClass::VecSnapMarker
-            | KeyClass::MetaTdeKeyCheck
             | KeyClass::ElideSentinel
             | KeyClass::VgcAnchor
             | KeyClass::LegacyCounter

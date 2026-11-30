@@ -143,18 +143,19 @@ impl ContentAddressedStore {
     pub fn resolve(db: &DB, hash: &[u8; 32], target_type: &DataType) -> Result<Value> {
         let key = Self::cas_key(hash);
 
-        let bytes = db
+        let raw = db
             .get(&key)
             .map_err(|e| Error::storage(format!("CAS resolve failed: {}", e)))?
             .ok_or_else(|| Error::storage(format!("CAS reference not found: {}", hex::encode(&hash[..8]))))?;
+        let bytes = super::tde::open_db_owned(db, &key, raw)?;
 
         match target_type {
             DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Json | DataType::Jsonb => {
-                let s = String::from_utf8(bytes.to_vec())
+                let s = String::from_utf8(bytes)
                     .map_err(|e| Error::storage(format!("CAS value not valid UTF-8: {}", e)))?;
                 Ok(Value::String(s))
             }
-            DataType::Bytea => Ok(Value::Bytes(bytes.to_vec())),
+            DataType::Bytea => Ok(Value::Bytes(bytes)),
             _ => Err(Error::storage(format!(
                 "Invalid CAS target type: {}. Expected Text or Bytea.",
                 target_type
@@ -173,9 +174,13 @@ impl ContentAddressedStore {
     /// Get the size of a stored CAS value
     pub fn get_size(db: &DB, hash: &[u8; 32]) -> Result<Option<usize>> {
         let key = Self::cas_key(hash);
-        db.get(&key)
-            .map(|opt| opt.map(|v| v.len()))
-            .map_err(|e| Error::storage(format!("CAS size check failed: {}", e)))
+        match db
+            .get(&key)
+            .map_err(|e| Error::storage(format!("CAS size check failed: {}", e)))?
+        {
+            Some(raw) => Ok(Some(super::tde::open_db_ref(db, &key, &raw)?.len())),
+            None => Ok(None),
+        }
     }
 
     /// Delete a CAS entry (use with caution - may break references)

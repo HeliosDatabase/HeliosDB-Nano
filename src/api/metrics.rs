@@ -120,6 +120,21 @@ pub fn render() -> String {
         "Audit records that could not be written.",
         failures,
     );
+    let (enc_invocations, enc_due) = crate::storage::tde::aggregate_encryption_metrics();
+    family(
+        &mut out,
+        "heliosdb_encryption_invocations_total",
+        "counter",
+        "Total AEAD seal invocations across active data keys.",
+        enc_invocations,
+    );
+    family(
+        &mut out,
+        "heliosdb_encryption_rotation_due",
+        "gauge",
+        "1 when any active data key is due for manual rotation.",
+        u8::from(enc_due),
+    );
     if let Ok(sources) = SOURCES.read() {
         for source in sources.iter() {
             source(&mut out);

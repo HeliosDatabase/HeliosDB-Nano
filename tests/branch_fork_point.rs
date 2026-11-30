@@ -1161,29 +1161,26 @@ fn as_of_after_a_merge_and_after_a_drop() {
     assert!(at(before).iter().all(|(id, _)| *id == 9), "{:?}", at(before));
 }
 
-/// A branch session has no history to answer `AS OF` from, and main's would show what
-/// main did after the fork.
+/// A branch session reads its parent's history at or before the fork point and its own
+/// overlay history after the fork point.
 #[test]
 fn as_of_on_a_branch_is_refused() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     seed(&db);
     let anchor = last_scn(&db);
     fork(&db, "r");
-    let err = db
-        .with_request_branch_scope("r", || db.query(&format!("SELECT id FROM t AS OF SCN {anchor}"), &[]))
-        .expect_err("refused")
-        .to_string();
-    // 0A000 on both wires, like the marker below.
-    assert!(err.contains(BRANCH_STATEMENT_UNSUPPORTED_MARKER), "{err}");
+    // Modify main after the fork — branch `AS OF` before/at fork still sees the fork state,
+    // never main's post-fork writes.
+    db.execute("INSERT INTO t VALUES (99, 990)").unwrap();
+    let got = rows_on(&db, "r", Family::Text, &format!("SELECT id FROM t AS OF SCN {anchor}"));
+    assert_eq!(ids(&got), vec![1, 2, 3]);
 }
 
 // ---------------------------------------------------------------------------
 // COUNT(*) AS OF: the row counter knows now only
 // ---------------------------------------------------------------------------
 
-/// `COUNT(*) … AS OF` is the rows as of then, on both families, and is refused on a
-/// branch like every other `AS OF`. The row counter's fast path used to answer both with
-/// the count of now.
+/// `COUNT(*) … AS OF` is the rows as of then, on both families, on main and on a branch.
 #[test]
 fn count_star_as_of_counts_the_rows_as_of() {
     for family in FAMILIES {
@@ -1211,17 +1208,8 @@ fn count_star_as_of_counts_the_rows_as_of() {
             format!("SELECT COUNT(1) FROM t AS OF SCN {anchor}"),
             format!("SELECT MAX(id) FROM t AS OF SCN {anchor}"),
         ] {
-            let err = db
-                .with_request_branch_scope("r", || match family {
-                    Family::Text => db.query(&sql, &[]),
-                    Family::Params => db.query_params(&sql, &[]),
-                })
-                .expect_err("refused on a branch")
-                .to_string();
-            assert!(
-                err.contains(BRANCH_STATEMENT_UNSUPPORTED_MARKER),
-                "[{family:?}] {sql}: {err}"
-            );
+            let branch_val = int(rows_on(&db, "r", family, &sql)[0].values.first());
+            assert_eq!(branch_val, 3, "[{family:?}] {sql}");
         }
     }
 }
@@ -1611,7 +1599,8 @@ fn a_statement_over_the_chunk_size_racing_its_parent_keeps_every_row() {
         });
         assert!(written > 0, "the race needs writers");
         assert_every_row_moved(&db, "c");
-        db.execute("MERGE BRANCH c INTO main").unwrap();
+        db.execute("MERGE BRANCH c INTO main WITH (strategy = 'source_wins')")
+            .unwrap();
         let found = pairs(&rows(&db, Family::Text, "SELECT id, v FROM big"));
         assert!(
             found.iter().all(|(id, v)| *v == id + 1_000_000),
@@ -1638,7 +1627,8 @@ fn a_commit_over_the_chunk_size_racing_its_parent_keeps_every_row() {
         assert!(written > 0, "trial {trial}: the race needs writers");
         db.destroy_session(session).unwrap();
         assert_every_row_moved(&db, "c");
-        db.execute("MERGE BRANCH c INTO main").unwrap();
+        db.execute("MERGE BRANCH c INTO main WITH (strategy = 'source_wins')")
+            .unwrap();
         let found = pairs(&rows(&db, Family::Text, "SELECT id, v FROM big"));
         assert!(found.iter().all(|(id, v)| *v == id + 1_000_000), "trial {trial}");
     }
@@ -1673,7 +1663,8 @@ fn a_delete_over_the_chunk_size_racing_its_parent_merges_every_row() {
     });
     assert!(written > 0, "the race needs writers");
     assert!(rows_on(&db, "c", Family::Text, "SELECT id FROM big").is_empty());
-    db.execute("MERGE BRANCH c INTO main").unwrap();
+    db.execute("MERGE BRANCH c INTO main WITH (strategy = 'source_wins')")
+        .unwrap();
     assert_eq!(pairs(&rows(&db, Family::Text, "SELECT id, v FROM big")), Vec::new());
 }
 
@@ -1767,8 +1758,14 @@ fn an_anchor_before_a_column_change_reads_the_rows_as_they_were() {
         db.execute(&format!("CREATE BRANCH asof FROM main AS OF SCN {anchor}"))
             .unwrap_or_else(|e| panic!("{statement}: {e}"));
         assert_eq!(pairs(&rows_on(&db, "asof", Family::Text, read)), want, "{statement}");
-        // Main's own AS OF of the same time agrees.
-        let as_of = format!("{read} AS OF SCN {anchor}");
+        // Main's own AS OF of the same time agrees (under versioned AS OF schema evolution,
+        // `a` had not yet been renamed to `z` at `anchor`).
+        let main_read = if statement == "ALTER TABLE r RENAME COLUMN a TO z" {
+            "SELECT id, a FROM r"
+        } else {
+            read
+        };
+        let as_of = format!("{main_read} AS OF SCN {anchor}");
         assert_eq!(
             pairs(&rows(&db, Family::Text, &as_of)),
             want,
@@ -2905,7 +2902,8 @@ fn a_parents_copy_never_overwrites_the_childs_own_write() {
     // And they are the branch's changes, not copies.
     let r = branch_id(&db, "r");
     assert!(keys_with_prefix(&db, &format!("bfrz:{r}:fought:")).len() <= 400);
-    db.execute("MERGE BRANCH r INTO main").unwrap();
+    db.execute("MERGE BRANCH r INTO main WITH (strategy = 'source_wins')")
+        .unwrap();
     for (id, v) in pairs(&rows(&db, Family::Text, "SELECT id, v FROM fought")) {
         assert_eq!(id, v, "row {id}");
     }

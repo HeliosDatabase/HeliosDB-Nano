@@ -10,10 +10,15 @@ mod manager;
 pub(crate) mod sql_text;
 mod verify;
 
-pub use format::{CompressionType, DumpFormat, DumpMetadata as FormatMetadata, DUMP_MAGIC_NUMBER, DUMP_VERSION};
-pub use manager::{
-    CommentDump, DatabaseInterface, DatabaseRestoreInterface, DirtyTracker, DumpManager, DumpMetadata, DumpMode,
-    DumpOptions, DumpOutputFormat, DumpReport, DumpSnapshot, DumpType, IndexDump, IndexMetadata, PartitionDump,
-    RestoreExisting, RestoreOptions, RestoreReport, RestoreSelection, RestoreValidation, RowSecurityDump,
-    SchemaObjects, SequenceDump, SqlDialect, SqlDumpOptions, TriggerDump, ViewDump,
+pub use format::{
+    CompressionType, DumpFormat, DumpManifest, DumpMetadata as FormatMetadata, DumpSectionDigest, DUMP_MAGIC_NUMBER,
+    DUMP_VERSION,
 };
+pub use manager::{
+    CommentDump, DatabaseInterface, DatabaseRestoreInterface, DirtyTracker, DumpEncryptionSecret, DumpExtraOptions,
+    DumpManager, DumpMetadata, DumpMode, DumpOptions, DumpOutputFormat, DumpReport, DumpSnapshot, DumpType,
+    ExtendedDumpObjects, IndexDump, IndexMetadata, MaterializedViewDump, PartitionDump, RestoreExisting,
+    RestoreOptions, RestoreReport, RestoreSelection, RestoreValidation, RowSecurityDump, SchemaObjects, SequenceDump,
+    SqlDialect, SqlDumpOptions, TriggerDump, ViewDump,
+};
+pub use verify::{verify_dump_file, verify_dump_file_with_secret, DumpLayout};

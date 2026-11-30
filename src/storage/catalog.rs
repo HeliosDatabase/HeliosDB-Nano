@@ -1994,6 +1994,14 @@ impl<'a> Catalog<'a> {
             }
         }
 
+        // Follow table identity across `ALTER TABLE ... RENAME TO` when `as_of_ts` predates a rename.
+        if let Some((_, idx, epochs)) = super::rename_lineage::find_epoch_for_as_of(self.storage, table_name, as_of_ts)?
+        {
+            if let Some(epoch) = epochs.get(idx) {
+                return super::rename_lineage::epoch_schema_as_of(self.storage, table_name, epoch, as_of_ts);
+            }
+        }
+
         let key = Self::table_metadata_key(table_name);
         let mut schema = match super::catalog_history::lookup_as_of(self.storage, &key, as_of_ts)? {
             Some(bytes) => bincode::deserialize::<Schema>(&bytes)
@@ -3379,6 +3387,15 @@ impl<'a> Catalog<'a> {
         crate::rls::store::stage_table_drop(self.storage, table_name, batch);
         // sprinter 6bc4a4040eb7 (B3 fix pass): a later CREATE of the name is
         // another table, with another id.
+        if let Ok(Some(inc_id)) = self.main_table_incarnation(table_name) {
+            if let Ok(epochs) = super::rename_lineage::load_lineage(self.storage, inc_id) {
+                for ep in epochs {
+                    batch.delete(super::table_layout::TableLayout::key(&ep.archive_table));
+                    let _ = self.stage_history_purge_intent(&ep.archive_table, batch);
+                }
+            }
+            batch.delete(super::rename_lineage::lineage_key(inc_id));
+        }
         batch.delete(Self::table_incarnation_key(table_name));
         batch.delete(Self::table_shape_key(table_name));
         // Spec R5.5: a later CREATE of the name starts a history of its own.
@@ -5333,7 +5350,19 @@ impl<'a> Catalog<'a> {
         // sprinter 6bc4a4040eb7 (B3 fix pass): a renamed table is the same
         // table — its incarnation id moves with it, in the batch that moves its
         // schema, whichever rename this is (the MV swap and WAL replay too).
-        let incarnation = self.storage.get(&Self::table_incarnation_key(old_name))?;
+        let mut incarnation = self.storage.get(&Self::table_incarnation_key(old_name))?;
+        let lineage_incarnation: Option<u64> = if move_side_records && self.storage.time_travel_enabled() {
+            let decoded = incarnation
+                .as_deref()
+                .and_then(|b| bincode::deserialize::<u64>(b).ok())
+                .unwrap_or_else(super::branch_catalog::fresh_table_incarnation);
+            if incarnation.is_none() {
+                incarnation = bincode::serialize(&decoded).ok();
+            }
+            Some(decoded)
+        } else {
+            None
+        };
 
         // The two values this batch SYNTHESIZES — the schema blob and the row
         // counter — are in-memory plaintext (`schema_bytes` was just serialized
@@ -5426,6 +5455,31 @@ impl<'a> Catalog<'a> {
         batch.delete(Self::history_purge_key(new_name));
         self.stage_history_purge_intent(old_name, batch)?;
         let changed_at = self.storage.next_timestamp();
+        let rename_archive_table = if let Some(inc_id) = lineage_incarnation {
+            let archive_tbl = super::rename_lineage::archive_table_name(inc_id, changed_at);
+            super::rename_lineage::stage_catalog_and_layout_archive(
+                self.storage,
+                old_name,
+                &archive_tbl,
+                changed_at,
+                batch,
+            )?;
+            super::rename_lineage::stage_append_lineage(
+                self.storage,
+                inc_id,
+                super::rename_lineage::RenameLineageEpoch {
+                    from_name: old_name.to_string(),
+                    archive_table: archive_tbl.clone(),
+                    renamed_at: changed_at,
+                    highest_row,
+                    schema_at_rename: schema.clone(),
+                },
+                batch,
+            )?;
+            Some(archive_tbl)
+        } else {
+            None
+        };
         self.stage_rename_shape_records(old_name, new_name, move_side_records, highest_row, changed_at, batch)?;
         // Spec R5.5: the rename's own `snapshot:` record, in its batch. `AS OF TIMESTAMP`
         // reads at the newest snapshot at or before the time, and a rename wrote none: a
@@ -5601,6 +5655,9 @@ impl<'a> Catalog<'a> {
         // Spec R1 §4: the standbys' acknowledgement last, after the row
         // counter, the ART and index-definition moves and the caches.
         written.wait_replicated();
+        if let Some(archive_tbl) = &rename_archive_table {
+            let _ = super::rename_lineage::archive_pre_rename_row_history(self.storage, old_name, archive_tbl);
+        }
         // Sprinter 6bc4a4040eb7 (B4 fix pass): the old name's history, after every
         // other step of the rename, so a crash in it stops nothing else.
         self.finish_history_purge(old_name);

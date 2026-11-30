@@ -11,16 +11,12 @@
 # when a listed flag no longer exists, and when a [not_exercised] flag gains a test.
 
 [known_dead]
-dump --connection | admin-cli | accepted; the dump always reads the data directory
-restore --connection | admin-cli | accepted; the restore always writes the data directory
-start --dump-schedule | admin-cli | accepted; no dump is ever scheduled
 
 [not_exercised]
 archive gaps --config | ha-online
 archive prune --config | ha-online
 archive prune --disk-reserve | ha-online
 archive prune --recovery-window | ha-online
-dump --compression | backup
 promote --allow-insecure-replication-remote | ha-online
 promote --physical-frame-timeout-secs | ha-online
 promote --physical-max-chunk-bytes | ha-online
@@ -45,9 +41,6 @@ recover --primary-server-name | ha-online
 recover --primary-tls-insecure-skip-verify | ha-online
 repl --dump-file | backup
 repl --dump-on-shutdown | backup
-restore --input | backup
-restore --target | backup
-restore --verify | backup
 resync --expected-history | ha-online
 resync --max-reconnects | ha-online
 resync --physical-frame-timeout-secs | ha-online

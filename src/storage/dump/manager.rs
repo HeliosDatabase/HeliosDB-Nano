@@ -302,6 +302,94 @@ pub struct ViewDump {
     pub query_sql: String,
 }
 
+/// Secret material used to seal or open an `HBAK0001` encrypted backup stream.
+#[derive(Clone)]
+pub enum DumpEncryptionSecret {
+    /// Raw 256-bit Data Encryption Key from the database's envelope hierarchy.
+    Dek([u8; 32]),
+    /// Operator passphrase (stretched with Argon2id per backup stream).
+    Passphrase(String),
+}
+
+impl std::fmt::Debug for DumpEncryptionSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dek(_) => f.write_str("DumpEncryptionSecret::Dek([REDACTED])"),
+            Self::Passphrase(_) => f.write_str("DumpEncryptionSecret::Passphrase([REDACTED])"),
+        }
+    }
+}
+
+/// Additional options for format-v4 complete dumps and online backups.
+#[derive(Debug, Clone, Default)]
+pub struct DumpExtraOptions {
+    /// Include `ALTER SYSTEM` persistent overrides (`heliosdb.auto.toml`).
+    pub with_settings: bool,
+    /// Include non-main database branches and their row/schema deltas.
+    pub with_branches: bool,
+    /// Include MVCC version history at or after this logical timestamp (`Some(0)` = all retained history).
+    pub history_since: Option<u64>,
+    /// Refresh materialized views on restore instead of carrying precomputed rows.
+    pub refresh_mvs_on_restore: bool,
+    /// Explicit backup encryption override (`None` = encrypt automatically when DB is encrypted).
+    pub encrypt: Option<bool>,
+    /// Allow writing an unsealed backup from an encrypted database (`--allow-plaintext`).
+    pub allow_plaintext: bool,
+    /// Omit role records (`meta:role:*`) when exporting (`--no-roles` / role-less restore tests).
+    pub no_roles: bool,
+    /// Explicit passphrase or key override for sealing a backup of an unencrypted database.
+    pub secret: Option<DumpEncryptionSecret>,
+}
+
+/// One materialized view carried in a v4 `OBJS` dump section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterializedViewDump {
+    /// Materialized view name.
+    pub name: String,
+    /// Serialized `MaterializedViewMetadata` record (`meta:mv:{name}`).
+    pub metadata_bytes: Vec<u8>,
+    /// Internal backing table name (`_mv_{name}`).
+    pub data_table: String,
+    /// Backing table schema.
+    pub schema: Schema,
+    /// Carried rows when `!refresh_on_restore`.
+    pub rows: Vec<Tuple>,
+    /// When `true`, restore executes `REFRESH MATERIALIZED VIEW` instead of inserting `rows`.
+    pub refresh_on_restore: bool,
+}
+
+/// Format-v4 `OBJS` payload carrying all database-wide catalog objects, materialized views,
+/// optional settings, optional branch deltas, and optional version history.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedDumpObjects {
+    /// Pre-schema catalog records (`meta:schema:*`, `meta:database:*`, `meta:enum_type:*`,
+    /// `meta:role:*`, `meta:role_oid_next`, `meta:tenant:*`, `meta:tenantplan:*`,
+    /// `meta:function:*`, `meta:procedure:*`) as `(key, logical_plaintext_bytes)`.
+    pub pre_schema_records: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Post-schema catalog records (`meta:acl:*`, `meta:relowner:*`, `meta:viewsec:*`).
+    pub post_schema_records: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Materialized views (definitions + carried rows or refresh flag).
+    pub materialized_views: Vec<MaterializedViewDump>,
+    /// Optional `ALTER SYSTEM` persistent TOML content (`--with-settings`).
+    pub alter_system_toml: Option<String>,
+    /// Optional branch catalog & overlay records (`branch:*`, `bdata:*`, `bdel:*`, `bmeta:*`).
+    pub branch_records: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Optional MVCC history records (`snapshot:*`, `v:*`, `v_idx:*`, `cath:*`).
+    pub history_records: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl ExtendedDumpObjects {
+    /// True when every collection is empty.
+    pub fn is_empty(&self) -> bool {
+        self.pre_schema_records.is_empty()
+            && self.post_schema_records.is_empty()
+            && self.materialized_views.is_empty()
+            && self.alter_system_toml.is_none()
+            && self.branch_records.is_empty()
+            && self.history_records.is_empty()
+    }
+}
+
 /// Dirty state tracker for incremental dumps
 pub struct DirtyTracker {
     /// Last dump timestamp
@@ -423,6 +511,21 @@ pub trait DatabaseInterface: Send + Sync {
     fn scan_table_at_dump_snapshot(&self, table: &str, snapshot: Option<&DumpSnapshot>) -> Result<Vec<Tuple>> {
         let _ = snapshot;
         self.scan_table(table)
+    }
+
+    /// Format v4: roles, grants, memberships, ownership, tenants, routines, materialized
+    /// views, schemas, databases, enum types, optional settings, branches, and history.
+    fn get_extended_objects(
+        &self,
+        _extra: &DumpExtraOptions,
+        _snapshot: Option<&DumpSnapshot>,
+    ) -> Result<ExtendedDumpObjects> {
+        Ok(ExtendedDumpObjects::default())
+    }
+
+    /// Active Data Encryption Key when the database is encrypted at rest (`None` when unencrypted).
+    fn active_backup_dek(&self) -> Option<[u8; 32]> {
+        None
     }
 }
 
@@ -570,6 +673,25 @@ pub trait DatabaseRestoreInterface {
         Err(Error::storage(
             "this restore target cannot recreate the dump's partitioned tables",
         ))
+    }
+
+    /// Format v4 Phase 1 (before views/policies): restore roles, schemas, databases,
+    /// enum types, tenants, and stored functions/procedures.
+    fn restore_extended_pre_schema(&mut self, objects: &ExtendedDumpObjects) -> Result<()> {
+        let _ = objects;
+        Ok(())
+    }
+
+    /// Format v4 Phase 2 (after views/policies/triggers): restore materialized views,
+    /// grants, ownership, optional settings, optional branches, and optional history.
+    fn restore_extended_post_schema(&mut self, objects: &ExtendedDumpObjects, schema_only: bool) -> Result<()> {
+        let _ = (objects, schema_only);
+        Ok(())
+    }
+
+    /// Active Data Encryption Key on the restore target, if encrypted at rest.
+    fn active_restore_dek(&self) -> Option<[u8; 32]> {
+        None
     }
 }
 
@@ -1187,6 +1309,68 @@ impl DumpManager {
         exclude: &[String],
         schema_only: bool,
     ) -> Result<DumpMetadata> {
+        self.create_full_dump_v4(
+            output_path,
+            db,
+            only,
+            exclude,
+            schema_only,
+            &DumpExtraOptions::default(),
+        )
+    }
+
+    /// Format-v4 full dump with complete database objects, SHA-256 manifest, and
+    /// `HBAK0001` authenticated backup sealing.
+    pub fn create_full_dump_v4<D: DatabaseInterface>(
+        &self,
+        output_path: &Path,
+        db: &D,
+        only: Option<&[String]>,
+        exclude: &[String],
+        schema_only: bool,
+        extra: &DumpExtraOptions,
+    ) -> Result<DumpMetadata> {
+        let db_dek = db.active_backup_dek();
+        let effective_secret: Option<DumpEncryptionSecret> = if let Some(explicit) = &extra.secret {
+            if extra.encrypt == Some(false) {
+                return Err(Error::config(
+                    "cannot specify both encrypt = false and an encryption key/passphrase",
+                ));
+            }
+            Some(explicit.clone())
+        } else if let Some(dek) = db_dek {
+            match extra.encrypt {
+                Some(false) if !extra.allow_plaintext => {
+                    return Err(Error::config(
+                        "refusing unencrypted backup of an encrypted database without --allow-plaintext",
+                    ));
+                }
+                Some(false) => None,
+                _ => Some(DumpEncryptionSecret::Dek(dek)),
+            }
+        } else if extra.encrypt == Some(true) {
+            return Err(Error::config(
+                "encrypt = true on an unencrypted database requires a passphrase or key file",
+            ));
+        } else {
+            None
+        };
+
+        // When sealing is enabled, stage the unsealed dump into a sibling temp file first,
+        // compute CRC32 + SHA-256 manifest, then stream-encrypt into `output_path`.
+        let temp_unsealed = effective_secret.as_ref().map(|_| {
+            let parent = output_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            parent.join(format!(
+                ".heliodump-stage-{}-{}.tmp",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ))
+        });
+        let write_target: &Path = temp_unsealed.as_deref().unwrap_or(output_path);
+
         let narrows = only.is_some() || !exclude.is_empty();
         if narrows {
             Self::refuse_unknown_tables(&db.list_tables()?, only, exclude)?;
@@ -1202,7 +1386,7 @@ impl DumpManager {
 
         // Open dump file
         let file =
-            File::create(output_path).map_err(|e| Error::storage(format!("Failed to create dump file: {}", e)))?;
+            File::create(write_target).map_err(|e| Error::storage(format!("Failed to create dump file: {}", e)))?;
         let mut writer = BufWriter::with_capacity(256 * 1024, file); // 256KB buffer
 
         // Write magic bytes and version
@@ -1406,8 +1590,55 @@ impl DumpManager {
             uncompressed_bytes += bytes.len() as u64;
         }
 
+        // Format v4: extended database objects (roles, grants, routines, MVs, tenants,
+        // schemas, enums, optional settings, optional branches, optional history).
+        if !narrows {
+            let mut ext = db.get_extended_objects(extra, snapshot.as_ref())?;
+            if schema_only {
+                for mv in &mut ext.materialized_views {
+                    mv.rows.clear();
+                    mv.refresh_on_restore = false;
+                }
+            }
+            if !ext.is_empty() {
+                let bytes = bincode::serialize(&ext)
+                    .map_err(|e| Error::storage(format!("Failed to serialize extended objects: {e}")))?;
+                writer
+                    .write_all(b"OBJS")
+                    .map_err(|e| Error::storage(format!("Failed to write OBJS marker: {e}")))?;
+                writer
+                    .write_all(&(bytes.len() as u32).to_le_bytes())
+                    .map_err(|e| Error::storage(format!("Failed to write OBJS length: {e}")))?;
+                writer
+                    .write_all(&bytes)
+                    .map_err(|e| Error::storage(format!("Failed to write OBJS payload: {e}")))?;
+                uncompressed_bytes += bytes.len() as u64;
+            }
+        }
+
         metadata.total_rows = total_rows;
         metadata.uncompressed_size = uncompressed_bytes;
+
+        // Flush sections so `compute_manifest_for_prefix` can hash the exact on-disk bytes,
+        // then append `MANI` + `ENDD`.
+        writer
+            .flush()
+            .map_err(|e| Error::storage(format!("Failed to flush sections before manifest: {e}")))?;
+        let pre_mani_pos = writer
+            .stream_position()
+            .map_err(|e| Error::storage(format!("Failed to query stream position: {e}")))?;
+        let manifest = super::verify::compute_manifest_for_prefix(write_target, pre_mani_pos)?;
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| Error::storage(format!("Failed to serialize SHA-256 manifest: {e}")))?;
+        writer
+            .write_all(b"MANI")
+            .map_err(|e| Error::storage(format!("Failed to write MANI marker: {e}")))?;
+        writer
+            .write_all(&(manifest_bytes.len() as u32).to_le_bytes())
+            .map_err(|e| Error::storage(format!("Failed to write MANI length: {e}")))?;
+        writer
+            .write_all(&manifest_bytes)
+            .map_err(|e| Error::storage(format!("Failed to write MANI payload: {e}")))?;
 
         // Write end-of-dump marker
         writer
@@ -1420,16 +1651,49 @@ impl DumpManager {
             .map_err(|e| Error::storage(format!("Failed to flush writer: {}", e)))?;
         drop(writer);
 
-        let checksum = self.calculate_checksum(output_path)?;
+        let checksum = self.calculate_checksum(write_target)?;
         metadata.checksum = checksum;
 
-        let file_size = std::fs::metadata(output_path)
+        let file_size = std::fs::metadata(write_target)
             .map_err(|e| Error::storage(format!("Failed to get file metadata: {}", e)))?
             .len();
         metadata.compressed_size = file_size;
 
         // Write metadata to header
-        self.write_metadata_header(output_path, metadata_pos, &metadata)?;
+        self.write_metadata_header(write_target, metadata_pos, &metadata)?;
+
+        // Seal into `output_path` if encryption is active, then remove the unsealed staging file.
+        if let (Some(secret), Some(stage_path)) = (&effective_secret, &temp_unsealed) {
+            let seal_res = (|| -> Result<()> {
+                let mut src = BufReader::new(
+                    File::open(stage_path).map_err(|e| Error::storage(format!("Failed to open staged dump: {e}")))?,
+                );
+                let mut dst = BufWriter::new(
+                    File::create(output_path)
+                        .map_err(|e| Error::storage(format!("Failed to create encrypted dump: {e}")))?,
+                );
+                match secret {
+                    DumpEncryptionSecret::Dek(dek) => {
+                        crate::crypto::envelope::encrypt_backup_stream_with_key(&mut src, &mut dst, dek)?;
+                    }
+                    DumpEncryptionSecret::Passphrase(pass) => {
+                        crate::crypto::envelope::encrypt_backup_stream_with_passphrase(
+                            &mut src,
+                            &mut dst,
+                            pass.as_bytes(),
+                        )?;
+                    }
+                }
+                dst.flush()
+                    .map_err(|e| Error::storage(format!("Failed to flush encrypted dump: {e}")))?;
+                Ok(())
+            })();
+            let _ = std::fs::remove_file(stage_path);
+            seal_res?;
+            metadata.compressed_size = std::fs::metadata(output_path)
+                .map(|m| m.len())
+                .unwrap_or(metadata.compressed_size);
+        }
 
         // Update history and clear dirty state
         self.dump_history.write().push(metadata.clone());
@@ -1750,6 +2014,23 @@ impl DumpManager {
     /// Split out so the public entry point keeps its `Result<()>` signature
     /// while the CLI wrapper can report what was actually restored (the report
     /// used to be hard-coded to zero tables and zero rows).
+    /// Restore a dump file encrypted with an explicit passphrase or key.
+    pub fn restore_from_dump_with_secret<D: DatabaseRestoreInterface>(
+        &self,
+        input_path: &Path,
+        db: &mut D,
+        secret: Option<&DumpEncryptionSecret>,
+    ) -> Result<()> {
+        self.restore_from_dump_stats_with_secret(
+            input_path,
+            db,
+            RestoreValidation::Strict,
+            &RestoreSelection::default(),
+            secret,
+        )
+        .map(|_| ())
+    }
+
     fn restore_from_dump_stats<D: DatabaseRestoreInterface>(
         &self,
         input_path: &Path,
@@ -1757,13 +2038,36 @@ impl DumpManager {
         validation: RestoreValidation,
         selection: &RestoreSelection,
     ) -> Result<RestoreStats> {
-        info!("Starting restore from {}", input_path.display());
+        self.restore_from_dump_stats_with_secret(input_path, db, validation, selection, None)
+    }
 
-        // Verify the whole file (checksum and structure) before anything is
-        // written; a damaged file is refused with the section named.
-        if !input_path.exists() {
+    fn restore_from_dump_stats_with_secret<D: DatabaseRestoreInterface>(
+        &self,
+        outer_path: &Path,
+        db: &mut D,
+        validation: RestoreValidation,
+        selection: &RestoreSelection,
+        explicit_secret: Option<&DumpEncryptionSecret>,
+    ) -> Result<RestoreStats> {
+        info!("Starting restore from {}", outer_path.display());
+
+        if !outer_path.exists() {
             return Err(Error::storage("Dump file does not exist"));
         }
+        let fallback_dek = db.active_restore_dek().map(DumpEncryptionSecret::Dek);
+        let secret_ref = explicit_secret.or(fallback_dek.as_ref());
+        let temp_decrypted = if super::verify::is_sealed_backup(outer_path)? {
+            let Some(sec) = secret_ref else {
+                return Err(Error::storage(
+                    "dump verification failed: backup file is encrypted (HBAK0001); supply the database key or passphrase",
+                ));
+            };
+            Some(super::verify::decrypt_to_temp(outer_path, sec)?)
+        } else {
+            None
+        };
+        let input_path: &Path = temp_decrypted.as_ref().map(|t| t.path.as_path()).unwrap_or(outer_path);
+
         let layout = super::verify::verify_dump_file(input_path)?;
         if selection.schema_only && selection.data_only {
             return Err(Error::query_execution(
@@ -1897,6 +2201,7 @@ impl DumpManager {
         // The TRGS section; replayed last.
         let mut trigger_statements: Vec<TriggerDump> = Vec::new();
         let mut partitions: Vec<PartitionDump> = Vec::new();
+        let mut extended_objects: Option<ExtendedDumpObjects> = None;
 
         // Read tables until end marker
         loop {
@@ -1965,6 +2270,39 @@ impl DumpManager {
                         .map_err(|e| Error::storage(format!("Failed to read partitions: {}", e)))?;
                     partitions = bincode::deserialize(&bytes)
                         .map_err(|e| Error::storage(format!("Failed to deserialize partitions: {}", e)))?;
+                    continue;
+                }
+                b"OBJS" => {
+                    let mut len_bytes = [0u8; 4];
+                    reader
+                        .read_exact(&mut len_bytes)
+                        .map_err(|e| Error::storage(format!("Failed to read OBJS length: {e}")))?;
+                    let len = u32::from_le_bytes(len_bytes) as usize;
+                    if version >= 4 {
+                        let mut bytes = vec![0u8; len];
+                        reader
+                            .read_exact(&mut bytes)
+                            .map_err(|e| Error::storage(format!("Failed to read OBJS payload: {e}")))?;
+                        let objs: ExtendedDumpObjects = bincode::deserialize(&bytes)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize OBJS payload: {e}")))?;
+                        extended_objects = Some(objs);
+                    } else {
+                        reader
+                            .seek_relative(len as i64)
+                            .map_err(|e| Error::storage(format!("Failed to skip OBJS payload: {e}")))?;
+                    }
+                    continue;
+                }
+                b"MANI" => {
+                    // Already verified by `verify_dump_file` before the first write.
+                    let mut len_bytes = [0u8; 4];
+                    reader
+                        .read_exact(&mut len_bytes)
+                        .map_err(|e| Error::storage(format!("Failed to read MANI length: {e}")))?;
+                    let len = u32::from_le_bytes(len_bytes) as i64;
+                    reader
+                        .seek_relative(len)
+                        .map_err(|e| Error::storage(format!("Failed to skip MANI payload: {e}")))?;
                     continue;
                 }
                 _ => {
@@ -2129,6 +2467,15 @@ impl DumpManager {
             constraints_restored += count as u64;
         }
 
+        // Format v4 Phase 1 (before views/policies): restore roles, schemas, databases,
+        // enum types, tenants, and routines so views and RLS policies referencing them succeed.
+        if let Some(ext) = extended_objects
+            .as_ref()
+            .filter(|_| !selection.data_only && !selection.narrows_tables() && kept.is_empty())
+        {
+            db.restore_extended_pre_schema(ext)?;
+        }
+
         // v10.12: sequences, identity columns, indexes and views — after the
         // rows and the constraints, so a UNIQUE index validates the data.
         // A data-only restore creates none of them: they exist in the target.
@@ -2164,6 +2511,14 @@ impl DumpManager {
         if !selection.data_only && !partitions.is_empty() {
             partitions.retain(|p| wanted(&p.table));
             db.restore_partitions(&partitions)?;
+        }
+        // Format v4 Phase 2: materialized views, grants/ownership, optional settings,
+        // optional branches, and optional MVCC history.
+        if let Some(ext) = extended_objects
+            .as_ref()
+            .filter(|_| !selection.data_only && !selection.narrows_tables() && kept.is_empty())
+        {
+            db.restore_extended_post_schema(ext, selection.schema_only)?;
         }
 
         // Phase C: validate the restored rows against the COMPLETE graph.

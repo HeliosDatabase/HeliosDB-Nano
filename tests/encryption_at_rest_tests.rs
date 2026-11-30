@@ -1817,19 +1817,17 @@ fn a_content_addressed_column_stores_its_payload_outside_the_seal() {
         "a DEFAULT-storage column on a table that also uses a sidecar",
     );
 
-    // TODAY'S BEHAVIOUR, PINNED: the content-addressed payload is on disk in the
-    // clear, because `cas:` is outside the sealed keyspaces.
-    let hits = files_containing(&dir, SIDECAR_MARKER);
-    assert!(
-        !hits.is_empty(),
-        "this test pins a KNOWN, DOCUMENTED gap and it just changed. The content-addressed \
-         payload for `STORAGE CONTENT_ADDRESSED` was NOT found on disk. If the `cas:` sidecar is \
-         now sealed, that is an improvement: update `is_row_value_key`'s exclusion list in \
-         src/storage/tde.rs and invert this assertion. If instead the value simply did not take \
-         the content-addressed path, check `content_addr::CAS_MIN_SIZE` against the {} bytes \
-         inserted here.",
-        sidecar_value.len()
-    );
+    // The `cas:` sidecar payload is now sealed at rest alongside inline rows.
+    assert_absent(&dir, SIDECAR_MARKER, "a CONTENT_ADDRESSED sidecar payload (`cas:`)");
+
+    // Reopen and verify the sealed `cas:` payload still resolves intact.
+    {
+        let db = EmbeddedDatabase::with_config(encrypted_config(&dir, KEY_VAR, KEY_A)).expect("reopen encrypted db");
+        let rows = db
+            .query("SELECT body, note FROM docs WHERE id = 1", &[])
+            .expect("select after reopen");
+        assert_eq!(render(&rows), vec![format!("{sidecar_value}|{inline_value}")]);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1892,16 +1890,23 @@ fn a_dictionary_column_stores_its_values_outside_the_seal() {
         "a DEFAULT-storage column on a table that also uses a dictionary column",
     );
 
-    // TODAY'S BEHAVIOUR, PINNED: the dictionary payload is on disk in the clear.
-    assert!(
-        !files_containing(&dir, DICT_MARKER).is_empty(),
-        "this test pins a KNOWN, DOCUMENTED gap and it just changed. The value of a \
-         `STORAGE DICTIONARY` column was NOT found on disk. If the `dict:` sidecar is now sealed, \
-         that is an improvement: update `is_row_value_key`'s exclusion list in src/storage/tde.rs, \
-         add the prefix to SEALED_PREFIXES here, and invert this assertion. If instead the value \
-         no longer takes the dictionary path at all, this table's column is not being encoded as \
-         a `Value::DictRef` any more."
-    );
+    // The `dict:` sidecar payload is now sealed at rest alongside inline rows.
+    assert_absent(&dir, DICT_MARKER, "a DICTIONARY sidecar payload (`dict:`)");
+
+    // Reopen and verify the sealed `dict:` sidecar resolves intact.
+    {
+        let db = EmbeddedDatabase::with_config(encrypted_config(&dir, KEY_VAR, KEY_A)).expect("reopen encrypted db");
+        assert_eq!(
+            render(
+                &db.query("SELECT id, status, note FROM tagged ORDER BY id", &[])
+                    .expect("select after reopen")
+            ),
+            vec![
+                format!("1|{DICT_MARKER}|{INLINE_MARKER}-a"),
+                format!("2|{DICT_MARKER}|{INLINE_MARKER}-b"),
+            ],
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1946,16 +1951,20 @@ fn a_columnar_column_stores_its_values_outside_the_seal() {
         "a DEFAULT-storage column on a table that also uses a columnar column",
     );
 
-    // TODAY'S BEHAVIOUR, PINNED: the columnar batch is on disk in the clear.
-    assert!(
-        !files_containing(&dir, COLUMN_MARKER).is_empty(),
-        "this test pins a KNOWN, DOCUMENTED gap and it just changed. The value of a \
-         `STORAGE COLUMNAR` column was NOT found on disk. If the `col:` batches are now sealed, \
-         that is an improvement: update `is_row_value_key`'s exclusion list in src/storage/tde.rs, \
-         add the prefix to SEALED_PREFIXES here, and invert this assertion. If instead the value \
-         no longer takes the columnar path at all, this table's column is not being encoded as a \
-         `Value::ColumnarRef` any more."
-    );
+    // The `col:` sidecar batch is now sealed at rest alongside inline rows.
+    assert_absent(&dir, COLUMN_MARKER, "a COLUMNAR sidecar batch (`col:`)");
+
+    // Reopen and verify the sealed `col:` sidecar resolves intact.
+    {
+        let db = EmbeddedDatabase::with_config(encrypted_config(&dir, KEY_VAR, KEY_A)).expect("reopen encrypted db");
+        assert_eq!(
+            render(
+                &db.query("SELECT id, tag, note FROM metrics", &[])
+                    .expect("select after reopen")
+            ),
+            vec![format!("1|{COLUMN_MARKER}|{INLINE_MARKER}")],
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

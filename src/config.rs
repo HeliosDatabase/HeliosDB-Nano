@@ -137,8 +137,8 @@ pub struct Config {
     /// PL/pgSQL routine execution limits (`[procedural]`)
     #[serde(default)]
     pub procedural: ProceduralConfig,
-    /// Dump configuration (v3.1.0)
-    #[serde(default)]
+    /// Dump and online backup configuration (`[dump]` or `[backup]`)
+    #[serde(default, alias = "backup")]
     pub dump: DumpConfig,
     /// Resource quota configuration (v3.1.0)
     #[serde(default)]
@@ -1447,6 +1447,25 @@ pub struct StorageConfig {
     /// Maximum transparent retries for single-statement autocommit writes on `40001` (default 3).
     #[serde(default = "default_serializable_autocommit_retries")]
     pub serializable_autocommit_retries: usize,
+    /// Reserved disk budget in bytes for MVCC row history (`v:` / `v_idx:`).
+    /// Written into new data directories at creation; existing directories
+    /// without a persisted budget keep unbounded history unless configured.
+    #[serde(default = "default_history_reserved_bytes")]
+    pub history_reserved_bytes: Option<u64>,
+    /// Optional percentage of volume capacity (`0.0..=100.0`) reserved for row history.
+    #[serde(default)]
+    pub history_reserved_volume_percent: Option<f64>,
+    /// Fill fraction (`0.0..=1.0`) of the history budget at which an early `WARN` is logged.
+    #[serde(default = "default_history_warn_fill_ratio")]
+    pub history_warn_fill_ratio: f64,
+}
+
+fn default_history_reserved_bytes() -> Option<u64> {
+    Some(512 * 1024 * 1024)
+}
+
+fn default_history_warn_fill_ratio() -> f64 {
+    0.80
 }
 
 fn default_serializable_read_set_limit() -> usize {
@@ -1617,10 +1636,15 @@ impl StorageConfig {
     /// See `version_gc_interval_secs` field docs for the `None`/`Some(0)`
     /// semantics.
     pub fn effective_version_gc_interval_secs(&self) -> crate::Result<u64> {
-        if self.version_retention_secs()?.is_none() {
-            return Ok(0);
+        let has_retention = self.version_retention_secs()?.is_some();
+        let has_budget = (!self.memory_only && self.history_reserved_bytes.is_some())
+            || self.history_reserved_volume_percent.is_some();
+        if !has_retention && !has_budget {
+            return Ok(self.version_gc_interval_secs.unwrap_or(0));
         }
-        Ok(self.version_gc_interval_secs.unwrap_or(300))
+        Ok(self
+            .version_gc_interval_secs
+            .unwrap_or(if has_retention { 300 } else { 60 }))
     }
 }
 
@@ -1790,6 +1814,9 @@ impl Default for StorageConfig {
             serializable_read_set_limit: default_serializable_read_set_limit(),
             serializable_write_log_limit: default_serializable_write_log_limit(),
             serializable_autocommit_retries: default_serializable_autocommit_retries(),
+            history_reserved_bytes: default_history_reserved_bytes(),
+            history_reserved_volume_percent: None,
+            history_warn_fill_ratio: default_history_warn_fill_ratio(),
         }
     }
 }
@@ -2992,17 +3019,42 @@ impl LockConfig {
 #[serde(default)]
 pub struct DumpConfig {
     /// Enable automatic dumps on a schedule (default: false)
+    #[serde(default)]
     pub auto_dump_enabled: bool,
     /// Cron-style schedule for automatic dumps (e.g., "0 */6 * * *")
+    #[serde(default)]
     pub schedule: String,
     /// Compression algorithm: "zstd", "gzip", "none" (default: "zstd")
+    #[serde(default = "default_dump_compression")]
     pub compression: String,
-    /// Maximum size of a single dump file in MB before rolling (default: 10000)
+    /// Maximum size of a single dump file in MB before refusing / rolling (default: 10000)
+    #[serde(default = "default_max_dump_size_mb")]
     pub max_dump_size_mb: u64,
-    /// Number of old dumps to keep (0 = keep all, default: 10)
+    /// Number of old dumps to keep (`keep_last`; 0 = keep all, default: 10)
+    #[serde(default = "default_keep_dumps", alias = "keep_last")]
     pub keep_dumps: usize,
-    /// Directory to store dumps (default: ".dumps")
+    /// Age retention in days for scheduled backups (`0` = keep regardless of age)
+    #[serde(default)]
+    pub keep_days: u64,
+    /// Confined server directory to store online backups and scheduled dumps (default: ".dumps")
+    #[serde(default = "default_dump_dir", alias = "directory")]
     pub dump_dir: String,
+}
+
+fn default_dump_compression() -> String {
+    "zstd".to_string()
+}
+
+fn default_max_dump_size_mb() -> u64 {
+    10000
+}
+
+fn default_keep_dumps() -> usize {
+    10
+}
+
+fn default_dump_dir() -> String {
+    ".dumps".to_string()
 }
 
 impl Default for DumpConfig {
@@ -3010,10 +3062,11 @@ impl Default for DumpConfig {
         Self {
             auto_dump_enabled: false,
             schedule: String::new(),
-            compression: "zstd".to_string(),
-            max_dump_size_mb: 10000,
-            keep_dumps: 10,
-            dump_dir: ".dumps".to_string(),
+            compression: default_dump_compression(),
+            max_dump_size_mb: default_max_dump_size_mb(),
+            keep_dumps: default_keep_dumps(),
+            keep_days: 0,
+            dump_dir: default_dump_dir(),
         }
     }
 }

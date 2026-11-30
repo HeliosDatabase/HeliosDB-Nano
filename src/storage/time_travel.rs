@@ -3881,6 +3881,10 @@ impl SnapshotManager {
         self.copy_markers.load_record(key, value);
     }
 
+    pub(crate) fn covering_vmeta_ts(&self, table_name: &str, row_id: u64) -> Option<u64> {
+        self.copy_markers.covering_ts(table_name, row_id)
+    }
+
     /// Forget the COPY marker a deleted `vmeta:` record described
     /// (`CopyMarkers::remove_record`).
     #[cfg_attr(not(feature = "ha-tier1"), allow(dead_code))]

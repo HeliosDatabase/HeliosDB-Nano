@@ -1405,6 +1405,7 @@ impl WriteGate {
                 batch.put(key.as_bytes(), floor.to_le_bytes());
             }
         }
+        let batch = super::tde::maybe_seal_sidecar_batch(db, batch)?;
         // Include normalized metadata as well as B4 copies in the physical cap.
         self.refuse_oversized(&batch)?;
         if let Some(attempt) = attempt {
@@ -1758,6 +1759,8 @@ impl WriteGate {
                 });
             IndexDefinitionWrite::begin(&self.index_definition_writes, delta)
         });
+        let sealed_point = super::tde::maybe_seal_sidecar_point(db, key, value)?;
+        let value = sealed_point.as_ref();
         let applied = if self.freeze_active.load(Ordering::SeqCst) {
             let mut batch = WriteBatch::default();
             batch.put(key, value);

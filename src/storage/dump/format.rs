@@ -21,10 +21,41 @@ pub const DUMP_MAGIC_NUMBER: &[u8; 8] = b"HELIODMP";
 /// * v3 — v10.12: an optional `SCHM` section before `ENDD` carrying the
 ///   bincode `SchemaObjects` (sequences with their position, SERIAL / IDENTITY
 ///   columns, every user index, views). The `TABL` layout is unchanged.
+/// * v4 — 5.0: an optional `OBJS` section carrying roles, grants, memberships,
+///   ownership, tenants, routines, materialized views, schemas, databases,
+///   enum types, optional `ALTER SYSTEM` settings, optional branches and
+///   optional version history, plus a `MANI` SHA-256 section manifest before
+///   `ENDD`.
 ///
 /// Readers accept every version up to and including this one; a v1 file simply
 /// has no constraint blob to read, and a v1/v2 file no schema objects.
-pub const DUMP_VERSION: u32 = 3;
+pub const DUMP_VERSION: u32 = 4;
+
+/// Per-section SHA-256 digest stored in a v4 `MANI` manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DumpSectionDigest {
+    /// Four-character section marker (`TABL`, `SCHM`, `TRGS`, `PART`, `OBJS`).
+    pub marker: String,
+    /// Human-readable section name (`table 'users'`, `schema objects`, etc.).
+    pub name: String,
+    /// Byte offset of the section marker in the unsealed dump stream.
+    pub offset: u64,
+    /// Total byte length of the section (marker included).
+    pub length: u64,
+    /// Lowercase hex SHA-256 of the section bytes.
+    pub sha256: String,
+}
+
+/// SHA-256 manifest stored in the `MANI` section before `ENDD`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DumpManifest {
+    /// Digest algorithm (`"SHA-256"`).
+    pub algorithm: String,
+    /// Ordered list of sections preceding `MANI`.
+    pub sections: Vec<DumpSectionDigest>,
+    /// Lowercase hex SHA-256 over the concatenation of all section bytes before `MANI`.
+    pub total_sha256: String,
+}
 
 /// Compression type for dump files
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

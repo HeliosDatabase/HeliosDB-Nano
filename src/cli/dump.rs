@@ -120,10 +120,8 @@ impl DumpCommand {
                 println!("{} {}", "Database directory:".dimmed(), data_dir.display());
             }
             data_dir.clone()
-        } else if let Some(ref _conn) = self.connection {
-            return Err(Error::config(
-                "Server mode dump not yet implemented. Use --data-dir for embedded mode.".to_string(),
-            ));
+        } else if let Some(ref conn) = self.connection {
+            return self.execute_remote(conn);
         } else {
             return Err(Error::config(
                 "Either --data-dir or --connection must be specified".to_string(),
@@ -214,6 +212,129 @@ impl DumpCommand {
 
         Ok(())
     }
+
+    fn execute_remote(&self, conn: &str) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use crate::admin::client::{locate, AdminClient, AdminLocator};
+            use crate::admin::BOOTSTRAP_SUPERUSER;
+            use std::io::Write as _;
+            use std::time::Duration;
+
+            let socket_path = resolve_admin_socket_path(conn)?;
+            if !socket_path.exists() {
+                let endpoint = locate(AdminLocator::DataDir(std::path::Path::new(conn)))
+                    .map_err(|e| Error::config(format!("cannot locate admin socket for '{conn}': {e}")))?;
+                if !endpoint.listening {
+                    return Err(Error::config(format!(
+                        "no running server is listening on admin socket {}",
+                        endpoint.socket.display()
+                    )));
+                }
+                return self.stream_dump_from_socket(&endpoint.socket);
+            }
+            let _ = (AdminClient::connect, BOOTSTRAP_SUPERUSER, Duration::from_secs(1));
+            let _ = std::io::stdout().flush();
+            self.stream_dump_from_socket(&socket_path)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = conn;
+            Err(Error::config(
+                "--connection over the local admin socket requires Unix domain sockets",
+            ))
+        }
+    }
+
+    #[cfg(unix)]
+    fn stream_dump_from_socket(&self, socket_path: &std::path::Path) -> Result<()> {
+        use crate::admin::client::AdminClient;
+        use crate::admin::BOOTSTRAP_SUPERUSER;
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let mut client = AdminClient::connect_with_timeout(socket_path, BOOTSTRAP_SUPERUSER, Duration::from_secs(300))
+            .map_err(|e| Error::storage(format!("admin socket connection failed: {e}")))?;
+        let stage_name = format!("stream-{}.heliodump", uuid::Uuid::new_v4());
+        let comp = self.compression.replace('\'', "''");
+        let backup_sql = format!(
+            "BACKUP DATABASE TO '{}' WITH (format = 'logical', compression = '{}')",
+            stage_name, comp
+        );
+        client
+            .simple_query(&backup_sql)
+            .map_err(|e| Error::storage(format!("remote BACKUP DATABASE failed: {e}")))?;
+
+        let stream_res = (|| -> Result<u64> {
+            if let Some(parent) = self.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| Error::io(format!("cannot create output directory: {e}")))?;
+            }
+            let mut out = std::fs::File::create(&self.output)
+                .map_err(|e| Error::io(format!("cannot create {}: {e}", self.output.display())))?;
+            let mut offset = 0u64;
+            let chunk_limit = 512 * 1024usize;
+            loop {
+                let q = format!(
+                    "BACKUP STREAM READ '{}' OFFSET {} LIMIT {}",
+                    stage_name, offset, chunk_limit
+                );
+                let rows = client
+                    .simple_query(&q)
+                    .map_err(|e| Error::storage(format!("backup stream read failed: {e}")))?;
+                let hex = rows.first("chunk_hex").unwrap_or("");
+                if hex.is_empty() {
+                    break;
+                }
+                let bytes = decode_hex_bytes(hex)?;
+                let len = bytes.len() as u64;
+                out.write_all(&bytes)
+                    .map_err(|e| Error::io(format!("write failed: {e}")))?;
+                offset += len;
+                if (len as usize) < chunk_limit {
+                    break;
+                }
+            }
+            out.flush().map_err(|e| Error::io(format!("flush failed: {e}")))?;
+            Ok(offset)
+        })();
+
+        let _ = client.simple_query(&format!("BACKUP STREAM DELETE '{}'", stage_name));
+        let total_bytes = stream_res?;
+        println!(
+            "{} ({} bytes streamed to {})",
+            "Online dump completed!".green().bold(),
+            total_bytes,
+            self.output.display()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn resolve_admin_socket_path(conn: &str) -> Result<std::path::PathBuf> {
+    let trimmed = conn.trim();
+    let stripped = trimmed.strip_prefix("unix://").unwrap_or(trimmed);
+    let path = std::path::Path::new(stripped);
+    if path.is_dir() {
+        let ep = crate::admin::client::locate(crate::admin::client::AdminLocator::DataDir(path))
+            .map_err(|e| Error::config(format!("cannot locate admin socket in '{stripped}': {e}")))?;
+        return Ok(ep.socket);
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg(unix)]
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let mut i = 0usize;
+    while i + 2 <= hex.len() {
+        let s = hex.get(i..i + 2).unwrap_or("00");
+        let b = u8::from_str_radix(s, 16).map_err(|_| Error::storage("invalid hex in backup stream"))?;
+        out.push(b);
+        i += 2;
+    }
+    Ok(out)
 }
 
 /// Format number with thousands separators

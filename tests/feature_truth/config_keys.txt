@@ -29,9 +29,6 @@ vector.pq_bits | ai-baas | no reader in the source
 session.cleanup_interval_secs | sessions-audit | no reader in the source
 locks.deadlock_check_interval_ms | sessions-audit | no reader in the source
 locks.max_lock_holders | sessions-audit | no reader in the source
-dump.auto_dump_enabled | admin-cli | no reader in the source
-dump.max_dump_size_mb | backup | no reader in the source
-dump.keep_dumps | backup | no reader in the source
 resource_quotas.max_concurrent_queries | mcp-governed | no reader in the source
 resource_quotas.query_timeout_secs | mcp-governed | no reader in the source
 # Named in the 5.0 research as accepted and never acted on: the whole of [audit],
@@ -53,10 +50,6 @@ audit.capture_metadata.capture_database_name | sessions-audit | module not wired
 audit.capture_metadata.capture_execution_time | sessions-audit | module not wired to the loaded configuration
 audit.capture_metadata.capture_custom_fields | sessions-audit | module not wired to the loaded configuration
 compression.level | runtime-config | module not wired to the loaded configuration
-dump.schedule | admin-cli | module not wired to the loaded configuration
-dump.compression | backup | module not wired to the loaded configuration
-dump.dump_dir | backup | module not wired to the loaded configuration
-encryption.rotation_interval_days | backup | module not wired to the loaded configuration
 
 [no_test_sets_it]
 storage.version_gc_max_per_cycle | runtime-config

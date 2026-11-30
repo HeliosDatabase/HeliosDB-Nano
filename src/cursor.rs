@@ -516,7 +516,8 @@ pub fn declared_query(sql: &str) -> Option<String> {
 
 /// Is `sql` one of the cursor statements (well formed or not)?
 pub fn is_cursor_statement(sql: &str) -> bool {
-    may_be_cursor_statement(sql) && !matches!(parse_cursor_command(sql), Ok(None))
+    (may_be_cursor_statement(sql) && !matches!(parse_cursor_command(sql), Ok(None)))
+        || crate::storage::backup_sql::is_backup_or_rotation_statement(sql)
 }
 
 fn name_of(tok: Option<&Tok>, sql: &str, what: &str) -> Result<String> {
@@ -866,6 +867,17 @@ impl EmbeddedDatabase {
     /// is running), `None` for any other statement. `DISCARD ALL` closes the
     /// cursors and is then left to its own handler.
     pub(crate) fn try_cursor_statement(&self, sql: &str, params: &[Value]) -> Result<Option<CursorOutcome>> {
+        if crate::storage::backup_sql::might_be_backup_or_rotation_sql(sql) {
+            let _scoped = crate::SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+            if let Some((schema, rows)) = crate::storage::backup_sql::try_execute_sql(self, sql)? {
+                let count = rows.len() as u64;
+                return Ok(Some(CursorOutcome {
+                    tag: format!("SELECT {count}"),
+                    rows: Some((Arc::new(schema), rows)),
+                    count,
+                }));
+            }
+        }
         if !may_be_cursor_statement(sql) {
             let first = sql.trim_start().as_bytes().first().map(u8::to_ascii_uppercase);
             if first == Some(b'D') && is_discard_all(sql) {
@@ -915,6 +927,17 @@ impl EmbeddedDatabase {
         sql: &str,
         params: &[Value],
     ) -> Result<Option<CursorOutcome>> {
+        if crate::storage::backup_sql::might_be_backup_or_rotation_sql(sql) {
+            let _identity = self.session_statement_context_guard(session_id)?;
+            if let Some((schema, rows)) = crate::storage::backup_sql::try_execute_sql(self, sql)? {
+                let count = rows.len() as u64;
+                return Ok(Some(CursorOutcome {
+                    tag: format!("SELECT {count}"),
+                    rows: Some((Arc::new(schema), rows)),
+                    count,
+                }));
+            }
+        }
         let Some(command) = parse_cursor_command(sql)? else {
             return Ok(None);
         };
