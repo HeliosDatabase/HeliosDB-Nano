@@ -80,8 +80,14 @@ impl Default for DisplaySettings {
 impl DisplaySettings {
     /// The settings a session starts with.
     pub fn from_config(config: &ReplConfig) -> Self {
+        let expanded = config
+            .expanded
+            .as_deref()
+            .and_then(|s| parse_expanded(Some(s), Expanded::Off).ok())
+            .unwrap_or(Expanded::Off);
         Self {
             format: config.output_format,
+            expanded,
             null: (config.null_display != "NULL").then(|| config.null_display.clone()),
             maxwidth: config.max_column_width,
             ..Self::default()

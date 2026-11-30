@@ -35,3 +35,5 @@
 \ai template | ai-baas | Template:  | prints SQL compiled into the shell, or "not found"; creates nothing
 
 [setup]
+\import | shell-attach | \export ft_users seed.csv
+\diff | branches | CREATE BRANCH dev

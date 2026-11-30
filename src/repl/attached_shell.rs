@@ -1,29 +1,30 @@
 //! The interactive shell attached to a running server.
 //!
-//! The same statement scanner, display settings and completer as the
-//! in-process shell ([`super::ReplShell`]); statements run through an
-//! [`AttachedSession`]. Ctrl-C while a statement runs sends a CancelRequest
-//! to the server; at the prompt it clears the open statement. Backslash
-//! commands other than `\q`, `\conninfo`, `\timing` and the display commands
-//! are refused with one line (see [`super::session::attached_refusal`]).
+//! Shares the statement scanner, display settings, Pipe SQL (`|>`), context-aware
+//! completion, syntax highlighter, ghost hinter, and dictionary-SQL-backed
+//! developer commands with [`super::ReplShell`]; statements run over
+//! [`AttachedSession`]. In-process-only commands (`\stats`, `\dump`, …) are
+//! refused cleanly with [`super::session::attached_refusal`].
 
-use super::completer::SqlCompleter;
+use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use colored::Colorize;
+use rustyline::error::ReadlineError;
+use rustyline::history::FileHistory;
+use rustyline::Editor;
+
+use super::completion::{ReplEditorHelper, SharedEditorState};
+use super::dev_commands::{self, DevCommandOutcome};
 use super::display::{self, DisplaySettings, Terminal};
 use super::formatter;
 use super::lexer::StatementScanner;
+use super::pipe_syntax::desugar_if_pipe;
 use super::session::{attached_refusal, AttachedSession, ShellSession};
 use super::{MetaCommand, ReplConfig};
 use crate::{Error, Result, StatementOutcome};
-use colored::Colorize;
-use rustyline::error::ReadlineError;
-use rustyline::highlight::Highlighter;
-use rustyline::hint::Hinter;
-use rustyline::history::FileHistory;
-use rustyline::validate::Validator;
-use rustyline::{Editor, Helper};
-use std::io::IsTerminal;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 /// Set by the SIGINT handler while a statement runs.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -32,37 +33,17 @@ extern "C" fn on_sigint(_signal: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
-struct AttachedHelper {
-    completer: SqlCompleter,
-}
-
-impl Helper for AttachedHelper {}
-impl Validator for AttachedHelper {}
-impl Highlighter for AttachedHelper {}
-impl Hinter for AttachedHelper {
-    type Hint = String;
-}
-
-impl rustyline::completion::Completer for AttachedHelper {
-    type Candidate = rustyline::completion::Pair;
-
-    fn complete(
-        &self,
-        line: &str,
-        pos: usize,
-        ctx: &rustyline::Context<'_>,
-    ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
-        rustyline::completion::Completer::complete(&self.completer, line, pos, ctx)
-    }
-}
-
 /// The interactive shell on `session`. `quiet`: no banner and no farewell.
 pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet: bool) -> Result<()> {
-    let mut completer = SqlCompleter::new();
-    completer.set_table_names(table_names(session));
-    let mut editor: Editor<AttachedHelper, FileHistory> =
+    let mut pipe_mode = config.pipe_syntax;
+    let (helper, editor_state) = ReplEditorHelper::new(pipe_mode);
+    if let Ok(mut guard) = editor_state.lock() {
+        guard.catalog.refresh_from_session(session, true);
+    }
+
+    let mut editor: Editor<ReplEditorHelper, FileHistory> =
         Editor::new().map_err(|e| Error::Generic(format!("Failed to create editor: {e}")))?;
-    editor.set_helper(Some(AttachedHelper { completer }));
+    editor.set_helper(Some(helper));
     let interactive = std::io::stdin().is_terminal();
     if interactive {
         if let Some(history_path) = &config.history_path {
@@ -76,8 +57,10 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
         println!();
         println!("{}", session.banner().bold());
         println!(
-            "Commands: {} connection | {} timing | {} quit",
+            "Commands: {} connection | {} tables | {} pipe SQL | {} timing | {} quit",
             "\\conninfo".cyan(),
+            "\\d".cyan(),
+            "\\pipe".cyan(),
             "\\timing".cyan(),
             "\\q".cyan()
         );
@@ -89,6 +72,11 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
 
     let mut scanner = StatementScanner::new();
     loop {
+        if let Ok(mut guard) = editor_state.lock() {
+            guard.open_prefix = scanner.open_text().to_string();
+            guard.pipe_mode = pipe_mode;
+        }
+
         let prompt = if scanner.is_open() {
             format!("       {} ", scanner.continuation_prompt())
                 .yellow()
@@ -99,7 +87,14 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                 b'E' => "!",
                 _ => "",
             };
-            format!("{} {}{}> ", "heliosdb".green().bold(), session.role().cyan(), marker)
+            let pipe_tag = if pipe_mode { "|pipe" } else { "" };
+            format!(
+                "{} {}{}{}> ",
+                "heliosdb".green().bold(),
+                session.role().cyan(),
+                pipe_tag.cyan(),
+                marker
+            )
         };
         match editor.readline(&prompt) {
             Ok(line) => {
@@ -113,30 +108,16 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                         if interactive {
                             let _ = editor.add_history_entry(&line);
                         }
-                        match MetaCommand::parse(trimmed) {
-                            Some(MetaCommand::Quit) => break,
-                            Some(MetaCommand::ConnInfo) => print!("{}", session.conninfo()),
-                            Some(MetaCommand::ToggleTiming) => {
-                                show_timing = !show_timing;
-                                println!("Timing is {}.", if show_timing { "on" } else { "off" });
-                            }
-                            Some(MetaCommand::SetTiming(on)) => {
-                                show_timing = on;
-                                println!("Timing is {}.", if show_timing { "on" } else { "off" });
-                            }
-                            Some(command) if apply_display_command(&mut display, &command) => {}
-                            Some(_) => eprintln!(
-                                "{}",
-                                formatter::format_error(&attached_refusal(
-                                    trimmed.split_whitespace().next().unwrap_or(trimmed)
-                                ))
-                            ),
-                            None => eprintln!(
-                                "{}",
-                                formatter::format_error(&format!(
-                                    "Unknown meta command: {trimmed}. Type \\h for help."
-                                ))
-                            ),
+                        if handle_attached_meta(
+                            session,
+                            trimmed,
+                            &mut display,
+                            &mut show_timing,
+                            &mut pipe_mode,
+                            &editor_state,
+                            interactive,
+                        ) {
+                            break;
                         }
                         continue;
                     }
@@ -145,10 +126,19 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                 if !scanner.is_open() {
                     scanner.reset();
                 }
-                let ran_ddl = run_all(session, &completed, &display, show_timing, interactive, &mut editor);
+                let ran_ddl = run_all(
+                    session,
+                    &completed,
+                    &display,
+                    show_timing,
+                    pipe_mode,
+                    &editor_state,
+                    interactive,
+                    &mut editor,
+                );
                 if ran_ddl {
-                    if let Some(helper) = editor.helper_mut() {
-                        helper.completer.set_table_names(table_names(session));
+                    if let Ok(mut guard) = editor_state.lock() {
+                        guard.catalog.refresh_from_session(session, true);
                     }
                 }
             }
@@ -170,7 +160,16 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                     );
                 } else {
                     let last = scanner.finish();
-                    run_all(session, &last, &display, show_timing, interactive, &mut editor);
+                    run_all(
+                        session,
+                        &last,
+                        &display,
+                        show_timing,
+                        pipe_mode,
+                        &editor_state,
+                        interactive,
+                        &mut editor,
+                    );
                 }
                 if !quiet {
                     println!("Goodbye!");
@@ -196,8 +195,115 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
     Ok(())
 }
 
-/// `\x`, `\pset`, `\t`, `\a`: change how rows are drawn (as the in-process
-/// shell does). Returns whether `command` was one of them.
+fn handle_attached_meta(
+    session: &AttachedSession,
+    trimmed: &str,
+    display: &mut DisplaySettings,
+    show_timing: &mut bool,
+    pipe_mode: &mut bool,
+    editor_state: &Arc<Mutex<SharedEditorState>>,
+    interactive: bool,
+) -> bool {
+    let Some(command) = MetaCommand::parse(trimmed) else {
+        eprintln!(
+            "{}",
+            formatter::format_error(&format!("Unknown meta command: {trimmed}. Type \\h for help."))
+        );
+        return false;
+    };
+
+    match &command {
+        MetaCommand::Quit => return true,
+        MetaCommand::ConnInfo => {
+            print!("{}", session.conninfo());
+            return false;
+        }
+        MetaCommand::ToggleTiming => {
+            *show_timing = !*show_timing;
+            println!("Timing is {}.", if *show_timing { "on" } else { "off" });
+            return false;
+        }
+        MetaCommand::SetTiming(on) => {
+            *show_timing = *on;
+            println!("Timing is {}.", if *show_timing { "on" } else { "off" });
+            return false;
+        }
+        _ if apply_display_command(display, &command) => return false,
+        _ => {}
+    }
+
+    let col_lookup =
+        |rel: &str| -> Option<Vec<String>> { editor_state.lock().ok().and_then(|g| g.catalog.column_names_of(rel)) };
+    let mut stdout = std::io::stdout();
+    let res = match &command {
+        MetaCommand::Pipe(arg) => {
+            dev_commands::execute_pipe_meta(arg.as_deref(), *pipe_mode, Some(&col_lookup), &mut stdout)
+        }
+        MetaCommand::Import { path, table } => {
+            let r = dev_commands::execute_import(session, path, table.as_deref(), &mut stdout)
+                .map(|()| DevCommandOutcome::Handled);
+            if r.is_ok() {
+                if let Ok(mut guard) = editor_state.lock() {
+                    guard.catalog.refresh_from_session(session, true);
+                }
+            }
+            r
+        }
+        MetaCommand::Export { source, path, format } => dev_commands::execute_export(
+            session,
+            source,
+            path,
+            format.as_deref(),
+            *pipe_mode,
+            Some(&col_lookup),
+            &mut stdout,
+        )
+        .map(|()| DevCommandOutcome::Handled),
+        MetaCommand::Diff { source, target, table } => {
+            dev_commands::execute_diff(session, source, target.as_deref(), table.as_deref(), &mut stdout)
+                .map(|()| DevCommandOutcome::Handled)
+        }
+        MetaCommand::Bench { iterations, query } => {
+            dev_commands::execute_bench(session, *iterations, query, *pipe_mode, Some(&col_lookup), &mut stdout)
+                .map(|()| DevCommandOutcome::Handled)
+        }
+        MetaCommand::Watch { seconds, query } => dev_commands::execute_watch(
+            session,
+            *seconds,
+            query,
+            *pipe_mode,
+            Some(&col_lookup),
+            display,
+            interactive,
+            Some(&INTERRUPTED),
+            &mut stdout,
+        )
+        .map(|()| DevCommandOutcome::Handled),
+        _ => dev_commands::try_execute_attached_dictionary_meta(
+            session,
+            &command,
+            *pipe_mode,
+            Some(&col_lookup),
+            &mut stdout,
+        ),
+    };
+
+    match res {
+        Ok(DevCommandOutcome::SetPipeMode(next)) => {
+            *pipe_mode = next;
+        }
+        Ok(DevCommandOutcome::Handled) => {}
+        Ok(DevCommandOutcome::NotHandled) => {
+            eprintln!(
+                "{}",
+                formatter::format_error(&attached_refusal(trimmed.split_whitespace().next().unwrap_or(trimmed)))
+            );
+        }
+        Err(e) => eprintln!("{}", formatter::format_error(&e.to_string())),
+    }
+    false
+}
+
 fn apply_display_command(display: &mut DisplaySettings, command: &MetaCommand) -> bool {
     let outcome = match command {
         MetaCommand::Expanded(value) => display::parse_expanded(value.as_deref(), display.expanded).map(|mode| {
@@ -220,15 +326,16 @@ fn apply_display_command(display: &mut DisplaySettings, command: &MetaCommand) -
     true
 }
 
-/// Run `statements` in order; returns whether one of them was DDL (the table
-/// names completion offers are then read again).
+#[allow(clippy::too_many_arguments)]
 fn run_all(
     session: &AttachedSession,
     statements: &[String],
     display: &DisplaySettings,
     show_timing: bool,
+    pipe_mode: bool,
+    editor_state: &Arc<Mutex<SharedEditorState>>,
     interactive: bool,
-    editor: &mut Editor<AttachedHelper, FileHistory>,
+    editor: &mut Editor<ReplEditorHelper, FileHistory>,
 ) -> bool {
     let mut ddl = false;
     for statement in statements {
@@ -239,14 +346,23 @@ fn run_all(
         if interactive {
             let _ = editor.add_history_entry(sql);
         }
-        let head = sql.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
-        ddl |= matches!(head.as_str(), "CREATE" | "DROP" | "ALTER");
-        run_one(session, sql, display, show_timing);
+        let col_lookup = |rel: &str| -> Option<Vec<String>> {
+            editor_state.lock().ok().and_then(|g| g.catalog.column_names_of(rel))
+        };
+        let effective = match desugar_if_pipe(sql, pipe_mode, Some(&col_lookup)) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("{}", formatter::format_error(&msg));
+                continue;
+            }
+        };
+        let head = effective.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+        ddl |= matches!(head.as_str(), "CREATE" | "DROP" | "ALTER" | "USE");
+        run_one(session, &effective, display, show_timing);
     }
     ddl
 }
 
-/// Run one statement; a SIGINT while it runs cancels it on the server.
 fn run_one(session: &AttachedSession, sql: &str, display: &DisplaySettings, show_timing: bool) {
     INTERRUPTED.store(false, Ordering::SeqCst);
     let done = AtomicBool::new(false);
@@ -261,10 +377,8 @@ fn run_one(session: &AttachedSession, sql: &str, display: &DisplaySettings, show
             }
         });
         let outcome = session.run_statement(sql);
-        // Measured before the watcher is joined: the round trip only.
         let elapsed = start.elapsed();
         done.store(true, Ordering::SeqCst);
-        // Wake the watcher so the scope's join does not wait out its sleep.
         watcher.thread().unpark();
         (outcome, elapsed)
     });
@@ -284,24 +398,6 @@ fn run_one(session: &AttachedSession, sql: &str, display: &DisplaySettings, show
         }
     }
     if show_timing {
-        // Measured here: the round trip, server time included.
         println!("{}", formatter::format_timing(elapsed.as_secs_f64()));
-    }
-}
-
-/// The tables of the server's current schema, for completion (none when the
-/// query fails).
-fn table_names(session: &AttachedSession) -> Vec<String> {
-    match session.run_statement(
-        "SELECT table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')",
-    ) {
-        Ok(StatementOutcome::Rows { rows, .. }) => rows
-            .iter()
-            .filter_map(|row| match row.values.first() {
-                Some(crate::Value::String(name)) => Some(name.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
     }
 }

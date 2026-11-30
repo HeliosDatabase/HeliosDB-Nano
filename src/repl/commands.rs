@@ -572,6 +572,27 @@ pub enum MetaCommand {
     /// \admin `<group> <verb> [args] [--yes]` - an administrative command of
     /// `admin::commands`, run as its SQL statement
     Admin(Vec<String>),
+
+    /// \pipe `[on|off|sql <query>]` - toggle Pipe SQL (`|>`, FROM-first) or preview desugared SQL
+    Pipe(Option<String>),
+    /// \import `<file> [into <table>]` - auto-infer schema and load CSV/TSV/JSON/JSONL/SQL
+    Import { path: String, table: Option<String> },
+    /// \export `<table_or_query> <file> [format]` - export rows to CSV/TSV/JSON/JSONL/Markdown
+    Export {
+        source: String,
+        path: String,
+        format: Option<String>,
+    },
+    /// \diff `<source> [target] [table]` - shorthand branch diff summary or row delta
+    Diff {
+        source: String,
+        target: Option<String>,
+        table: Option<String>,
+    },
+    /// \bench `[iterations] <query>` - micro-benchmark query latency (min/p50/p95/max/qps)
+    Bench { iterations: usize, query: String },
+    /// \watch `[seconds] <query>` - run query repeatedly at an interval
+    Watch { seconds: u64, query: String },
 }
 
 impl MetaCommand {
@@ -693,6 +714,115 @@ impl MetaCommand {
             }
             Some("snapshots") => Some(MetaCommand::ListSnapshots),
             Some("admin") => Some(MetaCommand::Admin(quoted()?.into_iter().skip(1).collect())),
+
+            Some("pipe") => {
+                let tail = rest
+                    .get("pipe".len()..)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Some(MetaCommand::Pipe(tail))
+            }
+
+            Some("import") => {
+                let args = quoted()?;
+                let Some(path) = args.get(1).cloned() else {
+                    eprintln!("Usage: \\import <file> [into <table>]");
+                    return None;
+                };
+                let table = match args.get(2).map(String::as_str) {
+                    None => None,
+                    Some(kw) if kw.eq_ignore_ascii_case("into") => match args.get(3).cloned() {
+                        Some(tbl) if args.len() == 4 => Some(tbl),
+                        _ => {
+                            eprintln!("Usage: \\import <file> [into <table>]");
+                            return None;
+                        }
+                    },
+                    Some(tbl) if args.len() == 3 => Some(tbl.to_string()),
+                    _ => {
+                        eprintln!("Usage: \\import <file> [into <table>]");
+                        return None;
+                    }
+                };
+                Some(MetaCommand::Import { path, table })
+            }
+
+            Some("export") => {
+                let args = quoted()?;
+                if args.len() < 3 || args.len() > 4 {
+                    eprintln!("Usage: \\export <table_or_quoted_query> <file> [csv|tsv|json|jsonl|md]");
+                    return None;
+                }
+                let source = args.get(1).cloned().unwrap_or_default();
+                let path = args.get(2).cloned().unwrap_or_default();
+                let format = args.get(3).cloned();
+                Some(MetaCommand::Export { source, path, format })
+            }
+
+            Some("diff") => {
+                let args = quoted()?;
+                if args.len() < 2 || args.len() > 4 {
+                    eprintln!("Usage: \\diff <source_branch> [target_branch] [table]");
+                    return None;
+                }
+                let source = args.get(1).cloned().unwrap_or_default();
+                let target = args.get(2).cloned();
+                let table = args.get(3).cloned();
+                Some(MetaCommand::Diff { source, target, table })
+            }
+
+            Some("bench") => {
+                let after = rest.get("bench".len()..).unwrap_or("").trim();
+                if after.is_empty() {
+                    eprintln!("Usage: \\bench [iterations] <query>");
+                    return None;
+                }
+                let mut words = after.splitn(2, char::is_whitespace);
+                let first = words.next().unwrap_or("");
+                let remainder = words.next().map(str::trim).unwrap_or("");
+                if let Ok(iters) = first.parse::<usize>() {
+                    if remainder.is_empty() {
+                        eprintln!("Usage: \\bench [iterations] <query>");
+                        return None;
+                    }
+                    Some(MetaCommand::Bench {
+                        iterations: iters,
+                        query: remainder.trim_end_matches(';').trim().to_string(),
+                    })
+                } else {
+                    Some(MetaCommand::Bench {
+                        iterations: 10,
+                        query: after.trim_end_matches(';').trim().to_string(),
+                    })
+                }
+            }
+
+            Some("watch") => {
+                let after = rest.get("watch".len()..).unwrap_or("").trim();
+                if after.is_empty() {
+                    eprintln!("Usage: \\watch [seconds] <query>");
+                    return None;
+                }
+                let mut words = after.splitn(2, char::is_whitespace);
+                let first = words.next().unwrap_or("");
+                let remainder = words.next().map(str::trim).unwrap_or("");
+                if let Ok(secs) = first.parse::<u64>() {
+                    if remainder.is_empty() {
+                        eprintln!("Usage: \\watch [seconds] <query>");
+                        return None;
+                    }
+                    Some(MetaCommand::Watch {
+                        seconds: secs,
+                        query: remainder.trim_end_matches(';').trim().to_string(),
+                    })
+                } else {
+                    Some(MetaCommand::Watch {
+                        seconds: 2,
+                        query: after.trim_end_matches(';').trim().to_string(),
+                    })
+                }
+            }
             Some("dmv") => {
                 if parts.len() > 1 {
                     Some(MetaCommand::DescribeMaterializedView(
@@ -2073,6 +2203,102 @@ impl MetaCommand {
 
             MetaCommand::Admin(words) => {
                 run_admin_command(db, words)?;
+                Ok(MetaCommandResult::Continue)
+            }
+
+            MetaCommand::Pipe(arg) => {
+                let cur_pipe = config.is_some_and(|c| c.pipe_syntax);
+                let col_lookup = |rel: &str| -> Option<Vec<String>> {
+                    db.storage
+                        .catalog()
+                        .get_table_schema(rel)
+                        .ok()
+                        .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
+                };
+                let mut stdout = std::io::stdout();
+                match super::dev_commands::execute_pipe_meta(arg.as_deref(), cur_pipe, Some(&col_lookup), &mut stdout)?
+                {
+                    super::dev_commands::DevCommandOutcome::SetPipeMode(next) => {
+                        Ok(MetaCommandResult::SetPipeMode(next))
+                    }
+                    _ => Ok(MetaCommandResult::Continue),
+                }
+            }
+
+            MetaCommand::Import { path, table } => {
+                let mut stdout = std::io::stdout();
+                super::dev_commands::execute_import(db, path, table.as_deref(), &mut stdout)?;
+                Ok(MetaCommandResult::Continue)
+            }
+
+            MetaCommand::Export { source, path, format } => {
+                let pipe_mode = config.is_some_and(|c| c.pipe_syntax);
+                let col_lookup = |rel: &str| -> Option<Vec<String>> {
+                    db.storage
+                        .catalog()
+                        .get_table_schema(rel)
+                        .ok()
+                        .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
+                };
+                let mut stdout = std::io::stdout();
+                super::dev_commands::execute_export(
+                    db,
+                    source,
+                    path,
+                    format.as_deref(),
+                    pipe_mode,
+                    Some(&col_lookup),
+                    &mut stdout,
+                )?;
+                Ok(MetaCommandResult::Continue)
+            }
+
+            MetaCommand::Diff { source, target, table } => {
+                let mut stdout = std::io::stdout();
+                super::dev_commands::execute_diff(db, source, target.as_deref(), table.as_deref(), &mut stdout)?;
+                Ok(MetaCommandResult::Continue)
+            }
+
+            MetaCommand::Bench { iterations, query } => {
+                let pipe_mode = config.is_some_and(|c| c.pipe_syntax);
+                let col_lookup = |rel: &str| -> Option<Vec<String>> {
+                    db.storage
+                        .catalog()
+                        .get_table_schema(rel)
+                        .ok()
+                        .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
+                };
+                let mut stdout = std::io::stdout();
+                super::dev_commands::execute_bench(db, *iterations, query, pipe_mode, Some(&col_lookup), &mut stdout)?;
+                Ok(MetaCommandResult::Continue)
+            }
+
+            MetaCommand::Watch { seconds, query } => {
+                use std::io::IsTerminal;
+                let pipe_mode = config.is_some_and(|c| c.pipe_syntax);
+                let col_lookup = |rel: &str| -> Option<Vec<String>> {
+                    db.storage
+                        .catalog()
+                        .get_table_schema(rel)
+                        .ok()
+                        .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
+                };
+                let display_settings = config
+                    .map(super::display::DisplaySettings::from_config)
+                    .unwrap_or_default();
+                let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+                let mut stdout = std::io::stdout();
+                super::dev_commands::execute_watch(
+                    db,
+                    *seconds,
+                    query,
+                    pipe_mode,
+                    Some(&col_lookup),
+                    &display_settings,
+                    interactive,
+                    None,
+                    &mut stdout,
+                )?;
                 Ok(MetaCommandResult::Continue)
             }
 
@@ -5072,6 +5298,22 @@ CREATE INDEX idx_vectors_values ON vectors USING hnsw(values);
 
         let mode_name = if analyze { "EXPLAIN ANALYZE" } else { "EXPLAIN" };
 
+        let col_lookup = |rel: &str| -> Option<Vec<String>> {
+            db.storage
+                .catalog()
+                .get_table_schema(rel)
+                .ok()
+                .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
+        };
+        let desugared_cow = match super::pipe_syntax::desugar_if_pipe(query, true, Some(&col_lookup)) {
+            Ok(sql) => sql,
+            Err(msg) => {
+                println!("{}: {msg}", "Error".red());
+                return Ok(());
+            }
+        };
+        let query: &str = desugared_cow.as_ref();
+
         println!("\n{}", format!("Query Execution Plan ({}):", mode_name).bold());
         println!("{}", "=".repeat(80));
         println!("{}: {}", "Query".dimmed(), query.cyan());
@@ -5273,6 +5515,22 @@ CREATE INDEX idx_vectors_values ON vectors USING hnsw(values);
         }
         let mode_name = mode_parts.join(" ");
 
+        let col_lookup = |rel: &str| -> Option<Vec<String>> {
+            db.storage
+                .catalog()
+                .get_table_schema(rel)
+                .ok()
+                .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
+        };
+        let desugared_cow = match super::pipe_syntax::desugar_if_pipe(query, true, Some(&col_lookup)) {
+            Ok(sql) => sql,
+            Err(msg) => {
+                println!("{}: {msg}", "Error".red());
+                return Ok(());
+            }
+        };
+        let query: &str = desugared_cow.as_ref();
+
         println!("\n{}", format!("Query Execution Plan ({}):", mode_name).bold());
         println!("{}", "=".repeat(80));
         println!("{}: {}", "Query".dimmed(), query.cyan());
@@ -5359,6 +5617,18 @@ CREATE INDEX idx_vectors_values ON vectors USING hnsw(values);
                     ExplainFormatOption::Text | ExplainFormatOption::Tree => {
                         // Text/Tree output - use ExplainPlanner's format_output
                         let formatted = explain_planner.format_output(&output);
+                        let mut combined_explain = formatted.clone();
+                        if let Ok(rows) = db.query(&format!("EXPLAIN {query}"), &[]) {
+                            for row in rows {
+                                if let Some(crate::Value::String(s)) = row.values.first() {
+                                    combined_explain.push('\n');
+                                    combined_explain.push_str(s);
+                                }
+                            }
+                        }
+                        if let Some(banner) = super::dev_commands::render_fast_path_banner(&combined_explain) {
+                            println!("{banner}");
+                        }
                         print!("{}", formatted);
 
                         // Print execution results if ANALYZE
@@ -5771,6 +6041,8 @@ pub enum MetaCommandResult {
     SwitchBranch(String),
     /// Toggle LSN display (new state)
     ToggleLsn(bool),
+    /// Toggle Pipe SQL (`|>`, FROM-first) mode
+    SetPipeMode(bool),
     /// Configuration was reloaded (new config)
     ConfigReloaded(super::ReplConfig),
 }

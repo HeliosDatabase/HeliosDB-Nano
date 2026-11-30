@@ -152,6 +152,19 @@ pub struct Config {
     /// MCP server: the role it runs as, its tokens, policy and caps (`[mcp]`)
     #[serde(default)]
     pub mcp: McpConfig,
+    /// Interactive REPL / developer shell preferences (`[repl]`)
+    #[serde(default)]
+    pub repl: ReplSectionConfig,
+}
+
+/// `[repl]`: interactive shell defaults loaded alongside server/client config.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ReplSectionConfig {
+    /// Enable Pipe SQL (`|>`, `FROM` comes first) by default in REPL sessions.
+    pub pipe_syntax: bool,
+    /// Initial `\x` expanded display mode (`off`, `on`, or `auto`).
+    pub expanded: Option<String>,
 }
 
 /// `[observability]`: the monitoring key `GET /metrics` requires. Without a
@@ -223,6 +236,7 @@ impl Default for Config {
             api: ApiConfig::default(),
             observability: ObservabilityConfig::default(),
             mcp: McpConfig::default(),
+            repl: ReplSectionConfig::default(),
         }
     }
 }
@@ -271,6 +285,7 @@ const KNOWN_SECTIONS: &[&str] = &[
     "api",
     "observability",
     "mcp",
+    "repl",
 ];
 
 /// Keys that the configuration file accepts and that no code acts on, with

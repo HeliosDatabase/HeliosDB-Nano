@@ -49,6 +49,8 @@ pub struct BatchOptions {
     pub single_transaction: bool,
     /// Stop at the first failing statement (otherwise run on and exit 3 at the end).
     pub on_error_stop: bool,
+    /// Enable Pipe SQL (`|>`, `FROM` comes first) desugaring in script/command mode.
+    pub pipe_syntax: bool,
 }
 
 impl Default for BatchOptions {
@@ -61,6 +63,7 @@ impl Default for BatchOptions {
             tuples_only: false,
             single_transaction: false,
             on_error_stop: true,
+            pipe_syntax: false,
         }
     }
 }
@@ -151,24 +154,113 @@ fn statement_open(buffer: &str) -> bool {
 ///
 /// In an attached session only `\q` and `\conninfo` run; every other command
 /// reads the process's own database and is refused with one line.
-fn run_meta(session: &dyn ShellSession, line: &str) -> Result<bool, String> {
+fn run_meta(session: &dyn ShellSession, line: &str, pipe_mode: &mut bool, out: &mut dyn Write) -> Result<bool, String> {
     let Some(command) = super::MetaCommand::parse(line) else {
         return Err(format!("Unknown meta command: {line}. Type \\h for help."));
     };
+    let col_lookup_owned = super::completion::CompletionCatalog::new();
+    let mut catalog = col_lookup_owned;
+    if matches!(
+        command,
+        super::MetaCommand::Pipe(_)
+            | super::MetaCommand::Export { .. }
+            | super::MetaCommand::Bench { .. }
+            | super::MetaCommand::Watch { .. }
+    ) {
+        catalog.refresh_from_session(session, true);
+    }
+    let col_lookup = |rel: &str| catalog.column_names_of(rel);
+
+    match &command {
+        super::MetaCommand::Pipe(arg) => {
+            match super::dev_commands::execute_pipe_meta(arg.as_deref(), *pipe_mode, Some(&col_lookup), out)
+                .map_err(|e| e.to_string())?
+            {
+                super::dev_commands::DevCommandOutcome::SetPipeMode(next) => {
+                    *pipe_mode = next;
+                    return Ok(false);
+                }
+                _ => return Ok(false),
+            }
+        }
+        super::MetaCommand::Import { path, table } => {
+            super::dev_commands::execute_import(session, path, table.as_deref(), out).map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        super::MetaCommand::Export { source, path, format } => {
+            super::dev_commands::execute_export(
+                session,
+                source,
+                path,
+                format.as_deref(),
+                *pipe_mode,
+                Some(&col_lookup),
+                out,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        super::MetaCommand::Diff { source, target, table } => {
+            super::dev_commands::execute_diff(session, source, target.as_deref(), table.as_deref(), out)
+                .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        super::MetaCommand::Bench { iterations, query } => {
+            super::dev_commands::execute_bench(session, *iterations, query, *pipe_mode, Some(&col_lookup), out)
+                .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        super::MetaCommand::Watch { seconds, query } => {
+            super::dev_commands::execute_watch(
+                session,
+                *seconds,
+                query,
+                *pipe_mode,
+                Some(&col_lookup),
+                &super::display::DisplaySettings::default(),
+                false,
+                None,
+                out,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        _ => {}
+    }
+
     let Some(db) = session.embedded() else {
-        return match command {
+        return match &command {
             super::MetaCommand::Quit => Ok(true),
             super::MetaCommand::ConnInfo => {
-                print!("{}", session.conninfo());
+                let _ = write!(out, "{}", session.conninfo());
                 Ok(false)
             }
-            _ => Err(super::session::attached_refusal(
-                line.split_whitespace().next().unwrap_or(line),
-            )),
+            _ => match super::dev_commands::try_execute_attached_dictionary_meta(
+                session,
+                &command,
+                *pipe_mode,
+                Some(&col_lookup),
+                out,
+            ) {
+                Ok(super::dev_commands::DevCommandOutcome::Handled) => Ok(false),
+                Ok(_) => Err(super::session::attached_refusal(
+                    line.split_whitespace().next().unwrap_or(line),
+                )),
+                Err(e) => Err(e.to_string()),
+            },
         };
     };
-    match command.execute(db, false, None) {
+    let mut cfg = super::ReplConfig {
+        pipe_syntax: *pipe_mode,
+        ..super::ReplConfig::default()
+    };
+    match command.execute(db, false, Some(&cfg)) {
         Ok(super::commands::MetaCommandResult::Quit) => Ok(true),
+        Ok(super::commands::MetaCommandResult::SetPipeMode(next)) => {
+            *pipe_mode = next;
+            cfg.pipe_syntax = next;
+            Ok(false)
+        }
         Ok(_) => Ok(false),
         Err(error) => Err(error.to_string()),
     }
@@ -216,29 +308,43 @@ pub fn run_batch(
         },
     );
     let mut failed = false;
+    let mut pipe_mode = options.pipe_syntax;
 
-    let mut run = |sql: &str, number: usize, out: &mut dyn Write, err: &mut dyn Write| -> io::Result<bool> {
-        match db.run_statement(sql) {
-            Ok(StatementOutcome::Rows { columns, rows }) => {
-                writer.write_rows(out, &columns, &rows)?;
-                Ok(true)
+    let mut run =
+        |sql: &str, pipe_on: bool, number: usize, out: &mut dyn Write, err: &mut dyn Write| -> io::Result<bool> {
+            let mut catalog = super::completion::CompletionCatalog::new();
+            if pipe_on && super::pipe_syntax::looks_like_pipe_query(sql) {
+                catalog.refresh_from_session(db, true);
             }
-            Ok(StatementOutcome::Affected(affected)) => {
-                if options.format == OutputFormat::Table {
-                    writeln!(out, "{}", affected_message(sql, affected))?;
+            let col_lookup = |rel: &str| catalog.column_names_of(rel);
+            let effective = match super::pipe_syntax::desugar_if_pipe(sql, pipe_on, Some(&col_lookup)) {
+                Ok(s) => s,
+                Err(msg) => {
+                    report_error(err, options.format, number, sql, &msg)?;
+                    return Ok(false);
                 }
-                Ok(true)
+            };
+            match db.run_statement(&effective) {
+                Ok(StatementOutcome::Rows { columns, rows }) => {
+                    writer.write_rows(out, &columns, &rows)?;
+                    Ok(true)
+                }
+                Ok(StatementOutcome::Affected(affected)) => {
+                    if options.format == OutputFormat::Table {
+                        writeln!(out, "{}", affected_message(&effective, affected))?;
+                    }
+                    Ok(true)
+                }
+                Err(error) => {
+                    report_error(err, options.format, number, sql, &error.to_string())?;
+                    Ok(false)
+                }
             }
-            Err(error) => {
-                report_error(err, options.format, number, sql, &error.to_string())?;
-                Ok(false)
-            }
-        }
-    };
+        };
 
     let outcome = (|| -> io::Result<()> {
         if options.single_transaction {
-            if !run("BEGIN", 0, out, err)? {
+            if !run("BEGIN", false, 0, out, err)? {
                 failed = true;
                 return Ok(());
             }
@@ -248,14 +354,14 @@ pub fn run_batch(
                 ScriptItem::Sql(statement) => pg_skip_leading_comments(statement).trim(),
                 ScriptItem::Meta(line) => {
                     out.flush()?;
-                    match run_meta(db, line) {
+                    match run_meta(db, line, &mut pipe_mode, out) {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(message) => {
                             report_error(err, options.format, index + 1, line, &message)?;
                             failed = true;
                             if options.single_transaction {
-                                let _ = run("ROLLBACK", 0, out, err)?;
+                                let _ = run("ROLLBACK", false, 0, out, err)?;
                                 return Ok(());
                             }
                             if options.on_error_stop {
@@ -269,11 +375,11 @@ pub fn run_batch(
             if sql.is_empty() {
                 continue;
             }
-            if !run(sql, index + 1, out, err)? {
+            if !run(sql, pipe_mode, index + 1, out, err)? {
                 failed = true;
                 if options.single_transaction {
                     // Rolled back whatever the on-error setting: a half-applied script is not wanted.
-                    let _ = run("ROLLBACK", 0, out, err)?;
+                    let _ = run("ROLLBACK", false, 0, out, err)?;
                     return Ok(());
                 }
                 if options.on_error_stop {
@@ -281,7 +387,7 @@ pub fn run_batch(
                 }
             }
         }
-        if options.single_transaction && !failed && !run("COMMIT", statements.len() + 1, out, err)? {
+        if options.single_transaction && !failed && !run("COMMIT", false, statements.len() + 1, out, err)? {
             failed = true;
         }
         Ok(())

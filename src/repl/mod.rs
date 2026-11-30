@@ -11,10 +11,13 @@
 pub mod attached_shell;
 mod commands;
 mod completer;
+pub mod completion;
+pub mod dev_commands;
 pub mod display;
 mod formatter;
 mod help_manager;
 mod lexer;
+pub mod pipe_syntax;
 pub mod registry;
 pub mod runner;
 pub mod session;
@@ -24,6 +27,7 @@ mod writers;
 
 pub use commands::MetaCommand;
 pub use commands::MetaCommandResult;
+pub use completer::SqlCompleter;
 pub use formatter::format_results;
 pub use help_manager::HelpManager;
 pub use shell::ReplShell;
@@ -65,6 +69,12 @@ pub struct ReplConfig {
     /// Maximum column width for display
     #[serde(default = "default_max_column_width")]
     pub max_column_width: usize,
+    /// Enable Pipe SQL (`|>`, `FROM` comes first) desugaring in the shell
+    #[serde(default)]
+    pub pipe_syntax: bool,
+    /// Initial expanded display mode (`off`, `on`, or `auto`)
+    #[serde(default)]
+    pub expanded: Option<String>,
 }
 
 fn default_show_timing() -> bool {
@@ -124,6 +134,8 @@ impl Default for ReplConfig {
             auto_commit: default_auto_commit(),
             null_display: default_null_display(),
             max_column_width: default_max_column_width(),
+            pipe_syntax: false,
+            expanded: None,
         }
     }
 }

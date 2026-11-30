@@ -1863,6 +1863,10 @@ enum Commands {
         /// account that runs the server reaches by peer authentication)
         #[arg(long, value_name = "ROLE")]
         role: Option<String>,
+
+        /// Enable Pipe SQL (`|>`, `FROM` comes first) syntax desugaring
+        #[arg(long)]
+        pipe: bool,
     },
 
     /// Dump database to file
@@ -2004,6 +2008,41 @@ enum Commands {
         #[command(subcommand)]
         action: McpAction,
     },
+
+    /// Launch a zero-config developer sandbox with Pipe SQL (`|>`) enabled and optional seed import.
+    Dev {
+        /// Data directory (default: ./heliosdb-dev; ignored with --memory)
+        #[arg(short, long, default_value = "./heliosdb-dev")]
+        data_dir: PathBuf,
+
+        /// Use an ephemeral in-memory database
+        #[arg(short, long)]
+        memory: bool,
+
+        /// Seed file (.csv, .tsv, .json, .jsonl, or .sql) imported before the prompt opens
+        #[arg(long, value_name = "FILE")]
+        seed: Option<PathBuf>,
+
+        /// Run one SQL or Pipe-SQL statement and exit
+        #[arg(short = 'c', long = "command", value_name = "SQL")]
+        command: Vec<String>,
+    },
+
+    /// Print shell tab-completion script for bash, zsh, fish, or powershell.
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, `powershell`)
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+}
+
+/// Shells supported by `heliosdb-nano completions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
 }
 
 /// Sub-actions for `heliosdb-nano mcp`.
@@ -2092,12 +2131,15 @@ fn main() -> Result<()> {
 /// (`--format json|csv` must parse).
 #[cfg(feature = "mcp-endpoint")]
 fn logs_to_stderr(cli: &Cli) -> bool {
-    matches!(cli.command, Commands::Mcp { .. } | Commands::Admin(_))
+    matches!(
+        cli.command,
+        Commands::Mcp { .. } | Commands::Admin(_) | Commands::Completions { .. }
+    )
 }
 
 #[cfg(not(feature = "mcp-endpoint"))]
 fn logs_to_stderr(cli: &Cli) -> bool {
-    matches!(cli.command, Commands::Admin(_))
+    matches!(cli.command, Commands::Admin(_) | Commands::Completions { .. })
 }
 
 /// The former `#[tokio::main]` body, reached only after the synchronous
@@ -2619,6 +2661,7 @@ async fn run(cli: Cli) -> Result<()> {
             attach,
             offline,
             role,
+            pipe,
         } => run_repl(ReplArgs {
             data_dir,
             memory,
@@ -2637,6 +2680,7 @@ async fn run(cli: Cli) -> Result<()> {
             attach,
             offline,
             role,
+            pipe,
         }),
         Commands::Dump {
             output,
@@ -2734,6 +2778,16 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Mcp {
             action: McpAction::Serve { data_dir, role, config },
         } => heliosdb_nano::mcp::serve::serve_stdio(&data_dir, config.as_deref(), &role).await,
+        Commands::Dev {
+            data_dir,
+            memory,
+            seed,
+            command,
+        } => run_dev_sandbox(data_dir, memory, seed, command),
+        Commands::Completions { shell } => {
+            print_shell_completions(shell);
+            Ok(())
+        }
     }
 }
 
@@ -4497,6 +4551,7 @@ struct ReplArgs {
     attach: bool,
     offline: bool,
     role: Option<String>,
+    pipe: bool,
 }
 
 /// Open the shell's data directory in-process. With a server configuration file
@@ -4554,6 +4609,7 @@ fn run_repl(args: ReplArgs) -> Result<()> {
         attach,
         offline,
         role,
+        pipe,
     } = args;
 
     // `-c` / `-f` run a script; without either the shell is interactive.
@@ -4566,7 +4622,7 @@ fn run_repl(args: ReplArgs) -> Result<()> {
     }
 
     // Create REPL configuration
-    let config = match &config_path {
+    let mut config = match &config_path {
         Some(path) => match ReplConfig::from_file(path) {
             Ok(config) => config,
             Err(e) if batch => exit_with_error(&e.to_string(), 1),
@@ -4574,6 +4630,19 @@ fn run_repl(args: ReplArgs) -> Result<()> {
         },
         None => ReplConfig::default(),
     };
+    if let Some(sc_path) = &server_config {
+        if let Ok(sc) = Config::from_file(sc_path) {
+            if sc.repl.pipe_syntax {
+                config.pipe_syntax = true;
+            }
+            if config.expanded.is_none() {
+                config.expanded = sc.repl.expanded;
+            }
+        }
+    }
+    if pipe {
+        config.pipe_syntax = true;
+    }
 
     // The script's options, decided once for both kinds of session. The format
     // flag wins over the file; so does --null over `null_display`.
@@ -4585,6 +4654,7 @@ fn run_repl(args: ReplArgs) -> Result<()> {
         tuples_only,
         single_transaction,
         on_error_stop,
+        pipe_syntax: config.pipe_syntax,
     });
     let quiet = quiet || batch;
 
@@ -4769,6 +4839,118 @@ fn run_repl(args: ReplArgs) -> Result<()> {
     }
 
     result
+}
+
+fn run_dev_sandbox(data_dir: PathBuf, memory: bool, seed: Option<PathBuf>, command: Vec<String>) -> Result<()> {
+    use heliosdb_nano::repl::{ReplConfig, ReplShell};
+
+    let db = if memory {
+        EmbeddedDatabase::new_in_memory()?
+    } else {
+        EmbeddedDatabase::new(&data_dir)?
+    };
+
+    if let Some(seed_path) = &seed {
+        let mut out = std::io::stdout();
+        let path_str = seed_path.to_string_lossy();
+        heliosdb_nano::repl::dev_commands::execute_import(&db, &path_str, None, &mut out)?;
+    }
+
+    if !command.is_empty() {
+        let options = heliosdb_nano::repl::runner::BatchOptions {
+            commands: command,
+            pipe_syntax: true,
+            ..Default::default()
+        };
+        let stdin = std::io::stdin();
+        let mut stdin = stdin.lock();
+        let stdout = std::io::stdout();
+        let mut stdout = std::io::BufWriter::new(stdout.lock());
+        let stderr = std::io::stderr();
+        let mut stderr = stderr.lock();
+        let code = heliosdb_nano::repl::runner::run_batch(&db, &options, &mut stdin, &mut stdout, &mut stderr);
+        let _ = std::io::Write::flush(&mut stdout);
+        drop(db);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
+    let config = ReplConfig {
+        pipe_syntax: true,
+        expanded: Some("auto".to_string()),
+        ..ReplConfig::default()
+    };
+    let mut shell = ReplShell::new(db, config)?;
+    shell.run()
+}
+
+fn print_shell_completions(shell: CompletionShell) {
+    use clap::CommandFactory;
+    let cmd = Cli::command();
+    let mut subcommands: Vec<String> = cmd
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set())
+        .map(|s| s.get_name().to_string())
+        .collect();
+    for group in heliosdb_nano::admin::commands::groups() {
+        if !subcommands.iter().any(|s| s == group) {
+            subcommands.push((*group).to_string());
+        }
+    }
+    subcommands.sort();
+    let words = subcommands.join(" ");
+
+    match shell {
+        CompletionShell::Bash => {
+            println!(
+                "_heliosdb_nano() {{\n\
+                 \x20   local cur prev words cword\n\
+                 \x20   COMPREPLY=()\n\
+                 \x20   cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
+                 \x20   if [[ ${{COMP_CWORD}} -eq 1 ]]; then\n\
+                 \x20       COMPREPLY=( $(compgen -W \"{words} --help --version\" -- \"${{cur}}\") )\n\
+                 \x20       return 0\n\
+                 \x20   fi\n\
+                 \x20   COMPREPLY=( $(compgen -f -- \"${{cur}}\") )\n\
+                 }}\n\
+                 complete -F _heliosdb_nano heliosdb-nano"
+            );
+        }
+        CompletionShell::Zsh => {
+            println!(
+                "#compdef heliosdb-nano\n\
+                 _heliosdb_nano() {{\n\
+                 \x20   local -a commands\n\
+                 \x20   commands=({words})\n\
+                 \x20   if (( CURRENT == 2 )); then\n\
+                 \x20       _describe 'command' commands\n\
+                 \x20   else\n\
+                 \x20       _files\n\
+                 \x20   fi\n\
+                 }}\n\
+                 _heliosdb_nano \"$@\""
+            );
+        }
+        CompletionShell::Fish => {
+            for sub in &subcommands {
+                println!("complete -c heliosdb-nano -n \"__fish_use_subcommand\" -a \"{sub}\"");
+            }
+        }
+        CompletionShell::Powershell => {
+            let quoted: Vec<String> = subcommands.iter().map(|s| format!("'{s}'")).collect();
+            println!(
+                "Register-ArgumentCompleter -Native -CommandName heliosdb-nano -ScriptBlock {{\n\
+                 \x20   param($wordToComplete, $commandAst, $cursorPosition)\n\
+                 \x20   @({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{\n\
+                 \x20       [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n\
+                 \x20   }}\n\
+                 }}",
+                quoted.join(", ")
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

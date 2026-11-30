@@ -155,6 +155,11 @@ impl StatementScanner {
         }
     }
 
+    /// Raw text of the currently open multi-line statement buffer.
+    pub fn open_text(&self) -> &str {
+        &self.buf
+    }
+
     fn byte(&self, index: usize) -> Option<u8> {
         self.buf.as_bytes().get(index).copied()
     }

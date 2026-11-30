@@ -1,27 +1,28 @@
 //! REPL shell implementation
 
-use super::completer::SqlCompleter;
+use std::io::IsTerminal;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use colored::Colorize;
+use rustyline::error::ReadlineError;
+use rustyline::history::FileHistory;
+use rustyline::Editor;
+
+use super::completion::{ReplEditorHelper, SharedEditorState};
 use super::display::{self, DisplaySettings, Terminal};
 use super::formatter;
 use super::lexer::StatementScanner;
+use super::pipe_syntax::desugar_if_pipe;
 use super::{commands::MetaCommandResult, MetaCommand, ReplConfig};
 use crate::{EmbeddedDatabase, Error, Result, StatementOutcome};
-use colored::Colorize;
-use rustyline::error::ReadlineError;
-use rustyline::highlight::Highlighter;
-use rustyline::hint::Hinter;
-use rustyline::history::FileHistory;
-use rustyline::validate::Validator;
-use rustyline::Editor;
-use rustyline::Helper;
-use std::io::IsTerminal;
-use std::time::Instant;
 
-/// REPL shell
+/// Interactive REPL shell backed by an [`EmbeddedDatabase`].
 pub struct ReplShell {
     db: EmbeddedDatabase,
     config: ReplConfig,
-    editor: Editor<ReplHelper, FileHistory>,
+    editor: Editor<ReplEditorHelper, FileHistory>,
+    editor_state: Arc<Mutex<SharedEditorState>>,
     show_timing: bool,
     show_lsn: bool,
     /// Print no banner and no farewell (`repl -q`).
@@ -30,54 +31,23 @@ pub struct ReplShell {
     display: DisplaySettings,
 }
 
-/// Helper for rustyline
-struct ReplHelper {
-    completer: SqlCompleter,
-}
-
-impl Helper for ReplHelper {}
-impl Validator for ReplHelper {}
-impl Highlighter for ReplHelper {}
-impl Hinter for ReplHelper {
-    type Hint = String;
-}
-
-impl rustyline::completion::Completer for ReplHelper {
-    type Candidate = rustyline::completion::Pair;
-
-    fn complete(
-        &self,
-        line: &str,
-        pos: usize,
-        ctx: &rustyline::Context<'_>,
-    ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
-        self.completer.complete(line, pos, ctx)
-    }
-}
-
 impl ReplShell {
-    /// Get a reference to the database
-    ///
-    /// Useful for dump on shutdown functionality
+    /// Get a reference to the database (used by `--dump-on-shutdown`).
     pub fn db(&self) -> &EmbeddedDatabase {
         &self.db
     }
 
-    /// Create a new REPL shell
+    /// Create a new REPL shell with context-aware SQL + Pipe-SQL completion,
+    /// ghost hints, and syntax highlighting.
     pub fn new(db: EmbeddedDatabase, config: ReplConfig) -> Result<Self> {
-        let mut completer = SqlCompleter::new();
-
-        // Load table names for completion
-        if let Ok(tables) = db.storage.catalog().list_tables() {
-            completer.set_table_names(tables);
+        let (helper, editor_state) = ReplEditorHelper::new(config.pipe_syntax);
+        if let Ok(mut guard) = editor_state.lock() {
+            guard.catalog.refresh_from_session(&db, true);
         }
-
-        let helper = ReplHelper { completer };
 
         let mut editor = Editor::new().map_err(|e| Error::Generic(format!("Failed to create editor: {}", e)))?;
         editor.set_helper(Some(helper));
 
-        // Load history
         if let Some(history_path) = &config.history_path {
             let _ = editor.load_history(history_path);
         }
@@ -89,6 +59,7 @@ impl ReplShell {
             db,
             config,
             editor,
+            editor_state,
             show_timing,
             show_lsn: false,
             quiet: false,
@@ -101,49 +72,44 @@ impl ReplShell {
         self.quiet = quiet;
     }
 
-    /// Run the REPL
+    /// Run the REPL loop.
     pub fn run(&mut self) -> Result<()> {
         if !self.quiet {
             self.print_banner();
         }
 
-        // One scanner reads the terminal and the pipe alike: it keeps the raw
-        // lines of the open statement, cuts them at the semicolons outside a
-        // quote, dollar quote or comment, and runs every statement it completes.
         let mut scanner = StatementScanner::new();
         let interactive = std::io::stdin().is_terminal();
 
         loop {
-            // Determine prompt based on whether a statement is open
+            if let Ok(mut guard) = self.editor_state.lock() {
+                guard.open_prefix = scanner.open_text().to_string();
+                guard.pipe_mode = self.config.pipe_syntax;
+            }
+
             let prompt = if !scanner.is_open() {
-                format!(
-                    "{} {} ",
-                    "heliosdb".green().bold(),
-                    // sprinter 6bc4a4040eb7 (B1): read the REPL session's
-                    // binding every prompt — `SET heliosdb.branch` or a USE
-                    // inside a script moves it too, so the shell keeps no copy.
-                    format!("[{}]", self.db.current_branch()).cyan()
-                ) + ">"
+                let branch = self.db.current_branch();
+                let badge = if self.config.pipe_syntax {
+                    format!("[{}|pipe]", branch)
+                } else {
+                    format!("[{}]", branch)
+                };
+                format!("{} {} ", "heliosdb".green().bold(), badge.cyan()) + ">"
             } else {
-                // The prompt names the open construct: `->` a statement,
-                // `'>` a string, `$>` a dollar quote, `*>` a comment.
                 format!("       {} ", scanner.continuation_prompt())
                     .yellow()
                     .to_string()
             };
 
-            // Read line
             match self.editor.readline(&prompt) {
                 Ok(line) => {
                     let trimmed = line.trim();
 
                     if !scanner.is_open() {
-                        // Skip empty lines
                         if trimmed.is_empty() {
                             continue;
                         }
 
-                        // Meta commands are recognised only when no statement is open
                         if trimmed.starts_with('\\') {
                             scanner.reset();
                             if interactive {
@@ -156,11 +122,8 @@ impl ReplShell {
                         }
                     }
 
-                    // The raw line, newline included, goes to the scanner:
-                    // whitespace inside a literal is part of the statement.
                     let completed = scanner.feed(&format!("{line}\n"));
                     if !scanner.is_open() {
-                        // Only whitespace and comments are left; drop them.
                         scanner.reset();
                     }
                     if !completed.is_empty() {
@@ -168,7 +131,6 @@ impl ReplShell {
                     }
                 }
                 Err(ReadlineError::Interrupted) => {
-                    // Ctrl-C - clear the open statement
                     if scanner.is_open() {
                         println!("^C");
                         scanner.reset();
@@ -177,8 +139,6 @@ impl ReplShell {
                     }
                 }
                 Err(ReadlineError::Eof) => {
-                    // End of input. A statement left without its terminator is
-                    // run; an open quote or comment is an error.
                     if let Some(open) = scanner.open_construct() {
                         eprintln!(
                             "{}",
@@ -190,7 +150,6 @@ impl ReplShell {
                         let last = scanner.finish();
                         self.run_statements(&last, interactive);
                     }
-                    // Ctrl-D - exit
                     if !self.quiet {
                         println!("Goodbye!");
                     }
@@ -203,7 +162,6 @@ impl ReplShell {
             }
         }
 
-        // Save history
         if interactive {
             if let Some(history_path) = &self.config.history_path {
                 let _ = self.editor.save_history(history_path);
@@ -213,12 +171,14 @@ impl ReplShell {
         Ok(())
     }
 
-    /// Run the statements the scanner completed, in order, then refresh the
-    /// table names completion offers.
+    fn refresh_completion_catalog(&self, force: bool) {
+        if let Ok(mut guard) = self.editor_state.lock() {
+            guard.catalog.refresh_from_session(&self.db, force);
+        }
+    }
+
     fn run_statements(&mut self, statements: &[String], interactive: bool) {
         for statement in statements {
-            // Leading comments are dropped so the keyword checks see the
-            // keyword; comments inside the statement go through untouched.
             let sql = crate::protocol::postgres::handler::pg_skip_leading_comments(statement).trim();
             if sql.is_empty() {
                 continue;
@@ -228,22 +188,9 @@ impl ReplShell {
             }
             self.execute_sql(sql);
         }
-
-        // Update table names for completion — the tables of
-        // the branch the REPL is on (sprinter 6bc4a4040eb7, B3).
-        let tables = {
-            let _catalog_scope = self.db.embedded_catalog_scope();
-            self.db.storage.catalog().list_tables()
-        };
-        if let Ok(tables) = tables {
-            if let Some(helper) = self.editor.helper_mut() {
-                helper.completer.set_table_names(tables);
-            }
-        }
+        self.refresh_completion_catalog(false);
     }
 
-    /// `\x`, `\pset`, `\t`, `\a`: change how rows are drawn. Returns whether
-    /// `command` was one of them.
     fn apply_display_command(&mut self, command: &MetaCommand) -> bool {
         let outcome = match command {
             MetaCommand::Expanded(value) => {
@@ -268,7 +215,6 @@ impl ReplShell {
         true
     }
 
-    /// Run one backslash command. Returns true when the shell is to quit.
     fn run_meta_command(&mut self, trimmed: &str) -> bool {
         let Some(meta_cmd) = MetaCommand::parse(trimmed) else {
             eprintln!(
@@ -277,7 +223,6 @@ impl ReplShell {
             );
             return false;
         };
-        // The display commands change the shell's own settings.
         if self.apply_display_command(&meta_cmd) {
             return false;
         }
@@ -292,11 +237,6 @@ impl ReplShell {
                 self.show_timing = new_state;
             }
             Ok(MetaCommandResult::SwitchBranch(branch_name)) => {
-                // sprinter 6bc4a4040eb7 (B1): `\use` has already
-                // bound THIS REPL's session (`switch_branch`,
-                // which refuses a branch that is not active);
-                // the prompt reads that binding.
-                // Branch data isolation is now active
                 if branch_name != "main" {
                     println!(
                         "{}",
@@ -304,6 +244,7 @@ impl ReplShell {
                     );
                     println!("{}", "  Data changes on this branch are isolated from main.".dimmed());
                 }
+                self.refresh_completion_catalog(true);
             }
             Ok(MetaCommandResult::ToggleLsn(_)) => {
                 self.show_lsn = !self.show_lsn;
@@ -312,13 +253,23 @@ impl ReplShell {
                     if self.show_lsn { "on".green() } else { "off".red() }
                 );
             }
+            Ok(MetaCommandResult::SetPipeMode(next)) => {
+                self.config.pipe_syntax = next;
+                if let Ok(mut guard) = self.editor_state.lock() {
+                    guard.pipe_mode = next;
+                }
+            }
             Ok(MetaCommandResult::ConfigReloaded(new_config)) => {
-                // Apply the new configuration
                 self.show_timing = new_config.show_timing;
                 self.display = DisplaySettings::from_config(&new_config);
                 self.config = new_config;
+                if let Ok(mut guard) = self.editor_state.lock() {
+                    guard.pipe_mode = self.config.pipe_syntax;
+                }
             }
-            Ok(MetaCommandResult::Continue) => {}
+            Ok(MetaCommandResult::Continue) => {
+                self.refresh_completion_catalog(false);
+            }
             Err(e) => {
                 eprintln!("{}", formatter::format_error(&e.to_string()));
             }
@@ -326,36 +277,26 @@ impl ReplShell {
         false
     }
 
-    /// Execute one SQL statement (leading comments already dropped)
     fn execute_sql(&mut self, sql: &str) {
-        // Skip whitespace-only input (comments already stripped before calling this)
         if sql.trim().is_empty() {
             return;
         }
 
         let start = Instant::now();
 
-        // Check for USE BRANCH statement
         if crate::sql::Parser::is_use_branch(sql) {
-            // sprinter 6bc4a4040eb7 (B1): bind THIS REPL's session through the
-            // one resolver — an unknown, dropped or merged branch is refused
-            // (this pre-detect used to set the engine-wide branch with no
-            // existence check at all). No cache flush: the caches no longer
-            // depend on a branch switch.
             let bound = crate::sql::Parser::parse_use_branch_sql(sql)
                 .and_then(|branch_name| self.db.switch_branch(&branch_name).map(|_| branch_name));
             match bound {
                 Ok(branch_name) => {
                     println!("{}", format!("Switched to branch: {}", branch_name).green());
-
-                    // Show isolation status
                     if branch_name != "main" {
                         println!("{}", "  Data isolation enabled for this branch.".dimmed());
                     }
-
                     if self.show_timing {
                         println!("{}", formatter::format_timing(start.elapsed().as_secs_f64()));
                     }
+                    self.refresh_completion_catalog(true);
                     return;
                 }
                 Err(e) => {
@@ -365,13 +306,26 @@ impl ReplShell {
             }
         }
 
-        // The engine decides whether the statement returned rows or only an
-        // affected count, and names the columns of the rows it returned.
-        match self.db.run_statement(sql) {
+        let col_lookup = |rel: &str| -> Option<Vec<String>> {
+            let _scope = self.db.embedded_catalog_scope();
+            self.db
+                .storage
+                .catalog()
+                .get_table_schema(rel)
+                .ok()
+                .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
+        };
+        let effective_sql = match desugar_if_pipe(sql, self.config.pipe_syntax, Some(&col_lookup)) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("{}", formatter::format_error(&msg));
+                return;
+            }
+        };
+
+        match self.db.run_statement(&effective_sql) {
             Ok(StatementOutcome::Rows { columns, rows }) => {
                 let duration = start.elapsed();
-                // At a terminal (or once the user has asked) the rows are drawn by
-                // the display settings; through a pipe the table is the old one.
                 let terminal = Terminal::detect();
                 let rendered = display::render(&self.display, &columns, &rows, terminal);
                 println!();
@@ -387,7 +341,7 @@ impl ReplShell {
             }
             Ok(StatementOutcome::Affected(affected)) => {
                 let duration = start.elapsed();
-                let message = super::runner::affected_message(sql, affected);
+                let message = super::runner::affected_message(&effective_sql, affected);
 
                 println!("{}", message.green());
                 if self.show_timing {
@@ -405,7 +359,6 @@ impl ReplShell {
         }
     }
 
-    /// Print welcome banner
     fn print_banner(&self) {
         println!();
         println!("╔═══════════════════════════════════════════════════════════════╗");
@@ -422,29 +375,35 @@ impl ReplShell {
         println!("╚═══════════════════════════════════════════════════════════════╝");
         println!();
 
-        // Current version features
         println!("{}", "Key Features:".bold());
-        println!("  {} PostgreSQL wire protocol compatible", "•".cyan());
+        println!("  {} PostgreSQL & MySQL wire protocol compatible", "•".cyan());
+        println!(
+            "  {} Pipe SQL (`|>`, FROM-first) with column+type autocomplete",
+            "•".cyan()
+        );
         println!("  {} Multi-tenancy with Row-Level Security (RLS)", "•".cyan());
-        println!("  {} Change Data Capture (CDC) for migrations", "•".cyan());
-        println!("  {} Database branching & time-travel queries", "•".cyan());
-        println!("  {} Vector search with Product Quantization", "•".cyan());
-        println!("  {} Encryption at rest (AES-256-GCM)", "•".cyan());
+        println!("  {} Copy-on-write branching & time-travel queries", "•".cyan());
+        println!("  {} Vector HNSW search & Encryption at rest (AES-256-GCM)", "•".cyan());
         println!();
 
-        println!("Mode: {} (single-user, direct access)", "REPL".bold().yellow());
         println!(
-            "      For multi-user access, use: {} {}",
-            "heliosdb-nano start".cyan(),
-            "--help".dimmed()
+            "Mode: {} (in-process{}){}",
+            "REPL".bold().yellow(),
+            if self.config.pipe_syntax { ", Pipe SQL on" } else { "" },
+            if !self.config.pipe_syntax {
+                format!(" — tip: type {} for FROM-first Pipe SQL", "\\pipe on".cyan())
+            } else {
+                String::new()
+            }
         );
         println!();
 
         println!(
-            "Commands: {} help | {} list tables | {} system views | {} quit",
+            "Commands: {} help | {} tables | {} pipe SQL | {} import | {} quit",
             "\\h".cyan(),
             "\\d".cyan(),
-            "\\dS".cyan(),
+            "\\pipe".cyan(),
+            "\\import".cyan(),
             "\\q".cyan()
         );
         println!();
