@@ -886,10 +886,16 @@ impl<'a> Executor<'a> {
         // open last. `None` (a storage-less executor) leaves any outer scope in
         // place, which is what a nested storage-less evaluation wants.
         let _seq_ns = self.storage.map(crate::sql::sequences::EngineScope::enter);
+        let _ai_scope = self
+            .storage
+            .and_then(crate::storage::StorageEngine::ai_runtime)
+            .map(|rt| crate::ai::AiRuntime::enter_scope(&rt));
         let build_start = Instant::now();
         // Partitions the predicates on the partition key exclude are not scanned.
         let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
         let plan = pruned.as_deref().unwrap_or(plan);
+        let ai_folded = crate::sql::ai_fold::fold_const_ai_in_plan(plan, &self.parameters)?;
+        let plan = ai_folded.as_ref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let build_elapsed = build_start.elapsed();
@@ -941,8 +947,14 @@ impl<'a> Executor<'a> {
         // open last. `None` (a storage-less executor) leaves any outer scope in
         // place, which is what a nested storage-less evaluation wants.
         let _seq_ns = self.storage.map(crate::sql::sequences::EngineScope::enter);
+        let _ai_scope = self
+            .storage
+            .and_then(crate::storage::StorageEngine::ai_runtime)
+            .map(|rt| crate::ai::AiRuntime::enter_scope(&rt));
         let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
         let plan = pruned.as_deref().unwrap_or(plan);
+        let ai_folded = crate::sql::ai_fold::fold_const_ai_in_plan(plan, &self.parameters)?;
+        let plan = ai_folded.as_ref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let schema = operator.schema();
@@ -958,6 +970,45 @@ impl<'a> Executor<'a> {
         let (results, schema) = self.execute_with_schema(plan)?;
         let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
         Ok((results, columns))
+    }
+
+    /// Refuse `ORDER BY <vec> <=>/<->/<#> ...` over an `AS OF` scan because
+    /// vector indexes are not versioned.
+    fn refuse_as_of_vector_sort(exprs: &[crate::sql::LogicalExpr], input: &LogicalPlan) -> Result<()> {
+        fn expr_has_vec_dist(e: &crate::sql::LogicalExpr) -> bool {
+            match e {
+                crate::sql::LogicalExpr::BinaryExpr { left, op, right } => {
+                    matches!(
+                        op,
+                        crate::sql::BinaryOperator::VectorCosineDistance
+                            | crate::sql::BinaryOperator::VectorL2Distance
+                            | crate::sql::BinaryOperator::VectorInnerProduct
+                    ) || expr_has_vec_dist(left)
+                        || expr_has_vec_dist(right)
+                }
+                crate::sql::LogicalExpr::UnaryExpr { expr: inner, .. }
+                | crate::sql::LogicalExpr::Cast { expr: inner, .. } => expr_has_vec_dist(inner),
+                _ => false,
+            }
+        }
+        fn plan_has_as_of(p: &LogicalPlan) -> bool {
+            match p {
+                LogicalPlan::Scan { as_of, .. } | LogicalPlan::FilteredScan { as_of, .. } => as_of.is_some(),
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Project { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. } => plan_has_as_of(input),
+                LogicalPlan::Join { left, right, .. } => plan_has_as_of(left) || plan_has_as_of(right),
+                _ => false,
+            }
+        }
+        if exprs.iter().any(expr_has_vec_dist) && plan_has_as_of(input) {
+            return Err(Error::sql_state(
+                "0A000",
+                "AS OF time-travel queries are not supported with vector similarity search: vector indexes are not versioned",
+            ));
+        }
+        Ok(())
     }
 
     /// Pattern-match the input to a `Limit` for the Top-K optimisation:
@@ -4818,6 +4869,7 @@ impl<'a> Executor<'a> {
                         return Ok(topk);
                     }
                     if let Some((sort_exprs, sort_asc, sort_input, project_wrap)) = Self::extract_sort_for_topk(input) {
+                        Self::refuse_as_of_vector_sort(&sort_exprs, sort_input)?;
                         let sort_input_op = self.plan_to_operator(sort_input)?;
                         let sort_schema = sort_input_op.schema();
                         let correlated_project = project_wrap.as_ref().is_some_and(|(exprs, ..)| {
@@ -4866,6 +4918,7 @@ impl<'a> Executor<'a> {
                 ))
             }
             LogicalPlan::Sort { input, exprs, asc } => {
+                Self::refuse_as_of_vector_sort(exprs, input)?;
                 let input_op = self.plan_to_operator(input)?;
                 Ok(Box::new(SortOperator::new(
                     input_op,

@@ -14,7 +14,7 @@
 //! `STABLE` clock and session functions (`now()`, `current_date`,
 //! `current_user`), which PostgreSQL also evaluates once for `ADD COLUMN`.
 //! `random`, `gen_random_uuid`, `uuid_generate_v4`, the sequence functions, the
-//! advisory locks and the model calls (`predict`, `infer`, `generate`,
+//! advisory locks and the model calls (`embed`, `generate`,
 //! `code_embed`) are absent on purpose, and so is what reads per-session state a
 //! later session would see differently (`current_tenant`, `current_setting`).
 //! A user-defined function is stable only when it was declared `IMMUTABLE` or
@@ -170,7 +170,8 @@ mod tests {
             "setval",
             "clock_timestamp",
             "timeofday",
-            "predict",
+            "embed",
+            "generate",
             "current_setting",
             "a_function_nobody_has_heard_of",
         ] {

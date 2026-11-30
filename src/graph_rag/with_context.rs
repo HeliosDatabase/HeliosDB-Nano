@@ -39,35 +39,98 @@ pub struct WithContextOptions {
     pub limit: Option<usize>,
 }
 
-/// Detect a trailing `WITH CONTEXT ( ... )` clause on `sql`.  Returns
-/// `(stripped_sql, opts)` on match or `None` when the SQL has no
-/// clause.
-pub fn detect_with_context(sql: &str) -> Option<(String, WithContextOptions)> {
+/// Return an explicit syntax error when `sql` contains `RERANK BY` inside a
+/// `WITH CONTEXT (...)` clause.
+pub fn check_rerank_by_unsupported(sql: &str) -> crate::Result<()> {
     let s = sql.trim().trim_end_matches(';');
     let lower = s.to_ascii_lowercase();
-    // Look for last occurrence of `with context` that is at top level
-    // (not inside a paren or string).  Because WITH CONTEXT attaches
-    // to the outermost SELECT, the straightforward last-match is
-    // usually correct.
-    let idx = find_toplevel(&lower, s, "with context")?;
-    // Require `(` immediately after (whitespace allowed).
-    let after = &s[idx + "with context".len()..];
+    let Some(idx) = find_toplevel(&lower, s, "with context") else {
+        return Ok(());
+    };
+    let Some(after) = s.get(idx + "with context".len()..) else {
+        return Ok(());
+    };
     let trimmed = after.trim_start();
     if !trimmed.starts_with('(') {
-        return None;
+        return Ok(());
+    }
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    if contains_unquoted_keyword(&lower_trimmed, "rerank by") {
+        return Err(crate::Error::sql_state(
+            "42601",
+            "syntax error in WITH CONTEXT: RERANK BY is not supported",
+        ));
+    }
+    Ok(())
+}
+
+fn contains_unquoted_keyword(lower_sql: &str, keyword: &str) -> bool {
+    let bytes = lower_sql.as_bytes();
+    let kw = keyword.as_bytes();
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else { break };
+        if in_str {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if bytes.get(i..i.saturating_add(kw.len())) == Some(kw) {
+            let prev_ok = i == 0
+                || bytes
+                    .get(i - 1)
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
+            let next_ok = bytes
+                .get(i + kw.len())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detect a trailing `WITH CONTEXT ( ... )` clause on `sql`. Returns
+/// `Ok(Some((stripped_sql, opts)))` on match, `Ok(None)` when the SQL has no
+/// clause, or `Err` when an unsupported clause such as `RERANK BY` is used.
+pub fn detect_with_context(sql: &str) -> crate::Result<Option<(String, WithContextOptions)>> {
+    check_rerank_by_unsupported(sql)?;
+    let s = sql.trim().trim_end_matches(';');
+    let lower = s.to_ascii_lowercase();
+    let Some(idx) = find_toplevel(&lower, s, "with context") else {
+        return Ok(None);
+    };
+    let Some(after) = s.get(idx + "with context".len()..) else {
+        return Ok(None);
+    };
+    let trimmed = after.trim_start();
+    if !trimmed.starts_with('(') {
+        return Ok(None);
     }
     let paren_start_in_after = after.len() - trimmed.len();
     let paren_open = idx + "with context".len() + paren_start_in_after;
-    // Match balanced parens.
     let bytes = s.as_bytes();
     let mut depth = 0i32;
     let mut j = paren_open;
     let mut in_str = false;
-    while j < bytes.len() {
-        let b = bytes[j];
+    while let Some(&b) = bytes.get(j) {
         if in_str {
             if b == b'\'' {
-                if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                if bytes.get(j + 1) == Some(&b'\'') {
                     j += 2;
                     continue;
                 }
@@ -89,14 +152,22 @@ pub fn detect_with_context(sql: &str) -> Option<(String, WithContextOptions)> {
         j += 1;
     }
     if depth != 0 || j >= bytes.len() {
-        return None;
+        return Ok(None);
     }
-    let inner = &s[paren_open + 1..j];
-    let opts = parse_options(inner)?;
+    let Some(inner) = s.get(paren_open + 1..j) else {
+        return Ok(None);
+    };
+    let Some(opts) = parse_options(inner)? else {
+        return Ok(None);
+    };
     let mut stripped = String::new();
-    stripped.push_str(&s[..idx]);
-    stripped.push_str(&s[j + 1..]);
-    Some((stripped.trim().to_string(), opts))
+    if let Some(prefix) = s.get(..idx) {
+        stripped.push_str(prefix);
+    }
+    if let Some(suffix) = s.get(j + 1..) {
+        stripped.push_str(suffix);
+    }
+    Ok(Some((stripped.trim().to_string(), opts)))
 }
 
 fn find_toplevel(lower: &str, original: &str, needle: &str) -> Option<usize> {
@@ -147,7 +218,7 @@ fn find_toplevel(lower: &str, original: &str, needle: &str) -> Option<usize> {
     last_hit
 }
 
-fn parse_options(inner: &str) -> Option<WithContextOptions> {
+fn parse_options(inner: &str) -> crate::Result<Option<WithContextOptions>> {
     let mut opts = WithContextOptions::default();
     // Split on commas at depth 0.
     let parts = split_top_commas(inner);
@@ -158,11 +229,20 @@ fn parse_options(inner: &str) -> Option<WithContextOptions> {
         }
         let lower = raw_trim.to_ascii_lowercase();
         if let Some(n) = strip_prefix_ci(raw_trim, &lower, "hops") {
-            opts.hops = n.trim().parse().ok()?;
+            let Ok(parsed) = n.trim().parse() else {
+                return Ok(None);
+            };
+            opts.hops = parsed;
         } else if let Some(n) = strip_prefix_ci(raw_trim, &lower, "expand_limit") {
-            opts.expand_limit = Some(n.trim().parse().ok()?);
+            let Ok(parsed) = n.trim().parse() else {
+                return Ok(None);
+            };
+            opts.expand_limit = Some(parsed);
         } else if let Some(n) = strip_prefix_ci(raw_trim, &lower, "limit") {
-            opts.limit = Some(n.trim().parse().ok()?);
+            let Ok(parsed) = n.trim().parse() else {
+                return Ok(None);
+            };
+            opts.limit = Some(parsed);
         } else if let Some(v) = strip_prefix_ci(raw_trim, &lower, "edges") {
             opts.edges = v
                 .split('|')
@@ -174,21 +254,19 @@ fn parse_options(inner: &str) -> Option<WithContextOptions> {
                 "in" => Some(Direction::In),
                 "out" => Some(Direction::Out),
                 "both" => Some(Direction::Both),
-                _ => return None,
+                _ => return Ok(None),
             };
         } else if lower.starts_with("rerank by") {
-            // "RERANK BY <expr>" — take everything after the keyword.
-            let rest = &raw_trim["rerank by".len()..];
-            opts.rerank_by = Some(rest.trim().to_string());
-        } else {
-            // Forward-compat: unknown keys are ignored (not an error).
+            return Err(crate::Error::sql_state(
+                "42601",
+                "syntax error in WITH CONTEXT: RERANK BY is not supported",
+            ));
         }
     }
     if opts.hops == 0 {
-        // HOPS is required per the FR.
-        return None;
+        return Ok(None);
     }
-    Some(opts)
+    Ok(Some(opts))
 }
 
 fn split_top_commas(s: &str) -> Vec<&str> {
@@ -318,13 +396,14 @@ pub fn _graph_rag_search_typed_link(db: &EmbeddedDatabase, opts: &GraphRagOption
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
     #[test]
     fn detect_basic() {
         let sql = "SELECT node_id FROM _hdb_graph_nodes WITH CONTEXT (HOPS 2)";
-        let (stripped, opts) = detect_with_context(sql).unwrap();
+        let (stripped, opts) = detect_with_context(sql).unwrap().unwrap();
         assert!(!stripped.contains("WITH CONTEXT"));
         assert_eq!(opts.hops, 2);
     }
@@ -334,7 +413,7 @@ mod tests {
         let sql = "SELECT node_id FROM _hdb_graph_nodes WHERE n = 1 \
                    WITH CONTEXT (HOPS 3, EDGES CALLS|CITES, DIRECTION both, \
                                  EXPAND_LIMIT 5, LIMIT 30)";
-        let (_s, opts) = detect_with_context(sql).unwrap();
+        let (_s, opts) = detect_with_context(sql).unwrap().unwrap();
         assert_eq!(opts.hops, 3);
         assert_eq!(opts.edges, vec!["CALLS", "CITES"]);
         assert_eq!(opts.direction, Some(Direction::Both));
@@ -343,33 +422,34 @@ mod tests {
     }
 
     #[test]
-    fn detect_rerank_by() {
+    fn detect_rerank_by_is_explicit_syntax_error() {
+        // RERANK BY is no longer silently ignored; it raises an explicit syntax error naming RERANK BY.
         let sql = "SELECT 1 WITH CONTEXT (HOPS 1, RERANK BY embedding <-> $1)";
-        let (_s, opts) = detect_with_context(sql).unwrap();
-        assert_eq!(opts.rerank_by.as_deref(), Some("embedding <-> $1"));
+        let err = detect_with_context(sql).unwrap_err();
+        assert!(err.to_string().contains("RERANK BY"), "got: {err}");
     }
 
     #[test]
     fn detect_rejects_missing_hops() {
         let sql = "SELECT 1 WITH CONTEXT (EDGES CALLS)";
-        assert!(detect_with_context(sql).is_none());
+        assert!(detect_with_context(sql).unwrap().is_none());
     }
 
     #[test]
     fn detect_returns_none_without_clause() {
-        assert!(detect_with_context("SELECT 1").is_none());
+        assert!(detect_with_context("SELECT 1").unwrap().is_none());
     }
 
     #[test]
     fn detect_ignores_with_context_inside_string() {
         let sql = "SELECT 'WITH CONTEXT (HOPS 9)' FROM t";
-        assert!(detect_with_context(sql).is_none());
+        assert!(detect_with_context(sql).unwrap().is_none());
     }
 
     #[test]
     fn detect_handles_multibyte_before_clause() {
         let sql = "SELECT 'a—b' AS label FROM _hdb_graph_nodes WITH CONTEXT (HOPS 1)";
-        let (stripped, opts) = detect_with_context(sql).unwrap();
+        let (stripped, opts) = detect_with_context(sql).unwrap().unwrap();
         assert_eq!(opts.hops, 1);
         assert!(stripped.contains("'a—b'"));
         assert!(!stripped.contains("WITH CONTEXT"));

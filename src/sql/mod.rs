@@ -7,6 +7,7 @@
 // interceptor + phase-3 registry). What they report is enforced by
 // `crate::privileges`.
 pub mod acl_views;
+pub(crate) mod ai_fold;
 pub(crate) mod alter_column_plan; // ALTER TABLE … ALTER COLUMN forms and the 0A000 of forms with no plan
 pub mod branch_diff_functions; // hdb_branch_diff / _summary and MERGE BRANCH strategies
 pub mod classifier; // Single-pass zero-alloc SQL head keyword classifier
@@ -19,6 +20,8 @@ pub mod evaluator;
 pub mod executor;
 pub mod features;
 pub mod functions;
+pub mod graph_functions;
+pub mod hybrid_search_fn;
 pub(crate) mod index_form_plan; // CREATE INDEX: multi-column keys, partial predicates, expression keys
 pub mod interpolate; // Shared `$`-placeholder scanner + SQL-literal renderer for routine bodies
 pub mod like_match; // v01.7: the one LIKE matcher of every route

@@ -45,6 +45,9 @@ SQL
 | MCP graph add edge | MCP tool | `heliosdb_graph_add_edge` |
 | MCP graph traverse | MCP tool | `heliosdb_graph_traverse` |
 | MCP graph path | MCP tool | `heliosdb_graph_path` |
+| SQL graph neighbors | SQL table fn | `SELECT * FROM hdb_graph_neighbors(node_id, 'outgoing', 'calls')` |
+| SQL graph traverse | SQL table fn | `SELECT * FROM hdb_graph_traverse(start_id, 3, 'references,imports')` |
+| SQL graph shortest path | SQL table fn | `SELECT * FROM hdb_graph_path(from_id, to_id)` |
 
 ## Recipes
 
