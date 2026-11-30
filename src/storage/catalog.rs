@@ -137,7 +137,7 @@ pub fn index_family(tag: Option<&str>) -> Option<IndexFamily> {
         None | Some("art") | Some("btree") | Some("hash") => Some(IndexFamily::Art),
         // GH#34: `expression` is the tag of an index over an expression
         // (`IndexOption::Expression`) — recorded, never built.
-        Some("gin") | Some("gist") | Some("expression") => Some(IndexFamily::DdlOnly),
+        Some("gin") | Some("gist") | Some("expression") | Some("bm25") | Some("fulltext") => Some(IndexFamily::DdlOnly),
         Some("hnsw") | Some("hnsw_pq") | Some("persistent_hnsw") => Some(IndexFamily::Vector),
         Some(_) => None,
     }

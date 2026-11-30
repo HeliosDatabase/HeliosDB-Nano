@@ -127,6 +127,11 @@ SELECT s.name, COUNT(r.edge_id) AS refs
 SELECT s.*, f.path FROM _hdb_code_symbols s
   JOIN _hdb_code_files f ON f.node_id = s.file_id
  WHERE s.name = 'parse' AND f.lang = 'rust';
+
+-- traverse projected graph neighbors / multi-hop paths in SQL (when `graph-rag` is enabled)
+SELECT * FROM hdb_graph_neighbors(1, 'outgoing', 'calls');
+SELECT * FROM hdb_graph_traverse(1, 2, 'calls,imports');
+SELECT * FROM hdb_graph_path(1, 42);
 ```
 
 ### Recipe 6: Branch-scoped queries (FR-3 `ON BRANCH '<n>'`)
@@ -144,7 +149,7 @@ The branch guard restores the previous active branch on Drop, so any later queri
 - **Ingest runs inside the indexer's transaction**: rows are written with multi-row parameterised `INSERT … RETURNING` batches that join the chunk's transaction (a failed chunk rolls back). Only one process can own the data directory, so run `code_index` from the process that owns it.
 - **Indexes**: `_hdb_code_symbols(name, file_id)`, `_hdb_code_files(path)` and the refs `file_id` / `from_symbol` / `to_symbol` indexes serve reads (definition, outline, call hierarchy) on the main branch; a column that only has `REFERENCES` is scanned on read. UPDATE/DELETE pick rows by primary key or scan, never through a secondary index. A store created by an older build gains the new indexes at its next `code_index`.
 - **FK in transaction (v3.21.x bug, fixed in v3.22.1)**: cascading deletes inside a transaction once raised phantom FK violations. Pin to `>=3.22.1` for the per-file delete-stale path.
-- **Cross-process `INSERT … ON CONFLICT (path) DO UPDATE`** is still racy. The hook subcommand and SDK both run in-process, so this only matters if you wrap your own multi-process ingester.
+- **Cross-process advisory ingest lock**: `heliosdb-nano code-graph hook` and `code_index` take an exclusive advisory file lock (`.hdb_code_graph.lock`) in the data directory so concurrent git hooks or indexers serialize cleanly instead of racing on RocksDB's directory lock.
 
 ## See also
 - `heliosdb-nano-graph-rag` — wraps the symbol graph with seed/expand/rerank for RAG retrieval.

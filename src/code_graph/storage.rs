@@ -385,6 +385,10 @@ pub fn code_index_with_embedder(
     // One indexer per database at a time: the keyed cleanup reads ids before
     // the chunk's transaction opens, and a second concurrent call would see
     // this one's transaction through the process-global slot.
+    let _dir_lock = match db.storage.data_dir() {
+        Some(dir) => Some(acquire_code_graph_dir_lock(dir)?),
+        None => None,
+    };
     let indexer_mutex = indexer_lock(db.storage.instance_id());
     let _indexer_held = indexer_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1419,6 +1423,108 @@ fn indexer_lock(instance_id: u64) -> std::sync::Arc<std::sync::Mutex<()>> {
     static LOCKS: Lazy<Mutex<HashMap<u64, Arc<Mutex<()>>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
     let mut map = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     Arc::clone(map.entry(instance_id).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+thread_local! {
+    static HELD_CODE_GRAPH_DIRS: std::cell::RefCell<std::collections::HashSet<std::path::PathBuf>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Cross-process + in-process re-entrant advisory lock on `<data_dir>/.hdb_code_graph.lock`.
+/// Acquire BEFORE opening `EmbeddedDatabase` on `data_dir` when multiple processes
+/// may run code-graph ingestion concurrently against the same directory.
+pub struct CodeGraphDirLock {
+    key: Option<std::path::PathBuf>,
+    _in_proc_guard: Option<parking_lot::MutexGuard<'static, ()>>,
+    file: Option<std::fs::File>,
+}
+
+impl Drop for CodeGraphDirLock {
+    fn drop(&mut self) {
+        if let Some(ref f) = self.file {
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                // SAFETY: `f` is a valid open File owned by this guard.
+                let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+            }
+        }
+        if let Some(key) = self.key.take() {
+            HELD_CODE_GRAPH_DIRS.with(|set| {
+                set.borrow_mut().remove(&key);
+            });
+        }
+    }
+}
+
+/// Acquire an exclusive advisory file lock on `<data_dir>/.hdb_code_graph.lock`.
+/// Re-entrant on the same thread so `git_hook::run` can hold the lock across
+/// `EmbeddedDatabase::new` and nested `db.code_index(...)` calls without deadlocking.
+pub fn acquire_code_graph_dir_lock(data_dir: &std::path::Path) -> Result<CodeGraphDirLock> {
+    use once_cell::sync::Lazy;
+
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| Error::storage(format!("create code-graph dir {}: {e}", data_dir.display())))?;
+    let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+
+    let already_held = HELD_CODE_GRAPH_DIRS.with(|set| set.borrow().contains(&canonical));
+    if already_held {
+        return Ok(CodeGraphDirLock {
+            key: None,
+            _in_proc_guard: None,
+            file: None,
+        });
+    }
+
+    static DIR_MUTEXES: Lazy<parking_lot::Mutex<HashMap<std::path::PathBuf, &'static parking_lot::Mutex<()>>>> =
+        Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
+    let dir_mutex: &'static parking_lot::Mutex<()> = {
+        let mut map = DIR_MUTEXES.lock();
+        let entry: &&'static parking_lot::Mutex<()> = map
+            .entry(canonical.clone())
+            .or_insert_with(|| Box::leak(Box::new(parking_lot::Mutex::new(()))));
+        *entry
+    };
+    let in_proc_guard = dir_mutex.lock();
+
+    let lock_path = canonical.join(".hdb_code_graph.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| Error::storage(format!("open code-graph lock {}: {e}", lock_path.display())))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            // SAFETY: `file` is a valid open File descriptor; `LOCK_EX` blocks until held.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Error::storage(format!(
+                "acquire code-graph lock {}: {err}",
+                lock_path.display()
+            )));
+        }
+    }
+
+    HELD_CODE_GRAPH_DIRS.with(|set| {
+        set.borrow_mut().insert(canonical.clone());
+    });
+
+    Ok(CodeGraphDirLock {
+        key: Some(canonical),
+        _in_proc_guard: Some(in_proc_guard),
+        file: Some(file),
+    })
 }
 
 const KEY_BATCH: usize = 1000;

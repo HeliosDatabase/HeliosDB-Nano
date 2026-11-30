@@ -4604,6 +4604,8 @@ impl<'a> Planner<'a> {
                 | "jsonb_each"
                 | "jsonb_each_text"
         ) || crate::sql::branch_diff_functions::is_branch_diff_function(&lower)
+            || crate::sql::hybrid_search_fn::is_hybrid_search_function(&lower)
+            || crate::sql::graph_functions::is_graph_table_function(&lower)
             || super::procedural::srf::is_show_routine_table_function(&lower)
             || super::procedural::srf::lookup_user_function(&lower).is_some_and(|(_, meta)| {
                 meta.return_shape.is_set_returning()
@@ -8522,13 +8524,14 @@ impl<'a> Planner<'a> {
         if operations.is_empty() {
             return Err(Error::query_execution("ALTER TABLE requires an operation"));
         }
-        // An engine-owned table is not altered by a user statement (42501),
-        // the row-level-security switches below included.
-        super::dict::reserved::refuse_engine_table_ddl(&table_name, "ALTER TABLE")?;
-        // 5.0: ENABLE / DISABLE / FORCE / NO FORCE ROW LEVEL SECURITY.
+        // 5.0: ENABLE / DISABLE / FORCE / NO FORCE ROW LEVEL SECURITY does not
+        // mutate schema/columns, so administrators can govern engine-owned
+        // `_hdb_graph_*` / `_hdb_code_*` tables with RLS policies.
         if let Some(plan) = crate::rls::command::plan_table_switches(&table_name, &operations)? {
             return Ok(plan);
         }
+        // An engine-owned table cannot have its schema altered or renamed by a user statement (42501).
+        super::dict::reserved::refuse_engine_table_ddl(&table_name, "ALTER TABLE")?;
 
         // Single operation: return directly (no wrapper needed)
         if operations.len() == 1 {

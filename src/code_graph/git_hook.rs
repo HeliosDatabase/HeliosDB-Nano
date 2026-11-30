@@ -45,10 +45,17 @@ pub fn run(
     source_table: &str,
     paths: &[String],
 ) -> Result<super::storage::CodeIndexStats> {
+    // Declare `_dir_lock` BEFORE `db` so `db` drops (releasing RocksDB's LOCK)
+    // before `_dir_lock` releases the cross-process advisory flock!
+    let _dir_lock = if data_dir.as_os_str().is_empty() {
+        None
+    } else {
+        fs::create_dir_all(data_dir).map_err(|e| Error::storage(format!("create {}: {e}", data_dir.display())))?;
+        Some(super::storage::acquire_code_graph_dir_lock(data_dir)?)
+    };
     let db = if data_dir.as_os_str().is_empty() {
         EmbeddedDatabase::new_in_memory()?
     } else {
-        fs::create_dir_all(data_dir).map_err(|e| Error::storage(format!("create {data_dir:?}: {e}")))?;
         EmbeddedDatabase::new(data_dir)?
     };
 
