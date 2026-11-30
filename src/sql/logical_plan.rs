@@ -1495,6 +1495,19 @@ pub enum LogicalPlan {
         /// Cascade truncation to tables referencing these tables via foreign keys.
         cascade: bool,
     },
+
+    /// Row-level locking clause (`SELECT ... FOR UPDATE / FOR SHARE [OF ...] [NOWAIT | SKIP LOCKED]`).
+    /// APPEND-ONLY — see [`LogicalPlan::Noop`].
+    LockRows {
+        /// Underlying query plan (placed below `Limit` so `SKIP LOCKED` skips before `LIMIT` counts).
+        input: Box<LogicalPlan>,
+        /// Resolved base table names whose rows are locked.
+        tables: Vec<String>,
+        /// Lock strength (`Share` vs `Update`).
+        mode: crate::storage::row_locks::RowLockMode,
+        /// Contention policy (`Wait`, `NoWait`, `SkipLocked`).
+        wait_policy: crate::storage::row_locks::RowLockWaitPolicy,
+    },
 }
 
 /// What one `ALTER TABLE … ALTER COLUMN` clause does to its column.
@@ -2601,6 +2614,7 @@ impl LogicalPlan {
             Self::Aggregate { .. } => "Aggregate",
             Self::Sort { .. } => "Sort",
             Self::Limit { .. } => "Limit",
+            Self::LockRows { .. } => "LockRows",
             Self::Join { .. } => "Join",
             Self::Insert { .. } | Self::InsertSelect { .. } => "Insert",
             Self::Update { .. } => "Update",
@@ -2728,6 +2742,7 @@ impl LogicalPlan {
             }
             LogicalPlan::Sort { input, .. } => input.schema(),
             LogicalPlan::Limit { input, .. } => input.schema(),
+            LogicalPlan::LockRows { input, .. } => input.schema(),
             // Set operations use left schema (both sides must have compatible schemas)
             LogicalPlan::Union { left, .. } => left.schema(),
             LogicalPlan::Intersect { left, .. } => left.schema(),

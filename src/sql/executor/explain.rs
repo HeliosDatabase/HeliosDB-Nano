@@ -294,7 +294,10 @@ fn annotate_index_range_scans(executor: &Executor, plan: &LogicalPlan, node: &mu
                 annotate_index_range_scans(executor, input, child);
             }
         }
-        LogicalPlan::Project { input, .. } | LogicalPlan::Aggregate { input, .. } | LogicalPlan::Sort { input, .. } => {
+        LogicalPlan::Project { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::LockRows { input, .. } => {
             if let Some(child) = node.children.first_mut() {
                 annotate_index_range_scans(executor, input, child);
             }
@@ -702,6 +705,15 @@ fn format_plan(lines: &mut Vec<String>, plan: &LogicalPlan, depth: usize, verbos
                 String::new()
             };
             lines.push(format!("{}{}Limit: {}{}", indent, arrow, limit, offset_str));
+            format_plan(lines, input, depth + 1, verbose);
+        }
+        LogicalPlan::LockRows {
+            input,
+            mode,
+            wait_policy,
+            ..
+        } => {
+            lines.push(format!("{}{}LockRows: {:?} {:?}", indent, arrow, mode, wait_policy));
             format_plan(lines, input, depth + 1, verbose);
         }
         LogicalPlan::Explain { input, options } => {

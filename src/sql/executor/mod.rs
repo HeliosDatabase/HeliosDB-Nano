@@ -22,6 +22,7 @@ pub mod filter;
 mod index_form_ddl;
 mod index_form_scan;
 pub mod join;
+pub mod lock_rows;
 pub mod phase3;
 pub mod project;
 pub mod scan;
@@ -2490,7 +2491,8 @@ impl<'a> Executor<'a> {
             | LogicalPlan::Project { input, .. }
             | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => Self::base_scan_rel(input),
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. } => Self::base_scan_rel(input),
             _ => None,
         }
     }
@@ -2622,7 +2624,8 @@ impl<'a> Executor<'a> {
                 LogicalPlan::Filter { input, .. }
                 | LogicalPlan::Aggregate { input, .. }
                 | LogicalPlan::Sort { input, .. }
-                | LogicalPlan::Limit { input, .. } => at = input.as_ref(),
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::LockRows { input, .. } => at = input.as_ref(),
                 _ => return None,
             }
         }
@@ -2651,7 +2654,8 @@ impl<'a> Executor<'a> {
             LogicalPlan::Project { input, .. }
             | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => Self::nested_level_names_outer(input, shadow, outer),
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. } => Self::nested_level_names_outer(input, shadow, outer),
             _ => false,
         }
     }
@@ -2701,7 +2705,8 @@ impl<'a> Executor<'a> {
             LogicalPlan::Project { input, .. }
             | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => Self::bind_nested_level_mut(input, shadow, outer, row),
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. } => Self::bind_nested_level_mut(input, shadow, outer, row),
             _ => {}
         }
     }
@@ -2833,9 +2838,9 @@ impl<'a> Executor<'a> {
                 });
                 extra_hit || Self::plan_has_free_outer_ref(input, outer)
             }
-            LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
-                Self::plan_has_free_outer_ref(input, outer)
-            }
+            LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. } => Self::plan_has_free_outer_ref(input, outer),
             _ => false,
         }
     }
@@ -3013,9 +3018,9 @@ impl<'a> Executor<'a> {
                 }
                 Self::bind_plan_mut(input, outer, row);
             }
-            LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
-                Self::bind_plan_mut(input, outer, row)
-            }
+            LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. } => Self::bind_plan_mut(input, outer, row),
             _ => {}
         }
     }
@@ -4543,6 +4548,12 @@ impl<'a> Executor<'a> {
                     ))
                 }
             }
+            LogicalPlan::LockRows {
+                input,
+                tables,
+                mode,
+                wait_policy,
+            } => lock_rows::execute_lock_rows(self, input, tables, *mode, *wait_policy, None),
             LogicalPlan::Limit {
                 input,
                 limit,
@@ -4586,6 +4597,22 @@ impl<'a> Executor<'a> {
                 };
                 let limit = resolve(*limit, limit_param)?;
                 let offset = resolve(*offset, offset_param)?;
+                if let LogicalPlan::LockRows {
+                    input: lock_input,
+                    tables,
+                    mode,
+                    wait_policy,
+                } = input.as_ref()
+                {
+                    return lock_rows::execute_lock_rows(
+                        self,
+                        lock_input,
+                        tables,
+                        *mode,
+                        *wait_policy,
+                        Some((offset, limit)),
+                    );
+                }
                 let limit = &limit;
                 let offset = &offset;
                 // LIMIT pushdown: detect Scan or Project(Scan) with no filter/sort
@@ -5332,8 +5359,10 @@ impl<'a> Executor<'a> {
                     }
                     return Err(Error::query_execution(format!("role \"{name}\" already exists")));
                 }
-                let oid = catalog.allocate_role_oid()?;
-                let record = crate::storage::RoleRecord {
+                let pw_verifier = password.as_deref().map(|password| {
+                    crate::protocol::postgres::password_store::role_password_for_storage(name, password)
+                });
+                catalog.create_role_atomic(|oid| crate::storage::RoleRecord {
                     oid,
                     name: name.clone(),
                     rolsuper: *superuser,
@@ -5345,12 +5374,8 @@ impl<'a> Executor<'a> {
                     rolbypassrls: *bypassrls,
                     rolconnlimit: conn_limit.unwrap_or(-1),
                     rolvaliduntil: valid_until.clone(),
-                    // GH#49: a verifier, never the password.
-                    password: password.as_deref().map(|password| {
-                        crate::protocol::postgres::password_store::role_password_for_storage(name, password)
-                    }),
-                };
-                catalog.save_role(&record)?;
+                    password: pw_verifier,
+                })?;
                 self.empty_ddl_result()
             }
             LogicalPlan::AlterRole {
@@ -5535,52 +5560,28 @@ impl<'a> Executor<'a> {
                 let storage = self
                     .storage
                     .ok_or_else(|| Error::query_execution("DROP SCHEMA requires storage context".to_string()))?;
-                for name in names {
-                    let catalog = storage.catalog();
-                    if !catalog.schema_exists(name)? {
-                        if *if_exists {
-                            continue;
-                        }
-                        return Err(Error::query_execution(format!("schema \"{name}\" does not exist")));
-                    }
-                    let members = catalog.schema_members(name)?;
-                    if !members.is_empty() && !*cascade {
-                        // RESTRICT (default): refuse to drop a non-empty schema.
-                        return Err(Error::query_execution(format!(
-                            "cannot drop schema {name} because other objects depend on it (use CASCADE)"
-                        )));
-                    }
-                    // CASCADE: drop every member through the ordinary DROP-table
-                    // funnel, so ART indexes, columnar sidecars, the WAL log AND
-                    // the Stage-0 partition-child cascade all compose (a
-                    // partitioned parent in this schema takes its children,
-                    // including children registered under other schemas). A child
-                    // already removed by an earlier parent drop is a no-op
-                    // (IF EXISTS semantics on each member).
-                    //
-                    // CONSTRAINT (marker-leak fix): the schema marker MUST be
-                    // removed even if a member drop errors mid-cascade. DDL is
-                    // non-transactional here, so a partial CASCADE cannot roll
-                    // back; leaving `meta:schema:<name>` behind would strand the
-                    // namespace so a later `CREATE SCHEMA <name>` fails with a
-                    // phantom "already exists" (alter_table corpus: an earlier
-                    // partially-failed `DROP SCHEMA … CASCADE` blocked the
-                    // schema's re-creation). Continue past member errors,
-                    // remember the first, always clear the marker, then surface
-                    // the error so a genuine failure is still reported.
-                    let mut first_err: Option<Error> = None;
-                    for member in members {
-                        if let Err(e) = ddl::handle_drop_table(self, &member, true, true) {
-                            if first_err.is_none() {
-                                first_err = Some(e);
+                crate::storage::ddl_journal::run_atomic_ddl(storage, || {
+                    for name in names {
+                        let catalog = storage.catalog();
+                        if !catalog.schema_exists(name)? {
+                            if *if_exists {
+                                continue;
                             }
+                            return Err(Error::query_execution(format!("schema \"{name}\" does not exist")));
                         }
+                        let members = catalog.schema_members(name)?;
+                        if !members.is_empty() && !*cascade {
+                            return Err(Error::query_execution(format!(
+                                "cannot drop schema {name} because other objects depend on it (use CASCADE)"
+                            )));
+                        }
+                        for member in members {
+                            ddl::handle_drop_table(self, &member, true, true)?;
+                        }
+                        catalog.drop_schema_marker(name)?;
                     }
-                    catalog.drop_schema_marker(name)?;
-                    if let Some(e) = first_err {
-                        return Err(e);
-                    }
-                }
+                    Ok(())
+                })?;
                 Ok(Box::new(
                     ScanOperator::new(
                         String::new(),
@@ -6441,7 +6442,8 @@ fn collect_aliased_scan_real_names(plan: &crate::sql::LogicalPlan, names: &mut s
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => collect_aliased_scan_real_names(input, names),
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::LockRows { input, .. } => collect_aliased_scan_real_names(input, names),
         LogicalPlan::Join { left, right, .. } => {
             collect_aliased_scan_real_names(left, names);
             collect_aliased_scan_real_names(right, names);
@@ -6550,7 +6552,9 @@ fn collect_plan_relations(plan: &crate::sql::LogicalPlan, relations: &mut std::c
             }
             collect_plan_relations(input, relations);
         }
-        LogicalPlan::Limit { input, .. } => collect_plan_relations(input, relations),
+        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+            collect_plan_relations(input, relations)
+        }
         LogicalPlan::Join { left, right, on, .. } => {
             if let Some(on) = on {
                 collect_expr_relations(on, relations);
@@ -6632,7 +6636,9 @@ fn collect_plan_qualifiers(plan: &crate::sql::LogicalPlan, qualifiers: &mut Vec<
             }
             collect_plan_qualifiers(input, qualifiers);
         }
-        LogicalPlan::Limit { input, .. } => collect_plan_qualifiers(input, qualifiers),
+        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+            collect_plan_qualifiers(input, qualifiers)
+        }
         LogicalPlan::Join { left, right, on, .. } => {
             if let Some(on) = on {
                 collect_expr_qualifiers(on, qualifiers);

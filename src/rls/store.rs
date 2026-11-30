@@ -597,21 +597,27 @@ pub(crate) fn write_policy(storage: &StorageEngine, table: &str, mut policy: Pol
     // One record per (table, name): a policy stored under the table's name
     // before the table existed is replaced too.
     let id = table_id(storage, table)?;
+    let encoded = record::encode_policy(&policy)?;
+    let mut ddl = crate::storage::DdlBatch::new(storage);
     if matches!(id, TableId::Incarnation(_)) {
-        storage.delete(&record::policy_key(&TableId::Name(table.to_string()), &policy.name))?;
+        ddl.delete(record::policy_key(&TableId::Name(table.to_string()), &policy.name));
     }
-    storage.put(&record::policy_key(&id, &policy.name), &record::encode_policy(&policy)?)?;
-    storage.bump_schema_generation();
+    ddl.put(record::policy_key(&id, &policy.name), &encoded)?;
+    ddl.on_commit_engine(|s| s.bump_schema_generation());
+    ddl.commit()?.wait_replicated();
     Ok(())
 }
 
 /// Delete a policy record.
 pub(crate) fn remove_policy(storage: &StorageEngine, table: &str, name: &str) -> Result<()> {
-    if let TableId::Incarnation(i) = table_id(storage, table)? {
-        storage.delete(&record::policy_key(&TableId::Incarnation(i), name))?;
+    let id = table_id(storage, table)?;
+    let mut ddl = crate::storage::DdlBatch::new(storage);
+    if let TableId::Incarnation(i) = id {
+        ddl.delete(record::policy_key(&TableId::Incarnation(i), name));
     }
-    storage.delete(&record::policy_key(&TableId::Name(table.to_string()), name))?;
-    storage.bump_schema_generation();
+    ddl.delete(record::policy_key(&TableId::Name(table.to_string()), name));
+    ddl.on_commit_engine(|s| s.bump_schema_generation());
+    ddl.commit()?.wait_replicated();
     Ok(())
 }
 
@@ -622,19 +628,21 @@ pub(crate) fn write_table_security(storage: &StorageEngine, table: &str, securit
         .main_table_incarnation(table)?
         .ok_or_else(|| Error::query_execution(format!("relation \"{table}\" does not exist")))?;
     let key = record::rowsec_key(incarnation);
+    let mut ddl = crate::storage::DdlBatch::new(storage);
     if security == TableSecurity::default() {
-        storage.delete(&key)?;
+        ddl.delete(key);
     } else {
-        storage.put(&key, &record::encode_table_security(&security)?)?;
+        let encoded = record::encode_table_security(&security)?;
+        ddl.put(key, &encoded)?;
     }
-    remove_orphans(storage)?;
-    storage.bump_schema_generation();
+    stage_remove_orphans(storage, &mut ddl)?;
+    ddl.on_commit_engine(|s| s.bump_schema_generation());
+    ddl.commit()?.wait_replicated();
     Ok(())
 }
 
-/// Delete the records of tables that no longer exist. Run with a change of a
-/// table's switches, so the records of dropped tables do not pile up.
-fn remove_orphans(storage: &StorageEngine) -> Result<()> {
+/// Stage deletion of records belonging to tables that no longer exist.
+fn stage_remove_orphans(storage: &StorageEngine, ddl: &mut crate::storage::DdlBatch<'_>) -> Result<()> {
     let mut live: HashSet<u64> = HashSet::new();
     for (table, bytes) in storage.meta_blobs_with_prefix(INCARNATION_PREFIX)? {
         let incarnation: u64 =
@@ -644,14 +652,14 @@ fn remove_orphans(storage: &StorageEngine) -> Result<()> {
     for prefix in [ROWSEC_PREFIX, OWNER_PREFIX] {
         for (suffix, _) in storage.meta_blobs_with_prefix(prefix)? {
             if record::parse_incarnation(&suffix).is_some_and(|i| !live.contains(&i)) {
-                storage.delete(&format!("{prefix}{suffix}").into_bytes())?;
+                ddl.delete(format!("{prefix}{suffix}").into_bytes());
             }
         }
     }
     for (suffix, _) in storage.meta_blobs_with_prefix(POLICY_PREFIX)? {
         if let Some((TableId::Incarnation(i), _)) = record::split_policy_suffix(&suffix) {
             if !live.contains(&i) {
-                storage.delete(&format!("{POLICY_PREFIX}{suffix}").into_bytes())?;
+                ddl.delete(format!("{POLICY_PREFIX}{suffix}").into_bytes());
             }
         }
     }

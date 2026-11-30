@@ -508,7 +508,9 @@ impl SelectionPushdownRule {
                 Self::collect_table_refs_inner(right, refs);
             }
             LogicalPlan::Sort { input, .. } => Self::collect_table_refs_inner(input, refs),
-            LogicalPlan::Limit { input, .. } => Self::collect_table_refs_inner(input, refs),
+            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+                Self::collect_table_refs_inner(input, refs)
+            }
             LogicalPlan::Aggregate { input, .. } => Self::collect_table_refs_inner(input, refs),
             _ => {}
         }
@@ -1916,6 +1918,17 @@ impl JoinPredicatePushdownRule {
                 limit_param,
                 offset_param,
             },
+            LogicalPlan::LockRows {
+                input,
+                tables,
+                mode,
+                wait_policy,
+            } => LogicalPlan::LockRows {
+                input: Box::new(Self::rewrite(*input)),
+                tables,
+                mode,
+                wait_policy,
+            },
             LogicalPlan::Aggregate {
                 input,
                 group_by,
@@ -1991,6 +2004,7 @@ impl OptimizationRule for JoinPredicatePushdownRule {
                 | LogicalPlan::Project { input, .. }
                 | LogicalPlan::Sort { input, .. }
                 | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::LockRows { input, .. }
                 | LogicalPlan::Aggregate { input, .. } => contains_join_with_on(input),
                 LogicalPlan::Union { left, right, .. }
                 | LogicalPlan::Intersect { left, right, .. }

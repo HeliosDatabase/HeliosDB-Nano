@@ -1148,9 +1148,8 @@ impl<'a> Catalog<'a> {
                 table_name
             );
             ddl.delete(&constraints_key);
-            let storage = self.storage;
             let table = table_name.to_string();
-            ddl.on_commit(move || storage.invalidate_table_constraints_cache(&table));
+            ddl.on_commit_engine(move |storage| storage.invalidate_table_constraints_cache(&table));
         }
 
         // PRE-FLIGHT, before anything is staged.
@@ -1207,10 +1206,15 @@ impl<'a> Catalog<'a> {
         // `CreateTable` entry go in the statement's ONE write group, with its
         // constraints, identity and partition records. A table never exists
         // without its id. Sealed as every writer of these keys seals them (`put`).
+        let prev_masked_hw = super::ddl_journal::current().and_then(|j| j.hidden_row_ceiling(table_name));
+        let initial_counter = prev_masked_hw.unwrap_or(0);
+        if initial_counter > 0 {
+            self.storage.ensure_row_counter_at_least(table_name, initial_counter);
+        }
         let value =
             bincode::serialize(&schema).map_err(|e| Error::storage(format!("Failed to serialize schema: {}", e)))?;
-        let counter_value =
-            bincode::serialize(&0u64).map_err(|e| Error::storage(format!("Failed to serialize counter: {}", e)))?;
+        let counter_value = bincode::serialize(&initial_counter)
+            .map_err(|e| Error::storage(format!("Failed to serialize counter: {}", e)))?;
         let incarnation_value = bincode::serialize(&incarnation)
             .map_err(|e| Error::storage(format!("Failed to serialize a table incarnation: {}", e)))?;
         ddl.put(Self::table_metadata_key(table_name), &value)?;
@@ -1229,30 +1233,37 @@ impl<'a> Catalog<'a> {
         {
             ddl.put(crate::rls::record::owner_key(incarnation), owner.as_bytes())?;
         }
-        // Sprinter 6bc4a4040eb7 (B4 fix pass): this table's row ids start over, so
-        // whatever history is left under its name goes first: a drop or rename that
-        // stopped part way, or an earlier release's. Until the batch is written the
-        // name is no table, and the lock, held until then, keeps a drop's purge from
-        // reaching what comes after.
-        let history = Self::history_purge_lock(table_name);
-        self.purge_version_history_locked(table_name)?;
-        ddl.delete(Self::history_purge_key(table_name));
-        ddl.hold_until_written(history);
+        if !ddl.is_journalled() {
+            let history = Self::history_purge_lock(table_name);
+            self.purge_version_history_locked(table_name)?;
+            ddl.delete(Self::history_purge_key(table_name));
+            ddl.hold_until_written(history);
+        } else {
+            ddl.delete(Self::history_purge_key(table_name));
+        }
         ddl.log(super::WalOperation::CreateTable {
             table: table_name.to_string(),
             schema: value,
         });
         ddl.exit_after_write("create", table_name);
 
-        // After the write: W1.3, a new table flips a prior `Missing` classification;
-        // bump so the existence cache recomputes (covers wire/REPL/HTTP/embedded/
-        // restore/WAL-recovery, which all funnel through this method), then the
-        // schema cache (R5 decision 11: write, bump, publish).
+        let art_table_name = match super::ddl_journal::current().filter(|_| prev_masked_hw.is_some()) {
+            Some(journal) => journal.register_private_art_table(table_name),
+            None => table_name.to_string(),
+        };
+
         {
-            let storage = self.storage;
             let table = table_name.to_string();
             let cached = schema.clone();
-            ddl.on_commit(move || {
+            let private_art = (art_table_name != table_name).then(|| art_table_name.clone());
+            ddl.on_commit_engine(move |storage| {
+                if let Some(priv_tbl) = private_art {
+                    let _ = storage.art_indexes().rename_table_indexes(
+                        &priv_tbl,
+                        &table,
+                        &std::collections::HashSet::new(),
+                    );
+                }
                 storage.bump_schema_generation();
                 storage.cache_schema(&table, cached);
             });
@@ -1267,22 +1278,15 @@ impl<'a> Catalog<'a> {
             .map(|c| c.name.clone())
             .collect();
 
-        // A batch that is not written takes back every tree registered on the new
-        // table from here on: this statement's own (the PRIMARY KEY, the column
-        // flags, the caller's table-level UNIQUE constraints). The table did not
-        // exist before, so they are exactly its trees.
         {
-            let storage = self.storage;
-            let table = table_name.to_string();
-            ddl.on_abort(move || {
-                if let Err(e) = storage.art_indexes().drop_table_indexes(&table) {
-                    tracing::warn!("CREATE TABLE '{}' undo: failed to drop its ART indexes: {}", table, e);
-                }
+            let undo_table = art_table_name.clone();
+            ddl.on_abort_engine(move |storage| {
+                storage.art_indexes().retire_table_indexes_ram_only(&undo_table);
             });
         }
 
         if !pk_columns.is_empty() {
-            if let Err(e) = art_manager.create_pk_index(table_name, &pk_columns) {
+            if let Err(e) = art_manager.create_pk_index(&art_table_name, &pk_columns) {
                 tracing::warn!("Failed to create PK ART index for table '{}': {}", table_name, e);
             } else {
                 tracing::debug!(
@@ -1293,25 +1297,8 @@ impl<'a> Catalog<'a> {
             }
         }
 
-        // Collect UNIQUE columns (non-PK) and create individual UNIQUE indexes.
-        //
-        // THE INDEX NAME IS `{table}_{column}_key`, NOT the bare column name.
-        // `ArtIndexManager`'s registry is a single GLOBAL map keyed by index
-        // name, so passing `Some(&col.name)` put every table's `UNIQUE email`
-        // under the one name `email`: the FIRST table to declare it won, and
-        // every later table's `create_unique_index` failed with
-        // `IndexAlreadyExists` — which this loop logged at warn and swallowed.
-        // With no index registered there was nothing to probe, so the second
-        // table's UNIQUE constraint was enforced by NOTHING, on either executor
-        // family, on every write path. `{table}_{cols}_key` is PostgreSQL's own
-        // constraint-index name and the namespace
-        // `create_index_generated_name_tests` already documents as reserved for
-        // constraints. It is DERIVED, though, not unique by construction (see the
-        // pre-flight comment), so the key is MINTED through the constraint
-        // namespace — the derived name when it is free, else the smallest free
-        // `{key}_{n}` — and never refused.
         for unique_columns in &unique_index_plan {
-            match art_manager.create_constraint_unique_index(table_name, unique_columns, None) {
+            match art_manager.create_constraint_unique_index(&art_table_name, unique_columns, None) {
                 Ok(name) => {
                     tracing::debug!(
                         "Created UNIQUE ART index '{}' for table '{}' on columns {:?}",
@@ -1981,6 +1968,81 @@ impl<'a> Catalog<'a> {
         Ok(schema)
     }
 
+    /// Resolve `table_name`'s schema as of `as_of_ts` when `snapshot_schema_evolution = "versioned"`
+    /// and `as_of_ts >= catalog_history_since`, falling back to [`Self::get_table_schema`] otherwise.
+    pub fn table_schema_as_of(&self, table_name: &str, as_of_ts: u64) -> Result<Schema> {
+        self.storage.check_table_readable(table_name)?;
+        self.refuse_invisible_temp_table(table_name)?;
+        if !self.storage.is_time_travel_enabled() || !self.storage.versioned_snapshot_schema() {
+            return self.get_table_schema(table_name);
+        }
+        let Some(since) = super::catalog_history::read_catalog_history_since(self.storage)? else {
+            return self.get_table_schema(table_name);
+        };
+        if as_of_ts < since {
+            return self.get_table_schema(table_name);
+        }
+
+        // Branch-aware historical lookup if the session is on a branch that defined/dropped the table.
+        if let Some(resolution) = self.storage.session_branch_table(table_name)? {
+            match resolution {
+                super::branch_catalog::BranchTableResolution::Inherited => {}
+                super::branch_catalog::BranchTableResolution::Dropped { .. }
+                | super::branch_catalog::BranchTableResolution::Defined { .. } => {
+                    return self.get_table_schema(table_name);
+                }
+            }
+        }
+
+        let key = Self::table_metadata_key(table_name);
+        let mut schema = match super::catalog_history::lookup_as_of(self.storage, &key, as_of_ts)? {
+            Some(bytes) => bincode::deserialize::<Schema>(&bytes)
+                .map_err(|e| Error::storage(format!("Failed to deserialize historical schema: {e}")))?,
+            None => {
+                let mv_key = format!("meta:mv:{table_name}").into_bytes();
+                if let Some(mv_bytes) = super::catalog_history::lookup_as_of(self.storage, &mv_key, as_of_ts)? {
+                    let mv_meta: super::materialized_view::MaterializedViewMetadata = bincode::deserialize(&mv_bytes)
+                        .map_err(|e| {
+                        Error::storage(format!("Failed to deserialize historical MV metadata: {e}"))
+                    })?;
+                    mv_meta.schema
+                } else {
+                    return Err(Error::query_execution(format!("Table '{}' does not exist", table_name)));
+                }
+            }
+        };
+        for col in &mut schema.columns {
+            if col.source_table_name.is_none() {
+                col.source_table_name = Some(table_name.to_string());
+            }
+        }
+        Ok(schema)
+    }
+
+    /// Resolve `meta:attmissing:{table_name}:*` as of `as_of_ts` aligned to `schema`.
+    pub(crate) fn missing_values_as_of(
+        &self,
+        table_name: &str,
+        as_of_ts: u64,
+        schema: &Schema,
+    ) -> Result<Option<super::row_shape::MissingValues>> {
+        let prefix = Self::attmissing_prefix(table_name);
+        let entries = super::catalog_history::scan_prefix_as_of(self.storage, &prefix, as_of_ts)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut by_name = std::collections::HashMap::with_capacity(entries.len());
+        for (col, plain) in entries {
+            let val: crate::Value = bincode::deserialize(&plain).map_err(|e| {
+                Error::storage(format!(
+                    "historical missing value of column '{col}' on '{table_name}' does not decode: {e}"
+                ))
+            })?;
+            by_name.insert(col, val);
+        }
+        Ok(Some(super::row_shape::MissingValues::from_schema(schema, by_name)))
+    }
+
     /// Update table schema (for ALTER TABLE operations)
     ///
     /// Updates the schema metadata for an existing table.
@@ -2342,10 +2404,9 @@ impl<'a> Catalog<'a> {
         // lock until the write, so it is the last thing this function stages (the
         // statement's constraint records, read and staged after it, take no lock).
         self.stage_column_side_storage_move(table_name, table_name, Some((old, new)), ddl)?;
-        let catalog = Catalog::new(self.storage);
         let table = table_name.to_string();
         let published = schema.clone();
-        ddl.on_commit(move || catalog.publish_schema_change(&table, &published));
+        ddl.on_commit_engine(move |storage| Catalog::new(storage).publish_schema_change(&table, &published));
         Ok(rewritten)
     }
 
@@ -2505,6 +2566,9 @@ impl<'a> Catalog<'a> {
         if !self.main_table_exists(table)? {
             return Err(Error::query_execution(format!("Table '{}' does not exist", table)));
         }
+        if !ddl.is_journalled() && change.at > 0 {
+            ddl.set_commit_timestamp(change.at);
+        }
         // A statement of constraint clauses alone leaves the schema as it was: no
         // record, no entry, nothing for a standby to re-derive.
         let schema_changed = change.schema != change.base;
@@ -2569,7 +2633,10 @@ impl<'a> Catalog<'a> {
         // Sprinter 6bc4a4040eb7 (B4): a version written before this is read by position
         // under another definition: what a branch anchored before it is refused for.
         if change.shape_changed {
-            self.stage_table_shape_change_at(table, change.at, ddl.batch_mut())?;
+            let t_shape = table.to_string();
+            ddl.at_commit(move |engine, ts, batch| {
+                Catalog::new(engine).stage_table_shape_change_at(&t_shape, ts, batch)
+            })?;
         }
         // And what main's own reads of such a version take it through, or are refused
         // at. Written for every change of the shape, a rename of a column too (no step:
@@ -2577,21 +2644,26 @@ impl<'a> Catalog<'a> {
         // branch's anchor alike, and one with only a shape record (an earlier build's)
         // by the shape record's rule.
         if change.shape_changed || !change.drops.is_empty() || change.cut.is_some() {
-            let mut layout = self.durable_table_layout(table)?.unwrap_or_default();
-            for (width, position) in &change.drops {
-                layout.dropped_column(change.at, *width, *position)?;
-            }
-            if let Some(cause) = change.cut {
-                layout.cut(change.at, cause, None);
-            }
-            self.stage_table_layout(table, &layout, ddl.batch_mut())?;
+            let t_layout = table.to_string();
+            let drops = change.drops.clone();
+            let cut = change.cut;
+            ddl.at_commit(move |engine, ts, batch| {
+                let cat = Catalog::new(engine);
+                let mut layout = cat.durable_table_layout(&t_layout)?.unwrap_or_default();
+                for (width, position) in &drops {
+                    layout.dropped_column(ts, *width, *position)?;
+                }
+                if let Some(cause) = cut {
+                    layout.cut(ts, cause, None);
+                }
+                cat.stage_table_layout(&t_layout, &layout, batch)
+            })?;
         }
 
         if schema_changed || change.missing != change.base_missing || !change.drops.is_empty() || change.cut.is_some() {
-            let catalog = Catalog::new(self.storage);
             let name = table.to_string();
             let published = change.schema.clone();
-            ddl.on_commit(move || catalog.publish_schema_change(&name, &published));
+            ddl.on_commit_engine(move |storage| Catalog::new(storage).publish_schema_change(&name, &published));
         }
         Ok(())
     }
@@ -3096,8 +3168,7 @@ impl<'a> Catalog<'a> {
         for (child, constraints, retired) in updates {
             self.stage_table_constraints(&child, &constraints, ddl)?;
             ddl.delete(super::index_snapshot::art_snapshot_marker_key(&child));
-            let storage = self.storage;
-            ddl.on_commit(move || {
+            ddl.on_commit_engine(move |storage| {
                 for fk in retired {
                     storage.art_indexes().retire_fk_index_ram_only(&fk);
                 }
@@ -3153,8 +3224,14 @@ impl<'a> Catalog<'a> {
             }
         };
         for (index_name, definition) in &definitions {
+            ddl.retire_index(index_name);
             Self::stage_persistent_index_retirement(index_name, definition, ddl)?;
             ddl.delete(Self::index_metadata_key(index_name));
+        }
+        if ddl.is_journalled() {
+            for (idx_name, _, _) in self.storage.art_indexes().list_table_indexes(table_name) {
+                ddl.retire_index(&idx_name);
+            }
         }
         let children = self.stage_table_records_drop(table_name, dropping, ddl.batch_mut())?;
 
@@ -3168,38 +3245,31 @@ impl<'a> Catalog<'a> {
         // on recovery), so per-row WAL entries are redundant; one batched write
         // is O(1) fsyncs. A failed scan refuses the drop here, before anything
         // has changed.
-        self.stage_prefix_delete(&format!("data:{}:", table_name), ddl.batch_mut())?;
-        // Sprinter 6bc4a4040eb7 (B4 fix pass): a later table of the name is another
-        // table, whose row ids start over. The history goes after this batch, which
-        // records that it is to go: from here on no table of the name can be read before
-        // it is gone (`Self::finish_history_purge`).
-        self.stage_history_purge_intent(table_name, ddl.batch_mut())?;
+        if ddl.is_journalled() {
+            let high_water = self.storage.current_row_counter_high_water(table_name);
+            ddl.set_row_mask(table_name, high_water);
+            let table_for_gen = table_name.to_string();
+            ddl.at_commit(move |engine, _commit_ts, batch| {
+                let cat = engine.catalog();
+                cat.stage_prefix_delete_up_to_row(&table_for_gen, high_water, batch)?;
+                cat.stage_history_purge_intent(&table_for_gen, batch)
+            })?;
+        } else {
+            self.stage_prefix_delete(&format!("data:{}:", table_name), ddl.batch_mut())?;
+            self.stage_history_purge_intent(table_name, ddl.batch_mut())?;
+        }
 
-        // Spec R1 §4 (sprinter e21903322db7): the drop and its logical-WAL
-        // `DropTable` entry are ONE write group. A physical standby receives this
-        // very write group.
         ddl.log(super::WalOperation::DropTable {
             table: table_name.to_string(),
         });
         ddl.exit_after_write("drop", table_name);
 
-        // R5 decision 11 (R2 finding (b)): the cached schema goes before the write as
-        // well as after it. Before: harmless, a reader is sent to the durable record,
-        // which is still "before".
-        self.storage.invalidate_schema_cache(table_name);
+        if !ddl.is_journalled() {
+            self.storage.invalidate_schema_cache(table_name);
+        }
 
-        // After the write, in this order. The index structures first: tearing them
-        // down before the write left a reader of the still-present table with no
-        // index (and B4's freeze, which reads the table's unique rules from main's
-        // registry, with none) — and they are published state like the rest.
-        let storage = self.storage;
         let table = table_name.to_string();
-        ddl.on_commit(move || {
-            // Per-index best effort: a structure that refuses to come down must not
-            // stop the REMAINING indexes of the same table from being torn down;
-            // the definitions are gone, so none comes back at the next open. A
-            // persistent graph's keyspace is purged here, after the group that
-            // removed its definition (decision 8's order).
+        ddl.on_commit_engine(move |storage| {
             for (index_name, definition) in &definitions {
                 if matches!(index_family(definition.index_type.as_deref()), Some(IndexFamily::Art)) {
                     continue;
@@ -3214,31 +3284,15 @@ impl<'a> Catalog<'a> {
                     );
                 }
             }
-            // The owning group already deleted this table's idxsnapv marker.
-            // Ordinary drop_index would emit a second durable invalidation.
             storage.art_indexes().retire_table_indexes_ram_only(&table);
             if let Err(e) = storage.statistics_cache().invalidate(&table) {
                 tracing::warn!("DROP TABLE '{}': failed to invalidate its statistics: {}", table, e);
             }
-            // W1.3: bump immediately after the delete commits — that is the point
-            // where `table_exists` flips false.
             storage.bump_schema_generation();
-            // Spec R5.2: after the bump, so a load that read the deleted keys is
-            // refused or removed (see `storage::row_shape`).
             storage.invalidate_missing_values(&table);
-            // R5 decision 11: after the write as well as before it. A reader that
-            // missed in between read the record still there; its fill either ran
-            // already, and is removed here, or sees the generation moved, and is
-            // refused.
             storage.invalidate_schema_cache(&table);
-            // The constraint set, and with it the reverse-FK cache, which listed
-            // this table's foreign keys under every table they reference; a parent
-            // DELETE must stop probing a child that no longer exists.
             storage.invalidate_table_constraints_cache(&table);
             storage.forget_table_dictionaries(&table);
-            // GH#56: the row cache is keyed `(table, row_id)` and `counter:{table}`
-            // was just deleted, so a later table of this name restarts at row id 1
-            // and would be served the DROPPED table's cached rows. Evict them.
             storage.row_cache().invalidate_table(&table);
         });
         Ok(children)
@@ -3706,15 +3760,44 @@ impl<'a> Catalog<'a> {
         });
         // The population stages the group's one snapshot at changed_at, even
         // for an empty result. Publish this schema after the old drop hooks.
-        let storage = self.storage;
         let table = table_name.to_string();
         let schema = schema.clone();
-        ddl.on_commit(move || {
+        ddl.on_commit_engine(move |storage| {
             storage.bump_schema_generation();
             storage.invalidate_missing_values(&table);
             storage.cache_schema(&table, schema);
         });
         Ok(())
+    }
+
+    fn stage_prefix_delete_up_to_row(
+        &self,
+        table_name: &str,
+        max_row_id: u64,
+        batch: &mut rocksdb::WriteBatch,
+    ) -> Result<usize> {
+        let prefix = format!("data:{table_name}:");
+        let prefix_bytes = prefix.as_bytes();
+        let iter = self.storage.db.iterator_opt(
+            rocksdb::IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward),
+            super::time_travel::bounded_read_options(prefix_bytes),
+        );
+        let mut count = 0usize;
+        for item in iter {
+            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+            let Some(rest) = key.strip_prefix(prefix_bytes) else {
+                break;
+            };
+            if let Ok(rid_str) = std::str::from_utf8(rest) {
+                if let Ok(rid) = rid_str.parse::<u64>() {
+                    if rid <= max_row_id {
+                        batch.delete(key);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        Ok(count)
     }
 
     /// Stage into `batch` a delete of every key under `prefix`; returns how
@@ -3932,25 +4015,7 @@ impl<'a> Catalog<'a> {
     /// no session identity and would otherwise be filtered away from the very
     /// rows they exist to delete.
     pub fn list_tables_including_temp(&self) -> Result<Vec<String>> {
-        let prefix = b"meta:table:";
-        let mut tables = Vec::new();
-
-        // Use prefix seek to jump directly to "meta:table:" range
-        let iter = self.storage.db.iterator_opt(
-            rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(prefix),
-        );
-        for item in iter {
-            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-            if !key.starts_with(prefix) {
-                break; // Past the prefix range
-            }
-            let table_name = String::from_utf8_lossy(key.get(prefix.len()..).unwrap_or_default()).to_string();
-            tables.push(table_name);
-        }
-
-        tables.sort();
-        Ok(tables)
+        Ok(self.storage.keys_with_prefix_suffixes("meta:table:"))
     }
 
     /// Persist a user-created index definition in the catalog.
@@ -5677,11 +5742,12 @@ impl<'a> Catalog<'a> {
             return Ok(());
         }
         let storage: &'a StorageEngine = self.storage;
-        let dictionaries = storage.dictionary_manager();
+        let dictionaries = std::sync::Arc::clone(storage.dictionary_manager());
         let were_dirty = dictionaries.stage_move(&storage.db, table, new_table, renamed, ddl.batch_mut())?;
         if !were_dirty.is_empty() {
             let table = table.to_string();
-            ddl.on_abort(move || dictionaries.mark_dirty(&table, &were_dirty));
+            let dicts = std::sync::Arc::clone(&dictionaries);
+            ddl.on_abort_engine(move |_| dicts.mark_dirty(&table, &were_dirty));
         }
 
         let stats = super::columnar::stats_write_lock();
@@ -5708,11 +5774,11 @@ impl<'a> Catalog<'a> {
         let table = table.to_string();
         let new_table = new_table.to_string();
         let renamed = renamed.map(|(old, new)| (old.to_string(), new.to_string()));
-        ddl.on_commit(move || {
+        ddl.on_commit_engine(move |s| {
             let renamed = renamed.as_ref().map(|(old, new)| (old.as_str(), new.as_str()));
             dictionaries.forget_moved(&table, &new_table, renamed);
-            storage.predicate_pushdown().remove_table(&table);
-            storage.predicate_pushdown().remove_table(&new_table);
+            s.predicate_pushdown().remove_table(&table);
+            s.predicate_pushdown().remove_table(&new_table);
         });
         Ok(())
     }
@@ -5755,20 +5821,21 @@ impl<'a> Catalog<'a> {
         }
         let storage: &'a StorageEngine = self.storage;
         if !renames.is_empty() {
-            let dictionaries = storage.dictionary_manager();
-            let writer = dictionaries.writer_lock();
+            let dictionaries = std::sync::Arc::clone(storage.dictionary_manager());
+            let writer = storage.dictionary_manager().writer_lock();
             let dirty = dictionaries.stage_column_renames(&storage.db, table, renames, ddl.batch_mut())?;
             // The retained table owner protects these endpoints after releasing
             // global writer serialization. Settle the cache from the batch's
             // strict application proof, before the schema/index callbacks.
             ddl.after_write_before_publication(move |_| drop(writer));
             let unwritten = table.to_string();
-            ddl.on_abort(move || dictionaries.mark_dirty(&unwritten, &dirty));
+            let dicts_abort = std::sync::Arc::clone(&dictionaries);
+            ddl.on_abort_engine(move |_| dicts_abort.mark_dirty(&unwritten, &dirty));
             let published = table.to_string();
             let renamed = renames.to_vec();
-            ddl.on_commit(move || {
+            ddl.on_commit_engine(move |s| {
                 dictionaries.forget_column_renames(&published, &renamed);
-                storage.predicate_pushdown().remove_table(&published);
+                s.predicate_pushdown().remove_table(&published);
             });
         }
 
@@ -6644,7 +6711,10 @@ impl<'a> Catalog<'a> {
             return Err(Error::schema_name_holds_colon(name));
         }
         let key = Self::schema_metadata_key(name);
-        self.storage.put(&key, &[])?;
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.put(key, &[])?;
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
         Ok(true)
     }
 
@@ -6663,7 +6733,11 @@ impl<'a> Catalog<'a> {
     /// (CASCADE) — this only clears the declaration.
     pub fn drop_schema_marker(&self, name: &str) -> Result<()> {
         let key = Self::schema_metadata_key(name);
-        self.storage.delete(&key)
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.delete(key);
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
+        Ok(())
     }
 
     /// `meta:database:{name, lower case}` — a database made with
@@ -6683,8 +6757,10 @@ impl<'a> Catalog<'a> {
         if self.database_exists(name)? {
             return Ok(false);
         }
-        self.storage.put(&Self::database_key(name), name.as_bytes())?;
-        self.storage.bump_schema_generation();
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.put(Self::database_key(name), name.as_bytes())?;
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
         Ok(true)
     }
 
@@ -6698,8 +6774,10 @@ impl<'a> Catalog<'a> {
         if !self.database_exists(name)? {
             return Ok(false);
         }
-        self.storage.delete(&Self::database_key(name))?;
-        self.storage.bump_schema_generation();
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.delete(Self::database_key(name));
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
         Ok(true)
     }
 
@@ -6907,7 +6985,11 @@ impl<'a> Catalog<'a> {
     pub fn register_enum_type(&self, name: &str, labels: &[String]) -> Result<()> {
         let key = Self::enum_type_key(name);
         let value = bincode::serialize(labels).map_err(|e| Error::query_execution(format!("enum serialize: {e}")))?;
-        self.storage.put(&key, &value)
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.put(key, &value)?;
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
+        Ok(())
     }
 
     /// Look up the labels for a registered enum type. Returns None if
@@ -6933,7 +7015,11 @@ impl<'a> Catalog<'a> {
     /// (callers wanting strict semantics should pre-check).
     pub fn drop_enum_type(&self, name: &str) -> Result<()> {
         let key = Self::enum_type_key(name);
-        self.storage.delete(&key)
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.delete(key);
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
+        Ok(())
     }
 
     // -------------------------------------------------------------------
@@ -7536,7 +7622,7 @@ impl<'a> Catalog<'a> {
     ) {
         let storage = ddl.engine();
         let published = name.to_string();
-        ddl.on_commit(move || crate::sql::sequences::invalidate_cache_on(storage, &published));
+        ddl.on_commit_engine(move |s| crate::sql::sequences::invalidate_cache_on(s, &published));
         let name = name.to_string();
         ddl.on_write_error(move || match Self::sequence_ddl_image(storage, &name) {
             Ok(actual) if before == after && actual == after => {
@@ -7655,8 +7741,40 @@ impl<'a> Catalog<'a> {
         let after = next
             .checked_add(1)
             .ok_or_else(|| Error::storage("role OID space exhausted (u32 overflow)"))?;
-        self.storage.put(&key, &after.to_le_bytes())?;
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.put(key, &after.to_le_bytes())?;
+        ddl.commit()?.wait_replicated();
         Ok(next)
+    }
+
+    /// Allocate a fresh role OID and persist the constructed [`RoleRecord`] in a single
+    /// atomic [`super::DdlBatch`] write group (or stage both into the active [`super::ddl_journal::DdlJournal`]).
+    pub fn create_role_atomic(&self, build: impl FnOnce(u32) -> RoleRecord) -> Result<RoleRecord> {
+        let oid_key = Self::role_oid_counter_key();
+        let next = match self.storage.get(&oid_key)? {
+            Some(bytes) => {
+                if bytes.len() != 4 {
+                    return Err(Error::storage(format!(
+                        "role OID counter (meta:role_oid_next) is corrupt: {} bytes, expected 4",
+                        bytes.len()
+                    )));
+                }
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            }
+            None => FIRST_ROLE_OID,
+        };
+        let after = next
+            .checked_add(1)
+            .ok_or_else(|| Error::storage("role OID space exhausted (u32 overflow)"))?;
+        let role = build(next);
+        let role_key = Self::role_key(&role.name);
+        let role_val = Self::encode_tagged(ROLE_MAGIC, ROLE_FORMAT_VERSION, &role, "role")?;
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.put(oid_key, &after.to_le_bytes())?;
+        ddl.put(role_key, &role_val)?;
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
+        Ok(role)
     }
 
     /// Persist a role record, overwriting any existing entry with the same
@@ -7665,10 +7783,10 @@ impl<'a> Catalog<'a> {
     pub fn save_role(&self, role: &RoleRecord) -> Result<()> {
         let key = Self::role_key(&role.name);
         let value = Self::encode_tagged(ROLE_MAGIC, ROLE_FORMAT_VERSION, role, "role")?;
-        self.storage.put(&key, &value)?;
-        // Catalog-visibility change: drop cached `SELECT … FROM pg_roles`
-        // style results so the next read reflects this role.
-        self.storage.bump_schema_generation();
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.put(key, &value)?;
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
         Ok(())
     }
 
@@ -7695,8 +7813,10 @@ impl<'a> Catalog<'a> {
     /// Remove a role record. No-op when absent (the executor pre-checks so it
     /// can honour `IF EXISTS` and emit the PostgreSQL error text otherwise).
     pub fn delete_role(&self, name: &str) -> Result<()> {
-        self.storage.delete(&Self::role_key(name))?;
-        self.storage.bump_schema_generation();
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.delete(Self::role_key(name));
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
         Ok(())
     }
 
@@ -7791,8 +7911,10 @@ impl<'a> Catalog<'a> {
         record.privileges.sort_by(|a, b| a.0.cmp(&b.0));
         let key = Self::acl_key(object_type, object_name, grantee);
         let value = Self::encode_tagged(ACL_MAGIC, ACL_FORMAT_VERSION, &record, "ACL")?;
-        self.storage.put(&key, &value)?;
-        self.storage.bump_schema_generation();
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.put(key, &value)?;
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
         Ok(())
     }
 
@@ -7816,13 +7938,15 @@ impl<'a> Catalog<'a> {
         };
         record.privileges.retain(|(p, _)| !privileges.iter().any(|r| r == p));
         let key = Self::acl_key(object_type, object_name, grantee);
+        let mut ddl = super::DdlBatch::new(self.storage);
         if record.privileges.is_empty() {
-            self.storage.delete(&key)?;
+            ddl.delete(key);
         } else {
             let value = Self::encode_tagged(ACL_MAGIC, ACL_FORMAT_VERSION, &record, "ACL")?;
-            self.storage.put(&key, &value)?;
+            ddl.put(key, &value)?;
         }
-        self.storage.bump_schema_generation();
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
         Ok(())
     }
 
@@ -7830,11 +7954,16 @@ impl<'a> Catalog<'a> {
     /// refuses while grants exist, PostgreSQL-style); provided so a future
     /// `DROP OWNED BY` / `DROP ROLE … CASCADE` has one implementation to call.
     pub fn delete_acls_for_grantee(&self, grantee: &str) -> Result<()> {
-        for acl in self.list_acls_for_grantee(grantee)? {
-            self.storage
-                .delete(&Self::acl_key(&acl.object_type, &acl.object_name, &acl.grantee))?;
+        let acls = self.list_acls_for_grantee(grantee)?;
+        if acls.is_empty() {
+            return Ok(());
         }
-        self.storage.bump_schema_generation();
+        let mut ddl = super::DdlBatch::new(self.storage);
+        for acl in acls {
+            ddl.delete(Self::acl_key(&acl.object_type, &acl.object_name, &acl.grantee));
+        }
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
         Ok(())
     }
 
@@ -8584,13 +8713,12 @@ impl<'a> Catalog<'a> {
             constraint: value,
         });
         // R5 decision 11: write, bump, publish.
-        let storage = self.storage;
         let table = table_name.to_string();
         let published = constraints.clone();
-        ddl.on_commit(move || {
-            storage.bump_schema_generation();
-            storage.cache_table_constraints(&table, published);
-            storage.clear_referencing_fk_cache();
+        ddl.on_commit_engine(move |s| {
+            s.bump_schema_generation();
+            s.cache_table_constraints(&table, published);
+            s.clear_referencing_fk_cache();
         });
         Ok(())
     }
@@ -8665,8 +8793,7 @@ impl<'a> Catalog<'a> {
         let mut constraints = self.load_table_constraints(&fk.table_name)?;
         constraints.add_foreign_key(fk.clone());
         self.stage_table_constraints(&fk.table_name, &constraints, ddl)?;
-        let catalog = Catalog::new(self.storage);
-        ddl.on_commit(move || catalog.register_foreign_key_index(&fk));
+        ddl.on_commit_engine(move |s| Catalog::new(s).register_foreign_key_index(&fk));
         Ok(())
     }
 

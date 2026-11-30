@@ -605,7 +605,7 @@ impl EmbeddedDatabase {
             })?;
             rebuilt.insert(index_name, tree);
         }
-        st.publish_first.push(Box::new(move || {
+        st.publish_first.push(Box::new(move |_| {
             for (index_name, tree) in rebuilt {
                 if let Err(e) = art.install_index_tree(&index_name, tree) {
                     tracing::warn!(

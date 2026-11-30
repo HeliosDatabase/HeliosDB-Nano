@@ -177,13 +177,18 @@ pub(crate) fn record_created(
             created_at: created_at(&stored),
             reader_rights,
         };
-        storage.put(&key, &encode(&record)?)?;
-        storage.bump_schema_generation();
+        let encoded = encode(&record)?;
+        let mut ddl = crate::storage::DdlBatch::new(storage);
+        ddl.put(key, &encoded)?;
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
     } else if storage.get(&key)?.is_some() {
         // CREATE OR REPLACE without the option and no owner to keep: the
         // reader's rights again.
-        storage.delete(&key)?;
-        storage.bump_schema_generation();
+        let mut ddl = crate::storage::DdlBatch::new(storage);
+        ddl.delete(key);
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
     }
     Ok(())
 }
@@ -214,8 +219,10 @@ pub(crate) fn change_owner(storage: &StorageEngine, view: &str, owner: Option<St
     if reader_rights && owner.is_none() {
         // The reader's rights and the bootstrap superuser: nothing to record.
         if storage.get(&key)?.is_some() {
-            storage.delete(&key)?;
-            storage.bump_schema_generation();
+            let mut ddl = crate::storage::DdlBatch::new(storage);
+            ddl.delete(key);
+            ddl.on_commit_engine(|s| s.bump_schema_generation());
+            ddl.commit()?.wait_replicated();
         }
         return Ok(());
     }
@@ -224,8 +231,11 @@ pub(crate) fn change_owner(storage: &StorageEngine, view: &str, owner: Option<St
         created_at: created_at(&stored),
         reader_rights,
     };
-    storage.put(&key, &encode(&record)?)?;
-    storage.bump_schema_generation();
+    let encoded = encode(&record)?;
+    let mut ddl = crate::storage::DdlBatch::new(storage);
+    ddl.put(key, &encoded)?;
+    ddl.on_commit_engine(|s| s.bump_schema_generation());
+    ddl.commit()?.wait_replicated();
     Ok(())
 }
 
@@ -233,8 +243,10 @@ pub(crate) fn change_owner(storage: &StorageEngine, view: &str, owner: Option<St
 pub(crate) fn forget(storage: &StorageEngine, view: &str) -> Result<()> {
     let key = view_key(view);
     if storage.get(&key)?.is_some() {
-        storage.delete(&key)?;
-        storage.bump_schema_generation();
+        let mut ddl = crate::storage::DdlBatch::new(storage);
+        ddl.delete(key);
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
     }
     Ok(())
 }
@@ -245,9 +257,11 @@ pub(crate) fn moved(storage: &StorageEngine, old: &str, new: &str) -> Result<()>
     let Some(bytes) = storage.get(&old_key)? else {
         return Ok(());
     };
-    storage.put(&view_key(new), &bytes)?;
-    storage.delete(&old_key)?;
-    storage.bump_schema_generation();
+    let mut ddl = crate::storage::DdlBatch::new(storage);
+    ddl.put(view_key(new), &bytes)?;
+    ddl.delete(old_key);
+    ddl.on_commit_engine(|s| s.bump_schema_generation());
+    ddl.commit()?.wait_replicated();
     Ok(())
 }
 

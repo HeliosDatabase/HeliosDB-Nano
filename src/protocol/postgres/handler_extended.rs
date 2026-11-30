@@ -1051,7 +1051,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         let on_branch = self.database.session_on_branch(self.session_id);
         // Spec R5.4 (P11): a temp table can shadow a permanent one of its name.
         let temp = self.database.session_holds_temp_tables(self.session_id);
-        if !schema_active && !on_branch && !temp {
+        let ddl_journal_len = self.database.session_ddl_journal_len(self.session_id);
+        if !schema_active && !on_branch && !temp && ddl_journal_len == 0 {
             return None;
         }
         let schema = self.database.session_current_schema(self.session_id).unwrap_or(None);
@@ -1061,7 +1062,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         } else {
             None
         };
-        Some(format!("{schema:?} {path:?} {branch:?} {temp}"))
+        Some(format!("{schema:?} {path:?} {branch:?} {temp} ddl:{ddl_journal_len}"))
     }
 
     /// `statement`'s result schema derived again, by the rule Parse used, when

@@ -995,6 +995,13 @@ impl Error {
         ))
     }
 
+    /// Row lock immediately refused under `FOR UPDATE / FOR SHARE NOWAIT` (SQLSTATE 55P03).
+    pub fn row_lock_nowait(table: &str, row_id: u64) -> Self {
+        Error::QueryExecution(format!(
+            "{ROW_LOCK_TIMEOUT_MARKER} \"{table}\": could not obtain lock on row {row_id} (NOWAIT)"
+        ))
+    }
+
     /// Spec R5.4 (P12): a REPEATABLE READ or SERIALIZABLE transaction found that the
     /// row it is about to change was changed by a transaction that committed after
     /// its snapshot. PostgreSQL's words. SQLSTATE 40001.

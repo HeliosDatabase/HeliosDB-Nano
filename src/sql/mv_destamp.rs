@@ -137,9 +137,10 @@ fn collect_visible(plan: &LogicalPlan, names: &mut Vec<String>, stamps: &mut Vec
             push_name(names, alias);
             push_name(stamps, alias);
         }
-        LogicalPlan::Filter { input, .. } | LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
-            collect_visible(input, names, stamps)
-        }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::LockRows { input, .. } => collect_visible(input, names, stamps),
         LogicalPlan::Join { left, right, .. } => {
             collect_visible(left, names, stamps);
             collect_visible(right, names, stamps);
@@ -423,6 +424,17 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
             limit_param,
             offset_param,
         }),
+        LogicalPlan::LockRows {
+            input,
+            tables,
+            mode,
+            wait_policy,
+        } => Ok(LogicalPlan::LockRows {
+            input: Box::new(destamp_plan(*input, stack)?),
+            tables,
+            mode,
+            wait_policy,
+        }),
         LogicalPlan::Join {
             left,
             right,
@@ -537,6 +549,7 @@ mod tests {
             | LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. }
             | LogicalPlan::Aggregate { input, .. } => stamps_left(input),
             LogicalPlan::Join { left, right, .. } => stamps_left(left) || stamps_left(right),
             _ => false,

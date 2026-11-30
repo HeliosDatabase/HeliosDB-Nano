@@ -249,6 +249,7 @@ pub mod audit;
 pub mod cli; // CLI module
 pub mod compute;
 pub mod crypto;
+pub mod ddl_txn;
 mod fk_update;
 pub mod generated_columns; // GENERATED ALWAYS AS (expr) STORED
 pub mod git_integration; // Git workflow integration
@@ -1027,6 +1028,7 @@ pub(crate) fn statement_started_tls() -> Option<std::time::Instant> {
 /// before on `Drop`. `!Send`, like the guard it wraps.
 pub(crate) struct SessionCatalogProbeScope {
     _scoped: SessionScopedStateGuard,
+    _ddl_journal: Option<storage::ddl_journal::JournalBindGuard>,
 }
 
 /// sprinter 6bc4a4040eb7 (phase B3): what a protocol handler publishes around
@@ -1063,12 +1065,8 @@ impl ProtocolCatalogGuard {
 struct SessionStatementGuard {
     _identity: Option<SessionLoginUserOverrideGuard>,
     _scoped: SessionScopedStateGuard,
-    /// sprinter d15933f528b0: which DATABASE this session's statement runs
-    /// against, for the storage-less evaluator's `nextval`/`currval`/`setval`.
-    /// A wire session belongs to exactly one `EmbeddedDatabase`, so this is
-    /// simply `self.storage` — installed here as well as in the embedded
-    /// funnels so a session path that never reaches one still carries it.
     _seq_ns: sql::sequences::EngineScope,
+    _ddl_journal: Option<storage::ddl_journal::JournalBindGuard>,
 }
 
 /// The calling thread's per-connection backend state — what `lastval()`,
@@ -3102,6 +3100,7 @@ impl EmbeddedDatabase {
             // shape: its plan must not be shared with, or taken from, a
             // session of the other dialect.
             || sql::dict::alias::catalog_dialect() != sql::dict::alias::CatalogDialect::PostgreSql
+            || storage::ddl_journal::current_non_empty().is_some()
     }
 
     #[inline]
@@ -5469,6 +5468,23 @@ impl EmbeddedDatabase {
         if self.result_cache_bypassed() {
             return;
         }
+        // Row-locking queries (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`)
+        // acquire per-execution row locks and must never populate the shared result cache.
+        if sql
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"for ") || w.eq_ignore_ascii_case(b"lock"))
+            && {
+                let upper = sql.to_ascii_uppercase();
+                upper.contains("FOR UPDATE")
+                    || upper.contains("FOR SHARE")
+                    || upper.contains("FOR NO KEY UPDATE")
+                    || upper.contains("FOR KEY SHARE")
+                    || upper.contains("LOCK IN SHARE MODE")
+            }
+        {
+            return;
+        }
         // Refuse to publish a result that was computed before an invalidation
         // this reader has already been overtaken by — otherwise the publish
         // silently reinstates a value the invalidating event (a DML, a COMMIT,
@@ -5824,6 +5840,9 @@ impl EmbeddedDatabase {
         // Spec R5.6: the statement's layout read set is validated inside the boundary, so
         // a schema change under it aborts the transaction (40001) like any other error.
         let result = sql::udf_bridge::with_caller_transaction(self.storage.instance_id(), Some(txn), || {
+            if !txn.is_statement_scoped() {
+                crate::ddl_txn::check_sql_allowed_in_transaction_block(sql)?;
+            }
             body().and_then(|value| storage::layout_epochs::validate_statement().map(|()| value))
         });
         match &result {
@@ -5879,14 +5898,24 @@ impl EmbeddedDatabase {
         if !self.global_txn_visible() || GLOBAL_TXN_LOCK_HELD.with(|held| held.get()) {
             return body();
         }
+        let mut journal_opt = None;
         {
             let guard = self.current_transaction.lock();
             if let Some(txn) = guard.as_ref() {
                 Self::refuse_if_transaction_failed(txn, sql)?;
+                if !txn.is_statement_scoped() {
+                    journal_opt = Some(std::sync::Arc::clone(txn.ddl_journal()));
+                }
             }
         }
+        let _ddl_guard = journal_opt.as_ref().cloned().map(storage::ddl_journal::bind);
         // Spec R5.6: as in `run_statement_in_transaction`.
-        let result = body().and_then(|value| storage::layout_epochs::validate_statement().map(|()| value));
+        let result = (|| {
+            if journal_opt.is_some() {
+                crate::ddl_txn::check_sql_allowed_in_transaction_block(sql)?;
+            }
+            body().and_then(|value| storage::layout_epochs::validate_statement().map(|()| value))
+        })();
         // HDB-008: a BOUNDARY statement (`BEGIN` / `COMMIT` / `ROLLBACK`) is
         // never recorded. The params family has no transaction-control
         // interception, so `execute_params("COMMIT")` really does arrive here
@@ -6278,6 +6307,9 @@ impl EmbeddedDatabase {
     /// `Ok(Some(n))` — handled, `n` is the affected-row count to report;
     /// `Ok(None)` — not a utility statement, carry on to the parser.
     fn try_handle_utility_statement(&self, sql: &str) -> Result<Option<u64>> {
+        if self.in_transaction() || storage::ddl_journal::current().is_some() {
+            crate::ddl_txn::check_sql_allowed_in_transaction_block(sql)?;
+        }
         if let Some(count) = self.try_handle_config_statement(sql)? {
             return Ok(Some(count));
         }
@@ -7096,6 +7128,8 @@ impl EmbeddedDatabase {
         if txn_ref.is_some() {
             let validation = {
                 let txn = txn_ref.as_ref().expect("transaction present");
+                let _ddl_guard = (!txn.ddl_journal().is_empty())
+                    .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
                 self.validate_deferred_fk_checks(Some(txn))
                     .and_then(|()| self.pre_validate_serializable_txn(txn))
             };
@@ -7105,6 +7139,7 @@ impl EmbeddedDatabase {
             }
         }
         if let Some(txn) = txn_ref.take() {
+            let had_ddl = !txn.ddl_journal().is_empty();
             // The slot is empty from here on (even if the commit below
             // errors, `txn` is consumed) — clear the fast-out immediately.
             self.clear_global_txn_owner();
@@ -7122,11 +7157,16 @@ impl EmbeddedDatabase {
             let attempt = storage::write_outcome::WriteAttempt::default();
             let result = txn.commit_with_timestamp_settled(commit_ts, &attempt, |txn, outcome, succeeded| {
                 if self.commit_needs_index_undo(txn, outcome, succeeded) {
+                    let _ddl_guard = (!txn.ddl_journal().is_empty())
+                        .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
                     self.rollback_art_undo_log();
                 } else {
                     self.art_undo_log.write().clear();
                 }
             });
+            if had_ddl {
+                self.invalidate_plan_cache();
+            }
             if result.is_ok() && !written.is_empty() {
                 self.invalidate_row_cache_for(&written);
             }
@@ -7226,15 +7266,14 @@ impl EmbeddedDatabase {
     /// clear site to forget.
     fn abort_global_slot_locked(&self, txn_ref: &mut Option<storage::Transaction>) -> Result<()> {
         if let Some(txn) = txn_ref.take() {
-            // ORDER: replay the eager ART index undo BEFORE the fast-out is
-            // cleared and before `txn` is dropped (dropping it also clears this
-            // transaction's slot in the storage-level uncommitted-write
-            // census). Both are gates on the `COUNT(*)` ART fast path, and
-            // undoing afterwards left a window in which a concurrent reader saw
-            // both gates down while the index still held the rows this ROLLBACK
-            // erased. Also runs the undo when `rollback()` errors, which the
-            // previous order did not.
-            self.rollback_art_undo_log();
+            let had_ddl = !txn.ddl_journal().is_empty();
+            {
+                let _ddl_guard = had_ddl.then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                self.rollback_art_undo_log();
+            }
+            if had_ddl {
+                self.invalidate_plan_cache();
+            }
             // Slot emptied (the transaction is consumed even if rollback
             // errors) — clear the fast-out.
             self.clear_global_txn_owner();
@@ -7405,6 +7444,8 @@ impl EmbeddedDatabase {
     /// `target_len`, reverting the eager index changes made since the savepoint
     /// while leaving earlier entries intact for a later COMMIT/ROLLBACK.
     fn rollback_art_undo_to(&self, txn: &storage::Transaction, target_len: usize) {
+        let _ddl_guard = (!txn.ddl_journal().is_empty())
+            .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
         let drained: Vec<ArtUndoOp> = match txn.session_id() {
             Some(sid) => match self.session_art_undo.get_mut(&sid) {
                 Some(mut entry) if entry.len() > target_len => entry.split_off(target_len),
@@ -7940,37 +7981,20 @@ impl EmbeddedDatabase {
         // Sprinter 6bc4a4040eb7 (B4 fix pass): its tables are named only by the elements
         // it runs, each a statement of its own: all of them on one side of a fork.
         let _whole_statement = self.storage.enter_main_statement_of_unnamed_tables()?;
-        // Did the schema already exist before this statement? Governs whether a
-        // failure may tear it down (only if WE created it fresh).
-        let schema_preexisted = self.storage.catalog().schema_exists(&spec.schema_name).unwrap_or(false);
-
-        // Step 1: create the bare schema through the EXISTING (already-correct)
-        // path. The detector returns `None` for this bare text (no trailing
-        // elements), so it recurses into the normal chain, not back into here.
-        let create_schema_sql = format!(
-            "CREATE SCHEMA {}{}",
-            if spec.if_not_exists { "IF NOT EXISTS " } else { "" },
-            spec.schema_name
-        );
-        self.execute_in_transaction_no_fast_path(&create_schema_sql, txn)?;
-
-        // Step 2: run every element with `search_path` forced to the new schema,
-        // restoring the caller's ambient override state exactly afterward.
-        let result = self.with_forced_search_path(vec![spec.schema_name.clone()], || {
-            for element_sql in &spec.elements {
-                self.execute_in_transaction_no_fast_path(element_sql, txn)?;
-            }
-            Ok(())
-        });
-
-        if let Err(e) = result {
-            // Compensating cleanup (DDL is non-transactional; see doc comment).
-            if !schema_preexisted {
-                let drop_sql = format!("DROP SCHEMA {} CASCADE", spec.schema_name);
-                let _ = self.execute_in_transaction_no_fast_path(&drop_sql, txn);
-            }
-            return Err(e);
-        }
+        storage::ddl_journal::run_atomic_ddl(&self.storage, || {
+            let create_schema_sql = format!(
+                "CREATE SCHEMA {}{}",
+                if spec.if_not_exists { "IF NOT EXISTS " } else { "" },
+                spec.schema_name
+            );
+            self.execute_in_transaction_no_fast_path(&create_schema_sql, txn)?;
+            self.with_forced_search_path(vec![spec.schema_name.clone()], || {
+                for element_sql in &spec.elements {
+                    self.execute_in_transaction_no_fast_path(element_sql, txn)?;
+                }
+                Ok(())
+            })
+        })?;
 
         Ok(0)
     }
@@ -8208,31 +8232,15 @@ impl EmbeddedDatabase {
     /// payload, so unrelated routines' bodies never enter this cold DDL image.
     fn routine_ddl_image(&self, prefix: &str, name: &str) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
         let normalized = name.to_lowercase();
-        let db = self.storage.db();
-        let options = storage::time_travel::bounded_read_options(prefix.as_bytes());
-        let mut iter = db.raw_iterator_opt(options);
-        iter.seek(prefix.as_bytes());
         let mut image = std::collections::BTreeMap::new();
-        while iter.valid() {
-            let key = iter
-                .key()
-                .ok_or_else(|| Error::storage("Missing routine metadata key"))?;
-            let Some(suffix) = key.strip_prefix(prefix.as_bytes()) else {
-                break;
-            };
-            let suffix = std::str::from_utf8(suffix)
-                .map_err(|error| Error::storage(format!("Invalid routine metadata name: {error}")))?;
+        for (suffix, plain) in self.storage.meta_blobs_with_prefix(prefix)? {
             if suffix.to_lowercase() == normalized {
-                let raw = iter
-                    .value()
-                    .ok_or_else(|| Error::storage("Missing routine metadata value"))?;
-                let plain = self.storage.decode_stored_ref(key, raw)?.into_owned();
-                image.insert(key.to_vec(), plain);
+                let mut key = Vec::with_capacity(prefix.len() + suffix.len());
+                key.extend_from_slice(prefix.as_bytes());
+                key.extend_from_slice(suffix.as_bytes());
+                image.insert(key, plain);
             }
-            iter.next();
         }
-        iter.status()
-            .map_err(|error| Error::storage(format!("Cannot read routine DDL image: {error}")))?;
         Ok(image)
     }
 
@@ -8282,20 +8290,44 @@ impl EmbeddedDatabase {
         mut ddl: storage::DdlBatch<'a>,
     ) -> Result<u64> {
         let same_edit = before == after && edit.unchanged()?;
-        let settled = std::rc::Rc::new(std::cell::Cell::new(None));
-        let applied = std::rc::Rc::clone(&settled);
-        ddl.on_commit(move || applied.set(Some(true)));
-        let refused = std::rc::Rc::clone(&settled);
-        ddl.on_abort(move || refused.set(Some(false)));
-        let no_op = std::rc::Rc::clone(&settled);
+        let is_journalled = ddl.is_journalled();
+        if is_journalled {
+            let reg = std::sync::Arc::clone(&self.function_registry);
+            let prev_bytes = before.values().next().cloned();
+            let undo_name = name.to_string();
+            let is_proc = prefix == Self::PROCEDURE_META_PREFIX;
+            ddl.on_abort_engine(move |_| {
+                if is_proc {
+                    if let Some(bytes) = prev_bytes {
+                        if let Ok(mut proc_def) = bincode::deserialize::<sql::StoredProcedure>(&bytes) {
+                            proc_def.or_replace = true;
+                            let _ = reg.register_procedure(proc_def);
+                        }
+                    } else {
+                        let _ = reg.drop_procedure(&undo_name, true);
+                    }
+                } else if let Some(bytes) = prev_bytes {
+                    if let Ok(mut func_def) = bincode::deserialize::<sql::StoredFunction>(&bytes) {
+                        func_def.or_replace = true;
+                        let _ = reg.register_function(func_def);
+                    }
+                } else {
+                    let _ = reg.drop_function(&undo_name, true);
+                }
+            });
+        }
+        let settled = std::sync::Arc::new(std::sync::atomic::AtomicI8::new(-1));
+        let applied = std::sync::Arc::clone(&settled);
+        ddl.on_commit_engine(move |_| applied.store(1, std::sync::atomic::Ordering::Release));
+        let refused = std::sync::Arc::clone(&settled);
+        ddl.on_abort_engine(move |_| refused.store(0, std::sync::atomic::Ordering::Release));
+        let no_op = std::sync::Arc::clone(&settled);
         let routine = name.to_string();
         ddl.on_write_error(move || match self.routine_ddl_image(prefix, &routine) {
             Ok(actual) if before != after && actual == after => Ok(true),
             Ok(actual) if before != after && actual == before => Ok(false),
             Ok(actual) if same_edit && actual == before => {
-                // Identical durable AND registry images require no RAM change.
-                // Do not claim a distinct BEFORE/AFTER application witness.
-                no_op.set(Some(false));
+                no_op.store(0, std::sync::atomic::Ordering::Release);
                 Err(Error::storage(
                     "routine DDL is an exact metadata/registry no-op; application is indistinguishable",
                 ))
@@ -8307,7 +8339,13 @@ impl EmbeddedDatabase {
         });
         edit.begin_commit();
         let result = ddl.commit();
-        edit.settle(settled.get());
+        let outcome = match settled.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Some(true),
+            0 => Some(false),
+            _ if is_journalled && result.is_ok() => Some(true),
+            _ => None,
+        };
+        edit.settle(outcome);
         self.invalidate_plan_cache();
         drop(edit);
         result?.wait_replicated();
@@ -8601,26 +8639,31 @@ impl EmbeddedDatabase {
         self.trigger_registry.register_trigger(definition.clone())?;
         let mut ddl = storage::DdlBatch::new(&self.storage);
         {
-            let registry = &self.trigger_registry;
+            let registry = std::sync::Arc::clone(&self.trigger_registry);
             let table = table_name.to_string();
             let trigger = name.to_string();
-            ddl.on_abort(move || {
+            ddl.on_abort_engine(move |_| {
                 let _ = registry.drop_trigger(&table, &trigger);
+                registry.drop_row_mutation(&table, &trigger);
             });
         }
 
         // Spec R5.3: the definition, the recipe and the logical-WAL entry are ONE
         // write group, and a failed write fails the statement (it was warn-only, so
         // a trigger could be accepted with no durable record and be gone at the
-        // next restart). The recipe is published to the registry after the write.
+        // next restart).
         self.storage
             .catalog()
             .stage_trigger(&definition, mutation.as_ref(), &mut ddl)?;
         if let Some(mutation) = mutation {
-            let registry = &self.trigger_registry;
-            let table = table_name.to_string();
-            let trigger = name.to_string();
-            ddl.on_commit(move || registry.register_row_mutation(&table, &trigger, mutation));
+            if ddl.is_journalled() {
+                self.trigger_registry.register_row_mutation(table_name, name, mutation);
+            } else {
+                let registry = std::sync::Arc::clone(&self.trigger_registry);
+                let table = table_name.to_string();
+                let trigger = name.to_string();
+                ddl.on_commit_engine(move |_| registry.register_row_mutation(&table, &trigger, mutation));
+            }
         }
         ddl.commit()?.wait_replicated();
         Ok(0)
@@ -8637,25 +8680,38 @@ impl EmbeddedDatabase {
             return Err(Error::query_execution("DROP TRIGGER requires ON <table_name> clause"));
         };
 
-        let registered = self.trigger_registry.get_trigger(tbl, name)?.is_some();
-        if !registered && !if_exists {
+        let existing = self.trigger_registry.get_trigger(tbl, name)?;
+        if existing.is_none() && !if_exists {
             let msg = format!("Trigger '{}' does not exist on table '{}'", name, tbl);
             return Err(Error::query_execution(msg));
         }
 
-        // Durable removal happens even when the in-memory registry had nothing:
-        // a stale key left behind by an interrupted create must never resurrect
-        // a dropped trigger at the next open. Spec R5.3: both removals and the
-        // logical-WAL entry are ONE write group, and the registry lets go of the
-        // trigger after it (a failed write leaves the trigger as it was, and fails
-        // the statement).
         let mut ddl = storage::DdlBatch::new(&self.storage);
         storage::Catalog::stage_trigger_drop(tbl, name, &mut ddl);
-        {
-            let registry = &self.trigger_registry;
+        if ddl.is_journalled() {
+            let existing_exec = self.trigger_registry.exec_info(tbl, name);
+            let existing_recipe = self.storage.catalog().load_trigger_row_mutation(tbl, name)?;
+            let _ = self.trigger_registry.drop_trigger(tbl, name);
+            self.trigger_registry.drop_row_mutation(tbl, name);
+            let undo_registry = std::sync::Arc::clone(&self.trigger_registry);
             let table = tbl.clone();
             let trigger = name.to_string();
-            ddl.on_commit(move || {
+            ddl.on_abort_engine(move |_| {
+                if let Some(old) = existing {
+                    let _ = undo_registry.register_trigger(old);
+                }
+                if let Some(exec) = existing_exec {
+                    undo_registry.register_exec(&table, &trigger, (*exec).clone());
+                }
+                if let Some(recipe) = existing_recipe {
+                    undo_registry.register_row_mutation(&table, &trigger, recipe);
+                }
+            });
+        } else {
+            let registry = std::sync::Arc::clone(&self.trigger_registry);
+            let table = tbl.clone();
+            let trigger = name.to_string();
+            ddl.on_commit_engine(move |_| {
                 let _ = registry.drop_trigger(&table, &trigger);
                 registry.drop_row_mutation(&table, &trigger);
             });
@@ -9844,74 +9900,136 @@ impl EmbeddedDatabase {
             return Ok(0);
         }
 
-        // Columns come from the source query's STATIC schema, so `WITH NO DATA`
-        // and a `WHERE false` source still create a correctly-shaped table.
         let columns = sql::Planner::ctas_target_columns(&query.schema(), column_names)?;
-        // NOTE: deliberately NO `self.storage.log_create_table` call here.
-        // `Catalog::create_table` already WAL-logs the CREATE; the extra call
-        // the plain CreateTable arm makes is a documented pre-existing DUPLICATE
-        // (see `ddl_in_explicit_txn_is_not_double_logged`, which records that
-        // CREATE TABLE is logged twice per statement today) and must not be
-        // propagated onto a new code path.
-        catalog.create_table(name, Schema::new(columns))?;
+        let target_schema = Schema::new(columns);
+        let max_bytes = self.storage.config().storage.max_atomic_rewrite_bytes;
 
-        if !with_data {
-            return Ok(0);
+        // Branch mode: delegate to existing branch table creation + branch InsertSelect.
+        if self.storage.is_branch_active() {
+            catalog.create_table(name, target_schema)?;
+            if !with_data {
+                return Ok(0);
+            }
+            let source = self.cold_optimizer().optimize_recursive(query.clone())?;
+            let insert = sql::LogicalPlan::InsertSelect {
+                table_name: name.to_string(),
+                columns: None,
+                source: Box::new(source),
+                returning: None,
+                on_conflict: None,
+            };
+            return self
+                .execute_plan_with_params(&insert, params, session_txn)
+                .map(|(count, _)| count);
         }
 
-        // Populate through the EXISTING InsertSelect implementation rather than
-        // a second copy loop: that arm already does source-side RLS, per-value
-        // casts to the target column types, CHECK and RLS-WITH-CHECK
-        // enforcement, and branch-aware inserts. A private copy here would
-        // start correct and then drift, which is how the two DML families
-        // diverged before.
-        //
-        // Optimize the source first, exactly as the materialized-view path does
-        // (`optimize_view_query`): materializing an UNOPTIMIZED aggregate source
-        // undercounts at scale (issue #2 / Quirk J).
-        let populated = self
-            .cold_optimizer()
-            .optimize_recursive(query.clone())
-            .and_then(|source| {
-                let insert = sql::LogicalPlan::InsertSelect {
-                    table_name: name.to_string(),
-                    columns: None,
-                    source: Box::new(source),
-                    returning: None,
-                    on_conflict: None,
-                };
-                // #100 deliberately passes NO transaction here: CTAS population
-                // stays on the streaming engine path so the compensating DROP
-                // below remains correct. DDL is non-transactional on this
-                // engine (recorded in the ACID audit); staging rows into a
-                // session txn while the CREATE is not staged would let them
-                // commit later against a table the compensating drop removed. The
-                // statement's parameters go with it: the source may use them.
-                self.execute_plan_with_params(&insert, params, None)
-                    .map(|(count, _returned)| count)
-            });
-
-        match populated {
-            Ok(count) => Ok(count),
-            Err(e) => {
-                // Compensating drop. DDL is non-transactional on this engine and
-                // the InsertSelect arms write rows STRAIGHT to storage, bypassing
-                // the transaction write set — so an autocommit rollback cannot
-                // remove a partial population. `drop_table` removes the metadata,
-                // every row written so far and the ART state in one funnel.
-                //
-                // RESIDUAL, documented not solved: a concurrent reader can observe
-                // the table empty or partially populated mid-statement — the same
-                // window plain `INSERT … SELECT` already has.
-                if let Err(drop_err) = catalog.drop_table(name) {
-                    tracing::warn!(
-                        table = %name,
-                        error = %drop_err,
-                        "CREATE TABLE AS: population failed and the compensating DROP also failed; \
-                         the half-built table is still present and must be dropped manually"
-                    );
+        // Explicit transaction mode (`BEGIN ... CREATE TABLE AS ...`): stage both table
+        // creation and populated rows into `txn`, reusing `txn`'s table-lock owner so there
+        // is no self-lock conflict and rolling back both on statement failure.
+        if let Some(txn) = session_txn.filter(|t| !t.is_statement_scoped()) {
+            let _journal_bind = if storage::ddl_journal::current().is_none() {
+                Some(storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())))
+            } else {
+                None
+            };
+            return storage::ddl_journal::run_atomic_ddl(&self.storage, || {
+                catalog.create_table(name, target_schema)?;
+                if !with_data {
+                    return Ok(0);
                 }
-                // Always the ORIGINAL failure — the drop is cleanup, not the news.
+                let populated = self
+                    .cold_optimizer()
+                    .optimize_recursive(query.clone())
+                    .and_then(|source| {
+                        let insert = sql::LogicalPlan::InsertSelect {
+                            table_name: name.to_string(),
+                            columns: None,
+                            source: Box::new(source),
+                            returning: None,
+                            on_conflict: None,
+                        };
+                        self.execute_plan_with_params(&insert, params, Some(txn))
+                            .map(|(count, _)| count)
+                    });
+                match populated {
+                    Ok(count) => {
+                        let prefix = format!("data:{name}:");
+                        let bytes: u64 = txn
+                            .staged_with_prefix(prefix.as_bytes())
+                            .iter()
+                            .map(|(k, v)| (k.len() + v.as_ref().map_or(0, Vec::len)) as u64)
+                            .sum();
+                        if bytes > max_bytes {
+                            txn.discard_staged_for_table(name);
+                            return Err(Error::atomic_alter_too_large(name, "CREATE TABLE AS", bytes, max_bytes));
+                        }
+                        Ok(count)
+                    }
+                    Err(e) => {
+                        txn.discard_staged_for_table(name);
+                        Err(e)
+                    }
+                }
+            });
+        }
+
+        // Direct autocommit query/params mode (`session_txn == None`, e.g. `SELECT ... INTO`):
+        // evaluate the source query first under the ambient statement lock scope, then stage
+        // table creation + rows into one `ctas_txn` without switching the table-lock owner.
+        let rows = if with_data {
+            let source = self.cold_optimizer().optimize_recursive(query.clone())?;
+            self.query_plan_with_params(&source, params, None)?
+        } else {
+            Vec::new()
+        };
+        let mut ctas_txn = self.storage.begin_transaction()?;
+        ctas_txn.set_engine_weak(self.storage.weak_self());
+        let journal_bind = storage::ddl_journal::bind(std::sync::Arc::clone(ctas_txn.ddl_journal()));
+        let outcome = (|| -> Result<u64> {
+            catalog.create_table(name, target_schema.clone())?;
+            let mut count = 0u64;
+            for tuple in rows {
+                let (row_id, tuple) = self.prepare_tuple_for_transaction_insert(name, tuple, &target_schema)?;
+                self.insert_prepared_tuple_in_transaction(name, row_id, tuple, &target_schema, &ctas_txn, true, true)?;
+                self.storage.stage_row_counter_in_transaction(name, row_id, &ctas_txn)?;
+                count += 1;
+            }
+            let prefix = format!("data:{name}:");
+            let bytes: u64 = ctas_txn
+                .staged_with_prefix(prefix.as_bytes())
+                .iter()
+                .map(|(k, v)| (k.len() + v.as_ref().map_or(0, Vec::len)) as u64)
+                .sum();
+            if bytes > max_bytes {
+                return Err(Error::atomic_alter_too_large(name, "CREATE TABLE AS", bytes, max_bytes));
+            }
+            Ok(count)
+        })();
+        drop(journal_bind);
+        match outcome {
+            Ok(count) => {
+                let commit_ts = self.storage.next_txn_commit_timestamp(&ctas_txn);
+                let attempt = storage::write_outcome::WriteAttempt::default();
+                let res = ctas_txn.commit_with_timestamp_settled(commit_ts, &attempt, |txn, out, ok| {
+                    if self.commit_needs_index_undo(txn, out, ok) {
+                        let _g = storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal()));
+                        let ops = self.take_raii_art_undo(txn.transaction_id());
+                        self.replay_art_undo(ops);
+                    } else {
+                        let _ = self.take_raii_art_undo(txn.transaction_id());
+                    }
+                });
+                self.invalidate_plan_cache();
+                res?;
+                Ok(count)
+            }
+            Err(e) => {
+                {
+                    let _g = storage::ddl_journal::bind(std::sync::Arc::clone(ctas_txn.ddl_journal()));
+                    let ops = self.take_raii_art_undo(ctas_txn.transaction_id());
+                    self.replay_art_undo(ops);
+                }
+                let _ = ctas_txn.rollback();
                 Err(e)
             }
         }
@@ -10799,6 +10917,9 @@ impl EmbeddedDatabase {
         // will change: its target shared, DDL exclusive. Under an explicit transaction
         // they stay until it ends; otherwise until the statement's scope does, which
         // `execute_with_implicit_transaction` opened around the commit.
+        if !txn.is_statement_scoped() {
+            crate::ddl_txn::check_plan_allowed_in_transaction_block(&plan)?;
+        }
         let plan_may_write = Self::plan_may_write(&plan);
         let _bound_locks = plan_may_write.then(|| txn.bind_table_locks());
         let _statement_locks = if plan_may_write {
@@ -13297,6 +13418,13 @@ impl EmbeddedDatabase {
         // per-statement hot path. sprinter d15933f528b0: this APPENDS to a
         // registry; it no longer overwrites a single process-wide slot, so a
         // second `EmbeddedDatabase` cannot steal this one's sequence state.
+        storage::StorageEngine::install_self_weak(&storage);
+        if let Err(err) = storage::ddl_pending::sweep_pending_ddl_builds(&storage) {
+            tracing::warn!("failed to sweep pending DDL builds on open: {err}");
+        }
+        if let Err(err) = storage::catalog_history::ensure_catalog_history_since(&storage) {
+            tracing::warn!("failed to initialize catalog_history_since on open: {err}");
+        }
         crate::sql::sequences::install_persistence(&storage);
 
         // Seed the result-cache marker from storage rather than 0: reopening an
@@ -13464,6 +13592,13 @@ impl EmbeddedDatabase {
         // the fsync (no WAL / no crash recovery), but the handle still lets
         // `nextval` lazy-load the real persisted CREATE SEQUENCE definition
         // (its increment/min/max/cycle) instead of a volatile default.
+        storage::StorageEngine::install_self_weak(&storage);
+        if let Err(err) = storage::ddl_pending::sweep_pending_ddl_builds(&storage) {
+            tracing::warn!("failed to sweep pending DDL builds on open: {err}");
+        }
+        if let Err(err) = storage::catalog_history::ensure_catalog_history_since(&storage) {
+            tracing::warn!("failed to initialize catalog_history_since on open: {err}");
+        }
         crate::sql::sequences::install_persistence(&storage);
 
         // See `new_with_config`: seed from storage, not 0.
@@ -13770,6 +13905,13 @@ impl EmbeddedDatabase {
         // (UNCONDITIONALLY — for memory-only the handle still installs but
         // flush_sequence_state skips the fsync, keeping :memory: nextval
         // volatile-but-working). Weak downgrade, zero per-statement cost.
+        storage::StorageEngine::install_self_weak(&storage);
+        if let Err(err) = storage::ddl_pending::sweep_pending_ddl_builds(&storage) {
+            tracing::warn!("failed to sweep pending DDL builds on open: {err}");
+        }
+        if let Err(err) = storage::catalog_history::ensure_catalog_history_since(&storage) {
+            tracing::warn!("failed to initialize catalog_history_since on open: {err}");
+        }
         crate::sql::sequences::install_persistence(&storage);
 
         // W3.1: apply the runtime lock-census toggle. No-op unless built with
@@ -13966,6 +14108,7 @@ impl EmbeddedDatabase {
             | sql::LogicalPlan::Project { input, .. }
             | sql::LogicalPlan::Sort { input, .. }
             | sql::LogicalPlan::Limit { input, .. }
+            | sql::LogicalPlan::LockRows { input, .. }
             | sql::LogicalPlan::Aggregate { input, .. } => Self::plan_contains_join(input),
             _ => false,
         }
@@ -17418,7 +17561,8 @@ impl EmbeddedDatabase {
         let _statement_locks = self.storage.table_locks().statement_scope();
         // Begin implicit transaction
         let txn_start = std::time::Instant::now();
-        let txn = self.storage.begin_autocommit_transaction()?;
+        let mut txn = self.storage.begin_autocommit_transaction()?;
+        txn.set_engine_weak(self.storage.weak_self());
         let _wal_capture = txn.begin_statement_wal_capture();
         // sprinter beefd0d3d069: this statement's eager index ops go in ITS own
         // slot, not the shared log another concurrent autocommit statement
@@ -17470,11 +17614,15 @@ impl EmbeddedDatabase {
                     self.deferred_fk_checks.lock().clear();
                     return Err(e);
                 }
+                let had_ddl = !txn.ddl_journal().is_empty();
                 if let Err(e) = self.commit_owned_statement(txn, undo_txn_id) {
                     drop(census_hold);
                     drop(row_hold);
                     self.deferred_fk_checks.lock().clear();
                     return Err(e);
+                }
+                if had_ddl {
+                    self.invalidate_plan_cache();
                 }
                 let _ = self.take_raii_art_undo(undo_txn_id);
                 drop(census_hold);
@@ -22872,7 +23020,8 @@ impl EmbeddedDatabase {
     ) -> Result<(u64, Vec<Tuple>)> {
         // Spec R5.1: as `execute_with_implicit_transaction`.
         let _statement_locks = self.storage.table_locks().statement_scope();
-        let txn = self.storage.begin_autocommit_transaction()?;
+        let mut txn = self.storage.begin_autocommit_transaction()?;
+        txn.set_engine_weak(self.storage.weak_self());
         let _wal_capture = txn.begin_statement_wal_capture();
         // Spec R5.4: the params family's DML arms stage their rows and log nothing
         // per row, so the commit derives the statement's logical-WAL entries from
@@ -22908,11 +23057,15 @@ impl EmbeddedDatabase {
                     self.deferred_fk_checks.lock().clear();
                     return Err(e);
                 }
+                let had_ddl = !txn.ddl_journal().is_empty();
                 if let Err(e) = self.commit_owned_statement(txn, undo_txn_id) {
                     drop(census_hold);
                     drop(row_hold);
                     self.deferred_fk_checks.lock().clear();
                     return Err(e);
+                }
+                if had_ddl {
+                    self.invalidate_plan_cache();
                 }
                 let _ = self.take_raii_art_undo(undo_txn_id);
                 drop(census_hold);
@@ -22995,6 +23148,9 @@ impl EmbeddedDatabase {
         // transaction's (the session's, or this caller's global one) when there is
         // one, otherwise the statement's own, which end when this function returns,
         // or with the implicit transaction around it.
+        if session_txn.is_some_and(|t| !t.is_statement_scoped()) || storage::ddl_journal::current().is_some() {
+            crate::ddl_txn::check_plan_allowed_in_transaction_block(plan)?;
+        }
         let plan_may_write = Self::plan_may_write(plan);
         let _bound_locks = plan_may_write.then(|| self.bind_statement_transaction(session_txn));
         let _statement_locks = if plan_may_write {
@@ -27371,12 +27527,21 @@ impl EmbeddedDatabase {
             // COMMIT that trips a deferred constraint — instead of silently
             // persisting a dangling reference. `validate_deferred_fk_checks`
             // fast-returns on the (common) empty queue.
-            if let Err(e) = self
-                .validate_deferred_fk_checks(Some(&txn))
-                .and_then(|()| self.pre_validate_serializable_txn(&txn))
-            {
-                self.finish_session_art_undo(session_id, true);
+            let had_ddl = !txn.ddl_journal().is_empty();
+            if let Err(e) = {
+                let _ddl_guard = had_ddl.then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                self.validate_deferred_fk_checks(Some(&txn))
+                    .and_then(|()| self.pre_validate_serializable_txn(&txn))
+            } {
+                {
+                    let _ddl_guard =
+                        had_ddl.then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                    self.finish_session_art_undo(session_id, true);
+                }
                 let _ = txn.rollback();
+                if had_ddl {
+                    self.invalidate_plan_cache();
+                }
                 self.deferred_fk_checks.lock().clear();
                 self.constraints_all_deferred
                     .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -27399,10 +27564,16 @@ impl EmbeddedDatabase {
             let _commit_hold = txn.write_census_hold();
             let _commit_locks = txn.table_locks_hold();
             let attempt = storage::write_outcome::WriteAttempt::default();
-            if let Err(e) = txn.commit_with_timestamp_settled(commit_ts, &attempt, |txn, outcome, succeeded| {
+            let commit_res = txn.commit_with_timestamp_settled(commit_ts, &attempt, |txn, outcome, succeeded| {
                 let undo = self.commit_needs_index_undo(txn, outcome, succeeded);
+                let _ddl_guard = (undo && !txn.ddl_journal().is_empty())
+                    .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
                 self.finish_session_art_undo(session_id, undo);
-            }) {
+            });
+            if had_ddl {
+                self.invalidate_plan_cache();
+            }
+            if let Err(e) = commit_res {
                 self.deferred_fk_checks.lock().clear();
                 self.constraints_all_deferred
                     .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -27487,15 +27658,17 @@ impl EmbeddedDatabase {
         if let Some((_, slot)) = self.session_transactions.remove(&session_id) {
             self.session_txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(txn) = slot.write().take() {
-                // ORDER: undo the eager ART index mutations BEFORE dropping the
-                // transaction — dropping it clears its slot in the
-                // uncommitted-write census, and any reader that observes the
-                // cleared census may take the ART `COUNT(*)` fast path. Undoing
-                // afterwards left a window in which that path counted rows this
-                // ROLLBACK had already erased. Doing it here also means the undo
-                // runs even when `rollback()` below returns an error.
-                self.finish_session_art_undo(session_id, true);
-                txn.rollback()?;
+                let had_ddl = !txn.ddl_journal().is_empty();
+                {
+                    let _ddl_guard =
+                        had_ddl.then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                    self.finish_session_art_undo(session_id, true);
+                }
+                let res = txn.rollback();
+                if had_ddl {
+                    self.invalidate_plan_cache();
+                }
+                res?;
             }
         }
         // Undo the session's eager ART index mutations (insert/update/delete
@@ -28943,6 +29116,33 @@ impl EmbeddedDatabase {
     /// `None` (nothing installed) when the session is on main or a backend
     /// state is already installed on this thread. `!Send`: never hold it
     /// across an `.await`.
+    pub(crate) fn session_ddl_journal_len(&self, session_id: crate::session::SessionId) -> usize {
+        if !self.any_session_txns() {
+            return 0;
+        }
+        let Some(slot) = self.session_transactions.get(&session_id) else {
+            return 0;
+        };
+        let guard = slot.read();
+        guard.as_ref().map_or(0, |txn| txn.ddl_journal().statement_count())
+    }
+
+    fn session_ddl_journal_bind_guard(
+        &self,
+        session_id: crate::session::SessionId,
+    ) -> Option<storage::ddl_journal::JournalBindGuard> {
+        if !self.any_session_txns() {
+            return None;
+        }
+        let journal = {
+            let slot = self.session_transactions.get(&session_id)?;
+            let guard = slot.read();
+            let txn = guard.as_ref().filter(|t| !t.is_statement_scoped())?;
+            std::sync::Arc::clone(txn.ddl_journal())
+        };
+        Some(storage::ddl_journal::bind(journal))
+    }
+
     pub(crate) fn session_catalog_probe_scope(
         &self,
         session_id: crate::session::SessionId,
@@ -28952,14 +29152,13 @@ impl EmbeddedDatabase {
         }
         let session_lock = self.session_manager.get_session(session_id).ok()?;
         let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
-        // Spec R5.4 (P11): also for a session holding temp tables, whose bare
-        // names the planner resolves to its temp schema first only when this
-        // state is installed (`sql::temp_tables::caller_holds_temp_tables`).
-        if !scoped.on_branch_of(self.storage.instance_id()) && !scoped.holds_temp_tables() {
+        let ddl_guard = self.session_ddl_journal_bind_guard(session_id);
+        if !scoped.on_branch_of(self.storage.instance_id()) && !scoped.holds_temp_tables() && ddl_guard.is_none() {
             return None;
         }
         Some(SessionCatalogProbeScope {
             _scoped: SessionScopedStateGuard::install(scoped),
+            _ddl_journal: ddl_guard,
         })
     }
 
@@ -28969,8 +29168,20 @@ impl EmbeddedDatabase {
     /// `\d` / `\dt` family — so they describe the branch the handle is on.
     /// `None` when a backend state is already installed on this thread.
     pub(crate) fn embedded_catalog_scope(&self) -> Option<SessionCatalogProbeScope> {
-        SessionScopedStateGuard::install_if_absent(&self.embedded_scoped)
-            .map(|guard| SessionCatalogProbeScope { _scoped: guard })
+        let ddl_guard = if self.global_txn_visible() && !GLOBAL_TXN_LOCK_HELD.with(|h| h.get()) {
+            let guard = self.current_transaction.lock();
+            guard
+                .as_ref()
+                .filter(|t| !t.is_statement_scoped())
+                .map(|t| std::sync::Arc::clone(t.ddl_journal()))
+                .map(storage::ddl_journal::bind)
+        } else {
+            None
+        };
+        SessionScopedStateGuard::install_if_absent(&self.embedded_scoped).map(|guard| SessionCatalogProbeScope {
+            _scoped: guard,
+            _ddl_journal: ddl_guard,
+        })
     }
 
     /// Install this session's `search_path` as a thread-local override for the
@@ -29049,6 +29260,7 @@ impl EmbeddedDatabase {
             };
             (login_user, std::sync::Arc::clone(&session.scoped))
         };
+        let ddl_guard = self.session_ddl_journal_bind_guard(session_id);
         Ok(SessionStatementGuard {
             _identity: login_user.map(SessionLoginUserOverrideGuard::install),
             // Installed UNCONDITIONALLY, unlike the identity half: a session
@@ -29056,6 +29268,7 @@ impl EmbeddedDatabase {
             // it must never fall through to the handle-wide embedded one.
             _scoped: SessionScopedStateGuard::install(scoped),
             _seq_ns: sql::sequences::EngineScope::enter(&self.storage),
+            _ddl_journal: ddl_guard,
         })
     }
 
@@ -33196,7 +33409,8 @@ impl EmbeddedDatabase {
         // original self-contained shape — own short-lived transaction,
         // post-commit index/cache maintenance, no undo bookkeeping because
         // nothing can roll this back.
-        let txn = self.storage.begin_autocommit_transaction()?;
+        let mut txn = self.storage.begin_autocommit_transaction()?;
+        txn.set_engine_weak(self.storage.weak_self());
         let _wal_capture = txn.begin_statement_wal_capture();
         // Spec R5.4 (review F4): the children's locks, held by this transaction until
         // its commit is applied.
@@ -33412,7 +33626,8 @@ impl EmbeddedDatabase {
 
         // Update the matching rows. R3.3: stage columnar side-data grouped
         // per touched batch (UPDATE — presence untouched).
-        let txn = self.storage.begin_autocommit_transaction()?;
+        let mut txn = self.storage.begin_autocommit_transaction()?;
+        txn.set_engine_weak(self.storage.weak_self());
         let _wal_capture = txn.begin_statement_wal_capture();
         // Spec R5.4 (review F4): the children's locks, held by this transaction until
         // its commit is applied.
@@ -35380,7 +35595,8 @@ impl EmbeddedDatabase {
             | LogicalPlan::Filter { input, .. }
             | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => Self::subquery_has_relation_named(input, name),
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. } => Self::subquery_has_relation_named(input, name),
             LogicalPlan::Join { left, right, .. } => {
                 Self::subquery_has_relation_named(left, name) || Self::subquery_has_relation_named(right, name)
             }
@@ -35449,6 +35665,22 @@ impl EmbeddedDatabase {
                 offset: *offset,
                 limit_param: *limit_param,
                 offset_param: *offset_param,
+            },
+            LogicalPlan::LockRows {
+                input,
+                tables,
+                mode,
+                wait_policy,
+            } => LogicalPlan::LockRows {
+                input: Box::new(Self::bind_outer_refs_in_plan(
+                    input,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                tables: tables.clone(),
+                mode: *mode,
+                wait_policy: *wait_policy,
             },
             LogicalPlan::Sort { input, exprs, asc } => LogicalPlan::Sort {
                 input: Box::new(Self::bind_outer_refs_in_plan(

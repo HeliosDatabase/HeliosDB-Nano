@@ -116,10 +116,10 @@ fn create_art_secondary_index(
     {
         let art = Arc::clone(art_manager);
         let hidden = name.to_string();
-        ddl.on_commit(move || art.reveal_index(&hidden));
+        ddl.on_commit_engine(move |_| art.reveal_index(&hidden));
         let art = Arc::clone(art_manager);
         let hidden = name.to_string();
-        ddl.on_abort(move || art.reveal_index(&hidden));
+        ddl.on_abort_engine(move |_| art.reveal_index(&hidden));
     }
     if let Some(unique_columns) = unique_columns {
         // `CREATE UNIQUE INDEX` — registered as a UNIQUE index, so
@@ -182,7 +182,7 @@ pub(super) fn drop_index_unless_written(
 ) {
     let art = Arc::clone(art_manager);
     let index = name.to_string();
-    ddl.on_abort(move || {
+    ddl.on_abort_engine(move |_| {
         let _ = art.drop_index(&index);
     });
 }
@@ -196,10 +196,9 @@ fn drop_vector_index_unless_written(
     ddl: &mut crate::storage::DdlBatch<'_>,
 ) {
     let vectors = Arc::clone(storage.vector_indexes_arc());
-    let engine = ddl.engine();
     let index = name.to_string();
     let table = table.to_string();
-    ddl.on_abort(move || {
+    ddl.on_abort_engine(move |engine| {
         if let Err(cleanup) = vectors.drop_index(&index) {
             // All DDL resources and planning leases settled before this abort
             // phase. A cleanup error must not leave an incomplete graph usable,
@@ -632,10 +631,12 @@ pub(super) fn handle_create_index(executor: &Executor, plan: &LogicalPlan) -> Re
                         // Decision 8: a persistent graph keeps TODAY's order — its own
                         // writes, BEFORE the definition that makes it reachable (a dangling
                         // id is filtered on read). Not folded into the statement's group.
-                        let backfilled = {
+                        let (backfilled, pending_key) = {
                             let _own_batch = crate::storage::ddl_batch::allow_side_write(
                                 "a persistent HNSW graph, written before the definition that makes it reachable",
                             );
+                            let pending_key =
+                                crate::storage::ddl_pending::record_vector_index_pending(storage, name, table_name)?;
                             #[cfg(feature = "vector-persist")]
                             vector_indexes.prepare_persistent_index_creation(name, table_name, storage)?;
                             vector_indexes.create_persistent_index(
@@ -651,8 +652,11 @@ pub(super) fn handle_create_index(executor: &Executor, plan: &LogicalPlan) -> Re
                                 std::sync::Arc::clone(storage.write_gate()),
                             )?;
                             drop_vector_index_unless_written(storage, name, table_name, &mut ddl);
-                            backfill_vector_index(vector_indexes, name, &existing_vectors)?
+                            let count = backfill_vector_index(vector_indexes, name, &existing_vectors)?;
+                            (count, pending_key)
                         };
+                        ddl.delete(pending_key);
+                        crate::storage::crash_point::hit("ddl_pending", name);
                         tracing::info!(
                             "Created persistent HNSW index '{}' on table '{}' column '{}' with {} existing vectors",
                             name,
@@ -957,6 +961,7 @@ pub(super) fn handle_drop_index(executor: &Executor, name: &str, if_exists: bool
     // snapshot artefacts are purged after the group that removed the definition
     // (decision 8's order), as derived state no reader can reach any more.
     let mut ddl = crate::storage::DdlBatch::new(storage);
+    ddl.retire_index(name);
     if let Some(definition) = &definition {
         ddl.affect_table(&definition.table_name);
         crate::storage::Catalog::stage_persistent_index_retirement(name, definition, &mut ddl)?;
@@ -965,7 +970,7 @@ pub(super) fn handle_drop_index(executor: &Executor, name: &str, if_exists: bool
     ddl.log(crate::storage::WalOperation::DropIndex { name: name.to_string() });
     {
         let index = name.to_string();
-        ddl.on_commit(move || {
+        ddl.on_commit_engine(move |storage| {
             if let Err(e) = crate::storage::teardown_index_structures(storage, &index, recorded_type.as_deref()) {
                 tracing::warn!(
                     "DROP INDEX '{}': the definition is removed, but the index could not be torn down: {}",
@@ -1051,13 +1056,16 @@ pub(super) fn handle_drop_tables(
             }
             continue;
         }
+        if let Some(txn) = executor.transaction() {
+            txn.discard_staged_for_table(table);
+        }
         catalog.stage_drop_table_after_dependencies(table, &all, &mut ddl)?;
         dropped.push(table.clone());
     }
     catalog.stage_dropped_tables_sidecar_purge(&dropped, &mut ddl);
     {
         let tables = dropped.clone();
-        ddl.on_commit(move || {
+        ddl.on_commit_engine(move |storage| {
             for table in &tables {
                 storage.predicate_pushdown().remove_table(table);
             }

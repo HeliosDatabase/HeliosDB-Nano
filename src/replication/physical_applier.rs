@@ -2458,10 +2458,16 @@ impl Touched {
             // forgotten with the missing values (`clear_missing_values`), at the same
             // two points of the publication.
             KeyClass::MetaTableLayout => self.missing_values = true,
+            KeyClass::MetaTableIncarnation => {
+                if let Some(table) = suffix(key, b"meta:table_incarnation:") {
+                    self.redefined_tables.insert(table);
+                }
+            }
             KeyClass::BranchFrozen
             | KeyClass::BranchKey
-            | KeyClass::MetaTableIncarnation
-            | KeyClass::MetaHistoryPurge => {}
+            | KeyClass::MetaHistoryPurge
+            | KeyClass::CatalogHistory
+            | KeyClass::MetaDdlPending => {}
             KeyClass::VgcWatermark => self.vgc_watermark = true,
             // Spec P5.1: the dataset's epoch; no derived state, only the
             // engine's cache of it (what this standby reports and announces).

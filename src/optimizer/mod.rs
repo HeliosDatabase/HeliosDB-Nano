@@ -313,6 +313,20 @@ impl Optimizer {
                     offset_param,
                 }
             }
+            LogicalPlan::LockRows {
+                input,
+                tables,
+                mode,
+                wait_policy,
+            } => {
+                let optimized_input = self.optimize_recursive_inner(*input, depth)?;
+                LogicalPlan::LockRows {
+                    input: Box::new(optimized_input),
+                    tables,
+                    mode,
+                    wait_policy,
+                }
+            }
             // InsertSelect - optimize the source sub-plan
             LogicalPlan::InsertSelect {
                 table_name,

@@ -1478,7 +1478,7 @@ fn default_wal_checkpoint_interval_secs() -> u64 {
 }
 
 fn default_snapshot_schema_evolution() -> SnapshotSchemaEvolution {
-    SnapshotSchemaEvolution::NullPad
+    SnapshotSchemaEvolution::Versioned
 }
 
 /// The largest `[storage] max_atomic_rewrite_bytes` accepted. One rewrite is one
@@ -1562,6 +1562,10 @@ pub enum SnapshotSchemaEvolution {
     /// fork) is TRUNCATED to the current width, matching the pre-W3.5 projection
     /// — it is legitimate schema evolution, not corruption.
     NullPad,
+    /// Stage 2 (5.0 default): resolve `AS OF` queries against versioned `cath:`
+    /// catalog history at timestamps >= `meta:catalog_history_since`, falling
+    /// back to `NullPad` for older history and ordinary MVCC snapshots.
+    Versioned,
 }
 
 impl<'de> Deserialize<'de> for SnapshotSchemaEvolution {
@@ -1569,20 +1573,13 @@ impl<'de> Deserialize<'de> for SnapshotSchemaEvolution {
     where
         D: serde::Deserializer<'de>,
     {
-        // Hand-rolled (not derived) so the reserved Stage-2 value and any typo
-        // fail config parse with an actionable message rather than a bare
-        // "unknown variant" — the flip changes an error into rows, so a
-        // mis-set knob must be loud.
         let raw = String::deserialize(deserializer)?;
         match raw.as_str() {
             "strict" => Ok(SnapshotSchemaEvolution::Strict),
             "null_pad" => Ok(SnapshotSchemaEvolution::NullPad),
-            "versioned" => Err(serde::de::Error::custom(
-                "storage.snapshot_schema_evolution = \"versioned\" is reserved for W3.5 Stage 2 \
-                 (catalog time-travel) and is not implemented yet; use \"strict\" or \"null_pad\"",
-            )),
+            "versioned" => Ok(SnapshotSchemaEvolution::Versioned),
             other => Err(serde::de::Error::custom(format!(
-                "invalid storage.snapshot_schema_evolution '{}': expected \"strict\" or \"null_pad\"",
+                "invalid storage.snapshot_schema_evolution '{}': expected \"strict\", \"null_pad\", or \"versioned\"",
                 other
             ))),
         }
@@ -1777,10 +1774,7 @@ impl Default for StorageConfig {
             wal_checkpoint_interval_secs: 30,
             wal_replay_destructive_ddl: DestructiveDdlReplay::Refuse,
             durable_commit: false,
-            // W3.5 Stage 1 on by default: turn the pre-ALTER-snapshot arity
-            // error into isolation-preserving NULL-padded rows. `"strict"`
-            // restores the pre-W3.5 error as a rollback.
-            snapshot_schema_evolution: SnapshotSchemaEvolution::NullPad,
+            snapshot_schema_evolution: SnapshotSchemaEvolution::Versioned,
             max_atomic_rewrite_bytes: default_max_atomic_rewrite_bytes(),
             version_retention: None,        // infinite retention: version GC disabled (R4.3)
             version_gc_interval_secs: None, // auto: off without retention, 300s with it

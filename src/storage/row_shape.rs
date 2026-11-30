@@ -238,6 +238,9 @@ impl StorageEngine {
     /// the table has none, which is every table no `ADD COLUMN … DEFAULT` ever
     /// touched. See the module docs for the cache's rule.
     pub(crate) fn missing_values(&self, table: &str) -> Result<Option<Arc<MissingValues>>> {
+        if super::ddl_journal::current_non_empty().is_some_and(|j| j.touched_table(table)) {
+            return self.load_missing_values(table);
+        }
         if let Some(entry) = self.missing_values_cache.get(table) {
             return Ok(entry.value().clone());
         }
@@ -266,6 +269,17 @@ impl StorageEngine {
     pub(crate) fn stored_missing_values(&self, table: &str) -> Result<HashMap<String, Value>> {
         let prefix = Catalog::attmissing_prefix(table);
         let mut by_name = HashMap::new();
+        if super::ddl_journal::current_non_empty().is_some_and(|j| j.touched_table(table)) {
+            for (column, plain) in self.meta_blobs_with_prefix(&prefix)? {
+                let value: Value = bincode::deserialize(&plain).map_err(|e| {
+                    Error::storage(format!(
+                        "the missing value of a column of '{table}' does not decode: {e}"
+                    ))
+                })?;
+                by_name.insert(column, value);
+            }
+            return Ok(by_name);
+        }
         // Bounded at the end of the prefix: a table with no missing values (most
         // tables) has no key under it, and an unbounded seek would step over every
         // deleted key after it to the next live one — all the catalog keys DDL has

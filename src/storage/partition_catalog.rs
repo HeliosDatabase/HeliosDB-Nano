@@ -324,8 +324,7 @@ pub fn record_keys_of(table: &str) -> [Vec<u8>; 2] {
 }
 
 fn publish_on_commit(ddl: &mut DdlBatch<'_>) {
-    let engine = ddl.engine();
-    ddl.on_commit(move || {
+    ddl.on_commit_engine(|engine| {
         engine.bump_schema_generation();
         forget(engine);
     });

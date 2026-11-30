@@ -865,6 +865,18 @@ impl<'a> Rewriter<'a> {
                 offset_param,
             }),
 
+            sql::LogicalPlan::LockRows {
+                input,
+                tables,
+                mode,
+                wait_policy,
+            } => Ok(sql::LogicalPlan::LockRows {
+                input: self.apply_rls_to_boxed_plan(input)?,
+                tables,
+                mode,
+                wait_policy,
+            }),
+
             // Handle FilteredScan - inject RLS filter into the existing predicate
             sql::LogicalPlan::FilteredScan {
                 table_name,

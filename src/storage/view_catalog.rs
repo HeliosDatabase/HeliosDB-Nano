@@ -237,26 +237,9 @@ impl<'a> ViewCatalog<'a> {
         Ok(())
     }
 
-    /// List all views
+    /// List all views (including any uncommitted view creations/drops in the active `DdlJournal`).
     pub fn list_views(&self) -> Result<Vec<String>> {
-        let prefix = VIEW_METADATA_PREFIX.as_bytes();
-        let mut views = Vec::new();
-
-        // Iterate over all keys with the view prefix
-        let db = self.storage.db();
-        let iter = db.prefix_iterator(prefix);
-        for item in iter {
-            let (key, _value) = item.map_err(|e| Error::storage(format!("Failed to iterate views: {}", e)))?;
-
-            // Extract view name from key
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                if let Some(name) = key_str.strip_prefix(VIEW_METADATA_PREFIX) {
-                    views.push(name.to_string());
-                }
-            }
-        }
-
-        Ok(views)
+        Ok(self.storage.keys_with_prefix_suffixes(VIEW_METADATA_PREFIX))
     }
 }
 

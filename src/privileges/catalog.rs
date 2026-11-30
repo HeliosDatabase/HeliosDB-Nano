@@ -192,6 +192,9 @@ fn cache() -> &'static parking_lot::RwLock<HashMap<u64, CacheSlot>> {
 
 /// The privilege catalog of `storage`, shared until the schema generation moves.
 pub fn snapshot(storage: &StorageEngine) -> Result<Arc<Snapshot>> {
+    if crate::storage::ddl_journal::current_non_empty().is_some() {
+        return Ok(Arc::new(Snapshot::load(storage)?));
+    }
     let engine = storage.instance_id();
     let generation = storage.schema_generation();
     if let Some((cached_generation, snapshot)) = cache().read().get(&engine) {

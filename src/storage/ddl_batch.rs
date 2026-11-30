@@ -348,8 +348,17 @@ pub struct DdlBatch<'e> {
     operations: Vec<WalOperation>,
     on_commit: Vec<Deferred<'e>>,
     on_abort: Vec<Deferred<'e>>,
+    on_commit_engine: Vec<super::ddl_journal::EngineCallback>,
+    on_abort_engine: Vec<super::ddl_journal::EngineCallback>,
     /// Settle ALL owned write resources before any registry publication/undo.
     after_write: Vec<Box<dyn FnOnce(bool) + 'e>>,
+    after_write_engine: Vec<super::ddl_journal::SettleCallback>,
+    at_commit: Vec<super::ddl_journal::AtCommitGenerator>,
+    row_mask: Option<(String, u64)>,
+    retired_indexes: Vec<String>,
+    sequence_seed: Option<(String, i64)>,
+    rewrite_bytes: usize,
+    commit_timestamp: Option<u64>,
     persistent_handles: Option<super::vector_index::PersistentRetirementHandles>,
     persistent_retirements: std::collections::HashSet<String>,
     /// A caller's strict durable witness, for a native error that may have applied.
@@ -376,7 +385,16 @@ impl<'e> DdlBatch<'e> {
             operations: Vec::new(),
             on_commit: Vec::new(),
             on_abort: Vec::new(),
+            on_commit_engine: Vec::new(),
+            on_abort_engine: Vec::new(),
             after_write: Vec::new(),
+            after_write_engine: Vec::new(),
+            at_commit: Vec::new(),
+            row_mask: None,
+            retired_indexes: Vec::new(),
+            sequence_seed: None,
+            rewrite_bytes: 0,
+            commit_timestamp: None,
             persistent_handles: None,
             persistent_retirements: std::collections::HashSet::new(),
             error_application: None,
@@ -473,10 +491,69 @@ impl<'e> DdlBatch<'e> {
         self.on_commit.push(Box::new(publish));
     }
 
+    /// Engine-parameterized `on_commit` callback compatible with both direct commit and
+    /// transactional [`super::ddl_journal::DdlJournal`] deferral.
+    pub fn on_commit_engine(&mut self, publish: impl FnOnce(&StorageEngine) + Send + 'static) {
+        self.on_commit_engine.push(Box::new(publish));
+    }
+
     /// Run `undo` only for a proven unwritten group, or an unwritten drop.
     /// A native error alone cannot justify reversing eager derived state.
     pub fn on_abort(&mut self, undo: impl FnOnce() + 'e) {
         self.on_abort.push(Box::new(undo));
+    }
+
+    /// Engine-parameterized `on_abort` callback compatible with both direct abort and
+    /// transactional [`super::ddl_journal::DdlJournal`] rollback / savepoint rollback.
+    pub fn on_abort_engine(&mut self, undo: impl FnOnce(&StorageEngine) + Send + 'static) {
+        self.on_abort_engine.push(Box::new(undo));
+    }
+
+    /// Whether this batch will defer into an active thread-local [`super::ddl_journal::DdlJournal`].
+    #[inline]
+    pub fn is_journalled(&self) -> bool {
+        super::ddl_journal::current().is_some()
+    }
+
+    /// Register an at-commit generator (`commit_ts` + `WriteBatch`) when journalled, or run
+    /// it immediately into `self.batch` when executing in direct autocommit mode.
+    pub fn at_commit(
+        &mut self,
+        gen: impl FnOnce(&StorageEngine, u64, &mut WriteBatch) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        if self.is_journalled() {
+            self.at_commit.push(Box::new(gen));
+            Ok(())
+        } else {
+            let ts = self.engine.current_timestamp();
+            gen(self.engine, ts, &mut self.batch)
+        }
+    }
+
+    /// Record a store row-id visibility mask for `table` in the active DDL journal.
+    pub fn set_row_mask(&mut self, table: &str, max_hidden_row_id: u64) {
+        self.row_mask = Some((table.to_string(), max_hidden_row_id));
+    }
+
+    /// Mark `index_name` as retired inside the active transaction's DDL journal.
+    pub fn retire_index(&mut self, index_name: &str) {
+        self.retired_indexes.push(index_name.to_string());
+    }
+
+    /// Seed or restart a private sequence state inside the active transaction's DDL journal.
+    pub fn seed_sequence(&mut self, seq_name: &str, next_val: i64) {
+        self.sequence_seed = Some((seq_name.to_string(), next_val));
+    }
+
+    /// Charge `bytes` of rewritten row state against the transaction's DDL rewrite budget.
+    pub fn add_rewrite_bytes(&mut self, bytes: usize) {
+        self.rewrite_bytes = self.rewrite_bytes.saturating_add(bytes);
+    }
+
+    /// Pin the commit timestamp used for catalog-history and snapshot registration in
+    /// direct autocommit mode (so a rewrite's `v:` / `TableLayout` timestamp matches `cath:`).
+    pub fn set_commit_timestamp(&mut self, ts: u64) {
+        self.commit_timestamp = Some(ts);
     }
 
     /// Acquire topology planning before dictionary/zone-stats guards when a
@@ -620,9 +697,100 @@ impl<'e> DdlBatch<'e> {
         let operations = std::mem::take(&mut self.operations);
         let on_commit = std::mem::take(&mut self.on_commit);
         let on_abort = std::mem::take(&mut self.on_abort);
+        let on_commit_engine = std::mem::take(&mut self.on_commit_engine);
+        let on_abort_engine = std::mem::take(&mut self.on_abort_engine);
         let after_write = std::mem::take(&mut self.after_write);
+        let after_write_engine = std::mem::take(&mut self.after_write_engine);
+        let at_commit = std::mem::take(&mut self.at_commit);
+        let row_mask = self.row_mask.take();
+        let retired_indexes = std::mem::take(&mut self.retired_indexes);
+        let sequence_seed = self.sequence_seed.take();
+        let rewrite_bytes = self.rewrite_bytes;
         let error_application = self.error_application.take();
         let exits = std::mem::take(&mut self.exits);
+
+        if let Some(journal) = super::ddl_journal::current() {
+            if take_injected_failure() {
+                drop(self.marker.take());
+                self.release_for_write();
+                for settle in after_write {
+                    settle(false);
+                }
+                for settle in after_write_engine {
+                    settle(false);
+                }
+                self.persistent_handles = None;
+                for undo in on_abort_engine.into_iter().rev() {
+                    undo(self.engine);
+                }
+                for undo in on_abort.into_iter().rev() {
+                    undo();
+                }
+                self.release_held();
+                return Err(Error::storage(
+                    "the schema statement's write group was not written (internal-tests: debug_fail_next_commit)",
+                ));
+            }
+
+            struct BatchExtractor {
+                ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+            }
+            impl rocksdb::WriteBatchIterator for BatchExtractor {
+                fn put(&mut self, key: Box<[u8]>, value: Box<[u8]>) {
+                    self.ops.push((key.into_vec(), Some(value.into_vec())));
+                }
+                fn delete(&mut self, key: Box<[u8]>) {
+                    self.ops.push((key.into_vec(), None));
+                }
+            }
+            let mut extractor = BatchExtractor { ops: Vec::new() };
+            batch.iterate(&mut extractor);
+            let mut catalog_ops = Vec::with_capacity(extractor.ops.len());
+            for (k, raw_opt) in extractor.ops {
+                match raw_opt {
+                    Some(raw) => {
+                        let plain = self.engine.decode_stored(&k, raw)?;
+                        catalog_ops.push((k, super::ddl_journal::StagedCatalogOp::Put(plain)));
+                    }
+                    None => {
+                        catalog_ops.push((k, super::ddl_journal::StagedCatalogOp::Deleted));
+                    }
+                }
+            }
+
+            let record = super::ddl_journal::StatementRecord {
+                catalog_ops,
+                at_commit,
+                wal_ops: operations,
+                on_commit: on_commit_engine,
+                on_abort: on_abort_engine,
+                after_write: after_write_engine,
+                affected_tables: std::mem::take(&mut self.affected_tables),
+                row_mask,
+                retired_indexes,
+                sequence_seed,
+                rewrite_bytes,
+            };
+            drop(self.marker.take());
+            self.release_for_write();
+            for settle in after_write {
+                settle(true);
+            }
+            self.persistent_handles = None;
+            if let Err(err) = journal.record_statement(self.engine, record) {
+                for undo in on_abort.into_iter().rev() {
+                    undo();
+                }
+                self.release_held();
+                return Err(err);
+            }
+            for publish in on_commit {
+                publish();
+            }
+            self.release_held();
+            return Ok(DdlWrite::nothing());
+        }
+
         // Spec R5.6: the layout change the write makes ends after the publication
         // below, not at the write: until then a reader's epoch is in flight.
         let publication = super::layout_epochs::PublicationScope::enter();
@@ -642,7 +810,7 @@ impl<'e> DdlBatch<'e> {
                 hook();
             }
             self.engine
-                .write_ddl_batch_ops_observed(operations, batch, &attempt)
+                .write_ddl_batch_ops_observed(operations, batch, self.commit_timestamp, &attempt)
                 .and_then(|written| {
                     if let Some(hook) = applied_hook {
                         hook();
@@ -670,11 +838,17 @@ impl<'e> DdlBatch<'e> {
         for settle in after_write {
             settle(written.is_ok());
         }
+        for settle in after_write_engine {
+            settle(written.is_ok());
+        }
         // Release the lifecycle planning lease only after every graph lease,
         // and before any existing callback takes a manager registry.
         self.persistent_handles = None;
         let outcome = match written {
             Ok(written) => {
+                for publish in on_commit_engine {
+                    publish(self.engine);
+                }
                 for publish in on_commit {
                     publish();
                 }
@@ -713,11 +887,17 @@ impl<'e> DdlBatch<'e> {
                 };
                 match applied {
                     Ok(true) => {
+                        for publish in on_commit_engine {
+                            publish(self.engine);
+                        }
                         for publish in on_commit {
                             publish();
                         }
                     }
                     Ok(false) => {
+                        for undo in on_abort_engine.into_iter().rev() {
+                            undo(self.engine);
+                        }
                         for undo in on_abort.into_iter().rev() {
                             undo();
                         }
@@ -742,9 +922,16 @@ impl Drop for DdlBatch<'_> {
         for settle in std::mem::take(&mut self.after_write) {
             settle(false);
         }
+        for settle in std::mem::take(&mut self.after_write_engine) {
+            settle(false);
+        }
         self.persistent_handles = None;
         self.on_commit.clear();
+        self.on_commit_engine.clear();
         drop(self.marker.take());
+        for undo in std::mem::take(&mut self.on_abort_engine).into_iter().rev() {
+            undo(self.engine);
+        }
         for undo in std::mem::take(&mut self.on_abort).into_iter().rev() {
             undo();
         }

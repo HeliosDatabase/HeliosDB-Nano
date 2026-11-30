@@ -527,6 +527,27 @@ impl ExplainPlanner {
                 })
             }
 
+            LogicalPlan::LockRows {
+                input,
+                tables,
+                mode,
+                wait_policy,
+            } => {
+                let input_node = self.plan_to_node(input)?;
+                let mut details = HashMap::new();
+                details.insert("tables".to_string(), tables.join(", "));
+                details.insert("mode".to_string(), format!("{mode:?}"));
+                details.insert("wait_policy".to_string(), format!("{wait_policy:?}"));
+                Ok(PlanNode {
+                    node_type: "LockRows".to_string(),
+                    operation: format!("LockRows ({mode:?} {wait_policy:?})"),
+                    cost: input_node.cost,
+                    rows: input_node.rows,
+                    details,
+                    children: vec![input_node],
+                })
+            }
+
             LogicalPlan::UseBranch { branch_name } => {
                 let mut details = HashMap::new();
                 details.insert("branch".to_string(), branch_name.clone());

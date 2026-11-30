@@ -188,8 +188,9 @@ impl IndexRecommender {
                 self.analyze_plan(input);
             }
 
-            LogicalPlan::Project { input, .. } |
-            LogicalPlan::Limit { input, .. } => {
+            LogicalPlan::Project { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. } => {
                 self.analyze_plan(input);
             }
 

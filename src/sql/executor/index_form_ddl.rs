@@ -74,10 +74,10 @@ pub(super) fn try_create(
     {
         let revealed = Arc::clone(art);
         let hidden = name.to_string();
-        ddl.on_commit(move || revealed.reveal_index(&hidden));
+        ddl.on_commit_engine(move |_| revealed.reveal_index(&hidden));
         let revealed = Arc::clone(art);
         let hidden = name.to_string();
-        ddl.on_abort(move || revealed.reveal_index(&hidden));
+        ddl.on_abort_engine(move |_| revealed.reveal_index(&hidden));
     }
     let registered = match &form {
         Some(form) => art.create_form_index(name, table_name, shape.unique, Arc::clone(form)),

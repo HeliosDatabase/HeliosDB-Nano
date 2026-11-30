@@ -99,6 +99,130 @@ impl Parser {
         }
     }
 
+    /// Normalize `FOR NO KEY UPDATE` -> `FOR UPDATE`, `FOR KEY SHARE` -> `FOR SHARE`,
+    /// and `LOCK IN SHARE MODE` -> `FOR SHARE` outside string/quoted/dollar-quoted literals.
+    fn preprocess_row_lock_clauses(sql: &str) -> String {
+        let bytes = sql.as_bytes();
+        let has_candidate = bytes
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"FOR") || w.eq_ignore_ascii_case(b"LOC"));
+        if !has_candidate {
+            return sql.to_string();
+        }
+
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0usize;
+
+        while i < len {
+            let b = bytes[i];
+            if b == b'\'' || b == b'"' {
+                let quote = b;
+                let start = i;
+                i += 1;
+                while i < len {
+                    if bytes[i] == quote {
+                        i += 1;
+                        if i < len && bytes[i] == quote {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                if let Some(seg) = sql.get(start..i) {
+                    out.push_str(seg);
+                }
+                continue;
+            }
+            if b == b'$' {
+                let mut tag_end = i + 1;
+                while tag_end < len && (bytes[tag_end].is_ascii_alphanumeric() || bytes[tag_end] == b'_') {
+                    tag_end += 1;
+                }
+                if tag_end < len && bytes[tag_end] == b'$' {
+                    let tag = &bytes[i..=tag_end];
+                    let start = i;
+                    i = tag_end + 1;
+                    while i + tag.len() <= len {
+                        if &bytes[i..i + tag.len()] == tag {
+                            i += tag.len();
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if let Some(seg) = sql.get(start..i.min(len)) {
+                        out.push_str(seg);
+                    }
+                    continue;
+                }
+            }
+
+            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                if let Some((consumed, replacement)) = Self::match_row_lock_phrase(&bytes[i..]) {
+                    out.push_str(replacement);
+                    i += consumed;
+                    continue;
+                }
+            }
+
+            if let Some(ch) = sql.get(i..).and_then(|s| s.chars().next()) {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn match_row_lock_phrase(rem: &[u8]) -> Option<(usize, &'static str)> {
+        fn next_word(buf: &[u8], mut pos: usize) -> Option<(&[u8], usize)> {
+            while pos < buf.len() && buf[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            let start = pos;
+            while pos < buf.len() && (buf[pos].is_ascii_alphanumeric() || buf[pos] == b'_') {
+                pos += 1;
+            }
+            if pos > start {
+                Some((&buf[start..pos], pos))
+            } else {
+                None
+            }
+        }
+
+        let (w1, p1) = next_word(rem, 0)?;
+        if !rem.first().is_some_and(|b| !b.is_ascii_whitespace()) {
+            return None;
+        }
+        if w1.eq_ignore_ascii_case(b"FOR") {
+            let (w2, p2) = next_word(rem, p1)?;
+            if w2.eq_ignore_ascii_case(b"NO") {
+                let (w3, p3) = next_word(rem, p2)?;
+                let (w4, p4) = next_word(rem, p3)?;
+                if w3.eq_ignore_ascii_case(b"KEY") && w4.eq_ignore_ascii_case(b"UPDATE") {
+                    return Some((p4, "FOR UPDATE"));
+                }
+            } else if w2.eq_ignore_ascii_case(b"KEY") {
+                let (w3, p3) = next_word(rem, p2)?;
+                if w3.eq_ignore_ascii_case(b"SHARE") {
+                    return Some((p3, "FOR SHARE"));
+                }
+            }
+        } else if w1.eq_ignore_ascii_case(b"LOCK") {
+            let (w2, p2) = next_word(rem, p1)?;
+            let (w3, p3) = next_word(rem, p2)?;
+            let (w4, p4) = next_word(rem, p3)?;
+            if w2.eq_ignore_ascii_case(b"IN") && w3.eq_ignore_ascii_case(b"SHARE") && w4.eq_ignore_ascii_case(b"MODE") {
+                return Some((p4, "FOR SHARE"));
+            }
+        }
+        None
+    }
+
     /// Preprocess SQL to handle Phase 3 time-travel syntax
     ///
     /// sqlparser doesn't support AS OF or VERSIONS BETWEEN syntax, so the
@@ -255,6 +379,10 @@ impl Parser {
 
         // Preprocess DECIMAL to NUMERIC for sqlparser compatibility
         processed_sql = Self::preprocess_decimal_to_numeric(&processed_sql);
+
+        // Normalize PostgreSQL `FOR NO KEY UPDATE` / `FOR KEY SHARE` and MySQL
+        // `LOCK IN SHARE MODE` into `FOR UPDATE` / `FOR SHARE` for sqlparser 0.53.
+        processed_sql = Self::preprocess_row_lock_clauses(&processed_sql);
 
         // Preprocess `<col> IS [NOT] JSON` (SQL:2016 / Oracle predicate) into a
         // `json_valid(col)` call. sqlparser 0.53 has no IS JSON support, so an

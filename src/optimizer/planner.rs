@@ -422,6 +422,7 @@ impl Planner {
             | LogicalPlan::Except { .. }
             | LogicalPlan::AlterTableMulti { .. }
             | LogicalPlan::TableFunction { .. }
+            | LogicalPlan::LockRows { .. }
             | LogicalPlan::DualScan => {
                 return Err(Error::internal(
                     "DML/DDL/CTE/TRIGGER/EXPLAIN/Transaction/Procedural/SetOps/TableFunction/DualScan operations should be executed directly, not planned"

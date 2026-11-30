@@ -784,7 +784,7 @@ impl EmbeddedDatabase {
             from_constraint: from_constraint.clone(),
         };
 
-        let registry = &self.trigger_registry;
+        let registry = std::sync::Arc::clone(&self.trigger_registry);
         let mut ddl = storage::DdlBatch::new(&self.storage);
         if existing.is_some() {
             // OR REPLACE: the old trigger (and a rewrite recipe an older build
@@ -794,26 +794,23 @@ impl EmbeddedDatabase {
             registry.drop_row_mutation(table_name, name);
         }
         registry.register_trigger(definition.clone())?;
+        registry.register_exec(table_name, name, info.clone());
         {
             let table = table_name.to_string();
             let trigger = name.to_string();
-            ddl.on_abort(move || {
-                let _ = registry.drop_trigger(&table, &trigger);
+            let undo_registry = std::sync::Arc::clone(&registry);
+            ddl.on_abort_engine(move |_| {
+                let _ = undo_registry.drop_trigger(&table, &trigger);
                 if let Some(old) = existing {
-                    let _ = registry.register_trigger(old);
+                    let _ = undo_registry.register_trigger(old);
                     if let Some(exec) = existing_exec {
-                        registry.register_exec(&table, &trigger, (*exec).clone());
+                        undo_registry.register_exec(&table, &trigger, (*exec).clone());
                     }
                 }
             });
         }
         self.storage.catalog().stage_trigger(&definition, None, &mut ddl)?;
         storage::Catalog::stage_trigger_exec(table_name, name, &info, &mut ddl)?;
-        {
-            let table = table_name.to_string();
-            let trigger = name.to_string();
-            ddl.on_commit(move || registry.register_exec(&table, &trigger, info));
-        }
         ddl.commit()?.wait_replicated();
         Ok(0)
     }
@@ -933,11 +930,28 @@ impl EmbeddedDatabase {
                 if changed.is_empty() {
                     return Ok(0);
                 }
-                ddl.on_commit(move || {
-                    for definition in changed {
-                        let _ = registry.replace_trigger(definition);
+                let commit_registry = std::sync::Arc::clone(&self.trigger_registry);
+                if ddl.is_journalled() {
+                    let mut previous = Vec::with_capacity(changed.len());
+                    for definition in &changed {
+                        if let Ok(Some(old)) = commit_registry.get_trigger(&table, &definition.name) {
+                            previous.push(old);
+                        }
+                        let _ = commit_registry.replace_trigger(definition.clone());
                     }
-                });
+                    let undo_registry = std::sync::Arc::clone(&commit_registry);
+                    ddl.on_abort_engine(move |_| {
+                        for old in previous {
+                            let _ = undo_registry.replace_trigger(old);
+                        }
+                    });
+                } else {
+                    ddl.on_commit_engine(move |_| {
+                        for definition in changed {
+                            let _ = commit_registry.replace_trigger(definition);
+                        }
+                    });
+                }
                 ddl.commit()?.wait_replicated();
                 Ok(0)
             }
@@ -959,15 +973,16 @@ impl EmbeddedDatabase {
                     storage::Catalog::stage_trigger_exec(&table, &to, exec, &mut ddl)?;
                 }
                 let table_for_commit = table.clone();
-                ddl.on_commit(move || {
-                    let _ = registry.drop_trigger(&table_for_commit, &name);
-                    registry.drop_row_mutation(&table_for_commit, &name);
-                    let _ = registry.register_trigger(definition);
+                let commit_registry = std::sync::Arc::clone(&self.trigger_registry);
+                ddl.on_commit_engine(move |_| {
+                    let _ = commit_registry.drop_trigger(&table_for_commit, &name);
+                    commit_registry.drop_row_mutation(&table_for_commit, &name);
+                    let _ = commit_registry.register_trigger(definition);
                     if let Some(exec) = exec {
-                        registry.register_exec(&table_for_commit, &to, (*exec).clone());
+                        commit_registry.register_exec(&table_for_commit, &to, (*exec).clone());
                     }
                     if let Some(recipe) = recipe {
-                        registry.register_row_mutation(&table_for_commit, &to, recipe);
+                        commit_registry.register_row_mutation(&table_for_commit, &to, recipe);
                     }
                 });
                 ddl.commit()?.wait_replicated();

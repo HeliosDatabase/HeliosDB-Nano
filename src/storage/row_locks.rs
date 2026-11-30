@@ -178,10 +178,49 @@ impl RowKey {
     }
 }
 
+/// Strength of a row-level lock (`SELECT ... FOR SHARE` vs `FOR UPDATE` / DML).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RowLockMode {
+    /// Shared row lock (`FOR SHARE`, `FOR KEY SHARE`): compatible with other `Share` holders,
+    /// blocks `Update` from other owners.
+    Share,
+    /// Exclusive row lock (`FOR UPDATE`, `FOR NO KEY UPDATE`, `UPDATE`, `DELETE`): blocks all
+    /// other owners (`Share` and `Update`).
+    Update,
+}
+
+/// Contention behavior for `SELECT ... FOR UPDATE / FOR SHARE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RowLockWaitPolicy {
+    /// Wait bounded by `lock_timeout` and `statement_timeout`.
+    Wait,
+    /// Fail immediately with SQLSTATE `55P03` (`NOWAIT`).
+    NoWait,
+    /// Skip rows currently locked in an incompatible mode (`SKIP LOCKED`).
+    SkipLocked,
+}
+
+/// Result of attempting to acquire a row lock under [`RowLockWaitPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLockOutcome {
+    /// A new lock entry was added for `owner` (caller must record `key` for unlock).
+    Acquired,
+    /// `owner` already held a sufficient lock (or upgraded its sole `Share` hold in place).
+    AlreadyHeld,
+    /// `SkipLocked` skipped an incompatibly-held row.
+    Skipped,
+}
+
+#[derive(Debug)]
+enum LockHolders {
+    Exclusive(u64),
+    Shared(Vec<u64>),
+}
+
 #[derive(Debug, Default)]
 struct ShardState {
-    /// Row -> owner.
-    rows: HashMap<RowKey, u64>,
+    /// Row -> current holder(s).
+    rows: HashMap<RowKey, LockHolders>,
     /// Owners sleeping on this shard's condition variable.
     waiting: usize,
 }
@@ -337,23 +376,120 @@ impl RowLocks {
     /// Spec R5.4 (review F6): [`Self::lock`] for any key, a row's or a unique value's
     /// ([`RowKey::unique_value`]). `row_id` only names it in an error.
     pub fn lock_key(&self, owner: u64, key: RowKey, table: &str, row_id: u64, bounds: RowLockBounds) -> Result<bool> {
-        {
-            let mut state = self.shard(key).state.lock();
-            match state.rows.get(&key) {
-                None => {
-                    state.rows.insert(key, owner);
-                    return Ok(true);
-                }
-                Some(holder) if *holder == owner => return Ok(false),
-                Some(_) => {}
-            }
-        }
-        self.lock_contended(owner, key, table, row_id, bounds)
+        Ok(matches!(
+            self.lock_key_with_mode(
+                owner,
+                key,
+                table,
+                row_id,
+                RowLockMode::Update,
+                RowLockWaitPolicy::Wait,
+                bounds,
+            )?,
+            RowLockOutcome::Acquired
+        ))
     }
 
-    /// Another owner holds the row.
+    /// Acquire `mode` on `key` for `owner` under `wait_policy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_key_with_mode(
+        &self,
+        owner: u64,
+        key: RowKey,
+        table: &str,
+        row_id: u64,
+        mode: RowLockMode,
+        wait_policy: RowLockWaitPolicy,
+        bounds: RowLockBounds,
+    ) -> Result<RowLockOutcome> {
+        {
+            let mut state = self.shard(key).state.lock();
+            if let Some(outcome) = Self::try_acquire_in_shard(&mut state, owner, key, mode) {
+                return Ok(outcome);
+            }
+            match wait_policy {
+                RowLockWaitPolicy::SkipLocked => return Ok(RowLockOutcome::Skipped),
+                RowLockWaitPolicy::NoWait => return Err(Error::row_lock_nowait(table, row_id)),
+                RowLockWaitPolicy::Wait => {}
+            }
+        }
+        self.lock_contended_with_mode(owner, key, table, row_id, mode, bounds)
+    }
+
+    #[inline]
+    fn try_acquire_in_shard(
+        state: &mut ShardState,
+        owner: u64,
+        key: RowKey,
+        mode: RowLockMode,
+    ) -> Option<RowLockOutcome> {
+        match state.rows.get_mut(&key) {
+            None => {
+                let entry = match mode {
+                    RowLockMode::Update => LockHolders::Exclusive(owner),
+                    RowLockMode::Share => LockHolders::Shared(vec![owner]),
+                };
+                state.rows.insert(key, entry);
+                Some(RowLockOutcome::Acquired)
+            }
+            Some(LockHolders::Exclusive(holder)) => {
+                if *holder == owner {
+                    Some(RowLockOutcome::AlreadyHeld)
+                } else {
+                    None
+                }
+            }
+            Some(holders @ LockHolders::Shared(_)) => match mode {
+                RowLockMode::Share => {
+                    if let LockHolders::Shared(list) = holders {
+                        if list.contains(&owner) {
+                            Some(RowLockOutcome::AlreadyHeld)
+                        } else {
+                            list.push(owner);
+                            Some(RowLockOutcome::Acquired)
+                        }
+                    } else {
+                        None
+                    }
+                }
+                RowLockMode::Update => {
+                    let sole_owner = matches!(holders, LockHolders::Shared(list) if list.as_slice() == [owner]);
+                    if sole_owner {
+                        *holders = LockHolders::Exclusive(owner);
+                        Some(RowLockOutcome::AlreadyHeld)
+                    } else {
+                        None
+                    }
+                }
+            },
+        }
+    }
+
+    fn blockers_of(state: &ShardState, key: RowKey, owner: u64) -> Vec<u64> {
+        match state.rows.get(&key) {
+            None => Vec::new(),
+            Some(LockHolders::Exclusive(h)) => {
+                if *h == owner {
+                    Vec::new()
+                } else {
+                    vec![*h]
+                }
+            }
+            Some(LockHolders::Shared(list)) => list.iter().copied().filter(|&h| h != owner).collect(),
+        }
+    }
+
+    /// Another owner holds an incompatible lock on the row.
     #[cold]
-    fn lock_contended(&self, owner: u64, key: RowKey, table: &str, row_id: u64, bounds: RowLockBounds) -> Result<bool> {
+    fn lock_contended_with_mode(
+        &self,
+        owner: u64,
+        key: RowKey,
+        table: &str,
+        row_id: u64,
+        mode: RowLockMode,
+        bounds: RowLockBounds,
+    ) -> Result<RowLockOutcome> {
         self.contended.fetch_add(1, Ordering::Relaxed);
         let shard = self.shard(key);
         let started = Instant::now();
@@ -361,17 +497,14 @@ impl RowLocks {
         crate::runtime_offload::off_worker(|| {
             let mut state = shard.state.lock();
             let outcome = loop {
-                let holder = match state.rows.get(&key) {
-                    None => {
-                        state.rows.insert(key, owner);
-                        break Ok(true);
-                    }
-                    Some(holder) if *holder == owner => break Ok(false),
-                    Some(holder) => *holder,
+                if let Some(acquired) = Self::try_acquire_in_shard(&mut state, owner, key, mode) {
+                    break Ok(acquired);
+                }
+                let blockers = Self::blockers_of(&state, key, owner);
+                let Some(&first_blocker) = blockers.first() else {
+                    continue;
                 };
-                // A wait that can never end: the holder is a transaction only this
-                // thread can end, and this thread is busy waiting for it.
-                if self.held_by_this_thread(holder) {
+                if blockers.iter().any(|&h| self.held_by_this_thread(h)) {
                     break Err(Error::row_held_by_this_threads_transaction(table, row_id));
                 }
                 if crate::session_take_cancel_request() {
@@ -385,13 +518,15 @@ impl RowLocks {
                          {table}"
                     )));
                 }
-                if self.closes_cycle(owner, holder) {
+                if blockers.iter().any(|&h| self.closes_cycle(owner, h)) {
                     self.deadlocks.fetch_add(1, Ordering::Relaxed);
                     break Err(Error::deadlock(format!(
                         "detected deadlock: waiting for row {row_id} of table {table}, held by a transaction that \
                          waits, directly or through others, for a row this one holds; retry the transaction"
                     )));
                 }
+                // Record representative edge to `first_blocker` for subsequent deadlock checks.
+                let _ = self.closes_cycle(owner, first_blocker);
                 let waited = started.elapsed();
                 if waited >= bounds.lock_timeout {
                     break Err(Error::row_lock_timeout(table, row_id, waited));
@@ -433,11 +568,30 @@ impl RowLocks {
     pub fn unlock(&self, owner: u64, key: RowKey) {
         let shard = self.shard(key);
         let mut state = shard.state.lock();
-        if state.rows.get(&key).is_some_and(|holder| *holder == owner) {
-            state.rows.remove(&key);
-            if state.waiting > 0 {
-                shard.released.notify_all();
+        let mut released_any = false;
+        let mut remove_entry = false;
+        if let Some(holders) = state.rows.get_mut(&key) {
+            match holders {
+                LockHolders::Exclusive(holder) => {
+                    if *holder == owner {
+                        released_any = true;
+                        remove_entry = true;
+                    }
+                }
+                LockHolders::Shared(list) => {
+                    if let Some(pos) = list.iter().position(|&h| h == owner) {
+                        list.swap_remove(pos);
+                        released_any = true;
+                        remove_entry = list.is_empty();
+                    }
+                }
             }
+        }
+        if remove_entry {
+            state.rows.remove(&key);
+        }
+        if released_any && state.waiting > 0 {
+            shard.released.notify_all();
         }
     }
 
@@ -451,7 +605,11 @@ impl RowLocks {
     /// Who holds row `row_id` of `table`, for the tests' handshakes.
     pub fn holder(&self, table: &str, row_id: u64) -> Option<u64> {
         let key = RowKey::new(table, row_id);
-        self.shard(key).state.lock().rows.get(&key).copied()
+        match self.shard(key).state.lock().rows.get(&key) {
+            None => None,
+            Some(LockHolders::Exclusive(h)) => Some(*h),
+            Some(LockHolders::Shared(list)) => list.first().copied(),
+        }
     }
 
     /// How many owners wait on any row right now, for the tests' handshakes.

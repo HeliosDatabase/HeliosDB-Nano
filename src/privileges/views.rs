@@ -119,7 +119,7 @@ pub fn for_each_node(plan: &LogicalPlan, visit: &mut dyn FnMut(&LogicalPlan)) {
             children.push(input);
             exprs.extend(keys.iter());
         }
-        LogicalPlan::Limit { input, .. } => children.push(input),
+        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => children.push(input),
         LogicalPlan::Union { left, right, .. }
         | LogicalPlan::Intersect { left, right, .. }
         | LogicalPlan::Except { left, right, .. } => {

@@ -446,6 +446,10 @@ pub struct Transaction {
     stmt_shadow: parking_lot::Mutex<std::collections::HashMap<Key, Option<Option<Vec<u8>>>>>,
     /// Per-table high-water row-id masks for `DROP TABLE t; CREATE TABLE t` in one transaction.
     ddl_row_masks: parking_lot::Mutex<std::collections::HashMap<String, u64>>,
+    /// Lazily allocated transactional DDL journal (`OnceLock` pays one load when unused).
+    ddl_journal: OnceLock<Arc<super::ddl_journal::DdlJournal>>,
+    /// Weak handle to the owning `StorageEngine` for DDL journal commit/abort/savepoint hooks.
+    engine_weak: Option<std::sync::Weak<super::engine::StorageEngine>>,
 }
 
 thread_local! {
@@ -554,6 +558,11 @@ impl Drop for Transaction {
         if self.conflict_validation {
             if let Some(registry) = &self.conflict_registry {
                 registry.deregister_txn(self.transaction_id);
+            }
+        }
+        if let Some(journal) = self.ddl_journal.get() {
+            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                journal.abort(&engine);
             }
         }
         // R4.3: release the version-GC pin on every exit path.
@@ -1104,6 +1113,8 @@ enum StagedKey {
 pub struct TransactionSavepointSnapshot {
     write_set: Vec<(Key, Option<Vec<u8>>)>,
     insert_log_len: usize,
+    insert_log_copy: Option<Vec<(Key, Vec<u8>)>>,
+    ddl_journal_len: usize,
     /// sprinter 6bc4a4040eb7 (B2): how many branch key claims the
     /// transaction held at the savepoint.
     branch_claims_len: usize,
@@ -1237,6 +1248,8 @@ impl Transaction {
             stmt_insert_log_mark: AtomicUsize::new(0),
             stmt_shadow: parking_lot::Mutex::new(std::collections::HashMap::new()),
             ddl_row_masks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            ddl_journal: OnceLock::new(),
+            engine_weak: None,
         })
     }
 
@@ -1547,6 +1560,59 @@ impl Transaction {
             self.held_rows.lock().push(super::row_locks::RowKey::new(table, row_id));
         }
         Ok(())
+    }
+
+    /// Acquire a `SELECT ... FOR UPDATE / FOR SHARE` row lock for this transaction under
+    /// `wait_policy`. Returns `Ok(true)` if the row is now locked by this transaction, or
+    /// `Ok(false)` if `SkipLocked` skipped an incompatibly-held row.
+    pub fn lock_row_for_select(
+        &self,
+        branch_level: Option<u64>,
+        table: &str,
+        row_id: u64,
+        mode: super::row_locks::RowLockMode,
+        wait_policy: super::row_locks::RowLockWaitPolicy,
+    ) -> Result<bool> {
+        let Some(set) = &self.row_locks else {
+            return Ok(true);
+        };
+        let key = match branch_level {
+            Some(level) => super::row_locks::RowKey::on_level(level, table, row_id),
+            None => super::row_locks::RowKey::new(table, row_id),
+        };
+        match set.locks.lock_key_with_mode(
+            self.transaction_id,
+            key,
+            table,
+            row_id,
+            mode,
+            wait_policy,
+            set.table_locks.row_lock_bounds(),
+        )? {
+            super::row_locks::RowLockOutcome::Acquired => {
+                self.held_rows.lock().push(key);
+                Ok(true)
+            }
+            super::row_locks::RowLockOutcome::AlreadyHeld => Ok(true),
+            super::row_locks::RowLockOutcome::Skipped => Ok(false),
+        }
+    }
+
+    /// Release a single row lock acquired by [`Self::lock_row_for_select`] when `EvalPlanQual`
+    /// finds the row deleted or disqualified after waiting.
+    pub fn unlock_row_for_select(&self, branch_level: Option<u64>, table: &str, row_id: u64) {
+        let Some(set) = &self.row_locks else {
+            return;
+        };
+        let key = match branch_level {
+            Some(level) => super::row_locks::RowKey::on_level(level, table, row_id),
+            None => super::row_locks::RowKey::new(table, row_id),
+        };
+        let mut held = self.held_rows.lock();
+        if let Some(pos) = held.iter().rposition(|&k| k == key) {
+            held.remove(pos);
+            set.locks.unlock(self.transaction_id, key);
+        }
     }
 
     /// Spec R5.4 (review F3): `true` the first time this transaction takes an index key
@@ -2106,6 +2172,8 @@ impl Transaction {
             stmt_insert_log_mark: AtomicUsize::new(0),
             stmt_shadow: parking_lot::Mutex::new(std::collections::HashMap::new()),
             ddl_row_masks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            ddl_journal: OnceLock::new(),
+            engine_weak: None,
         })
     }
 
@@ -2741,6 +2809,13 @@ impl Transaction {
             // refusal precedes every write, but must retire that announcement.
             return Err(self.abort_partial_commit(commit_ts, error));
         }
+        if let Some(journal) = self.ddl_journal.get().filter(|j| !j.is_empty()) {
+            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                if let Err(error) = journal.validate(&engine) {
+                    return Err(self.abort_partial_commit(commit_ts, error));
+                }
+            }
+        }
         let commit_start = std::time::Instant::now();
         let insert_count = self.insert_log.read().len();
         let row_counter_count = self.row_counter_stages.read().len();
@@ -2891,6 +2966,15 @@ impl Transaction {
 
         // Apply write set atomically using RocksDB batch
         let mut batch = rocksdb::WriteBatch::default();
+        let mut ddl_wal_ops = Vec::new();
+        if let Some(journal) = self.ddl_journal.get().filter(|j| !j.is_empty()) {
+            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                match journal.prepare_commit(&engine, commit_ts, &mut batch) {
+                    Ok(ops) => ddl_wal_ops = ops,
+                    Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
+                }
+            }
+        }
         let write_set_has_entries = !self.write_set.is_empty();
         // New versions may elide their image, but every overwrite/delete must
         // preserve an unversioned row's pre-image as well as COPY/elided history.
@@ -3163,6 +3247,19 @@ impl Transaction {
                 None => {
                     if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
                         wal_plan = Some((Arc::clone(wal), on_commit, self.logical_wal_sync));
+                    }
+                }
+            }
+        }
+        if !ddl_wal_ops.is_empty() {
+            match &mut wal_plan {
+                Some((_, ops, _)) => {
+                    ddl_wal_ops.append(ops);
+                    *ops = ddl_wal_ops;
+                }
+                None => {
+                    if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
+                        wal_plan = Some((Arc::clone(wal), ddl_wal_ops, self.logical_wal_sync));
                     }
                 }
             }
@@ -3477,6 +3574,14 @@ impl Transaction {
                 AfterWriteHook::Committed(hook) if result.is_ok() => hook(),
                 AfterWriteHook::Attempted(hook) => hook(),
                 AfterWriteHook::Committed(_) => {}
+            }
+        }
+        if let Some(journal) = self.ddl_journal.get() {
+            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                journal.settle_commit(&engine, result.is_ok());
+                if result.is_ok() {
+                    let _ = engine.catalog().finish_pending_history_purges();
+                }
             }
         }
 
@@ -4061,6 +4166,13 @@ impl Transaction {
             return Err(Error::transaction("Transaction is not active"));
         }
 
+        // Settle any uncommitted DDL journal entries BEFORE releasing table locks.
+        if let Some(journal) = self.ddl_journal.get() {
+            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                journal.abort(&engine);
+            }
+        }
+
         // Release all acquired locks (RAII will handle this automatically when guards are dropped)
         // Explicitly clear the lock vector to trigger drops
         self.acquired_locks.write().clear();
@@ -4373,6 +4485,8 @@ impl Transaction {
                 .map(|entry| (entry.key().clone(), entry.value().clone()))
                 .collect(),
             insert_log_len: self.insert_log.read().len(),
+            insert_log_copy: None,
+            ddl_journal_len: self.ddl_journal.get().map_or(0, |j| j.statement_count()),
             branch_claims_len: self.branch_claims.lock().len(),
             commit_wal_ops_len: self.commit_wal_ops.read().len(),
             after_commit_len: self.after_commit.lock().len(),
@@ -4382,6 +4496,26 @@ impl Transaction {
             fk_check_timing: self.fk_check_timing.load(Ordering::Acquire),
             named_fk_check_timing: self.named_fk_check_timing.lock().clone(),
             row_locks_len: self.held_rows.lock().len(),
+        }
+    }
+
+    /// Copy `insert_log` into any live savepoints that have no copy yet before a schema
+    /// statement rewrites, re-keys, or discards staged rows (`designs/ddl-txn.md` §4.4).
+    pub fn copy_insert_log_for_savepoints(&self) {
+        let mut stack = self.savepoints.write();
+        if stack.is_empty() {
+            return;
+        }
+        let need_copy = stack.iter().any(|sp| sp.snapshot.insert_log_copy.is_none());
+        if !need_copy {
+            return;
+        }
+        let log_snapshot = self.insert_log.read().clone();
+        for sp in stack.iter_mut() {
+            if sp.snapshot.insert_log_copy.is_none() {
+                let len = sp.snapshot.insert_log_len.min(log_snapshot.len());
+                sp.snapshot.insert_log_copy = log_snapshot.get(..len).map(<[(Key, Vec<u8>)]>::to_vec);
+            }
         }
     }
 
@@ -4447,7 +4581,17 @@ impl Transaction {
             self.write_set.insert(key.clone(), value.clone());
         }
 
-        self.insert_log.write().truncate(snapshot.insert_log_len);
+        if let Some(saved_log) = &snapshot.insert_log_copy {
+            *self.insert_log.write() = saved_log.clone();
+        } else {
+            self.insert_log.write().truncate(snapshot.insert_log_len);
+        }
+        if let Some(journal) = self.ddl_journal.get() {
+            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                journal.rollback_to_savepoint(&engine, snapshot.ddl_journal_len);
+            }
+            *self.ddl_row_masks.lock() = journal.row_masks_snapshot();
+        }
 
         // sprinter 6bc4a4040eb7 (B2): the branch rows staged after the
         // savepoint are gone from the write set, so their index is rebuilt from
@@ -4555,6 +4699,7 @@ impl Transaction {
     /// dropped table's rows in the new one. Called by the DROP funnel with the
     /// dropped name; also clears the table's staged row counter.
     pub fn discard_staged_for_table(&self, table_name: &str) {
+        self.copy_insert_log_for_savepoints();
         let prefix = format!("data:{}:", table_name).into_bytes();
         self.write_set.retain(|key, _| !key.starts_with(&prefix));
         self.insert_log.write().retain(|(key, _)| !key.starts_with(&prefix));
@@ -4723,6 +4868,20 @@ impl Transaction {
         self.branch_binding.lock().is_some()
     }
 
+    pub(crate) fn set_engine_weak(&mut self, weak: Option<std::sync::Weak<super::engine::StorageEngine>>) {
+        self.engine_weak = weak;
+    }
+
+    pub fn ddl_journal(&self) -> &Arc<super::ddl_journal::DdlJournal> {
+        self.ddl_journal
+            .get_or_init(|| Arc::new(super::ddl_journal::DdlJournal::new(self.transaction_id)))
+    }
+
+    #[inline]
+    pub fn existing_ddl_journal(&self) -> Option<&Arc<super::ddl_journal::DdlJournal>> {
+        self.ddl_journal.get()
+    }
+
     pub fn mask_table_rows_through(&self, table: &str, max_row_id: u64) {
         self.ddl_row_masks
             .lock()
@@ -4732,21 +4891,33 @@ impl Transaction {
     }
 
     #[inline]
+    fn effective_ddl_row_mask(&self, table: &str) -> Option<u64> {
+        let local = self.ddl_row_masks.lock().get(table).copied();
+        let from_journal = self.ddl_journal.get().and_then(|j| j.hidden_row_ceiling(table));
+        match (local, from_journal) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
     pub fn is_row_masked_by_ddl(&self, table: &str, row_id: u64) -> bool {
-        let masks = self.ddl_row_masks.lock();
-        masks.get(table).is_some_and(|&floor| row_id <= floor)
+        self.effective_ddl_row_mask(table).is_some_and(|floor| row_id <= floor)
     }
 
     #[inline]
     fn is_key_masked_by_ddl(&self, key: &[u8]) -> bool {
-        let masks = self.ddl_row_masks.lock();
-        if masks.is_empty() {
+        let has_local = !self.ddl_row_masks.lock().is_empty();
+        let has_journal = self.ddl_journal.get().is_some_and(|j| !j.is_empty());
+        if !has_local && !has_journal {
             return false;
         }
         let Some((lvl, tbl, row_id)) = parse_txn_row_key(key) else {
             return false;
         };
-        lvl == super::table_locks::MAIN_LEVEL && masks.get(tbl).is_some_and(|&floor| row_id <= floor)
+        lvl == super::table_locks::MAIN_LEVEL && self.effective_ddl_row_mask(tbl).is_some_and(|floor| row_id <= floor)
     }
 
     /// Arm a command-id `StatementView` so nested query reads in the current statement
@@ -4815,6 +4986,19 @@ impl Transaction {
                 .write_log()
                 .publish_rows(stamp, lvl, &tbl, &ids, ser_reg.stats());
         }
+        if let Some(journal) = self.ddl_journal.get().filter(|j| !j.is_empty()) {
+            let owner = self
+                .table_locks
+                .as_ref()
+                .or_else(|| self.raw_table_locks.get())
+                .and_then(|tl| tl.locks().current_owner_id())
+                .unwrap_or(self.transaction_id);
+            for tbl in journal.touched_tables_snapshot() {
+                ser_reg
+                    .write_log()
+                    .publish_schema(stamp, super::table_locks::MAIN_LEVEL, &tbl, owner, ser_reg.stats());
+            }
+        }
     }
 
     fn merge_with_write_set_inner(
@@ -4829,7 +5013,7 @@ impl Transaction {
             }
         };
         let prefix = format!("data:{}:", table_name);
-        let mask_floor = self.ddl_row_masks.lock().get(table_name).copied();
+        let mask_floor = self.effective_ddl_row_mask(table_name);
         if let Some(floor) = mask_floor {
             tuples.retain(|t| t.row_id.is_none_or(|rid| rid > floor));
         }

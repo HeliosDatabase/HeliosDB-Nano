@@ -6504,18 +6504,28 @@ fn statement_can_write_data(stmt: &str) -> bool {
         // the block. Any EXPLAIN ANALYZE opens it; the read-only ones pay a
         // transaction with nothing to do, which is the safe direction.
         "EXPLAIN" => pg_contains_keyword(&upper, "ANALYZE"),
-        // Plain DDL auto-commits in this engine, but `CREATE TABLE … AS SELECT`
-        // and `CREATE MATERIALIZED VIEW … AS SELECT` populate rows, and the
-        // CTAS executor joins an open session transaction — so they open one.
-        "CREATE" => pg_contains_keyword(&upper, "SELECT"),
+        // Transactional DDL opens the multi-statement implicit block just like
+        // PostgreSQL so a multi-statement `CREATE TABLE ...; INSERT ...; <err>`
+        // rolls back the schema change too. Statements refused in a transaction
+        // block (`CREATE DATABASE`, `ALTER SYSTEM`, `VACUUM`, etc.) return false
+        // when leading; if a block is already open, `ddl_txn` refuses them with
+        // SQLSTATE 25001.
+        "CREATE" | "ALTER" | "DROP" | "COMMENT" | "GRANT" | "REVOKE" => {
+            crate::ddl_txn::check_sql_allowed_in_transaction_block(trimmed).is_ok()
+        }
         // sprinter 6bc4a4040eb7 (B4 fix pass): binds the session, as `SET
         // heliosdb.branch` does. In a block it would be refused for being in one, and
         // the batch's next statement would never be answered for itself.
         "USE" if crate::sql::Parser::is_use_branch(trimmed) => false,
         // Read-only, session-local, or non-transactional by nature.
         "SHOW" | "SET" | "RESET" | "VALUES" | "TABLE" | "DISCARD" | "VACUUM" | "ANALYZE" | "REINDEX" | "CHECKPOINT"
-        | "PREPARE" | "DEALLOCATE" | "LISTEN" | "UNLISTEN" | "COMMENT" | "GRANT" | "REVOKE" | "ALTER" | "DROP"
-        | "SAVEPOINT" | "RELEASE" => false,
+        | "CLUSTER" | "REFRESH" | "MERGE"
+            if pg_contains_keyword(&upper, "BRANCH") =>
+        {
+            false
+        }
+        "SHOW" | "SET" | "RESET" | "VALUES" | "TABLE" | "DISCARD" | "VACUUM" | "ANALYZE" | "REINDEX" | "CHECKPOINT"
+        | "CLUSTER" | "REFRESH" | "PREPARE" | "DEALLOCATE" | "LISTEN" | "UNLISTEN" | "SAVEPOINT" | "RELEASE" => false,
         // INSERT / UPDATE / DELETE / MERGE / TRUNCATE / COPY / CALL / DO /
         // REFRESH / LOCK / EXECUTE — and anything this classifier has never
         // heard of.
@@ -6531,10 +6541,12 @@ mod statement_write_classifier_tests {
     use super::statement_can_write_data as can_write;
 
     #[test]
-    fn ctas_and_advisory_xact_locks_open_a_block_but_plain_ddl_does_not() {
+    fn ctas_and_advisory_xact_locks_and_transactional_ddl_open_a_block() {
         for sql in [
             "CREATE TABLE staging AS SELECT * FROM orders",
-            "create materialized view mv as select 1",
+            "CREATE TABLE t (id INT)",
+            "CREATE INDEX i ON t (id)",
+            "CREATE VIEW v AS TABLE t",
             "SELECT pg_advisory_xact_lock(72707369)",
             "SELECT pg_try_advisory_xact_lock(1)",
             "SELECT * INTO copy_t FROM t",
@@ -6542,9 +6554,9 @@ mod statement_write_classifier_tests {
             assert!(can_write(sql), "{sql:?} must open the implicit block");
         }
         for sql in [
-            "CREATE TABLE t (id INT)",
-            "CREATE INDEX i ON t (id)",
-            "CREATE VIEW v AS TABLE t",
+            "create materialized view mv as select 1",
+            "CREATE DATABASE db2",
+            "VACUUM",
             "SELECT pg_advisory_lock(1)",
         ] {
             assert!(!can_write(sql), "{sql:?} must not open the implicit block");
@@ -7213,7 +7225,7 @@ pub(crate) enum DeallocateTarget {
     Quoted(String),
 }
 
-pub(crate) fn sqlstate_for_error(error: &Error) -> &'static str {
+pub fn sqlstate_for_error(error: &Error) -> &'static str {
     use crate::network::protocol::sqlstate;
 
     // Derived publication can fail after rows applied. Its nested cap or

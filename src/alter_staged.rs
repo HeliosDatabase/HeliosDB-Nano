@@ -42,6 +42,7 @@ impl EmbeddedDatabase {
         for clause in clauses {
             match clause {
                 sql::LogicalPlan::AlterTableAddUnique { table_name, .. }
+                | sql::LogicalPlan::AlterTableAddPrimaryKey { table_name, .. }
                 | sql::LogicalPlan::AlterTableAddCheck { table_name, .. }
                 | sql::LogicalPlan::AlterTableAddForeignKey { table_name, .. } => table = Some(table_name.as_str()),
                 _ => return Ok(false),
@@ -50,7 +51,8 @@ impl EmbeddedDatabase {
         let Some(table) = table else {
             return Ok(false);
         };
-        if !txn.has_staged_changes(table) || txn.has_savepoints() || self.storage.is_branch_active() {
+        let journalled = crate::storage::ddl_journal::current().is_some();
+        if !txn.has_staged_changes(table) || (!journalled && txn.has_savepoints()) || self.storage.is_branch_active() {
             return Ok(false);
         }
         let Ok(schema) = self.storage.catalog().get_table_schema(table) else {
@@ -138,9 +140,9 @@ impl EmbeddedDatabase {
                 ))
             })?;
         let index_name = index_name.to_string();
-        st.publish_after.push(Box::new(move || {
-            self.push_art_undo_first(txn, crate::ArtUndoOp::StagedRowsInIndex { index_name, rows: keys });
-        }));
+        let _ = txn;
+        st.staged_art_undos
+            .push(crate::ArtUndoOp::StagedRowsInIndex { index_name, rows: keys });
         Ok(())
     }
 }

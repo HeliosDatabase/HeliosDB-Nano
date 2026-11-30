@@ -152,9 +152,11 @@ pub struct AlterStatement<'e> {
     /// Indexes this statement registered (hidden until the write).
     created_indexes: Vec<String>,
     /// Published before the schema: the live index entries a rename repoints.
-    publish_first: Vec<Box<dyn FnOnce() + 'e>>,
+    publish_first: Vec<Box<dyn FnOnce(&storage::StorageEngine) + Send + 'static>>,
     /// Published after the schema and the constraints: what reads them.
-    publish_after: Vec<Box<dyn FnOnce() + 'e>>,
+    publish_after: Vec<Box<dyn FnOnce(&storage::StorageEngine) + Send + 'static>>,
+    /// Per-transaction ART undo entries for staged rows backfilled into a new constraint index.
+    staged_art_undos: Vec<crate::ArtUndoOp>,
     /// The transaction this runs in has staged rows of the table.
     own_rows: bool,
     /// Live branches that copy main's rows of the table as they change (phase B4).
@@ -350,6 +352,7 @@ impl EmbeddedDatabase {
             created_indexes: Vec::new(),
             publish_first: Vec::new(),
             publish_after: Vec::new(),
+            staged_art_undos: Vec::new(),
             own_rows: txn.is_some_and(|txn| txn.has_staged_rows(table)),
             copies: self.storage.branches_copying_main_rows(table)?,
             statistics_targets: None,
@@ -416,6 +419,9 @@ impl EmbeddedDatabase {
     /// ids: what a constraint clause validates and indexes.
     fn alter_current_rows(&self, st: &AlterStatement<'_>) -> Result<Vec<Tuple>> {
         let mut rows = self.storage.scan_table_with_schema(&st.table, &st.base)?;
+        if let Some(mask) = storage::ddl_journal::current_non_empty().and_then(|j| j.hidden_row_ceiling(&st.table)) {
+            rows.retain(|r| r.row_id.is_none_or(|id| id > mask));
+        }
         for row in &mut rows {
             let per_row = row.row_id.and_then(|row_id| st.per_row.get(&row_id));
             apply_steps(&st.steps, row, per_row)?;
@@ -789,19 +795,29 @@ impl EmbeddedDatabase {
         // never bound to a name the published schema does not have.
         let art = std::sync::Arc::clone(self.storage.art_indexes());
         let (old, new) = (old.to_string(), new.to_string());
-        st.publish_first.push(Box::new(move || {
-            let repointed = art.rename_column_in_indexes(&table, &old, &new);
-            if !repointed.is_empty() {
-                tracing::debug!(
-                    "Repointed {} live index(es) of '{}' from column '{}' to '{}': {:?}",
-                    repointed.len(),
-                    table,
-                    old,
-                    new,
-                    repointed
-                );
-            }
-        }));
+        if st.ddl.is_journalled() {
+            let _ = art.rename_column_in_indexes(&table, &old, &new);
+            let undo_art = std::sync::Arc::clone(&art);
+            let undo_table = table.clone();
+            let (undo_old, undo_new) = (old.clone(), new.clone());
+            st.ddl.on_abort_engine(move |_| {
+                let _ = undo_art.rename_column_in_indexes(&undo_table, &undo_new, &undo_old);
+            });
+        } else {
+            st.publish_first.push(Box::new(move |_| {
+                let repointed = art.rename_column_in_indexes(&table, &old, &new);
+                if !repointed.is_empty() {
+                    tracing::debug!(
+                        "Repointed {} live index(es) of '{}' from column '{}' to '{}': {:?}",
+                        repointed.len(),
+                        table,
+                        old,
+                        new,
+                        repointed
+                    );
+                }
+            }));
+        }
         Ok(())
     }
 
@@ -940,13 +956,13 @@ impl EmbeddedDatabase {
             {
                 let dropped = std::sync::Arc::clone(art);
                 let unwritten = index_name.clone();
-                st.ddl.on_abort(move || {
+                st.ddl.on_abort_engine(move |_| {
                     let _ = dropped.drop_index(&unwritten);
                     dropped.reveal_index(&unwritten);
                 });
                 let shown = std::sync::Arc::clone(art);
                 let hidden = index_name.clone();
-                st.publish_after.push(Box::new(move || shown.reveal_index(&hidden)));
+                st.publish_after.push(Box::new(move |_| shown.reveal_index(&hidden)));
             }
             st.created_indexes.push(index_name.clone());
             let rows = self.alter_current_rows(st)?;
@@ -1037,7 +1053,7 @@ impl EmbeddedDatabase {
         })?;
         let dropped = std::sync::Arc::clone(art);
         let unwritten = index_name.clone();
-        st.ddl.on_abort(move || {
+        st.ddl.on_abort_engine(move |_| {
             let _ = dropped.drop_index(&unwritten);
         });
         st.created_indexes.push(index_name);
@@ -1087,15 +1103,20 @@ impl EmbeddedDatabase {
                 )));
             }
         }
-        if st.own_rows {
+        if st.own_rows && !st.ddl.is_journalled() {
             return Err(Error::ddl_over_staged_rows("ALTER TABLE … ADD PRIMARY KEY", &st.table));
         }
         let rows = self.alter_current_rows(st)?;
+        let staged_rows = if st.own_rows {
+            self.alter_own_inserted_rows(st)?
+        } else {
+            Vec::new()
+        };
         let positions: Vec<usize> = resolved
             .iter()
             .filter_map(|n| st.schema.columns.iter().position(|c| &c.name == n))
             .collect();
-        for row in &rows {
+        for row in rows.iter().chain(staged_rows.iter()) {
             for (position, name) in positions.iter().zip(&resolved) {
                 if matches!(row.values.get(*position), None | Some(Value::Null)) {
                     return Err(Error::ConstraintViolation(format!(
@@ -1119,7 +1140,7 @@ impl EmbeddedDatabase {
         {
             let dropped = std::sync::Arc::clone(art);
             let unwritten = index_name.clone();
-            st.ddl.on_abort(move || {
+            st.ddl.on_abort_engine(move |_| {
                 let _ = dropped.drop_index(&unwritten);
             });
         }
@@ -1142,6 +1163,9 @@ impl EmbeddedDatabase {
                 st.table,
                 e
             )));
+        }
+        if st.own_rows {
+            self.alter_index_own_inserted_rows(st, &index_name, constraint_name.as_deref().unwrap_or("pkey"))?;
         }
         tracing::info!(
             "Adding PRIMARY KEY{} on existing columns {}({}) over {} row(s)",
@@ -1334,9 +1358,9 @@ impl EmbeddedDatabase {
         self.alter_validate_foreign_key_rows(st, &fk)?;
         st.constraints_mut(&catalog)?.add_foreign_key(fk.clone());
         st.constraints_changed = true;
-        let storage = &self.storage;
-        st.publish_after
-            .push(Box::new(move || Catalog::new(storage).register_foreign_key_index(&fk)));
+        st.publish_after.push(Box::new(move |storage| {
+            Catalog::new(storage).register_foreign_key_index(&fk)
+        }));
         Ok(())
     }
 
@@ -1557,12 +1581,14 @@ impl EmbeddedDatabase {
             created_indexes,
             publish_first,
             publish_after,
+            staged_art_undos,
             own_rows,
             statistics_targets,
             statistics_changed,
             type_changed,
             ..
         } = st;
+        let is_journalled = ddl.is_journalled();
         let change = AlteredTable {
             table: table.clone(),
             base,
@@ -1631,7 +1657,7 @@ impl EmbeddedDatabase {
         };
         let needs_row_witness = crate::sql::temp_tables::is_temp_key(&table) && change.schema == change.base;
         let mut rewritten_witness = None;
-        let staged = if rewrites {
+        let (staged, rewritten) = if rewrites {
             let mut rewrite = |row_id: u64, stored: &mut Tuple, logical: &mut Tuple| {
                 // The volatile values in per_row were evaluated exactly once.
                 // Apply the same structural edits to the stored row and history.
@@ -1647,18 +1673,27 @@ impl EmbeddedDatabase {
                 }
                 Ok(())
             };
-            Some(self.storage.stage_rewritten_rows(
-                &table,
-                &base_shape,
-                change.at,
-                &mut rewrite,
-                &limit,
-                ddl.batch_mut(),
-            )?)
+            if let (true, Some(txn_ref)) = (is_journalled, txn) {
+                let (rows_cnt, bytes_cnt) =
+                    self.storage
+                        .stage_rewritten_rows_in_txn(&table, &base_shape, txn_ref, &mut rewrite, &limit)?;
+                ddl.add_rewrite_bytes(bytes_cnt);
+                (None, rows_cnt)
+            } else {
+                let s = self.storage.stage_rewritten_rows(
+                    &table,
+                    &base_shape,
+                    change.at,
+                    &mut rewrite,
+                    &limit,
+                    ddl.batch_mut(),
+                )?;
+                let rows_cnt = s.rows;
+                (Some(s), rows_cnt)
+            }
         } else {
-            None
+            (None, 0)
         };
-        let rewritten = staged.as_ref().map_or(0, |staged| staged.rows);
         let frozen_copy_bytes = staged.as_ref().map_or(0, |staged| staged.frozen_copy_bytes);
 
         let catalog = self.storage.catalog();
@@ -1681,18 +1716,16 @@ impl EmbeddedDatabase {
         // fill that read the old bytes cannot pass); the live index entries a rename
         // repoints.
         if rewrites {
-            let storage = &self.storage;
             let swept = table.clone();
-            ddl.on_commit(move || storage.row_cache().invalidate_table(&swept));
+            ddl.on_commit_engine(move |storage| storage.row_cache().invalidate_table(&swept));
         }
         for publish in publish_first {
-            ddl.on_commit(publish);
+            ddl.on_commit_engine(publish);
         }
         if !net_renames.is_empty() {
-            let storage = &self.storage;
             let table = table.clone();
             let renamed = net_renames.clone();
-            ddl.on_commit(move || storage.vector_indexes().relabel_table_columns(&table, &renamed));
+            ddl.on_commit_engine(move |storage| storage.vector_indexes().relabel_table_columns(&table, &renamed));
         }
         catalog.stage_altered_table(&change, &mut ddl)?;
         if constraints_changed {
@@ -1725,10 +1758,9 @@ impl EmbeddedDatabase {
         // row cache once more, the indexes the statement retired and the ones it
         // registered hidden.
         {
-            let storage = &self.storage;
             let published = table.clone();
             let snapshot = staged.and_then(|staged| staged.snapshot);
-            ddl.on_commit(move || {
+            ddl.on_commit_engine(move |storage| {
                 if let Some(snapshot) = snapshot {
                     storage
                         .snapshot_manager()
@@ -1744,12 +1776,12 @@ impl EmbeddedDatabase {
             // statement which renames and then drops a column must leave no
             // definition for it, regardless of the order of those staged puts.
             for name in indexes_to_drop {
+                ddl.retire_index(&name);
                 if let Some(definition) = catalog.get_index_definition(&name)? {
                     Catalog::stage_persistent_index_retirement(&name, &definition, &mut ddl)?;
                     Catalog::stage_index_definition_drop(&name, &mut ddl);
                     ddl.log(storage::WalOperation::DropIndex { name: name.clone() });
-                    let storage = &self.storage;
-                    ddl.on_commit(move || {
+                    ddl.on_commit_engine(move |storage| {
                         if let Err(e) = storage::teardown_index_structures(storage, &name, definition.index_type.as_deref()) {
                             tracing::warn!(
                                 "ALTER TABLE: definition of index '{}' removed, but its derived structure could not be torn down: {}",
@@ -1761,7 +1793,7 @@ impl EmbeddedDatabase {
                 } else {
                     let art = std::sync::Arc::clone(self.storage.art_indexes());
                     let owner = table.clone();
-                    ddl.on_commit(move || {
+                    ddl.on_commit_engine(move |_| {
                         if let Err(e) = art.drop_index(&name) {
                             tracing::warn!(
                                 "ALTER TABLE {}: could not drop the constraint index '{}': {} — the retired rule may \
@@ -1776,7 +1808,7 @@ impl EmbeddedDatabase {
             }
         }
         for publish in publish_after {
-            ddl.on_commit(publish);
+            ddl.on_commit_engine(publish);
         }
         let measured = (ddl.size_in_bytes() as u64).saturating_add(frozen_copy_bytes);
         if rewrites && measured > max_bytes {
@@ -1792,22 +1824,25 @@ impl EmbeddedDatabase {
         )?;
         let applied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let published = std::sync::Arc::clone(&applied);
-        ddl.on_commit(move || published.store(true, std::sync::atomic::Ordering::Release));
+        ddl.on_commit_engine(move |_| published.store(true, std::sync::atomic::Ordering::Release));
         ddl.exit_after_write("alter_table", &table);
         let _publication = storage::layout_epochs::PublicationScope::enter();
         let _census = self.storage.write_census().hold_for_replay(vec![table.clone()], false);
         let written = ddl.commit();
 
-        // Spec R5.2 (F5): the transaction's own staged rows get what the statement did
-        // to the table, so what they commit (and log) is as wide as the table they
-        // commit into. In memory; the statement is durable already.
-        if let Some(txn) =
-            txn.filter(|_| applied.load(std::sync::atomic::Ordering::Acquire) && own_rows && !steps.is_empty())
-        {
-            txn.restage_table_rows(&table, |key, tuple| {
-                base_shape.apply(tuple);
-                apply_steps(&steps, tuple, own_per_row.get(key))
-            })?;
+        let statement_succeeded =
+            applied.load(std::sync::atomic::Ordering::Acquire) || (is_journalled && written.is_ok());
+        if let Some(txn) = txn.filter(|_| statement_succeeded) {
+            for undo_op in staged_art_undos {
+                self.push_art_undo_first(txn, undo_op);
+            }
+            if own_rows && !steps.is_empty() {
+                txn.copy_insert_log_for_savepoints();
+                txn.restage_table_rows(&table, |key, tuple| {
+                    base_shape.apply(tuple);
+                    apply_steps(&steps, tuple, own_per_row.get(key))
+                })?;
+            }
         }
 
         let written = written?;
@@ -1900,9 +1935,8 @@ impl EmbeddedDatabase {
             cut: (old_mode != ColumnStorageMode::Default).then_some(storage::table_layout::HistoryCut::StorageMoved),
         };
         {
-            let storage = &self.storage;
             let swept = table_name.to_string();
-            ddl.on_commit(move || storage.row_cache().invalidate_table(&swept));
+            ddl.on_commit_engine(move |storage| storage.row_cache().invalidate_table(&swept));
         }
         catalog.stage_altered_table(&change, &mut ddl)?;
         // The entry the replay of the log and a logical consumer read the move from.
@@ -1919,10 +1953,9 @@ impl EmbeddedDatabase {
         }
         catalog.stage_alter_application_witness(&change, None, None, None, Vec::new(), &mut ddl)?;
         {
-            let storage = &self.storage;
             let published = table_name.to_string();
             let snapshot = staged.snapshot;
-            ddl.on_commit(move || {
+            ddl.on_commit_engine(move |storage| {
                 if let Some(snapshot) = snapshot {
                     storage
                         .snapshot_manager()

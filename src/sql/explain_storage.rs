@@ -391,6 +391,7 @@ impl StorageFeatureCollector {
             | LogicalPlan::Project { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. }
             | LogicalPlan::Aggregate { input, .. } => {
                 Self::extract_tables_recursive(input, tables);
             }

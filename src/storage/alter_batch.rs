@@ -211,4 +211,81 @@ impl StorageEngine {
             frozen_copy_bytes: copy_bytes,
         })
     }
+
+    /// Stage rewritten row images of `table` into `txn` (`Transaction::put`) when an
+    /// `ALTER TABLE` rewrite runs inside an explicit transaction (`DdlJournal` mode).
+    ///
+    /// Rows already staged or deleted in `txn` are skipped here (handled by
+    /// `txn.restage_table_rows`). Returns `(rows_rewritten, bytes_staged)`.
+    pub fn stage_rewritten_rows_in_txn(
+        &self,
+        table: &str,
+        shape: &RowShape,
+        txn: &super::Transaction,
+        rewrite: &mut RowRewrite<'_>,
+        limit: &RewriteLimit<'_>,
+    ) -> Result<(u64, usize)> {
+        txn.copy_insert_log_for_savepoints();
+        let old_schema = self.catalog().get_table_schema(table)?;
+        let hidden_ceiling = super::ddl_journal::current_non_empty().and_then(|j| j.hidden_row_ceiling(table));
+        let prefix = format!("data:{table}:");
+        let copying = self.branches_copying_main_rows(table)?;
+        let mut copy_bytes = 0u64;
+        let mut staged_bytes = 0usize;
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_total_order_seek(true);
+        let rows = self
+            .db
+            .iterator_opt(IteratorMode::From(prefix.as_bytes(), Direction::Forward), read_opts);
+        let mut rewritten = 0u64;
+        for item in rows {
+            let (key, raw) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+            if !key.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix.len()) else {
+                continue;
+            };
+            if hidden_ceiling.is_some_and(|ceil| row_id <= ceil) {
+                continue;
+            }
+            if txn.staged(&key).is_some() {
+                continue;
+            }
+            let stored = self.decode_stored_ref(&key, &raw)?;
+            let mut tuple: Tuple = bincode::deserialize(&stored)
+                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+            shape.apply(&mut tuple);
+            let mut logical = tuple.clone();
+            self.resolve_column_storage_refs(table, &old_schema, row_id, &mut logical)?;
+            if logical
+                .values
+                .iter()
+                .any(|value| matches!(value, Value::DictRef { .. } | Value::CasRef { .. } | Value::ColumnarRef))
+            {
+                return Err(Error::storage(format!(
+                    "cannot resolve side storage before rewriting table '{table}' row {row_id}"
+                )));
+            }
+            let frozen_bytes = if copying > 0 {
+                let image = bincode::serialize(&logical)
+                    .map_err(|e| Error::storage(format!("Failed to serialize logical pre-image: {e}")))?;
+                frozen_row_copy_bytes(table, row_id, image.len())
+            } else {
+                0
+            };
+            rewrite(row_id, &mut tuple, &mut logical)?;
+            let image =
+                bincode::serialize(&tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+            staged_bytes = staged_bytes.saturating_add(key.len()).saturating_add(image.len());
+            copy_bytes = copy_bytes.saturating_add(frozen_bytes.saturating_mul(copying));
+            let total = (staged_bytes as u64).saturating_add(copy_bytes);
+            if total > limit.max_bytes {
+                return Err((limit.refuse)(total));
+            }
+            txn.put(key.to_vec(), image)?;
+            rewritten += 1;
+        }
+        Ok((rewritten, staged_bytes))
+    }
 }

@@ -2776,6 +2776,7 @@ pub struct StorageEngine {
     /// no replication port serves it. What key rotation reads, besides the
     /// open mode.
     replication_census: RwLock<Option<ReplicationCensus>>,
+    self_weak: std::sync::OnceLock<std::sync::Weak<StorageEngine>>,
     /// RocksDB `LOG` redirect for a READ-ONLY handle (including physical
     /// snapshots): an owned directory OUTSIDE the database, kept alive through
     /// the drop of the engine-owned `StorageEngine`/`DB` handle so the log
@@ -2846,6 +2847,7 @@ impl DdlWrite {
 /// and replication wait (spec R1 §4's crash tests). Does nothing in every
 /// other build.
 pub fn exit_after_ddl_write(point: &str, table: &str) {
+    super::crash_point::hit(point, table);
     #[cfg(feature = "internal-tests")]
     {
         const EXIT_AFTER_DDL_WRITE_ENV: &str = "HELIOSDB_NANO_TEST_EXIT_AFTER_DDL_WRITE";
@@ -3466,7 +3468,7 @@ impl StorageEngine {
     /// and each column's missing value).
     #[track_caller]
     pub(crate) fn write_ddl_batch_ops(&self, operations: Vec<WalOperation>, batch: WriteBatch) -> Result<DdlWrite> {
-        self.write_ddl_batch_ops_inner(operations, batch, None)
+        self.write_ddl_batch_ops_inner(operations, batch, None, None)
     }
 
     #[track_caller]
@@ -3474,9 +3476,79 @@ impl StorageEngine {
         &self,
         operations: Vec<WalOperation>,
         batch: WriteBatch,
+        explicit_ts: Option<u64>,
         attempt: &super::write_outcome::WriteAttempt,
     ) -> Result<DdlWrite> {
-        self.write_ddl_batch_ops_inner(operations, batch, Some(attempt))
+        self.write_ddl_batch_ops_inner(operations, batch, explicit_ts, Some(attempt))
+    }
+
+    /// Whether MVCC row/catalog time-travel history is enabled on this engine.
+    #[inline]
+    pub fn is_time_travel_enabled(&self) -> bool {
+        self.config.storage.time_travel_enabled
+    }
+
+    /// Write a cleanup/maintenance `WriteBatch` through the engine's write gate.
+    pub(crate) fn write_batch_direct(&self, batch: WriteBatch) -> Result<()> {
+        self.db_write(batch, self.memory_write_options.as_ref())
+    }
+
+    fn stage_ddl_batch_catalog_history(
+        &self,
+        batch: &mut WriteBatch,
+        explicit_ts: Option<u64>,
+    ) -> Result<Option<super::SnapshotMetadata>> {
+        if !self.is_time_travel_enabled()
+            || self.is_replaying.load(Ordering::Acquire)
+            || self.is_physical_standby()
+            || self.physical_snapshot_mode()
+        {
+            return Ok(None);
+        }
+        struct TrackedCollector {
+            ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+            has_cath: bool,
+            has_snapshot: bool,
+        }
+        impl rocksdb::WriteBatchIterator for TrackedCollector {
+            fn put(&mut self, key: Box<[u8]>, value: Box<[u8]>) {
+                if key.starts_with(super::catalog_history::CATALOG_HISTORY_PREFIX.as_bytes()) {
+                    self.has_cath = true;
+                } else if key.starts_with(b"snapshot:") {
+                    self.has_snapshot = true;
+                } else if super::catalog_history::is_history_tracked_key(&key) {
+                    self.ops.push((key.into_vec(), Some(value.into_vec())));
+                }
+            }
+            fn delete(&mut self, key: Box<[u8]>) {
+                if super::catalog_history::is_history_tracked_key(&key) {
+                    self.ops.push((key.into_vec(), None));
+                }
+            }
+        }
+        let mut collector = TrackedCollector {
+            ops: Vec::new(),
+            has_cath: false,
+            has_snapshot: false,
+        };
+        batch.iterate(&mut collector);
+        if collector.has_cath || collector.ops.is_empty() {
+            return Ok(None);
+        }
+        let commit_ts = explicit_ts.unwrap_or_else(|| self.next_commit_timestamp(false));
+        for (key, stored_new) in collector.ops {
+            let prev = self.get_committed_bypass_journal(&key)?;
+            let plain_new = match stored_new {
+                Some(raw) => Some(self.decode_stored(&key, raw)?),
+                None => None,
+            };
+            super::catalog_history::stage_history_record(self, batch, &key, prev, plain_new, commit_ts)?;
+        }
+        if !collector.has_snapshot {
+            let meta = self.snapshot_manager.stage_snapshot_record(batch, commit_ts, None)?;
+            return Ok(Some(meta));
+        }
+        Ok(None)
     }
 
     #[track_caller]
@@ -3484,8 +3556,11 @@ impl StorageEngine {
         &self,
         operations: Vec<WalOperation>,
         mut batch: WriteBatch,
+        explicit_ts: Option<u64>,
         attempt: Option<&super::write_outcome::WriteAttempt>,
     ) -> Result<DdlWrite> {
+        let staged_snapshot = self.stage_ddl_batch_catalog_history(&mut batch, explicit_ts)?;
+        super::crash_point::hit("ddl", "before_write");
         let options = self.memory_write_options.as_ref();
         let write = |batch| match attempt {
             Some(attempt) => self.gate.write_observed(&self.db, batch, options, attempt),
@@ -3498,6 +3573,10 @@ impl StorageEngine {
         };
         let Some(wal) = wal else {
             write(batch)?;
+            super::crash_point::hit("ddl", "after_write");
+            if let Some(meta) = staged_snapshot {
+                self.snapshot_manager.publish_staged_snapshot(meta);
+            }
             return Ok(DdlWrite { barrier: None });
         };
         let wal = wal.read();
@@ -3508,9 +3587,14 @@ impl StorageEngine {
             }
             return Err(error);
         }
+        super::crash_point::hit("ddl", "after_write");
         let barrier = wal.replication_barrier();
         if let Some(staged) = staged {
             wal.publish_staged(staged);
+        }
+        drop(wal);
+        if let Some(meta) = staged_snapshot {
+            self.snapshot_manager.publish_staged_snapshot(meta);
         }
         Ok(DdlWrite { barrier })
     }
@@ -4460,6 +4544,7 @@ impl StorageEngine {
             replication_epoch: AtomicU64::new(super::replication_epoch::epoch_of(epoch_record.as_ref())),
             replication_previous_epoch: AtomicU64::new(super::replication_epoch::previous_of(epoch_record.as_ref())),
             replication_census: RwLock::new(None),
+            self_weak: std::sync::OnceLock::new(),
             _read_only_log_dir: read_only_log_dir,
         };
 
@@ -4868,6 +4953,7 @@ impl StorageEngine {
             replication_epoch: AtomicU64::new(super::replication_epoch::INITIAL_EPOCH),
             replication_previous_epoch: AtomicU64::new(super::replication_epoch::INITIAL_EPOCH),
             replication_census: RwLock::new(None),
+            self_weak: std::sync::OnceLock::new(),
             _read_only_log_dir: None,
         };
         // Spec R5.6: before the store takes a write.
@@ -4890,6 +4976,9 @@ impl StorageEngine {
 
     /// Get a cached schema, or look it up and cache it
     pub fn get_cached_schema(&self, table_name: &str) -> Option<crate::Schema> {
+        if super::ddl_journal::current_non_empty().is_some_and(|j| j.touched_table(table_name)) {
+            return None;
+        }
         self.schema_cache.get(table_name).map(|e| e.value().clone())
     }
 
@@ -4909,6 +4998,9 @@ impl StorageEngine {
     /// inserted under the entry's shard lock, so a DDL's invalidation, which comes
     /// after its bump, either removes this insert or comes first and this is refused.
     pub(crate) fn cache_schema_if_current(&self, table_name: &str, schema: crate::Schema, generation: u64) {
+        if super::ddl_journal::current_non_empty().is_some_and(|j| j.touched_table(table_name)) {
+            return;
+        }
         match self.schema_cache.entry(table_name.to_string()) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 if self.schema_generation.load(Ordering::Acquire) == generation {
@@ -5029,6 +5121,16 @@ impl StorageEngine {
                 None => {}
             }
         }
+        if super::ddl_journal::current_non_empty().is_some() {
+            let kind = if self.mv_catalog().view_exists(table_name)? {
+                TableKind::MatView
+            } else if self.catalog().table_exists(table_name)? {
+                TableKind::Table
+            } else {
+                TableKind::Missing
+            };
+            return Ok(kind);
+        }
         let generation = self.schema_generation.load(Ordering::Acquire);
         if let Some(entry) = self.existence_cache.get(table_name) {
             let (entry_generation, kind) = *entry.value();
@@ -5059,6 +5161,9 @@ impl StorageEngine {
 
     /// Get cached constraints for a table
     pub fn get_cached_table_constraints(&self, table_name: &str) -> Option<crate::sql::TableConstraints> {
+        if super::ddl_journal::current_non_empty().is_some_and(|j| j.touched_table(table_name)) {
+            return None;
+        }
         self.constraints_cache.lock().get(table_name).cloned()
     }
 
@@ -5077,6 +5182,9 @@ impl StorageEngine {
         constraints: crate::sql::TableConstraints,
         generation: u64,
     ) {
+        if super::ddl_journal::current_non_empty().is_some_and(|j| j.touched_table(table_name)) {
+            return;
+        }
         let mut cache = self.constraints_cache.lock();
         if self.schema_generation.load(Ordering::Acquire) == generation {
             cache.insert(table_name.to_string(), constraints);
@@ -5092,6 +5200,9 @@ impl StorageEngine {
 
     /// Get cached reverse-FK constraints for a referenced table.
     pub fn get_cached_referencing_fks(&self, referenced_table: &str) -> Option<Vec<crate::sql::ForeignKeyConstraint>> {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return None;
+        }
         self.referencing_fk_cache.lock().get(referenced_table).cloned()
     }
 
@@ -5103,6 +5214,9 @@ impl StorageEngine {
         constraints: Vec<crate::sql::ForeignKeyConstraint>,
         generation: u64,
     ) {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return;
+        }
         let mut cache = self.referencing_fk_cache.lock();
         if self.schema_generation.load(Ordering::Acquire) == generation {
             cache.insert(referenced_table.to_string(), constraints);
@@ -5745,19 +5859,32 @@ impl StorageEngine {
 
     // ==================== End Direct Bulk Load API ====================
 
-    /// Get a value (basic get, no MVCC yet)
-    pub fn get(&self, key: &Key) -> Result<Option<Vec<u8>>> {
+    /// Read a key directly from committed RocksDB storage, bypassing any active thread-local
+    /// [`super::ddl_journal::DdlJournal`] overlay.
+    pub(crate) fn get_committed_bypass_journal(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let encrypted_data = self
             .db
             .get(key)
             .map_err(|e| Error::storage(format!("Get failed: {}", e)))?;
-
-        // Decrypt if encryption is enabled (tolerating an already-plaintext
-        // stored value — see `decode_stored`).
         match encrypted_data {
             Some(data) => Ok(Some(self.decode_stored(key, data)?)),
             None => Ok(None),
         }
+    }
+
+    /// Get a value, consulting the active transaction's [`super::ddl_journal::DdlJournal`]
+    /// overlay first when `key` belongs to a catalog metadata class.
+    pub fn get(&self, key: &Key) -> Result<Option<Vec<u8>>> {
+        if let Some(journal) = super::ddl_journal::current_non_empty() {
+            if super::ddl_journal::is_catalog_key_class(super::keyspace::classify(key).class) {
+                match journal.read_overlay(key) {
+                    Some(super::ddl_journal::StagedCatalogOp::Put(bytes)) => return Ok(Some(bytes)),
+                    Some(super::ddl_journal::StagedCatalogOp::Deleted) => return Ok(None),
+                    None => {}
+                }
+            }
+        }
+        self.get_committed_bypass_journal(key)
     }
 
     /// Internal direct bulk ingestion keeps its existing unversioned row/ART
@@ -6133,7 +6260,7 @@ impl StorageEngine {
     /// Owned decode: consumes `raw` and returns it UNMOVED when the bytes are
     /// used as they are, so the passthrough costs no copy.
     #[inline]
-    fn decode_stored(&self, storage_key: &[u8], raw: Vec<u8>) -> Result<Vec<u8>> {
+    pub(crate) fn decode_stored(&self, storage_key: &[u8], raw: Vec<u8>) -> Result<Vec<u8>> {
         super::tde::open_owned(self.key_manager.as_deref(), storage_key, raw)
     }
 
@@ -6552,7 +6679,41 @@ impl StorageEngine {
     /// holding any takes its fresh timestamp from. Every transaction built on this
     /// engine gets them: `begin_transaction`, `begin_autocommit_transaction`, and the
     /// session transactions `lib.rs` builds with `Transaction::new_with_session`.
+    /// Install a `Weak<StorageEngine>` self-reference once `Arc<StorageEngine>` is constructed.
+    pub fn install_self_weak(this: &Arc<Self>) {
+        let _ = this.self_weak.set(Arc::downgrade(this));
+    }
+
+    /// Obtain the installed `Weak<StorageEngine>` handle, if present.
+    pub(crate) fn weak_self(&self) -> Option<std::sync::Weak<StorageEngine>> {
+        self.self_weak.get().cloned()
+    }
+
+    /// Current highest allocated row-id for `table_name` across in-memory and durable counters.
+    pub(crate) fn current_row_counter_high_water(&self, table_name: &str) -> u64 {
+        let mem = self
+            .row_counters
+            .get(table_name)
+            .map_or(0, |c| c.load(Ordering::Acquire));
+        let durable = self
+            .get_committed_bypass_journal(&format!("counter:{table_name}").into_bytes())
+            .ok()
+            .flatten()
+            .and_then(|bytes| bincode::deserialize::<u64>(&bytes).ok())
+            .unwrap_or(0);
+        mem.max(durable)
+    }
+
+    /// Ensure the in-memory row counter for `table_name` is at least `floor`.
+    pub(crate) fn ensure_row_counter_at_least(&self, table_name: &str, floor: u64) {
+        self.row_counters
+            .entry(table_name.to_string())
+            .or_insert_with(|| AtomicU64::new(floor))
+            .fetch_max(floor, Ordering::AcqRel);
+    }
+
     pub fn attach_row_locks(&self, txn: &mut Transaction) {
+        txn.set_engine_weak(self.weak_self());
         txn.set_row_locks(
             Arc::clone(&self.row_locks),
             Arc::clone(&self.table_locks),
@@ -10222,11 +10383,19 @@ impl StorageEngine {
     }
 
     /// W3.5: whether snapshot / branch base-scan decodes NULL-pad rows written
-    /// under an older schema (`snapshot_schema_evolution = "null_pad"`).
+    /// under an older schema (`snapshot_schema_evolution = "null_pad" | "versioned"`).
     pub(crate) fn null_pad_snapshot_schema(&self) -> bool {
         matches!(
             self.config.storage.snapshot_schema_evolution,
-            crate::config::SnapshotSchemaEvolution::NullPad
+            crate::config::SnapshotSchemaEvolution::NullPad | crate::config::SnapshotSchemaEvolution::Versioned
+        )
+    }
+
+    /// Whether `AS OF` queries resolve versioned catalog history (`cath:`).
+    pub(crate) fn versioned_snapshot_schema(&self) -> bool {
+        matches!(
+            self.config.storage.snapshot_schema_evolution,
+            crate::config::SnapshotSchemaEvolution::Versioned
         )
     }
 
@@ -11603,7 +11772,7 @@ impl StorageEngine {
             self.dict_manager
                 .stage_column(table_name, &column.name, ddl.batch_mut())?;
             let table = table_name.to_string();
-            ddl.on_abort(move || self.forget_table_dictionaries(&table));
+            ddl.on_abort_engine(move |s| s.forget_table_dictionaries(&table));
         }
         for (key, payload) in &payloads {
             ddl.put_stored(key, payload);
@@ -12751,12 +12920,38 @@ impl StorageEngine {
     }
 
     /// Key suffixes (after `prefix`) of every key under `prefix`.
-    fn keys_with_prefix_suffixes(&self, prefix: &str) -> Vec<String> {
+    pub(crate) fn keys_with_prefix_suffixes(&self, prefix: &str) -> Vec<String> {
         let prefix_bytes = prefix.as_bytes();
         let iter = self.db.iterator_opt(
             IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward),
             super::time_travel::bounded_read_options(prefix_bytes),
         );
+        if let Some(journal) = super::ddl_journal::current_non_empty() {
+            let overlay = journal.scan_overlay_prefix(prefix_bytes);
+            if !overlay.is_empty() {
+                let mut merged = std::collections::BTreeSet::new();
+                for item in iter {
+                    let Ok((key, _)) = item else { break };
+                    if !key.starts_with(prefix_bytes) {
+                        break;
+                    }
+                    merged
+                        .insert(String::from_utf8_lossy(key.get(prefix_bytes.len()..).unwrap_or_default()).to_string());
+                }
+                for (k, op) in overlay {
+                    let suffix = String::from_utf8_lossy(k.get(prefix_bytes.len()..).unwrap_or_default()).to_string();
+                    match op {
+                        super::ddl_journal::StagedCatalogOp::Put(_) => {
+                            merged.insert(suffix);
+                        }
+                        super::ddl_journal::StagedCatalogOp::Deleted => {
+                            merged.remove(&suffix);
+                        }
+                    }
+                }
+                return merged.into_iter().collect();
+            }
+        }
         let mut out = Vec::new();
         for item in iter {
             let Ok((key, _)) = item else { break };
@@ -19563,8 +19758,71 @@ impl StorageEngine {
     /// Logical history crosses DROP COLUMN and storage representation changes.
     /// Renames and replacing refreshes remain explicit history cuts.
     pub fn scan_table_at_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+        if self.config.storage.time_travel_enabled
+            && self.versioned_snapshot_schema()
+            && super::catalog_history::read_catalog_history_since(self)?.is_some_and(|since| snapshot_ts >= since)
+        {
+            return self.scan_snapshot_versioned(table_name, snapshot_ts);
+        }
         self.refuse_history_before_cuts(table_name, snapshot_ts)?;
         self.scan_snapshot(table_name, snapshot_ts)
+    }
+
+    fn scan_snapshot_versioned(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+        self.check_table_readable(table_name)?;
+        let hist_schema = self.catalog().table_schema_as_of(table_name, snapshot_ts)?;
+        let target_width = hist_schema.columns.len();
+        let layout = self.snapshot_manager.table_layout(table_name)?;
+        if let Some(layout) = layout.as_deref() {
+            layout.refuse_reads_before_versioned(table_name, snapshot_ts)?;
+        }
+        let missing = self
+            .catalog()
+            .missing_values_as_of(table_name, snapshot_ts, &hist_schema)?;
+
+        let prefix = format!("data:{}:", table_name);
+        let prefix_bytes = prefix.as_bytes();
+        let mut seen_rows = std::collections::HashSet::new();
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_total_order_seek(true);
+        let iter = self
+            .db
+            .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
+        for item in iter {
+            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+            if !key.starts_with(prefix_bytes) {
+                break;
+            }
+            if let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
+                seen_rows.insert(row_id);
+            }
+        }
+        seen_rows.extend(self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?);
+
+        let mut tuples = Vec::with_capacity(seen_rows.len());
+        for row_id in seen_rows {
+            if let Some(layout) = layout.as_deref() {
+                self.snapshot_manager
+                    .refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
+            }
+            if let Some((source, value)) =
+                self.snapshot_manager
+                    .read_at_snapshot_sourced(table_name, row_id, snapshot_ts)?
+            {
+                let mut tuple: Tuple = bincode::deserialize(&value)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                tuple.row_id = Some(row_id);
+                if let (Some(layout), super::time_travel::ImageSource::Version(written)) = (layout.as_deref(), source) {
+                    let time = self.snapshot_manager.version_layout_time(table_name, row_id, written)?;
+                    layout.bring_forward_until(table_name, time, snapshot_ts, &mut tuple)?;
+                }
+                self.snapshot_manager
+                    .normalize_snapshot_tuple(table_name, row_id, source, &mut tuple)?;
+                super::row_shape::shape_tuple(&mut tuple, target_width, missing.as_ref());
+                tuples.push(tuple);
+            }
+        }
+        Ok(tuples)
     }
 
     /// A transaction's view of `table_name` at its snapshot: the same rows `AS OF`

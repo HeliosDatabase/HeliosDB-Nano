@@ -575,13 +575,13 @@ async fn hdb004_ddl_in_the_batch_survives_while_the_dml_rolls_back() {
     .await;
     assert_eq!(*db_err.code(), SqlState::UNDEFINED_TABLE, "got: {db_err:?}");
 
-    // CREATE TABLE auto-commits in this engine even inside a session
-    // transaction, so the table stays — pinned so the asymmetry is deliberate
-    // and visible, not a surprise the next reader has to rediscover.
+    // Schema DDL is transactional in 5.0: both `hdb004_side` and the `INSERT`
+    // into `items` roll back with the failed implicit batch.
+    let side_err = expect_batch_error(&client, "SELECT COUNT(*) FROM hdb004_side").await;
     assert_eq!(
-        simple_scalar(&client, "SELECT COUNT(*) FROM hdb004_side").await,
-        "0",
-        "DDL is not transactional here: hdb004_side must still exist"
+        *side_err.code(),
+        SqlState::UNDEFINED_TABLE,
+        "transactional DDL in a failed batch must roll back: {side_err:?}"
     );
     assert_eq!(
         items_count(&client).await,
@@ -771,11 +771,11 @@ async fn hdb004_leading_ddl_does_not_open_the_block_but_the_insert_does() {
     .await;
     assert_eq!(*db_err.code(), SqlState::UNDEFINED_TABLE, "got: {db_err:?}");
 
+    let lazy_err = expect_batch_error(&client, "SELECT COUNT(*) FROM hdb004_lazy").await;
     assert_eq!(
-        simple_scalar(&client, "SELECT COUNT(*) FROM hdb004_lazy").await,
-        "0",
-        "the CREATE TABLE auto-committed (DDL is not transactional here), so the table exists \
-         and the row it received rolled back with the implicit block"
+        *lazy_err.code(),
+        SqlState::UNDEFINED_TABLE,
+        "leading CREATE TABLE opens the implicit block in 5.0 and rolls back with it: {lazy_err:?}"
     );
 
     server_handle.abort();

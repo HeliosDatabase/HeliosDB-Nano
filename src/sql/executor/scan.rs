@@ -1672,7 +1672,8 @@ fn collect_scan_tables(plan: &LogicalPlan, tables: &mut Vec<ScanTableRef>, bail:
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => collect_scan_tables(input, tables, bail),
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::LockRows { input, .. } => collect_scan_tables(input, tables, bail),
         LogicalPlan::Join {
             left, right, lateral, ..
         } => {
@@ -1791,7 +1792,9 @@ fn collect_plan_columns_by_table(
             }
             collect_plan_columns_by_table(input, tables, needed, bail, output_required);
         }
-        LogicalPlan::Limit { input, .. } => collect_plan_columns_by_table(input, tables, needed, bail, output_required),
+        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+            collect_plan_columns_by_table(input, tables, needed, bail, output_required)
+        }
         LogicalPlan::Join {
             left,
             right,
@@ -2057,7 +2060,9 @@ fn collect_plan_columns(
             }
             collect_plan_columns(input, cols, tables, bail, output_required);
         }
-        LogicalPlan::Limit { input, .. } => collect_plan_columns(input, cols, tables, bail, output_required),
+        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+            collect_plan_columns(input, cols, tables, bail, output_required)
+        }
         // Joins, set ops, DML, and anything else: don't optimize (full decode).
         _ => *bail = true,
     }
@@ -2618,6 +2623,12 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                 }
 
                 (catalog.get_table_schema(&mv_data_table)?, mv_data_table)
+            } else if !matches!(
+                as_of,
+                None | Some(crate::sql::logical_plan::AsOfClause::Now)
+                    | Some(crate::sql::logical_plan::AsOfClause::VersionsBetween { .. })
+            ) {
+                ((**plan_schema).clone(), table_name.clone())
             } else {
                 // Not an MV, try regular table
                 match catalog.get_table_schema(table_name) {
@@ -3051,6 +3062,12 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                 }
 
                 (catalog.get_table_schema(&mv_data_table)?, mv_data_table)
+            } else if !matches!(
+                as_of,
+                None | Some(crate::sql::logical_plan::AsOfClause::Now)
+                    | Some(crate::sql::logical_plan::AsOfClause::VersionsBetween { .. })
+            ) {
+                ((**plan_schema).clone(), table_name.clone())
             } else {
                 // Not an MV, try regular table
                 match catalog.get_table_schema(table_name) {

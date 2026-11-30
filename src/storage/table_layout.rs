@@ -153,6 +153,28 @@ impl TableLayout {
         }
     }
 
+    /// Under `SnapshotSchemaEvolution::Versioned`, `TypeChanged` cuts after `snapshot`
+    /// do not block historical `AS OF` reads because the query resolves against the
+    /// historical schema at `snapshot` and reads the pre-cast `v:` row image.
+    pub fn first_cut_after_versioned(&self, snapshot: u64) -> Option<HistoryCut> {
+        self.steps.iter().find_map(|step| match step {
+            LayoutStep::Cut { at, cause, .. }
+                if snapshot < *at && !matches!(cause, HistoryCut::StorageMoved | HistoryCut::TypeChanged) =>
+            {
+                Some(*cause)
+            }
+            _ => None,
+        })
+    }
+
+    /// [`Self::first_cut_after_versioned`] as `AS OF`'s refusal (0A000).
+    pub fn refuse_reads_before_versioned(&self, table: &str, snapshot: u64) -> Result<()> {
+        match self.first_cut_after_versioned(snapshot) {
+            Some(cause) => Err(Error::history_before_layout_change(table, &describe_cut(cause, table))),
+            None => Ok(()),
+        }
+    }
+
     /// The cut at or before `snapshot` that moved row `row` here without its history,
     /// if any: a read at `snapshot` that finds no version of the row, when the row has
     /// one after it, cannot tell what the row was (it existed: its id is at or under
@@ -197,6 +219,49 @@ impl TableLayout {
     /// [`Self::try_bring_forward`], a cut being `AS OF`'s refusal (0A000).
     pub fn bring_forward(&self, table: &str, written: u64, tuple: &mut Tuple) -> Result<()> {
         match self.try_bring_forward(written, tuple) {
+            Some(cause) => Err(Error::history_before_layout_change(table, &describe_cut(cause, table))),
+            None => Ok(()),
+        }
+    }
+
+    /// Bring `tuple` (written at `written`) forward across layout changes in `(written, target_snapshot]`,
+    /// leaving columns dropped or retyped strictly after `target_snapshot` in their historical shape.
+    pub fn try_bring_forward_until(&self, written: u64, target_snapshot: u64, tuple: &mut Tuple) -> Option<HistoryCut> {
+        for step in &self.steps {
+            match step {
+                LayoutStep::DroppedColumn { at, width, position } if *at > written && *at <= target_snapshot => {
+                    tuple.values.truncate(*width as usize);
+                    let position = *position as usize;
+                    if position < tuple.values.len() {
+                        tuple.values.remove(position);
+                    }
+                }
+                LayoutStep::Cut { at, cause, .. }
+                    if *at > written && *at <= target_snapshot && *cause != HistoryCut::StorageMoved =>
+                {
+                    return Some(*cause);
+                }
+                LayoutStep::Cut { at, cause, .. }
+                    if *at > target_snapshot
+                        && !matches!(cause, HistoryCut::StorageMoved | HistoryCut::TypeChanged) =>
+                {
+                    return Some(*cause);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// [`Self::try_bring_forward_until`], returning `AS OF`'s 0A000 refusal on a blocking cut.
+    pub fn bring_forward_until(
+        &self,
+        table: &str,
+        written: u64,
+        target_snapshot: u64,
+        tuple: &mut Tuple,
+    ) -> Result<()> {
+        match self.try_bring_forward_until(written, target_snapshot, tuple) {
             Some(cause) => Err(Error::history_before_layout_change(table, &describe_cut(cause, table))),
             None => Ok(()),
         }

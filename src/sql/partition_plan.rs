@@ -445,6 +445,7 @@ fn has_partition_scan(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::LockRows { input, .. }
         | LogicalPlan::Explain { input, .. }
         | LogicalPlan::ViewAsOwner { input, .. } => has_partition_scan(input),
         LogicalPlan::Join { left, right, .. }
@@ -601,6 +602,17 @@ fn rewrite<'p>(
             offset: *offset,
             limit_param: *limit_param,
             offset_param: *offset_param,
+        }),
+        LogicalPlan::LockRows {
+            input,
+            tables,
+            mode,
+            wait_policy,
+        } => rewrite(input, &fresh, storage, params)?.map(|new| LogicalPlan::LockRows {
+            input: Box::new(new),
+            tables: tables.clone(),
+            mode: *mode,
+            wait_policy: *wait_policy,
         }),
         LogicalPlan::ViewAsOwner { input, view, owner } => {
             rewrite(input, &fresh, storage, params)?.map(|new| LogicalPlan::ViewAsOwner {

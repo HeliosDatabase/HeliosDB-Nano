@@ -471,6 +471,7 @@ impl<'a> Gate<'a> {
             | P::Join { .. }
             | P::Sort { .. }
             | P::Limit { .. }
+            | P::LockRows { .. }
             | P::Union { .. }
             | P::Intersect { .. }
             | P::Except { .. }
@@ -1305,6 +1306,13 @@ impl<'g, 'a> Walk<'g, 'a> {
                 scope
             }
             P::Limit { input, .. } => self.plan(input),
+            P::LockRows { input, tables, .. } => {
+                let scope = self.plan(input);
+                for table in tables {
+                    self.require(table, "UPDATE", RequiredColumns::AnyColumn);
+                }
+                scope
+            }
             P::Union { left, right, .. } | P::Intersect { left, right, .. } | P::Except { left, right, .. } => {
                 let mut scope = self.plan(left);
                 let right_scope = self.plan(right);

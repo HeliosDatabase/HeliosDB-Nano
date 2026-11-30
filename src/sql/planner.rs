@@ -3693,6 +3693,12 @@ impl<'a> Planner<'a> {
             plan = Self::place_order_by(plan, preferred, redirected, asc);
         }
 
+        // Handle row-level locking (`FOR UPDATE` / `FOR SHARE` / `NOWAIT` / `SKIP LOCKED`)
+        // BEFORE wrapping `Limit`, so `SKIP LOCKED` and `EvalPlanQual` filter before `LIMIT` counts!
+        if !query.locks.is_empty() {
+            plan = self.apply_row_lock_clauses(plan, &query.locks, &cte_plans)?;
+        }
+
         // Handle LIMIT and OFFSET
         if query.limit.is_some() || query.offset.is_some() {
             let (limit, limit_param) = match query.limit {
@@ -3723,6 +3729,162 @@ impl<'a> Planner<'a> {
         }
 
         Ok(plan)
+    }
+
+    fn apply_row_lock_clauses(
+        &self,
+        plan: LogicalPlan,
+        locks: &[sqlparser::ast::LockClause],
+        cte_plans: &[(String, Box<LogicalPlan>, Option<Vec<String>>)],
+    ) -> Result<LogicalPlan> {
+        use crate::storage::row_locks::{RowLockMode, RowLockWaitPolicy};
+        use sqlparser::ast::{LockType, NonBlock};
+
+        fn validate_and_collect_lock_targets(
+            plan: &LogicalPlan,
+            cte_names: &[&str],
+            out: &mut Vec<(String, Option<String>)>,
+        ) -> Result<()> {
+            match plan {
+                LogicalPlan::Union { .. } | LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. } => Err(
+                    Error::query_execution("FOR UPDATE/SHARE is not allowed with UNION/INTERSECT/EXCEPT"),
+                ),
+                LogicalPlan::Aggregate { .. } => Err(Error::query_execution(
+                    "FOR UPDATE/SHARE is not allowed with GROUP BY or aggregate functions",
+                )),
+                LogicalPlan::Project {
+                    distinct,
+                    distinct_on,
+                    input,
+                    source_alias,
+                    ..
+                } => {
+                    if *distinct || distinct_on.is_some() {
+                        return Err(Error::query_execution(
+                            "FOR UPDATE/SHARE is not allowed with DISTINCT clause",
+                        ));
+                    }
+                    if source_alias.is_some() {
+                        return Err(Error::query_execution("cannot lock rows in view or derived subquery"));
+                    }
+                    validate_and_collect_lock_targets(input, cte_names, out)
+                }
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::LockRows { input, .. } => validate_and_collect_lock_targets(input, cte_names, out),
+                LogicalPlan::Join { left, right, .. } => {
+                    validate_and_collect_lock_targets(left, cte_names, out)?;
+                    validate_and_collect_lock_targets(right, cte_names, out)
+                }
+                LogicalPlan::Scan {
+                    table_name,
+                    alias,
+                    schema,
+                    as_of,
+                    ..
+                }
+                | LogicalPlan::FilteredScan {
+                    table_name,
+                    alias,
+                    schema,
+                    as_of,
+                    ..
+                } => {
+                    if as_of.is_some() {
+                        return Err(Error::query_execution(
+                            "FOR UPDATE/SHARE is not allowed with historical AS OF queries",
+                        ));
+                    }
+                    if crate::privileges::views::chain_of(schema).is_some() {
+                        return Err(Error::query_execution(format!(
+                            "cannot lock rows in view \"{table_name}\""
+                        )));
+                    }
+                    if cte_names.iter().any(|c| c.eq_ignore_ascii_case(table_name)) {
+                        return Err(Error::query_execution(format!(
+                            "cannot lock rows in CTE \"{table_name}\""
+                        )));
+                    }
+                    let registry = crate::sql::phase3::SystemViewRegistry::shared();
+                    let dict_name = crate::sql::dict::reserved::canonical_scan_target(table_name).unwrap_or(table_name);
+                    if registry.is_system_view(dict_name) {
+                        return Err(Error::query_execution(format!(
+                            "cannot lock rows in system view \"{table_name}\""
+                        )));
+                    }
+                    out.push((table_name.clone(), alias.clone()));
+                    Ok(())
+                }
+                _ => Err(Error::query_execution("FOR UPDATE/SHARE requires a base table in FROM")),
+            }
+        }
+
+        let cte_names: Vec<&str> = cte_plans.iter().map(|(n, _, _)| n.as_str()).collect();
+        let mut candidates = Vec::new();
+        validate_and_collect_lock_targets(&plan, &cte_names, &mut candidates)?;
+        if candidates.is_empty() {
+            return Err(Error::query_execution(
+                "FOR UPDATE/SHARE requires at least one base table in FROM",
+            ));
+        }
+
+        let mut mode = RowLockMode::Share;
+        let mut wait_policy = RowLockWaitPolicy::Wait;
+        let mut target_tables: Vec<String> = Vec::new();
+
+        for clause in locks {
+            if matches!(clause.lock_type, LockType::Update) {
+                mode = RowLockMode::Update;
+            }
+            match clause.nonblock {
+                Some(NonBlock::SkipLocked) => wait_policy = RowLockWaitPolicy::SkipLocked,
+                Some(NonBlock::Nowait) if wait_policy != RowLockWaitPolicy::SkipLocked => {
+                    wait_policy = RowLockWaitPolicy::NoWait;
+                }
+                _ => {}
+            }
+            if let Some(of_name) = &clause.of {
+                let wanted = Self::normalize_object_name(of_name);
+                let wanted_bare = wanted.rsplit_once('.').map_or(wanted.as_str(), |(_, b)| b);
+                let matched = candidates.iter().find(|(tbl, alias)| {
+                    if let Some(a) = alias {
+                        a.eq_ignore_ascii_case(&wanted) || a.eq_ignore_ascii_case(wanted_bare)
+                    } else {
+                        let tbl_bare = tbl.rsplit_once('.').map_or(tbl.as_str(), |(_, b)| b);
+                        tbl.eq_ignore_ascii_case(&wanted) || tbl_bare.eq_ignore_ascii_case(wanted_bare)
+                    }
+                });
+                let Some((resolved_tbl, _)) = matched else {
+                    return Err(Error::query_execution(format!(
+                        "relation \"{wanted}\" in FOR UPDATE/SHARE clause not found in FROM list"
+                    )));
+                };
+                if !target_tables.contains(resolved_tbl) {
+                    target_tables.push(resolved_tbl.clone());
+                }
+            }
+        }
+
+        if target_tables.is_empty() {
+            for (tbl, _) in &candidates {
+                if !target_tables.contains(tbl) {
+                    target_tables.push(tbl.clone());
+                }
+            }
+        }
+        if candidates.len() > 1 {
+            return Err(Error::query_execution(
+                "FOR UPDATE/SHARE across joins is not supported yet; lock a single base table",
+            ));
+        }
+
+        Ok(LogicalPlan::LockRows {
+            input: Box::new(plan),
+            tables: target_tables,
+            mode,
+            wait_policy,
+        })
     }
 
     /// Convert a SetExpr to a logical plan
@@ -4593,11 +4755,44 @@ impl<'a> Planner<'a> {
                     }
                 }
 
+                // Parse AS OF clause first so versioned historical catalog lookup can resolve
+                // the schema that existed at `as_of` (`snapshot_schema_evolution = "versioned"`).
+                let as_of = self.parse_as_of_for_table(&table_name)?;
+
                 // Not a CTE, system view, or regular view - treat as regular table
                 // Fetch schema from catalog if available
                 let schema = if let Some(catalog) = self.catalog {
-                    // Get actual schema from catalog
-                    Arc::new(catalog.get_table_schema(&table_name)?)
+                    if let Some(ref clause) = as_of {
+                        let resolved_ts = match clause {
+                            super::logical_plan::AsOfClause::VersionsBetween { .. } => None,
+                            super::logical_plan::AsOfClause::TimestampExpr(expr) => {
+                                let eval = super::Evaluator::new(Arc::new(Schema { columns: vec![] }));
+                                eval.evaluate(expr, &crate::Tuple::new(vec![]))
+                                    .ok()
+                                    .and_then(|val| match val {
+                                        crate::Value::String(s) => catalog
+                                            .storage()
+                                            .snapshot_manager()
+                                            .resolve_as_of(&super::logical_plan::AsOfClause::Timestamp(s))
+                                            .ok(),
+                                        crate::Value::Timestamp(dt) => catalog
+                                            .storage()
+                                            .snapshot_manager()
+                                            .resolve_as_of(&super::logical_plan::AsOfClause::Timestamp(dt.to_rfc3339()))
+                                            .ok(),
+                                        _ => None,
+                                    })
+                            }
+                            other => Some(catalog.storage().snapshot_manager().resolve_as_of(other)?),
+                        };
+                        if let Some(ts) = resolved_ts {
+                            Arc::new(catalog.table_schema_as_of(&table_name, ts)?)
+                        } else {
+                            Arc::new(catalog.get_table_schema(&table_name)?)
+                        }
+                    } else {
+                        Arc::new(catalog.get_table_schema(&table_name)?)
+                    }
                 } else {
                     // Fallback to placeholder for tests without storage
                     Arc::new(Schema {
@@ -4614,9 +4809,6 @@ impl<'a> Planner<'a> {
                         }],
                     })
                 };
-
-                // Parse AS OF clause from original SQL if available
-                let as_of = self.parse_as_of_for_table(&table_name)?;
 
                 // Extract alias if present
                 let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));

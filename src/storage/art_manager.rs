@@ -875,6 +875,8 @@ impl ArtIndexManager {
     /// Resolve a `Weak` handle to `table`'s PK ART tree alongside the current
     /// `registry_epoch` (never retains an `Arc` once dropped).
     pub fn pk_tree_weak(&self, table: &str) -> Option<(WeakArtTree, u64)> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let epoch = self.registry_epoch();
         let pk_name = {
             let pk_indexes = self.pk_indexes_read();
@@ -895,6 +897,8 @@ impl ArtIndexManager {
 
     #[inline]
     fn resolve_pk_tree_cached(&self, table: &str) -> Option<Arc<RwLock<AdaptiveRadixTree>>> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let epoch = self.registry_epoch();
         if let Some(tree) = tls_lookup_weak_tree(self.manager_id, epoch, true, table) {
             return Some(tree);
@@ -970,6 +974,9 @@ impl ArtIndexManager {
     /// Export every ART index registered on `table` as snapshot entries.
     /// Each tree is read-locked one at a time (manager locking rules hold).
     pub fn export_table_snapshot(&self, table: &str) -> Vec<ArtIndexSnapshot> {
+        if table.starts_with('\x01') {
+            return Vec::new();
+        }
         let owned_names: Vec<String> = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             let Some(names) = table_indexes.get(table) else {
@@ -980,6 +987,9 @@ impl ArtIndexManager {
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(owned_names.len());
         for name in &owned_names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
             let Some(entry) = indexes.get(name) else {
                 continue;
             };
@@ -1475,6 +1485,8 @@ impl ArtIndexManager {
     /// called `ux`. PRIMARY KEY indexes are excluded BY KIND, so a retirement
     /// can never take the PK index with it.
     pub fn unique_indexes_on_columns(&self, table: &str, columns: &[String]) -> Vec<String> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         // Leaf lock first and released (rule #4), so `indexes` is never taken
         // while `unique_indexes` is held.
         let names: Vec<String> = {
@@ -1488,12 +1500,13 @@ impl ArtIndexManager {
         names
             .into_iter()
             .filter(|name| {
-                indexes.get(name).is_some_and(|entry| {
-                    entry.table == table
-                        && entry.index_type == ArtIndexType::Unique
-                        && entry.form.is_none()
-                        && Self::column_sets_match(&entry.columns, columns)
-                })
+                !Self::is_retired_for_caller(name)
+                    && indexes.get(name).is_some_and(|entry| {
+                        entry.table == table
+                            && entry.index_type == ArtIndexType::Unique
+                            && entry.form.is_none()
+                            && Self::column_sets_match(&entry.columns, columns)
+                    })
             })
             .collect()
     }
@@ -1546,6 +1559,8 @@ impl ArtIndexManager {
     /// kind, key parts and form. Never one a `CREATE INDEX` is still building.
     /// In name order, so a choice among them is the same on every call.
     pub fn table_index_shapes(&self, table: &str) -> Vec<IndexShapeView> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let mut names = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             table_indexes.get(table).cloned().unwrap_or_default()
@@ -1572,6 +1587,8 @@ impl ArtIndexManager {
         if !self.any_form.load(Ordering::Relaxed) {
             return Vec::new();
         }
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let names = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             match table_indexes.get(table) {
@@ -1633,6 +1650,9 @@ impl ArtIndexManager {
         }
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         for name in &names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
             let Some(entry) = indexes.get(name) else {
                 continue;
             };
@@ -2374,8 +2394,16 @@ impl ArtIndexManager {
         }
     }
 
-    /// Whether a statement holds `name` hidden. One load while none is.
+    #[inline]
+    fn is_retired_for_caller(name: &str) -> bool {
+        super::ddl_journal::current_non_empty().is_some_and(|j| j.is_index_retired(name))
+    }
+
+    /// Whether a statement holds `name` hidden (or retired in the active transaction's `DdlJournal`).
     pub fn is_index_hidden(&self, name: &str) -> bool {
+        if Self::is_retired_for_caller(name) {
+            return true;
+        }
         if self.hidden_names.load(Ordering::SeqCst) == 0 {
             return false;
         }
@@ -2393,6 +2421,8 @@ impl ArtIndexManager {
 
     /// Get the primary key index for a table
     pub fn get_pk_index(&self, table: &str) -> Option<SharedArtIndex> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let pk_name = {
             let pk_indexes = self.pk_indexes_read();
             pk_indexes.get(table).cloned()
@@ -2403,6 +2433,8 @@ impl ArtIndexManager {
 
     /// Get all foreign key indexes for a table
     pub fn get_fk_indexes(&self, table: &str) -> Vec<SharedArtIndex> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let fk_names = {
             let fk_indexes = self.fk_indexes.read().unwrap_or_else(|e| e.into_inner());
             fk_indexes.get(table).cloned().unwrap_or_default()
@@ -2413,6 +2445,8 @@ impl ArtIndexManager {
 
     /// Get all unique indexes for a table
     pub fn get_unique_indexes(&self, table: &str) -> Vec<SharedArtIndex> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let unique_names = {
             let unique_indexes = self.unique_indexes.read().unwrap_or_else(|e| e.into_inner());
             unique_indexes.get(table).cloned().unwrap_or_default()
@@ -2447,12 +2481,17 @@ impl ArtIndexManager {
     ///
     /// Spec R5.3: never one a `CREATE INDEX` is still building ([`Self::hide_index`]).
     pub fn find_column_index(&self, table: &str, column: &str) -> Option<String> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let owned_names: Vec<String> = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             table_indexes.get(table)?.clone()
         };
         let indexes = self.indexes_read();
         for name in &owned_names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
             let Some(entry) = indexes.get(name) else {
                 continue;
             };
@@ -2529,6 +2568,8 @@ impl ArtIndexManager {
     /// the index read lock once. Callers are responsible for SQL-level
     /// duplicate handling before passing keys.
     pub fn pk_index_count_keys(&self, table: &str, keys: &[Vec<u8>]) -> Option<usize> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         #[cfg(test)]
         count_publication_tests::before_cardinality_probe(table);
         let pk_name = {
@@ -2546,6 +2587,8 @@ impl ArtIndexManager {
     /// For a PK index this is the table row count. This avoids cloning the ART
     /// and lets COUNT(*) skip a RocksDB key-prefix walk on ordinary PK tables.
     pub fn pk_index_len(&self, table: &str) -> Option<usize> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         #[cfg(test)]
         count_publication_tests::before_cardinality_probe(table);
         let pk_name = {
@@ -2563,6 +2606,8 @@ impl ArtIndexManager {
     /// primary-key index. Such tables can delete by PK without materializing
     /// the old tuple because no secondary index needs old column values.
     pub fn has_only_single_column_pk_index(&self, table: &str) -> bool {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         let mut pk_count = 0usize;
 
@@ -2588,6 +2633,8 @@ impl ArtIndexManager {
         lower: Option<(i64, bool)>,
         upper: Option<(i64, bool)>,
     ) -> Option<usize> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         #[cfg(test)]
         count_publication_tests::before_cardinality_probe(table);
         let key_width = match pk_type {
@@ -2641,6 +2688,8 @@ impl ArtIndexManager {
 
     /// List indexes for a specific table
     pub fn list_table_indexes(&self, table: &str) -> Vec<(String, ArtIndexType, Vec<String>)> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let owned_names: Vec<String> = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             let Some(names) = table_indexes.get(table) else {
@@ -3340,6 +3389,8 @@ impl ArtIndexManager {
 
     /// Check primary key constraint before INSERT
     pub fn check_pk_constraint(&self, table: &str, key_values: &[Value]) -> ArtResult<()> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         // Check for NULL values
         for v in key_values {
             if matches!(v, Value::Null) {
@@ -3352,7 +3403,7 @@ impl ArtIndexManager {
             pk_indexes.get(table).cloned()
         };
 
-        if let Some(pk_name) = pk_name {
+        if let Some(pk_name) = pk_name.filter(|n| !Self::is_retired_for_caller(n)) {
             let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = indexes.get(&pk_name) {
                 let key = Self::encode_key(key_values);
@@ -3376,15 +3427,19 @@ impl ArtIndexManager {
     /// Also checks the PRIMARY KEY index (which is stored separately from
     /// UNIQUE indexes) so that a single call covers both constraint kinds.
     pub fn check_unique_constraints(&self, table: &str, column_values: &HashMap<String, Value>) -> ArtResult<()> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         // Resolve names from the leaf maps first (released before tree locks).
         let pk_name = {
             let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
             pk_indexes.get(table).cloned()
-        };
-        let unique_names: Vec<String> = {
+        }
+        .filter(|n| !Self::is_retired_for_caller(n));
+        let mut unique_names: Vec<String> = {
             let unique_indexes = self.unique_indexes.read().unwrap_or_else(|e| e.into_inner());
             unique_indexes.get(table).cloned().unwrap_or_default()
         };
+        unique_names.retain(|n| !Self::is_retired_for_caller(n));
 
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
 
@@ -3474,15 +3529,19 @@ impl ArtIndexManager {
     /// This avoids building a column-name map for every inserted row when the
     /// values are already available in schema order.
     pub fn check_unique_constraints_tuple(&self, table: &str, schema: &Schema, tuple: &Tuple) -> ArtResult<()> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         // Resolve names from the leaf maps first (released before tree locks).
         let pk_name = {
             let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
             pk_indexes.get(table).cloned()
-        };
-        let unique_names: Vec<String> = {
+        }
+        .filter(|n| !Self::is_retired_for_caller(n));
+        let mut unique_names: Vec<String> = {
             let unique_indexes = self.unique_indexes.read().unwrap_or_else(|e| e.into_inner());
             unique_indexes.get(table).cloned().unwrap_or_default()
         };
+        unique_names.retain(|n| !Self::is_retired_for_caller(n));
 
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
 
@@ -3588,14 +3647,17 @@ impl ArtIndexManager {
         if values.iter().any(|v| matches!(v, Value::Null)) {
             return false;
         }
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         // Encoded once for the overwhelmingly common case (the index's column
         // order is the caller's); a differing order re-encodes per index.
         let key = Self::encode_key(values);
 
         // Metadata filter first; tree locks taken one at a time.
-        indexes.values().any(|entry| {
-            if entry.table != table
+        indexes.iter().any(|(name, entry)| {
+            if Self::is_retired_for_caller(name)
+                || entry.table != table
                 || entry.form.is_some()
                 || !matches!(entry.index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique)
                 || !Self::column_sets_match(&entry.columns, columns)
@@ -3678,14 +3740,18 @@ impl ArtIndexManager {
         column_values: &HashMap<String, Value>,
         arbiter: Option<&[String]>,
     ) -> Option<UniqueConflict> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let pk_name = {
             let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
             pk_indexes.get(table).cloned()
-        };
-        let unique_names: Vec<String> = {
+        }
+        .filter(|n| !Self::is_retired_for_caller(n));
+        let mut unique_names: Vec<String> = {
             let unique_indexes = self.unique_indexes.read().unwrap_or_else(|e| e.into_inner());
             unique_indexes.get(table).cloned().unwrap_or_default()
         };
+        unique_names.retain(|n| !Self::is_retired_for_caller(n));
 
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         for (name, is_primary_key) in pk_name
@@ -3784,6 +3850,8 @@ impl ArtIndexManager {
     /// The branch view's `rows_with_key` takes its main-row candidates from it:
     /// one probe instead of a scan of main.
     pub fn index_covering_columns(&self, table: &str, columns: &[String]) -> Option<(String, Vec<String>)> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let owned_names: Vec<String> = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             table_indexes.get(table)?.clone()
@@ -3791,6 +3859,9 @@ impl ArtIndexManager {
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         let mut best: Option<(u8, &String, &IndexEntry)> = None;
         for name in &owned_names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
             let Some(entry) = indexes.get(name) else {
                 continue;
             };
@@ -3862,14 +3933,18 @@ impl ArtIndexManager {
     /// without ever holding both. Returns empty — with no allocation — for a
     /// table that has neither, which is the common miss.
     fn unique_index_names(&self, table: &str) -> Vec<String> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let pk_name = {
             let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
             pk_indexes.get(table).cloned()
-        };
-        let unique_names: Vec<String> = {
+        }
+        .filter(|n| !Self::is_retired_for_caller(n));
+        let mut unique_names: Vec<String> = {
             let unique_indexes = self.unique_indexes.read().unwrap_or_else(|e| e.into_inner());
             unique_indexes.get(table).cloned().unwrap_or_default()
         };
+        unique_names.retain(|n| !Self::is_retired_for_caller(n));
         if pk_name.is_none() && unique_names.is_empty() {
             return Vec::new();
         }
@@ -4113,21 +4188,30 @@ impl ArtIndexManager {
     /// the ART. `RowState` is what separates the two cases; this entry point has
     /// no `NotStored` caller, so it is fixed at the maintenance rule.
     pub fn on_insert(&self, table: &str, row_id: RowId, column_values: &HashMap<String, Value>) -> ArtResult<()> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         self.note_mutation();
         // W3.4 §3.2: resolve the table's own indexes from the per-table entry
         // list (leaf lock: clone the names, release) instead of scanning the
         // whole `indexes` map.
-        let names = {
+        let mut names = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             match table_indexes.get(table) {
                 Some(list) if !list.is_empty() => list.clone(),
                 _ => return Ok(()),
             }
         };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(());
+        }
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         let mut first_error: Option<ArtIndexError> = None;
 
         for name in &names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
             let Some(entry) = indexes.get(name) else {
                 continue;
             };
@@ -4218,18 +4302,24 @@ impl ArtIndexManager {
     /// [`Self::on_insert_tuple_collect_index_values`] — the shapes whose caller
     /// unwinds the row.
     pub fn on_insert_tuple(&self, table: &str, row_id: RowId, schema: &Schema, tuple: &Tuple) -> ArtResult<()> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         self.note_mutation();
         // W3.2: hoist the write-volume census fast-out (one relaxed load for the
         // whole per-index loop). Attributed to the ambient INSERT class scope.
         let wv = crate::write_volume::enabled();
         // W3.4 §3.2: resolve the table's own indexes (leaf lock, cloned+released).
-        let names = {
+        let mut names = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             match table_indexes.get(table) {
                 Some(list) if !list.is_empty() => list.clone(),
                 _ => return Ok(()),
             }
         };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(());
+        }
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         let mut frag_cache: Vec<(usize, bool, Vec<u8>)> = Vec::new();
         Self::insert_row_indexes(
@@ -4307,15 +4397,21 @@ impl ArtIndexManager {
         tuple: &Tuple,
         claimant: Option<u64>,
     ) -> ArtResult<Option<KeyHold>> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         self.note_mutation();
         let wv = crate::write_volume::enabled();
-        let names = {
+        let mut names = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             match table_indexes.get(table) {
                 Some(list) if !list.is_empty() => list.clone(),
                 _ => return Ok(None),
             }
         };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(None);
+        }
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         let mut frag_cache: Vec<(usize, bool, Vec<u8>)> = Vec::new();
         let mut held = None;
@@ -4374,15 +4470,21 @@ impl ArtIndexManager {
         if rows.is_empty() {
             return Ok(());
         }
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         self.note_mutation();
         let wv = crate::write_volume::enabled();
-        let names = {
+        let mut names = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             match table_indexes.get(table) {
                 Some(list) if !list.is_empty() => list.clone(),
                 _ => return Ok(()),
             }
         };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(());
+        }
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         // One row-scoped fragment cache, cleared per row (fragments are
         // row-specific but the buffer capacity is reused across the batch).
@@ -4511,17 +4613,23 @@ impl ArtIndexManager {
         hold_rule: HoldRule,
         held: &mut Option<KeyHold>,
     ) -> ArtResult<HashMap<String, Value>> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         self.note_mutation();
         // W3.2: census fast-out for the buffered/txn insert index path.
         let wv = crate::write_volume::enabled();
         // W3.4 §3.2: resolve the table's own indexes (leaf lock, cloned+released).
-        let names = {
+        let mut names = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             match table_indexes.get(table) {
                 Some(list) if !list.is_empty() => list.clone(),
                 _ => return Ok(HashMap::new()),
             }
         };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(HashMap::new());
+        }
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         let multi_index = names.len() > 1;
         let mut frag_cache: Vec<(usize, bool, Vec<u8>)> = Vec::new();
@@ -4537,6 +4645,9 @@ impl ArtIndexManager {
         let mut first_error: Option<ArtIndexError> = None;
 
         for name in &names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
             let Some(entry) = indexes.get(name) else {
                 continue;
             };
@@ -4691,15 +4802,21 @@ impl ArtIndexManager {
         column_values: &HashMap<String, Value>,
         holder: Option<u64>,
     ) -> ArtResult<()> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         self.note_mutation();
         // W3.4 §3.2: resolve the table's own indexes (leaf lock, cloned+released).
-        let names = {
+        let mut names = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             match table_indexes.get(table) {
                 Some(list) if !list.is_empty() => list.clone(),
                 _ => return Ok(()),
             }
         };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(());
+        }
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         // Same rule as `on_insert`: visit every index, report the first error
         // afterwards. Bailing mid-loop leaves the indexes AFTER the failing one
@@ -4707,6 +4824,9 @@ impl ArtIndexManager {
         let mut first_error: Option<ArtIndexError> = None;
 
         for name in &names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
             let Some(entry) = indexes.get(name) else {
                 continue;
             };
@@ -4901,15 +5021,21 @@ impl ArtIndexManager {
 
     /// Update indexes after DELETE using the already-materialized tuple.
     pub fn on_delete_tuple(&self, table: &str, row_id: RowId, schema: &Schema, tuple: &Tuple) -> ArtResult<()> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         self.note_mutation();
         // W3.4 §3.2: resolve the table's own indexes (leaf lock, cloned+released).
-        let names = {
+        let mut names = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             match table_indexes.get(table) {
                 Some(list) if !list.is_empty() => list.clone(),
                 _ => return Ok(()),
             }
         };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(());
+        }
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         let multi_index = names.len() > 1;
         let mut frag_cache: Vec<(usize, bool, Vec<u8>)> = Vec::new();
@@ -4920,6 +5046,9 @@ impl ArtIndexManager {
         let mut first_error: Option<ArtIndexError> = None;
 
         for name in &names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
             let Some(entry) = indexes.get(name) else {
                 continue;
             };
@@ -4993,6 +5122,8 @@ impl ArtIndexManager {
     /// the encoded PK key. This avoids fetching/deserializing the old row for
     /// PK-only DELETE fast paths.
     pub fn remove_single_pk_key(&self, table: &str, key: &[u8], row_id: RowId, pk_value: &Value) -> ArtResult<bool> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         self.note_mutation();
         let pk_name = {
             let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
@@ -5082,7 +5213,13 @@ impl ArtIndexManager {
     /// Spec R5.4 (review F3): the hold of `table`'s PRIMARY KEY `key`, if an open
     /// transaction took it out: the row a writer of that key must wait for.
     pub fn pk_hold(&self, table: &str, key: &[u8]) -> Option<KeyHold> {
-        let name = self.pk_indexes_read().get(table).cloned()?;
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let name = self
+            .pk_indexes_read()
+            .get(table)
+            .cloned()
+            .filter(|n| !Self::is_retired_for_caller(n))?;
         let indexes = self.indexes_read();
         let entry = indexes.get(&name)?;
         if entry.hold_count.load(Ordering::Acquire) == 0 {
@@ -5112,6 +5249,9 @@ impl ArtIndexManager {
         let names = self.unique_index_names(table);
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         for name in &names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
             let Some(entry) = indexes.get(name) else {
                 continue;
             };
@@ -5173,11 +5313,13 @@ impl ArtIndexManager {
         old_tuple: &Tuple,
         new_tuple: &Tuple,
     ) -> bool {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         // Metadata-only check: no tree locks needed.
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
 
-        for entry in indexes.values() {
-            if entry.table != table {
+        for (name, entry) in indexes.iter() {
+            if entry.table != table || Self::is_retired_for_caller(name) {
                 continue;
             }
 
@@ -5205,11 +5347,13 @@ impl ArtIndexManager {
         if column_names.is_empty() {
             return false;
         }
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
 
         // Metadata-only check: no tree locks needed.
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
-        for entry in indexes.values() {
-            if entry.table != table {
+        for (name, entry) in indexes.iter() {
+            if entry.table != table || Self::is_retired_for_caller(name) {
                 continue;
             }
 

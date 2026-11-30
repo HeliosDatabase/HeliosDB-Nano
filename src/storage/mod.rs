@@ -21,11 +21,15 @@ pub(crate) mod branch_freeze;
 // `engine`), so the write-gate funnel scan checks its writes like any other.
 pub(crate) mod branch_view;
 mod catalog;
+pub mod catalog_history;
 #[cfg(test)]
 pub(crate) use catalog::BRANCH_FK_CACHE_HITS;
 mod copy_marker;
+pub mod crash_point;
 // Spec R5.3: one catalog DDL statement, one durable write group.
 pub mod ddl_batch;
+pub mod ddl_journal;
+pub mod ddl_pending;
 mod dirty_tracker;
 // Spec P3.1: the WAL archiver measures its filesystem with the same helper.
 pub(crate) mod disk;

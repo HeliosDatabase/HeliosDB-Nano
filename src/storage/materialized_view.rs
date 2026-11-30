@@ -344,9 +344,8 @@ impl<'a> MaterializedViewCatalog<'a> {
         // reader's fill either ran already, and is removed here, or finds the
         // generation moved and is refused.
         {
-            let storage = self.storage;
             let view = view_name.to_string();
-            ddl.on_commit(move || {
+            ddl.on_commit_engine(move |storage| {
                 storage.refresh_has_materialized_views();
                 storage.bump_schema_generation();
                 storage.invalidate_schema_cache(&view);

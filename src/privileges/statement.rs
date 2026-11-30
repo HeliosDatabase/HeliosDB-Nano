@@ -816,6 +816,11 @@ pub fn is_access_statement(sql: &str) -> bool {
 /// Run an access-control statement as the current role.
 pub(crate) fn execute(storage: &StorageEngine, statement: &AccessStatement) -> Result<()> {
     match statement {
+        AccessStatement::SetRole(target) => return exec_set_role(storage, target.as_deref()),
+        AccessStatement::SetSessionAuthorization(target) => return exec_set_authorization(storage, target.as_deref()),
+        _ => {}
+    }
+    crate::storage::ddl_journal::run_atomic_ddl(storage, || match statement {
         AccessStatement::Grant(spec) => exec_grant(storage, spec),
         AccessStatement::Revoke(spec) => exec_revoke(storage, spec),
         AccessStatement::GrantRole {
@@ -829,8 +834,6 @@ pub(crate) fn execute(storage: &StorageEngine, statement: &AccessStatement) -> R
             members,
             admin_option_only,
         } => exec_revoke_role(storage, roles, members, *admin_option_only),
-        AccessStatement::SetRole(target) => exec_set_role(storage, target.as_deref()),
-        AccessStatement::SetSessionAuthorization(target) => exec_set_authorization(storage, target.as_deref()),
         AccessStatement::AlterOwner {
             kind,
             name,
@@ -838,7 +841,8 @@ pub(crate) fn execute(storage: &StorageEngine, statement: &AccessStatement) -> R
             new_owner,
         } => exec_alter_owner(storage, kind, name, kind_word, new_owner),
         AccessStatement::RenameRole { name, new_name } => exec_rename_role(storage, name, new_name),
-    }
+        AccessStatement::SetRole(_) | AccessStatement::SetSessionAuthorization(_) => Ok(()),
+    })
 }
 
 fn kind_word(storage: &StorageEngine, kind: &str, object: &str) -> &'static str {

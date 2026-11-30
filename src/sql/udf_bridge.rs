@@ -211,6 +211,9 @@ pub(crate) fn with_caller_transaction<R>(
     }
     CALLER_OWNER.with(|owner| owner.set(Some((engine_id, txn.is_some()))));
     let _owner = CallerOwnerGuard(previous);
+    let _ddl_guard = txn
+        .filter(|t| !t.is_statement_scoped())
+        .map(|t| crate::storage::ddl_journal::bind(Arc::clone(t.ddl_journal())));
     match txn {
         Some(txn) => CALLER_TRANSACTION.set(txn, body),
         None => body(),

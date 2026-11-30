@@ -80,6 +80,12 @@ pub enum KeyClass {
     /// deleted, and no table has the name: written in a `DROP` or `RENAME` batch,
     /// deleted when the history is (sprinter 6bc4a4040eb7, B4 fix pass).
     MetaHistoryPurge,
+    /// `cath:{key}\x00{rev_ts:020}` and `meta:catalog_history_since` — versioned
+    /// catalog history for `AS OF` schema evolution and consistent dumps.
+    CatalogHistory,
+    /// `meta:ddl_pending:{id}` — pending multi-group derived-structure build intent
+    /// reclaimed at open on crash.
+    MetaDdlPending,
     /// `meta:index:{index}` — persisted index definition.
     MetaIndex,
     /// `meta:schema:{schema}` — declared schema marker.
@@ -302,6 +308,10 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:table_layout:", KeyClass::MetaTableLayout),
     // storage/catalog.rs `history_purge_key` (sprinter 6bc4a4040eb7, B4 fix pass)
     (b"meta:history_purge:", KeyClass::MetaHistoryPurge),
+    // storage/catalog_history.rs `CATALOG_HISTORY_PREFIX`
+    (b"cath:", KeyClass::CatalogHistory),
+    // storage/ddl_pending.rs `DDL_PENDING_PREFIX`
+    (b"meta:ddl_pending:", KeyClass::MetaDdlPending),
     // storage/catalog.rs:3899 `index_metadata_key`
     (b"meta:index:", KeyClass::MetaIndex),
     // storage/catalog.rs:3914 `schema_metadata_key`
@@ -455,6 +465,8 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
 pub const FIXED_KEYS: &[(&[u8], KeyClass)] = &[
     // storage/catalog.rs:4644 `role_oid_counter_key`
     (b"meta:role_oid_next", KeyClass::MetaRole),
+    // storage/catalog_history.rs `CATALOG_HISTORY_SINCE_KEY`
+    (b"meta:catalog_history_since", KeyClass::CatalogHistory),
     // storage/mv_delta.rs: `LEGACY_DELTA_ID_KEY` (compatibility input)
     (b"meta:delta:last_id", KeyClass::MetaDelta),
     // storage/tde.rs:366 `KEY_CHECK_KEY`
@@ -703,6 +715,13 @@ mod tests {
         (b"meta:table_shape:users", KeyClass::MetaTableShape, None),
         (b"meta:table_layout:users", KeyClass::MetaTableLayout, None),
         (b"meta:history_purge:users", KeyClass::MetaHistoryPurge, None),
+        (
+            b"cath:meta:table:users\x0018446744073709549915",
+            KeyClass::CatalogHistory,
+            None,
+        ),
+        (b"meta:catalog_history_since", KeyClass::CatalogHistory, None),
+        (b"meta:ddl_pending:vec:1", KeyClass::MetaDdlPending, None),
         (b"git:config", KeyClass::Git, None),
         (b"git:link:feature", KeyClass::Git, None),
         (b"git:commit:abc123", KeyClass::Git, None),

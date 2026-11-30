@@ -63,6 +63,8 @@ const ALLOW: &[(&str, &str)] = &[
     // --- Names, not keys ---
     // `expr_to_logical`: EXTRACT's internal scalar-function name.
     ("src/sql/planner.rs", "__extract_"),
+    // `PARTITIONS_OF`: in-memory scan alias prefix for partition pruning RLS resolution.
+    ("src/sql/partition_plan.rs", "__heliosdb_partitions_of:"),
     // `mv_data_table_name` and its users: an MV's data-table NAME; its rows
     // live under `data:__mv_*`.
     ("src/storage/materialized_view.rs", "__mv_"),
@@ -89,6 +91,8 @@ const ALLOW: &[(&str, &str)] = &[
     ("src/git_integration/diff/mod.rs", "scn:"),
     // Prometheus alert text a unit test asserts on.
     ("src/sql/explain_integrations.rs", "alert:"),
+    // EXPLAIN output substring matched for REPL fast-path badges.
+    ("src/repl/dev_commands.rs", "scan:"),
     // host:port inputs of an address-validation unit test.
     ("src/config.rs", "localhost:"),
     // --- Keys, but not of the engine's keyspace ---

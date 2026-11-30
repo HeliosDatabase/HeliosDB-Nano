@@ -310,6 +310,7 @@ impl CostEstimator {
                 let limit_factor = (*limit as f64) / cardinality.max(1.0);
                 Ok(input_cost * limit_factor.min(1.0))
             }
+            LogicalPlan::LockRows { input, .. } => self.estimate_cost(input),
             _ => {
                 // For DDL and other operations, return minimal cost
                 Ok(1.0)
@@ -357,6 +358,7 @@ impl CostEstimator {
                 self.estimate_cardinality(input)
             }
             LogicalPlan::Limit { limit, .. } => Ok(*limit as f64),
+            LogicalPlan::LockRows { input, .. } => self.estimate_cardinality(input),
             _ => Ok(1.0),
         }
     }
@@ -545,6 +547,7 @@ impl CostEstimator {
             | LogicalPlan::Project { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. }
             | LogicalPlan::Aggregate { input, .. } => Self::extract_table_name(input),
             _ => None,
         }
