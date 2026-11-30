@@ -48,9 +48,6 @@ POST documents /batch | ai-baas | answers "not yet implemented"
 POST vectors /stores/:store_name/search/hybrid | ai-baas | answers "not yet implemented" | needs the embedding model
 POST vectors /stores/:store_name/search/text | ai-baas | answers "not yet implemented" | needs the embedding model
 POST vectors /stores/:store_name/texts | ai-baas | answers "not yet implemented" | needs the embedding model
-# Query and REST.
-POST query /:name/query | pgwire-rest | handler says "For now" | result columns are named column_0, column_1, … instead of their names
-POST rest /rpc/:function | pgwire-rest | answers 501 | no function is ever called
 
 [not_stubs]
 GET branches / | branches | 501 only when the branch manager is not available

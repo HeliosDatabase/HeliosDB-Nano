@@ -2,10 +2,7 @@
 //!
 //! Maps the `/rest/v1/` URL namespace to the appropriate handler functions.
 
-use axum::{
-    routing::{get, post},
-    Router,
-};
+use axum::{routing::get, Router};
 
 use crate::api::{handlers::rest_handler, server::AppState};
 
@@ -25,7 +22,10 @@ use crate::api::{handlers::rest_handler, server::AppState};
 pub fn routes() -> Router<AppState> {
     Router::new()
         // RPC must come before the catch-all `:table` routes
-        .route("/rpc/:function", post(rest_handler::rest_rpc))
+        .route(
+            "/rpc/:function",
+            get(rest_handler::rest_rpc_get).post(rest_handler::rest_rpc),
+        )
         .route(
             "/:table",
             get(rest_handler::rest_select)

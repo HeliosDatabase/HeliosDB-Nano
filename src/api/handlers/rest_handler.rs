@@ -293,22 +293,91 @@ pub async fn rest_delete(
     })))
 }
 
-/// `POST /rest/v1/rpc/:function` — Execute a stored function / RPC.
-///
-/// This is a stub that returns 501 Not Implemented for now.
-#[allow(dead_code)]
-pub async fn rest_rpc(
-    State(_state): State<AppState>,
-    Path(function): Path<String>,
-    Json(_body): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    info!(function = %function, "REST RPC");
+/// Resolve the authenticated database role of a REST request from the HTTP
+/// listener identity (`privileges::request::account`) or a signed Bearer /
+/// `apikey` JWT when an `AuthBridge` is configured.
+fn extract_rpc_role(headers: &HeaderMap, state: &AppState) -> Result<Option<String>, ApiError> {
+    if is_service_role(headers, state) {
+        return Ok(Some("service_role".to_string()));
+    }
+    if let Some(account) = crate::privileges::request::account() {
+        return Ok(Some(account.to_string()));
+    }
+    let bearer_tok = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
+    if let Some(token) = bearer_tok {
+        if let Some(bridge) = &state.auth_bridge {
+            let claim = bridge
+                .decode_role_claim(token)
+                .map_err(|e| ApiError::unauthorized(e.to_string()))?;
+            return Ok(claim);
+        }
+    }
+    Ok(None)
+}
 
-    Err(ApiError::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "NotImplemented",
-        format!("RPC function '{}' is not yet supported", function),
-    ))
+/// `POST /rest/v1/rpc/:function` — Invoke a stored function or procedure with named JSON arguments.
+pub async fn rest_rpc(
+    State(state): State<AppState>,
+    Path(function): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    info!(function = %function, "REST RPC POST");
+
+    let args: serde_json::Map<String, serde_json::Value> = if body.is_empty() {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(serde_json::Value::Object(map)) => map,
+            Ok(serde_json::Value::Null) => serde_json::Map::new(),
+            Ok(_) => {
+                return Err(ApiError::bad_request(
+                    "RPC request body must be a JSON object of named arguments",
+                ))
+            }
+            Err(e) => return Err(ApiError::bad_request(format!("Invalid JSON body for RPC call: {e}"))),
+        }
+    };
+
+    let role = extract_rpc_role(&headers, &state)?;
+    let db = state.db.clone();
+    let result = crate::runtime_offload::offload_statement(move || {
+        crate::api::postgrest::execute_rpc(
+            db.as_ref(),
+            crate::api::postgrest::RpcMethod::Post,
+            role.as_deref(),
+            &function,
+            &args,
+        )
+    })?;
+    Ok(Json(result))
+}
+
+/// `GET /rest/v1/rpc/:function` — Invoke a read-only function with query-string named arguments.
+pub async fn rest_rpc_get(
+    State(state): State<AppState>,
+    Path(function): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    info!(function = %function, "REST RPC GET");
+
+    let args = crate::api::postgrest::parse_rpc_query_args(&params);
+    let role = extract_rpc_role(&headers, &state)?;
+    let db = state.db.clone();
+    let result = crate::runtime_offload::offload_statement(move || {
+        crate::api::postgrest::execute_rpc(
+            db.as_ref(),
+            crate::api::postgrest::RpcMethod::Get,
+            role.as_deref(),
+            &function,
+            &args,
+        )
+    })?;
+    Ok(Json(result))
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

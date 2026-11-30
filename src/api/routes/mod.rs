@@ -12,16 +12,22 @@ pub mod schema;
 pub mod vectors;
 pub mod webhooks;
 
+use crate::api::handlers::query_handler;
 use crate::api::openapi;
 use crate::api::server::AppState;
-use axum::Router;
+use axum::{routing::post, Router};
 
 /// Create v1 API routes
 pub fn v1_routes() -> Router<AppState> {
+    let databases_router = Router::new()
+        .route("/:name/query", post(query_handler::execute_database_query))
+        .route("/:name/execute", post(query_handler::execute_database_statement));
+
     Router::new()
         // Core database routes
         .nest("/branches", branches::routes())
         .nest("/branches", query::routes())
+        .nest("/databases", databases_router)
         .merge(data::routes())
         // Query management and cancellation
         .nest("/queries", cancellation::routes())
