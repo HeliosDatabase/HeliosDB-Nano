@@ -7682,7 +7682,9 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     if message.contains(crate::sql::planner::QUANTIFIED_UNSUPPORTED) {
         return sqlstate::FEATURE_NOT_SUPPORTED; // 0A000
     }
-    if message.contains(crate::sql::planner::FILTER_ON_NON_AGGREGATE_WINDOW) {
+    if message.contains(crate::sql::planner::FILTER_ON_NON_AGGREGATE_WINDOW)
+        || message.contains("cannot truncate a table referenced in a foreign key constraint")
+    {
         return sqlstate::FEATURE_NOT_SUPPORTED; // 0A000
     }
     if message.contains(crate::sql::planner::FILTER_ON_NON_AGGREGATE_PREFIX) {

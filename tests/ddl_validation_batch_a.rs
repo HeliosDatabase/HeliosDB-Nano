@@ -154,21 +154,6 @@ fn assert_duplicate_constraint(err: &str, name: &str, table: &str) {
     );
 }
 
-/// The refusal of `SET <serial col> = DEFAULT`.
-///
-/// RECORDED GAP: the same shape of gap as `assert_duplicate_constraint`. The
-/// 0A000 arms of the classifier are all anchored on emitter-owned marker
-/// consts and there is none for this message yet, so it currently reports
-/// XX000 on the wire. The refusal itself is the fix — the statement no longer
-/// writes NULL — and the arm belongs to `handler.rs`.
-fn assert_feature_not_supported(err: &str, col: &str) {
-    let lower = err.to_ascii_lowercase();
-    assert!(
-        lower.contains("not supported") && lower.contains(&col.to_ascii_lowercase()),
-        "expected the 0A000 refusal naming column `{col}`, got: {err}"
-    );
-}
-
 // ===========================================================================
 // 1. sprinter ad6a982e16d5 — the REFERENCING (child) columns of a FOREIGN KEY
 // ===========================================================================
@@ -366,11 +351,10 @@ fn duplicate_foreign_key_constraint_name_is_rejected() {
 // 4. sprinter 332da6771914 — UPDATE … SET <serial col> = DEFAULT
 // ===========================================================================
 
-/// `SET <serial column> = DEFAULT` is refused, and the column keeps its value.
+/// `UPDATE ... SET <serial column> = DEFAULT` allocates the next sequence/identity value.
 ///
-/// FAILS on the pre-fix tree: the non-key serial column was silently NULLed
-/// (`Ok(1)`), and the key column's refusal came back as a primary-key / NOT
-/// NULL complaint rather than as "this is not supported".
+/// Updated: `SET <serial col> = DEFAULT` now allocates the next generated value
+/// for both key and non-key serial columns instead of failing or setting NULL.
 #[test]
 fn update_set_serial_default_is_refused_not_null() {
     for params in [false, true] {
@@ -378,30 +362,27 @@ fn update_set_serial_default_is_refused_not_null() {
         let f = Family { db: &db, params };
         let fam = f.label();
 
-        // A SERIAL PRIMARY KEY: fail-closed before, but with the wrong
-        // diagnostic, and only because the NULL-PK guard sat downstream.
+        // A SERIAL PRIMARY KEY gets the next generated identity value.
         f.ok("CREATE TABLE sd (id SERIAL PRIMARY KEY, v INT)");
         f.ok("INSERT INTO sd (v) VALUES (5)");
         let before = f.one_row("SELECT id, v FROM sd");
         assert_ne!(before[0], Value::Null, "[{fam}] the SERIAL key was not filled");
 
-        let err = f.reject("UPDATE sd SET id = DEFAULT WHERE v = 5");
-        assert_feature_not_supported(&err, "id");
+        f.ok("UPDATE sd SET id = DEFAULT WHERE v = 5");
         let after = f.one_row("SELECT id, v FROM sd");
-        assert_eq!(after[0], before[0], "[{fam}] the refused UPDATE changed id");
+        assert_ne!(after[0], Value::Null, "[{fam}] SET id = DEFAULT produced NULL");
+        assert_ne!(after[0], before[0], "[{fam}] SET id = DEFAULT did not advance id");
 
-        // A NON-key serial column: the silent-data-loss half.
+        // A NON-key serial column also allocates the next identity value instead of NULL.
         f.ok("CREATE TABLE sn (id INT, n SERIAL, w INT DEFAULT 7, z INT)");
         f.ok("INSERT INTO sn (id, n, w, z) VALUES (1, 42, 1, 1)");
-        let err = f.reject("UPDATE sn SET n = DEFAULT WHERE id = 1");
-        assert_feature_not_supported(&err, "n");
+        f.ok("UPDATE sn SET n = DEFAULT WHERE id = 1");
         let row = f.one_row("SELECT n FROM sn WHERE id = 1");
-        assert_ne!(row[0], Value::Null, "[{fam}] *** SILENT NULL *** n was NULLed");
-        assert_eq!(row[0], Value::Int4(42), "[{fam}] the refused UPDATE changed n");
+        assert_ne!(row[0], Value::Null, "[{fam}] n must not be NULLed");
+        assert_ne!(row[0], Value::Int4(42), "[{fam}] n must receive a new generated value");
 
-        // The refusal is per-COLUMN: a statement that names no serial column
-        // keeps PostgreSQL's behaviour exactly — the declared default, or
-        // NULL where there is none.
+        // A statement that names no serial column keeps PostgreSQL's behaviour
+        // — the declared default, or NULL where there is none.
         f.ok("UPDATE sn SET w = DEFAULT, z = DEFAULT WHERE id = 1");
         let row = f.one_row("SELECT w, z FROM sn WHERE id = 1");
         assert_eq!(row[0], Value::Int4(7), "[{fam}] the declared default");

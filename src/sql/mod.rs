@@ -32,6 +32,7 @@ pub mod partition; // Declarative partitioning: key, bounds, routing, hash, prun
 pub mod partition_plan; // Scans of partitioned tables and partition pruning
 pub mod planner;
 pub mod procedural;
+pub(crate) mod quantified;
 pub mod query_cache;
 pub(crate) mod returning; // ONE binding of a RETURNING list for RowDescription + DataRow (GH#23)
 pub mod routine_cache;
@@ -42,11 +43,13 @@ pub mod settings;
 pub(crate) mod sql_scan; // Words and literals of a statement, for the grammars the SQL parser lacks
 pub mod sqlite_compat;
 pub mod system_tables;
+pub(crate) mod table_func_args;
 pub mod temp_tables; // sprinter 1703dba8e82d: session-private CREATE TEMPORARY TABLE
 pub mod trigger_exec; // what a trigger runs, and the trigger function's world
 pub mod trigger_syntax; // trigger statements the grammar cannot take as written
 pub mod trigger_views; // rows of information_schema.triggers and pg_trigger
 pub mod triggers;
+pub(crate) mod truncate_plan;
 pub mod type_inference; // Named-counter store for CREATE SEQUENCE / nextval / currval / setval
                         // Process-scoped handle that lets the session-less evaluator invoke a
                         // user-defined function. Consulted ONLY from the terminal arm of scalar

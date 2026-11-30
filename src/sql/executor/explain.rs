@@ -82,7 +82,7 @@ pub(super) fn handle_explain(
     // Spec R5.3: TRUNCATE runs through `ddl::handle_truncate`, which deletes at
     // once and ignores the statement's transaction, so `BEGIN; EXPLAIN ANALYZE
     // TRUNCATE t; ROLLBACK` emptied `t` for good. Refused before anything runs.
-    if options.analyze && matches!(plan, LogicalPlan::Truncate { .. }) {
+    if options.analyze && matches!(plan, LogicalPlan::Truncate { .. } | LogicalPlan::TruncateTables { .. }) {
         return Err(crate::Error::explain_analyze_unsupported("TRUNCATE"));
     }
 

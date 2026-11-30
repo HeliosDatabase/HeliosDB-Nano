@@ -2940,6 +2940,7 @@ impl EmbeddedDatabase {
                 | sql::LogicalPlan::CreateTrigger { .. }
                 | sql::LogicalPlan::DropTrigger { .. }
                 | sql::LogicalPlan::Truncate { .. }
+                | sql::LogicalPlan::TruncateTables { .. }
                 | sql::LogicalPlan::CreateMaterializedView { .. }
                 | sql::LogicalPlan::DropMaterializedView { .. }
                 // Regular (non-materialized) views are INLINED into query plans
@@ -7597,6 +7598,113 @@ impl EmbeddedDatabase {
         Ok(truncated_row_ids.len() as u64)
     }
 
+    fn execute_truncate_tables_in_txn(
+        &self,
+        txn: Option<&storage::Transaction>,
+        table_names: &[String],
+        restart_identity: bool,
+        cascade: bool,
+        skip_fast_paths: bool,
+    ) -> Result<()> {
+        let targets = sql::truncate_plan::expand_truncate_targets(&self.storage, table_names, cascade)?;
+        let catalog = self.storage.catalog();
+        for table_name in &targets {
+            let schema = catalog.get_table_schema(table_name)?;
+            let _trg = self.trigger_statement(table_name, sql::trigger_exec::TriggerOp::Truncate, &[], &schema, txn)?;
+            if let Some(view) = self.storage.branch_view()? {
+                view.truncate(txn, table_name, &schema)?;
+            } else if let Some(active_txn) = txn {
+                self.truncate_main_in_transaction(active_txn, table_name, skip_fast_paths)?;
+            } else {
+                let mut executor =
+                    sql::Executor::with_storage(&self.storage).with_timeout(self.effective_statement_timeout_ms());
+                executor.execute(&sql::LogicalPlan::TruncateTables {
+                    table_names: std::slice::from_ref(table_name).to_vec(),
+                    restart_identity,
+                    cascade: false,
+                })?;
+                continue;
+            }
+            if restart_identity {
+                sql::truncate_plan::restart_table_identities(&self.storage, table_name)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_update_assignment_value(
+        &self,
+        value_expr: &sql::LogicalExpr,
+        col_name: &str,
+        old_tuple: &Tuple,
+        schema: &Schema,
+        table_name: &str,
+        params: &[Value],
+        txn: Option<&storage::Transaction>,
+        evaluator: &sql::Evaluator,
+    ) -> Result<(usize, Value)> {
+        let col_index = evaluator
+            .schema()
+            .get_column_index(col_name)
+            .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
+        let target_col = schema
+            .get_column_at(col_index)
+            .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
+
+        if matches!(value_expr, sql::LogicalExpr::DefaultValue) {
+            if self
+                .storage
+                .catalog()
+                .is_identity_column(table_name, &target_col.name)?
+            {
+                let row_id = if let Some(active_txn) = txn {
+                    let id = self.storage.next_row_id_volatile(table_name);
+                    self.storage
+                        .stage_row_counter_in_transaction(table_name, id, active_txn)?;
+                    id
+                } else {
+                    self.storage.next_row_id(table_name)?
+                };
+                crate::note_session_lastval(row_id as i64);
+                let filled = match target_col.data_type {
+                    DataType::Int2 => Value::Int2(row_id as i16),
+                    DataType::Int4 => Value::Int4(row_id as i32),
+                    DataType::Int8 => Value::Int8(row_id as i64),
+                    DataType::Float4 => Value::Float4(row_id as f32),
+                    DataType::Float8 => Value::Float8(row_id as f64),
+                    DataType::Numeric => Value::Numeric(row_id.to_string()),
+                    _ => crate::pk_autofill_value(table_name, target_col, row_id)?,
+                };
+                return Ok((col_index, filled));
+            }
+            return Ok((col_index, Value::Null));
+        }
+
+        let bound =
+            self.materialize_scalar_subqueries_for_row(value_expr, old_tuple, schema, table_name, params, txn)?;
+        let mut new_value = evaluator.evaluate(&bound, old_tuple)?;
+        let target_type = &target_col.data_type;
+        let needs_cast = !matches!(&new_value, Value::Null)
+            && !matches!(
+                (&new_value, target_type),
+                (Value::Int2(_), DataType::Int2)
+                    | (Value::Int4(_), DataType::Int4)
+                    | (Value::Int8(_), DataType::Int8)
+                    | (Value::Float4(_), DataType::Float4)
+                    | (Value::Float8(_), DataType::Float8)
+                    | (Value::String(_), DataType::Text | DataType::Varchar(_))
+                    | (Value::Boolean(_), DataType::Boolean)
+                    | (Value::Json(_), DataType::Json | DataType::Jsonb)
+                    | (Value::Timestamp(_), DataType::Timestamp | DataType::Timestamptz)
+                    | (Value::Date(_), DataType::Date)
+            );
+        if needs_cast {
+            new_value = evaluator.cast_value(new_value, target_type)?;
+        }
+        Ok((col_index, new_value))
+    }
+
     fn replay_art_undo(&self, undo_entries: Vec<ArtUndoOp>) {
         for op in undo_entries.into_iter().rev() {
             match op {
@@ -12243,48 +12351,16 @@ impl EmbeddedDatabase {
                         // Create new tuple with updated values
                         let mut new_tuple = old_tuple.clone();
                         for (col_name, value_expr) in assignments {
-                            // Resolve any scalar subqueries (including
-                            // correlated ones) against the outer row
-                            // first — substitutes `outer_table.col`
-                            // refs with literals and executes the
-                            // plan once per row. No-op for expressions
-                            // without subqueries.
-                            let bound = self.materialize_scalar_subqueries_for_row(
+                            let (col_index, new_value) = self.evaluate_update_assignment_value(
                                 value_expr,
+                                col_name,
                                 &old_tuple,
                                 &schema,
                                 table_name,
                                 &[],
                                 Some(txn),
+                                &evaluator,
                             )?;
-                            let mut new_value = evaluator.evaluate(&bound, &old_tuple)?;
-                            let col_index = evaluator
-                                .schema()
-                                .get_column_index(col_name)
-                                .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
-                            // Auto-cast SET values to target column type (B34).
-                            let target_col = schema
-                                .get_column_at(col_index)
-                                .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
-                            let target_type = &target_col.data_type;
-                            let needs_cast = !matches!(&new_value, Value::Null)
-                                && !matches!(
-                                    (&new_value, target_type),
-                                    (Value::Vector(_), DataType::Vector(_))
-                                        | (Value::Int2(_), DataType::Int2)
-                                        | (Value::Int4(_), DataType::Int4)
-                                        | (Value::Int8(_), DataType::Int8)
-                                        | (Value::Float4(_), DataType::Float4)
-                                        | (Value::Float8(_), DataType::Float8)
-                                        | (Value::String(_), DataType::Text | DataType::Varchar(_))
-                                        | (Value::Boolean(_), DataType::Boolean)
-                                        | (Value::Json(_), DataType::Json | DataType::Jsonb)
-                                        | (Value::Timestamp(_), DataType::Timestamp | DataType::Timestamptz)
-                                        | (Value::Date(_), DataType::Date)
-                                );
-                            if needs_cast {
-                                new_value = evaluator.cast_value(new_value, target_type)?;
-                            }
                             *new_tuple
                                 .values
                                 .get_mut(col_index)
@@ -12974,43 +13050,27 @@ impl EmbeddedDatabase {
             sql::LogicalPlan::ReleaseSavepoint { ref name } => Self::savepoint_release(txn, name).map(|()| 0),
             sql::LogicalPlan::RollbackToSavepoint { ref name } => self.savepoint_rollback_to(txn, name).map(|()| 0),
             sql::LogicalPlan::Truncate { ref table_name } => {
-                // TRUNCATE within a transaction: buffer all row deletes in write set
-                // so they can be rolled back if the transaction is aborted
-                let catalog = self.storage.catalog();
-                let schema = catalog.get_table_schema(table_name)?;
-                // TRUNCATE fires statement-level triggers only.
-                let _trg = self.trigger_statement(
-                    table_name,
-                    sql::trigger_exec::TriggerOp::Truncate,
-                    &[],
-                    &schema,
+                self.execute_truncate_tables_in_txn(
                     Some(txn),
+                    std::slice::from_ref(table_name),
+                    false,
+                    false,
+                    skip_fast_paths,
                 )?;
-                // sprinter 6bc4a4040eb7 (B2): on a branch TRUNCATE empties the
-                // table ON THE BRANCH only — a staged tombstone for every row the
-                // branch sees, the branch's own images dropped — and leaves main,
-                // main's ART, its columnar side data and the logical WAL alone.
-                // This arm used to stage deletes of MAIN's `data:` keys and clear
-                // main's ART indexes: TRUNCATE on a branch destroyed main's rows.
-                if let Some(view) = self.storage.branch_view()? {
-                    let count = view.truncate(Some(txn), table_name, &schema)?;
-                    tracing::debug!(
-                        table = table_name.as_str(),
-                        branch = view.name(),
-                        rows = count,
-                        "TRUNCATE staged branch tombstones in txn"
-                    );
-                    return Ok(0);
-                }
-                // sprinter 6bc4a4040eb7 (B2 follow-up): main's in-transaction
-                // TRUNCATE is ONE body both executor families run
-                // (`truncate_main_in_transaction`) — the params family's
-                // in-transaction arm used to fall through to
-                // `ddl::handle_truncate`, which deletes at once. Only an explicit
-                // transaction (`skip_fast_paths`) needs the per-row index undo.
-                self.truncate_main_in_transaction(txn, table_name, skip_fast_paths)?;
-                // DDL-like contract (PostgreSQL parity): TRUNCATE reports no
-                // affected-row count, in or out of a transaction.
+                Ok(0)
+            }
+            sql::LogicalPlan::TruncateTables {
+                ref table_names,
+                restart_identity,
+                cascade,
+            } => {
+                self.execute_truncate_tables_in_txn(
+                    Some(txn),
+                    table_names,
+                    *restart_identity,
+                    *cascade,
+                    skip_fast_paths,
+                )?;
                 Ok(0)
             }
             sql::LogicalPlan::CreateDatabase { name, if_not_exists } => {
@@ -22686,7 +22746,8 @@ impl EmbeddedDatabase {
             sql::LogicalPlan::InsertSelect { .. }
             | sql::LogicalPlan::Update { .. }
             | sql::LogicalPlan::Delete { .. }
-            | sql::LogicalPlan::Truncate { .. } => true,
+            | sql::LogicalPlan::Truncate { .. }
+            | sql::LogicalPlan::TruncateTables { .. } => true,
             _ => false,
         };
         statement_writes_rows && !self.global_txn_visible()
@@ -24214,48 +24275,9 @@ impl EmbeddedDatabase {
                         let old_tuple = tuple.clone();
                         let mut tuple = tuple;
                         for (col_name, value_expr) in assignments {
-                            // Every SET expression reads the row as it was before
-                            // the statement (as the text family's arm does), so
-                            // `SET a = a + 1, b = a` gives `b` the old `a`.
-                            let bound = self.materialize_scalar_subqueries_for_row(
-                                value_expr, &old_tuple, &schema, table_name, params, active_txn,
+                            let (col_index, new_value) = self.evaluate_update_assignment_value(
+                                value_expr, col_name, &old_tuple, &schema, table_name, params, active_txn, &evaluator,
                             )?;
-                            let mut new_value = evaluator.evaluate(&bound, &old_tuple)?;
-                            let col_index = evaluator
-                                .schema()
-                                .get_column_index(col_name)
-                                .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
-                            // Auto-cast SET values to the target
-                            // column type (B34). Drizzle binds
-                            // JavaScript `Date`s as ISO 8601 strings
-                            // against TIMESTAMP columns — without an
-                            // explicit cast the storage layer ended
-                            // up persisting NULL. INSERT already does
-                            // this; UPDATE must match.
-                            let target_col = schema
-                                .get_column_at(col_index)
-                                .ok_or_else(|| Error::query_execution(format!("Column '{}' not found", col_name)))?;
-                            let target_type = &target_col.data_type;
-                            let needs_cast = match (&new_value, target_type) {
-                                (Value::Null, _) => false,
-                                (Value::Vector(_), DataType::Vector(_)) => true,
-                                (Value::String(_), DataType::Vector(_)) => true,
-                                (Value::String(_), DataType::Json | DataType::Jsonb) => true,
-                                (Value::Int2(_), DataType::Int2) => false,
-                                (Value::Int4(_), DataType::Int4) => false,
-                                (Value::Int8(_), DataType::Int8) => false,
-                                (Value::Float4(_), DataType::Float4) => false,
-                                (Value::Float8(_), DataType::Float8) => false,
-                                (Value::String(_), DataType::Text | DataType::Varchar(_)) => false,
-                                (Value::Boolean(_), DataType::Boolean) => false,
-                                (Value::Json(_), DataType::Json | DataType::Jsonb) => false,
-                                (Value::Timestamp(_), DataType::Timestamp | DataType::Timestamptz) => false,
-                                (Value::Date(_), DataType::Date) => false,
-                                _ => true,
-                            };
-                            if needs_cast {
-                                new_value = evaluator.cast_value(new_value, target_type)?;
-                            }
                             if let Some(slot) = tuple.values.get_mut(col_index) {
                                 *slot = new_value;
                             }
@@ -24997,13 +25019,18 @@ impl EmbeddedDatabase {
             // ROLLBACK` over the extended protocol restored nothing. Spec R5.4
             // (decision 10): an autocommit main TRUNCATE runs in its own implicit
             // transaction now and comes here too, so it is one write group.
-            sql::LogicalPlan::Truncate { table_name }
+            sql::LogicalPlan::Truncate { .. } | sql::LogicalPlan::TruncateTables { .. }
                 if self.storage.is_branch_active() || session_txn.is_some() || self.global_txn_visible() =>
             {
-                let schema = self.storage.catalog().get_table_schema(table_name)?;
-                // The global slot only when this caller owns it and does not
-                // already hold its mutex (a trigger body re-entering from
-                // `execute()`), exactly as the InsertSelect arm decides.
+                let (table_names, restart_identity, cascade) = match plan {
+                    sql::LogicalPlan::Truncate { table_name } => (std::slice::from_ref(table_name), false, false),
+                    sql::LogicalPlan::TruncateTables {
+                        table_names,
+                        restart_identity,
+                        cascade,
+                    } => (table_names.as_slice(), *restart_identity, *cascade),
+                    _ => unreachable!(),
+                };
                 let can_read_global_txn = self.global_txn_visible() && !GLOBAL_TXN_LOCK_HELD.with(|held| held.get());
                 let mut _txn_guard = None;
                 let active_txn: Option<&storage::Transaction> = match session_txn {
@@ -25014,38 +25041,8 @@ impl EmbeddedDatabase {
                     }
                     None => None,
                 };
-                // TRUNCATE fires statement-level triggers only.
-                let _trg = self.trigger_statement(
-                    table_name,
-                    sql::trigger_exec::TriggerOp::Truncate,
-                    &[],
-                    &schema,
-                    active_txn,
-                )?;
-                if let Some(view) = self.storage.branch_view()? {
-                    view.truncate(active_txn, table_name, &schema)?;
-                    return Ok((0, Vec::new()));
-                }
-                match active_txn {
-                    // Spec R5.3 / R5.4: one body for both families. An autocommit
-                    // statement's own transaction (the params family's implicit one,
-                    // decision 10) clears the indexes once, after its commit is
-                    // written, as the text family's autocommit TRUNCATE does; a
-                    // session or global transaction removes each row with an undo
-                    // entry, which a ROLLBACK replays.
-                    Some(txn) => {
-                        self.truncate_main_in_transaction(txn, table_name, !txn.is_statement_scoped())?;
-                    }
-                    None => {
-                        // The global transaction is this caller's but its mutex
-                        // is already held on this thread (a trigger body
-                        // re-entering from `execute()`): the autocommit route,
-                        // exactly as the catch-all runs it.
-                        let mut executor = sql::Executor::with_storage(&self.storage)
-                            .with_timeout(self.effective_statement_timeout_ms());
-                        executor.execute(plan)?;
-                    }
-                }
+                let explicit = active_txn.is_some_and(|txn| !txn.is_statement_scoped());
+                self.execute_truncate_tables_in_txn(active_txn, table_names, restart_identity, cascade, explicit)?;
                 Ok((0, Vec::new()))
             }
             _ => {
@@ -34268,6 +34265,23 @@ impl EmbeddedDatabase {
                 negated,
             } => {
                 let rows = self.run_bound_subquery(subquery, outer_row, outer_schema, outer_table, params, txn)?;
+                if let Some((op, all, real_left)) = sql::quantified::unpack_subquery_lhs(inner) {
+                    let materialized_left = self.materialize_scalar_subqueries_for_row(
+                        real_left,
+                        outer_row,
+                        outer_schema,
+                        outer_table,
+                        params,
+                        txn,
+                    )?;
+                    return Ok(sql::quantified::pack_materialized_subquery_quantified(
+                        sql::planner::QUANTIFIED_MARKER_FUNCTION,
+                        op,
+                        all,
+                        materialized_left,
+                        rows,
+                    ));
+                }
                 let inner = self.materialize_scalar_subqueries_for_row(
                     inner,
                     outer_row,

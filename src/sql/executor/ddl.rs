@@ -1074,127 +1074,37 @@ pub(super) fn handle_drop_tables(
     Ok(empty_ddl_result(executor))
 }
 
-/// Handle TRUNCATE logical plan node
+/// Handle single-table `TRUNCATE` logical plan node.
 pub(super) fn handle_truncate(executor: &Executor, table_name: &str) -> Result<Box<dyn PhysicalOperator>> {
-    if let Some(storage) = executor.storage() {
-        // Direct executors do not pass through EmbeddedDatabase's statement
-        // scope. Bind an attached transaction BEFORE taking the exclusive lock,
-        // so the same owner keeps it through commit/rollback.
-        let _txn_locks = executor
-            .transaction()
-            .map(crate::storage::Transaction::bind_table_locks);
-        // Spec R5.1: whatever route got here holds the table exclusively: both DML
-        // families took it at their statement, and this keeps a route that did not
-        // (an executor driven directly, `query_params`) from deleting beside a writer.
-        let _table_lock = storage.lock_tables_exclusive(storage.statement_lock_level(), &[table_name], "TRUNCATE")?;
-        let catalog = storage.catalog();
+    handle_truncate_tables(executor, &[table_name.to_string()], false, false)
+}
 
-        // Check if table exists
-        let schema = match catalog.get_table_schema(table_name) {
-            Ok(schema) => schema,
-            Err(_) => return Err(Error::query_execution(format!("Table '{}' does not exist", table_name))),
-        };
+/// Handle `TRUNCATE a, b [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
+pub(super) fn handle_truncate_tables(
+    executor: &Executor,
+    table_names: &[String],
+    restart_identity: bool,
+    cascade: bool,
+) -> Result<Box<dyn PhysicalOperator>> {
+    let Some(storage) = executor.storage() else {
+        return Err(Error::query_execution("No storage engine available"));
+    };
 
-        // sprinter 6bc4a4040eb7 (phase B2): on a branch TRUNCATE empties the
-        // table on THE BRANCH only (PostgreSQL semantics): a tombstone for
-        // every row the branch sees, the branch's own images dropped — staged
-        // in the statement's transaction when there is one, so ROLLBACK
-        // restores the rows. Main's rows, ART, columnar side data, pushdown
-        // structures and the logical WAL are untouched. This path used to
-        // delete MAIN's `data:` keys from a branch session (data loss).
-        if let Some(view) = storage.branch_view()? {
-            view.truncate(executor.transaction(), table_name, &schema)?;
-            return Ok(Box::new(
-                ScanOperator::new(
-                    "".to_string(),
-                    Arc::new(crate::Schema { columns: vec![] }),
-                    None,
-                    vec![],
-                    vec![],
-                )
-                .with_timeout(executor.timeout_ctx()),
-            ));
-        }
+    let targets = crate::sql::truncate_plan::expand_truncate_targets(storage, table_names, cascade)?;
 
-        // Direct executors (including EXPLAIN ANALYZE) must stage exactly as
-        // the public statement funnels do. The transaction's commit owns row
-        // tombstones, columnar changes, versions, one snapshot and Truncate WAL.
-        // No index or cache is published when this statement/transaction aborts.
-        let owned = if executor.transaction().is_none() {
-            Some(storage.begin_autocommit_transaction()?)
-        } else {
-            None
-        };
-        let txn = executor
-            .transaction()
-            .or(owned.as_ref())
-            .ok_or_else(|| Error::internal("TRUNCATE has no staging transaction"))?;
-        txn.set_vector_row_context(storage.vector_row_context());
-        let committed = storage.scan_table_with_schema(table_name, &schema)?;
-        let shape = storage.row_shape(table_name, schema.columns.len())?;
-        let rows = txn.merge_with_write_set_shaped(table_name, committed, &shape)?;
-        let mut ids = Vec::with_capacity(rows.len());
-        for tuple in &rows {
-            let Some(id) = tuple.row_id else {
-                continue;
-            };
-            txn.delete(format!("data:{table_name}:{id}").into_bytes())?;
-            ids.push(id);
-        }
-        storage.stage_columnar_deletes_grouped_in_transaction(table_name, &ids, &schema, txn)?;
-        txn.log_on_commit(crate::storage::WalOperation::Truncate {
-            table: table_name.to_string(),
-        });
-        // Direct executors have no EmbeddedDatabase ART journal. Reconcile
-        // their table from committed rows plus the RESTORED write set on abort,
-        // after the caller has undone any later ordinary DML index changes.
-        // This also handles an uncertain failed write by reading actual data.
-        txn.on_rollback(storage.truncate_rollback_reconciler(table_name.to_string(), ids.clone()));
-        let owner = txn.transaction_id();
-        let art = Arc::clone(storage.art_indexes());
-        // This cleanup must survive ROLLBACK TO even when that truncates the
-        // after-commit publication hooks. The holds own no durable data.
-        txn.on_end(move || art.release_holds_of(owner));
-        if txn.first_index_key_hold() {
-            let art = Arc::clone(storage.art_indexes());
-            txn.after_commit(move || art.release_holds_of(owner));
-        }
-        txn.note_index_key_removal(table_name);
-        for tuple in &rows {
-            let Some(id) = tuple.row_id else {
-                continue;
-            };
-            let columns = schema
-                .columns
-                .iter()
-                .zip(&tuple.values)
-                .map(|(column, value)| (column.name.clone(), value.clone()))
-                .collect();
-            storage
-                .art_indexes()
-                .on_delete_holding(table_name, id, &columns, owner)
-                .map_err(|e| Error::constraint_violation(e.to_string()))?;
-        }
-        txn.after_write_attempt(storage.truncate_write_attempt_publication(table_name.to_string()));
-        let vectors = Arc::clone(storage.vector_indexes_arc());
-        let table = table_name.to_string();
-        txn.after_commit(move || {
-            // Only the removed row ids leave the vector indexes. ART removals
-            // already happened under held keys, so later INSERTs keep their keys.
-            if vectors.table_has_indexes(&table) {
-                for tuple in &rows {
-                    if let Some(id) = tuple.row_id {
-                        vectors.on_row_delete_staged(&table, id, Some(&schema), Some(tuple));
-                    }
-                }
-            }
-        });
-        if let Some(txn) = owned {
-            txn.commit()?;
-        }
+    // Direct executors do not pass through EmbeddedDatabase's statement
+    // scope. Bind an attached transaction BEFORE taking the exclusive locks,
+    // so the same owner keeps them through commit/rollback.
+    let _txn_locks = executor
+        .transaction()
+        .map(crate::storage::Transaction::bind_table_locks);
+    let mut lock_names: Vec<&str> = targets.iter().map(String::as_str).collect();
+    lock_names.sort_unstable();
+    lock_names.dedup();
+    let _table_lock = storage.lock_tables_exclusive(storage.statement_lock_level(), &lock_names, "TRUNCATE")?;
 
-        // Return empty result set for DDL
-        Ok(Box::new(
+    let empty_scan = || {
+        Box::new(
             ScanOperator::new(
                 "".to_string(),
                 Arc::new(crate::Schema { columns: vec![] }),
@@ -1203,10 +1113,107 @@ pub(super) fn handle_truncate(executor: &Executor, table_name: &str) -> Result<B
                 vec![],
             )
             .with_timeout(executor.timeout_ctx()),
-        ))
-    } else {
-        Err(Error::query_execution("No storage engine available"))
+        )
+    };
+
+    if let Some(view) = storage.branch_view()? {
+        let catalog = storage.catalog();
+        for table_name in &targets {
+            let schema = catalog.get_table_schema(table_name)?;
+            view.truncate(executor.transaction(), table_name, &schema)?;
+            if restart_identity {
+                crate::sql::truncate_plan::restart_table_identities(storage, table_name)?;
+            }
+        }
+        return Ok(empty_scan());
     }
+
+    let owned = if executor.transaction().is_none() {
+        Some(storage.begin_autocommit_transaction()?)
+    } else {
+        None
+    };
+    let txn = executor
+        .transaction()
+        .or(owned.as_ref())
+        .ok_or_else(|| Error::internal("TRUNCATE has no staging transaction"))?;
+
+    for table_name in &targets {
+        truncate_single_table_in_txn(storage, txn, table_name)?;
+        if restart_identity {
+            crate::sql::truncate_plan::restart_table_identities(storage, table_name)?;
+        }
+    }
+    if let Some(txn) = owned {
+        txn.commit()?;
+    }
+
+    Ok(empty_scan())
+}
+
+fn truncate_single_table_in_txn(
+    storage: &crate::storage::StorageEngine,
+    txn: &crate::storage::Transaction,
+    table_name: &str,
+) -> Result<()> {
+    let schema = storage
+        .catalog()
+        .get_table_schema(table_name)
+        .map_err(|_| Error::query_execution(format!("Table '{}' does not exist", table_name)))?;
+
+    txn.set_vector_row_context(storage.vector_row_context());
+    let committed = storage.scan_table_with_schema(table_name, &schema)?;
+    let shape = storage.row_shape(table_name, schema.columns.len())?;
+    let rows = txn.merge_with_write_set_shaped(table_name, committed, &shape)?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for tuple in &rows {
+        let Some(id) = tuple.row_id else {
+            continue;
+        };
+        txn.delete(format!("data:{table_name}:{id}").into_bytes())?;
+        ids.push(id);
+    }
+    storage.stage_columnar_deletes_grouped_in_transaction(table_name, &ids, &schema, txn)?;
+    txn.log_on_commit(crate::storage::WalOperation::Truncate {
+        table: table_name.to_string(),
+    });
+    txn.on_rollback(storage.truncate_rollback_reconciler(table_name.to_string(), ids));
+    let owner = txn.transaction_id();
+    let art = Arc::clone(storage.art_indexes());
+    txn.on_end(move || art.release_holds_of(owner));
+    if txn.first_index_key_hold() {
+        let art = Arc::clone(storage.art_indexes());
+        txn.after_commit(move || art.release_holds_of(owner));
+    }
+    txn.note_index_key_removal(table_name);
+    for tuple in &rows {
+        let Some(id) = tuple.row_id else {
+            continue;
+        };
+        let columns = schema
+            .columns
+            .iter()
+            .zip(&tuple.values)
+            .map(|(column, value)| (column.name.clone(), value.clone()))
+            .collect();
+        storage
+            .art_indexes()
+            .on_delete_holding(table_name, id, &columns, owner)
+            .map_err(|e| Error::constraint_violation(e.to_string()))?;
+    }
+    txn.after_write_attempt(storage.truncate_write_attempt_publication(table_name.to_string()));
+    let vectors = Arc::clone(storage.vector_indexes_arc());
+    let table = table_name.to_string();
+    txn.after_commit(move || {
+        if vectors.table_has_indexes(&table) {
+            for tuple in &rows {
+                if let Some(id) = tuple.row_id {
+                    vectors.on_row_delete_staged(&table, id, Some(&schema), Some(tuple));
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 // =============================================================================

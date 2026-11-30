@@ -360,6 +360,8 @@ impl Parser {
                     .or_else(|| crate::rls::command::rewrite_alter_view_owner(&processed_sql))
                     .or_else(|| super::alter_column_plan::rewrite_unparsed_forms(&processed_sql))
                     .or_else(|| crate::generated_columns::rewrite_virtual(&processed_sql))
+                    .or_else(|| super::quantified::rewrite_like_all(&processed_sql))
+                    .or_else(|| super::table_func_args::rewrite_colon_assign_named_args(&processed_sql))
                     .map(|s| (s, false))
                     .or_else(|| Self::rewrite_fk_default_referenced_columns(&processed_sql).map(|s| (s, true)));
                 match rewritten {

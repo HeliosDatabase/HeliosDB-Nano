@@ -790,13 +790,13 @@ impl Evaluator {
 
     /// Evaluate a scalar function
     fn evaluate_scalar_function(&self, fun: &str, args: &[LogicalExpr], tuple: &Tuple) -> Result<Value> {
+        if fun == QUANTIFIED_MARKER_FUNCTION {
+            return super::quantified::evaluate_quantified_call(self, args, tuple);
+        }
+
         // Evaluate all arguments
         let arg_values: Result<Vec<Value>> = args.iter().map(|arg| self.evaluate(arg, tuple)).collect();
         let arg_values = arg_values?;
-
-        if fun == QUANTIFIED_MARKER_FUNCTION {
-            return self.evaluate_quantified(&arg_values);
-        }
 
         // KanttBan #23 (v3.31.1 phase 1): drizzle-kit / psql /
         // pgAdmin call several pg_catalog helpers both with and
@@ -856,8 +856,8 @@ impl Evaluator {
             "jsonb_set" | "json_set" => self.jsonb_set(&arg_values),
             "jsonb_concat" => self.jsonb_concat(&arg_values),
             "jsonb_delete" => self.jsonb_delete(&arg_values),
-            "jsonb_each" => self.jsonb_each(&arg_values),
-            "jsonb_each_text" => self.jsonb_each_text(&arg_values),
+            "jsonb_each" | "json_each" => self.jsonb_each(&arg_values),
+            "jsonb_each_text" | "json_each_text" => self.jsonb_each_text(&arg_values),
 
             // Vector distance functions
             "cosine_similarity" => self.vector_cosine_similarity(&arg_values),
@@ -6439,7 +6439,7 @@ impl Evaluator {
     /// Needed because text-protocol clients (psycopg) send a bound list
     /// parameter for `col = ANY($1)` as this text form rather than a decoded
     /// array. See NANO-DEFICIENCIES A1.
-    fn parse_pg_text_array(s: &str) -> Option<Vec<Value>> {
+    pub(crate) fn parse_pg_text_array(s: &str) -> Option<Vec<Value>> {
         let inner = s.trim().strip_prefix('{')?.strip_suffix('}')?;
         let mut out = Vec::new();
         if inner.trim().is_empty() {
@@ -6490,83 +6490,6 @@ impl Evaluator {
             }
         }
         Some(out)
-    }
-
-    /// v01.10: `left op ANY / ALL (elements)` with PostgreSQL's three-valued
-    /// rule. `args`: operator symbol, ALL flag, left value, then `"array"` and
-    /// one array value (a `Value::Array` or `{a,b}` text), or `"list"` and the
-    /// elements. An element given as text is read as the left value's type
-    /// first, as PostgreSQL types an untyped array literal by the other operand.
-    fn evaluate_quantified(&self, args: &[Value]) -> Result<Value> {
-        use super::BinaryOperator;
-        let malformed = || Error::query_execution("malformed ANY/ALL marker");
-        let (op, all, left, mode, rest) = match args {
-            [Value::String(op), Value::Boolean(all), left, Value::String(mode), rest @ ..] => {
-                (op.as_str(), *all, left, mode.as_str(), rest)
-            }
-            _ => return Err(malformed()),
-        };
-        let op = match op {
-            "=" => BinaryOperator::Eq,
-            "<>" => BinaryOperator::NotEq,
-            "<" => BinaryOperator::Lt,
-            "<=" => BinaryOperator::LtEq,
-            ">" => BinaryOperator::Gt,
-            ">=" => BinaryOperator::GtEq,
-            _ => return Err(malformed()),
-        };
-        let owned;
-        let elements: &[Value] = match mode {
-            "list" => rest,
-            "array" => match rest.first() {
-                Some(Value::Null) => return Ok(Value::Null),
-                Some(Value::Array(values)) => values,
-                Some(Value::String(text)) => {
-                    owned = Self::parse_pg_text_array(text)
-                        .ok_or_else(|| Error::query_execution(format!("malformed array literal: \"{text}\"")))?;
-                    &owned
-                }
-                Some(other) => {
-                    return Err(Error::query_execution(format!(
-                        "ANY/ALL expects an array expression, got {other:?}"
-                    )))
-                }
-                None => return Err(malformed()),
-            },
-            _ => return Err(malformed()),
-        };
-        if elements.is_empty() {
-            return Ok(Value::Boolean(all));
-        }
-        if matches!(left, Value::Null) {
-            return Ok(Value::Null);
-        }
-        let left_type = left.data_type();
-        let mut saw_null = false;
-        for element in elements {
-            let element = match element {
-                Value::String(_) if !matches!(left, Value::String(_)) => self
-                    .cast_value(element.clone(), &left_type)
-                    .unwrap_or_else(|_| element.clone()),
-                other => other.clone(),
-            };
-            match self.evaluate_binary_op(left, &op, &element)? {
-                Value::Boolean(true) if !all => return Ok(Value::Boolean(true)),
-                Value::Boolean(false) if all => return Ok(Value::Boolean(false)),
-                Value::Boolean(_) => {}
-                Value::Null => saw_null = true,
-                other => {
-                    return Err(Error::query_execution(format!(
-                        "ANY/ALL comparison did not yield a boolean: {other:?}"
-                    )))
-                }
-            }
-        }
-        if saw_null {
-            Ok(Value::Null)
-        } else {
-            Ok(Value::Boolean(all))
-        }
     }
 
     fn values_equal(&self, left: &Value, right: &Value) -> bool {

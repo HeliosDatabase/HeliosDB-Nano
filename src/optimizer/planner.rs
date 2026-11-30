@@ -383,6 +383,7 @@ impl Planner {
             | LogicalPlan::AlterTableAlterConstraintEnforcement { .. }
             | LogicalPlan::AlterTableDropConstraint { .. }
             | LogicalPlan::Truncate { .. }
+            | LogicalPlan::TruncateTables { .. }
             | LogicalPlan::CreateBranch { .. }
             | LogicalPlan::DropBranch { .. }
             | LogicalPlan::MergeBranch { .. }

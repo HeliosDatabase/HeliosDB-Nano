@@ -3580,6 +3580,59 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                 }
                 Ok(Box::new(UnnestOperator::new(values, Arc::new(schema))))
             }
+            "json_each" | "json_each_text" | "jsonb_each" | "jsonb_each_text" => {
+                let [arg] = args.as_slice() else {
+                    return Err(Error::query_execution(format!(
+                        "{function_name} requires exactly 1 argument"
+                    )));
+                };
+                let empty_schema = Arc::new(crate::Schema { columns: vec![] });
+                let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());
+                let val = evaluator.evaluate(arg, &Tuple::new(vec![]))?;
+                let json_text = match val {
+                    crate::Value::Null => None,
+                    crate::Value::Json(s) | crate::Value::String(s) => Some(s),
+                    other => {
+                        return Err(Error::query_execution(format!(
+                            "{function_name} argument must be JSON/JSONB, got {other:?}"
+                        )));
+                    }
+                };
+                let is_text = matches!(function_name.as_str(), "json_each_text" | "jsonb_each_text");
+                let mut rows = Vec::new();
+                if let Some(s) = json_text {
+                    let parsed: serde_json::Value = serde_json::from_str(&s)
+                        .map_err(|e| Error::query_execution(format!("invalid input syntax for type json: {e}")))?;
+                    let obj = parsed.as_object().ok_or_else(|| {
+                        Error::query_execution(format!("cannot call {function_name} on a non-object"))
+                    })?;
+                    for (k, v) in obj {
+                        let out_val = if is_text {
+                            match v {
+                                serde_json::Value::Null => crate::Value::Null,
+                                serde_json::Value::String(text) => crate::Value::String(text.clone()),
+                                other => crate::Value::String(other.to_string()),
+                            }
+                        } else {
+                            crate::Value::Json(v.to_string())
+                        };
+                        rows.push(Tuple::new(vec![crate::Value::String(k.clone()), out_val]));
+                    }
+                }
+                let val_type = match function_name.as_str() {
+                    "json_each" => crate::DataType::Json,
+                    "jsonb_each" => crate::DataType::Jsonb,
+                    _ => crate::DataType::Text,
+                };
+                let src = alias.clone().unwrap_or_else(|| function_name.clone());
+                let schema = crate::Schema {
+                    columns: vec![
+                        crate::Column::new("key", crate::DataType::Text).with_source_table(&src),
+                        crate::Column::new("value", val_type).with_source_table(&src),
+                    ],
+                };
+                Ok(Box::new(MaterializedOperator::new(rows, Arc::new(schema))))
+            }
             name if crate::sql::branch_diff_functions::is_branch_diff_function(name) => {
                 let storage = executor
                     .storage()

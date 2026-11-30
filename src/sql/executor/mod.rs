@@ -2134,6 +2134,16 @@ impl<'a> Executor<'a> {
                 let results = subquery_executor.execute(subquery)?;
 
                 // Materialize the inner expression as well
+                if let Some((op, all, real_left)) = super::quantified::unpack_subquery_lhs(inner_expr) {
+                    let materialized_left = self.materialize_subqueries_inner(real_left, refuse_correlated_scalar)?;
+                    return Ok(super::quantified::pack_materialized_subquery_quantified(
+                        super::planner::QUANTIFIED_MARKER_FUNCTION,
+                        op,
+                        all,
+                        materialized_left,
+                        results,
+                    ));
+                }
                 let materialized_inner = self.materialize_subqueries_inner(inner_expr, refuse_correlated_scalar)?;
 
                 // Use HashSet for large IN lists (O(1) lookup instead of O(N) linear scan)
@@ -2976,6 +2986,16 @@ impl<'a> Executor<'a> {
                 negated,
             } => {
                 let results = run(subquery)?;
+                if let Some((op, all, real_left)) = super::quantified::unpack_subquery_lhs(inner_expr) {
+                    let materialized_left = self.materialize_subqueries_with_outer(real_left, outer, row)?;
+                    return Ok(super::quantified::pack_materialized_subquery_quantified(
+                        super::planner::QUANTIFIED_MARKER_FUNCTION,
+                        op,
+                        all,
+                        materialized_left,
+                        results,
+                    ));
+                }
                 let materialized_inner = self.materialize_subqueries_with_outer(inner_expr, outer, row)?;
                 let list: Vec<E> = results
                     .iter()
@@ -5639,6 +5659,11 @@ impl<'a> Executor<'a> {
                 ))
             }
             LogicalPlan::Truncate { table_name } => ddl::handle_truncate(self, table_name),
+            LogicalPlan::TruncateTables {
+                table_names,
+                restart_identity,
+                cascade,
+            } => ddl::handle_truncate_tables(self, table_names, *restart_identity, *cascade),
             LogicalPlan::CreateBranch { .. }
             | LogicalPlan::DropBranch { .. }
             | LogicalPlan::MergeBranch { .. }
