@@ -24,7 +24,7 @@ struct VectorRow {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(bytes)
 }
 
 fn decode_hex_bytes(s: &str) -> Vec<u8> {
@@ -85,13 +85,13 @@ fn equivalences_and_distinctness_invariants() {
     let n_a = KeyDatum::Numeric(parse_canonical_decimal("1.5").unwrap());
     let n_b = KeyDatum::Numeric(parse_canonical_decimal("1.50").unwrap());
     let n_c = KeyDatum::Numeric(parse_canonical_decimal("15e-1").unwrap());
-    assert_eq!(canonical_bytes(&[n_a]), canonical_bytes(&[n_b.clone()]));
+    assert_eq!(canonical_bytes(&[n_a]), canonical_bytes(std::slice::from_ref(&n_b)));
     assert_eq!(canonical_bytes(&[n_b]), canonical_bytes(&[n_c]));
 
     let z_a = KeyDatum::Numeric(parse_canonical_decimal("0").unwrap());
     let z_b = KeyDatum::Numeric(parse_canonical_decimal("0.00").unwrap());
     let z_c = KeyDatum::Numeric(parse_canonical_decimal("-0.00").unwrap());
-    assert_eq!(canonical_bytes(&[z_a]), canonical_bytes(&[z_b.clone()]));
+    assert_eq!(canonical_bytes(&[z_a]), canonical_bytes(std::slice::from_ref(&z_b)));
     assert_eq!(canonical_bytes(&[z_b]), canonical_bytes(&[z_c]));
 
     // Every NaN agrees (positive quiet, negative signaling, etc.)

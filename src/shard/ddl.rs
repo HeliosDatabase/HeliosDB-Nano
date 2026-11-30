@@ -11,6 +11,7 @@ use crate::storage::{partition_catalog, DdlBatch, StorageEngine};
 use crate::{EmbeddedDatabase, Error, Result, Schema};
 
 /// Clause extracted from `CREATE TABLE ...` before `sqlparser` runs.
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateShardClause {
     ShardKey(Vec<String>),

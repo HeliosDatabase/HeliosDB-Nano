@@ -767,10 +767,7 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
         "hdb_locks" => super::sessions_locks_audit::hdb_locks_columns(),
         "hdb_audit_log" => super::sessions_locks_audit::hdb_audit_log_columns(),
         "hdb_audit_verify" => super::sessions_locks_audit::hdb_audit_verify_columns(),
-        other => match crate::shard::views::view_columns(other) {
-            Some(cols) => cols,
-            None => return None,
-        },
+        other => crate::shard::views::view_columns(other)?,
     };
     Some(Schema {
         columns: cols.into_iter().map(|(n, d)| column(n, d)).collect(),

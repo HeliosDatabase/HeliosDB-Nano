@@ -167,7 +167,7 @@ pub fn reference_version(engine: &StorageEngine, table: &str) -> Result<Referenc
 /// Read `ReferenceVersionRecord` directly from raw RocksDB (defaults to version 0).
 pub fn reference_version_from_db(db: &rocksdb::DB, table: &str) -> Result<ReferenceVersionRecord> {
     match db
-        .get(&shard_refver_record_key(table))
+        .get(shard_refver_record_key(table))
         .map_err(|e| Error::storage(format!("shard refver read failed: {e}")))?
     {
         Some(bytes) => decode(&bytes, "refver", table),

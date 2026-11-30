@@ -61,7 +61,10 @@ fn resolve_unix_socket_addr(addr: &str) -> Option<PathBuf> {
         }
         return Some(p.to_path_buf());
     }
-    if addr.starts_with('/') || addr.starts_with("./") || addr.starts_with("../") || addr.ends_with(".sock") {
+    let has_sock_ext = Path::new(addr)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sock"));
+    if addr.starts_with('/') || addr.starts_with("./") || addr.starts_with("../") || has_sock_ext {
         let p = Path::new(addr);
         if p.is_dir() {
             return Some(default_socket_path(p));
@@ -125,7 +128,7 @@ fn query_remote_tls_pg(engine: &StorageEngine, raw_addr: &str, sql: &str) -> Res
     tcp.read_exact(&mut ssl_reply)
         .map_err(|e| Error::io(format!("SSLRequest reply failed: {e}")))?;
 
-    if ssl_reply == [b'S'] {
+    if ssl_reply == *b"S" {
         let ca_opt = engine.shard_state().move_tls_ca_path.read().clone();
         let mut roots = rustls::RootCertStore::empty();
         if let Some(ref ca_path) = ca_opt {
