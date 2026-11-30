@@ -207,9 +207,11 @@ impl TypeInference for LogicalExpr {
                     | "pg_last_wal_replay_lsn"
                     | "pg_catalog.pg_last_wal_replay_lsn"
                     | "pg_last_wal_receive_lsn" => Ok(DataType::Text),
-                    "now" | "current_timestamp" => Ok(DataType::Timestamp),
-                    "current_date" => Ok(DataType::Date),
+                    "now" | "current_timestamp" | "to_timestamp" | "pg_catalog.to_timestamp" => Ok(DataType::Timestamp),
+                    "current_date" | "to_date" | "pg_catalog.to_date" => Ok(DataType::Date),
                     "current_time" => Ok(DataType::Time),
+                    "to_char" | "pg_catalog.to_char" => Ok(DataType::Text),
+                    "to_number" | "pg_catalog.to_number" => Ok(DataType::Numeric),
 
                     // Phase 1: New JSON/JSONB functions
                     "jsonb_build_object" | "json_build_object" => Ok(DataType::Jsonb),

@@ -101,7 +101,7 @@ fn is_stable_builtin(name: &str) -> bool {
             | "degrees" | "radians"
             // Dates, of their arguments.
             | "date_format" | "date" | "year" | "month" | "day" | "date_add" | "date_sub" | "datediff"
-            | "timestampdiff" | "from_unixtime" | "to_char" | "to_date" | "to_timestamp" | "date_trunc" | "make_date"
+            | "timestampdiff" | "from_unixtime" | "to_char" | "to_number" | "to_date" | "to_timestamp" | "date_trunc" | "make_date"
             | "make_timestamp" | "age" | "date_part"
             // Arrays and JSON, of their arguments.
             | "array_length" | "array_upper" | "array_lower" | "array_append" | "array_prepend" | "array_cat"

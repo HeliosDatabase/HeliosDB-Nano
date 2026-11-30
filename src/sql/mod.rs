@@ -30,6 +30,7 @@ pub mod params;
 pub mod parser;
 pub mod partition; // Declarative partitioning: key, bounds, routing, hash, pruning
 pub mod partition_plan; // Scans of partitioned tables and partition pruning
+pub(crate) mod pg_format;
 pub mod planner;
 pub mod procedural;
 pub(crate) mod quantified;
