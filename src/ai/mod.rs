@@ -1,20 +1,13 @@
-//! AI module for HeliosDB-Lite
-//!
-//! Provides AI-native features including:
-//! - Natural language query processing
-//! - Pluggable LLM providers
-//! - RAG pipeline
-//! - Semantic search
-//! - Query validation and sandboxing
+//! AI configuration, runtime model calls, RAG, and semantic search for HeliosDB-Nano.
 
-pub mod nl_query;
+pub mod config;
 pub mod providers;
 pub mod rag;
-pub mod sandbox;
+pub mod runtime;
 pub mod semantic;
 
-pub use nl_query::{NlQueryEngine, NlQueryRequest, NlQueryResponse};
+pub use config::{AiConfig, ProviderConfig, ProviderKind};
 pub use providers::{LlmProvider, LlmProviderConfig, LlmResponse};
 pub use rag::{RagConfig, RagPipeline, RagResponse};
-pub use sandbox::{QuerySandbox, SandboxConfig, SandboxResult};
+pub use runtime::{AiChatMessage, AiChatOptions, AiChatResult, AiRuntime, ConfiguredModelInfo};
 pub use semantic::{SemanticSearch, SemanticSearchConfig};

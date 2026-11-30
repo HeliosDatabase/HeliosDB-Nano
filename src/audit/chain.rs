@@ -46,6 +46,8 @@ pub enum EventClass {
     Write,
     /// SELECT.
     Read,
+    /// Outbound or local AI model calls.
+    Ai,
 }
 
 impl EventClass {
@@ -348,7 +350,9 @@ impl ChainWriter {
 
     /// Whether records of `class` are written (`[audit] events`).
     pub fn wants(&self, class: Option<EventClass>) -> bool {
-        self.cfg.events.is_empty() || class.is_none_or(|c| self.cfg.events.contains(&c))
+        class == Some(EventClass::Ai)
+            || self.cfg.events.is_empty()
+            || class.is_none_or(|c| self.cfg.events.contains(&c))
     }
 
     /// Append one record. With `on_error = Continue` a failure is counted and
@@ -358,7 +362,7 @@ impl ChainWriter {
         if !self.wants(entry.class) {
             return Ok(());
         }
-        if self.cfg.redact_literals {
+        if self.cfg.redact_literals && entry.class != Some(EventClass::Ai) {
             entry.statement = redact_literals(&entry.statement);
         }
         match self.write(entry) {

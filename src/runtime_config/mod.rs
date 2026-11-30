@@ -39,6 +39,8 @@ const AUTO_CONF_HEADER: &str = "# Written by ALTER SYSTEM. Edit with ALTER SYSTE
 /// Keys a reload makes take effect on the running server. Every other key
 /// needs a restart (`pg_settings.context = 'postmaster'`). Sorted.
 pub const RELOADABLE_KEYS: &[&str] = &[
+    "ai.default_chat",
+    "ai.default_embedding",
     "performance.query_timeout_secs",
     "storage.query_timeout_ms",
     "storage.slow_query_threshold_ms",
@@ -52,7 +54,7 @@ pub fn auto_conf_path(data_dir: &Path) -> PathBuf {
 
 /// `pg_settings.context` of a config-file key.
 pub fn key_context(key: &str) -> ParamContext {
-    if RELOADABLE_KEYS.binary_search(&key).is_ok() {
+    if RELOADABLE_KEYS.binary_search(&key).is_ok() || key.starts_with("ai.provider.") {
         ParamContext::Sighup
     } else {
         ParamContext::Postmaster
@@ -332,6 +334,9 @@ pub struct RuntimeConfig {
     statement_timeout_ms: AtomicU64,
     /// `storage.slow_query_threshold_ms` of `live`; [`UNSET`] for none.
     slow_query_threshold_ms: AtomicU64,
+    /// Monotonic counter incremented on every successful `reload()` so external
+    /// file-backed secrets (e.g. `[ai.provider.<name>] api_key_file`) are re-read.
+    reload_generation: AtomicU64,
 }
 
 /// "No value" in the atomics of [`RuntimeConfig`].
@@ -399,6 +404,7 @@ impl RuntimeConfig {
             write_lock: Mutex::new(()),
             statement_timeout_ms: AtomicU64::new(to_atomic(default_statement_timeout_ms(config))),
             slow_query_threshold_ms: AtomicU64::new(to_atomic(config.storage.slow_query_threshold_ms)),
+            reload_generation: AtomicU64::new(1),
         });
         // An embedded opener read no file: everything it set is its own
         // layer. A server names its file with `attach_config_file`.
@@ -416,6 +422,11 @@ impl RuntimeConfig {
     /// The slow-query log threshold now in effect (reloadable).
     pub fn slow_query_threshold_ms(&self) -> Option<u64> {
         from_atomic(self.slow_query_threshold_ms.load(Ordering::Relaxed))
+    }
+
+    /// Current reload epoch, incremented on every `reload()`.
+    pub fn reload_generation(&self) -> u64 {
+        self.reload_generation.load(Ordering::Acquire)
     }
 
     /// Name the config file the server started with, and derive the
@@ -678,6 +689,7 @@ impl RuntimeConfig {
         *self.live.write() = Arc::new(applied_config);
         *self.described.write() = Arc::new(next);
         *self.pending.write() = pending;
+        self.reload_generation.fetch_add(1, Ordering::AcqRel);
         Ok(report)
     }
 }
@@ -718,6 +730,9 @@ pub fn spawn_sighup_reload(runtime: Arc<RuntimeConfig>) {
 /// Copy the reloadable `key` from `from` into `into`.
 fn apply_reloadable(into: &mut Config, from: &Config, key: &str) {
     match key {
+        "ai.default_chat" => into.ai.default_chat = from.ai.default_chat.clone(),
+        "ai.default_embedding" => into.ai.default_embedding = from.ai.default_embedding.clone(),
+        k if k.starts_with("ai.provider.") => into.ai.provider = from.ai.provider.clone(),
         "performance.query_timeout_secs" => into.performance.query_timeout_secs = from.performance.query_timeout_secs,
         "storage.query_timeout_ms" => into.storage.query_timeout_ms = from.storage.query_timeout_ms,
         "storage.slow_query_threshold_ms" => {

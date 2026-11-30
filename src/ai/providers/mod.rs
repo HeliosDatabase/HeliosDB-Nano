@@ -1,11 +1,8 @@
-//! Pluggable LLM providers for HeliosDB-Lite
+//! Pluggable LLM providers for HeliosDB-Nano
 //!
-//! Supports multiple LLM providers:
-//! - OpenAI (GPT-4, GPT-3.5)
-//! - Anthropic (Claude)
-//! - Azure OpenAI
-//! - Google (Gemini)
-//! - Local models (Ollama, llama.cpp)
+//! Supports configured model providers:
+//! - OpenAI-compatible HTTP endpoints
+//! - Anthropic HTTP endpoints
 //! - Custom providers via trait implementation
 
 use async_trait::async_trait;
@@ -14,15 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod anthropic;
-mod azure;
-mod google;
-mod ollama;
 mod openai;
 
 pub use anthropic::AnthropicProvider;
-pub use azure::AzureOpenAiProvider;
-pub use google::GoogleProvider;
-pub use ollama::OllamaProvider;
 pub use openai::OpenAiProvider;
 
 /// LLM provider error
@@ -285,11 +276,8 @@ impl ProviderRegistry {
     /// Create provider from config
     pub fn from_config(config: &LlmProviderConfig) -> ProviderResult<Arc<dyn LlmProvider>> {
         match config.provider.as_str() {
-            "openai" => Ok(Arc::new(OpenAiProvider::new(config)?)),
+            "openai" | "openai-compatible" => Ok(Arc::new(OpenAiProvider::new(config)?)),
             "anthropic" => Ok(Arc::new(AnthropicProvider::new(config)?)),
-            "azure" => Ok(Arc::new(AzureOpenAiProvider::new(config)?)),
-            "ollama" => Ok(Arc::new(OllamaProvider::new(config)?)),
-            "google" | "gemini" => Ok(Arc::new(GoogleProvider::new(config)?)),
             _ => Err(ProviderError::Config(format!("Unknown provider: {}", config.provider))),
         }
     }

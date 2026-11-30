@@ -38,6 +38,7 @@ pub struct AuditSink {
     roles: Vec<String>,
     tables: Vec<String>,
     on_error: OnError,
+    log_ai_content: bool,
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -75,6 +76,7 @@ pub fn install(cfg: &AuditConfig, data_dir: Option<&Path>, node: &str) -> io::Re
         roles: cfg.roles.clone(),
         tables: cfg.tables.iter().map(|t| t.to_ascii_lowercase()).collect(),
         on_error,
+        log_ai_content: cfg.log_ai_content,
     });
     *slot = Some(sink);
     INSTALLED.store(true, Ordering::Release);
@@ -405,6 +407,40 @@ pub fn record_admin(ctx: &Context, action: &str, refused: bool) -> io::Result<()
     let mut entry = sink.entry(ctx, EventClass::Admin);
     entry.statement = action.to_string();
     entry.outcome = if refused { "42501" } else { "ok" }.to_string();
+    sink.append(entry)
+}
+
+/// Record one AI model invocation (`provider`, `model`, `role`, token counts).
+/// Prompt and model output are omitted unless `[audit] log_ai_content = true`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_ai_call(
+    ctx: &Context,
+    op: &str,
+    provider: &str,
+    model: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    content: Option<(&str, &str)>,
+    outcome: &str,
+) -> io::Result<()> {
+    let Some(sink) = active() else {
+        return Ok(());
+    };
+    if !sink.selected(ctx, &[], EventClass::Ai) {
+        return Ok(());
+    }
+    let mut entry = sink.entry(ctx, EventClass::Ai);
+    entry.objects = vec![provider.to_string(), model.to_string()];
+    entry.rows = prompt_tokens.saturating_add(completion_tokens);
+    entry.outcome = outcome.to_string();
+    entry.statement = match content.filter(|_| sink.log_ai_content) {
+        Some((prompt, output)) => format!(
+            "ai.{op} provider={provider} model={model} prompt_tokens={prompt_tokens} completion_tokens={completion_tokens} prompt={prompt:?} output={output:?}"
+        ),
+        None => format!(
+            "ai.{op} provider={provider} model={model} prompt_tokens={prompt_tokens} completion_tokens={completion_tokens}"
+        ),
+    };
     sink.append(entry)
 }
 
