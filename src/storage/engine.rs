@@ -2596,6 +2596,13 @@ pub struct StorageEngine {
     is_open_recovery: Arc<AtomicBool>,
     /// Delta tracker for incremental materialized view refresh
     mv_delta_tracker: Arc<super::MvDeltaTracker>,
+    /// Optional configured AI runtime attached by `EmbeddedDatabase`.
+    ai_runtime: parking_lot::RwLock<Option<Arc<crate::ai::AiRuntime>>>,
+    /// Weak reference to tenant / RLS policy manager attached by `EmbeddedDatabase`
+    /// (`Weak` avoids an `Arc` cycle since `TenantManager` holds `Arc<StorageEngine>`).
+    tenant_manager_ref: parking_lot::RwLock<Option<std::sync::Weak<crate::tenant::TenantManager>>>,
+    /// Post-commit row change bus for Realtime WebSocket subscribers.
+    commit_bus: Arc<super::commit_bus::CommitBus>,
     /// True when at least one materialized view exists in `meta:mv:`. Gates
     /// hot-path `mv_delta_tracker` writes to a single relaxed load when zero MVs exist.
     has_materialized_views: AtomicBool,
@@ -3235,6 +3242,207 @@ impl StorageEngine {
     #[inline]
     pub fn is_physical_standby(&self) -> bool {
         matches!(self.open_mode, OpenMode::PhysicalStandby { .. })
+    }
+
+    /// True while logical WAL recovery / replay is running on this engine.
+    #[inline]
+    pub(crate) fn is_replaying_wal(&self) -> bool {
+        self.is_replaying.load(Ordering::Acquire)
+    }
+
+    /// Attach the configured [`crate::ai::AiRuntime`] for SQL / system-view access.
+    pub(crate) fn set_ai_runtime(&self, runtime: Arc<crate::ai::AiRuntime>) {
+        *self.ai_runtime.write() = Some(runtime);
+    }
+
+    /// Configured [`crate::ai::AiRuntime`] attached to this engine, if any.
+    pub(crate) fn ai_runtime(&self) -> Option<Arc<crate::ai::AiRuntime>> {
+        self.ai_runtime.read().clone()
+    }
+
+    /// Attach the [`crate::tenant::TenantManager`] so storage-scoped table functions and
+    /// realtime filters can evaluate RLS `SELECT` policies fail-closed.
+    pub(crate) fn set_tenant_manager(&self, tm: std::sync::Weak<crate::tenant::TenantManager>) {
+        *self.tenant_manager_ref.write() = Some(tm);
+    }
+
+    /// Attached [`crate::tenant::TenantManager`], if any.
+    pub(crate) fn tenant_manager(&self) -> Option<Arc<crate::tenant::TenantManager>> {
+        self.tenant_manager_ref
+            .read()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Post-commit row change bus for Realtime WebSocket subscribers.
+    #[inline]
+    pub fn commit_bus(&self) -> &Arc<super::commit_bus::CommitBus> {
+        &self.commit_bus
+    }
+
+    /// Collect post-commit [`super::commit_bus::CommittedRowEvent`]s and stage any
+    /// missing materialized-view `delta:` records for a transaction's staged writes.
+    pub(crate) fn prepare_txn_commit_notifications_and_deltas(
+        &self,
+        insert_log: &[(Vec<u8>, Vec<u8>)],
+        write_set: &dashmap::DashMap<Vec<u8>, Option<Vec<u8>>>,
+        batch: &mut WriteBatch,
+    ) -> Result<Vec<super::commit_bus::CommittedRowEvent>> {
+        let track_mv = self.should_track_mv_deltas();
+        let want_rt = self.commit_bus.has_any_listeners();
+        if !track_mv && !want_rt {
+            return Ok(Vec::new());
+        }
+
+        let parse_data = |key: &[u8]| -> Option<(String, u64)> {
+            let rest = key.strip_prefix(b"data:".as_slice())?;
+            let text = std::str::from_utf8(rest).ok()?;
+            let pos = text.rfind(':')?;
+            let table = text.get(..pos)?;
+            let row_str = text.get(pos + 1..)?;
+            if table.is_empty() || table.starts_with("__mv_") || row_str.is_empty() {
+                return None;
+            }
+            let row_id = row_str.parse::<u64>().ok()?;
+            Some((table.to_string(), row_id))
+        };
+
+        let mut tables_with_staged_deltas: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if track_mv {
+            for entry in write_set.iter() {
+                if let Some(rest) = entry.key().strip_prefix(b"delta:".as_slice()) {
+                    if let Ok(text) = std::str::from_utf8(rest) {
+                        if let Some((tname, _)) = text.rsplit_once(':') {
+                            tables_with_staged_deltas.insert(tname.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut events = Vec::new();
+        let has_ws = !write_set.is_empty();
+
+        for (key, val) in insert_log {
+            if has_ws && write_set.contains_key(key) {
+                continue;
+            }
+            let Some((table, row_id)) = parse_data(key) else {
+                continue;
+            };
+            let table_rt = want_rt && self.commit_bus.has_table_subscribers(&table);
+            let table_mv = track_mv && !tables_with_staged_deltas.contains(&table);
+            if !table_rt && !table_mv {
+                continue;
+            }
+            let Ok(new_tuple) = bincode::deserialize::<Tuple>(val) else {
+                continue;
+            };
+            if table_mv {
+                self.mv_delta_tracker
+                    .stage_insert(batch, &table, row_id, new_tuple.clone())?;
+            }
+            if table_rt {
+                events.push(super::commit_bus::CommittedRowEvent {
+                    table,
+                    op: super::commit_bus::RowOp::Insert,
+                    row_id,
+                    old_tuple: None,
+                    new_tuple: Some(new_tuple),
+                    timestamp_rfc3339: now.clone(),
+                });
+            }
+        }
+
+        if has_ws {
+            let mut staged_rows: Vec<(String, u64, Option<Vec<u8>>)> = Vec::new();
+            for entry in write_set.iter() {
+                if let Some((table, row_id)) = parse_data(entry.key()) {
+                    staged_rows.push((table, row_id, entry.value().clone()));
+                }
+            }
+            staged_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            for (table, row_id, maybe_bytes) in staged_rows {
+                let table_rt = want_rt && self.commit_bus.has_table_subscribers(&table);
+                let table_mv = track_mv && !tables_with_staged_deltas.contains(&table);
+                if !table_rt && !table_mv {
+                    continue;
+                }
+                let Ok(schema) = self.catalog().get_table_schema(&table) else {
+                    continue;
+                };
+                let old_tuple = self
+                    .current_generic_mutation_row(&table, row_id, &schema)
+                    .ok()
+                    .flatten();
+
+                match (old_tuple, maybe_bytes) {
+                    (None, Some(bytes)) => {
+                        let Ok(new_tuple) = bincode::deserialize::<Tuple>(&bytes) else {
+                            continue;
+                        };
+                        if table_mv {
+                            self.mv_delta_tracker
+                                .stage_insert(batch, &table, row_id, new_tuple.clone())?;
+                        }
+                        if table_rt {
+                            events.push(super::commit_bus::CommittedRowEvent {
+                                table,
+                                op: super::commit_bus::RowOp::Insert,
+                                row_id,
+                                old_tuple: None,
+                                new_tuple: Some(new_tuple),
+                                timestamp_rfc3339: now.clone(),
+                            });
+                        }
+                    }
+                    (Some(old), Some(bytes)) => {
+                        let Ok(new_tuple) = bincode::deserialize::<Tuple>(&bytes) else {
+                            continue;
+                        };
+                        if table_mv {
+                            self.mv_delta_tracker.stage_update(
+                                batch,
+                                &table,
+                                row_id,
+                                old.clone(),
+                                new_tuple.clone(),
+                            )?;
+                        }
+                        if table_rt {
+                            events.push(super::commit_bus::CommittedRowEvent {
+                                table,
+                                op: super::commit_bus::RowOp::Update,
+                                row_id,
+                                old_tuple: Some(old),
+                                new_tuple: Some(new_tuple),
+                                timestamp_rfc3339: now.clone(),
+                            });
+                        }
+                    }
+                    (Some(old), None) => {
+                        if table_mv {
+                            self.mv_delta_tracker.stage_delete(batch, &table, row_id, old.clone())?;
+                        }
+                        if table_rt {
+                            events.push(super::commit_bus::CommittedRowEvent {
+                                table,
+                                op: super::commit_bus::RowOp::Delete,
+                                row_id,
+                                old_tuple: Some(old),
+                                new_tuple: None,
+                                timestamp_rfc3339: now.clone(),
+                            });
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+
+        Ok(events)
     }
 
     /// Spec R1 §3: attach the census of the replication source that serves
@@ -4627,6 +4835,9 @@ impl StorageEngine {
             live_replay_lock: parking_lot::Mutex::new(()),
             is_open_recovery: Arc::new(AtomicBool::new(false)),
             mv_delta_tracker,
+            ai_runtime: parking_lot::RwLock::new(None),
+            tenant_manager_ref: parking_lot::RwLock::new(None),
+            commit_bus: Arc::new(super::commit_bus::CommitBus::new()),
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
             branch_registry_generation,
             branch_drains,
@@ -5022,6 +5233,9 @@ impl StorageEngine {
             live_replay_lock: parking_lot::Mutex::new(()),
             is_open_recovery: Arc::new(AtomicBool::new(false)),
             mv_delta_tracker,
+            ai_runtime: parking_lot::RwLock::new(None),
+            tenant_manager_ref: parking_lot::RwLock::new(None),
+            commit_bus: Arc::new(super::commit_bus::CommitBus::new()),
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
             branch_registry_generation,
             branch_drains,
@@ -16977,6 +17191,14 @@ impl StorageEngine {
             }
         }
         self.publish_live_replay_visibility(table, row_id);
+        if self.commit_bus.has_table_subscribers(table) {
+            let op = match (&old, &new) {
+                (None, Some(_)) => super::commit_bus::RowOp::Insert,
+                (Some(_), Some(_)) => super::commit_bus::RowOp::Update,
+                (_, None) => super::commit_bus::RowOp::Delete,
+            };
+            self.commit_bus.publish_single(table, op, row_id, old, new);
+        }
         if let Some(publication) = vector_write.as_mut() {
             publication.finish()?;
         }
@@ -16989,6 +17211,24 @@ impl StorageEngine {
         // without clearing unrelated tables' committed-write watermarks.
         self.row_cache
             .invalidate_with_generation(table, row_id, &self.schema_generation);
+        // Node-local physical standby realtime publication (`apply_replicated_operation_at`
+        // handles non-physical replay directly with pre/post images).
+        if self.is_physical_standby() && self.commit_bus.has_table_subscribers(table) {
+            if let Ok(schema) = self.catalog().get_table_schema(table) {
+                match self.current_generic_mutation_row(table, row_id, &schema).ok().flatten() {
+                    Some(tuple) => self.commit_bus.publish_single(
+                        table,
+                        super::commit_bus::RowOp::Insert,
+                        row_id,
+                        None,
+                        Some(tuple),
+                    ),
+                    None => self
+                        .commit_bus
+                        .publish_single(table, super::commit_bus::RowOp::Delete, row_id, None, None),
+                }
+            }
+        }
     }
 
     // ==================== Physical-standby publication ====================
@@ -18141,6 +18381,11 @@ impl StorageEngine {
         }
 
         claim.finish_vector_publication()?;
+        drop(claim);
+        if !bulk_mode && self.commit_bus.has_table_subscribers(table_name) {
+            self.commit_bus
+                .publish_single(table_name, super::commit_bus::RowOp::Insert, row_id, None, Some(tuple));
+        }
         Self::wait_for_direct_replication(replication_barrier);
         Ok(row_id)
     }
@@ -18293,6 +18538,10 @@ impl StorageEngine {
             } else {
                 self.memory_write_options.as_ref()
             };
+            if !table_name.starts_with("__mv_") && self.should_track_mv_deltas() {
+                self.mv_delta_tracker
+                    .stage_insert(&mut batch, table_name, row_id, tuple.clone())?;
+            }
             if let Some(publication) = claim._vector_write.as_mut() {
                 publication
                     .plan
@@ -18344,6 +18593,11 @@ impl StorageEngine {
             .vector_indexes
             .on_row_insert_staged(table_name, row_id, schema, &tuple);
         claim.finish_vector_publication()?;
+        drop(claim);
+        if self.commit_bus.has_table_subscribers(table_name) {
+            self.commit_bus
+                .publish_single(table_name, super::commit_bus::RowOp::Insert, row_id, None, Some(tuple));
+        }
         Self::wait_for_direct_replication(replication_barrier);
 
         Ok(row_id)
@@ -18635,6 +18889,12 @@ impl StorageEngine {
             self.raise_row_counter_to(table_name, final_row_id);
             self.stage_row_counter_into(&mut batch, table_name)?;
         }
+        if !table_name.starts_with("__mv_") && self.should_track_mv_deltas() {
+            for (row_id, tuple) in &indexed_rows {
+                self.mv_delta_tracker
+                    .stage_insert(&mut batch, table_name, *row_id, tuple.clone())?;
+            }
+        }
 
         // sprinter 5a78b8288153: CLAIM every row's PK/UNIQUE keys before the
         // batch is written, so the trees decide and the decision cannot go stale.
@@ -18748,6 +19008,21 @@ impl StorageEngine {
         }
         // The batch is applied and published: REPEATABLE READ snapshots may proceed.
         drop(inflight);
+        if self.commit_bus.has_table_subscribers(table_name) {
+            let now = chrono::Utc::now().to_rfc3339();
+            let events: Vec<super::commit_bus::CommittedRowEvent> = indexed_rows
+                .iter()
+                .map(|(rid, tup)| super::commit_bus::CommittedRowEvent {
+                    table: table_name.to_string(),
+                    op: super::commit_bus::RowOp::Insert,
+                    row_id: *rid,
+                    old_tuple: None,
+                    new_tuple: Some(tup.clone()),
+                    timestamp_rfc3339: now.clone(),
+                })
+                .collect();
+            self.commit_bus.publish(&events);
+        }
 
         // W3.4: HNSW maintenance — the phase W3.4 measures against total COPY
         // wall time.
@@ -19397,6 +19672,21 @@ impl StorageEngine {
         let attempt = super::write_outcome::WriteAttempt::default();
         let versioned = self.config.storage.time_travel_enabled;
         let log_entry = self.fast_dml_requires_logical_wal() && !self.is_replaying.load(Ordering::Acquire);
+        let track_mv = !table_name.starts_with("__mv_") && self.should_track_mv_deltas();
+        let want_rt = self.commit_bus.has_table_subscribers(table_name);
+        let (pre_tuple, post_tuple) = if track_mv || want_rt {
+            let pre = self
+                .catalog()
+                .get_table_schema(table_name)
+                .ok()
+                .and_then(|s| self.current_generic_mutation_row(table_name, row_id, &s).ok().flatten());
+            let post = side_storage
+                .map(|(t, _)| t.clone())
+                .or_else(|| image.and_then(|(_, logical)| bincode::deserialize::<Tuple>(logical).ok()));
+            (pre, post)
+        } else {
+            (None, None)
+        };
         let timestamp = versioned.then(|| self.next_commit_timestamp(true));
         #[cfg(all(test, feature = "vector-search"))]
         crate::sql::executor::ann_publication_tests::run_hook("writer_timestamp_allocated");
@@ -19499,6 +19789,23 @@ impl StorageEngine {
                 ),
                 None => None,
             };
+            if track_mv {
+                match (&pre_tuple, &post_tuple) {
+                    (Some(old), Some(new)) => {
+                        self.mv_delta_tracker
+                            .stage_update(&mut batch, table_name, row_id, old.clone(), new.clone())?;
+                    }
+                    (Some(old), None) => {
+                        self.mv_delta_tracker
+                            .stage_delete(&mut batch, table_name, row_id, old.clone())?;
+                    }
+                    (None, Some(new)) => {
+                        self.mv_delta_tracker
+                            .stage_insert(&mut batch, table_name, row_id, new.clone())?;
+                    }
+                    (None, None) => {}
+                }
+            }
             if let Some(publication) = publication.as_deref_mut() {
                 publication
                     .plan
@@ -19597,6 +19904,15 @@ impl StorageEngine {
         self.row_locks.note_rows_changed(table_name);
         if let Some(metadata) = written? {
             self.snapshot_manager.publish_staged_snapshot(metadata);
+        }
+        if want_rt {
+            let op = if image.is_some() {
+                super::commit_bus::RowOp::Update
+            } else {
+                super::commit_bus::RowOp::Delete
+            };
+            self.commit_bus
+                .publish_single(table_name, op, row_id, pre_tuple, post_tuple);
         }
         // Spec P2.1: a sync/semi-sync primary's write waits for its standbys, as
         // `append_with_batch` waited; after the snapshot barrier lifted, so no new
