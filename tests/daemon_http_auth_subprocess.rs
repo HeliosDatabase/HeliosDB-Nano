@@ -1146,8 +1146,8 @@ fn assert_branch_query_matrix(daemon: &Daemon) {
     let json = authed.json();
     assert_eq!(json["row_count"], 1, "SELECT 1 AS answer must return one row: {json}");
     assert_eq!(
-        json["rows"][0]["column_0"], 1,
-        "the exact SELECT result must be column_0 = 1: {json}"
+        json["rows"][0]["answer"], 1,
+        "the exact SELECT result must be answer = 1: {json}"
     );
 
     // Write then read, through the real endpoints, proving a side effect.
@@ -1194,9 +1194,9 @@ fn assert_branch_query_matrix(daemon: &Daemon) {
     );
     let json = read.json();
     assert_eq!(json["row_count"], 1, "the inserted row must be visible: {json}");
-    assert_eq!(json["rows"][0]["column_0"], 7, "id side effect must round-trip: {json}");
+    assert_eq!(json["rows"][0]["id"], 7, "id side effect must round-trip: {json}");
     assert_eq!(
-        json["rows"][0]["column_1"], "alpha",
+        json["rows"][0]["name"], "alpha",
         "name side effect must round-trip: {json}"
     );
 }

@@ -434,31 +434,37 @@ async fn rest_crud_verbs_dispatch_to_their_handlers() {
 /// function, which only the RPC handler does.
 #[tokio::test]
 async fn rest_rpc_route_dispatches_to_the_rpc_handler() {
-    let router = router_with_db(Arc::new(EmbeddedDatabase::new_in_memory().expect("db")));
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE FUNCTION rpc_surface_probe() RETURNS INT LANGUAGE SQL AS $$ SELECT 42 $$")
+        .expect("create rpc_surface_probe");
+    let router = router_with_db(db);
 
     let (status, body) = json_request(
-        router,
+        router.clone(),
         "POST",
         "/rest/v1/rpc/no_such_function",
         Some(serde_json::json!({})),
     )
     .await;
 
-    assert_ne!(
-        status,
-        StatusCode::NOT_FOUND,
-        "POST /rest/v1/rpc/:function must be mounted; a 404 means the RPC route is shadowed by \
-         the `:table` route or registered with the wrong path syntax"
-    );
     assert_eq!(
         status,
-        StatusCode::NOT_IMPLEMENTED,
-        "the RPC handler's own contract is 501 NotImplemented (rest_handler::rest_rpc), got {body}"
+        StatusCode::NOT_FOUND,
+        "missing function on /rest/v1/rpc/:function must return 404 from the RPC handler, got {body}"
     );
     assert!(
         body["message"].as_str().is_some_and(|m| m.contains("no_such_function")),
         "the response must come from the RPC handler and name the function, got {body}"
     );
+
+    let (ok_status, ok_body) = json_request(
+        router,
+        "POST",
+        "/rest/v1/rpc/rpc_surface_probe",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::OK, "RPC call must succeed: {ok_body}");
 }
 
 /// `/health` must return `{"status":"ok"}` as JSON, not the plain string "OK".

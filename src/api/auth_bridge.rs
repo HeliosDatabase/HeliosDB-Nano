@@ -518,6 +518,44 @@ impl AuthBridge {
     }
 
     /// Verify a JWT access token and return the decoded claims.
+    /// Verify an HS256 JWT signed with this bridge's secret and return its `role`
+    /// (or `sub` fallback) claim for PostgREST / HTTP role-gated execution.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] if the token signature is invalid or expired.
+    pub fn decode_role_claim(&self, token: &str) -> Result<Option<String>, AuthError> {
+        #[derive(Deserialize)]
+        struct RoleClaims {
+            #[serde(default)]
+            role: Option<String>,
+            #[serde(default)]
+            sub: Option<String>,
+            #[allow(dead_code)]
+            exp: u64,
+        }
+
+        let mut validation = Validation::default();
+        validation.validate_exp = true;
+        validation.validate_aud = false;
+
+        let token_data = decode::<RoleClaims>(
+            token,
+            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
+            &validation,
+        )
+        .map_err(|e| AuthError {
+            error: "invalid_token".into(),
+            error_description: Some(format!("Token validation failed: {e}")),
+        })?;
+
+        let chosen = token_data
+            .claims
+            .role
+            .filter(|r| !r.is_empty())
+            .or_else(|| token_data.claims.sub.filter(|s| !s.is_empty()));
+        Ok(chosen)
+    }
+
     fn verify_token(&self, token: &str) -> Result<Claims, AuthError> {
         let mut validation = Validation::default();
         validation.validate_exp = true;

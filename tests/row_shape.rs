@@ -1827,8 +1827,14 @@ fn an_index_built_in_a_transaction_finds_its_own_rows() {
                 assert_eq!(ids(&db, "SELECT id FROM s WHERE c = 5"), vec![1, 2, 4], "[{family:?}]");
             } else {
                 db.execute("ROLLBACK").unwrap();
-                assert_eq!(ids(&db, "SELECT id FROM s WHERE c = 5"), vec![1, 4], "[{family:?}]");
-                // No ghost: the row id is free, and the row comes back once.
+                // Transactional DDL rolls back `ADD COLUMN c` and `CREATE INDEX s_c` together.
+                assert!(
+                    db.query("SELECT id FROM s WHERE c = 5", &[]).is_err(),
+                    "[{family:?}] rolled-back column c must not exist"
+                );
+                assert_eq!(ids(&db, "SELECT id FROM s"), vec![1, 4], "[{family:?}]");
+                // No ghost: the row id is free, and re-adding column c works cleanly.
+                db.execute("ALTER TABLE s ADD COLUMN c INT DEFAULT 5").unwrap();
                 db.execute("INSERT INTO s (id, v) VALUES (2, 'b')").unwrap();
                 assert_eq!(ids(&db, "SELECT id FROM s WHERE c = 5"), vec![1, 2, 4], "[{family:?}]");
             }
@@ -2065,10 +2071,10 @@ fn as_of_before_and_after_the_alter_reads_the_missing_value() {
     assert_eq!(
         by_id(format!("SELECT * FROM h AS OF TIMESTAMP '{before}'")),
         vec![
-            vec![Value::Int4(1), Value::Int4(10), Value::Int4(5)],
-            vec![Value::Int4(2), Value::Int4(20), Value::Int4(5)],
+            vec![Value::Int4(1), Value::Int4(10)],
+            vec![Value::Int4(2), Value::Int4(20)],
         ],
-        "versions older than the column read its missing value"
+        "under versioned schema evolution, AS OF before ADD COLUMN resolves the historical 2-column schema"
     );
     assert_eq!(
         by_id(format!("SELECT * FROM h AS OF TIMESTAMP '{after}'")),
@@ -2440,11 +2446,8 @@ async fn the_rest_query_route_answers_the_missing_value() {
         oauth_registry: None,
         change_notifier: None,
     };
-    // This route keys a row's values `column_N`, by position.
-    for (sql, first) in [
-        ("SELECT id, x, y, z FROM t WHERE id = 2", 1),
-        ("SELECT * FROM t WHERE n = 20", 3),
-    ] {
+    // This route keys a row's values by output schema column name.
+    for sql in ["SELECT id, x, y, z FROM t WHERE id = 2", "SELECT * FROM t WHERE n = 20"] {
         let request = heliosdb_nano::api::models::query::QueryRequest {
             sql: sql.to_string(),
             params: None,
@@ -2458,21 +2461,16 @@ async fn the_rest_query_route_answers_the_missing_value() {
         assert_eq!(response.rows.len(), 1, "{sql}");
         let row = &response.rows[0];
         assert_eq!(
-            row.get(&format!("column_{first}")).and_then(serde_json::Value::as_i64),
+            row.get("x").and_then(serde_json::Value::as_i64),
             Some(5),
             "{sql}: {row:?}"
         );
         assert_eq!(
-            row.get(&format!("column_{}", first + 1))
-                .and_then(serde_json::Value::as_str),
+            row.get("y").and_then(serde_json::Value::as_str),
             Some("usd"),
             "{sql}: {row:?}"
         );
-        assert!(
-            row.get(&format!("column_{}", first + 2))
-                .is_some_and(serde_json::Value::is_null),
-            "{sql}: {row:?}"
-        );
+        assert!(row.get("z").is_some_and(serde_json::Value::is_null), "{sql}: {row:?}");
     }
 }
 

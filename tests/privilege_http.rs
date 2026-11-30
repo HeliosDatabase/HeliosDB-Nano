@@ -262,11 +262,24 @@ async fn a_role_reaches_the_sql_endpoints_only() {
             "/auth/v1/signup",
             Some(serde_json::json!({ "email": "a@b.c", "password": "x" })),
         ),
-        ("POST", "/rest/v1/rpc/anything", Some(serde_json::json!({}))),
     ] {
         let answer = call(&router, Some("reader"), method, path, body).await;
         assert_refused(&answer, "may use the SQL endpoints only", &format!("{method} {path}"));
     }
+    // `/rest/v1/rpc/:function` is a SQL statement endpoint governed by EXECUTE privileges.
+    db.execute("CREATE FUNCTION rpc_secret_num() RETURNS INT LANGUAGE SQL AS $$ SELECT 7 $$")
+        .unwrap();
+    db.execute("REVOKE EXECUTE ON FUNCTION rpc_secret_num FROM PUBLIC")
+        .unwrap();
+    let rpc_denied = call(
+        &router,
+        Some("reader"),
+        "POST",
+        "/rest/v1/rpc/rpc_secret_num",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(rpc_denied.0, StatusCode::FORBIDDEN, "{rpc_denied:?}");
     // The pages that describe the server stay readable.
     let (status, _) = call(&router, Some("reader"), "GET", "/version", None).await;
     assert_eq!(status, StatusCode::OK);

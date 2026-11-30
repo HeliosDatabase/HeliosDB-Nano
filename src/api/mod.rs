@@ -1,4 +1,4 @@
-//! REST API module for HeliosDB-Lite
+//! REST API module for HeliosDB-Nano
 //!
 //! Provides HTTP REST API endpoints for database operations.
 
@@ -12,6 +12,7 @@ pub mod middleware;
 pub mod models;
 pub mod oauth;
 pub mod openapi;
+pub mod postgrest;
 pub mod rest_executor;
 pub mod routes;
 pub mod server;

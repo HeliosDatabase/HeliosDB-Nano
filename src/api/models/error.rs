@@ -181,6 +181,12 @@ impl From<Error> for ApiError {
                 api_err.details = err.serialization_detail();
                 api_err
             }
+            // Insufficient-privilege SQLSTATE (e.g. RLS write policy violation): 403.
+            Error::Raised {
+                ref sqlstate,
+                ref message,
+                ..
+            } if sqlstate == "42501" => ApiError::forbidden(message.clone()),
             // An error raised with its own SQLSTATE (RAISE, or a statement's
             // defined refusal): the caller's request could not be carried out.
             Error::Raised { .. } => ApiError::unprocessable_entity(format!("{}", err)),

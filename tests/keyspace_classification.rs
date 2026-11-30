@@ -93,6 +93,8 @@ const ALLOW: &[(&str, &str)] = &[
     ("src/sql/explain_integrations.rs", "alert:"),
     // EXPLAIN output substring matched for REPL fast-path badges.
     ("src/repl/dev_commands.rs", "scan:"),
+    // MCP session `application_name` display label (`mcp:<id>`).
+    ("src/mcp/principal.rs", "mcp:"),
     // host:port inputs of an address-validation unit test.
     ("src/config.rs", "localhost:"),
     // --- Keys, but not of the engine's keyspace ---

@@ -18169,60 +18169,62 @@ impl EmbeddedDatabase {
             ));
         }
 
-        let mut executor =
-            sql::Executor::with_storage(&self.storage).with_timeout(self.effective_statement_timeout_ms());
-        executor.execute(plan).map_err(|error| match error {
-            Error::ConstraintViolation(message) => Error::ConstraintViolation(format!(
-                "{message}. The committed rows are judged first, alone: this transaction's own changes \
-                 may resolve the duplicate, but a ROLLBACK would bring it back"
-            )),
-            other => other,
-        })?;
-
-        let applied = if vector {
-            self.apply_staged_rows_to_vector_index(name, column_name, &schema, &rows, txn)
-        } else {
-            match self
-                .storage
-                .art_indexes()
-                .apply_staged_rows_to_index(name, &schema, &rows)
-            {
-                Ok(keys) => {
-                    if keys
-                        .iter()
-                        .any(|row| row.committed.is_some() && row.committed != row.staged)
-                    {
-                        txn.note_index_key_removal(table_name);
-                    }
-                    self.push_art_undo_first(
-                        txn,
-                        ArtUndoOp::StagedRowsInIndex {
-                            index_name: name.clone(),
-                            rows: keys,
-                        },
-                    );
-                    Ok(())
-                }
-                Err(e) => Err(Error::constraint_violation(format!(
-                    "could not create unique index \"{name}\": {e}"
-                ))),
-            }
-        };
-        if let Err(error) = applied {
-            // FAIL CLOSED, as the executor's own build does: the statement failed,
-            // so the index is not left behind.
-            let drop_index = sql::LogicalPlan::DropIndex {
-                name: name.clone(),
-                if_exists: true,
-            };
+        storage::ddl_journal::run_atomic_ddl(&self.storage, || {
             let mut executor =
                 sql::Executor::with_storage(&self.storage).with_timeout(self.effective_statement_timeout_ms());
-            if let Err(e) = executor.execute(&drop_index) {
-                tracing::warn!("could not drop index '{}' after its build failed: {}", name, e);
+            executor.execute(plan).map_err(|error| match error {
+                Error::ConstraintViolation(message) => Error::ConstraintViolation(format!(
+                    "{message}. The committed rows are judged first, alone: this transaction's own changes \
+                     may resolve the duplicate, but a ROLLBACK would bring it back"
+                )),
+                other => other,
+            })?;
+
+            let applied = if vector {
+                self.apply_staged_rows_to_vector_index(name, column_name, &schema, &rows, txn)
+            } else {
+                match self
+                    .storage
+                    .art_indexes()
+                    .apply_staged_rows_to_index(name, &schema, &rows)
+                {
+                    Ok(keys) => {
+                        if keys
+                            .iter()
+                            .any(|row| row.committed.is_some() && row.committed != row.staged)
+                        {
+                            txn.note_index_key_removal(table_name);
+                        }
+                        self.push_art_undo_first(
+                            txn,
+                            ArtUndoOp::StagedRowsInIndex {
+                                index_name: name.clone(),
+                                rows: keys,
+                            },
+                        );
+                        Ok(())
+                    }
+                    Err(e) => Err(Error::constraint_violation(format!(
+                        "could not create unique index \"{name}\": {e}"
+                    ))),
+                }
+            };
+            if let Err(error) = applied {
+                if storage::ddl_journal::current().is_none() {
+                    let drop_index = sql::LogicalPlan::DropIndex {
+                        name: name.clone(),
+                        if_exists: true,
+                    };
+                    let mut executor =
+                        sql::Executor::with_storage(&self.storage).with_timeout(self.effective_statement_timeout_ms());
+                    if let Err(e) = executor.execute(&drop_index) {
+                        tracing::warn!("could not drop index '{}' after its build failed: {}", name, e);
+                    }
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-        Ok(Some(0))
+            Ok(Some(0))
+        })
     }
 
     /// The HNSW half of [`Self::create_index_over_staged_rows`]: the vectors of the

@@ -172,7 +172,8 @@ pub fn is_statement_endpoint(method: &Method, path: &str) -> bool {
     let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
     match segments.as_slice() {
         ["version"] | ["docs"] | ["openapi.json"] => method == Method::GET,
-        ["v1", "branches", _, "query" | "execute"] => method == Method::POST,
+        ["v1", "branches" | "databases", _, "query" | "execute"] => method == Method::POST,
+        ["rest", "v1", "rpc", _] => matches!(*method, Method::GET | Method::POST),
         ["rest", "v1", table] => {
             *table != "rpc" && matches!(*method, Method::GET | Method::POST | Method::PATCH | Method::DELETE)
         }
