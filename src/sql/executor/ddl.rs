@@ -543,15 +543,19 @@ pub(super) fn handle_create_index(executor: &Executor, plan: &LogicalPlan) -> Re
                     // Parse quantization options
                     use crate::sql::logical_plan::{IndexOption, QuantizationType};
 
-                    let mut quantization_type = QuantizationType::None;
-                    let mut pq_subquantizers: Option<usize> = None;
-                    let mut pq_centroids: Option<usize> = None;
-                    let mut persistent = false;
-                    // R5.V6: HNSW construction parameters default from the
-                    // `[vector]` config section; `WITH (m = ..,
-                    // ef_construction = ..)` overrides per index. These were
-                    // parsed but silently ignored (hardcoded 16/200) before.
                     let vector_cfg = &storage.config().vector;
+                    let _ = vector_cfg.default_index_type;
+                    let mut quantization_type = if index_type.as_deref() == Some("hnsw_pq") && vector_cfg.enable_pq {
+                        QuantizationType::Product
+                    } else {
+                        QuantizationType::None
+                    };
+                    let mut pq_subquantizers: Option<usize> =
+                        (vector_cfg.pq_subvectors > 0).then_some(vector_cfg.pq_subvectors);
+                    let mut pq_centroids: Option<usize> = (1..=16)
+                        .contains(&vector_cfg.pq_bits)
+                        .then(|| 1usize << vector_cfg.pq_bits);
+                    let mut persistent = false;
                     let mut hnsw_m = vector_cfg.hnsw_m;
                     let mut hnsw_ef_construction = vector_cfg.hnsw_ef_construction;
                     #[cfg(feature = "vector-persist")]
@@ -639,12 +643,14 @@ pub(super) fn handle_create_index(executor: &Executor, plan: &LogicalPlan) -> Re
                                 crate::storage::ddl_pending::record_vector_index_pending(storage, name, table_name)?;
                             #[cfg(feature = "vector-persist")]
                             vector_indexes.prepare_persistent_index_creation(name, table_name, storage)?;
-                            vector_indexes.create_persistent_index(
+                            vector_indexes.create_persistent_index_with_params(
                                 name.clone(),
                                 table_name.clone(),
                                 column_name.clone(),
                                 dimension,
                                 distance_metric,
+                                hnsw_m,
+                                hnsw_ef_construction,
                                 pq_config,
                                 rerank_precision,
                                 &training_vectors,

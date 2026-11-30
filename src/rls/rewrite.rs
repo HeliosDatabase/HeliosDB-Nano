@@ -422,6 +422,54 @@ impl EmbeddedDatabase {
         }))
     }
 
+    /// Resolve the active RLS `SELECT` `USING` predicate for `table` directly from `StorageEngine`.
+    /// When `explicit_identity` is `None`, resolves the current thread/session RLS identity via
+    /// the attached `TenantManager`.
+    pub(crate) fn storage_rls_select_predicate(
+        storage: &StorageEngine,
+        table: &str,
+        explicit_identity: Option<&RlsIdentity>,
+    ) -> Result<Option<LogicalExpr>> {
+        let Some(tm) = storage.tenant_manager() else {
+            return Ok(None);
+        };
+        let owned_id;
+        let identity = match explicit_identity {
+            Some(id) => id,
+            None => {
+                owned_id = tm.rls_identity();
+                &owned_id
+            }
+        };
+        let Decision::Apply(applicable) = tm.policy_store().decide(table, PolicyCommand::Select, identity)? else {
+            return Ok(None);
+        };
+        if !Self::row_security_applies(table, identity)? {
+            return Ok(None);
+        }
+        let compile = |policy: &PolicyRecord| -> Result<LogicalExpr> {
+            match policy.using.as_deref() {
+                Some(text) => applicable
+                    .entry
+                    .compiled(text, || compile_policy_expr(storage, table, text)),
+                None => Ok(LogicalExpr::Literal(Value::Boolean(true))),
+            }
+        };
+        let mut passes: Option<LogicalExpr> = None;
+        for policy in &applicable.permissive {
+            let expr = compile(policy)?;
+            passes = Some(match passes {
+                Some(so_far) => or(so_far, expr),
+                None => expr,
+            });
+        }
+        let mut expr = passes.unwrap_or(LogicalExpr::Literal(Value::Boolean(false)));
+        for policy in &applicable.restrictive {
+            expr = and(expr, compile(policy)?);
+        }
+        Ok(Some(expr))
+    }
+
     /// Resolve and compile the policies applying to `table_name` / `cmd`
     /// (`"INSERT"` | `"UPDATE"` | `"DELETE"`), once per statement. Shared by
     /// both DML executor families. `Ok(None)` when nothing applies.

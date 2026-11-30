@@ -3795,6 +3795,18 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                     .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
                 Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
             }
+            name if crate::sql::hybrid_search_fn::is_hybrid_search_function(name) => {
+                let rows = crate::sql::hybrid_search_fn::execute(executor.storage(), args, executor.parameters())?;
+                let schema = crate::sql::hybrid_search_fn::schema(name, alias.as_deref())
+                    .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
+            }
+            name if crate::sql::graph_functions::is_graph_table_function(name) => {
+                let rows = crate::sql::graph_functions::execute(executor.storage(), name, args, executor.parameters())?;
+                let schema = crate::sql::graph_functions::schema(name, alias.as_deref())
+                    .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
+            }
             _ => {
                 let (rows, schema) = crate::sql::procedural::srf::execute_user_table_function(
                     executor,

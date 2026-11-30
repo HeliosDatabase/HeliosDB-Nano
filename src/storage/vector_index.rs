@@ -79,6 +79,23 @@ pub struct StoredVectorRecord {
     pub namespace: Option<String>,
 }
 
+/// Full configuration and state descriptor surfaced by `hdb_vector_indexes`.
+#[derive(Debug, Clone)]
+pub struct VectorIndexDescriptor {
+    pub table_name: String,
+    pub column_name: String,
+    pub index_name: String,
+    pub vector_count: Option<i64>,
+    pub dimensions: Option<i32>,
+    pub state: String,
+    pub m: Option<i32>,
+    pub ef_construction: Option<i32>,
+    pub ef_search: Option<i32>,
+    pub quantization: String,
+    pub is_persistent: bool,
+    pub memory_bytes: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VectorExternalKey {
     id: String,
@@ -1097,6 +1114,40 @@ impl VectorIndexManager {
         db: Arc<rocksdb::DB>,
         gate: Arc<super::write_gate::WriteGate>,
     ) -> Result<()> {
+        self.create_persistent_index_with_params(
+            name,
+            table_name,
+            column_name,
+            dimension,
+            distance_metric,
+            16,
+            200,
+            pq_config,
+            rerank_precision,
+            training_vectors,
+            db,
+            gate,
+        )
+    }
+
+    /// Create a RocksDB-backed persistent vector index with explicit HNSW parameters.
+    #[cfg(feature = "vector-persist")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_persistent_index_with_params(
+        &self,
+        name: String,
+        table_name: String,
+        column_name: String,
+        dimension: usize,
+        distance_metric: DistanceMetric,
+        hnsw_m: usize,
+        hnsw_ef_construction: usize,
+        pq_config: Option<ProductQuantizerConfig>,
+        rerank_precision: Option<crate::vector::persistent::VectorPrecision>,
+        training_vectors: &[Vector],
+        db: Arc<rocksdb::DB>,
+        gate: Arc<super::write_gate::WriteGate>,
+    ) -> Result<()> {
         let _registry_operation = self.registry_operation();
         // Spec P1.2: creating one writes its `meta` key. A standby registers
         // the primary's from the replicated keys (`reopen_persistent_index`).
@@ -1111,6 +1162,11 @@ impl VectorIndexManager {
 
         let index_id = stable_index_id(&name);
         let mut config = crate::vector::persistent::PqHnswConfig::new(dimension, distance_metric);
+        let m = hnsw_m.max(2);
+        config.m = m;
+        config.m0 = m.saturating_mul(2);
+        config.ef_construction = hnsw_ef_construction.max(m);
+        config.ml = 1.0 / (m as f64).ln();
         config.pq_config = pq_config;
         if let Some(precision) = rerank_precision {
             config.rerank_precision = precision;
@@ -1162,6 +1218,29 @@ impl VectorIndexManager {
         _column_name: String,
         _dimension: usize,
         _distance_metric: DistanceMetric,
+        _pq_config: Option<ProductQuantizerConfig>,
+        _rerank_precision: Option<()>,
+        _training_vectors: &[Vector],
+        _db: Arc<rocksdb::DB>,
+        _gate: Arc<super::write_gate::WriteGate>,
+    ) -> Result<()> {
+        Err(Error::query_execution(
+            "Persistent vector indexes require the 'vector-persist' feature".to_string(),
+        ))
+    }
+
+    /// Stub for builds without `vector-persist`.
+    #[cfg(not(feature = "vector-persist"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_persistent_index_with_params(
+        &self,
+        _name: String,
+        _table_name: String,
+        _column_name: String,
+        _dimension: usize,
+        _distance_metric: DistanceMetric,
+        _hnsw_m: usize,
+        _hnsw_ef_construction: usize,
         _pq_config: Option<ProductQuantizerConfig>,
         _rerank_precision: Option<()>,
         _training_vectors: &[Vector],
@@ -1340,6 +1419,34 @@ impl VectorIndexManager {
         } else {
             Err(Error::query_execution(format!("Index '{}' not found", index_name)))
         }
+    }
+
+    /// Delete a vector from an index if present (no error when row had a NULL vector).
+    pub fn delete_vector_if_present(&self, index_name: &str, row_id: u64) -> Result<bool> {
+        let _publication = self.note_mutation();
+        let indexes = self.indexes.read();
+        let removed = match indexes.get(index_name) {
+            Some(IndexStorage::Standard(idx)) => {
+                let r = idx.delete_if_present(row_id);
+                drop(indexes);
+                r
+            }
+            Some(IndexStorage::Quantized(idx)) => {
+                let r = idx.delete_if_present(row_id);
+                drop(indexes);
+                r
+            }
+            #[cfg(feature = "vector-persist")]
+            Some(IndexStorage::Persistent(idx)) => {
+                self.refuse_replica_persistent_write(index_name)?;
+                let target = idx.replacement_handle();
+                drop(indexes);
+                target.remove(row_id)?
+            }
+            None => return Err(Error::query_execution(format!("Index '{}' not found", index_name))),
+        };
+        self.forget_row_record(index_name, row_id);
+        Ok(removed)
     }
 
     /// Delete a vector from an index
@@ -1872,6 +1979,16 @@ impl VectorIndexManager {
         Ok(scored)
     }
 
+    /// Return all stored vector records for `index_name`.
+    pub fn list_records(&self, index_name: &str) -> Result<Vec<StoredVectorRecord>> {
+        let _ = self.get_metadata(index_name)?;
+        let records = self.records.read();
+        Ok(records
+            .get(index_name)
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default())
+    }
+
     /// Get index metadata
     pub fn get_metadata(&self, name: &str) -> Result<VectorIndexMetadata> {
         let metadata = self.metadata.read();
@@ -2108,11 +2225,11 @@ impl VectorIndexManager {
             // Tolerate missing entries (row's vector was NULL, or the row
             // predates the index in ways backfill didn't cover).
             match if ram_only {
-                self.delete_vector_ram_only(&index_name, row_id)
+                self.delete_vector_ram_only(&index_name, row_id).map(|()| true)
             } else {
-                self.delete_vector(&index_name, row_id)
+                self.delete_vector_if_present(&index_name, row_id)
             } {
-                Ok(()) => {
+                Ok(_) => {
                     if let Some(vector) = old_vector {
                         undo.push(VectorIndexUndoOp::RestoreDeleted {
                             index_name,
@@ -2195,7 +2312,7 @@ impl VectorIndexManager {
                 if let Err(error) = if ram_only {
                     self.delete_vector_ram_only(&index_name, row_id)
                 } else {
-                    self.delete_vector(&index_name, row_id)
+                    self.delete_vector_if_present(&index_name, row_id).map(|_| ())
                 } {
                     self.note_hook_error(table_name, &index_name, row_id, &error);
                 }
@@ -2204,10 +2321,11 @@ impl VectorIndexManager {
 
             let had_old_entry = match if ram_only {
                 self.delete_vector_ram_only(&index_name, row_id)
+                    .map(|()| old_vector.is_some())
             } else {
-                self.delete_vector(&index_name, row_id)
+                self.delete_vector_if_present(&index_name, row_id)
             } {
-                Ok(()) => true,
+                Ok(existed) => existed,
                 Err(error) => {
                     self.note_hook_error(table_name, &index_name, row_id, &error);
                     false
@@ -2596,6 +2714,115 @@ impl VectorIndexManager {
         } else {
             Err(Error::query_execution(format!("Index '{}' not found", name)))
         }
+    }
+
+    /// Detailed descriptor rows for `hdb_vector_indexes`, including degraded indexes.
+    pub fn describe_indexes(&self) -> Vec<VectorIndexDescriptor> {
+        let indexes = self.indexes.read();
+        let metadata = self.metadata.read();
+        let degraded = self.degraded.read();
+        let mut out = Vec::with_capacity(metadata.len() + degraded.len());
+
+        for (name, meta) in metadata.iter() {
+            let state = match degraded.get(name) {
+                Some(reason) => format!("degraded ({reason})"),
+                None if self.hook_error_generation(name).is_some_and(|g| g > 0) => "degraded (hook_fault)".to_string(),
+                None => "ready".to_string(),
+            };
+            if let Some(index) = indexes.get(name) {
+                match index {
+                    IndexStorage::Standard(idx) => {
+                        let live = idx.live_len() as i64;
+                        let physical = idx.len() as i64;
+                        let (dim, m, efc, efs) = match &meta.index_type {
+                            VectorIndexType::Standard(cfg) => (
+                                cfg.dimension as i32,
+                                cfg.max_connections as i32,
+                                cfg.ef_construction as i32,
+                                Some(cfg.ef_search_base as i32),
+                            ),
+                            _ => (0, 16, 200, None),
+                        };
+                        let mem = Some(physical * i64::from(dim) * 4 + 1024);
+                        out.push(VectorIndexDescriptor {
+                            table_name: meta.table_name.clone(),
+                            column_name: meta.column_name.clone(),
+                            index_name: name.clone(),
+                            vector_count: Some(live),
+                            dimensions: Some(dim),
+                            state,
+                            m: Some(m),
+                            ef_construction: Some(efc),
+                            ef_search: efs,
+                            quantization: "none".to_string(),
+                            is_persistent: false,
+                            memory_bytes: mem,
+                        });
+                    }
+                    IndexStorage::Quantized(idx) => {
+                        let live = idx.len() as i64;
+                        let mem_stats = idx.memory_stats();
+                        let cfg = idx.config();
+                        out.push(VectorIndexDescriptor {
+                            table_name: meta.table_name.clone(),
+                            column_name: meta.column_name.clone(),
+                            index_name: name.clone(),
+                            vector_count: Some(live),
+                            dimensions: Some(cfg.dimension as i32),
+                            state,
+                            m: Some(cfg.max_connections as i32),
+                            ef_construction: Some(cfg.ef_construction as i32),
+                            ef_search: Some(cfg.ef_search as i32),
+                            quantization: "product".to_string(),
+                            is_persistent: false,
+                            memory_bytes: Some(mem_stats.total_size as i64),
+                        });
+                    }
+                    #[cfg(feature = "vector-persist")]
+                    IndexStorage::Persistent(idx) => {
+                        let live = idx.len() as i64;
+                        let cfg = idx.config();
+                        let quant = if cfg.pq_enabled { "product" } else { "none" };
+                        out.push(VectorIndexDescriptor {
+                            table_name: meta.table_name.clone(),
+                            column_name: meta.column_name.clone(),
+                            index_name: name.clone(),
+                            vector_count: Some(live),
+                            dimensions: Some(cfg.dimension as i32),
+                            state,
+                            m: Some(cfg.m as i32),
+                            ef_construction: Some(cfg.ef_construction as i32),
+                            ef_search: None,
+                            quantization: quant.to_string(),
+                            is_persistent: true,
+                            memory_bytes: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        for (name, reason) in degraded.iter() {
+            if !metadata.contains_key(name) {
+                out.push(VectorIndexDescriptor {
+                    table_name: String::new(),
+                    column_name: String::new(),
+                    index_name: name.clone(),
+                    vector_count: None,
+                    dimensions: None,
+                    state: format!("degraded ({reason})"),
+                    m: None,
+                    ef_construction: None,
+                    ef_search: None,
+                    quantization: "unknown".to_string(),
+                    is_persistent: false,
+                    memory_bytes: None,
+                });
+            }
+        }
+
+        out.sort_by(|a, b| a.index_name.cmp(&b.index_name));
+        out
     }
 
     // ---- R4.2: standard HNSW graph dump / reload ---------------------------
