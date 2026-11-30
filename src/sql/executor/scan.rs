@@ -545,9 +545,6 @@ pub(super) fn try_index_point_lookup_for_scan(
         Some(storage) => storage,
         None => return Ok(None),
     };
-    if storage.is_branch_active() {
-        return Ok(None);
-    }
 
     let LogicalPlan::Scan {
         table_name,
@@ -559,6 +556,50 @@ pub(super) fn try_index_point_lookup_for_scan(
     else {
         return Ok(None);
     };
+
+    if let Some(view) = storage.branch_view()? {
+        if as_of.is_some()
+            || executor.get_cte(table_name).is_some()
+            || storage.cached_table_kind(table_name)? != crate::storage::TableKind::Table
+        {
+            return Ok(None);
+        }
+        let source_name = alias.as_ref().unwrap_or(table_name);
+        let (materialized_predicate, actual_schema) =
+            materialize_scan_predicate(executor, predicate, schema.as_ref(), source_name, table_name)?;
+        let Some((col_name, lookup_value)) = branch_equality_lookup(
+            storage,
+            table_name,
+            schema.as_ref(),
+            &materialized_predicate,
+            executor.parameters(),
+        ) else {
+            return Ok(None);
+        };
+        if matches!(lookup_value, Value::Null) {
+            return Ok(None);
+        }
+        let tuples = view.rows_with_key(
+            executor.transaction(),
+            table_name,
+            schema.as_ref(),
+            std::slice::from_ref(&col_name),
+            std::slice::from_ref(&lookup_value),
+        )?;
+        let actual_schema =
+            actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
+        let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
+        return Ok(Some(Box::new(
+            ScanOperator::new(
+                table_name.clone(),
+                actual_schema,
+                projection.clone(),
+                tuples,
+                executor.parameters().to_vec(),
+            )
+            .with_timeout(executor.timeout_ctx()),
+        )));
+    }
     // R2.3: inside a transaction the ART probe stays enabled only for
     // ReadCommitted session transactions with no staged writes touching this
     // table (statement-fresh snapshot ⇒ current-storage probe is equivalent;
@@ -588,37 +629,17 @@ pub(super) fn try_index_point_lookup_for_scan(
 
     let key = crate::storage::ArtIndexManager::encode_key_from_values(std::iter::once(&lookup_value));
     let row_ids = storage.art_indexes().index_get_all(&index_name, &key);
-    // A NUMERIC probe that MISSES is declined, not reported as "no such row".
-    //
-    // A probe HIT is always safe: `filter_tuples_with_evaluator` below
-    // re-evaluates the real predicate against every fetched row, so an
-    // over-eager coercion can only ever narrow the fetch set, never widen the
-    // answer. A MISS is the one case the coercion cannot vouch for, and NUMERIC
-    // is the one type where a miss does not imply absence: the ART key for a
-    // NUMERIC column is the raw decimal-string bytes
-    // (`ArtIndexManager::encode_value_into`) and `parse_numeric_text` preserves
-    // scale, so the literal `6` encodes as "6" while a row stored as `6.00`
-    // encodes as "6.00" — different keys for the same number. Falling back to
-    // the filtered scan compares numerically and finds it. (The real repair is
-    // a scale-normalised NUMERIC key encoding; that is an on-disk format change
-    // and is filed separately. This is the containment.)
-    //
-    // `Value::Numeric` is produced by `coerce_literal_to_column_type` for
-    // `DataType::Numeric` and for no other declared type, so this test is
-    // exactly "the probed column is NUMERIC" without threading the column type
-    // down. Cost: one discriminant compare, and only on the miss path.
-    if row_ids.is_empty()
-        && (matches!(lookup_value, Value::Numeric(_)) || !index_miss_is_authoritative(storage, table_name))
-    {
+    if row_ids.is_empty() && !index_miss_is_authoritative(storage, table_name) {
         return Ok(None);
     }
     // The point shortcut has selected its key and row IDs under the plan's
     // schema, but has not fetched a row or acquired its storage scan lock.
     #[cfg(test)]
     after_scan_layout_check(table_name)?;
+    let decode_hint = executor.scan_decode_hint_for(table_name);
     let mut tuples = Vec::with_capacity(row_ids.len());
     for row_id in row_ids {
-        if let Some(tuple) = storage.get_row_by_id(table_name, row_id, schema.as_ref())? {
+        if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), decode_hint)? {
             tuples.push(tuple);
         }
     }
@@ -703,9 +724,6 @@ pub(super) fn try_index_in_list_for_scan(
         Some(storage) => storage,
         None => return Ok(None),
     };
-    if storage.is_branch_active() {
-        return Ok(None);
-    }
     let LogicalPlan::Scan {
         table_name,
         alias,
@@ -716,6 +734,62 @@ pub(super) fn try_index_in_list_for_scan(
     else {
         return Ok(None);
     };
+    if let Some(view) = storage.branch_view()? {
+        if as_of.is_some()
+            || executor.get_cte(table_name).is_some()
+            || storage.cached_table_kind(table_name)? != crate::storage::TableKind::Table
+        {
+            return Ok(None);
+        }
+        let source_name = alias.as_ref().unwrap_or(table_name);
+        let (materialized_predicate, actual_schema) =
+            materialize_scan_predicate(executor, predicate, schema.as_ref(), source_name, table_name)?;
+        let Some((col_name, lookup_values)) = branch_in_list_lookup(
+            storage,
+            table_name,
+            schema.as_ref(),
+            &materialized_predicate,
+            executor.parameters(),
+        ) else {
+            return Ok(None);
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut tuples = Vec::new();
+        for value in &lookup_values {
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            let matched = view.rows_with_key(
+                executor.transaction(),
+                table_name,
+                schema.as_ref(),
+                std::slice::from_ref(&col_name),
+                std::slice::from_ref(value),
+            )?;
+            for t in matched {
+                if let Some(rid) = t.row_id {
+                    if seen.insert(rid) {
+                        tuples.push(t);
+                    }
+                } else {
+                    tuples.push(t);
+                }
+            }
+        }
+        let actual_schema =
+            actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
+        let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
+        return Ok(Some(Box::new(
+            ScanOperator::new(
+                table_name.clone(),
+                actual_schema,
+                projection.clone(),
+                tuples,
+                executor.parameters().to_vec(),
+            )
+            .with_timeout(executor.timeout_ctx()),
+        )));
+    }
     if executor.txn_forces_slow_reads_for_table(table_name) {
         return Ok(None);
     }
@@ -746,15 +820,7 @@ pub(super) fn try_index_in_list_for_scan(
     for value in &lookup_values {
         let key = crate::storage::ArtIndexManager::encode_key_from_values(std::iter::once(value));
         let probed = storage.art_indexes().index_get_all(&index_name, &key);
-        // Same two miss rules as `try_index_point_lookup_for_scan` — NUMERIC
-        // (see the long note there) and uncommitted writes (see
-        // `index_miss_is_authoritative`). Here they apply per ELEMENT: one
-        // element whose rows the key probe cannot find would silently drop them
-        // from the union, turning `IN (6, 7)` into `IN (7)`. So an element that
-        // misses for either reason declines the whole pushdown.
-        if probed.is_empty()
-            && (matches!(value, Value::Numeric(_)) || !index_miss_is_authoritative(storage, table_name))
-        {
+        if probed.is_empty() && !index_miss_is_authoritative(storage, table_name) {
             return Ok(None);
         }
         for row_id in probed {
@@ -764,9 +830,10 @@ pub(super) fn try_index_in_list_for_scan(
         }
     }
 
+    let decode_hint = executor.scan_decode_hint_for(table_name);
     let mut tuples = Vec::with_capacity(row_ids.len());
     for row_id in row_ids {
-        if let Some(tuple) = storage.get_row_by_id(table_name, row_id, schema.as_ref())? {
+        if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), decode_hint)? {
             tuples.push(tuple);
         }
     }
@@ -822,6 +889,7 @@ pub(super) fn range_scannable_type(data_type: &DataType) -> bool {
             | DataType::Int8
             | DataType::Float4
             | DataType::Float8
+            | DataType::Numeric
             | DataType::Text
             | DataType::Varchar(_)
             | DataType::Char(_)
@@ -1021,6 +1089,9 @@ pub(super) fn indexed_range_lookup(
         // Fixed-width types: synthesize an unbounded-side lower bound at the
         // type minimum so the 1-byte NULL key (0x00) is never visited.
         let lower = lower.map(|(key, inclusive, _)| (key, inclusive)).or_else(|| {
+            if matches!(column.data_type, DataType::Numeric) {
+                return Some((vec![0x01], true));
+            }
             let width = match column.data_type {
                 DataType::Int2 => Some(2),
                 DataType::Int4 => Some(4),
@@ -1128,6 +1199,7 @@ pub(super) fn try_index_range_scan_for_scan(
     let fetch_started = std::time::Instant::now();
 
     let mut tuples = Vec::with_capacity(row_ids.len());
+    let decode_hint = executor.scan_decode_hint_for(table_name);
     for (i, row_id) in row_ids.iter().enumerate() {
         if row_ids.len() >= ABORT_MIN_ROWS && i & 0x3F == 0x3F && fetch_started.elapsed() > ABORT_BUDGET {
             tracing::debug!(
@@ -1142,7 +1214,7 @@ pub(super) fn try_index_range_scan_for_scan(
             );
             return Ok(None);
         }
-        if let Some(tuple) = storage.get_row_by_id(table_name, *row_id, schema.as_ref())? {
+        if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, *row_id, schema.as_ref(), decode_hint)? {
             tuples.push(tuple);
         }
     }
@@ -1259,6 +1331,125 @@ fn lookup_bound_value(expr: &LogicalExpr, parameters: &[Value]) -> Option<Value>
         LogicalExpr::Literal(value) => Some(value.clone()),
         LogicalExpr::Parameter { index } if *index > 0 => parameters.get(index - 1).cloned(),
         LogicalExpr::Cast { expr, .. } => lookup_bound_value(expr, parameters),
+        _ => None,
+    }
+}
+
+fn fetch_row_with_decode_hint(
+    storage: &crate::storage::StorageEngine,
+    table_name: &str,
+    row_id: u64,
+    schema: &Schema,
+    hint: Option<&ScanDecodeHint>,
+) -> Result<Option<Tuple>> {
+    match hint {
+        Some(ScanDecodeHint::Prefix(prefix_len)) => {
+            storage.get_row_by_id_projected(table_name, row_id, schema, Some(*prefix_len), None)
+        }
+        Some(ScanDecodeHint::Columns(cols)) => {
+            storage.get_row_by_id_projected(table_name, row_id, schema, None, Some(cols))
+        }
+        None => storage.get_row_by_id(table_name, row_id, schema),
+    }
+}
+
+fn branch_column_is_indexed(storage: &crate::storage::StorageEngine, table_name: &str, column: &crate::Column) -> bool {
+    column.primary_key
+        || column.unique
+        || storage
+            .art_indexes()
+            .find_column_index(table_name, &column.name)
+            .is_some()
+}
+
+fn branch_equality_lookup(
+    storage: &crate::storage::StorageEngine,
+    table_name: &str,
+    schema: &Schema,
+    predicate: &LogicalExpr,
+    parameters: &[Value],
+) -> Option<(String, Value)> {
+    use crate::sql::BinaryOperator;
+    match predicate {
+        LogicalExpr::BinaryExpr {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => branch_equality_lookup(storage, table_name, schema, left, parameters)
+            .or_else(|| branch_equality_lookup(storage, table_name, schema, right, parameters)),
+        LogicalExpr::BinaryExpr {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => branch_eq_sides(storage, table_name, schema, left, right, parameters)
+            .or_else(|| branch_eq_sides(storage, table_name, schema, right, left, parameters)),
+        _ => None,
+    }
+}
+
+fn branch_eq_sides(
+    storage: &crate::storage::StorageEngine,
+    table_name: &str,
+    schema: &Schema,
+    column_expr: &LogicalExpr,
+    value_expr: &LogicalExpr,
+    parameters: &[Value],
+) -> Option<(String, Value)> {
+    let LogicalExpr::Column { table, name } = column_expr else {
+        return None;
+    };
+    let column_idx = schema
+        .get_qualified_column_index(table.as_deref(), name)
+        .or_else(|| schema.get_column_index(name))?;
+    let column = schema.columns.get(column_idx)?;
+    if !branch_column_is_indexed(storage, table_name, column) {
+        return None;
+    }
+    let raw_value = lookup_bound_value(value_expr, parameters)?;
+    let lookup_value = super::coerce_literal_to_column_type(raw_value, &column.data_type)?;
+    Some((column.name.clone(), lookup_value))
+}
+
+fn branch_in_list_lookup(
+    storage: &crate::storage::StorageEngine,
+    table_name: &str,
+    schema: &Schema,
+    predicate: &LogicalExpr,
+    parameters: &[Value],
+) -> Option<(String, Vec<Value>)> {
+    use crate::sql::BinaryOperator;
+    match predicate {
+        LogicalExpr::BinaryExpr {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => branch_in_list_lookup(storage, table_name, schema, left, parameters)
+            .or_else(|| branch_in_list_lookup(storage, table_name, schema, right, parameters)),
+        LogicalExpr::InList {
+            expr,
+            list,
+            negated: false,
+        } => {
+            let LogicalExpr::Column { table, name } = expr.as_ref() else {
+                return None;
+            };
+            if list.is_empty() {
+                return None;
+            }
+            let column_idx = schema
+                .get_qualified_column_index(table.as_deref(), name)
+                .or_else(|| schema.get_column_index(name))?;
+            let column = schema.columns.get(column_idx)?;
+            if !branch_column_is_indexed(storage, table_name, column) {
+                return None;
+            }
+            let mut values = Vec::with_capacity(list.len());
+            for item in list {
+                let raw = lookup_bound_value(item, parameters)?;
+                values.push(super::coerce_literal_to_column_type(raw, &column.data_type)?);
+            }
+            Some((column.name.clone(), values))
+        }
         _ => None,
     }
 }

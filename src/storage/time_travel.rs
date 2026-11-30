@@ -410,6 +410,7 @@ pub struct StagedVersion {
     txn_id: TransactionId,
     scn: Scn,
     metadata: SnapshotMetadata,
+    elided: bool,
 }
 
 /// Snapshot metadata
@@ -682,6 +683,10 @@ pub struct SnapshotManager {
     /// entry goes: a load that read the record before a change and lands after it is
     /// refused.
     table_layouts_epoch: AtomicU64,
+    /// Sharded hot-row hint recording `(table_name, row_id)` pairs whose newest
+    /// stored `v_idx:` entry is known to be a materialized (non-elided) version,
+    /// avoiding repeated RocksDB `v_idx:` prefix seeks on hot `UPDATE`/`DELETE`s.
+    hot_materialized_versions: Vec<Mutex<LruCache<(String, u64), ()>>>,
 }
 
 /// Snapshot cache configuration
@@ -758,6 +763,7 @@ impl SnapshotManager {
             evicted: EvictedSnapshots::default(),
             table_layouts: dashmap::DashMap::new(),
             table_layouts_epoch: AtomicU64::new(0),
+            hot_materialized_versions: Self::new_hot_version_shards(),
         }
     }
 
@@ -798,6 +804,7 @@ impl SnapshotManager {
             evicted: EvictedSnapshots::default(),
             table_layouts: dashmap::DashMap::new(),
             table_layouts_epoch: AtomicU64::new(0),
+            hot_materialized_versions: Self::new_hot_version_shards(),
         }
     }
 
@@ -829,6 +836,53 @@ impl SnapshotManager {
             evicted: EvictedSnapshots::default(),
             table_layouts: dashmap::DashMap::new(),
             table_layouts_epoch: AtomicU64::new(0),
+            hot_materialized_versions: Self::new_hot_version_shards(),
+        }
+    }
+
+    fn new_hot_version_shards() -> Vec<Mutex<LruCache<(String, u64), ()>>> {
+        let cap = NonZeroUsize::new(2048).unwrap_or(NonZeroUsize::MIN);
+        (0..16).map(|_| Mutex::new(LruCache::new(cap))).collect()
+    }
+
+    #[inline]
+    fn hot_version_shard_idx(table_name: &str, row_id: u64) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        table_name.hash(&mut h);
+        row_id.hash(&mut h);
+        (h.finish() as usize) & 15
+    }
+
+    #[inline]
+    fn has_hot_materialized_version(&self, table_name: &str, row_id: u64) -> bool {
+        let idx = Self::hot_version_shard_idx(table_name, row_id);
+        let Some(shard) = self.hot_materialized_versions.get(idx) else {
+            return false;
+        };
+        let mut guard = shard.lock();
+        guard.get(&(table_name.to_string(), row_id)).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn note_hot_materialized_version(&self, table_name: &str, row_id: u64) {
+        let idx = Self::hot_version_shard_idx(table_name, row_id);
+        if let Some(shard) = self.hot_materialized_versions.get(idx) {
+            shard.lock().put((table_name.to_string(), row_id), ());
+        }
+    }
+
+    #[inline]
+    fn clear_hot_materialized_version(&self, table_name: &str, row_id: u64) {
+        let idx = Self::hot_version_shard_idx(table_name, row_id);
+        if let Some(shard) = self.hot_materialized_versions.get(idx) {
+            shard.lock().pop(&(table_name.to_string(), row_id));
+        }
+    }
+
+    fn clear_all_hot_materialized_versions(&self) {
+        for shard in &self.hot_materialized_versions {
+            shard.lock().clear();
         }
     }
 
@@ -1644,6 +1698,7 @@ impl SnapshotManager {
     /// Monotonic: never moves backwards.
     pub fn set_gc_low_watermark(&self, ts: u64) {
         self.gc_low_watermark.fetch_max(ts, Ordering::SeqCst);
+        self.clear_all_hot_materialized_versions();
     }
 
     /// R4.3: current version-GC low watermark (0 = GC never ran).
@@ -1984,12 +2039,14 @@ impl SnapshotManager {
     pub(crate) fn invalidate_table_layout(&self, table_name: &str) {
         self.table_layouts_epoch.fetch_add(1, Ordering::AcqRel);
         self.table_layouts.remove(table_name);
+        self.clear_all_hot_materialized_versions();
     }
 
     /// Spec R5.5: forget every table's loaded layout record.
     pub(crate) fn clear_table_layouts(&self) {
         self.table_layouts_epoch.fetch_add(1, Ordering::AcqRel);
         self.table_layouts.clear();
+        self.clear_all_hot_materialized_versions();
     }
 
     /// Spec R5.5: the time whose layout a version of row `row_id` written at
@@ -2193,7 +2250,7 @@ impl SnapshotManager {
     ) -> Result<SnapshotMetadata> {
         let (metadata, txn_id, scn) = self.allocate_snapshot_metadata(timestamp, lsn);
         let mut batch = WriteBatch::default();
-        self.append_version_snapshot_to_batch(
+        let elided = self.append_version_snapshot_to_batch(
             &mut batch,
             table_name,
             row_id,
@@ -2206,6 +2263,9 @@ impl SnapshotManager {
             allow_elide,
         )?;
         self.write_batch(batch, "Failed to write version snapshot batch")?;
+        if !elided {
+            self.note_hot_materialized_version(table_name, row_id);
+        }
         self.finish_version_snapshot(table_name, row_id, timestamp, txn_id, scn, metadata)
     }
 
@@ -2294,7 +2354,7 @@ impl SnapshotManager {
             Some(_) if data_value == version_value => Some(stored_data.as_ref()),
             _ => None,
         };
-        self.append_version_snapshot_to_batch(
+        let elided = self.append_version_snapshot_to_batch(
             batch,
             table_name,
             row_id,
@@ -2311,6 +2371,7 @@ impl SnapshotManager {
             txn_id,
             scn,
             metadata,
+            elided,
         })
     }
 
@@ -2318,6 +2379,9 @@ impl SnapshotManager {
     /// written: the snapshot exists in memory too, and what readers cached from
     /// before the row no longer holds.
     pub(crate) fn finish_staged_version(&self, staged: StagedVersion) -> Result<SnapshotMetadata> {
+        if !staged.elided {
+            self.note_hot_materialized_version(&staged.table_name, staged.row_id);
+        }
         self.finish_version_snapshot(
             &staged.table_name,
             staged.row_id,
@@ -2823,6 +2887,9 @@ impl SnapshotManager {
             }
             return Ok(());
         }
+        if self.has_hot_materialized_version(table_name, row_id) {
+            return Ok(());
+        }
         let prefix = format!("v_idx:{}:{}:", table_name, row_id);
         let newest = {
             let mut iter = self.db.iterator_opt(
@@ -2846,6 +2913,9 @@ impl SnapshotManager {
             // W3.2: the newest event is elided; its value is `data:` until now.
             Some((_, Some((event_ts, true)))) => {
                 self.stage_pre_image(batch, table_name, row_id, event_ts, before)?;
+            }
+            Some((_, Some((_, false)))) => {
+                self.note_hot_materialized_version(table_name, row_id);
             }
             Some(_) => {}
         }
@@ -2952,7 +3022,7 @@ impl SnapshotManager {
         sealed_value: Option<&[u8]>,
         metadata: &SnapshotMetadata,
         allow_elide: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Item #2: if this row is still covered by a live COPY marker (inserted
         // via the version-eliding fast batch) and has not yet been materialized,
         // write its insert version FROM the current on-disk `data:` value before
@@ -2983,6 +3053,7 @@ impl SnapshotManager {
             // W3.2: elide the `v:` copy. Write only the flagged `v_idx:` event;
             // its value is served from `data:` (written by the caller in this same
             // batch) until the row's first mutation materializes the real `v:`.
+            self.clear_hot_materialized_version(table_name, row_id);
             batch.put(index_key.as_bytes(), encode_version_index_value(timestamp, true));
             (index_key.len() + 8) as u64
         } else {
@@ -3007,35 +3078,42 @@ impl SnapshotManager {
             crate::write_volume::add(crate::write_volume::Category::Version, version_bytes);
         }
 
-        self.append_snapshot_metadata_to_batch(batch, metadata)
+        self.append_snapshot_metadata_to_batch(batch, metadata)?;
+        Ok(elide)
     }
 
     /// The `snapshot:` record of `metadata`, into `batch`.
+    /// Index keys (`scn_map:@` and ID maps) are deferred until the snapshot
+    /// leaves the in-memory registry (`evict_beyond_limit`) or startup recovery.
     fn append_snapshot_metadata_to_batch(&self, batch: &mut WriteBatch, metadata: &SnapshotMetadata) -> Result<()> {
         if self.persist_metadata {
-            // R1.4: the per-id `txn_map:` / `scn_map:` maps were write-only
-            // (recovery rebuilds the in-memory maps from `snapshot:` alone) and
-            // are not written. The one index key that is (review F16) is what a
-            // lookup past the in-memory map seeks instead of walking every record.
-            Self::put_snapshot_record(batch, metadata)?;
+            Self::put_snapshot_record_only(batch, metadata)?;
         }
 
         Ok(())
     }
 
-    /// A snapshot's `snapshot:` record and its index key ([`SNAPSHOT_INDEX_PREFIX`]),
-    /// into `batch`: every writer of a record goes through here, so no record is
-    /// without its key.
-    fn put_snapshot_record(batch: &mut WriteBatch, metadata: &SnapshotMetadata) -> Result<()> {
+    fn put_snapshot_record_only(batch: &mut WriteBatch, metadata: &SnapshotMetadata) -> Result<()> {
         let value =
             bincode::serialize(metadata).map_err(|e| Error::storage(format!("Failed to serialize metadata: {e}")))?;
         batch.put(format!("snapshot:{}", metadata.timestamp).as_bytes(), value);
+        Ok(())
+    }
+
+    /// A snapshot's `snapshot:` record and its index key ([`SNAPSHOT_INDEX_PREFIX`]),
+    /// into `batch`: used when persisting evicted memory-only records.
+    fn put_snapshot_record(batch: &mut WriteBatch, metadata: &SnapshotMetadata) -> Result<()> {
+        Self::put_snapshot_record_only(batch, metadata)?;
+        Self::put_snapshot_indexes_only(batch, metadata);
+        Ok(())
+    }
+
+    fn put_snapshot_indexes_only(batch: &mut WriteBatch, metadata: &SnapshotMetadata) {
         batch.put(
             snapshot_index_key_of(metadata).as_bytes(),
             snapshot_index_value(metadata),
         );
         put_snapshot_id_indexes(batch, metadata);
-        Ok(())
     }
 
     fn finish_version_snapshot(
@@ -3121,7 +3199,7 @@ impl SnapshotManager {
     /// written by older versions.
     fn persist_snapshot_metadata(&self, metadata: &SnapshotMetadata) -> Result<()> {
         let mut batch = WriteBatch::default();
-        Self::put_snapshot_record(&mut batch, metadata)?;
+        Self::put_snapshot_record_only(&mut batch, metadata)?;
         self.gate
             .write(&self.db, batch, None)
             .map_err(|e| Error::storage(format!("Failed to persist metadata: {}", e)))
@@ -3243,19 +3321,19 @@ impl SnapshotManager {
             false
         };
 
-        // Every record this manager writes has its index key, so the index covers
-        // every record up to the newest registered (`SNAPSHOT_INDEX_MARKER`): the
-        // next open re-indexes only what was registered after this.
-        if self.persist_metadata {
-            let through = self.newest_snapshot_ts.load(Ordering::Acquire).to_be_bytes();
+        // Deferred index keys are written when snapshots leave memory
+        // (`evict_beyond_limit`), so the durable index covers up to
+        // `evicted.through_ts` (not un-evicted in-memory tail snapshots).
+        let evicted_through = self.evicted.through_ts.load(Ordering::Acquire);
+        let write_markers = self.persist_metadata && evicted_through > 0;
+        if write_markers {
+            let through = evicted_through.to_be_bytes();
             delete_batch.put(SNAPSHOT_INDEX_MARKER, through);
-            // GC runs only after open completed its ID backfill, or on a new store
-            // whose registrations always stage all the keys together.
             if self.id_index_trusted() {
                 delete_batch.put(SNAPSHOT_ID_INDEX_MARKER, through);
             }
         }
-        if self.persist_metadata || swept {
+        if (self.persist_metadata && (!removed.is_empty() || write_markers)) || swept {
             self.write_batch(delete_batch, "Failed to delete old snapshots")?;
         }
 
@@ -3271,10 +3349,8 @@ impl SnapshotManager {
         let mut from = 0;
         let mut evicted = 0;
         let write_records = self.non_durable_writes && !self.persist_metadata;
+        let write_indexes = self.persist_metadata;
         loop {
-            // A step's entries, and the copies of them whose records a memory-only
-            // database writes now, under the read lock: the writers publishing
-            // their snapshots meanwhile are not held up by the store work.
             let (step, records, next) = {
                 let registry = self.registry.read();
                 let excess = *excess
@@ -3290,7 +3366,7 @@ impl SnapshotManager {
                         step.push(*ts);
                     }
                 }
-                let records: Vec<SnapshotMetadata> = if write_records {
+                let records: Vec<SnapshotMetadata> = if write_records || write_indexes {
                     step.iter()
                         .filter_map(|ts| registry.snapshots.get(ts).cloned())
                         .collect()
@@ -3299,9 +3375,11 @@ impl SnapshotManager {
                 };
                 (step, records, next)
             };
-            // Only a pass removes entries, and one runs at a time (the caller holds
-            // `gc_pass`): the entries are still in the map when the step ends.
-            self.keep_records_of_evicted(&records)?;
+            if write_records {
+                self.keep_records_of_evicted(&records)?;
+            } else if write_indexes {
+                self.keep_indexes_of_evicted(&records)?;
+            }
             self.evict_from_memory(&mut self.registry.write(), &step);
             evicted += step.len();
             match (next, excess) {
@@ -3309,6 +3387,27 @@ impl SnapshotManager {
                 _ => return Ok(evicted),
             }
         }
+    }
+
+    fn keep_indexes_of_evicted(&self, records: &[SnapshotMetadata]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::default();
+        let mut max_ts = 0u64;
+        for metadata in records {
+            Self::put_snapshot_indexes_only(&mut batch, metadata);
+            max_ts = max_ts.max(metadata.timestamp);
+        }
+        let through = self.evicted.through_ts.load(Ordering::Acquire).max(max_ts);
+        if through > 0 {
+            let bytes = through.to_be_bytes();
+            batch.put(SNAPSHOT_INDEX_MARKER, bytes);
+            if self.id_index_trusted() {
+                batch.put(SNAPSHOT_ID_INDEX_MARKER, bytes);
+            }
+        }
+        self.write_batch(batch, "Failed to write deferred index keys of evicted snapshots")
     }
 
     /// A memory-only database writes no record as it registers a snapshot: it
@@ -3420,7 +3519,7 @@ impl SnapshotManager {
     /// The in-memory map size past which GC runs: `max_snapshots` plus a slack
     /// of as many again, at most 1000, so GC runs once per slack registrations.
     fn gc_trigger(&self) -> usize {
-        let slack = self.gc_config.max_snapshots.clamp(1, 1000);
+        let slack = self.gc_config.max_snapshots.clamp(1, 32);
         self.gc_config.max_snapshots.saturating_add(slack)
     }
 
@@ -3610,6 +3709,10 @@ impl SnapshotManager {
                         newest.insert(metadata.timestamp, metadata);
                         if newest.len() > keep {
                             if let Some((_, older)) = newest.pop_first() {
+                                if reindex.is_none() {
+                                    unindexed |= marker.is_none_or(|indexed| older.timestamp > indexed);
+                                    ids_unindexed |= id_marker.is_none_or(|indexed| older.timestamp > indexed);
+                                }
                                 self.note_evicted(&older);
                             }
                         }

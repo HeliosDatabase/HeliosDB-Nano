@@ -713,6 +713,11 @@ pub struct ArtIndexManager {
     snapshot_clean: AtomicBool,
     /// Engine-wired callback that deletes the ART snapshot markers in RocksDB.
     snapshot_invalidation_hook: RwLock<Option<InvalidationHook>>,
+    /// Monotonic process-unique manager identity for `Weak` ART probe side-caching.
+    manager_id: u64,
+    /// Monotonic registry generation bumped on every index registration, drop,
+    /// retirement, rename, or hide/reveal state transition.
+    registry_epoch: AtomicU64,
 }
 
 /// Opaque wrapper so the manager can keep `#[derive(Debug)]`.
@@ -757,6 +762,81 @@ fn decode_int_key(key: &[u8], width: usize) -> Option<i64> {
     }
 }
 
+static NEXT_ART_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Weak handle to an `AdaptiveRadixTree` lock so probe side-caches never extend
+/// the lifetime of a dropped or rebuilt index.
+pub type WeakArtTree = std::sync::Weak<RwLock<AdaptiveRadixTree>>;
+
+struct WeakProbeSlot {
+    manager_id: u64,
+    epoch: u64,
+    is_pk: bool,
+    name: String,
+    tree: WeakArtTree,
+}
+
+const WEAK_PROBE_SLOTS: usize = 8;
+
+thread_local! {
+    static WEAK_ART_PROBE_CACHE: std::cell::RefCell<(usize, Vec<WeakProbeSlot>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+fn tls_lookup_weak_tree(
+    manager_id: u64,
+    epoch: u64,
+    is_pk: bool,
+    name: &str,
+) -> Option<Arc<RwLock<AdaptiveRadixTree>>> {
+    WEAK_ART_PROBE_CACHE.with(|cell| {
+        let Ok(cache) = cell.try_borrow() else {
+            return None;
+        };
+        for slot in &cache.1 {
+            if slot.manager_id == manager_id && slot.epoch == epoch && slot.is_pk == is_pk && slot.name == name {
+                return slot.tree.upgrade();
+            }
+        }
+        None
+    })
+}
+
+fn tls_store_weak_tree(manager_id: u64, epoch: u64, is_pk: bool, name: &str, tree: WeakArtTree) {
+    WEAK_ART_PROBE_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return;
+        };
+        for slot in &mut cache.1 {
+            if slot.manager_id == manager_id && slot.is_pk == is_pk && slot.name == name {
+                slot.epoch = epoch;
+                slot.tree = tree;
+                return;
+            }
+        }
+        if cache.1.len() < WEAK_PROBE_SLOTS {
+            cache.1.push(WeakProbeSlot {
+                manager_id,
+                epoch,
+                is_pk,
+                name: name.to_string(),
+                tree,
+            });
+        } else {
+            let idx = cache.0 % WEAK_PROBE_SLOTS;
+            cache.0 = cache.0.wrapping_add(1);
+            if let Some(slot) = cache.1.get_mut(idx) {
+                slot.manager_id = manager_id;
+                slot.epoch = epoch;
+                slot.is_pk = is_pk;
+                slot.name.clear();
+                slot.name.push_str(name);
+                slot.tree = tree;
+            }
+        }
+    });
+}
+
 impl ArtIndexManager {
     /// Create a new ART index manager
     pub fn new() -> Self {
@@ -775,7 +855,74 @@ impl ArtIndexManager {
             // be invalidated by the first mutation of this process.
             snapshot_clean: AtomicBool::new(true),
             snapshot_invalidation_hook: RwLock::new(None),
+            manager_id: NEXT_ART_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
+            registry_epoch: AtomicU64::new(1),
         }
+    }
+
+    /// Current registry epoch (changes whenever any index is registered,
+    /// dropped, retired, renamed, hidden, or revealed).
+    #[inline]
+    pub fn registry_epoch(&self) -> u64 {
+        self.registry_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_registry_epoch(&self) {
+        self.registry_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Resolve a `Weak` handle to `table`'s PK ART tree alongside the current
+    /// `registry_epoch` (never retains an `Arc` once dropped).
+    pub fn pk_tree_weak(&self, table: &str) -> Option<(WeakArtTree, u64)> {
+        let epoch = self.registry_epoch();
+        let pk_name = {
+            let pk_indexes = self.pk_indexes_read();
+            pk_indexes.get(table).cloned()?
+        };
+        let indexes = self.indexes_read();
+        let entry = indexes.get(&pk_name)?;
+        Some((Arc::downgrade(&entry.tree), epoch))
+    }
+
+    /// Resolve a `Weak` handle to a named ART tree alongside `registry_epoch`.
+    pub fn index_tree_weak(&self, index_name: &str) -> Option<(WeakArtTree, u64)> {
+        let epoch = self.registry_epoch();
+        let indexes = self.indexes_read();
+        let entry = indexes.get(index_name)?;
+        Some((Arc::downgrade(&entry.tree), epoch))
+    }
+
+    #[inline]
+    fn resolve_pk_tree_cached(&self, table: &str) -> Option<Arc<RwLock<AdaptiveRadixTree>>> {
+        let epoch = self.registry_epoch();
+        if let Some(tree) = tls_lookup_weak_tree(self.manager_id, epoch, true, table) {
+            return Some(tree);
+        }
+        let pk_name = {
+            let pk_indexes = self.pk_indexes_read();
+            pk_indexes.get(table).cloned()?
+        };
+        let arc_tree = {
+            let indexes = self.indexes_read();
+            Arc::clone(&indexes.get(&pk_name)?.tree)
+        };
+        tls_store_weak_tree(self.manager_id, epoch, true, table, Arc::downgrade(&arc_tree));
+        Some(arc_tree)
+    }
+
+    #[inline]
+    fn resolve_index_tree_cached(&self, index_name: &str) -> Option<Arc<RwLock<AdaptiveRadixTree>>> {
+        let epoch = self.registry_epoch();
+        if let Some(tree) = tls_lookup_weak_tree(self.manager_id, epoch, false, index_name) {
+            return Some(tree);
+        }
+        let arc_tree = {
+            let indexes = self.indexes_read();
+            Arc::clone(&indexes.get(index_name)?.tree)
+        };
+        tls_store_weak_tree(self.manager_id, epoch, false, index_name, Arc::downgrade(&arc_tree));
+        Some(arc_tree)
     }
 
     // =========================================================================
@@ -823,9 +970,19 @@ impl ArtIndexManager {
     /// Export every ART index registered on `table` as snapshot entries.
     /// Each tree is read-locked one at a time (manager locking rules hold).
     pub fn export_table_snapshot(&self, table: &str) -> Vec<ArtIndexSnapshot> {
+        let owned_names: Vec<String> = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            let Some(names) = table_indexes.get(table) else {
+                return Vec::new();
+            };
+            names.clone()
+        };
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        for (name, entry) in indexes.iter() {
+        let mut out = Vec::with_capacity(owned_names.len());
+        for name in &owned_names {
+            let Some(entry) = indexes.get(name) else {
+                continue;
+            };
             if entry.table != table {
                 continue;
             }
@@ -1001,6 +1158,7 @@ impl ArtIndexManager {
                 return Err(ArtIndexError::IndexAlreadyExists(base.to_string()));
             }
             indexes.insert(base.to_string(), make(base));
+            self.bump_registry_epoch();
             return Ok(base.to_string());
         }
 
@@ -1026,6 +1184,7 @@ impl ArtIndexManager {
         }
         let entry = make(&candidate);
         indexes.insert(candidate.clone(), entry);
+        self.bump_registry_epoch();
         Ok(candidate)
     }
 
@@ -1780,6 +1939,7 @@ impl ArtIndexManager {
             if let Some(entry) = indexes.remove(name) {
                 index_type = entry.index_type;
                 table = entry.table;
+                self.bump_registry_epoch();
             } else {
                 return Err(ArtIndexError::IndexNotFound(name.to_string()));
             }
@@ -1831,14 +1991,10 @@ impl ArtIndexManager {
     /// layout/gate/data fences first; retirement must not perform a durable
     /// compensating marker write after an uncertain native outcome.
     pub(crate) fn retire_table_indexes_ram_only(&self, table: &str) {
-        let names: Vec<String> = self
-            .indexes
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .filter(|(_, entry)| entry.table == table)
-            .map(|(name, _)| name.clone())
-            .collect();
+        let names: Vec<String> = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|error| error.into_inner());
+            table_indexes.get(table).cloned().unwrap_or_default()
+        };
         for name in names {
             self.retire_owned_index_ram_only(&name, table, None);
         }
@@ -1870,7 +2026,11 @@ impl ArtIndexManager {
                     return false;
                 }
             }
-            indexes.remove(name)
+            let out = indexes.remove(name);
+            if out.is_some() {
+                self.bump_registry_epoch();
+            }
+            out
         };
         let Some(entry) = removed else { return false };
         self.table_index_remove(table, name);
@@ -1911,21 +2071,17 @@ impl ArtIndexManager {
 
     /// Drop all indexes for a table (called on DROP TABLE).
     pub fn drop_table_indexes(&self, table: &str) -> ArtResult<()> {
-        let mut to_drop = Vec::new();
+        let to_drop: Vec<String> = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            table_indexes.get(table).cloned().unwrap_or_default()
+        };
 
-        // Collect all indexes for this table (metadata only, no tree locks)
-        {
-            let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
-            for (name, entry) in indexes.iter() {
-                if entry.table == table {
-                    to_drop.push(name.clone());
-                }
-            }
-        }
-
-        // Drop each index
+        // Drop each index (ignore already-gone names from concurrent cleanup)
         for name in to_drop {
-            self.drop_index(&name)?;
+            match self.drop_index(&name) {
+                Ok(()) | Err(ArtIndexError::IndexNotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
 
         Ok(())
@@ -1955,6 +2111,7 @@ impl ArtIndexManager {
     /// all, so a manual `idx_orders_col` was rewritten too.
     pub fn rename_table_indexes(&self, old_table: &str, new_table: &str, preserve: &HashSet<String>) -> ArtResult<()> {
         self.note_mutation();
+        self.bump_registry_epoch();
         // Move the entries under the global WRITE lock. Trees are renamed in
         // place (one tree lock at a time, see locking rules) — no tree clone.
         let mut renames: Vec<(String, String)> = Vec::new();
@@ -2123,6 +2280,7 @@ impl ArtIndexManager {
             return Vec::new();
         }
         self.note_mutation();
+        self.bump_registry_epoch();
         let mut changed = Vec::new();
         let mut indexes = self.indexes.write().unwrap_or_else(|e| e.into_inner());
         for (name, entry) in indexes.iter_mut() {
@@ -2198,6 +2356,7 @@ impl ArtIndexManager {
         let held = hidden.entry(name.to_string()).or_insert(0);
         if *held == 0 {
             self.hidden_names.fetch_add(1, Ordering::SeqCst);
+            self.bump_registry_epoch();
         }
         *held += 1;
     }
@@ -2210,6 +2369,7 @@ impl ArtIndexManager {
             if *held == 0 {
                 hidden.remove(name);
                 self.hidden_names.fetch_sub(1, Ordering::SeqCst);
+                self.bump_registry_epoch();
             }
         }
     }
@@ -2287,8 +2447,15 @@ impl ArtIndexManager {
     ///
     /// Spec R5.3: never one a `CREATE INDEX` is still building ([`Self::hide_index`]).
     pub fn find_column_index(&self, table: &str, column: &str) -> Option<String> {
-        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
-        for (name, entry) in indexes.iter() {
+        let owned_names: Vec<String> = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            table_indexes.get(table)?.clone()
+        };
+        let indexes = self.indexes_read();
+        for name in &owned_names {
+            let Some(entry) = indexes.get(name) else {
+                continue;
+            };
             // A partial or expression index does not answer for a column: it
             // leaves rows out, or its key is not the column's value.
             if entry.table == table && entry.columns.len() == 1 && entry.form.is_none() {
@@ -2304,10 +2471,9 @@ impl ArtIndexManager {
 
     /// Look up all row_ids for a key in a named index (avoids cloning the entire tree)
     pub fn index_get_all(&self, index_name: &str, key: &[u8]) -> Vec<RowId> {
-        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = indexes.get(index_name) {
-            let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
-            tree.get_all(key)
+        if let Some(tree) = self.resolve_index_tree_cached(index_name) {
+            let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+            guard.get_all(key)
         } else {
             Vec::new()
         }
@@ -2325,10 +2491,9 @@ impl ArtIndexManager {
         upper: Option<(&[u8], bool)>,
         limit: Option<usize>,
     ) -> Vec<(Vec<u8>, RowId)> {
-        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = indexes.get(index_name) {
-            let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
-            tree.range_scan(lower, upper, limit)
+        if let Some(tree) = self.resolve_index_tree_cached(index_name) {
+            let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+            guard.range_scan(lower, upper, limit)
         } else {
             Vec::new()
         }
@@ -2346,34 +2511,18 @@ impl ArtIndexManager {
 
     /// PK index point lookup without cloning the tree (~50μs saved vs get_pk_index)
     pub fn pk_index_lookup(&self, table: &str, key: &[u8]) -> Option<RowId> {
-        let pk_name = {
-            let pk_indexes = self.pk_indexes_read();
-            pk_indexes.get(table).cloned()
-        };
-        pk_name.and_then(|name| {
-            let indexes = self.indexes_read();
-            indexes.get(&name).and_then(|entry| {
-                let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
-                tree.get(key)
-            })
-        })
+        let tree = self.resolve_pk_tree_cached(table)?;
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(key)
     }
 
     /// Check if a PK value exists without cloning the tree
     pub fn pk_index_contains(&self, table: &str, key: &[u8]) -> Option<bool> {
         #[cfg(test)]
         count_publication_tests::before_cardinality_probe(table);
-        let pk_name = {
-            let pk_indexes = self.pk_indexes_read();
-            pk_indexes.get(table).cloned()
-        };
-        pk_name.map(|name| {
-            let indexes = self.indexes_read();
-            indexes.get(&name).is_some_and(|entry| {
-                let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
-                tree.contains(key)
-            })
-        })
+        let tree = self.resolve_pk_tree_cached(table)?;
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        Some(guard.contains(key))
     }
 
     /// Count how many encoded keys exist in a table's PK index while holding
@@ -2492,11 +2641,20 @@ impl ArtIndexManager {
 
     /// List indexes for a specific table
     pub fn list_table_indexes(&self, table: &str) -> Vec<(String, ArtIndexType, Vec<String>)> {
+        let owned_names: Vec<String> = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            let Some(names) = table_indexes.get(table) else {
+                return Vec::new();
+            };
+            names.clone()
+        };
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
-        indexes
+        owned_names
             .iter()
-            .filter(|(_, entry)| entry.table == table)
-            .map(|(name, entry)| (name.clone(), entry.index_type, entry.columns.clone()))
+            .filter_map(|name| {
+                let entry = indexes.get(name)?;
+                (entry.table == table).then(|| (name.clone(), entry.index_type, entry.columns.clone()))
+            })
             .collect()
     }
 
@@ -2586,7 +2744,7 @@ impl ArtIndexManager {
             Value::String(s) => Self::extend_maybe_escaped(key, s.as_bytes(), escape),
             Value::Bytes(b) => Self::extend_maybe_escaped(key, b, escape),
             Value::Uuid(u) => key.extend_from_slice(u.as_bytes()),
-            Value::Numeric(d) => Self::extend_maybe_escaped(key, d.as_bytes(), escape),
+            Value::Numeric(d) => Self::encode_numeric_order_preserving(key, d),
             Value::Date(d) => key.extend_from_slice(d.to_string().as_bytes()),
             Value::Time(t) => key.extend_from_slice(t.to_string().as_bytes()),
             Value::Timestamp(ts) => key.extend_from_slice(ts.to_rfc3339().as_bytes()),
@@ -2622,6 +2780,111 @@ impl ArtIndexManager {
             if b == 0 {
                 key.push(0);
                 key.push(0xFF);
+            } else {
+                key.push(b);
+            }
+        }
+    }
+
+    /// Encode a SQL `NUMERIC` / `DECIMAL` text representation into canonical,
+    /// scale-normalized, unsigned-byte-order-preserving bytes (`0x01..=0xFE`,
+    /// never emitting `0x00` or `0xFF`, so composite `0x00` separators never
+    /// collide).
+    ///
+    /// Equal numerical values (`"6"`, `"6.0"`, `"6.00"`, `"+006.000"`, `"0.6e1"`)
+    /// produce byte-for-byte identical keys, and `encode(a) < encode(b)` holds
+    /// iff `a < b` across negative, zero, and positive numbers.
+    fn encode_numeric_order_preserving(key: &mut Vec<u8>, raw: &str) {
+        let trimmed = raw.trim();
+        let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+            (true, rest.trim_start())
+        } else if let Some(rest) = trimmed.strip_prefix('+') {
+            (false, rest.trim_start())
+        } else {
+            (false, trimmed)
+        };
+
+        if body.eq_ignore_ascii_case("nan") {
+            key.push(0xFE);
+            return;
+        }
+        if body.eq_ignore_ascii_case("inf") || body.eq_ignore_ascii_case("infinity") {
+            key.push(if neg { 0x01 } else { 0xFD });
+            return;
+        }
+
+        let (mantissa, sci_exp): (&str, i64) = match body.find(['e', 'E']) {
+            Some(pos) => {
+                let m = body.get(..pos).unwrap_or("");
+                let e_str = body.get(pos + 1..).unwrap_or("");
+                match e_str.trim().parse::<i64>() {
+                    Ok(exp) => (m, exp),
+                    Err(_) => {
+                        Self::encode_fallback_non_null_bytes(key, trimmed.as_bytes());
+                        return;
+                    }
+                }
+            }
+            None => (body, 0),
+        };
+
+        let (int_part, frac_part) = match mantissa.split_once('.') {
+            Some((i, f)) => (i, f),
+            None => (mantissa, ""),
+        };
+        if (int_part.is_empty() && frac_part.is_empty())
+            || !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            Self::encode_fallback_non_null_bytes(key, trimmed.as_bytes());
+            return;
+        }
+
+        let mut digits: Vec<u8> = Vec::with_capacity(int_part.len() + frac_part.len());
+        digits.extend(int_part.bytes().map(|b| b - b'0'));
+        digits.extend(frac_part.bytes().map(|b| b - b'0'));
+
+        let Some(first_nz) = digits.iter().position(|&d| d != 0) else {
+            key.push(0x80);
+            return;
+        };
+        let last_nz = digits.iter().rposition(|&d| d != 0).unwrap_or(first_nz);
+        let sig = digits.get(first_nz..=last_nz).unwrap_or(&[]);
+
+        let exp10 = (int_part.len() as i64)
+            .saturating_sub(first_nz as i64)
+            .saturating_add(sci_exp);
+        const EXP_BIAS: i64 = 8_000_000;
+        const EXP_MAX: i64 = 254 * 254 * 254 - 1;
+        let biased = (exp10.saturating_add(EXP_BIAS)).clamp(0, EXP_MAX) as u64;
+        let e2 = (1 + (biased / (254 * 254))) as u8;
+        let e1 = (1 + ((biased / 254) % 254)) as u8;
+        let e0 = (1 + (biased % 254)) as u8;
+
+        if !neg {
+            key.push(0x90);
+            key.extend_from_slice(&[e2, e1, e0]);
+            for &d in sig {
+                key.push(2 + d);
+            }
+            key.push(0x01);
+        } else {
+            key.push(0x10);
+            key.extend_from_slice(&[!e2, !e1, !e0]);
+            for &d in sig {
+                key.push(!(2 + d));
+            }
+            key.push(!0x01);
+        }
+    }
+
+    fn encode_fallback_non_null_bytes(key: &mut Vec<u8>, bytes: &[u8]) {
+        key.push(0xFC);
+        for &b in bytes {
+            if b == 0 {
+                key.extend_from_slice(&[0x01, 0x01]);
+            } else if b == 0xFF {
+                key.extend_from_slice(&[0xFE, 0xFE]);
             } else {
                 key.push(b);
             }
@@ -3521,9 +3784,16 @@ impl ArtIndexManager {
     /// The branch view's `rows_with_key` takes its main-row candidates from it:
     /// one probe instead of a scan of main.
     pub fn index_covering_columns(&self, table: &str, columns: &[String]) -> Option<(String, Vec<String>)> {
+        let owned_names: Vec<String> = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            table_indexes.get(table)?.clone()
+        };
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         let mut best: Option<(u8, &String, &IndexEntry)> = None;
-        for (name, entry) in indexes.iter() {
+        for name in &owned_names {
+            let Some(entry) = indexes.get(name) else {
+                continue;
+            };
             if entry.table != table || entry.form.is_some() || !Self::column_sets_match(&entry.columns, columns) {
                 continue;
             }

@@ -471,6 +471,9 @@ fn write_rows_through_every_route(db: &EmbeddedDatabase) {
     let native_table = "canary_delta_native";
     db.execute("CREATE TABLE canary_delta_native (id INT PRIMARY KEY, note TEXT)")
         .expect("create the native row-plus-delta table");
+    // Register a materialized view so MV delta tracking is active for this table.
+    db.execute("CREATE MATERIALIZED VIEW mv_canary_delta_native AS SELECT id FROM canary_delta_native")
+        .expect("register materialized view to activate delta tracking");
     let native_values = vec![Value::Int4(1), Value::String(format!("{MARKER}-native-delta"))];
     let since = chrono::Utc::now() - chrono::Duration::seconds(60);
     let native_row_id = db

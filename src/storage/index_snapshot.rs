@@ -97,7 +97,9 @@ pub const INDEX_SNAPSHOT_FORMAT_VERSION: u32 = 1;
 ///     dropped the row ids of keys that end at an inner node whenever that node
 ///     was resized, so a v2 snapshot can be missing entries; it is ignored and
 ///     the table's indexes are rebuilt from rows once.
-pub const ART_KEY_ENCODING_VERSION: u32 = 3;
+/// v4: order-preserving, scale-normalized `NUMERIC` key encoding (`6 == 6.00`,
+///     `-0.00 == 0`, signed base-10 exponent + digit mantissa).
+pub const ART_KEY_ENCODING_VERSION: u32 = 4;
 
 /// RocksDB key prefixes for snapshot blobs and their validity markers.
 pub const ART_SNAPSHOT_PREFIX: &str = "idxsnap:";

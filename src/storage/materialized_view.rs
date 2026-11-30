@@ -163,6 +163,8 @@ impl<'a> MaterializedViewCatalog<'a> {
         let value = bincode::serialize(&metadata)
             .map_err(|e| Error::storage(format!("Failed to serialize MV metadata: {}", e)))?;
 
+        // Arm MV delta tracking ahead of commit so no concurrent base-table write is missed.
+        self.storage.set_has_materialized_views(true);
         let mut ddl = super::DdlBatch::new(self.storage);
         ddl.put(&key, &value)?;
         ddl.log(super::WalOperation::CreateMaterializedView {
@@ -170,7 +172,11 @@ impl<'a> MaterializedViewCatalog<'a> {
             definition: value,
         });
         ddl.on_commit(|| {
+            self.storage.set_has_materialized_views(true);
             self.storage.bump_schema_generation();
+        });
+        ddl.on_abort(|| {
+            self.storage.refresh_has_materialized_views();
         });
         ddl.commit()?.wait_replicated();
 
@@ -274,6 +280,7 @@ impl<'a> MaterializedViewCatalog<'a> {
     /// entry. Writes the key the reader actually consults (`meta:mv:<name>`)
     /// and reclassifies the name.
     pub fn restore_view_from_wal(&self, view_name: &str, definition: &[u8]) -> Result<()> {
+        self.storage.set_has_materialized_views(true);
         self.storage.put(&Self::mv_metadata_key(view_name), definition)?;
         self.storage.bump_schema_generation();
         Ok(())
@@ -291,6 +298,7 @@ impl<'a> MaterializedViewCatalog<'a> {
         if catalog.table_exists(&data_table)? {
             catalog.drop_table(&data_table)?;
         }
+        self.storage.refresh_has_materialized_views();
         // R5 decision 11: write, bump, invalidate.
         self.storage.bump_schema_generation();
         self.storage.invalidate_schema_cache(view_name);
@@ -339,6 +347,7 @@ impl<'a> MaterializedViewCatalog<'a> {
             let storage = self.storage;
             let view = view_name.to_string();
             ddl.on_commit(move || {
+                storage.refresh_has_materialized_views();
                 storage.bump_schema_generation();
                 storage.invalidate_schema_cache(&view);
             });
@@ -398,7 +407,12 @@ impl<'a> MaterializedViewCatalog<'a> {
         }
         metadata.mark_refreshed(tuples.len() as u64);
         let schema = metadata.schema.clone();
-        self.write_view_data_group(&metadata.view_name, tuples, &schema, Some(&metadata), None, true)
+        self.storage.set_has_materialized_views(true);
+        let res = self.write_view_data_group(&metadata.view_name, tuples, &schema, Some(&metadata), None, true);
+        if res.is_err() {
+            self.storage.refresh_has_materialized_views();
+        }
+        res
     }
 
     /// Replace the materialized rows atomically, preserving a compatible backing

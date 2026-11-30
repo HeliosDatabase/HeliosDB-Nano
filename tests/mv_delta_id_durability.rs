@@ -338,6 +338,8 @@ fn a_common_insert_refuses_delta_preparation_failure_before_any_row_effect() {
         config.storage.version_gc_interval_secs = Some(0);
         let db = EmbeddedDatabase::with_config(config).unwrap();
         db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+        // Register a materialized view so MV delta tracking runs on common inserts.
+        db.execute("CREATE MATERIALIZED VIEW mv_t AS SELECT id FROM t").unwrap();
         let raw = db.storage.db();
         db.storage
             .write_gate()

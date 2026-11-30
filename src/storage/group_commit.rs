@@ -36,9 +36,9 @@
 //! failures as background errors and rejects subsequent writes.
 
 use parking_lot::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Leader/follower group committer with an accumulation window.
+/// Leader/follower group committer with an adaptive accumulation window.
 pub struct GroupCommitter {
     state: Mutex<State>,
     cv: Condvar,
@@ -54,6 +54,12 @@ struct State {
     leader_present: bool,
     /// A `flush_wal` call is in flight (at most one at a time).
     flush_in_progress: bool,
+    /// Number of committers currently joined in `accumulating`.
+    cohort_size: u32,
+    /// Size of the most recently closed cohort (used to avoid artificial sleep at `c=1`).
+    last_cohort_size: u32,
+    /// Completion timestamp of the most recent flush.
+    last_completed_at: Option<Instant>,
     /// Failed flushes by generation. Normally empty (fsync failures are
     /// rare and usually wedge RocksDB via its background error); pruned to
     /// the trailing `ERROR_RETENTION_GENS` generations so a pathological
@@ -74,6 +80,9 @@ impl GroupCommitter {
                 completed: 0,
                 leader_present: false,
                 flush_in_progress: false,
+                cohort_size: 0,
+                last_cohort_size: 0,
+                last_completed_at: None,
                 failed: std::collections::BTreeMap::new(),
             }),
             cv: Condvar::new(),
@@ -98,6 +107,7 @@ impl GroupCommitter {
         let my_gen = st.accumulating;
         if st.leader_present {
             // Follower: durable once our generation's flush has finished.
+            st.cohort_size = st.cohort_size.saturating_add(1);
             while st.completed < my_gen {
                 self.cv.wait(&mut st);
             }
@@ -109,13 +119,35 @@ impl GroupCommitter {
 
         // Leader for `my_gen`.
         st.leader_present = true;
+        st.cohort_size = 1;
 
-        // 1) Accumulation window: let near-simultaneous committers join.
-        //    Slept before waiting on the previous flush so it overlaps (and
-        //    at saturation is fully hidden by) that fsync.
-        if !self.window.is_zero() {
+        // 1) Adaptive accumulation window:
+        //    - When `flush_in_progress` is already true, step 2 naturally waits
+        //      for the in-flight fsync and batches every concurrent arrival with
+        //      zero artificial sleep.
+        //    - When idle / serial (`c=1`, `last_cohort_size <= 1` and either no
+        //      prior flush or idle longer than `2 * window`), flush immediately
+        //      with zero sleep so single-writer autocommit pays zero delay.
+        //    - Under active concurrency (`last_cohort_size >= 2` or rapid
+        //      back-to-back arrivals), scale up smoothly toward `self.window`.
+        let effective_window = if self.window.is_zero() || st.flush_in_progress {
+            Duration::ZERO
+        } else if st.last_cohort_size >= 4 {
+            self.window
+        } else if st.last_cohort_size >= 2 {
+            self.window / 2
+        } else if st
+            .last_completed_at
+            .is_some_and(|t| t.elapsed() <= self.window.saturating_mul(2))
+        {
+            self.window / 4
+        } else {
+            Duration::ZERO
+        };
+
+        if !effective_window.is_zero() {
             drop(st);
-            std::thread::sleep(self.window);
+            std::thread::sleep(effective_window);
             st = self.state.lock();
         }
 
@@ -127,6 +159,8 @@ impl GroupCommitter {
 
         // 3) Close the cohort; later arrivals form the next generation.
         debug_assert_eq!(st.accumulating, my_gen);
+        st.last_cohort_size = st.cohort_size;
+        st.cohort_size = 0;
         st.accumulating = my_gen + 1;
         st.leader_present = false;
         st.flush_in_progress = true;
@@ -136,6 +170,7 @@ impl GroupCommitter {
 
         let mut st = self.state.lock();
         st.flush_in_progress = false;
+        st.last_completed_at = Some(Instant::now());
         st.completed = st.completed.max(my_gen);
         if let Err(msg) = &result {
             st.failed.insert(my_gen, msg.clone());

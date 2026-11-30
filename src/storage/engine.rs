@@ -11,7 +11,7 @@ use super::bloom_filter::TableBloomFilters;
 use super::columnar::{BatchPresence, BatchStats, ColumnBatch, ColumnarStore, BATCH_SIZE};
 use super::content_addr::ContentAddressedStore;
 use super::dictionary::DictionaryManager;
-use super::filter_consolidation_worker::{ConsolidationConfig, FilterConsolidationWorker};
+use super::filter_consolidation_worker::FilterConsolidationWorker;
 use super::filter_index_delta::{FilterIndexConfig, FilterIndexDeltaTracker};
 use super::mv_scheduler::CpuMonitor;
 use super::parallel_filter::{ParallelFilterConfig, ParallelFilterEngine};
@@ -2084,15 +2084,8 @@ fn int_value_for_data_type(data_type: &crate::DataType, value: i64) -> Option<Va
     }
 }
 
-fn row_blob_fast_skip_supported(data_type: &crate::DataType) -> bool {
-    !matches!(
-        data_type,
-        crate::DataType::Date
-            | crate::DataType::Time
-            | crate::DataType::Timestamp
-            | crate::DataType::Timestamptz
-            | crate::DataType::Array(_)
-    )
+fn row_blob_fast_skip_supported(_data_type: &crate::DataType) -> bool {
+    true
 }
 
 thread_local! {
@@ -2607,6 +2600,9 @@ pub struct StorageEngine {
     node_id: uuid::Uuid,
     /// Delta tracker for incremental materialized view refresh
     mv_delta_tracker: Arc<super::MvDeltaTracker>,
+    /// True when at least one materialized view exists in `meta:mv:`. Gates
+    /// hot-path `mv_delta_tracker` writes to a single relaxed load when zero MVs exist.
+    has_materialized_views: AtomicBool,
     /// sprinter 6bc4a4040eb7 (phase B1): the branch REGISTRY generation —
     /// bumped by every DROP and MERGE BRANCH, the two transitions that take a
     /// branch out of `Active`.
@@ -4299,28 +4295,15 @@ impl StorageEngine {
         let predicate_pushdown = Arc::new(PredicatePushdownManager::new(PushdownConfig::default()));
         debug!("Predicate pushdown manager initialized");
 
-        // Initialize SMFI (Self-Maintaining Filter Index) components
+        // Initialize SMFI (Self-Maintaining Filter Index) components (disabled by default;
+        // enabled dynamically via `SET smfi_enabled = true` / `set_smfi_enabled(true)`).
         let cpu_monitor = Arc::new(CpuMonitor::new());
         let filter_delta_tracker = Arc::new(FilterIndexDeltaTracker::new(FilterIndexConfig::default()));
+        filter_delta_tracker.set_enabled(false);
         let speculative_filter_manager = Arc::new(SpeculativeFilterManager::new(SpeculativeConfig::default()));
         let parallel_filter_engine = Arc::new(ParallelFilterEngine::new(ParallelFilterConfig::default()));
-
-        // Initialize consolidation worker (primary only — it mutates the filter
-        // index in the background; never on a fenced primary).
-        let consolidation_worker = if !writes {
-            None
-        } else {
-            let worker = FilterConsolidationWorker::new(
-                ConsolidationConfig::default(),
-                Arc::clone(&filter_delta_tracker),
-                Arc::clone(&cpu_monitor),
-            );
-            if let Err(e) = worker.start() {
-                warn!("Failed to start filter consolidation worker: {}", e);
-            }
-            Some(Arc::new(worker))
-        };
-        debug!("SMFI components initialized");
+        let consolidation_worker = None;
+        debug!("SMFI components initialized (idle until enabled)");
 
         // Initialize sync components if enabled
         #[cfg(feature = "sync-experimental")]
@@ -4423,6 +4406,7 @@ impl StorageEngine {
             #[cfg(feature = "sync-experimental")]
             node_id,
             mv_delta_tracker,
+            has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
             branch_registry_generation,
             branch_drains,
             trigger_registry,
@@ -4734,6 +4718,7 @@ impl StorageEngine {
         // Initialize SMFI (Self-Maintaining Filter Index) components
         let cpu_monitor = Arc::new(CpuMonitor::new());
         let filter_delta_tracker = Arc::new(FilterIndexDeltaTracker::new(FilterIndexConfig::default()));
+        filter_delta_tracker.set_enabled(false);
         let speculative_filter_manager = Arc::new(SpeculativeFilterManager::new(SpeculativeConfig::default()));
         let parallel_filter_engine = Arc::new(ParallelFilterEngine::new(ParallelFilterConfig::default()));
 
@@ -4814,6 +4799,7 @@ impl StorageEngine {
             #[cfg(feature = "sync-experimental")]
             node_id,
             mv_delta_tracker,
+            has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
             branch_registry_generation,
             branch_drains,
             trigger_registry,
@@ -10953,6 +10939,163 @@ impl StorageEngine {
         Ok(Some(self.shaped_row_arc(table_name, width, tuple)?))
     }
 
+    /// Fetch a row by `row_id` for read-only scan operators when only a subset
+    /// of columns is needed (`prefix_len` or `columns`), avoiding full bincode
+    /// deserialization of wide unprojected tails while never inserting partial
+    /// (`Null`-padded) tuples into `row_cache`.
+    pub fn get_row_by_id_projected(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        schema: &crate::Schema,
+        prefix_len: Option<usize>,
+        columns: Option<&[usize]>,
+    ) -> Result<Option<Tuple>> {
+        let width = schema.columns.len();
+        let partial_prefix = prefix_len.filter(|&p| p < width);
+        let partial_cols = columns.filter(|c| c.len() < width);
+        if partial_prefix.is_none() && partial_cols.is_none() {
+            return self.get_row_by_id(table_name, row_id, schema);
+        }
+        if self.is_branch_active() {
+            return self.get_row_by_id(table_name, row_id, schema);
+        }
+        self.check_table_readable(table_name)?;
+
+        // If the full row is already in `row_cache`, borrow via `get_arc`!
+        if let Some(cached) = self.row_cache.get_arc(table_name, row_id) {
+            let shaped = self.shaped_row_arc(table_name, width, cached)?;
+            return Ok(Some((*shaped).clone()));
+        }
+
+        let storage_key = self.branch_aware_data_key(table_name, row_id);
+        let Some(raw_value) = self.get(&storage_key)? else {
+            return Ok(None);
+        };
+
+        let missing = self.missing_values(table_name)?;
+        let decoded = if let Some(cols) = partial_cols {
+            super::prefix_decode::decode_tuple_columns(&raw_value, cols, width, missing.as_deref())
+        } else if let Some(plen) = partial_prefix {
+            super::prefix_decode::decode_tuple_prefix(&raw_value, plen, width, missing.as_deref())
+        } else {
+            return self.get_row_by_id(table_name, row_id, schema);
+        };
+        let mut tuple = match decoded {
+            Ok(t) => t,
+            Err(_) => bincode::deserialize(&raw_value)
+                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?,
+        };
+        tuple.row_id = Some(row_id);
+
+        let tuple_len = tuple.values.len();
+        // Resolve side-storage references ONLY for the requested columns.
+        let mut resolve_one = |idx: usize| -> Result<()> {
+            let Some(column) = schema.columns.get(idx) else {
+                return Ok(());
+            };
+            match column.storage_mode {
+                ColumnStorageMode::Dictionary => {
+                    if let Some(crate::Value::DictRef { dict_id }) = tuple.values.get(idx) {
+                        let dict_id = *dict_id;
+                        let s = self.dict_manager.decode(&self.db, table_name, &column.name, dict_id)?;
+                        if let Some(val) = tuple.values.get_mut(idx) {
+                            *val = crate::Value::String(s);
+                        }
+                    }
+                }
+                ColumnStorageMode::ContentAddressed => {
+                    if let Some(crate::Value::CasRef { hash }) = tuple.values.get(idx) {
+                        let hash = *hash;
+                        let resolved = ContentAddressedStore::resolve(&self.db, &hash, &column.data_type)?;
+                        if let Some(val) = tuple.values.get_mut(idx) {
+                            *val = resolved;
+                        }
+                    }
+                }
+                ColumnStorageMode::Columnar => {
+                    if matches!(tuple.values.get(idx), Some(crate::Value::ColumnarRef)) {
+                        if let Some(val) = ColumnarStore::get(&self.db, table_name, &column.name, row_id)? {
+                            if let Some(slot) = tuple.values.get_mut(idx) {
+                                *slot = val;
+                            }
+                        }
+                    }
+                }
+                ColumnStorageMode::Default => {}
+            }
+            Ok(())
+        };
+        if let Some(cols) = partial_cols {
+            for &idx in cols {
+                resolve_one(idx)?;
+            }
+        } else if let Some(plen) = partial_prefix {
+            for idx in 0..plen.min(tuple_len) {
+                resolve_one(idx)?;
+            }
+        }
+        Ok(Some(tuple))
+    }
+
+    /// Fetch current stored row by `row_id` for a mutation candidate without
+    /// reading or filling `row_cache`.
+    pub fn get_row_by_id_for_write(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        schema: &crate::Schema,
+    ) -> Result<Option<Tuple>> {
+        self.check_table_readable(table_name)?;
+        let storage_key = Self::build_data_key(table_name, row_id);
+        let Some(raw_value) = self.get(&storage_key)? else {
+            return Ok(None);
+        };
+        let mut tuple: Tuple = bincode::deserialize(&raw_value)
+            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        tuple.row_id = Some(row_id);
+        for (idx, column) in schema.columns.iter().enumerate() {
+            if idx >= tuple.values.len() {
+                break;
+            }
+            match column.storage_mode {
+                ColumnStorageMode::Dictionary => {
+                    if let Some(crate::Value::DictRef { dict_id }) = tuple.values.get(idx) {
+                        let dict_id = *dict_id;
+                        let s = self.dict_manager.decode(&self.db, table_name, &column.name, dict_id)?;
+                        if let Some(val) = tuple.values.get_mut(idx) {
+                            *val = crate::Value::String(s);
+                        }
+                    }
+                }
+                ColumnStorageMode::ContentAddressed => {
+                    if let Some(crate::Value::CasRef { hash }) = tuple.values.get(idx) {
+                        let hash = *hash;
+                        let resolved = ContentAddressedStore::resolve(&self.db, &hash, &column.data_type)?;
+                        if let Some(val) = tuple.values.get_mut(idx) {
+                            *val = resolved;
+                        }
+                    }
+                }
+                ColumnStorageMode::Columnar => {
+                    if matches!(tuple.values.get(idx), Some(crate::Value::ColumnarRef)) {
+                        if let Some(val) = ColumnarStore::get(&self.db, table_name, &column.name, row_id)? {
+                            if let Some(slot) = tuple.values.get_mut(idx) {
+                                *slot = val;
+                            }
+                        }
+                    }
+                }
+                ColumnStorageMode::Default => {}
+            }
+        }
+        let width = schema.columns.len();
+        if tuple.values.len() != width {
+            self.shape_row(table_name, width, &mut tuple)?;
+        }
+        Ok(Some(tuple))
+    }
+
     fn get_row_by_pk_inner(
         &self,
         table_name: &str,
@@ -11048,15 +11191,17 @@ impl StorageEngine {
         // the branch-blind row cache (see `get_row_by_id_arc`). Spec R5.4 (review
         // F1): neither does a writer (`PkLookupCache::Bypass`).
         let use_row_cache = !self.is_branch_active() && cache_use != PkLookupCache::Bypass;
-        // Check row cache before going to storage
-        if let Some(mut cached) = use_row_cache.then(|| self.row_cache.get(table_name, row_id)).flatten() {
-            // Spec R5.2: the cache holds rows as stored; the shape is this
-            // reader's. One length comparison when the row fits.
-            if let Some(schema) = schema {
-                self.shape_row(table_name, schema.columns.len(), &mut cached)?;
-            }
+        // Check row cache via `get_arc` first so shaped rows avoid unnecessary allocations.
+        if let Some(cached_arc) = use_row_cache
+            .then(|| self.row_cache.get_arc(table_name, row_id))
+            .flatten()
+        {
+            let shaped = match schema {
+                Some(schema) => self.shaped_row_arc(table_name, schema.columns.len(), cached_arc)?,
+                None => cached_arc,
+            };
             if let (Some(schema), Some((index, _))) = (schema, pk_column) {
-                if self.pk_probe_is_misdirected(&cached, schema, index, effective_pk, &key) {
+                if self.pk_probe_is_misdirected(&shaped, schema, index, effective_pk, &key) {
                     return self.scan_actual_pk_owner(table_name, schema, index, effective_pk, &key);
                 }
             }
@@ -11072,7 +11217,7 @@ impl StorageEngine {
                     "PK point lookup: row cache hit"
                 );
             }
-            return Ok(Some(cached));
+            return Ok(Some((*shaped).clone()));
         }
 
         // Capture before reading storage: live replay and every row write publish
@@ -15207,6 +15352,28 @@ impl StorageEngine {
         &self.mv_delta_tracker
     }
 
+    fn db_has_any_materialized_view(db: &rocksdb::DB) -> bool {
+        let prefix = b"meta:mv:";
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.set_total_order_seek(true);
+        let mut iter = db.iterator_opt(rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward), opts);
+        matches!(iter.next(), Some(Ok((k, _))) if k.starts_with(prefix))
+    }
+
+    #[inline]
+    pub fn should_track_mv_deltas(&self) -> bool {
+        self.config.materialized_views.enable_delta_tracking && self.has_materialized_views.load(Ordering::Acquire)
+    }
+
+    pub fn set_has_materialized_views(&self, present: bool) {
+        self.has_materialized_views.store(present, Ordering::Release);
+    }
+
+    pub fn refresh_has_materialized_views(&self) {
+        let present = Self::db_has_any_materialized_view(&self.db);
+        self.has_materialized_views.store(present, Ordering::Release);
+    }
+
     // --- WAL Management API ---
 
     /// Check if WAL is enabled
@@ -17514,7 +17681,7 @@ impl StorageEngine {
                     timestamp,
                     &logical_value,
                     self.wal_lsn(),
-                    false,
+                    !uses_side_storage,
                 )?),
                 None => {
                     let sealed = super::tde::seal(self.key_manager.as_deref(), &value)?;
@@ -17526,7 +17693,7 @@ impl StorageEngine {
             // A tracked row and its delta are one durable effect. Preparation
             // failure must refuse the whole row before this batch is applied.
             // Bulk-load mode retains its existing explicit tracking policy.
-            if !bulk_mode {
+            if !bulk_mode && self.should_track_mv_deltas() {
                 self.mv_delta_tracker
                     .stage_insert(&mut batch, table_name, row_id, tuple.clone())?;
             }
@@ -17591,7 +17758,7 @@ impl StorageEngine {
             .vector_indexes
             .on_row_insert_staged(table_name, row_id, schema, &tuple);
 
-        if !bulk_mode {
+        if !bulk_mode && self.filter_delta_tracker.is_enabled() {
             // Record delta for SMFI (Self-Maintaining Filter Index)
             self.filter_delta_tracker.on_insert(table_name, row_id, &tuple, &schema);
 
@@ -22056,19 +22223,26 @@ impl StorageEngine {
             }
             match new {
                 Some(new) => {
-                    self.filter_delta_tracker
-                        .on_update(table, row.row_id, &row.old, new, schema);
+                    let smfi_active = self.filter_delta_tracker.is_enabled();
+                    if smfi_active {
+                        self.filter_delta_tracker
+                            .on_update(table, row.row_id, &row.old, new, schema);
+                    }
                     if reconciled.is_none() {
                         let _ = self
                             .vector_indexes
                             .on_row_update(table, row.row_id, schema, Some(&row.old), new);
                     }
-                    for (column, value) in schema.columns.iter().zip(&new.values) {
-                        self.speculative_filter_manager.on_insert(table, &column.name, value);
+                    if smfi_active {
+                        for (column, value) in schema.columns.iter().zip(&new.values) {
+                            self.speculative_filter_manager.on_insert(table, &column.name, value);
+                        }
                     }
                 }
                 None => {
-                    self.filter_delta_tracker.on_delete(table, row.row_id, &row.old, schema);
+                    if self.filter_delta_tracker.is_enabled() {
+                        self.filter_delta_tracker.on_delete(table, row.row_id, &row.old, schema);
+                    }
                     if reconciled.is_none() {
                         let _ = self
                             .vector_indexes
@@ -22129,13 +22303,15 @@ impl StorageEngine {
             let value = bincode::serialize(&tuple)
                 .map_err(|error| Error::storage(format!("Failed to serialize tuple: {error}")))?;
             txn.put(Self::build_data_key(table_name, row), value)?;
-            self.mv_delta_tracker.stage_mutation_in_transaction(
-                &txn,
-                table_name,
-                row,
-                old.clone(),
-                Some(tuple.clone()),
-            )?;
+            if self.should_track_mv_deltas() {
+                self.mv_delta_tracker.stage_mutation_in_transaction(
+                    &txn,
+                    table_name,
+                    row,
+                    old.clone(),
+                    Some(tuple.clone()),
+                )?;
+            }
             changes.push(GenericRowMutation {
                 row_id: row,
                 old,
@@ -22184,8 +22360,10 @@ impl StorageEngine {
                 continue;
             };
             txn.delete(Self::build_data_key(table_name, row))?;
-            self.mv_delta_tracker
-                .stage_mutation_in_transaction(&txn, table_name, row, old.clone(), None)?;
+            if self.should_track_mv_deltas() {
+                self.mv_delta_tracker
+                    .stage_mutation_in_transaction(&txn, table_name, row, old.clone(), None)?;
+            }
             deleted.push(GenericRowMutation {
                 row_id: row,
                 old,

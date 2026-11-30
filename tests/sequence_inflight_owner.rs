@@ -90,11 +90,14 @@ fn trace(db: &EmbeddedDatabase, before: u64, after_ddl: u64, _history: bool) -> 
                 .and_then(|tail| tail.first())
                 .is_some_and(u8::is_ascii_digit)
         };
-        let snapshot = keys.0.len() == 4
-            && keys.0.iter().filter(|key| key.starts_with(b"snapshot:")).count() == 1
-            && keys.0.iter().filter(|key| wall(key)).count() == 1
-            && keys.0.iter().filter(|key| key.starts_with(b"scn_map:@s:")).count() == 1
-            && keys.0.iter().filter(|key| key.starts_with(b"scn_map:@t:")).count() == 1;
+        // Snapshot index keys are deferred until eviction, so a standalone
+        // snapshot group carries either the single `snapshot:` record or all 4 keys.
+        let snapshot = (keys.0.len() == 1 && keys.0.first().is_some_and(|key| key.starts_with(b"snapshot:")))
+            || (keys.0.len() == 4
+                && keys.0.iter().filter(|key| key.starts_with(b"snapshot:")).count() == 1
+                && keys.0.iter().filter(|key| wall(key)).count() == 1
+                && keys.0.iter().filter(|key| key.starts_with(b"scn_map:@s:")).count() == 1
+                && keys.0.iter().filter(|key| key.starts_with(b"scn_map:@t:")).count() == 1);
         if snapshot {
             // Established successful text DDL empty-txn bookkeeping only;
             // never admit arbitrary metadata, errors or late reservation here.

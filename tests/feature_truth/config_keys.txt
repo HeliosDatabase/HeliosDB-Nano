@@ -21,7 +21,6 @@ compression.enable_alp | runtime-config | no reader in the source
 compression.enable_fsst | runtime-config | no reader in the source
 compression.min_size_bytes | runtime-config | no reader in the source
 materialized_views.auto_refresh_default | ai-baas | no reader in the source
-materialized_views.enable_delta_tracking | ai-baas | no reader in the source
 materialized_views.enable_scheduler | ai-baas | no reader in the source
 materialized_views.delta_retention_hours | ai-baas | no reader in the source
 vector.enable_pq | ai-baas | no reader in the source

@@ -9,6 +9,7 @@
 pub mod acl_views;
 pub(crate) mod alter_column_plan; // ALTER TABLE … ALTER COLUMN forms and the 0A000 of forms with no plan
 pub mod branch_diff_functions; // hdb_branch_diff / _summary and MERGE BRANCH strategies
+pub mod classifier; // Single-pass zero-alloc SQL head keyword classifier
 pub mod compiled; // RAG-native compiled query plan cache (idea 4)
 pub mod constraints;
 pub(crate) mod default_volatility; // Spec R5.2: a column DEFAULT's volatility, and its one evaluation rule

@@ -2215,13 +2215,18 @@ impl crate::replication::physical_applier::DerivedStateListener for EmbeddedData
                 ),
             },
             KeyClass::MetaSequence | KeyClass::MetaSeqState => self.evict_sequence_runtime(key),
-            KeyClass::Unknown => self.reload_derived_registries(),
+            KeyClass::MetaMv => self.storage.refresh_has_materialized_views(),
+            KeyClass::Unknown => {
+                self.storage.refresh_has_materialized_views();
+                self.reload_derived_registries();
+            }
             _ => {}
         }
         self.invalidate_plan_cache();
     }
 
     fn on_full_rebuild(&self) {
+        self.storage.refresh_has_materialized_views();
         self.reload_derived_registries();
         self.invalidate_plan_cache();
     }
@@ -4325,7 +4330,6 @@ impl EmbeddedDatabase {
                 Ok(Some((0, Vec::new(), Self::empty_result_schema())))
             }
             sql::LogicalPlan::Execute { name, parameters } => {
-                let stored_plan = self.prepared_plan_or_lazy_fast_plan(name)?;
                 let evaluator = sql::Evaluator::with_parameters(Self::empty_result_schema(), outer_params.to_vec());
                 let empty_tuple = Tuple::new(vec![]);
                 let param_values: Result<Vec<Value>> = parameters
@@ -4333,6 +4337,10 @@ impl EmbeddedDatabase {
                     .map(|expr| evaluator.evaluate(expr, &empty_tuple))
                     .collect();
                 let param_values = param_values?;
+                if let Some(count) = self.try_fast_prepared_dml(name, &param_values, session_txn) {
+                    return Ok(Some((count?, Vec::new(), Self::empty_result_schema())));
+                }
+                let stored_plan = self.prepared_plan_or_lazy_fast_plan(name)?;
                 if Self::plan_may_write(&stored_plan) {
                     let columns = stored_plan.schema();
                     let (count, rows) = self.run_prepared_plan(name, &stored_plan, |plan| {
@@ -4408,6 +4416,10 @@ impl EmbeddedDatabase {
             if let Some(result) = self.try_fast_prepared_select_with_schema(&name, &params) {
                 return Ok(Some(result?));
             }
+            if let Some(count) = self.try_fast_prepared_dml(&name, &params, None) {
+                let _ = count?;
+                return Ok(Some((Vec::new(), Self::empty_result_schema())));
+            }
             let stored_plan = self.prepared_plan_or_lazy_fast_plan(&name)?;
 
             let columns = stored_plan.schema();
@@ -4453,6 +4465,34 @@ impl EmbeddedDatabase {
         }
 
         Ok(None)
+    }
+
+    fn try_fast_prepared_dml(
+        &self,
+        name: &str,
+        params: &[Value],
+        session_txn: Option<&storage::Transaction>,
+    ) -> Option<Result<u64>> {
+        if session_txn.is_some() || self.in_transaction() || self.any_session_txns() {
+            return None;
+        }
+        let source_sql = self
+            .prepared_statement_sql
+            .read()
+            .get(&self.prepared_statement_key(name))
+            .cloned()?;
+        let cls = sql::classifier::classify_sql(&source_sql);
+        if !matches!(
+            cls.kind,
+            sql::classifier::SqlHeadKind::Update | sql::classifier::SqlHeadKind::Delete
+        ) {
+            return None;
+        }
+        let res = self.try_autocommit_fast_update_delete_params_cached(cls.body, params)?;
+        if res.is_ok() {
+            self.invalidate_result_cache();
+        }
+        Some(res)
     }
 
     fn prepared_plan_or_lazy_fast_plan(&self, name: &str) -> Result<sql::LogicalPlan> {
@@ -12110,7 +12150,10 @@ impl EmbeddedDatabase {
                 // (review F5: the branch level's, on a branch).
                 let row_epoch = self.row_epoch_for(branch_view.as_ref(), table_name);
                 let tuples = if let Some(view) = &branch_view {
-                    view.scan(Some(txn), table_name, &schema)?
+                    match self.branch_write_candidates(view, Some(txn), table_name, &schema, dml_selection, &[])? {
+                        Some(candidates) => candidates,
+                        None => view.scan(Some(txn), table_name, &schema)?,
+                    }
                 } else if let Some(candidates) = self.pk_write_candidates(table_name, &schema, dml_selection, &[])? {
                     if merge_txn_writes {
                         txn.merge_with_write_set_shaped(
@@ -12527,7 +12570,10 @@ impl EmbeddedDatabase {
                 // (review F5: the branch level's, on a branch).
                 let row_epoch = self.row_epoch_for(branch_view.as_ref(), table_name);
                 let tuples = if let Some(view) = &branch_view {
-                    view.scan(Some(txn), table_name, &schema_arc)?
+                    match self.branch_write_candidates(view, Some(txn), table_name, &schema_arc, dml_selection, &[])? {
+                        Some(candidates) => candidates,
+                        None => view.scan(Some(txn), table_name, &schema_arc)?,
+                    }
                 } else if let Some(candidates) =
                     self.pk_write_candidates(table_name, &schema_arc, dml_selection, &[])?
                 {
@@ -14532,7 +14578,12 @@ impl EmbeddedDatabase {
         if let Some(cursor) = self.try_cursor_statement(sql, &[])? {
             return Ok(cursor.count);
         }
-        let statement = || self.run_layout_statement(self.in_transaction(), || self.execute_body(sql));
+        let retriable = !self.in_transaction() && !sql::classifier::classify_sql(sql).is_transaction_control();
+        let statement = || {
+            self.run_embedded_autocommit_retry(retriable, || {
+                self.run_layout_statement(self.in_transaction(), || self.execute_body(sql))
+            })
+        };
         // 4.42.0 R1: a wire session's bounded write stays on the worker up to its
         // fast path, which answers it there; what that path declines is offloaded
         // below it (`execute_body`).
@@ -14541,6 +14592,38 @@ impl EmbeddedDatabase {
         }
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(statement)
+    }
+
+    fn run_embedded_autocommit_retry<T>(&self, retriable: bool, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+        let policy = storage::StatementRetryPolicy::from_lock_config(&self.config.locks);
+        if !retriable || !policy.is_enabled() {
+            return op();
+        }
+        let mut retries_done = 0u32;
+        loop {
+            let outcome = op();
+            let backoff = match &outcome {
+                Err(e) => policy.retry_after(retries_done, e),
+                Ok(_) => None,
+            };
+            match backoff {
+                Some(delay) => {
+                    retries_done += 1;
+                    drop(outcome);
+                    if !delay.is_zero() {
+                        if crate::runtime_offload::in_worker_write() {
+                            let _ = crate::runtime_offload::off_worker(|| {
+                                std::thread::sleep(delay);
+                                Ok::<_, Error>(())
+                            });
+                        } else {
+                            std::thread::sleep(delay);
+                        }
+                    }
+                }
+                None => return outcome,
+            }
+        }
     }
 
     /// The body of [`Self::execute`], which runs it through
@@ -14588,26 +14671,30 @@ impl EmbeddedDatabase {
         if handled.is_some() {
             return Ok(0);
         }
-        // SQLite-compat: PRAGMA without a result-set (assignments / no-op
-        // tunables) — `execute()` callers don't expect rows back.
-        if let Some((_, _)) = crate::sql::sqlite_compat::parse_pragma(sql) {
-            tracing::debug!("PRAGMA stubbed via execute(): {}", sql.trim());
-            return Ok(0);
+        // Single-pass head classification so pure DML statements skip PRAGMA,
+        // code-graph DDL, utility prefix sweeps, transaction-control scans,
+        // and mismatched fast-path parsers.
+        let head = sql::classifier::classify_sql(sql);
+        if head.kind == sql::classifier::SqlHeadKind::Pragma {
+            if let Some((_, _)) = crate::sql::sqlite_compat::parse_pragma(head.body) {
+                tracing::debug!("PRAGMA stubbed via execute(): {}", head.body);
+                return Ok(0);
+            }
         }
 
         // Code-graph: intercept `CREATE AST INDEX …`, `hdb_code.pause`,
         // `hdb_code.resume` before the regular parser sees them.
         #[cfg(feature = "code-graph")]
-        if let Some(ddl) = code_graph::detect_create_ast_index(sql) {
-            return self.handle_create_ast_index(ddl);
-        }
-        #[cfg(feature = "code-graph")]
-        if let Some(pr) = code_graph::detect_pause_resume(sql) {
-            return self.handle_pause_resume(pr);
-        }
-        #[cfg(feature = "code-graph")]
-        if let Some(ddl) = code_graph::detect_create_semantic_hash_index(sql) {
-            return self.handle_create_semantic_hash_index(ddl);
+        if !head.is_pure_dml() {
+            if let Some(ddl) = code_graph::detect_create_ast_index(head.body) {
+                return self.handle_create_ast_index(ddl);
+            }
+            if let Some(pr) = code_graph::detect_pause_resume(head.body) {
+                return self.handle_pause_resume(pr);
+            }
+            if let Some(ddl) = code_graph::detect_create_semantic_hash_index(head.body) {
+                return self.handle_create_semantic_hash_index(ddl);
+            }
         }
         // And rewrite any `lsp_*(…)` table-function references.
         // `ON BRANCH '…'` directives, if any, are scoped by a
@@ -14619,48 +14706,28 @@ impl EmbeddedDatabase {
         let sql: &str = &rewritten_owned;
         #[cfg(not(feature = "code-graph"))]
         let sql: &str = sql;
+        let cls = sql::classifier::classify_sql(sql);
 
         let start = std::time::Instant::now();
 
-        // Every pre-parse utility interceptor, in one shared funnel so this
-        // autocommit path and the in-session-transaction paths
-        // (`execute_for_session`, `execute_returning_for_session`) cannot drift.
-        if let Some(count) = self.try_handle_utility_statement(sql)? {
-            return Ok(count);
-        }
+        if !cls.is_pure_dml() {
+            // Every pre-parse utility interceptor, in one shared funnel so this
+            // autocommit path and the in-session-transaction paths
+            // (`execute_for_session`, `execute_returning_for_session`) cannot drift.
+            if let Some(count) = self.try_handle_utility_statement(sql)? {
+                return Ok(count);
+            }
 
-        // Check if this is a transaction control statement
-        if Self::is_transaction_control(sql) {
-            return self.handle_transaction_control(sql);
+            // Check if this is a transaction control statement
+            if cls.is_transaction_control() && Self::is_transaction_control(sql) {
+                return self.handle_transaction_control(sql);
+            }
         }
 
         let (result, defer_cache_invalidation) = {
-            // R2.1: only touch the global-transaction mutex when the
-            // fast-out flag says a transaction is open (flag transitions
-            // happen under that mutex, so a `false` load is exactly the
-            // "locked and found None" outcome without the lock).
-            // sprinter 0d6695bf8a86: `lock_owned_global_txn` keeps the R2.1
-            // fast-out AND adds the ownership test. This is the funnel a wire
-            // AUTOCOMMIT statement reaches.
             let txn_lock = self.lock_owned_global_txn();
             if let Some(txn_ref) = txn_lock.as_ref().and_then(|guard| guard.as_ref()) {
-                // Execute within existing transaction context.
-                //
-                // The mutex guard above is held across this entire call. Mark the
-                // thread so `execute_call_plan` can refuse loudly instead of
-                // hanging: a `CALL` reached from here (directly, or from a trigger
-                // body, which routes into the params family via
-                // `execute_plan_internal`) runs its procedure body by re-entering
-                // `execute()`/`query()`, and both re-take this same NON-reentrant
-                // `parking_lot::Mutex`. See `GLOBAL_TXN_LOCK_HELD`.
                 let _global_txn_marker = GlobalTxnLockMarker::set();
-                // HDB-008: the failed-transaction boundary for the text family
-                // under a global `BEGIN`. Parse, plan and execute all happen
-                // inside `execute_in_transaction_no_fast_path`, so wrapping it
-                // here makes a parse error abort the transaction just as a
-                // constraint violation does.
-                // 4.42.0 R1: general work, off the worker for a statement that
-                // started on it as a bounded write (it nests for free otherwise).
                 (
                     offload_statement(|| {
                         self.run_statement_in_transaction(txn_ref, sql, || {
@@ -14671,17 +14738,22 @@ impl EmbeddedDatabase {
                 )
             } else {
                 drop(txn_lock);
-                // 4.42.0 R1: a bounded write (`text_worker_write_candidate`) is an
-                // UPDATE or DELETE, which the INSERT fast path turns away at its
-                // first word and the UPDATE/DELETE one answers on the worker.
-                // Whatever that one declines is general work and leaves it.
-                if let Some(result) = self.try_autocommit_fast_insert(sql) {
-                    (result, false)
-                } else if let Some(result) = self.try_autocommit_fast_update_delete(sql) {
-                    (result, false)
-                } else {
-                    // No active transaction - create implicit transaction
-                    (offload_statement(|| self.execute_with_implicit_transaction(sql)), false)
+                match cls.kind {
+                    sql::classifier::SqlHeadKind::Insert => {
+                        if let Some(result) = self.try_autocommit_fast_insert(cls.body) {
+                            (result, false)
+                        } else {
+                            (offload_statement(|| self.execute_with_implicit_transaction(sql)), false)
+                        }
+                    }
+                    sql::classifier::SqlHeadKind::Update | sql::classifier::SqlHeadKind::Delete => {
+                        if let Some(result) = self.try_autocommit_fast_update_delete(cls.body) {
+                            (result, false)
+                        } else {
+                            (offload_statement(|| self.execute_with_implicit_transaction(sql)), false)
+                        }
+                    }
+                    _ => (offload_statement(|| self.execute_with_implicit_transaction(sql)), false),
                 }
             }
         };
@@ -16910,11 +16982,6 @@ impl EmbeddedDatabase {
         data_type: &DataType,
         params: &'a [Value],
     ) -> Option<Result<std::borrow::Cow<'a, Value>>> {
-        // A NUMERIC key's encoding is scale-sensitive (`6` vs a stored `6.00`):
-        // a probe miss is not proof of absence, so the planner decides.
-        if matches!(data_type, DataType::Numeric) {
-            return None;
-        }
         if let sql::LogicalExpr::Parameter { index } = expr {
             if *index == 0 {
                 return Some(Err(Error::query_execution(
@@ -21081,16 +21148,10 @@ impl EmbeddedDatabase {
                     Value::Float8(f)
                 }
                 DataType::Numeric => {
-                    // NUMERIC/DECIMAL values are stored and ART-key-encoded as
-                    // their string form (ArtIndexManager::encode_value_into ->
-                    // Value::Numeric uses the raw bytes of the decimal string).
-                    // Parsing the literal as Int8/Float8 here produced a key
-                    // (8-byte sign-flipped int / IEEE float) that never matched
-                    // the stored Numeric("6") key (the bytes of "6"), so the PK
-                    // fast-path for DELETE/UPDATE/SELECT silently matched 0 rows
-                    // on a DECIMAL PK while the full-scan path matched 1. Keep
-                    // the canonical string form, after validating it is numeric.
-                    if num_str.parse::<i64>().is_ok() || num_str.parse::<f64>().is_ok() {
+                    if num_str.parse::<rust_decimal::Decimal>().is_ok()
+                        || num_str.parse::<i64>().is_ok()
+                        || num_str.parse::<f64>().is_ok_and(f64::is_finite)
+                    {
                         Value::Numeric(num_str.to_string())
                     } else {
                         return None;
@@ -21154,11 +21215,6 @@ impl EmbeddedDatabase {
     /// straight into an EMPTY RESULT (`Ok(None)` → `Ok(vec![])` /
     /// `Some(Ok(0))`), which is the read-path twin of GH#15.
     fn fast_parse_pk_probe_value(token: &str, pk_type: &DataType) -> Option<Value> {
-        // NUMERIC: a probe miss is not proof of absence (scale-sensitive key
-        // encoding); the planner path compares by value.
-        if matches!(pk_type, DataType::Numeric) {
-            return None;
-        }
         let (value, rest) = Self::fast_parse_one_value(token, pk_type)?;
         if !rest.trim().is_empty() {
             return None;
@@ -21782,7 +21838,8 @@ impl EmbeddedDatabase {
         if let Some(cursor) = self.try_cursor_statement(sql, params)? {
             return Ok(cursor.count);
         }
-        self.execute_params_inner(sql, params, None)
+        let retriable = !self.in_transaction() && !sql::classifier::classify_sql(sql).is_transaction_control();
+        self.run_embedded_autocommit_retry(retriable, || self.execute_params_inner(sql, params, None))
     }
 
     /// `execute_params` with an optional pre-fetched parameterized plan
@@ -24059,7 +24116,19 @@ impl EmbeddedDatabase {
                 // (review F5: the branch level's, on a branch).
                 let row_epoch = self.row_epoch_for(branch_view.as_ref(), table_name);
                 let base_tuples = match &branch_view {
-                    Some(view) => view.scan(active_txn, table_name, &schema)?,
+                    Some(view) => {
+                        match self.branch_write_candidates(
+                            view,
+                            active_txn,
+                            table_name,
+                            &schema,
+                            dml_selection,
+                            params,
+                        )? {
+                            Some(candidates) => candidates,
+                            None => view.scan(active_txn, table_name, &schema)?,
+                        }
+                    }
                     None => match self.pk_write_candidates(table_name, &schema, dml_selection, params)? {
                         Some(candidates) => candidates,
                         None => self.storage.scan_table_branch_aware(table_name)?,
@@ -24417,7 +24486,19 @@ impl EmbeddedDatabase {
                 // (review F5: the branch level's, on a branch).
                 let row_epoch = self.row_epoch_for(branch_view.as_ref(), table_name);
                 let base_tuples = match &branch_view {
-                    Some(view) => view.scan(active_txn, table_name, &schema)?,
+                    Some(view) => {
+                        match self.branch_write_candidates(
+                            view,
+                            active_txn,
+                            table_name,
+                            &schema,
+                            dml_selection,
+                            params,
+                        )? {
+                            Some(candidates) => candidates,
+                            None => view.scan(active_txn, table_name, &schema)?,
+                        }
+                    }
                     None => match self.pk_write_candidates(table_name, &schema, dml_selection, params)? {
                         Some(candidates) => candidates,
                         None => self.storage.scan_table_branch_aware(table_name)?,
@@ -25886,27 +25967,33 @@ impl EmbeddedDatabase {
         sql: &str,
         cache_epoch: ResultCacheEpoch,
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
-        if let Some(result) = self.try_handle_db_setting_statement_with_schema(sql)? {
-            return Ok(result);
-        }
-
-        if Self::is_prepared_statement_sql(sql) {
-            // HDB-008: same boundary as `query()`'s prepared-statement arm —
-            // this dispatch runs ahead of everything that consults the global
-            // transaction, and its `EXECUTE` arm attaches that transaction
-            // itself.
-            if let Some(result) =
-                self.run_global_statement(sql, || self.try_handle_prepared_statement_sql_fast_with_schema(sql))?
-            {
+        let cls = sql::classifier::classify_sql(sql);
+        if cls.kind == sql::classifier::SqlHeadKind::Select {
+            if let Some(result) = self.try_handle_config_query(cls.body)? {
                 return Ok(result);
             }
-        }
+        } else {
+            if let Some(result) = self.try_handle_db_setting_statement_with_schema(sql)? {
+                return Ok(result);
+            }
 
-        // The pure pre-parse utility interceptors, in one shared funnel so this
-        // autocommit path and the in-session-transaction branch of
-        // `query_with_schema_for_session` cannot drift.
-        if let Some(result) = self.try_handle_utility_query(sql)? {
-            return Ok(result);
+            if matches!(
+                cls.kind,
+                sql::classifier::SqlHeadKind::Prepare
+                    | sql::classifier::SqlHeadKind::Execute
+                    | sql::classifier::SqlHeadKind::Deallocate
+            ) && Self::is_prepared_statement_sql(sql)
+            {
+                if let Some(result) =
+                    self.run_global_statement(sql, || self.try_handle_prepared_statement_sql_fast_with_schema(sql))?
+                {
+                    return Ok(result);
+                }
+            }
+
+            if let Some(result) = self.try_handle_utility_query(sql)? {
+                return Ok(result);
+            }
         }
 
         // Under a non-`public` `search_path`, bare names resolve against a
@@ -34729,55 +34816,175 @@ impl EmbeddedDatabase {
                 op: sql::BinaryOperator::Eq | sql::BinaryOperator::And,
                 ..
             } | sql::LogicalExpr::InList { negated: false, .. }
-        ) || !schema.has_single_column_pk()
-        {
+        ) {
             return Ok(None);
         }
-        let Some(column) = schema.columns.iter().find(|column| column.primary_key) else {
+        if self.storage.is_branch_active() || self.storage.cached_table_kind(table_name)? != storage::TableKind::Table {
             return Ok(None);
-        };
-        let Some(raw) = Self::pk_conjunct_values(predicate, &column.name, table_name, params) else {
-            return Ok(None);
-        };
-        let mut values = Vec::with_capacity(raw.len());
-        for value in raw {
-            match sql::executor::coerce_literal_to_column_type(value, &column.data_type) {
-                Some(Value::Null) | None => return Ok(None),
-                Some(value) => values.push(value),
+        }
+
+        // 1. Primary-key point / IN-list probe.
+        if schema.has_single_column_pk() {
+            if let Some(column) = schema.columns.iter().find(|column| column.primary_key) {
+                if let Some(raw) = Self::pk_conjunct_values(predicate, &column.name, table_name, params) {
+                    if self.storage.art_indexes().pk_index_len(table_name).is_some() {
+                        let mut values = Vec::with_capacity(raw.len());
+                        let mut valid = true;
+                        for value in raw {
+                            match sql::executor::coerce_literal_to_column_type(value, &column.data_type) {
+                                Some(Value::Null) | None => {
+                                    valid = false;
+                                    break;
+                                }
+                                Some(value) => values.push(value),
+                            }
+                        }
+                        if valid {
+                            let mut seen = std::collections::HashSet::with_capacity(values.len());
+                            let mut candidates = Vec::with_capacity(values.len());
+                            for value in values {
+                                if let Some(tuple) = self
+                                    .storage
+                                    .get_row_by_typed_pk_for_write_with_schema(table_name, &value, schema)?
+                                {
+                                    let row_id = tuple.row_id.ok_or_else(|| {
+                                        Error::storage("PK write candidate has no stored row identity")
+                                    })?;
+                                    if seen.insert(row_id) {
+                                        candidates.push(tuple);
+                                    }
+                                }
+                            }
+                            return Ok(Some(candidates));
+                        }
+                    }
+                }
             }
         }
-        // Missing/retired primary registry is not an authoritative empty row set.
-        if self.storage.is_branch_active()
-            || self.storage.art_indexes().pk_index_len(table_name).is_none()
-            || self.storage.cached_table_kind(table_name)? != storage::TableKind::Table
-        {
+
+        // 2. Secondary single-column ART index point / IN-list probe (authoritative
+        //    whenever no transaction holds uncommitted index removals on `table_name`).
+        if self.storage.has_uncommitted_index_removals_for_table(table_name) {
             return Ok(None);
         }
-        let mut seen = std::collections::HashSet::with_capacity(values.len());
-        let mut candidates = Vec::with_capacity(values.len());
-        for value in values {
-            // Current storage, not the row cache or an old read snapshot. This
-            // getter retains foreign removed-key holds and misdirected-claim
-            // reconciliation; a native/shape/availability error propagates.
-            match self
-                .storage
-                .get_row_by_typed_pk_for_write_with_schema(table_name, &value, schema)?
-            {
-                Some(tuple) => {
-                    let row_id = tuple
-                        .row_id
-                        .ok_or_else(|| Error::storage("PK write candidate has no stored row identity"))?;
+        for column in &schema.columns {
+            if column.primary_key {
+                continue;
+            }
+            let Some(raw) = Self::pk_conjunct_values(predicate, &column.name, table_name, params) else {
+                continue;
+            };
+            let Some(index_name) = self.storage.art_indexes().find_column_index(table_name, &column.name) else {
+                continue;
+            };
+            let mut values = Vec::with_capacity(raw.len());
+            let mut valid = true;
+            for value in raw {
+                match sql::executor::coerce_literal_to_column_type(value, &column.data_type) {
+                    Some(Value::Null) | None => {
+                        valid = false;
+                        break;
+                    }
+                    Some(v) => values.push(v),
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut candidates = Vec::new();
+            for value in &values {
+                let key = storage::ArtIndexManager::encode_key_from_values(std::iter::once(value));
+                let row_ids = self.storage.art_indexes().index_get_all(&index_name, &key);
+                for row_id in row_ids {
                     if seen.insert(row_id) {
+                        if let Some(tuple) = self.storage.get_row_by_id_for_write(table_name, row_id, schema)? {
+                            candidates.push(tuple);
+                        }
+                    }
+                }
+            }
+            return Ok(Some(candidates));
+        }
+
+        Ok(None)
+    }
+
+    fn branch_write_candidates(
+        &self,
+        view: &storage::BranchView<'_>,
+        txn: Option<&storage::Transaction>,
+        table_name: &str,
+        schema: &Schema,
+        selection: Option<&sql::LogicalExpr>,
+        params: &[Value],
+    ) -> Result<Option<Vec<Tuple>>> {
+        let Some(predicate) = selection else {
+            return Ok(None);
+        };
+        if !matches!(
+            predicate,
+            sql::LogicalExpr::BinaryExpr {
+                op: sql::BinaryOperator::Eq | sql::BinaryOperator::And,
+                ..
+            } | sql::LogicalExpr::InList { negated: false, .. }
+        ) {
+            return Ok(None);
+        }
+        if self.storage.cached_table_kind(table_name)? != storage::TableKind::Table {
+            return Ok(None);
+        }
+        for column in &schema.columns {
+            if !column.primary_key
+                && !column.unique
+                && self
+                    .storage
+                    .art_indexes()
+                    .find_column_index(table_name, &column.name)
+                    .is_none()
+            {
+                continue;
+            }
+            let Some(raw) = Self::pk_conjunct_values(predicate, &column.name, table_name, params) else {
+                continue;
+            };
+            let mut values = Vec::with_capacity(raw.len());
+            let mut valid = true;
+            for value in raw {
+                match sql::executor::coerce_literal_to_column_type(value, &column.data_type) {
+                    Some(Value::Null) | None => {
+                        valid = false;
+                        break;
+                    }
+                    Some(v) => values.push(v),
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut candidates = Vec::new();
+            for value in &values {
+                let matched = view.rows_with_key(
+                    txn,
+                    table_name,
+                    schema,
+                    std::slice::from_ref(&column.name),
+                    std::slice::from_ref(value),
+                )?;
+                for tuple in matched {
+                    if let Some(row_id) = tuple.row_id {
+                        if seen.insert(row_id) {
+                            candidates.push(tuple);
+                        }
+                    } else {
                         candidates.push(tuple);
                     }
                 }
-                // The key encoding of NUMERIC is scale-sensitive: a miss is
-                // not proof of absence, so the scan decides.
-                None if matches!(value, Value::Numeric(_)) => return Ok(None),
-                None => {}
             }
+            return Ok(Some(candidates));
         }
-        Ok(Some(candidates))
+        Ok(None)
     }
 
     // ==================== Auto-Refresh Worker Methods ====================

@@ -186,11 +186,14 @@ fn run(change: Change) {
                         .and_then(|rest| rest.first())
                         .is_some_and(u8::is_ascii_digit)
                 };
-                let snapshot_only = keys.0.len() == 4
-                    && keys.0.iter().filter(|key| snapshot_key(key)).count() == 1
-                    && keys.0.iter().filter(|key| wall_key(key)).count() == 1
-                    && keys.0.iter().filter(|key| key.starts_with(b"scn_map:@s:")).count() == 1
-                    && keys.0.iter().filter(|key| key.starts_with(b"scn_map:@t:")).count() == 1;
+                // Snapshot index keys are deferred until eviction, so a standalone
+                // snapshot group carries either the single `snapshot:` record or all 4 keys.
+                let snapshot_only = (keys.0.len() == 1 && keys.0.first().is_some_and(|key| snapshot_key(key)))
+                    || (keys.0.len() == 4
+                        && keys.0.iter().filter(|key| snapshot_key(key)).count() == 1
+                        && keys.0.iter().filter(|key| wall_key(key)).count() == 1
+                        && keys.0.iter().filter(|key| key.starts_with(b"scn_map:@s:")).count() == 1
+                        && keys.0.iter().filter(|key| key.starts_with(b"scn_map:@t:")).count() == 1);
                 if snapshot_only {
                     assert_eq!(owners, 1, "snapshot is post-owner bookkeeping");
                     snapshots += 1;

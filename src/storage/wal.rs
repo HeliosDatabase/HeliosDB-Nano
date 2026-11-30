@@ -574,6 +574,8 @@ pub struct WriteAheadLog {
     write_opts: WriteOptions,
     /// Pending writes queue for group commit (None if not in GroupCommit mode)
     commit_queue: Option<Arc<Mutex<VecDeque<PendingWrite>>>>,
+    /// Condvar waking the group-commit worker on enqueue or shutdown.
+    commit_notify: Arc<parking_lot::Condvar>,
     /// Background commit thread handle (None if not in GroupCommit mode)
     commit_thread: Option<Arc<Mutex<Option<JoinHandle<()>>>>>,
     /// The final WAL owner stops and joins its worker, releasing the DB handle.
@@ -628,6 +630,17 @@ impl WriteAheadLog {
         sync_mode: WalSyncMode,
         key_manager: Option<Arc<KeyManager>>,
     ) -> Result<Self> {
+        Self::open_with_batch_timeout(db, gate, sync_mode, key_manager, Duration::from_millis(10))
+    }
+
+    /// Open or create a WAL with an explicit group-commit batch window.
+    pub fn open_with_batch_timeout(
+        db: Arc<DB>,
+        gate: Arc<WriteGate>,
+        sync_mode: WalSyncMode,
+        key_manager: Option<Arc<KeyManager>>,
+        batch_timeout: Duration,
+    ) -> Result<Self> {
         // Configure write options based on sync mode
         let mut write_opts = WriteOptions::default();
         match sync_mode {
@@ -659,7 +672,7 @@ impl WriteAheadLog {
             (None, None)
         };
 
-        let batch_timeout = Duration::from_millis(10); // 10ms batch window
+        let commit_notify = Arc::new(parking_lot::Condvar::new());
 
         let wal = Self {
             db: Arc::clone(&db),
@@ -669,6 +682,7 @@ impl WriteAheadLog {
             sync_mode,
             write_opts,
             commit_queue: commit_queue.clone(),
+            commit_notify: Arc::clone(&commit_notify),
             commit_thread: commit_thread.clone(),
             group_commit_stop: Arc::new(AtomicBool::new(false)),
             batch_timeout,
@@ -691,6 +705,7 @@ impl WriteAheadLog {
                 let batch_timeout = wal.batch_timeout;
                 let key_manager_clone = wal.key_manager.clone();
                 let stop_clone = Arc::clone(&wal.group_commit_stop);
+                let notify_clone = Arc::clone(&commit_notify);
 
                 let handle = thread::spawn(move || {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -698,6 +713,7 @@ impl WriteAheadLog {
                             db_clone,
                             gate_clone,
                             queue,
+                            notify_clone,
                             publisher_clone,
                             batch_timeout,
                             key_manager_clone,
@@ -1201,6 +1217,7 @@ impl WriteAheadLog {
                 result_tx: tx,
             };
             queue.lock().push_back(pending);
+            self.commit_notify.notify_one();
         } else {
             self.skip([lsn]);
             return Err(Error::storage("Group commit queue not initialized"));
@@ -1628,16 +1645,35 @@ impl WriteAheadLog {
         db: Arc<DB>,
         gate: Arc<WriteGate>,
         queue: Arc<Mutex<VecDeque<PendingWrite>>>,
+        notify: Arc<parking_lot::Condvar>,
         publisher: Arc<Publisher>,
         batch_timeout: Duration,
         key_manager: Option<Arc<KeyManager>>,
         stop: Arc<AtomicBool>,
     ) {
         info!("Group commit thread started (batch timeout: {:?})", batch_timeout);
+        let mut last_batch_len = 0usize;
 
         loop {
-            // Sleep for batch timeout
-            thread::sleep(batch_timeout);
+            // Park until at least one entry arrives or shutdown is requested.
+            {
+                let mut q = queue.lock();
+                while q.is_empty() && !stop.load(Ordering::Acquire) {
+                    notify.wait(&mut q);
+                }
+                if q.is_empty() && stop.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+
+            // Adaptive micro-window: zero artificial sleep on serial `c=1` writes;
+            // brief accumulation under concurrent burst load.
+            if last_batch_len >= 2 && !stop.load(Ordering::Acquire) {
+                let micro = batch_timeout.min(Duration::from_micros(500));
+                if !micro.is_zero() {
+                    thread::sleep(micro);
+                }
+            }
 
             // Drain queue
             let pending: Vec<PendingWrite> = {
@@ -1651,6 +1687,7 @@ impl WriteAheadLog {
                 }
                 continue;
             }
+            last_batch_len = pending.len();
 
             debug!("Group commit: processing {} pending writes", pending.len());
 
@@ -2078,6 +2115,7 @@ impl Drop for WriteAheadLog {
         // No safe caller can still be appending through this final owner. Let
         // the worker finish anything already queued, then relinquish its DB.
         self.group_commit_stop.store(true, Ordering::Release);
+        self.commit_notify.notify_all();
         if let Some(handle) = self.commit_thread.as_ref().and_then(|slot| slot.lock().take()) {
             // Defensive: never join the current thread, even if ownership of
             // the WAL is changed to include its worker in the future.

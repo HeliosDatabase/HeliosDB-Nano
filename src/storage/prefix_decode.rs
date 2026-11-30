@@ -654,8 +654,15 @@ fn skip_value(cur: &mut ByteCursor<'_>) -> Option<()> {
             cur.take(len.checked_mul(4)?).map(|_| ())
         }
         19 => cur.take(32).map(|_| ()),
-        // Date/time serde layouts are not fixed here; fall back to full bincode decode.
-        11 | 12 | 13 => None,
+        // Chrono serde serializes NaiveDate, NaiveTime, and DateTime<Utc> as ISO-8601 strings (`[len: u64][utf8]`).
+        11 | 12 | 13 => {
+            let len = cur.read_len()?;
+            if len == 0 || len > 64 {
+                return None;
+            }
+            let raw = cur.take(len)?;
+            std::str::from_utf8(raw).ok().map(|_| ())
+        }
         _ => None,
     }
 }
@@ -710,7 +717,18 @@ fn read_value(cur: &mut ByteCursor<'_>) -> Option<Value> {
             Some(Value::CasRef { hash })
         }
         20 => Some(Value::ColumnarRef),
-        11 | 12 | 13 => None,
+        11 => {
+            let s = read_string(cur)?;
+            s.parse::<chrono::NaiveDate>().ok().map(Value::Date)
+        }
+        12 => {
+            let s = read_string(cur)?;
+            s.parse::<chrono::NaiveTime>().ok().map(Value::Time)
+        }
+        13 => {
+            let s = read_string(cur)?;
+            s.parse::<chrono::DateTime<chrono::Utc>>().ok().map(Value::Timestamp)
+        }
         _ => None,
     }
 }

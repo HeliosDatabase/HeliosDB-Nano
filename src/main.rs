@@ -2119,11 +2119,30 @@ fn main() -> Result<()> {
 
     // Only now build the runtime: a successful re-exec above has already
     // replaced this image, so no worker thread or resource is ever discarded.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if let Some(workers) = configured_runtime_worker_threads(&cli) {
+        rt_builder.worker_threads(workers);
+    }
+    let runtime = rt_builder
         .build()
         .map_err(|e| Error::config(format!("failed to start the async runtime: {e}")))?;
     runtime.block_on(run(cli))
+}
+
+fn configured_runtime_worker_threads(cli: &Cli) -> Option<usize> {
+    let config_path = match &cli.command {
+        Commands::Start { config, data_dir, .. } => config.clone().or_else(|| {
+            data_dir
+                .as_ref()
+                .map(|dir| dir.join("heliosdb.toml"))
+                .filter(|p| p.is_file())
+        }),
+        _ => None,
+    }?;
+    let loaded = Config::from_file(&config_path).ok()?;
+    let n = loaded.performance.worker_threads;
+    (n > 0).then_some(n.min(4096))
 }
 
 /// Whether this command's logs must stay off stdout: `mcp serve` speaks its

@@ -310,7 +310,6 @@ pub const INERT_KEYS: &[(&str, &str)] = &[
     ("server.mysql_tls_cert_path", "the MySQL listener takes --mysql-tls-cert"),
     ("server.mysql_tls_key_path", "the MySQL listener takes --mysql-tls-key"),
     ("server.mysql_tls_post_quantum", "the --mysql-tls-post-quantum flag is authoritative"),
-    ("performance.worker_threads", "nothing reads it"),
     ("performance.simd_enabled", "nothing reads it"),
     ("performance.parallel_query", "nothing reads it"),
     ("optimizer.enabled", "the optimizer builds its own defaults and does not read this section"),
@@ -2724,10 +2723,10 @@ impl Default for MaterializedViewConfig {
             default_max_cpu_percent: 15,
             refresh_check_interval_secs: 60,
             max_concurrent_refreshes: 2,
-            enable_incremental: false,    // Disabled by default, opt-in
-            enable_delta_tracking: false, // Disabled by default
-            enable_scheduler: false,      // Disabled by default
-            delta_retention_hours: 168,   // 7 days
+            enable_incremental: false,   // Disabled by default, opt-in
+            enable_delta_tracking: true, // Active automatically once materialized views exist
+            enable_scheduler: false,     // Disabled by default
+            delta_retention_hours: 168,  // 7 days
         }
     }
 }
@@ -2939,9 +2938,9 @@ pub struct LockConfig {
     pub max_lock_holders: u32,
     /// W3.3: maximum automatic retries for an AUTOCOMMIT statement that hits a
     /// same-row write conflict (serialization failure, SQLSTATE 40001) against
-    /// a fresh snapshot. `0` = OFF (surface 40001, today's behavior). Explicit
+    /// a fresh snapshot. `0` = OFF (surface 40001 immediately). Explicit
     /// transactions never auto-retry regardless of this setting — the client
-    /// owns their retry (PostgreSQL contract). Default: 0.
+    /// owns their retry (PostgreSQL contract). Default: 3.
     pub statement_retry_max: u32,
     /// W3.3: base backoff between statement retries in milliseconds; grows
     /// exponentially with full jitter up to `statement_retry_backoff_max_ms`
@@ -2971,7 +2970,7 @@ impl Default for LockConfig {
             timeout_ms: 1000,
             deadlock_check_interval_ms: 100,
             max_lock_holders: 10000,
-            statement_retry_max: 0,
+            statement_retry_max: 3,
             statement_retry_backoff_ms: 5,
             statement_retry_backoff_max_ms: 100,
             max_advisory_locks_per_session: 1024,
@@ -4032,7 +4031,7 @@ redirect_uri = "http://localhost:8080/auth/v1/callback"
         assert_eq!(config.deadlock_check_interval_ms, 100);
         assert_eq!(config.max_lock_holders, 10000);
         // W3.3: statement-retry defaults OFF (behavior-preserving).
-        assert_eq!(config.statement_retry_max, 0);
+        assert_eq!(config.statement_retry_max, 3);
         assert_eq!(config.statement_retry_backoff_ms, 5);
         assert_eq!(config.statement_retry_backoff_max_ms, 100);
         assert!(config.validate().is_ok());
