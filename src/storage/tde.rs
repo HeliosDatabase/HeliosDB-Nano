@@ -108,6 +108,7 @@ pub(crate) fn is_sidecar_or_vector_key(key: &[u8]) -> bool {
         || key.starts_with(b"__vidx:")
         || key.starts_with(b"vecsnap:")
         || key.starts_with(b"vecsnapv:")
+        || key.starts_with(b"shard:dirty:")
 }
 
 /// Seal `value` if `db` is encrypted, `key` is a sidecar/vector key, and `value` is not already sealed.
@@ -319,6 +320,7 @@ pub(crate) fn is_row_value_key(key: &[u8]) -> bool {
         || key.starts_with(b"__vidx:")
         || key.starts_with(b"vecsnap:")
         || key.starts_with(b"vecsnapv:")
+        || key.starts_with(b"shard:dirty:")
 }
 
 /// Seal a value the caller has already decided must be sealed, whatever its
@@ -984,10 +986,12 @@ mod tests {
             b"v:users:1:42".as_slice(),
             b"counter:users".as_slice(),
             b"wal:entries:00000000000000000042".as_slice(),
-            // Branch row overlays and MV delta records are full row images and
-            // are sealed by the same rule as `data:`.
+            // Branch row overlays, MV delta records, sidecars, and shard dirty-key logs
+            // carry user values and are sealed by the same rule as `data:`.
             b"bdata:2:data:users:1".as_slice(),
             b"delta:users:00000000000000000007".as_slice(),
+            b"col:users:name:0".as_slice(),
+            b"shard:dirty:00000000-0000-0000-0000-000000000001:00000000000000000001".as_slice(),
         ] {
             let sealed = seal_row_value(Some(&km), key, &value).expect("seal");
             assert_ne!(sealed.as_ref(), &value[..], "{:?} must be sealed", key);
@@ -995,12 +999,16 @@ mod tests {
 
         // `wal:last_lsn` must NOT be caught by the WAL prefix and
         // `meta:delta:last_id` must NOT be caught by the delta prefix (both are
-        // fixed-width counters), and the sidecars stay verbatim so their raw
-        // readers keep working. `bdel:` markers carry no value at all.
+        // fixed-width counters), and metadata/state records outside row keyspaces
+        // stay verbatim in `seal_row_value`. `bdel:` markers carry no value at all.
         for key in [
-            b"col:users:name:0".as_slice(),
             b"v_idx:users:1:00000000000000000042".as_slice(),
             b"meta:table:users".as_slice(),
+            b"meta:shardkey:orders".as_slice(),
+            b"meta:shardclass:countries".as_slice(),
+            b"shard:identity".as_slice(),
+            b"shard:map".as_slice(),
+            b"shard:move:00000000-0000-0000-0000-000000000001".as_slice(),
             b"wal:last_lsn".as_slice(),
             b"meta:delta:last_id".as_slice(),
             b"bdel:2:users:1".as_slice(),
@@ -1042,12 +1050,13 @@ mod tests {
         // without the gate the delta would be exactly `ROUNDS * keys`, and the
         // only other tests here that can bump it do so at most once each.
         const ROUNDS: usize = 200;
-        let excluded: [&[u8]; 5] = [
-            b"col:users:name:0",
-            b"colz:users:name:0",
-            b"cas:0123456789abcdef",
-            b"dict:users:name",
+        let excluded: [&[u8]; 6] = [
+            b"v_idx:users:1:00000000000000000042",
             b"snapshot:42",
+            b"shard:identity",
+            b"shard:map",
+            b"shard:move:00000000-0000-0000-0000-000000000001",
+            b"meta:shardkey:orders",
         ];
 
         let before = plaintext_passthrough_count();

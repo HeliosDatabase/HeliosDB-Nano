@@ -54,7 +54,7 @@ pub fn query_peer_sql(engine: &StorageEngine, sql_addr: &str, sql: &str) -> Resu
 }
 
 fn resolve_unix_socket_addr(addr: &str) -> Option<PathBuf> {
-    if let Some(rest) = addr.strip_prefix("unix:") {
+    if let Some(("unix", rest)) = addr.split_once(':') {
         let p = Path::new(rest.trim());
         if p.is_dir() {
             return Some(default_socket_path(p));

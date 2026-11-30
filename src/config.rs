@@ -3648,6 +3648,7 @@ mod tests {
                     "\"x\""
                 }
                 "method" => "\"trust\"",
+                "partition_policy" => "\"warn\"",
                 "password_hash_algorithm" => "\"argon2\"",
                 "node_id" | "client_id" => "\"x\"",
                 _ => "true",

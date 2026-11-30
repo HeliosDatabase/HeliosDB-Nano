@@ -362,7 +362,8 @@ pub fn scan_dirty_records(
         }
         if batch.len() < limit {
             if let (Some(seq), Some(val)) = (parse_dirty_seq(k), iter.value()) {
-                batch.push((seq, DirtyEntry::decode(val)?));
+                let opened = crate::storage::tde::open_db_ref(db, k, val)?;
+                batch.push((seq, DirtyEntry::decode(&opened)?));
             }
         } else {
             remaining_after_batch = remaining_after_batch.saturating_add(1);

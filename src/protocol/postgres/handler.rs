@@ -2151,29 +2151,7 @@ where
 
             // Shard-node contract §11.1: eight identity & capability ParameterStatus frames
             // in fixed order on every node (sharded and unsharded alike).
-            {
-                let snap = crate::shard::identity::snapshot_identity(&self.database.storage);
-                let role_code = self
-                    .database
-                    .storage
-                    .shard_state()
-                    .role_code
-                    .load(std::sync::atomic::Ordering::Acquire);
-                self.send_parameter_status("hdb_cluster_id", &snap.cluster_id).await?;
-                self.send_parameter_status("hdb_shard_id", &snap.shard_id).await?;
-                self.send_parameter_status("hdb_node_id", &snap.node_id).await?;
-                self.send_parameter_status("hdb_role", snap.role).await?;
-                self.send_parameter_status("hdb_authority_epoch", &snap.authority_epoch.to_string())
-                    .await?;
-                self.send_parameter_status("hdb_writable", if snap.writable { "on" } else { "off" })
-                    .await?;
-                self.send_parameter_status("hdb_shard_map_version", &snap.shard_map_version.to_string())
-                    .await?;
-                self.send_parameter_status("hdb_capabilities", &snap.capabilities.join(","))
-                    .await?;
-                self.last_reported_shard_status =
-                    Some((role_code, snap.authority_epoch, snap.writable, snap.shard_map_version));
-            }
+            Box::pin(self.send_startup_shard_parameters()).await?;
 
             // Send backend key data
             // sprinter f4f5d450e816: BackendKeyData carries the backend's pid,
@@ -2325,6 +2303,10 @@ where
     /// Parse/Bind/Execute/Sync pipeline through the same dispatch the main
     /// loop uses (the loop is just `read_message` → `handle_message`).
     pub(super) async fn handle_message(&mut self, msg: FrontendMessage) -> Result<()> {
+        Box::pin(self.handle_message_inner(msg)).await
+    }
+
+    async fn handle_message_inner(&mut self, msg: FrontendMessage) -> Result<()> {
         if !self.authenticated && !matches!(msg, FrontendMessage::PasswordMessage { .. }) {
             return Err(Error::authentication("Not authenticated"));
         }
@@ -3529,20 +3511,9 @@ where
             // `authentication_timeout` is postmaster-scoped and is REFUSED
             // (55P02) — never the generic ack below, which would be the same
             // "silently acked a security-relevant SET" defect as HC4 SET ROLE.
-            if let Some(crate::DbSettingStatement::Set { name, .. }) =
-                EmbeddedDatabase::parse_db_setting_statement(trimmed)
-            {
-                if crate::shard::pins::read_only_param_default(&name).is_some() {
-                    self.send_error(
-                        "ERROR",
-                        "55P02",
-                        &format!("parameter \"{name}\" cannot be changed now"),
-                        None,
-                        None,
-                    )
-                    .await?;
-                    return Ok(());
-                }
+            if let Some(msg) = Self::readonly_shard_param_set_error(trimmed) {
+                self.send_error("ERROR", "55P02", &msg, None, None).await?;
+                return Ok(());
             }
             if let Some(handled) = self.handle_timeout_guc_statement(trimmed, "SET").await? {
                 return Ok(handled);
@@ -5581,22 +5552,63 @@ where
         if self.suppress_ready_for_query {
             return Ok(());
         }
-        // Shard-node contract §11.2: emit changed ParameterStatus frames immediately before
-        // ReadyForQuery in any transaction state.
-        self.write_changed_shard_parameter_status().await?;
         // GH#40: PostgreSQL sends pending NotificationResponses just before
         // ReadyForQuery, and never inside a transaction block.
         self.write_pending_notifications().await?;
-        self.send_message(BackendMessage::ReadyForQuery {
+        // Shard-node contract §11.2: encode changed ParameterStatus frames into
+        // `write_buf` right before ReadyForQuery so no extra await point inflates
+        // `dispatch_message`'s Future across its many callers.
+        self.write_buf.clear();
+        self.encode_changed_shard_parameter_status();
+        BackendMessage::ReadyForQuery {
             status: self.transaction_status,
-        })
-        .await?;
+        }
+        .encode(&mut self.write_buf);
+        self.stream
+            .write_all(&self.write_buf)
+            .await
+            .map_err(|e| Error::network(format!("Failed to send message: {}", e)))?;
         self.flush().await
     }
 
-    async fn write_changed_shard_parameter_status(&mut self) -> Result<()> {
+    fn readonly_shard_param_set_error(trimmed: &str) -> Option<String> {
+        if let Some(crate::DbSettingStatement::Set { name, .. }) = EmbeddedDatabase::parse_db_setting_statement(trimmed)
+        {
+            if crate::shard::pins::read_only_param_default(&name).is_some() {
+                return Some(format!("parameter \"{name}\" cannot be changed now"));
+            }
+        }
+        None
+    }
+
+    async fn send_startup_shard_parameters(&mut self) -> Result<()> {
+        let snap = crate::shard::identity::snapshot_identity(&self.database.storage);
+        let role_code = self
+            .database
+            .storage
+            .shard_state()
+            .role_code
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.send_parameter_status("hdb_cluster_id", &snap.cluster_id).await?;
+        self.send_parameter_status("hdb_shard_id", &snap.shard_id).await?;
+        self.send_parameter_status("hdb_node_id", &snap.node_id).await?;
+        self.send_parameter_status("hdb_role", snap.role).await?;
+        self.send_parameter_status("hdb_authority_epoch", &snap.authority_epoch.to_string())
+            .await?;
+        self.send_parameter_status("hdb_writable", if snap.writable { "on" } else { "off" })
+            .await?;
+        self.send_parameter_status("hdb_shard_map_version", &snap.shard_map_version.to_string())
+            .await?;
+        self.send_parameter_status("hdb_capabilities", &snap.capabilities.join(","))
+            .await?;
+        self.last_reported_shard_status =
+            Some((role_code, snap.authority_epoch, snap.writable, snap.shard_map_version));
+        Ok(())
+    }
+
+    fn encode_changed_shard_parameter_status(&mut self) {
         let Some((prev_role, prev_epoch, prev_writable, prev_map_ver)) = self.last_reported_shard_status else {
-            return Ok(());
+            return;
         };
         let st = self.database.storage.shard_state();
         st.refresh_if_stale(&self.database.storage);
@@ -5604,37 +5616,53 @@ where
         let cur_epoch = st.authority_epoch.load(std::sync::atomic::Ordering::Acquire);
         let cur_writable = st.writable.load(std::sync::atomic::Ordering::Acquire);
         let cur_map_ver = st.shard_map_version.load(std::sync::atomic::Ordering::Acquire);
-
         if (cur_role, cur_epoch, cur_writable, cur_map_ver) == (prev_role, prev_epoch, prev_writable, prev_map_ver) {
-            return Ok(());
+            return;
         }
-
         if cur_role != prev_role {
             let role_str = crate::shard::identity::RoleCode::from_u8(cur_role).as_str();
-            self.send_parameter_status("hdb_role", role_str).await?;
+            BackendMessage::ParameterStatus {
+                name: "hdb_role".to_string(),
+                value: role_str.to_string(),
+            }
+            .encode(&mut self.write_buf);
         }
         if cur_epoch != prev_epoch {
-            self.send_parameter_status("hdb_authority_epoch", &cur_epoch.to_string())
-                .await?;
+            BackendMessage::ParameterStatus {
+                name: "hdb_authority_epoch".to_string(),
+                value: cur_epoch.to_string(),
+            }
+            .encode(&mut self.write_buf);
         }
         if cur_writable != prev_writable {
-            self.send_parameter_status("hdb_writable", if cur_writable { "on" } else { "off" })
-                .await?;
+            BackendMessage::ParameterStatus {
+                name: "hdb_writable".to_string(),
+                value: if cur_writable { "on" } else { "off" }.to_string(),
+            }
+            .encode(&mut self.write_buf);
         }
         if cur_map_ver != prev_map_ver {
-            self.send_parameter_status("hdb_shard_map_version", &cur_map_ver.to_string())
-                .await?;
+            BackendMessage::ParameterStatus {
+                name: "hdb_shard_map_version".to_string(),
+                value: cur_map_ver.to_string(),
+            }
+            .encode(&mut self.write_buf);
         }
         if cur_role != prev_role || cur_writable != prev_writable {
             let hot_standby = crate::standby_posture::in_recovery(Some(self.database.storage.as_ref()));
-            self.send_parameter_status("in_hot_standby", if hot_standby { "on" } else { "off" })
-                .await?;
+            BackendMessage::ParameterStatus {
+                name: "in_hot_standby".to_string(),
+                value: if hot_standby { "on" } else { "off" }.to_string(),
+            }
+            .encode(&mut self.write_buf);
             let read_only = self.session_is_read_only();
-            self.send_parameter_status("default_transaction_read_only", if read_only { "on" } else { "off" })
-                .await?;
+            BackendMessage::ParameterStatus {
+                name: "default_transaction_read_only".to_string(),
+                value: if read_only { "on" } else { "off" }.to_string(),
+            }
+            .encode(&mut self.write_buf);
         }
         self.last_reported_shard_status = Some((cur_role, cur_epoch, cur_writable, cur_map_ver));
-        Ok(())
     }
 
     /// GH#40: look up this connection's LISTEN mailbox (once per session).
@@ -6416,19 +6444,26 @@ where
             // session's own override (else the server default) answer, instead
             // of the `42704 unrecognized configuration parameter` a stock server
             // would never give for a parameter it has.
-            _ => match Self::resolve_show_parameter(param) {
-                Ok(pair) => return Ok(pair),
-                Err(unknown) => match self
-                    .database
-                    .session_show_guc(self.session_id, &lower)
-                    // v07.2: a server-level name (`shared_buffers`, ...) the
-                    // embedded path always answered, and the wire gave 42704.
-                    .or_else(|| self.database.server_show_value(&lower))
-                {
-                    Some(value) => value,
-                    None => return Err(unknown),
-                },
-            },
+            _ => {
+                if lower.starts_with("hdb_") {
+                    if let Some(val) = crate::shard::pins::read_only_param_value(&self.database.storage, &lower) {
+                        return Ok((lower, val));
+                    }
+                }
+                match Self::resolve_show_parameter(param) {
+                    Ok(pair) => return Ok(pair),
+                    Err(unknown) => match self
+                        .database
+                        .session_show_guc(self.session_id, &lower)
+                        // v07.2: a server-level name (`shared_buffers`, ...) the
+                        // embedded path always answered, and the wire gave 42704.
+                        .or_else(|| self.database.server_show_value(&lower))
+                    {
+                        Some(value) => value,
+                        None => return Err(unknown),
+                    },
+                }
+            }
         };
         Ok((lower, value))
     }
