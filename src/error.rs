@@ -149,6 +149,10 @@ pub const PRIMARY_FENCED_NOT_READY: &str = "primary is fenced";
 /// object_not_in_prerequisite_state`.
 pub const PG_PROMOTE_SERVER_ONLY: &str = "pg_promote is answered by the server session";
 
+/// Prefix of an online HA / replication refusal (embedded mode or unmet server
+/// precondition), mapped to SQLSTATE `55000 object_not_in_prerequisite_state`.
+pub const HA_SERVER_ONLY: &str = "HA online operation refused";
+
 /// Spec P2.1: the prefix of the error a client receives for a commit its
 /// standbys did not acknowledge within `[replication] sync_timeout_ms` under
 /// `sync_timeout_action = "fail"` (`replication::ha_state::SyncUnconfirmed`).

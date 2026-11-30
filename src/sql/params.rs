@@ -103,7 +103,7 @@ const fn p(
     }
 }
 
-use ParamContext::{Internal, Postmaster, Superuser, User};
+use ParamContext::{Internal, Postmaster, Sighup, Superuser, User};
 
 const NO_EFFECT: &str = " (accepted; nothing in this engine reads it yet)";
 
@@ -387,6 +387,54 @@ pub static PARAMS: &[ParamDef] = &[
         "Client Connection Defaults / Statement Behavior",
         "Sets the maximum allowed duration of any statement (alias of statement_timeout).",
         User,
+        "integer",
+        Some("ms"),
+    ),
+    p(
+        "replication.max_standby_lag",
+        "Replication",
+        "Maximum standby lag before readiness probes report the standby lagging.",
+        Sighup,
+        "string",
+        None,
+    ),
+    p(
+        "replication.min_acks",
+        "Replication",
+        "Minimum number of standbys that must acknowledge a synchronous commit.",
+        Sighup,
+        "integer",
+        None,
+    ),
+    p(
+        "replication.on_unrecoverable",
+        "Replication",
+        "Standby behavior on an unrecoverable replication refusal ('stay-up' or 'exit').",
+        Sighup,
+        "enum",
+        None,
+    ),
+    p(
+        "replication.sync_mode",
+        "Replication",
+        "Synchronous replication mode ('async', 'semi-sync', or 'sync').",
+        Sighup,
+        "enum",
+        None,
+    ),
+    p(
+        "replication.sync_timeout_action",
+        "Replication",
+        "Action when synchronous replication times out ('warn' or 'fail').",
+        Sighup,
+        "enum",
+        None,
+    ),
+    p(
+        "replication.sync_timeout_ms",
+        "Replication",
+        "Maximum wait time for standby acknowledgements on a synchronous commit.",
+        Sighup,
         "integer",
         Some("ms"),
     ),
@@ -686,6 +734,51 @@ pub fn publish_server_settings(instance: u64, settings: &SessionSettings) {
     }
 }
 
+type RuntimeConfigMap = RwLock<HashMap<u64, Weak<crate::runtime_config::RuntimeConfig>>>;
+
+fn runtime_config_map() -> &'static RuntimeConfigMap {
+    static MAP: OnceLock<RuntimeConfigMap> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Publish the handle's [`crate::runtime_config::RuntimeConfig`] weakly by
+/// storage-engine instance so `pg_settings`, `SHOW`, and `current_setting()`
+/// report live reloadable server settings.
+pub fn publish_runtime_config(instance: u64, runtime_config: &std::sync::Arc<crate::runtime_config::RuntimeConfig>) {
+    if let Ok(mut map) = runtime_config_map().write() {
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.insert(instance, std::sync::Arc::downgrade(runtime_config));
+    }
+}
+
+fn thread_runtime_config() -> Option<std::sync::Arc<crate::runtime_config::RuntimeConfig>> {
+    let instance = crate::session_scoped_state_tls().map(|state| state.engine_instance())?;
+    #[cfg(feature = "ha-tier1")]
+    if let Some(host) = crate::replication::online_ops::host_for_instance(instance) {
+        if let Some(rc) = host.runtime_config() {
+            return Some(rc);
+        }
+    }
+    runtime_config_map()
+        .read()
+        .ok()
+        .and_then(|map| map.get(&instance).and_then(Weak::upgrade))
+}
+
+/// Format one of the reloadable `[replication]` parameters from `config`.
+pub fn replication_param_from_config(config: &crate::Config, name: &str) -> Option<String> {
+    let repl = &config.replication;
+    match name {
+        "replication.max_standby_lag" => Some(repl.max_standby_lag.clone()),
+        "replication.min_acks" => Some(repl.min_acks.to_string()),
+        "replication.on_unrecoverable" => Some(repl.on_unrecoverable.clone()),
+        "replication.sync_mode" => Some(repl.sync_mode.clone()),
+        "replication.sync_timeout_action" => Some(repl.sync_timeout_action.clone()),
+        "replication.sync_timeout_ms" => Some(repl.sync_timeout_ms.to_string()),
+        _ => None,
+    }
+}
+
 /// The server-level value of `name` for the engine the calling statement runs
 /// on, else the registry default.
 fn server_value(name: &str) -> Option<super::settings::SettingValue> {
@@ -706,6 +799,12 @@ fn server_value(name: &str) -> Option<super::settings::SettingValue> {
 
 /// Was `name` changed from its default for the calling statement (`pg_settings.source`)?
 fn source_of(name: &str) -> &'static str {
+    if name.starts_with("replication.") {
+        if let Some(rc) = thread_runtime_config() {
+            return rc.source_of(name).as_str();
+        }
+        return "default";
+    }
     if is_user_settable(name) && crate::session_guc_tls(name).is_some() {
         return "session";
     }
@@ -717,6 +816,15 @@ fn source_of(name: &str) -> &'static str {
         }
     }
     "default"
+}
+
+fn pending_restart_of(name: &str) -> bool {
+    if name.starts_with("replication.") {
+        if let Some(rc) = thread_runtime_config() {
+            return rc.pending_restart(name);
+        }
+    }
+    false
 }
 
 /// THE value of `name` for the statement running on this thread, rendered the
@@ -774,6 +882,15 @@ pub fn current_value(name: &str) -> Option<String> {
             });
         }
         _ => {}
+    }
+    if name.starts_with("replication.") {
+        if let Some(rc) = thread_runtime_config() {
+            let live = rc.live();
+            if let Some(val) = replication_param_from_config(&live, name) {
+                return Some(val);
+            }
+        }
+        return replication_param_from_config(&crate::Config::default(), name);
     }
     if is_user_settable(name) {
         return crate::session_guc_tls(name)
@@ -865,6 +982,7 @@ pub fn pg_settings_rows() -> Vec<Vec<crate::Value>> {
             let setting = current_value(def.name).unwrap_or_default();
             let boot = fixed_value(def.name)
                 .or_else(|| default_value(def.name).as_ref().map(render_value))
+                .or_else(|| replication_param_from_config(&crate::Config::default(), def.name))
                 .unwrap_or_else(|| setting.clone());
             vec![
                 text(display_name(def.name)),
@@ -881,7 +999,7 @@ pub fn pg_settings_rows() -> Vec<Vec<crate::Value>> {
                 Value::String(boot.clone()),
                 Value::String(boot),
                 Value::Null,
-                Value::Boolean(false),
+                Value::Boolean(pending_restart_of(def.name)),
             ]
         })
         .collect()

@@ -338,6 +338,7 @@ pub type LiveEpoch = Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>;
 /// A clonable reader of a standby's posture.
 #[derive(Clone)]
 pub struct PostureHandle {
+    tx: watch::Sender<StandbySnapshot>,
     rx: watch::Receiver<StandbySnapshot>,
     live: Arc<RwLock<Option<LiveCursor>>>,
     live_epoch: Arc<RwLock<Option<LiveEpoch>>>,
@@ -513,6 +514,7 @@ impl PostureTracker {
 
     pub fn handle(&self) -> PostureHandle {
         PostureHandle {
+            tx: self.tx.clone(),
             rx: self.tx.subscribe(),
             live: Arc::clone(&self.live),
             live_epoch: Arc::clone(&self.live_epoch),
@@ -914,6 +916,30 @@ pub fn install_standby(handle: PostureHandle) {
 /// fence is process-wide, read when the block is built.
 pub fn install_primary(status: PrimaryStatus) {
     *NODE.write() = Some(NodeStatus::Primary(status));
+}
+
+/// Clear primary/standby node status when transitioning online to `standalone`.
+pub fn clear_node_status() {
+    *NODE.write() = None;
+}
+
+/// Update `sync_mode` and `max_standby_lag` on the live node posture after a reload.
+pub fn update_runtime_settings(sync_mode: &str, max_standby_lag: Duration) {
+    let mut guard = NODE.write();
+    match guard.as_mut() {
+        Some(NodeStatus::Primary(primary)) => {
+            primary.sync_mode = sync_mode.to_string();
+        }
+        Some(NodeStatus::Standby(handle)) => {
+            handle.tx.send_if_modified(|snapshot| {
+                let changed = snapshot.sync_mode != sync_mode || snapshot.max_standby_lag != max_standby_lag;
+                snapshot.sync_mode = sync_mode.to_string();
+                snapshot.max_standby_lag = max_standby_lag;
+                changed
+            });
+        }
+        None => {}
+    }
 }
 
 /// The standby posture of this process, if it is a physical standby.

@@ -15,6 +15,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use tracing::info;
 
+#[cfg(feature = "ha-tier1")]
+mod server_ha_ops;
+
 /// HA Replication Configuration
 #[derive(Debug, Clone)]
 struct HAConfig {
@@ -3399,11 +3402,19 @@ async fn start_server(
         heliosdb_nano::api::metrics::configure(metrics_token, observability_config.metrics_allow_loopback);
     }
     // runtime-config: the file a reload re-reads, and SIGHUP as a reload.
-    if let Err(error) = db.runtime_config().attach_config_file(config_path.clone()) {
+    // On a guarded standby `db` is the in-memory placeholder, so build the
+    // server's persistent RuntimeConfig against `data_dir`.
+    let server_runtime_config = if guarded_standby && !memory_mode {
+        heliosdb_nano::runtime_config::RuntimeConfig::shared_at(&node_config, Some(&data_dir))
+    } else {
+        Arc::clone(db.runtime_config())
+    };
+    if let Err(error) = server_runtime_config.attach_config_file(config_path.clone()) {
         tracing::warn!("configuration reload is unavailable: {error}");
     }
+    server_runtime_config.mark_server_active();
     #[cfg(unix)]
-    heliosdb_nano::runtime_config::spawn_sighup_reload(Arc::clone(db.runtime_config()));
+    heliosdb_nano::runtime_config::spawn_sighup_reload(Arc::clone(&server_runtime_config));
     // Spec P5.1 §11.A: a fenced primary's directory opened fenced (its write
     // gate); every surface of the process says so before any listener
     // accepts a session — read-only, `fenced`, `/ready` 503.
@@ -3679,6 +3690,18 @@ async fn start_server(
             switchover: node_switchover.clone(),
         })?;
     }
+    #[cfg(feature = "ha-tier1")]
+    {
+        let ops_placeholder = node_switchover
+            .as_ref()
+            .map(|n| Arc::clone(&n.placeholder))
+            .or_else(|| standby_runtime.as_ref().map(StandbyRuntime::placeholder));
+        heliosdb_nano::replication::online_ops::install(Arc::new(server_ha_ops::ServerNodeOps {
+            serving_db: serving_db_rx.clone(),
+            placeholder: ops_placeholder,
+            runtime_config: (!memory_mode).then(|| Arc::clone(&server_runtime_config)),
+        }));
+    }
     drop(service_requests_tx);
     drop(serving_db_tx);
 
@@ -3714,6 +3737,9 @@ async fn start_server(
         });
         prepared
     } else {
+        if !guarded_standby {
+            let _ = configure_ha_node(&ha_config, &pg_addr.ip().to_string(), pg_addr.port())?;
+        }
         None
     };
     // Spec R3b: a primary serving its replication port can be switched over.
@@ -4457,6 +4483,8 @@ async fn start_server(
         if let Some(node) = node_switchover.take() {
             node.store.lock().take();
         }
+        #[cfg(feature = "ha-tier1")]
+        heliosdb_nano::replication::online_ops::uninstall();
         let cleanup = services.shutdown().await;
         if let Some(forward) = serving_forward {
             forward.abort();
@@ -5939,6 +5967,8 @@ fn configure_ha_node(ha_config: &HAConfig, listen: &str, port: u16) -> Result<Ha
         sync_timeout: std::time::Duration::from_millis(ha_config.sync_timeout_ms),
         sync_timeout_action: SyncTimeoutAction::from_str(&ha_config.sync_timeout_action),
     });
+    ha_state().set_max_standby_lag(ha_config.max_standby_lag);
+    ha_state().set_exit_on_unrecoverable(ha_config.exit_on_unrecoverable);
     Ok(HaNode {
         node_id,
         auth: replication_auth,
@@ -6906,7 +6936,10 @@ impl StandbyRuntime {
         loop {
             let current = refusal.borrow_and_update().clone();
             if let Some(reason) = current {
-                if self.exit_on_unrecoverable {
+                if heliosdb_nano::replication::ha_state::ha_state().exit_on_unrecoverable()
+                    || (self.exit_on_unrecoverable
+                        && heliosdb_nano::replication::ha_state::ha_state().get_config().is_none())
+                {
                     return unrecoverable_exit(&reason);
                 }
                 return std::future::pending().await;
@@ -8330,7 +8363,7 @@ impl heliosdb_nano::replication::promote::switchover::DemotionHost for NodeSwitc
             history,
             epoch,
             node_id,
-            max_standby_lag: self.ha.max_standby_lag,
+            max_standby_lag: heliosdb_nano::replication::ha_state::ha_state().max_standby_lag(),
         })
     }
 

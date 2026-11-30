@@ -80,6 +80,8 @@ pub mod fence;
 #[cfg(feature = "ha-tier1")]
 pub mod history;
 #[cfg(feature = "ha-tier1")]
+pub mod online_ops;
+#[cfg(feature = "ha-tier1")]
 pub mod physical;
 #[cfg(feature = "ha-tier1")]
 pub mod physical_applier;

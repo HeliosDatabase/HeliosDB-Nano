@@ -454,6 +454,10 @@ pub struct HAStateRegistry {
     /// `warn` mode only: the sequence whose wait timed out, while commits
     /// run asynchronously until enough standbys acknowledge it (0 = none).
     degraded_at: AtomicU64,
+    /// Online-reloadable maximum standby lag in milliseconds (default 30_000).
+    max_standby_lag_ms: AtomicU64,
+    /// Online-reloadable `on_unrecoverable == "exit"` flag on standbys.
+    exit_on_unrecoverable: AtomicBool,
 }
 
 impl HAStateRegistry {
@@ -475,6 +479,8 @@ impl HAStateRegistry {
             history: parking_lot::RwLock::new(None),
             serving: AtomicBool::new(false),
             degraded_at: AtomicU64::new(0),
+            max_standby_lag_ms: AtomicU64::new(30_000),
+            exit_on_unrecoverable: AtomicBool::new(false),
         }
     }
 
@@ -564,6 +570,96 @@ impl HAStateRegistry {
     pub fn set_replication_serving(&self, serving: bool) {
         self.serving.store(serving, Ordering::Release);
         self.registry.notify();
+    }
+
+    pub fn is_replication_serving(&self) -> bool {
+        self.serving.load(Ordering::Acquire)
+    }
+
+    pub fn set_max_standby_lag(&self, lag: Duration) {
+        let ms = u64::try_from(lag.as_millis()).unwrap_or(u64::MAX);
+        self.max_standby_lag_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn max_standby_lag(&self) -> Duration {
+        Duration::from_millis(self.max_standby_lag_ms.load(Ordering::Acquire))
+    }
+
+    pub fn set_exit_on_unrecoverable(&self, exit: bool) {
+        self.exit_on_unrecoverable.store(exit, Ordering::Release);
+    }
+
+    pub fn exit_on_unrecoverable(&self) -> bool {
+        self.exit_on_unrecoverable.load(Ordering::Acquire)
+    }
+
+    /// Update reloadable replication settings on the running node without
+    /// clobbering `is_read_only` or role state. In-flight commits already
+    /// inside [`Self::wait_for_sequence`] keep the cloned config they began with.
+    pub fn update_online_settings(
+        &self,
+        sync_mode: SyncMode,
+        min_acks: usize,
+        sync_timeout: Duration,
+        sync_timeout_action: SyncTimeoutAction,
+        max_standby_lag: Duration,
+        exit_on_unrecoverable: bool,
+    ) {
+        let mut reset_degraded = false;
+        if let Ok(mut cfg) = self.config.write() {
+            if cfg.sync_mode != sync_mode || cfg.min_acks != min_acks || cfg.sync_timeout_action != sync_timeout_action
+            {
+                reset_degraded = true;
+            }
+            cfg.sync_mode = sync_mode;
+            cfg.min_acks = min_acks;
+            cfg.sync_timeout = sync_timeout;
+            cfg.sync_timeout_action = sync_timeout_action;
+        }
+        if reset_degraded {
+            self.degraded_at.store(0, Ordering::Release);
+        }
+        self.set_max_standby_lag(max_standby_lag);
+        self.set_exit_on_unrecoverable(exit_on_unrecoverable);
+        self.registry.notify();
+    }
+
+    /// Update only the role, replication port, and primary_host on a live node.
+    pub fn update_role_metadata(&self, role: HARole, primary_host: Option<String>, replication_port: u16) {
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.role = role;
+            cfg.primary_host = primary_host;
+            cfg.replication_port = replication_port;
+        }
+        self.degraded_at.store(0, Ordering::Release);
+        self.registry.notify();
+    }
+
+    /// Count connected standbys eligible to acknowledge synchronous commits for this dataset.
+    pub fn eligible_sync_standby_count(&self) -> usize {
+        let history = self.history();
+        self.registry
+            .standbys
+            .read()
+            .values()
+            .filter(|entry| {
+                let ours = match history {
+                    Some(h) => entry.history == Some(h),
+                    None => entry.history.is_some(),
+                };
+                entry.counts_for_sync && ours
+            })
+            .count()
+    }
+
+    /// Forget a standby entry immediately (used by `ALTER REPLICATION REMOVE STANDBY`)
+    /// and wake synchronous commit waiters so quorum is re-evaluated.
+    pub fn forget_standby(&self, node_id: Uuid) -> bool {
+        let removed = self.registry.standbys.write().remove(&node_id).is_some();
+        if removed {
+            self.registry.notify();
+        }
+        removed
     }
 
     /// Whether a commit on this node may have to wait for standbys: a

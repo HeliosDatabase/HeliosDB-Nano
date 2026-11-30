@@ -11,6 +11,16 @@ impl EmbeddedDatabase {
         &self.runtime_config
     }
 
+    fn effective_runtime_config(&self) -> Arc<RuntimeConfig> {
+        #[cfg(feature = "ha-tier1")]
+        if let Some(host) = crate::replication::online_ops::host_for_instance(self.storage.instance_id()) {
+            if let Some(rc) = host.runtime_config() {
+                return rc;
+            }
+        }
+        Arc::clone(&self.runtime_config)
+    }
+
     /// Re-read the config file and `heliosdb.auto.conf` and apply the
     /// reloadable settings: what `SELECT pg_reload_conf()`, `RELOAD CONFIG`
     /// and SIGHUP do. Not restricted: the caller decides who may reload.
@@ -19,7 +29,7 @@ impl EmbeddedDatabase {
     ///
     /// A file that does not load or validate; then nothing changed.
     pub fn reload_config(&self) -> Result<ReloadReport> {
-        self.runtime_config.reload()
+        self.effective_runtime_config().reload()
     }
 
     /// Administrators only (`crate::admin`); an embedded handle passes.
@@ -58,14 +68,14 @@ impl EmbeddedDatabase {
                 if self.global_txn_visible() {
                     return Err(Self::alter_system_in_transaction_block());
                 }
-                self.runtime_config.alter_system(&key, value.as_deref())
+                self.effective_runtime_config().alter_system(&key, value.as_deref())
             }
             ConfigStatement::AlterSystemResetAll => {
                 self.require_config_admin("ALTER SYSTEM")?;
                 if self.global_txn_visible() {
                     return Err(Self::alter_system_in_transaction_block());
                 }
-                self.runtime_config.alter_system_reset_all()
+                self.effective_runtime_config().alter_system_reset_all()
             }
             ConfigStatement::Reload => {
                 self.require_config_admin("RELOAD CONFIG")?;

@@ -582,6 +582,8 @@ type StartupResult<T> = std::result::Result<T, StartupError>;
 
 // The admin socket's login and the gate of the server-control statements.
 mod admin_gate;
+#[cfg(feature = "ha-tier1")]
+pub(super) mod ha_online;
 #[cfg(unix)]
 pub use admin_gate::handle_connection_admin;
 
@@ -3165,6 +3167,10 @@ where
         // Spec R3b: so is a switchover (on the primary).
         if let Some(statement) = parse_switchover_statement(query) {
             return self.answer_switchover(statement).await;
+        }
+        #[cfg(feature = "ha-tier1")]
+        if let Some(statement) = crate::replication::online_ops::statement::parse(query) {
+            return self.answer_online_ha(statement, None).await;
         }
         tracing::debug!("Executing query: {}", query);
 
@@ -8267,6 +8273,9 @@ pub fn sqlstate_for_error(error: &Error) -> &'static str {
         Error::Generic(message) if message.starts_with(crate::error::PG_PROMOTE_SERVER_ONLY) => {
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE // 55000
         }
+        Error::Generic(message) if message.starts_with(crate::error::HA_SERVER_ONLY) => {
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE // 55000
+        }
         _ => sqlstate::INTERNAL_ERROR, // XX000
     }
 }
@@ -10732,6 +10741,10 @@ pub(crate) fn guarded_standby_statement_allowed(sql: &str) -> bool {
     if crate::runtime_config::statement::parse(sql).is_some() {
         return true;
     }
+    #[cfg(feature = "ha-tier1")]
+    if crate::replication::online_ops::statement::parse(sql).is_some() {
+        return true;
+    }
 
     struct ReadQuery;
     impl Visitor for ReadQuery {
@@ -10929,6 +10942,13 @@ pub(crate) fn standby_statement_reads_data(sql: &str, is_user_function: impl Fn(
     if starts_with_icase(sql, "RESET ") || is_use_branch_statement(sql) {
         // The admitted RESET forms are session-only (see the admission rule), and so
         // is binding a branch, as `SET heliosdb.branch` is.
+        return false;
+    }
+    if crate::runtime_config::statement::parse(sql).is_some() {
+        return false;
+    }
+    #[cfg(feature = "ha-tier1")]
+    if crate::replication::online_ops::statement::parse(sql).is_some() {
         return false;
     }
     let rewritten = pg_rewrite_empty_projection(sql);

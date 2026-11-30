@@ -23,7 +23,7 @@ use crate::{Error, Result};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod engine;
@@ -40,6 +40,12 @@ const AUTO_CONF_HEADER: &str = "# Written by ALTER SYSTEM. Edit with ALTER SYSTE
 /// needs a restart (`pg_settings.context = 'postmaster'`). Sorted.
 pub const RELOADABLE_KEYS: &[&str] = &[
     "performance.query_timeout_secs",
+    "replication.max_standby_lag",
+    "replication.min_acks",
+    "replication.on_unrecoverable",
+    "replication.sync_mode",
+    "replication.sync_timeout_action",
+    "replication.sync_timeout_ms",
     "storage.query_timeout_ms",
     "storage.slow_query_threshold_ms",
     "storage.statement_timeout_ms",
@@ -332,6 +338,9 @@ pub struct RuntimeConfig {
     statement_timeout_ms: AtomicU64,
     /// `storage.slow_query_threshold_ms` of `live`; [`UNSET`] for none.
     slow_query_threshold_ms: AtomicU64,
+    /// Set by `heliosdb-nano start` so a reload pushes `[replication]` keys
+    /// into the running server's HA registry.
+    server_active: AtomicBool,
 }
 
 /// "No value" in the atomics of [`RuntimeConfig`].
@@ -399,6 +408,7 @@ impl RuntimeConfig {
             write_lock: Mutex::new(()),
             statement_timeout_ms: AtomicU64::new(to_atomic(default_statement_timeout_ms(config))),
             slow_query_threshold_ms: AtomicU64::new(to_atomic(config.storage.slow_query_threshold_ms)),
+            server_active: AtomicBool::new(false),
         });
         // An embedded opener read no file: everything it set is its own
         // layer. A server names its file with `attach_config_file`.
@@ -416,6 +426,12 @@ impl RuntimeConfig {
     /// The slow-query log threshold now in effect (reloadable).
     pub fn slow_query_threshold_ms(&self) -> Option<u64> {
         from_atomic(self.slow_query_threshold_ms.load(Ordering::Relaxed))
+    }
+
+    /// Mark this `RuntimeConfig` as the active server process's so reloads
+    /// push `[replication]` settings into the live HA registry.
+    pub fn mark_server_active(&self) {
+        self.server_active.store(true, Ordering::Release);
     }
 
     /// Name the config file the server started with, and derive the
@@ -675,6 +691,10 @@ impl RuntimeConfig {
             to_atomic(applied_config.storage.slow_query_threshold_ms),
             Ordering::Relaxed,
         );
+        #[cfg(feature = "ha-tier1")]
+        if self.server_active.load(Ordering::Acquire) {
+            crate::replication::online_ops::settings::push_live_replication_config(&applied_config);
+        }
         *self.live.write() = Arc::new(applied_config);
         *self.described.write() = Arc::new(next);
         *self.pending.write() = pending;
@@ -719,6 +739,14 @@ pub fn spawn_sighup_reload(runtime: Arc<RuntimeConfig>) {
 fn apply_reloadable(into: &mut Config, from: &Config, key: &str) {
     match key {
         "performance.query_timeout_secs" => into.performance.query_timeout_secs = from.performance.query_timeout_secs,
+        "replication.max_standby_lag" => into.replication.max_standby_lag = from.replication.max_standby_lag.clone(),
+        "replication.min_acks" => into.replication.min_acks = from.replication.min_acks,
+        "replication.on_unrecoverable" => into.replication.on_unrecoverable = from.replication.on_unrecoverable.clone(),
+        "replication.sync_mode" => into.replication.sync_mode = from.replication.sync_mode.clone(),
+        "replication.sync_timeout_action" => {
+            into.replication.sync_timeout_action = from.replication.sync_timeout_action.clone()
+        }
+        "replication.sync_timeout_ms" => into.replication.sync_timeout_ms = from.replication.sync_timeout_ms,
         "storage.query_timeout_ms" => into.storage.query_timeout_ms = from.storage.query_timeout_ms,
         "storage.slow_query_threshold_ms" => {
             into.storage.slow_query_threshold_ms = from.storage.slow_query_threshold_ms

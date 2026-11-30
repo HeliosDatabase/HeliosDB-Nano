@@ -4053,6 +4053,17 @@ impl EmbeddedDatabase {
     /// `time_travel_enabled`, ...), which used to be 42704 there although the
     /// embedded path answered it. `None` for a name that is not server-level.
     pub(crate) fn server_show_value(&self, name: &str) -> Option<String> {
+        if name.starts_with("replication.") {
+            #[cfg(feature = "ha-tier1")]
+            if let Some(host) = crate::replication::online_ops::host_for_instance(self.storage.instance_id()) {
+                if let Some(rc) = host.runtime_config() {
+                    let live = rc.live();
+                    return sql::params::replication_param_from_config(&live, name);
+                }
+            }
+            let live = self.runtime_config.live();
+            return sql::params::replication_param_from_config(&live, name);
+        }
         if !sql::is_server_level(name) {
             return None;
         }
@@ -5836,6 +5847,9 @@ impl EmbeddedDatabase {
         b"PG_CONTROL_CHECKPOINT".as_slice(),
         b"HELIOSDB_REQUIRE_READY".as_slice(),
         b"HELIOSDB_STANDBY_STATUS".as_slice(),
+        b"PG_REPLICATION".as_slice(),
+        b"PG_SETTINGS".as_slice(),
+        b"PG_RELOAD_CONF".as_slice(),
         // Spec P5.2 §2: a promotion is an action, never a cached row (a
         // cached `t` would answer a second call without promoting).
         b"PG_PROMOTE".as_slice(),
@@ -6441,6 +6455,10 @@ impl EmbeddedDatabase {
         if let Some(count) = self.try_handle_config_statement(sql)? {
             return Ok(Some(count));
         }
+        #[cfg(feature = "ha-tier1")]
+        if let Some(count) = self.try_handle_online_ha_statement(sql)? {
+            return Ok(Some(count));
+        }
         if let Some(count) = self.try_handle_trace_execute(sql)? {
             return Ok(Some(count));
         }
@@ -6516,6 +6534,10 @@ impl EmbeddedDatabase {
     /// not around it).
     fn try_handle_utility_query(&self, sql: &str) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
         if let Some(answer) = self.try_handle_config_query(sql)? {
+            return Ok(Some(answer));
+        }
+        #[cfg(feature = "ha-tier1")]
+        if let Some(answer) = self.try_handle_online_ha_query(sql)? {
             return Ok(Some(answer));
         }
         // R4.3: VACUUM VERSIONS over the result-set surface (REPL/wire
@@ -13582,6 +13604,7 @@ impl EmbeddedDatabase {
         let session_settings = Self::new_server_settings(&config, &storage);
         // `config` is the default one: the data directory is `path`.
         let runtime_config = runtime_config::RuntimeConfig::shared_at(&config, Some(path.as_ref()));
+        sql::params::publish_runtime_config(storage.instance_id(), &runtime_config);
         Self {
             storage,
             config,
@@ -13752,6 +13775,7 @@ impl EmbeddedDatabase {
         // handle (it captures a `clone_for_trigger()` of it).
         let session_settings = Self::new_server_settings(&config, &storage);
         let runtime_config = runtime_config::RuntimeConfig::shared(&config);
+        sql::params::publish_runtime_config(storage.instance_id(), &runtime_config);
         Self {
             storage,
             config,
@@ -14088,6 +14112,7 @@ impl EmbeddedDatabase {
         // handle (it captures a `clone_for_trigger()` of it).
         let session_settings = Self::new_server_settings(&config, &storage);
         let runtime_config = runtime_config::RuntimeConfig::shared(&config);
+        sql::params::publish_runtime_config(storage.instance_id(), &runtime_config);
         Self {
             storage,
             config,
@@ -25624,6 +25649,10 @@ impl EmbeddedDatabase {
         }
 
         if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
+            return Ok(rows);
+        }
+        #[cfg(feature = "ha-tier1")]
+        if let Some((rows, _schema)) = self.try_handle_online_ha_query(sql)? {
             return Ok(rows);
         }
 

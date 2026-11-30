@@ -75,6 +75,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             return Ok(());
         }
 
+        #[cfg(feature = "ha-tier1")]
+        if let Some(parsed) = crate::replication::online_ops::statement::parse(&query) {
+            let stmt = parsed.map_err(crate::Error::sql_parse)?;
+            let schema = super::handler::ha_online::statement_result_schema(&stmt);
+            self.prepared_statements.store_statement(PreparedStatement {
+                name: statement_name,
+                query,
+                param_types: Vec::new(),
+                result_schema: Some(schema.clone()),
+                cached_plan: None,
+                cached_plan_epoch: 0,
+                cached_plan_layout: crate::storage::LayoutStamp::empty(),
+                is_catalog: Some(false),
+                result_shape: super::prepared::ResultShapeState {
+                    described: Some(schema),
+                    stamp: self.result_schema_stamp(),
+                    scope: self.session_scope(),
+                    synthesised: false,
+                },
+            })?;
+            self.send_message(BackendMessage::ParseComplete).await?;
+            return Ok(());
+        }
+
         // MERGE INTO: its own parameter and result description.
         if let Some(prepared) = self.sql_std_prepared_statement(&statement_name, &query, &param_types)? {
             self.prepared_statements.store_statement(prepared)?;
@@ -463,6 +487,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 .update_portal_state(&portal_name, PortalState::Complete)?;
             let formats = portal.result_formats.clone();
             return self.answer_pg_promote(call, Some(&formats)).await;
+        }
+        #[cfg(feature = "ha-tier1")]
+        if let Some(parsed) = crate::replication::online_ops::statement::parse(&statement.query) {
+            self.prepared_statements
+                .update_portal_state(&portal_name, PortalState::Complete)?;
+            let formats = portal.result_formats.clone();
+            return self.answer_online_ha(parsed, Some(&formats)).await;
         }
 
         // Transaction-control statements need the connection-level state
