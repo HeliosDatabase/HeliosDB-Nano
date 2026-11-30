@@ -108,6 +108,9 @@ impl EmbeddedDatabase {
     /// once here and that plan is checked. Free for an unrestricted caller and
     /// for a superuser.
     pub(crate) fn privilege_precheck(&self, sql: &str) -> Result<()> {
+        if let Some(scoped) = crate::session_scoped_state_tls() {
+            crate::shard::pins::check(&scoped, &self.storage, sql)?;
+        }
         if access::nothing_to_check() {
             return Ok(());
         }
@@ -169,6 +172,9 @@ impl EmbeddedDatabase {
         session_id: crate::session::SessionId,
         sql: &str,
     ) -> Result<()> {
+        if let Some(scoped) = crate::session_scoped_state_tls() {
+            crate::shard::pins::check(&scoped, &self.storage, sql)?;
+        }
         if access::nothing_to_check() {
             return Ok(());
         }

@@ -634,6 +634,9 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     /// GH#40: this connection's LISTEN mailbox (`crate::notify`), drained
     /// before each ReadyForQuery outside a transaction block and while idle.
     notify_mailbox: Option<Arc<crate::notify::Mailbox>>,
+    /// Last reported `(role_code, authority_epoch, writable, shard_map_version)` for async
+    /// `ParameterStatus` updates before `ReadyForQuery` (`None` until startup completes).
+    last_reported_shard_status: Option<(u8, u64, bool, u64)>,
     /// Per-connection database session (R0.1). Transactions opened by this
     /// connection live in the session, not in the process-global slot, so
     /// concurrent connections get isolated transactions.
@@ -855,6 +858,7 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
             implicit_transaction: false,
             awaiting_sync_after_error: false,
             notify_mailbox: None,
+            last_reported_shard_status: None,
             session_id,
             policy,
             idle_guc_overridden: false,
@@ -897,6 +901,7 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
             implicit_transaction: false,
             awaiting_sync_after_error: false,
             notify_mailbox: None,
+            last_reported_shard_status: None,
             session_id,
             policy,
             idle_guc_overridden: false,
@@ -1002,6 +1007,7 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
             implicit_transaction: false,
             awaiting_sync_after_error: false,
             notify_mailbox: None,
+            last_reported_shard_status: None,
             session_id,
             policy,
             idle_guc_overridden: false,
@@ -1054,6 +1060,7 @@ where
             implicit_transaction: false,
             awaiting_sync_after_error: false,
             notify_mailbox: None,
+            last_reported_shard_status: None,
         };
         handler.attach_notify_mailbox();
         handler
@@ -2141,6 +2148,32 @@ where
             self.send_parameter_status("helios.binary_results", "on").await?;
             self.send_parameter_status("helios.reset_session", "on").await?;
             self.send_parameter_status("helios.fast_autocommit", "off").await?;
+
+            // Shard-node contract §11.1: eight identity & capability ParameterStatus frames
+            // in fixed order on every node (sharded and unsharded alike).
+            {
+                let snap = crate::shard::identity::snapshot_identity(&self.database.storage);
+                let role_code = self
+                    .database
+                    .storage
+                    .shard_state()
+                    .role_code
+                    .load(std::sync::atomic::Ordering::Acquire);
+                self.send_parameter_status("hdb_cluster_id", &snap.cluster_id).await?;
+                self.send_parameter_status("hdb_shard_id", &snap.shard_id).await?;
+                self.send_parameter_status("hdb_node_id", &snap.node_id).await?;
+                self.send_parameter_status("hdb_role", snap.role).await?;
+                self.send_parameter_status("hdb_authority_epoch", &snap.authority_epoch.to_string())
+                    .await?;
+                self.send_parameter_status("hdb_writable", if snap.writable { "on" } else { "off" })
+                    .await?;
+                self.send_parameter_status("hdb_shard_map_version", &snap.shard_map_version.to_string())
+                    .await?;
+                self.send_parameter_status("hdb_capabilities", &snap.capabilities.join(","))
+                    .await?;
+                self.last_reported_shard_status =
+                    Some((role_code, snap.authority_epoch, snap.writable, snap.shard_map_version));
+            }
 
             // Send backend key data
             // sprinter f4f5d450e816: BackendKeyData carries the backend's pid,
@@ -3496,6 +3529,21 @@ where
             // `authentication_timeout` is postmaster-scoped and is REFUSED
             // (55P02) — never the generic ack below, which would be the same
             // "silently acked a security-relevant SET" defect as HC4 SET ROLE.
+            if let Some(crate::DbSettingStatement::Set { name, .. }) =
+                EmbeddedDatabase::parse_db_setting_statement(trimmed)
+            {
+                if crate::shard::pins::read_only_param_default(&name).is_some() {
+                    self.send_error(
+                        "ERROR",
+                        "55P02",
+                        &format!("parameter \"{name}\" cannot be changed now"),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
             if let Some(handled) = self.handle_timeout_guc_statement(trimmed, "SET").await? {
                 return Ok(handled);
             }
@@ -5532,6 +5580,9 @@ where
         if self.suppress_ready_for_query {
             return Ok(());
         }
+        // Shard-node contract §11.2: emit changed ParameterStatus frames immediately before
+        // ReadyForQuery in any transaction state.
+        self.write_changed_shard_parameter_status().await?;
         // GH#40: PostgreSQL sends pending NotificationResponses just before
         // ReadyForQuery, and never inside a transaction block.
         self.write_pending_notifications().await?;
@@ -5540,6 +5591,49 @@ where
         })
         .await?;
         self.flush().await
+    }
+
+    async fn write_changed_shard_parameter_status(&mut self) -> Result<()> {
+        let Some((prev_role, prev_epoch, prev_writable, prev_map_ver)) = self.last_reported_shard_status else {
+            return Ok(());
+        };
+        let st = self.database.storage.shard_state();
+        st.refresh_if_stale(&self.database.storage);
+        let cur_role = st.role_code.load(std::sync::atomic::Ordering::Acquire);
+        let cur_epoch = st.authority_epoch.load(std::sync::atomic::Ordering::Acquire);
+        let cur_writable = st.writable.load(std::sync::atomic::Ordering::Acquire);
+        let cur_map_ver = st.shard_map_version.load(std::sync::atomic::Ordering::Acquire);
+
+        if (cur_role, cur_epoch, cur_writable, cur_map_ver) == (prev_role, prev_epoch, prev_writable, prev_map_ver) {
+            return Ok(());
+        }
+
+        if cur_role != prev_role {
+            let role_str = crate::shard::identity::RoleCode::from_u8(cur_role).as_str();
+            self.send_parameter_status("hdb_role", role_str).await?;
+        }
+        if cur_epoch != prev_epoch {
+            self.send_parameter_status("hdb_authority_epoch", &cur_epoch.to_string())
+                .await?;
+        }
+        if cur_writable != prev_writable {
+            self.send_parameter_status("hdb_writable", if cur_writable { "on" } else { "off" })
+                .await?;
+        }
+        if cur_map_ver != prev_map_ver {
+            self.send_parameter_status("hdb_shard_map_version", &cur_map_ver.to_string())
+                .await?;
+        }
+        if cur_role != prev_role || cur_writable != prev_writable {
+            let hot_standby = crate::standby_posture::in_recovery(Some(self.database.storage.as_ref()));
+            self.send_parameter_status("in_hot_standby", if hot_standby { "on" } else { "off" })
+                .await?;
+            let read_only = self.session_is_read_only();
+            self.send_parameter_status("default_transaction_read_only", if read_only { "on" } else { "off" })
+                .await?;
+        }
+        self.last_reported_shard_status = Some((cur_role, cur_epoch, cur_writable, cur_map_ver));
+        Ok(())
     }
 
     /// GH#40: look up this connection's LISTEN mailbox (once per session).
@@ -5862,6 +5956,11 @@ where
                 path.join(", ")
             };
             return Ok(("search_path".to_string(), val));
+        }
+        if param_lower.starts_with("hdb_") {
+            if let Some(val) = crate::shard::pins::read_only_param_value(&self.database.storage, &param_lower) {
+                return Ok((param_lower, val));
+            }
         }
         let wf = self.session_wire_format();
         if let Some(ans) = super::wire_format::show_wire_format_guc(&param_lower, &wf) {
@@ -9125,6 +9224,14 @@ fn extract_structured_error_fields(
         fields.position = compute_syntax_error_position(message, stmt_sql);
         return fields;
     }
+    if code == crate::shard::errors::SQLSTATE_WRONG_SHARD {
+        fields.table_name = extract_quoted_after_ci(message, "of table");
+        return fields;
+    }
+    if code == crate::shard::errors::SQLSTATE_REFERENCE_WRITE {
+        fields.table_name = extract_quoted_after_ci(message, "reference table");
+        return fields;
+    }
     if !matches!(code, "23502" | "23503" | "23505" | "23514") {
         return fields;
     }
@@ -9417,6 +9524,7 @@ mod failed_transaction_state_tests {
                 implicit_transaction: false,
                 awaiting_sync_after_error: false,
                 notify_mailbox: None,
+                last_reported_shard_status: None,
             },
             client,
         )
@@ -9569,6 +9677,7 @@ mod show_branches_wire_tests {
                 implicit_transaction: false,
                 awaiting_sync_after_error: false,
                 notify_mailbox: None,
+                last_reported_shard_status: None,
             },
             client,
         )
@@ -10234,6 +10343,7 @@ mod md5_auth_wire_tests {
                 implicit_transaction: false,
                 awaiting_sync_after_error: false,
                 notify_mailbox: None,
+                last_reported_shard_status: None,
             },
             client,
         )

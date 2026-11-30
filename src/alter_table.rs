@@ -1644,7 +1644,11 @@ impl EmbeddedDatabase {
 
         let final_constraints_for_shard = match &constraints {
             Some(c) => c.clone(),
-            None => self.storage.catalog().load_table_constraints(&change.table).unwrap_or_default(),
+            None => self
+                .storage
+                .catalog()
+                .load_table_constraints(&change.table)
+                .unwrap_or_default(),
         };
         crate::shard::ddl::validate_and_stage_alter(
             &self.storage,

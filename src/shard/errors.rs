@@ -84,12 +84,14 @@ pub fn shard_slot_refused(
             reason.token()
         ),
     };
-    Error::Raised {
+    let err = Error::Raised {
         sqlstate: SQLSTATE_WRONG_SHARD.to_string(),
         message,
         detail: Some(detail),
         hint: Some(hint),
-    }
+    };
+    stash_for_mysql_wire(&err);
+    err
 }
 
 /// Build an `HD002` session-pin / epoch mismatch error.
@@ -110,19 +112,21 @@ pub fn shard_pin_mismatch(
     let detail = format!("shard_map_version={actual_map_version} authority_epoch={actual_epoch}");
     let hint =
         "Update hdb.expected_shard_map_version / hdb.expected_authority_epoch or reconnect through router.".to_string();
-    Error::Raised {
+    let err = Error::Raised {
         sqlstate: SQLSTATE_PIN_MISMATCH.to_string(),
         message,
         detail: Some(detail),
         hint: Some(hint),
-    }
+    };
+    stash_for_mysql_wire(&err);
+    err
 }
 
 /// Build an `HD003` reference-table direct-write refusal error.
 ///
 /// `DETAIL` strictly follows `reference_version=<n>`.
 pub fn reference_write_refused(table: &str, reference_version: u64) -> Error {
-    Error::Raised {
+    let err = Error::Raised {
         sqlstate: SQLSTATE_REFERENCE_WRITE.to_string(),
         message: format!(
             "write to reference table \"{table}\" is refused on a sharded node unless \
@@ -130,18 +134,44 @@ pub fn reference_write_refused(table: &str, reference_version: u64) -> Error {
         ),
         detail: Some(format!("reference_version={reference_version}")),
         hint: Some("Issue SET LOCAL hdb.reference_broadcast = on from a superuser broadcast session.".to_string()),
-    }
+    };
+    stash_for_mysql_wire(&err);
+    err
 }
 
 /// Build an `HD003` reference-table version expectation mismatch error (`hdb_reference_expect`).
 pub fn reference_version_mismatch(table: &str, expected: u64, actual: u64) -> Error {
-    Error::Raised {
+    let err = Error::Raised {
         sqlstate: SQLSTATE_REFERENCE_WRITE.to_string(),
-        message: format!(
-            "reference table \"{table}\" content version mismatch (expected {expected}, actual {actual})"
-        ),
+        message: format!("reference table \"{table}\" content version mismatch (expected {expected}, actual {actual})"),
         detail: Some(format!("reference_version={actual}")),
         hint: Some("Resynchronize reference table data across shards before broadcasting.".to_string()),
+    };
+    stash_for_mysql_wire(&err);
+    err
+}
+
+/// Build an `HD003` reference-table digest expectation mismatch error (`hdb_reference_expect`).
+pub fn reference_digest_mismatch(table: &str, expected: &str, actual: &str, reference_version: u64) -> Error {
+    let err = Error::Raised {
+        sqlstate: SQLSTATE_REFERENCE_WRITE.to_string(),
+        message: format!("reference table \"{table}\" digest mismatch (expected {expected}, actual {actual})"),
+        detail: Some(format!("reference_version={reference_version}")),
+        hint: Some("Resynchronize reference table data across shards before broadcasting.".to_string()),
+    };
+    stash_for_mysql_wire(&err);
+    err
+}
+
+/// Record `err` on the active MySQL session if running on a MySQL wire connection,
+/// preserving `sqlstate` and `detail` across `Error::to_string()`.
+pub(crate) fn stash_for_mysql_wire(err: &Error) {
+    if let Some(scoped) = crate::session_scoped_state_tls() {
+        if scoped.is_mysql_wire() {
+            if let Some(mapped) = mysql_shard_error(err) {
+                scoped.record_mysql_shard_error(mapped);
+            }
+        }
     }
 }
 

@@ -78,3 +78,28 @@ Every administrative operation is one SQL statement with three spellings: the st
 | CLI | Shell | SQL | What it does |
 |---|---|---|---|
 | `heliosdb-nano database list` | `\admin database list` | `SELECT datname FROM pg_database` | List the databases |
+
+## shard
+
+| CLI | Shell | SQL | What it does |
+|---|---|---|---|
+| `heliosdb-nano shard identity` | `\admin shard identity` | `SELECT * FROM hdb_shard_identity` | Show cluster, shard, and node identity and capabilities |
+| `heliosdb-nano shard map` | `\admin shard map` | `SELECT * FROM hdb_shards` | Show the 16,384-slot shard ownership map on this node |
+| `heliosdb-nano shard keys` | `\admin shard keys` | `SELECT * FROM hdb_shard_keys` | List declared shard-key columns across user tables |
+| `heliosdb-nano shard tables` | `\admin shard tables` | `SELECT * FROM hdb_shard_tables` | List user tables with sharding class and reference version |
+| `heliosdb-nano shard moves` | `\admin shard moves` | `SELECT * FROM hdb_shard_moves` | List active and historical shard slot-range moves |
+| `heliosdb-nano shard rebalancer` | `\admin shard rebalancer` | `SELECT * FROM hdb_shard_rebalancer` | Show automatic shard rebalancer status |
+| `heliosdb-nano shard slot <table> <key>` | `\admin shard slot <table> <key>` | `SELECT hdb_shard_slot('{table}', '{key}') AS slot` | Compute the canonical 14-bit shard slot for a single-column key |
+| `heliosdb-nano shard set-id <shard>` | `\admin shard set-id <shard>` | `ALTER SYSTEM SET SHARD ID = '{shard}'` | Assign the shard identifier of this node |
+| `heliosdb-nano shard reset-id` | `\admin shard reset-id` | `ALTER SYSTEM RESET SHARD ID` | Clear the shard identifier when no slots are owned *confirm* |
+| `heliosdb-nano shard set-map <version> <ranges>` | `\admin shard set-map <version> <ranges>` | `ALTER SHARD MAP SET VERSION {version} OWNED ({ranges})` | Install a new shard map version with owned slot ranges *confirm* |
+| `heliosdb-nano shard confirm-map` | `\admin shard confirm-map` | `ALTER SHARD MAP CONFIRM` | Confirm a restored shard ownership map |
+| `heliosdb-nano shard import <first> <last> <from>` | `\admin shard import <first> <last> <from>` | `IMPORT SHARD RANGE ({first}, {last}) FROM '{from}'` | Start or resume importing a slot range from source move endpoint(s) |
+| `heliosdb-nano shard finalize <first> <last>` | `\admin shard finalize <first> <last>` | `EXPORT SHARD RANGE ({first}, {last}) FINALIZE` | Freeze, drain, and hand over an exporting slot range |
+| `heliosdb-nano shard abort <first> <last>` | `\admin shard abort <first> <last>` | `ALTER SHARD MOVE ({first}, {last}) ABORT` | Abort an in-flight range move prior to the commit point *confirm* |
+| `heliosdb-nano shard drop-range <first> <last>` | `\admin shard drop-range <first> <last>` | `DROP SHARD RANGE ({first}, {last})` | Purge retained rows of a moved slot range after retention *confirm* |
+| `heliosdb-nano shard drop-range-force <first> <last>` | `\admin shard drop-range-force <first> <last>` | `DROP SHARD RANGE ({first}, {last}) FORCE` | Immediately purge retained rows of a moved slot range *confirm* |
+| `heliosdb-nano shard rebalance-enable` | `\admin shard rebalance-enable` | `ALTER SHARD REBALANCER ENABLE` | Enable automatic shard rebalancing on this node |
+| `heliosdb-nano shard rebalance-disable` | `\admin shard rebalance-disable` | `ALTER SHARD REBALANCER DISABLE` | Disable automatic shard rebalancing on this node |
+| `heliosdb-nano shard rebalance-check` | `\admin shard rebalance-check` | `ALTER SHARD REBALANCER CHECK` | Dry-run the shard rebalancer skew planner |
+| `heliosdb-nano shard rebalance-step` | `\admin shard rebalance-step` | `ALTER SHARD REBALANCER STEP` | Execute at most one planned shard rebalance move |

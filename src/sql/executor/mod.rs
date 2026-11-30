@@ -890,6 +890,8 @@ impl<'a> Executor<'a> {
         // Partitions the predicates on the partition key exclude are not scanned.
         let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
         let plan = pruned.as_deref().unwrap_or(plan);
+        let guarded = crate::shard::plan::guard_plan(plan, self.storage, &self.parameters)?;
+        let plan = guarded.as_deref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let build_elapsed = build_start.elapsed();
@@ -943,6 +945,8 @@ impl<'a> Executor<'a> {
         let _seq_ns = self.storage.map(crate::sql::sequences::EngineScope::enter);
         let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
         let plan = pruned.as_deref().unwrap_or(plan);
+        let guarded = crate::shard::plan::guard_plan(plan, self.storage, &self.parameters)?;
+        let plan = guarded.as_deref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let schema = operator.schema();

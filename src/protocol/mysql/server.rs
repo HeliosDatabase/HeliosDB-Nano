@@ -133,6 +133,12 @@ impl MysqlServer {
 
         let connection_limiter = Arc::new(Semaphore::new(config.max_connections));
 
+        database
+            .storage
+            .shard_state()
+            .mysql_listener_active
+            .store(true, std::sync::atomic::Ordering::Release);
+
         Ok(Self {
             config,
             database,

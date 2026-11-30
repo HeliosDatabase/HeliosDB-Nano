@@ -195,6 +195,42 @@ One row per run-time parameter
 
 Columns: `name`, `value`, `unit`, `category`, `description`, `context`, `value_type`, `source`, `min_value`, `max_value`, `allowed_values`, `default_value`, `reset_value`, `source_file`, `is_pending_restart`
 
+## `hdb_shard_identity`
+
+Cluster, shard, and node identity, authority epoch, writability, and capabilities
+
+Columns: `cluster_id`, `shard_id`, `node_id`, `role`, `authority_epoch`, `writable`, `commit_position`, `shard_map_version`, `map_confirmed`, `capabilities`, `sync_state`, `min_acks`
+
+## `hdb_shard_keys`
+
+One row per declared shard-key column of a sharded user table
+
+Columns: `table_schema`, `table_name`, `ordinal`, `column_name`, `data_type`, `key_family`, `hash`
+
+## `hdb_shard_moves`
+
+Active and historical online slot-range move and drop jobs on this node
+
+Columns: `move_id`, `side`, `first_slot`, `last_slot`, `state`, `peer_shard_id`, `peer_node_id`, `peer_address`, `peer_epoch`, `started_at`, `updated_at`, `rows_copied`, `bytes_copied`, `pending_changes`, `source_position`, `handover_position`, `shard_map_version_after`, `standby_acknowledged`, `target_done`, `last_error`, `freeze_ms`, `no_server_ms`, `copy_ms`, `catchup_ms`, `handover_ms`, `abortable`, `abort_reason`
+
+## `hdb_shard_rebalancer`
+
+Automatic shard rebalancer leadership, skew evaluation, and last move status
+
+Columns: `enabled`, `is_leader`, `last_check_at`, `last_move_id`, `planned_source`, `planned_target`, `planned_range`, `status`, `last_error`
+
+## `hdb_shard_tables`
+
+One row per user table with its sharding class and reference content version
+
+Columns: `table_schema`, `table_name`, `class`, `shard_key`, `content_version`, `last_write_position`
+
+## `hdb_shards`
+
+One row per hash-slot range covering all 16,384 slots on this node
+
+Columns: `shard_id`, `first_slot`, `last_slot`, `slot_count`, `state`, `shard_map_version`, `since_position`, `since_time`, `move_id`, `rows`, `bytes`
+
 ## `hdb_storage_stats`
 
 Engine-level counters: one row per component and metric

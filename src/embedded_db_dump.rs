@@ -249,29 +249,56 @@ impl DatabaseInterface for EmbeddedDatabase {
     }
 
     fn scan_table_at_dump_snapshot(&self, table: &str, snapshot: Option<&DumpSnapshot>) -> Result<Vec<Tuple>> {
-        let Some(snapshot) = snapshot else {
-            return self.storage.scan_table(table);
+        let rows = match snapshot {
+            None => self.storage.scan_table(table)?,
+            Some(snapshot) => {
+                // A table no commit touched after the snapshot reads its current rows
+                // (the same gate in-transaction readers use); re-checked after the scan.
+                let unchanged = || {
+                    self.storage
+                        .write_watermarks_arc()
+                        .get(table)
+                        .is_some_and(|wm| *wm <= snapshot.timestamp)
+                };
+                if unchanged() {
+                    let cur = self.storage.scan_table(table)?;
+                    if unchanged() {
+                        cur
+                    } else {
+                        let mut snap_rows = self
+                            .storage
+                            .scan_table_at_transaction_snapshot(table, snapshot.timestamp)?;
+                        snap_rows.sort_by_key(|t| t.row_id);
+                        snap_rows
+                    }
+                } else {
+                    let mut snap_rows = self
+                        .storage
+                        .scan_table_at_transaction_snapshot(table, snapshot.timestamp)?;
+                    snap_rows.sort_by_key(|t| t.row_id);
+                    snap_rows
+                }
+            }
         };
-        // A table no commit touched after the snapshot reads its current rows
-        // (the same gate in-transaction readers use); re-checked after the scan.
-        let unchanged = || {
-            self.storage
-                .write_watermarks_arc()
-                .get(table)
-                .is_some_and(|wm| *wm <= snapshot.timestamp)
+        if !self.storage.shard_state().is_sharded_node() || crate::shard::pins::allow_foreign_slots_enabled() {
+            return Ok(rows);
+        }
+        let crate::storage::shard_catalog::TableShardClass::Sharded(info) =
+            crate::storage::shard_catalog::table_shard_class(&self.storage, table)?
+        else {
+            return Ok(rows);
         };
-        if unchanged() {
-            let rows = self.storage.scan_table(table)?;
-            if unchanged() {
-                return Ok(rows);
+        let view = self.storage.shard_state().map.load();
+        let mut visible = Vec::with_capacity(rows.len());
+        for row in rows {
+            if view.version > 0 && view.confirmed {
+                let slot = crate::shard::guard::slot_for_tuple(&info, &row)?;
+                if view.slot_state(slot).is_served() {
+                    visible.push(row);
+                }
             }
         }
-        let mut rows = self
-            .storage
-            .scan_table_at_transaction_snapshot(table, snapshot.timestamp)?;
-        // The snapshot path visits rows in hash order; keep the dump in row order.
-        rows.sort_by_key(|t| t.row_id);
-        Ok(rows)
+        Ok(visible)
     }
 
     fn get_table_schema(&self, table: &str) -> Result<Schema> {
@@ -280,7 +307,7 @@ impl DatabaseInterface for EmbeddedDatabase {
     }
 
     fn scan_table(&self, table: &str) -> Result<Vec<Tuple>> {
-        self.storage.scan_table(table)
+        self.scan_table_at_dump_snapshot(table, None)
     }
 
     fn get_table_indexes(&self, table: &str) -> Result<Vec<IndexMetadata>> {
@@ -776,6 +803,13 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
     }
 
     fn insert_row(&mut self, table: &str, row: Tuple) -> Result<()> {
+        if let Some(guard) = crate::shard::guard::ShardGuard::for_write(&self.storage, table)? {
+            let _map_lock = self.storage.shard_state().map.map_lock.read();
+            guard.check_insert(&row, None)?;
+            self.storage.insert_tuple(table, row)?;
+            guard.finish_direct_write(&self.storage)?;
+            return Ok(());
+        }
         self.storage.insert_tuple(table, row)?;
         Ok(())
     }

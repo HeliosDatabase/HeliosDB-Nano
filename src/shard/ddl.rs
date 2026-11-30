@@ -6,9 +6,7 @@ use crate::shard::hash::{datum_for_column, shard_key_family, slot_of};
 use crate::sql::logical_plan::{IndexOption, TableConstraint};
 use crate::sql::{ForeignKeyConstraint, TableConstraints, UniqueConstraint};
 use crate::storage::internal_relations::is_internal_relation;
-use crate::storage::shard_catalog::{
-    self, ShardKeyRecord, StoredShardClass, TableShardClass,
-};
+use crate::storage::shard_catalog::{self, ShardKeyRecord, StoredShardClass, TableShardClass};
 use crate::storage::{partition_catalog, DdlBatch, StorageEngine};
 use crate::{EmbeddedDatabase, Error, Result, Schema};
 
@@ -54,10 +52,7 @@ pub fn extract_create_shard_clause(sql: &str) -> (String, Option<Result<CreateSh
     }
 
     // Find top-level `SHARD` keyword.
-    let Some(shard_idx) = tokens
-        .iter()
-        .position(|(_, w)| w.eq_ignore_ascii_case("SHARD"))
-    else {
+    let Some(shard_idx) = tokens.iter().position(|(_, w)| w.eq_ignore_ascii_case("SHARD")) else {
         return (sql.to_string(), None);
     };
     let Some(&(shard_byte_start, _)) = tokens.get(shard_idx) else {
@@ -90,9 +85,7 @@ pub fn extract_create_shard_clause(sql: &str) -> (String, Option<Result<CreateSh
         if !sql.get(open_pos..).unwrap_or("").starts_with('(') {
             return (
                 sql.to_string(),
-                Some(Err(Error::sql_parse(
-                    "expected '(' and column list after SHARD KEY",
-                ))),
+                Some(Err(Error::sql_parse("expected '(' and column list after SHARD KEY"))),
             );
         }
         let Some((inner, close_end)) = balanced_parens(sql, open_pos) else {
@@ -118,7 +111,10 @@ pub fn extract_create_shard_clause(sql: &str) -> (String, Option<Result<CreateSh
 /// Parse `ALTER TABLE [ONLY] <name> SET SHARD KEY (...) | DROP SHARD KEY | SET SHARD LOCAL | SET SHARD REFERENCE`.
 /// Returns `None` when `sql` is not one of those statements.
 pub fn parse_alter_shard_statement(sql: &str) -> Option<Result<AlterShardStatement>> {
-    let trimmed = skip_leading_ws_and_comments(sql).trim_end().trim_end_matches(';').trim_end();
+    let trimmed = skip_leading_ws_and_comments(sql)
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end();
     let words = top_level_words(trimmed);
     if words.len() < 4 {
         return None;
@@ -211,7 +207,9 @@ pub fn parse_alter_shard_statement(sql: &str) -> Option<Result<AlterShardStateme
             return Some(Err(Error::sql_parse("unclosed '(' in SET SHARD KEY")));
         };
         if !trimmed.get(close_end..)?.trim().is_empty() {
-            return Some(Err(Error::sql_parse("unexpected trailing tokens after SET SHARD KEY (...)")));
+            return Some(Err(Error::sql_parse(
+                "unexpected trailing tokens after SET SHARD KEY (...)",
+            )));
         }
         return Some(parse_column_list(inner).map(|cols| AlterShardStatement {
             table,
@@ -235,7 +233,10 @@ fn parse_column_list(inner: &str) -> Result<Vec<String>> {
         if item.is_empty() {
             return Err(Error::sql_parse("empty column name in SHARD KEY"));
         }
-        if item.contains('(') || item.contains(')') || item.contains('+') || item.contains(' ') && !item.starts_with('"')
+        if item.contains('(')
+            || item.contains(')')
+            || item.contains('+')
+            || item.contains(' ') && !item.starts_with('"')
         {
             return Err(Error::sql_state(
                 "0A000",
@@ -250,7 +251,10 @@ fn parse_column_list(inner: &str) -> Result<Vec<String>> {
         if ident.is_empty() {
             return Err(Error::sql_parse("empty column identifier in SHARD KEY"));
         }
-        if cols.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&ident)) {
+        if cols
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&ident))
+        {
             return Err(Error::sql_state(
                 "42P16",
                 format!("duplicate column \"{ident}\" in SHARD KEY"),
@@ -348,11 +352,7 @@ fn validate_shard_key_rules_inner(
 
     // Rule 5.2(1): every key column exists, is of a supported non-float family (`0A000`), and is `NOT NULL` (`42P16`).
     for key_col in key_columns {
-        let Some(col) = schema
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(key_col))
-        else {
+        let Some(col) = schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(key_col)) else {
             return Err(Error::query_execution(format!(
                 "Column '{key_col}' specified in SHARD KEY does not exist in table '{table_name}'"
             )));
@@ -733,9 +733,7 @@ pub fn validate_and_stage_alter(
         if removed_columns.iter().any(|r| r.eq_ignore_ascii_case(key_col)) {
             return Err(Error::sql_state(
                 "2BP01",
-                format!(
-                    "cannot drop column \"{key_col}\" of table \"{table}\" because it is part of the SHARD KEY"
-                ),
+                format!("cannot drop column \"{key_col}\" of table \"{table}\" because it is part of the SHARD KEY"),
             ));
         }
         let target_name = net_renames
@@ -795,11 +793,7 @@ pub fn validate_and_stage_alter(
 /// Check Rule 5.2(6): when `SET SHARD KEY` runs on a table with existing rows on a sharded
 /// node whose map is set, scan every existing row (including leaf partitions) and refuse with
 /// `HD001` if any row falls in a slot this node does not serve.
-pub fn validate_existing_rows_served(
-    engine: &StorageEngine,
-    table_name: &str,
-    key_columns: &[String],
-) -> Result<()> {
+pub fn validate_existing_rows_served(engine: &StorageEngine, table_name: &str, key_columns: &[String]) -> Result<()> {
     if !engine.shard_state().is_sharded_node() {
         return Ok(());
     }
@@ -888,9 +882,7 @@ impl EmbeddedDatabase {
         if partition_catalog::parent_of(&self.storage, &resolved)?.is_some() {
             return Err(Error::sql_state(
                 "42809",
-                format!(
-                    "cannot alter shard declaration on partition \"{resolved}\"; alter the partitioned root table"
-                ),
+                format!("cannot alter shard declaration on partition \"{resolved}\"; alter the partitioned root table"),
             ));
         }
         if crate::sql::temp_tables::is_temp_key(&resolved) {

@@ -98,6 +98,8 @@ pub struct SlotRange {
     pub since_position: u64,
     #[serde(default)]
     pub since_time: i64,
+    #[serde(default)]
+    pub arrived_at_scn: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_id: Option<Uuid>,
 }
@@ -213,6 +215,7 @@ impl ShardMap {
                     owner_shard_id: None,
                     since_position: 0,
                     since_time: 0,
+                    arrived_at_scn: 0,
                     move_id: None,
                 });
             }
@@ -227,6 +230,7 @@ impl ShardMap {
                 owner_shard_id: None,
                 since_position: 0,
                 since_time: 0,
+                arrived_at_scn: 0,
                 move_id: None,
             });
         }
@@ -235,8 +239,7 @@ impl ShardMap {
 
     /// Encode to `[version_byte = 1][JSON]` for `shard:map`.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let json =
-            serde_json::to_vec(self).map_err(|e| Error::storage(format!("shard map serialize error: {e}")))?;
+        let json = serde_json::to_vec(self).map_err(|e| Error::storage(format!("shard map serialize error: {e}")))?;
         let mut out = Vec::with_capacity(1 + json.len());
         out.push(RECORD_VERSION_BYTE);
         out.extend_from_slice(&json);
@@ -249,9 +252,7 @@ impl ShardMap {
             return Err(Error::storage("shard map record is empty"));
         };
         if ver != RECORD_VERSION_BYTE {
-            return Err(Error::storage(format!(
-                "unsupported shard map record version {ver}"
-            )));
+            return Err(Error::storage(format!("unsupported shard map record version {ver}")));
         }
         let mut map: Self =
             serde_json::from_slice(body).map_err(|e| Error::storage(format!("shard map decode error: {e}")))?;
@@ -349,13 +350,7 @@ impl ShardMapView {
     #[inline]
     pub fn check_slot_writable(&self, table: Option<&str>, slot: u16) -> Result<()> {
         if self.version == 0 {
-            return Err(shard_slot_refused(
-                table,
-                slot,
-                0,
-                SlotRefusalReason::MapUnset,
-                None,
-            ));
+            return Err(shard_slot_refused(table, slot, 0, SlotRefusalReason::MapUnset, None));
         }
         if !self.confirmed {
             return Err(shard_slot_refused(
@@ -384,13 +379,7 @@ impl ShardMapView {
     #[inline]
     pub fn check_slot_served(&self, table: Option<&str>, slot: u16) -> Result<()> {
         if self.version == 0 {
-            return Err(shard_slot_refused(
-                table,
-                slot,
-                0,
-                SlotRefusalReason::MapUnset,
-                None,
-            ));
+            return Err(shard_slot_refused(table, slot, 0, SlotRefusalReason::MapUnset, None));
         }
         if !self.confirmed {
             return Err(shard_slot_refused(

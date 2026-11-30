@@ -219,12 +219,22 @@ pub struct ShardEngineState {
     pub rebalance_imbalance_percent: AtomicU8,
     pub rebalance_max_batch_slots: AtomicU64,
     pub rebalance_metric: RwLock<String>,
+    pub guard_constructions: AtomicU64,
     pub map: ShardMapHolder,
 }
 
 impl Default for ShardEngineState {
     fn default() -> Self {
         Self::new_in_memory(&ShardConfig::default())
+    }
+}
+
+impl std::fmt::Debug for ShardEngineState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardEngineState")
+            .field("is_sharded", &self.is_sharded.load(Ordering::Relaxed))
+            .field("shard_map_version", &self.shard_map_version.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
     }
 }
 
@@ -276,6 +286,7 @@ impl ShardEngineState {
             rebalance_imbalance_percent: AtomicU8::new(cfg.rebalance_imbalance_percent.clamp(1, 100)),
             rebalance_max_batch_slots: AtomicU64::new(u64::from(cfg.rebalance_max_batch_slots.max(1))),
             rebalance_metric: RwLock::new(cfg.rebalance_metric.to_ascii_lowercase()),
+            guard_constructions: AtomicU64::new(0),
             map: ShardMapHolder::new(),
         }
     }
@@ -291,8 +302,7 @@ impl ShardEngineState {
         self.move_copy_rate.store(cfg.move_copy_rate, Ordering::Release);
         self.verify_write_groups
             .store(cfg.verify_write_groups, Ordering::Release);
-        self.rebalancer_enabled
-            .store(cfg.rebalancer_enabled, Ordering::Release);
+        self.rebalancer_enabled.store(cfg.rebalancer_enabled, Ordering::Release);
         self.rebalance_interval_secs
             .store(cfg.rebalance_interval_secs.max(1), Ordering::Release);
         self.rebalance_imbalance_percent
@@ -306,6 +316,7 @@ impl ShardEngineState {
     pub fn publish_map(&self, engine: &StorageEngine, map: ShardMap) -> Arc<ShardMapView> {
         let view = self.map.publish(map);
         self.shard_map_version.store(view.version, Ordering::Release);
+        engine.bump_generic_mutation_generation();
         self.refresh_posture(engine);
         view
     }
@@ -382,7 +393,12 @@ pub fn init_engine_shard_state(engine: &StorageEngine, writes: bool) -> Result<(
     let cfg = &engine.config().shard;
     cfg.validate()?;
 
-    let configured_node_id: Option<Uuid> = match cfg.node_id.as_deref().or(engine.config().replication.node_id.as_deref()) {
+    let configured_node_id: Option<Uuid> = match cfg.node_id.as_deref().or(engine
+        .config()
+        .replication
+        .node_id
+        .as_deref())
+    {
         Some(s) if !s.trim().is_empty() => Some(
             Uuid::parse_str(s.trim())
                 .map_err(|e| Error::config(format!("configured node_id {s:?} is not a valid UUID: {e}")))?,
@@ -793,11 +809,7 @@ pub fn wait_for_position(engine: &StorageEngine, pos_text: &str, timeout_ms: i64
 }
 
 /// Evaluate `hdb_wait_for_position(pos_text, timeout_ms)`.
-pub(crate) fn eval_wait_for_position(
-    evaluator: &Evaluator,
-    args: &[LogicalExpr],
-    tuple: &Tuple,
-) -> Result<Value> {
+pub(crate) fn eval_wait_for_position(evaluator: &Evaluator, args: &[LogicalExpr], tuple: &Tuple) -> Result<Value> {
     let [pos_expr, timeout_expr] = args else {
         return Err(Error::sql_state(
             "42883",

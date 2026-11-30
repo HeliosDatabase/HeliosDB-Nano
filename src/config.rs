@@ -337,9 +337,7 @@ impl ShardConfig {
             )));
         }
         if self.rebalance_interval_secs == 0 {
-            return Err(crate::Error::config(
-                "shard.rebalance_interval_secs must be at least 1",
-            ));
+            return Err(crate::Error::config("shard.rebalance_interval_secs must be at least 1"));
         }
         if self.rebalance_imbalance_percent == 0 || self.rebalance_imbalance_percent > 100 {
             return Err(crate::Error::config(format!(

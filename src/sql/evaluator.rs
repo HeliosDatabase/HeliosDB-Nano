@@ -805,6 +805,15 @@ impl Evaluator {
             if bare == "hdb_wait_for_position" {
                 return crate::shard::identity::eval_wait_for_position(self, args, tuple);
             }
+            if bare == "hdb_shard_visible" {
+                return crate::shard::plan::eval_shard_visible(self, args, tuple);
+            }
+            if bare == "hdb_table_digest" {
+                return crate::shard::reference::eval_table_digest(self, args, tuple);
+            }
+            if bare == "hdb_reference_expect" {
+                return crate::shard::reference::eval_reference_expect(self, args, tuple);
+            }
             if let Some(res) = crate::shard::hash::evaluate_function(self, bare, args, tuple) {
                 return res;
             }

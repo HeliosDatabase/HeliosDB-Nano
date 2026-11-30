@@ -2129,6 +2129,51 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
+    /// Before `MERGE BRANCH`: validate that every row on the `source` branch targeting
+    /// a sharded or reference table passes `ShardGuard::check_insert` against the current
+    /// shard map (Section 8.2 & 15.1), so any refusal stops the merge before writing a byte.
+    pub(crate) fn shard_check_merge(&self, source: &str) -> Result<()> {
+        if !self.storage.shard_state().is_sharded_node() {
+            return Ok(());
+        }
+        if source.eq_ignore_ascii_case("main") {
+            return Ok(());
+        }
+        let Ok(binding) = self.storage.resolve_active_branch(source).map(Arc::new) else {
+            return Ok(());
+        };
+        let hold = self.storage.enter_branch(&binding)?;
+        self.storage.validate_branch_binding(&binding)?;
+        let _on_source = crate::BranchStatementScope::install(
+            crate::StatementBranch {
+                engine_instance: self.storage.instance_id(),
+                binding: Some(binding),
+            },
+            hold,
+        );
+        let meta = self.storage.catalog();
+        for table in meta.list_tables()? {
+            if storage::internal_relations::is_internal_relation(&table).is_some()
+                || sql::temp_tables::is_temp_key(&table)
+            {
+                continue;
+            }
+            if let Some(pt) = catalog::partitioned_table(&self.storage, &table)? {
+                if !pt.unrouted_rows {
+                    continue;
+                }
+            }
+            let Some(guard) = crate::shard::guard::ShardGuard::for_write(&self.storage, &table)? else {
+                continue;
+            };
+            let schema = meta.get_table_schema(&table)?;
+            for row in self.storage.scan_table_branch_aware_with_schema(&table, &schema)? {
+                guard.check_insert(&row, None)?;
+            }
+        }
+        Ok(())
+    }
+
     /// After a `CREATE TABLE`: a new partition gets the indexes of its
     /// partitioned table.
     pub(crate) fn partition_after_create(&self, plan: &LogicalPlan, txn: Option<&storage::Transaction>) -> Result<()> {

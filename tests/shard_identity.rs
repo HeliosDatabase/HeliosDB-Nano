@@ -15,15 +15,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use axum::{body::Body, http::Request, routing::get, Json, Router};
-use heliosdb_nano::api::{
-    attach_http_auth_with_node_status, HttpAuthPolicy, IdentityStatus, NodeIdentityReport,
-};
-use heliosdb_nano::shard::identity::{
-    identity_json_from_snapshot, read_node_identity_file, NODE_IDENTITY_FILE,
-};
-use heliosdb_nano::storage::backup::{
-    execute_online_backup, restore_physical_backup_to_dir, OnlineBackupOptions,
-};
+use heliosdb_nano::api::{attach_http_auth_with_node_status, HttpAuthPolicy, IdentityStatus, NodeIdentityReport};
+use heliosdb_nano::shard::identity::{identity_json_from_snapshot, read_node_identity_file, NODE_IDENTITY_FILE};
+use heliosdb_nano::storage::backup::{execute_online_backup, restore_physical_backup_to_dir, OnlineBackupOptions};
 use heliosdb_nano::{Config, EmbeddedDatabase, Value};
 use tower::ServiceExt;
 
@@ -134,8 +128,7 @@ fn generated_cluster_id_allows_one_time_join_and_shard_id_lifecycle() {
     assert!(!s1.writable);
 
     // Install map version 1 owning slots 0..=8191 -> writable = true!
-    db.execute("ALTER SHARD MAP SET VERSION 1 OWNED ((0, 8191))")
-        .unwrap();
+    db.execute("ALTER SHARD MAP SET VERSION 1 OWNED ((0, 8191))").unwrap();
     let s1_mapped = db.shard_identity_snapshot();
     assert!(s1_mapped.writable);
     assert_eq!(s1_mapped.shard_map_version, 1);
@@ -256,10 +249,7 @@ fn wait_for_position_and_physical_backup_restore_marks_map_unconfirmed() {
     // Current position is already reached -> returns true immediately.
     let rows = db
         .query(
-            &format!(
-                "SELECT hdb_wait_for_position('{}', 50)",
-                snap_before.commit_position
-            ),
+            &format!("SELECT hdb_wait_for_position('{}', 50)", snap_before.commit_position),
             &[],
         )
         .unwrap();
@@ -298,19 +288,14 @@ fn wait_for_position_and_physical_backup_restore_marks_map_unconfirmed() {
         "restored node must mint its own node_id"
     );
     assert_eq!(snap_restored.shard_map_version, 3);
-    assert!(
-        !snap_restored.map_confirmed,
-        "restored shard map must open unconfirmed"
-    );
+    assert!(!snap_restored.map_confirmed, "restored shard map must open unconfirmed");
     assert!(
         !snap_restored.writable,
         "unconfirmed shard map must report writable = false"
     );
 
     // `ALTER SHARD MAP CONFIRM VERSION 3` re-confirms and restores writability!
-    restored_db
-        .execute("ALTER SHARD MAP CONFIRM VERSION 3")
-        .unwrap();
+    restored_db.execute("ALTER SHARD MAP CONFIRM VERSION 3").unwrap();
     let snap_confirmed = restored_db.shard_identity_snapshot();
     assert!(snap_confirmed.map_confirmed);
     assert!(snap_confirmed.writable);

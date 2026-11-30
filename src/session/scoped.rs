@@ -675,6 +675,16 @@ pub struct SessionScopedState {
     wire_format_nondefault: AtomicBool,
     /// Per-session PostgreSQL wire output formatting settings.
     wire_format: parking_lot::RwLock<WireFormatSettings>,
+    /// Session shard-map version pin (`0` = unpinned).
+    expected_shard_map_version: AtomicU64,
+    /// Session authority-epoch pin (`0` = unpinned).
+    expected_authority_epoch: AtomicU64,
+    /// Superuser foreign-slot visibility toggle (`hdb.allow_foreign_slots`).
+    allow_foreign_slots: AtomicBool,
+    /// Superuser reference-table broadcast toggle (`hdb.reference_broadcast`).
+    reference_broadcast: AtomicBool,
+    /// Stashed structured MySQL shard error `(errno, sqlstate, formatted_msg)` for `HD001`..`HD003`.
+    last_mysql_shard_error: parking_lot::Mutex<Option<(u16, &'static str, String)>>,
 }
 
 #[derive(Default)]
@@ -773,6 +783,11 @@ impl SessionScopedState {
             on_terminate: TerminateHook::default(),
             wire_format_nondefault: AtomicBool::new(false),
             wire_format: parking_lot::RwLock::new(WireFormatSettings::default()),
+            expected_shard_map_version: AtomicU64::new(0),
+            expected_authority_epoch: AtomicU64::new(0),
+            allow_foreign_slots: AtomicBool::new(false),
+            reference_broadcast: AtomicBool::new(false),
+            last_mysql_shard_error: parking_lot::Mutex::new(None),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
         state
@@ -846,6 +861,11 @@ impl SessionScopedState {
             on_terminate: TerminateHook::default(),
             wire_format_nondefault: AtomicBool::new(false),
             wire_format: parking_lot::RwLock::new(WireFormatSettings::default()),
+            expected_shard_map_version: AtomicU64::new(0),
+            expected_authority_epoch: AtomicU64::new(0),
+            allow_foreign_slots: AtomicBool::new(false),
+            reference_broadcast: AtomicBool::new(false),
+            last_mysql_shard_error: parking_lot::Mutex::new(None),
         })
     }
 
@@ -1155,6 +1175,40 @@ impl SessionScopedState {
         }
     }
 
+    /// Session's `hdb.expected_shard_map_version` pin (`0` = unpinned).
+    #[inline]
+    pub fn expected_shard_map_version(&self) -> u64 {
+        self.expected_shard_map_version.load(Ordering::Relaxed)
+    }
+
+    /// Session's `hdb.expected_authority_epoch` pin (`0` = unpinned).
+    #[inline]
+    pub fn expected_authority_epoch(&self) -> u64 {
+        self.expected_authority_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Session's `hdb.allow_foreign_slots` flag (`false` by default).
+    #[inline]
+    pub fn allow_foreign_slots(&self) -> bool {
+        self.allow_foreign_slots.load(Ordering::Relaxed)
+    }
+
+    /// Session's `hdb.reference_broadcast` flag (`false` by default).
+    #[inline]
+    pub fn reference_broadcast(&self) -> bool {
+        self.reference_broadcast.load(Ordering::Relaxed)
+    }
+
+    /// Record a structured MySQL shard error `(errno, sqlstate, message_with_detail)` for the active command.
+    pub(crate) fn record_mysql_shard_error(&self, err: (u16, &'static str, String)) {
+        *self.last_mysql_shard_error.lock() = Some(err);
+    }
+
+    /// Drain any recorded structured MySQL shard error from this session.
+    pub(crate) fn take_mysql_shard_error(&self) -> Option<(u16, &'static str, String)> {
+        self.last_mysql_shard_error.lock().take()
+    }
+
     /// Keep the lock-free GUC mirrors in step with the map. `value == None` is a
     /// reset (back to the sentinel).
     fn refresh_guc_mirror(&self, name: &str, value: Option<&SettingValue>) {
@@ -1178,6 +1232,26 @@ impl SessionScopedState {
                     None => GUC_TRISTATE_UNSET,
                 };
                 self.null_ordering_postgres.store(flag, Ordering::Relaxed);
+            }
+            "hdb.expected_shard_map_version" => {
+                let v = value
+                    .and_then(|val| val.as_i64().or_else(|| val.as_string().trim().parse::<i64>().ok()))
+                    .map_or(0u64, |n| n.max(0) as u64);
+                self.expected_shard_map_version.store(v, Ordering::Relaxed);
+            }
+            "hdb.expected_authority_epoch" => {
+                let v = value
+                    .and_then(|val| val.as_i64().or_else(|| val.as_string().trim().parse::<i64>().ok()))
+                    .map_or(0u64, |n| n.max(0) as u64);
+                self.expected_authority_epoch.store(v, Ordering::Relaxed);
+            }
+            "hdb.allow_foreign_slots" => {
+                let on = value.and_then(SettingValue::as_bool).unwrap_or(false);
+                self.allow_foreign_slots.store(on, Ordering::Relaxed);
+            }
+            "hdb.reference_broadcast" => {
+                let on = value.and_then(SettingValue::as_bool).unwrap_or(false);
+                self.reference_broadcast.store(on, Ordering::Relaxed);
             }
             _ => {}
         }

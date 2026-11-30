@@ -115,9 +115,7 @@ fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str, table: &str) -
         Some((v, _)) => Err(Error::storage(format!(
             "shard {what} record of \"{table}\" has unsupported version {v}"
         ))),
-        None => Err(Error::storage(format!(
-            "shard {what} record of \"{table}\" is empty"
-        ))),
+        None => Err(Error::storage(format!("shard {what} record of \"{table}\" is empty"))),
     }
 }
 
@@ -163,10 +161,23 @@ pub fn class_record(engine: &StorageEngine, table: &str) -> Result<Option<Stored
 
 /// Read `ReferenceVersionRecord` for `table` (defaults to version 0).
 pub fn reference_version(engine: &StorageEngine, table: &str) -> Result<ReferenceVersionRecord> {
-    match engine.get(&shard_refver_record_key(table))? {
+    reference_version_from_db(engine.db().as_ref(), table)
+}
+
+/// Read `ReferenceVersionRecord` directly from raw RocksDB (defaults to version 0).
+pub fn reference_version_from_db(db: &rocksdb::DB, table: &str) -> Result<ReferenceVersionRecord> {
+    match db
+        .get(&shard_refver_record_key(table))
+        .map_err(|e| Error::storage(format!("shard refver read failed: {e}")))?
+    {
         Some(bytes) => decode(&bytes, "refver", table),
         None => Ok(ReferenceVersionRecord::default()),
     }
+}
+
+/// Encode `(key, value)` for `meta:shardrefver:{table}` so a commit batch can stage it atomically.
+pub fn encode_reference_version_kv(table: &str, rec: &ReferenceVersionRecord) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((shard_refver_record_key(table), encode(rec, "refver")?))
 }
 
 /// Increment `content_version` of reference table `table` after a broadcast write.

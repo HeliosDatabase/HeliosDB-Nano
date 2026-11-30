@@ -450,6 +450,8 @@ pub struct Transaction {
     ddl_journal: OnceLock<Arc<super::ddl_journal::DdlJournal>>,
     /// Weak handle to the owning `StorageEngine` for DDL journal commit/abort/savepoint hooks.
     engine_weak: Option<std::sync::Weak<super::engine::StorageEngine>>,
+    /// Noted shard slots and reference tables written by this transaction (`None` on unsharded paths).
+    noted_shard_writes: parking_lot::Mutex<Option<crate::shard::guard::NotedShardWrites>>,
 }
 
 thread_local! {
@@ -1129,6 +1131,7 @@ pub struct TransactionSavepointSnapshot {
     /// Spec R5.4 (review F9): how many rows the transaction held locked
     /// ([`Transaction::release_row_locks_after_savepoint`]).
     row_locks_len: usize,
+    noted_shard_writes: Option<crate::shard::guard::NotedShardWrites>,
 }
 
 /// One entry of a transaction's savepoint stack.
@@ -1250,6 +1253,7 @@ impl Transaction {
             ddl_row_masks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             ddl_journal: OnceLock::new(),
             engine_weak: None,
+            noted_shard_writes: parking_lot::Mutex::new(None),
         })
     }
 
@@ -2174,7 +2178,22 @@ impl Transaction {
             ddl_row_masks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             ddl_journal: OnceLock::new(),
             engine_weak: None,
+            noted_shard_writes: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Record a shard slot written by this transaction (Section 8.5).
+    pub(crate) fn note_shard_slot(&self, generation: u64, table: &str, slot: u16) {
+        let mut guard = self.noted_shard_writes.lock();
+        let entry = guard.get_or_insert_with(|| crate::shard::guard::NotedShardWrites::new(generation));
+        entry.note_slot(generation, table, slot);
+    }
+
+    /// Record a reference table written by this transaction under `hdb.reference_broadcast`.
+    pub(crate) fn note_shard_reference_table(&self, root_table: &str) {
+        let mut guard = self.noted_shard_writes.lock();
+        let entry = guard.get_or_insert_with(|| crate::shard::guard::NotedShardWrites::new(0));
+        entry.note_reference_table(root_table);
     }
 
     /// Read a value
@@ -3427,6 +3446,22 @@ impl Transaction {
         // this is what `WriteGate::write` already did with an empty batch, so
         // COMMIT of a read-only transaction on a read-only or physical open
         // still succeeds without attempting a write.
+        let noted_shard = self.noted_shard_writes.lock().clone();
+        let _shard_map_guard = match crate::shard::guard::before_commit(
+            self.db.as_ref(),
+            self.gate.shard_state().map(Arc::as_ref),
+            noted_shard.as_ref(),
+            &mut batch,
+        ) {
+            Ok(guard) => guard,
+            Err(e) => {
+                if let Some((wal, staged)) = staged_wal.take() {
+                    wal.read().abandon_staged(staged);
+                }
+                return Err(self.abort_partial_commit(commit_ts, e));
+            }
+        };
+
         let wrote = !batch.is_empty();
         if let Some(plan) = &mut vector_plan {
             plan.write_call_started();
@@ -3468,6 +3503,7 @@ impl Transaction {
                 None => self.gate.write(&self.db, batch, Some(&write_opts)),
             }
         };
+        drop(_shard_map_guard);
 
         if result.is_ok() && wrote {
             #[cfg(feature = "internal-tests")]
@@ -4579,6 +4615,7 @@ impl Transaction {
             fk_check_timing: self.fk_check_timing.load(Ordering::Acquire),
             named_fk_check_timing: self.named_fk_check_timing.lock().clone(),
             row_locks_len: self.held_rows.lock().len(),
+            noted_shard_writes: self.noted_shard_writes.lock().clone(),
         }
     }
 
@@ -4675,6 +4712,7 @@ impl Transaction {
             }
             *self.ddl_row_masks.lock() = journal.row_masks_snapshot();
         }
+        *self.noted_shard_writes.lock() = snapshot.noted_shard_writes.clone();
 
         // sprinter 6bc4a4040eb7 (B2): the branch rows staged after the
         // savepoint are gone from the write set, so their index is rebuilt from

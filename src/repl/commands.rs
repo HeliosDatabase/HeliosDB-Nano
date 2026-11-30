@@ -722,6 +722,14 @@ impl MetaCommand {
                 args.insert(0, "ha".to_string());
                 Some(MetaCommand::Admin(args))
             }
+            Some("shard") => {
+                let mut args: Vec<String> = quoted()?.into_iter().skip(1).collect();
+                if args.is_empty() {
+                    args.push("identity".to_string());
+                }
+                args.insert(0, "shard".to_string());
+                Some(MetaCommand::Admin(args))
+            }
 
             Some("pipe") => {
                 let tail = rest

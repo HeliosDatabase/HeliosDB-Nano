@@ -161,8 +161,8 @@ fn parse_alter_shard_map(rest: &str) -> Result<ShardStatement> {
 
     if let Some(after_assign) = strip_kw_chain(tail, &["ASSIGN", "SLOTS"]) {
         let body = after_assign.trim();
-        let to_pos = find_top_kw(body, "TO")
-            .ok_or_else(|| Error::sql_parse("expected TO '<shard_id>' in ASSIGN SLOTS"))?;
+        let to_pos =
+            find_top_kw(body, "TO").ok_or_else(|| Error::sql_parse("expected TO '<shard_id>' in ASSIGN SLOTS"))?;
         let range_str = body.get(..to_pos).unwrap_or("").trim();
         let (first, last) = parse_single_slot_range(range_str)?;
         let target_raw = body.get(to_pos + 2..).unwrap_or("").trim();
@@ -180,8 +180,8 @@ fn parse_alter_shard_map(rest: &str) -> Result<ShardStatement> {
         }));
     }
 
-    if let Some(after_unassign) = strip_kw_chain(tail, &["UNASSIGN", "SLOTS"])
-        .or_else(|| strip_kw_chain(tail, &["UNASSIGN"]))
+    if let Some(after_unassign) =
+        strip_kw_chain(tail, &["UNASSIGN", "SLOTS"]).or_else(|| strip_kw_chain(tail, &["UNASSIGN"]))
     {
         let (first, last) = parse_single_slot_range(after_unassign.trim())?;
         return Ok(ShardStatement::SetMap(SetMapSpec {
@@ -191,9 +191,7 @@ fn parse_alter_shard_map(rest: &str) -> Result<ShardStatement> {
         }));
     }
 
-    Err(Error::sql_parse(format!(
-        "unrecognized ALTER SHARD MAP clause: {tail}"
-    )))
+    Err(Error::sql_parse(format!("unrecognized ALTER SHARD MAP clause: {tail}")))
 }
 
 /// Parse a single slot range written either as `(first, last)` or `first..=last`.
@@ -284,9 +282,10 @@ fn parse_owned_range_list(inner: &str) -> Result<Vec<(u16, u16)>> {
 
 impl EmbeddedDatabase {
     fn require_shard_admin(&self, action: &str) -> Result<()> {
-        crate::admin::require_admin_for_statement(action, |role| {
-            matches!(self.storage.catalog().get_role(role), Ok(Some(record)) if record.rolsuper)
-        })
+        crate::admin::require_admin_for_statement(
+            action,
+            |role| matches!(self.storage.catalog().get_role(role), Ok(Some(record)) if record.rolsuper),
+        )
     }
 
     fn require_writable_node_for_shard_admin(&self, action: &str) -> Result<()> {
@@ -371,10 +370,7 @@ impl EmbeddedDatabase {
                     )
                 })?;
                 if parsed.is_nil() {
-                    return Err(Error::sql_state(
-                        "22023",
-                        "cluster_id cannot be the nil UUID",
-                    ));
+                    return Err(Error::sql_state("22023", "cluster_id cannot be the nil UUID"));
                 }
                 let st = self.storage.shard_state();
                 let current_ident = st.identity.read().clone();
@@ -525,19 +521,17 @@ impl EmbeddedDatabase {
                 m.epoch_at_set = epoch;
                 m
             }
-            SetMapMode::OwnedRanges(owned_list) => {
-                build_transitioned_map(
-                    &self.storage,
-                    &current,
-                    spec.version,
-                    &owned_list,
-                    spec.with_retained_rows,
-                    &my_shard_id,
-                    now_pos,
-                    now_us,
-                    epoch,
-                )?
-            }
+            SetMapMode::OwnedRanges(owned_list) => build_transitioned_map(
+                &self.storage,
+                &current,
+                spec.version,
+                &owned_list,
+                spec.with_retained_rows,
+                &my_shard_id,
+                now_pos,
+                now_us,
+                epoch,
+            )?,
             SetMapMode::AssignRange {
                 first,
                 last,
@@ -627,8 +621,8 @@ impl EmbeddedDatabase {
 
 #[allow(clippy::too_many_arguments)]
 fn build_transitioned_map(
-    engine: & crate::storage::StorageEngine,
-    current: & super::map::ShardMapView,
+    engine: &crate::storage::StorageEngine,
+    current: &super::map::ShardMapView,
     version: u64,
     owned_list: &[(u16, u16)],
     with_retained_rows: bool,
@@ -697,7 +691,13 @@ fn build_transitioned_map(
         ));
     }
 
-    // Group contiguous slots preserving existing `since_position` / `since_time` when already Owned/Retained.
+    let new_arrival_scn = if current.version == 0 {
+        0
+    } else {
+        engine.current_timestamp().saturating_add(1)
+    };
+
+    // Group contiguous slots preserving existing `since_position` / `since_time` / `arrived_at_scn` when already Owned/Retained.
     let mut ranges: Vec<SlotRange> = Vec::new();
     let mut i: usize = 0;
     while i < usize::from(SLOT_COUNT) {
@@ -708,9 +708,13 @@ fn build_transitioned_map(
         }
         let old_range = current.range_for_slot(i as u16);
         let kept_same = old_range.is_some_and(|r| r.state == st);
-        let (since_pos, since_t) = match (old_range, kept_same) {
-            (Some(r), true) => (r.since_position, r.since_time),
-            _ => (now_pos, now_us),
+        let (since_pos, since_t, arr_scn) = match (old_range, kept_same) {
+            (Some(r), true) => (r.since_position, r.since_time, r.arrived_at_scn),
+            _ => (
+                now_pos,
+                now_us,
+                if st == SlotState::Owned { new_arrival_scn } else { 0 },
+            ),
         };
         let owner = (st == SlotState::Owned).then(|| my_shard_id.to_string());
         let start = i as u16;
@@ -723,11 +727,15 @@ fn build_transitioned_map(
             }
             let r2 = current.range_for_slot(i as u16);
             let same2 = r2.is_some_and(|r| r.state == st2);
-            let (p2, t2) = match (r2, same2) {
-                (Some(r), true) => (r.since_position, r.since_time),
-                _ => (now_pos, now_us),
+            let (p2, t2, a2) = match (r2, same2) {
+                (Some(r), true) => (r.since_position, r.since_time, r.arrived_at_scn),
+                _ => (
+                    now_pos,
+                    now_us,
+                    if st2 == SlotState::Owned { new_arrival_scn } else { 0 },
+                ),
             };
-            if p2 != since_pos || t2 != since_t {
+            if p2 != since_pos || t2 != since_t || a2 != arr_scn {
                 break;
             }
             end = i as u16;
@@ -740,6 +748,7 @@ fn build_transitioned_map(
             owner_shard_id: owner,
             since_position: since_pos,
             since_time: since_t,
+            arrived_at_scn: arr_scn,
             move_id: None,
         });
     }
@@ -800,6 +809,7 @@ fn attach_peer_owner_hint(map: &mut ShardMap, first: u16, last: u16, peer_shard:
                 owner_shard_id: Some(peer_shard.to_string()),
                 since_position: 0,
                 since_time: 0,
+                arrived_at_scn: 0,
                 move_id: None,
             });
         }
@@ -823,6 +833,7 @@ fn attach_peer_owner_hint(map: &mut ShardMap, first: u16, last: u16, peer_shard:
             owner_shard_id: Some(peer_shard.to_string()),
             since_position: 0,
             since_time: 0,
+            arrived_at_scn: 0,
             move_id: None,
         });
     }
@@ -942,14 +953,8 @@ pub(crate) fn find_top_kw(s: &str, kw: &str) -> Option<usize> {
             continue;
         }
         if depth == 0 && i + kw.len() <= n {
-            let prev_ok = i == 0
-                || bytes
-                    .get(i - 1)
-                    .is_some_and(|&p| p.is_ascii_whitespace() || p == b')');
-            let next_ok = i + kw.len() == n
-                || bytes
-                    .get(i + kw.len())
-                    .is_some_and(|&nx| nx.is_ascii_whitespace());
+            let prev_ok = i == 0 || bytes.get(i - 1).is_some_and(|&p| p.is_ascii_whitespace() || p == b')');
+            let next_ok = i + kw.len() == n || bytes.get(i + kw.len()).is_some_and(|&nx| nx.is_ascii_whitespace());
             if prev_ok && next_ok && s.get(i..i + kw.len()).is_some_and(|w| w.eq_ignore_ascii_case(kw)) {
                 return Some(i);
             }

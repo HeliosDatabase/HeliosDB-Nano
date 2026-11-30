@@ -31,20 +31,11 @@ fn shard_key_ddl_rules_and_sqlstates() {
         .unwrap();
     db.execute("CREATE TABLE countries (code TEXT PRIMARY KEY, name TEXT) SHARD REFERENCE")
         .unwrap();
-    db.execute("CREATE TABLE currencies (code TEXT PRIMARY KEY)")
-        .unwrap();
+    db.execute("CREATE TABLE currencies (code TEXT PRIMARY KEY)").unwrap();
 
     // `hdb_shard_slot_for` resolves the table's declared SHARD KEY and casts '42' -> BIGINT!
-    let slot_from_tbl = db
-        .query("SELECT hdb_shard_slot_for('orders', '42')", &[])
-        .unwrap()[0]
-        .values[0]
-        .clone();
-    let slot_direct = db
-        .query("SELECT hdb_shard_slot(42::bigint)", &[])
-        .unwrap()[0]
-        .values[0]
-        .clone();
+    let slot_from_tbl = db.query("SELECT hdb_shard_slot_for('orders', '42')", &[]).unwrap()[0].values[0].clone();
+    let slot_direct = db.query("SELECT hdb_shard_slot(42::bigint)", &[]).unwrap()[0].values[0].clone();
     assert_eq!(slot_from_tbl, slot_direct);
 
     // Calling hdb_shard_slot_for on a non-sharded table fails with 42809.
@@ -101,9 +92,7 @@ fn shard_key_ddl_rules_and_sqlstates() {
         .unwrap();
 
     // Rule 5.2(4): dropping or retyping a shard key column -> 2BP01.
-    let err_drop_col = db
-        .execute("ALTER TABLE orders DROP COLUMN tenant_id")
-        .unwrap_err();
+    let err_drop_col = db.execute("ALTER TABLE orders DROP COLUMN tenant_id").unwrap_err();
     assert_eq!(err_drop_col.raised_sqlstate(), Some("2BP01"));
     let err_type_col = db
         .execute("ALTER TABLE orders ALTER COLUMN tenant_id TYPE TEXT")
@@ -113,24 +102,17 @@ fn shard_key_ddl_rules_and_sqlstates() {
     // Renaming a shard key column updates the shard key metadata seamlessly!
     db.execute("ALTER TABLE orders RENAME COLUMN tenant_id TO org_id")
         .unwrap();
-    let slot_after_rename = db
-        .query("SELECT hdb_shard_slot_for('orders', 42)", &[])
-        .unwrap()[0]
-        .values[0]
-        .clone();
+    let slot_after_rename = db.query("SELECT hdb_shard_slot_for('orders', 42)", &[]).unwrap()[0].values[0].clone();
     assert_eq!(slot_after_rename, slot_direct);
 
     // Renaming the table preserves the shard key; DROP TABLE removes it.
     db.execute("ALTER TABLE orders RENAME TO org_orders").unwrap();
     assert_eq!(
-        db.query("SELECT hdb_shard_slot_for('org_orders', 42)", &[])
-            .unwrap()[0]
-            .values[0],
+        db.query("SELECT hdb_shard_slot_for('org_orders', 42)", &[]).unwrap()[0].values[0],
         slot_direct
     );
     db.execute("DROP TABLE org_orders").unwrap();
-    db.execute("CREATE TABLE org_orders (id BIGINT PRIMARY KEY)")
-        .unwrap();
+    db.execute("CREATE TABLE org_orders (id BIGINT PRIMARY KEY)").unwrap();
     assert_eq!(
         db.query("SELECT hdb_shard_slot_for('org_orders', 42)", &[])
             .unwrap_err()
@@ -181,20 +163,10 @@ fn foreign_key_colocation_partition_inheritance_and_ddl_txn() {
          PARTITION BY RANGE (created_on) SHARD KEY (tenant_id)",
     )
     .unwrap();
-    db.execute(
-        "CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
-    )
-    .unwrap();
-    let leaf_slot = db
-        .query("SELECT hdb_shard_slot_for('events_2026', 99)", &[])
-        .unwrap()[0]
-        .values[0]
-        .clone();
-    let root_slot = db
-        .query("SELECT hdb_shard_slot_for('events', 99)", &[])
-        .unwrap()[0]
-        .values[0]
-        .clone();
+    db.execute("CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')")
+        .unwrap();
+    let leaf_slot = db.query("SELECT hdb_shard_slot_for('events_2026', 99)", &[]).unwrap()[0].values[0].clone();
+    let root_slot = db.query("SELECT hdb_shard_slot_for('events', 99)", &[]).unwrap()[0].values[0].clone();
     assert_eq!(leaf_slot, root_slot);
 
     let err_part_alter = db
@@ -233,14 +205,11 @@ fn dump_and_restore_preserves_shard_declarations_binary_and_sql() {
     let src_dir = dir.path().join("src");
     let db = EmbeddedDatabase::new(&src_dir).unwrap();
 
-    db.execute(
-        "CREATE TABLE accounts (acct_id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) SHARD KEY (acct_id)",
-    )
-    .unwrap();
+    db.execute("CREATE TABLE accounts (acct_id BIGINT PRIMARY KEY, balance BIGINT NOT NULL) SHARD KEY (acct_id)")
+        .unwrap();
     db.execute("CREATE TABLE local_logs (id BIGINT PRIMARY KEY, msg TEXT) SHARD LOCAL")
         .unwrap();
-    db.execute("CREATE TABLE ref_codes (code TEXT PRIMARY KEY)")
-        .unwrap();
+    db.execute("CREATE TABLE ref_codes (code TEXT PRIMARY KEY)").unwrap();
     db.execute("INSERT INTO accounts VALUES (101, 500)").unwrap();
     db.execute("INSERT INTO local_logs VALUES (1, 'boot')").unwrap();
     db.execute("INSERT INTO ref_codes VALUES ('OK')").unwrap();
@@ -288,9 +257,7 @@ fn dump_and_restore_preserves_shard_declarations_binary_and_sql() {
 
     // Shard key & local declarations survived binary dump/restore; node ownership was NOT copied!
     assert_eq!(dst_db.shard_identity_snapshot().shard_id, "");
-    assert!(dst_db
-        .query("SELECT hdb_shard_slot_for('accounts', 101)", &[])
-        .is_ok());
+    assert!(dst_db.query("SELECT hdb_shard_slot_for('accounts', 101)", &[]).is_ok());
     let rows = dst_db
         .query("SELECT balance FROM accounts WHERE acct_id = 101", &[])
         .unwrap();
@@ -301,10 +268,8 @@ fn dump_and_restore_preserves_shard_declarations_binary_and_sql() {
 #[test]
 fn slot_map_transitions_retained_safety_and_existing_row_validation() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
-    db.execute("CREATE TABLE kv (k BIGINT PRIMARY KEY, v TEXT)")
-        .unwrap();
-    db.execute("INSERT INTO kv VALUES (1, 'one'), (2, 'two')")
-        .unwrap();
+    db.execute("CREATE TABLE kv (k BIGINT PRIMARY KEY, v TEXT)").unwrap();
+    db.execute("INSERT INTO kv VALUES (1, 'one'), (2, 'two')").unwrap();
 
     let slot_1 = match db.query("SELECT hdb_shard_slot(1::bigint)", &[]).unwrap()[0].values[0] {
         Value::Int4(s) => s as u16,
@@ -318,13 +283,14 @@ fn slot_map_transitions_retained_safety_and_existing_row_validation() {
 
     db.execute("ALTER SYSTEM SET SHARD ID = 's0'").unwrap();
     // Own ONLY slot_1 -> `ALTER TABLE kv SET SHARD KEY (k)` must refuse with HD001 for row 2!
-    db.execute(&format!(
-        "ALTER SHARD MAP SET VERSION 1 OWNED (({slot_1}, {slot_1}))"
-    ))
-    .unwrap();
+    db.execute(&format!("ALTER SHARD MAP SET VERSION 1 OWNED (({slot_1}, {slot_1}))"))
+        .unwrap();
 
     let err_unserved = db.execute("ALTER TABLE kv SET SHARD KEY (k)").unwrap_err();
-    assert!(err_unserved.is_shard_slot_refused(), "expected HD001, got {err_unserved:?}");
+    assert!(
+        err_unserved.is_shard_slot_refused(),
+        "expected HD001, got {err_unserved:?}"
+    );
     let pairs = err_unserved.shard_detail_pairs();
     assert!(pairs.contains(&("slot".to_string(), slot_2.to_string())));
     assert!(pairs.contains(&("shard_map_version".to_string(), "1".to_string())));
@@ -334,9 +300,7 @@ fn slot_map_transitions_retained_safety_and_existing_row_validation() {
     db.execute("ALTER TABLE kv SET SHARD KEY (k)").unwrap();
 
     // Non-monotonic version is refused with 55000 + DETAIL shard_map_version=2!
-    let err_ver = db
-        .execute("ALTER SHARD MAP SET VERSION 2 OWNED ALL")
-        .unwrap_err();
+    let err_ver = db.execute("ALTER SHARD MAP SET VERSION 2 OWNED ALL").unwrap_err();
     assert_eq!(err_ver.raised_sqlstate(), Some("55000"));
 
     // Relinquish 8192..=16383 -> transitions to Retained!
@@ -344,9 +308,7 @@ fn slot_map_transitions_retained_safety_and_existing_row_validation() {
         .unwrap();
 
     // Re-claiming Retained slots without WITH RETAINED ROWS is refused with 55000!
-    let err_ret = db
-        .execute("ALTER SHARD MAP SET VERSION 4 OWNED ALL")
-        .unwrap_err();
+    let err_ret = db.execute("ALTER SHARD MAP SET VERSION 4 OWNED ALL").unwrap_err();
     assert_eq!(err_ret.raised_sqlstate(), Some("55000"));
 
     // With WITH RETAINED ROWS, re-claiming succeeds!

@@ -4787,6 +4787,7 @@ impl StorageEngine {
         }
 
         crate::shard::identity::init_engine_shard_state(&engine, writes)?;
+        engine.gate.install_shard_state(Arc::clone(&engine.shard_state));
 
         Ok(engine)
     }
@@ -5118,6 +5119,7 @@ impl StorageEngine {
                 clock: Arc::clone(&engine.timestamp),
                 table_locks: Arc::clone(&engine.table_locks),
             });
+        engine.gate.install_shard_state(Arc::clone(&engine.shard_state));
         Ok(engine)
     }
 
@@ -5181,6 +5183,10 @@ impl StorageEngine {
 
     pub(crate) fn generic_mutation_generation(&self) -> u64 {
         self.generic_mutation_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_generic_mutation_generation(&self) {
+        self.generic_mutation_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Bump the schema generation (W1.3), lazily invalidating every
@@ -6834,6 +6840,8 @@ impl StorageEngine {
     /// Install a `Weak<StorageEngine>` self-reference once `Arc<StorageEngine>` is constructed.
     pub fn install_self_weak(this: &Arc<Self>) {
         let _ = this.self_weak.set(Arc::downgrade(this));
+        this.gate.install_shard_engine(this);
+        crate::sql::params::publish_storage_engine(this.instance_id(), this);
     }
 
     /// Obtain the installed `Weak<StorageEngine>` handle, if present.
@@ -10528,6 +10536,17 @@ impl StorageEngine {
         let values = crate::storage::prefix_decode::decode_tuple_column_values(&stored, columns, total_cols, missing)
             .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
         Ok(values)
+    }
+
+    pub(crate) fn decode_rowstore_key_columns_for_shard(
+        &self,
+        raw_value: &[u8],
+        columns: &[usize],
+        total_cols: usize,
+        table: &str,
+    ) -> Result<Vec<Value>> {
+        let shape = self.row_shape(table, total_cols)?;
+        self.decode_rowstore_column_values(raw_value, columns, total_cols, shape.missing())
     }
 
     fn decode_rowstore_column_values_into(

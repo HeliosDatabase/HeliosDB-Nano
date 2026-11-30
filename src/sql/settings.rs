@@ -207,6 +207,10 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "enable_mergejoin",
     "enable_nestloop",
     "enable_seqscan",
+    "hdb.allow_foreign_slots",
+    "hdb.expected_authority_epoch",
+    "hdb.expected_shard_map_version",
+    "hdb.reference_broadcast",
     "hnsw_ef_construction",
     "hnsw_m",
     "idle_in_transaction_session_timeout",
@@ -400,6 +404,10 @@ impl SessionSettings {
             "null_ordering".to_string(),
             SettingValue::String("postgres".to_string()),
         );
+        settings.insert("hdb.allow_foreign_slots".to_string(), SettingValue::Boolean(false));
+        settings.insert("hdb.expected_authority_epoch".to_string(), SettingValue::Integer(0));
+        settings.insert("hdb.expected_shard_map_version".to_string(), SettingValue::Integer(0));
+        settings.insert("hdb.reference_broadcast".to_string(), SettingValue::Boolean(false));
 
         Self {
             settings: Arc::new(RwLock::new(settings)),
@@ -509,6 +517,33 @@ impl SessionSettings {
                         "parameter \"row_security\" requires a Boolean value, not \"{}\"",
                         value.as_string()
                     )));
+                }
+            }
+            "hdb.allow_foreign_slots" | "hdb.reference_broadcast" => {
+                if value.as_bool().is_none() || matches!(value, SettingValue::Integer(i) if !(0..=1).contains(i)) {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "parameter \"{name}\" requires a Boolean value, not \"{}\"",
+                            value.as_string()
+                        ),
+                    ));
+                }
+            }
+            "hdb.expected_shard_map_version" | "hdb.expected_authority_epoch" => {
+                let parsed = match value {
+                    SettingValue::Integer(i) => (*i >= 0).then_some(*i),
+                    SettingValue::String(s) => s.trim().parse::<i64>().ok().filter(|i| *i >= 0),
+                    _ => None,
+                };
+                if parsed.is_none() {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"{name}\": \"{}\" (expected non-negative integer)",
+                            value.as_string()
+                        ),
+                    ));
                 }
             }
             "null_ordering" => {
