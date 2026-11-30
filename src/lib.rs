@@ -2061,6 +2061,7 @@ pub struct PhysicalSnapshotHydrationReport {
 
 impl Drop for EmbeddedDatabase {
     fn drop(&mut self) {
+        self.storage.shard_state().stop_runtimes();
         // Persist row counters at clean shutdown. The fast INSERT path only
         // re-persists the durable `counter:{table}` every 64 rows and (in
         // relaxed WAL mode) logs no counter to the logical WAL, so a table with
@@ -9570,6 +9571,15 @@ impl EmbeddedDatabase {
         // itself (recovery, index rebuilds, a pending merge's finish) ran before any
         // statement could, so the writer-lock detector starts here.
         self.storage.write_gate().arm_row_lock_detector();
+        if !self.storage.is_physical_standby() && self.storage.write_gate().is_open() {
+            let needs_move_rt = self.storage.shard_state().move_listen_addr.read().is_some()
+                || crate::shard::moves::records::list_move_records(self.storage.db().as_ref())
+                    .map(|recs| recs.iter().any(|r| r.state.is_active()))
+                    .unwrap_or(false);
+            if needs_move_rt {
+                crate::shard::moves::MoveRuntime::ensure_started(&self.storage)?;
+            }
+        }
         Ok(self)
     }
 

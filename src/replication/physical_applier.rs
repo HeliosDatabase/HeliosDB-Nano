@@ -2515,6 +2515,7 @@ impl Touched {
                 }
             }
             KeyClass::WalEntries
+            | KeyClass::ShardMove
             | KeyClass::WalLastLsn
             | KeyClass::WalCheckpoint
             | KeyClass::WalPrunedThrough

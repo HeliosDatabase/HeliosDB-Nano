@@ -1695,6 +1695,7 @@ impl WriteGate {
         opts: Option<&WriteOptions>,
         attempt: Option<&WriteAttempt>,
     ) -> Result<()> {
+        let mut batch = batch;
         self.check_available_batch(&batch)?;
         if batch.is_empty() && !self.is_open() {
             return Ok(());
@@ -1716,6 +1717,9 @@ impl WriteGate {
             if let Some(weak) = self.shard_engine.get() {
                 if let Some(eng) = weak.upgrade() {
                     crate::shard::guard::verify_write_batch(&eng, &batch)?;
+                    if self.shard_dirty_active() {
+                        crate::shard::moves::dirty_hook::append_dirty_keys_to_batch(&eng, db, &mut batch)?;
+                    }
                 }
             }
         }
@@ -1760,6 +1764,15 @@ impl WriteGate {
         applied
     }
 
+    #[inline]
+    fn shard_dirty_active(&self) -> bool {
+        !crate::shard::guard::is_import_or_drop_permit_active()
+            && self
+                .shard_state
+                .get()
+                .is_some_and(|st| st.map.load().any_exporting_or_handover)
+    }
+
     /// `DB::put` / `DB::put_opt` behind the gate.
     #[track_caller]
     pub fn put<K, V>(&self, db: &DB, key: K, value: V, opts: Option<&WriteOptions>) -> Result<()>
@@ -1769,8 +1782,9 @@ impl WriteGate {
     {
         let key = key.as_ref();
         let value = value.as_ref();
-        if self.delta_ids_installed.load(Ordering::Acquire)
-            && (key.starts_with(b"delta:") || key.starts_with(b"meta:delta:"))
+        if (self.delta_ids_installed.load(Ordering::Acquire)
+            && (key.starts_with(b"delta:") || key.starts_with(b"meta:delta:")))
+            || (key.starts_with(b"data:") && self.shard_dirty_active())
         {
             let mut batch = WriteBatch::default();
             batch.put(key, value);
@@ -1865,8 +1879,9 @@ impl WriteGate {
     #[track_caller]
     pub fn delete<K: AsRef<[u8]>>(&self, db: &DB, key: K, opts: Option<&WriteOptions>) -> Result<()> {
         let key = key.as_ref();
-        if self.delta_ids_installed.load(Ordering::Acquire)
-            && (key.starts_with(b"delta:") || key.starts_with(b"meta:delta:"))
+        if (self.delta_ids_installed.load(Ordering::Acquire)
+            && (key.starts_with(b"delta:") || key.starts_with(b"meta:delta:")))
+            || (key.starts_with(b"data:") && self.shard_dirty_active())
         {
             let mut batch = WriteBatch::default();
             batch.delete(key);

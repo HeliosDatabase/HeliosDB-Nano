@@ -109,6 +109,9 @@ pub enum KeyClass {
     /// `shard:identity`, `shard:map`, and `meta:shardrefver:{table}` — replicated
     /// cluster/shard identity, 16,384-slot ownership map, and reference-table version counters.
     ShardState,
+    /// `shard:move:{id}` and `shard:dirty:{id}:{seq:020}` — durable online slot-range
+    /// move records and source dirty-row delta logs (`shard::moves::records`).
+    ShardMove,
     /// `meta:sequence:{seq}` — sequence definition.
     MetaSequence,
     /// `meta:seqstate:{seq}` — sequence high-water state.
@@ -343,6 +346,9 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:shardclass:", KeyClass::MetaShardKey),
     // storage/shard_catalog.rs `shard_refver_record_key`
     (b"meta:shardrefver:", KeyClass::ShardState),
+    // shard/moves/records.rs `MOVE_RECORD_PREFIX` & `DIRTY_RECORD_PREFIX`
+    (b"shard:move:", KeyClass::ShardMove),
+    (b"shard:dirty:", KeyClass::ShardMove),
     // storage/catalog.rs:4424 `sequence_def_key`
     (b"meta:sequence:", KeyClass::MetaSequence),
     // storage/catalog.rs:4428 `sequence_state_key`
@@ -655,6 +661,16 @@ mod tests {
         (b"meta:shardrefver:countries", KeyClass::ShardState, None),
         (b"shard:identity", KeyClass::ShardState, None),
         (b"shard:map", KeyClass::ShardState, None),
+        (
+            b"shard:move:00000000-0000-0000-0000-000000000001",
+            KeyClass::ShardMove,
+            None,
+        ),
+        (
+            b"shard:dirty:00000000-0000-0000-0000-000000000001:00000000000000000001",
+            KeyClass::ShardMove,
+            None,
+        ),
         (b"meta:sequence:ids", KeyClass::MetaSequence, None),
         (b"meta:seqstate:ids", KeyClass::MetaSeqState, None),
         (b"meta:mv:totals", KeyClass::MetaMv, None),

@@ -205,6 +205,8 @@ pub struct ShardEngineState {
     pub mysql_listener_active: AtomicBool,
     pub move_listener_active: AtomicBool,
     pub move_tls_enabled: AtomicBool,
+    pub move_listen_addr: RwLock<Option<String>>,
+    pub bound_move_addr: RwLock<Option<std::net::SocketAddr>>,
     pub move_token_file: RwLock<Option<PathBuf>>,
     pub move_tls_cert_path: RwLock<Option<PathBuf>>,
     pub move_tls_key_path: RwLock<Option<PathBuf>>,
@@ -219,6 +221,9 @@ pub struct ShardEngineState {
     pub rebalance_imbalance_percent: AtomicU8,
     pub rebalance_max_batch_slots: AtomicU64,
     pub rebalance_metric: RwLock<String>,
+    pub peers: RwLock<Vec<crate::config::ShardPeerConfig>>,
+    pub dirty_seq: AtomicU64,
+    pub move_runtime: parking_lot::Mutex<Option<Arc<super::moves::MoveRuntime>>>,
     pub guard_constructions: AtomicU64,
     pub map: ShardMapHolder,
 }
@@ -272,6 +277,8 @@ impl ShardEngineState {
             mysql_listener_active: AtomicBool::new(false),
             move_listener_active: AtomicBool::new(cfg.move_listen.is_some()),
             move_tls_enabled: AtomicBool::new(cfg.move_tls_enabled),
+            move_listen_addr: RwLock::new(cfg.move_listen.clone()),
+            bound_move_addr: RwLock::new(None),
             move_token_file: RwLock::new(cfg.move_token_file.clone()),
             move_tls_cert_path: RwLock::new(cfg.move_tls_cert_path.clone()),
             move_tls_key_path: RwLock::new(cfg.move_tls_key_path.clone()),
@@ -286,6 +293,9 @@ impl ShardEngineState {
             rebalance_imbalance_percent: AtomicU8::new(cfg.rebalance_imbalance_percent.clamp(1, 100)),
             rebalance_max_batch_slots: AtomicU64::new(u64::from(cfg.rebalance_max_batch_slots.max(1))),
             rebalance_metric: RwLock::new(cfg.rebalance_metric.to_ascii_lowercase()),
+            peers: RwLock::new(cfg.peers.clone()),
+            dirty_seq: AtomicU64::new(0),
+            move_runtime: parking_lot::Mutex::new(None),
             guard_constructions: AtomicU64::new(0),
             map: ShardMapHolder::new(),
         }
@@ -295,6 +305,19 @@ impl ShardEngineState {
     #[inline]
     pub fn is_sharded_node(&self) -> bool {
         self.is_sharded.load(Ordering::Acquire)
+    }
+
+    /// Actual bound `SocketAddr` of the `NSHRD001` move listener, when active.
+    pub fn bound_move_addr(&self) -> Option<std::net::SocketAddr> {
+        *self.bound_move_addr.read()
+    }
+
+    /// Stop any background `MoveRuntime` cleanly before engine shutdown.
+    pub fn stop_runtimes(&self) {
+        if let Some(rt) = self.move_runtime.lock().take() {
+            rt.stop();
+        }
+        self.move_listener_active.store(false, Ordering::Release);
     }
 
     /// Update live reloadable `[shard]` settings without restarting.
@@ -539,7 +562,10 @@ pub fn init_engine_shard_state(engine: &StorageEngine, writes: bool) -> Result<(
     *engine.shard_state().identity.write() = effective_ident;
     engine.shard_state().is_sharded.store(is_sharded, Ordering::Release);
 
-    // 3. Replicated `shard:map` (plus crash recovery of `handover` -> `exporting` per Section 12.8)
+    // 3. Replicated `shard:map` + `shard:dirty:` seq seed + crash recovery of `handover` -> `exporting` (§12.8)
+    let max_dirty = super::moves::records::max_dirty_sequence_in_db(engine.db().as_ref())?;
+    engine.shard_state().dirty_seq.store(max_dirty, Ordering::Release);
+
     if let Some(mut map) = read_map_from_db(engine.db().as_ref())? {
         let had_handover = map.ranges.iter().any(|r| r.state == SlotState::Handover);
         if writes && had_handover {
@@ -552,6 +578,17 @@ pub fn init_engine_shard_state(engine: &StorageEngine, writes: bool) -> Result<(
             let encoded = map.encode()?;
             let mut batch = WriteBatch::default();
             batch.put(SHARD_MAP_KEY, &encoded);
+            if let Ok(move_recs) = super::moves::records::list_move_records(engine.db().as_ref()) {
+                for mut mrec in move_recs {
+                    if mrec.side == super::moves::MoveSide::Source && mrec.state == super::moves::MoveState::Handover {
+                        mrec.state = super::moves::MoveState::Exporting;
+                        mrec.updated_at = now_unix_micros();
+                        if let Ok(enc_m) = mrec.encode() {
+                            batch.put(super::moves::records::move_record_key(mrec.move_id), enc_m);
+                        }
+                    }
+                }
+            }
             let mut opts = WriteOptions::default();
             if !engine.is_in_memory() {
                 opts.set_sync(true);
@@ -859,4 +896,11 @@ pub(crate) fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub(crate) fn now_unix_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as i64
 }

@@ -14,7 +14,7 @@ use super::identity::{now_unix_secs, validate_shard_id, write_identity_record, C
 use super::map::{install_map, ShardMap, SlotRange, SlotState};
 use crate::standby_posture::current_sequence;
 use crate::storage::shard_catalog::any_sharded_table_has_rows;
-use crate::{EmbeddedDatabase, Error, Result, Schema, Tuple};
+use crate::{Column, DataType, EmbeddedDatabase, Error, Result, Schema, Tuple, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShardStatement {
@@ -23,6 +23,54 @@ pub enum ShardStatement {
     ResetShardId,
     SetMap(SetMapSpec),
     ConfirmMap(Option<u64>),
+    ImportRange {
+        first: u16,
+        last: u16,
+        addresses: Vec<String>,
+    },
+    ImportAbort {
+        first: u16,
+        last: u16,
+        force: bool,
+    },
+    ImportFinalizeForce {
+        first: u16,
+        last: u16,
+    },
+    ExportFinalize(ExportFinalizeSpec),
+    ExportAbort {
+        first: u16,
+        last: u16,
+    },
+    AlterMoveAbort {
+        first: u16,
+        last: u16,
+    },
+    DropRange {
+        first: u16,
+        last: u16,
+        force: bool,
+    },
+    Rebalancer(RebalancerAction),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportFinalizeSpec {
+    pub first: u16,
+    pub last: u16,
+    pub target_shard: Option<String>,
+    pub version: Option<u64>,
+    pub timeout_ms: u64,
+    pub max_lag: u64,
+    pub verify: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebalancerAction {
+    Enable,
+    Disable,
+    Step,
+    Check,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +120,23 @@ pub fn parse_shard_statement(sql: &str) -> Option<Result<ShardStatement>> {
     }
     if let Some(rest) = strip_kw_chain(trimmed, &["ALTER", "SHARD", "MAP"]) {
         return Some(parse_alter_shard_map(rest));
+    }
+    if let Some(rest) = strip_kw_chain(trimmed, &["ALTER", "SHARD", "MOVE"]) {
+        return Some(parse_alter_shard_move(rest));
+    }
+    if let Some(rest) = strip_kw_chain(trimmed, &["ALTER", "SHARD", "REBALANCER"])
+        .or_else(|| strip_kw_chain(trimmed, &["HELIOS", "SHARD", "REBALANCE"]))
+    {
+        return Some(parse_rebalancer_statement(rest));
+    }
+    if let Some(rest) = strip_kw_chain(trimmed, &["IMPORT", "SHARD", "RANGE"]) {
+        return Some(parse_import_shard_range(rest));
+    }
+    if let Some(rest) = strip_kw_chain(trimmed, &["EXPORT", "SHARD", "RANGE"]) {
+        return Some(parse_export_shard_range(rest));
+    }
+    if let Some(rest) = strip_kw_chain(trimmed, &["DROP", "SHARD", "RANGE"]) {
+        return Some(parse_drop_shard_range(rest));
     }
     None
 }
@@ -194,6 +259,243 @@ fn parse_alter_shard_map(rest: &str) -> Result<ShardStatement> {
     Err(Error::sql_parse(format!("unrecognized ALTER SHARD MAP clause: {tail}")))
 }
 
+fn split_leading_slot_range(raw: &str) -> Result<((u16, u16), &str)> {
+    let s = raw.trim();
+    if let Some(after_open) = s.strip_prefix('(') {
+        let Some((inside, after_close)) = after_open.split_once(')') else {
+            return Err(Error::sql_parse("unclosed '(' in slot range"));
+        };
+        let range_str = format!("({inside})");
+        let range = parse_single_slot_range(&range_str)?;
+        return Ok((range, after_close.trim()));
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    let token = s.get(..end).unwrap_or(s);
+    let rest = s.get(end..).unwrap_or("").trim();
+    let range = parse_single_slot_range(token)?;
+    Ok((range, rest))
+}
+
+fn parse_import_shard_range(rest: &str) -> Result<ShardStatement> {
+    let ((first, last), tail) = split_leading_slot_range(rest)?;
+    if let Some(after_from) = strip_kw_chain(tail, &["FROM"]) {
+        let raw_addrs = unquote_single(after_from.trim())
+            .ok_or_else(|| Error::sql_parse("IMPORT SHARD RANGE ... FROM expects a single-quoted address list"))?;
+        let addresses: Vec<String> = raw_addrs
+            .split(',')
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        if addresses.is_empty() {
+            return Err(Error::sql_state(
+                "22023",
+                "IMPORT SHARD RANGE FROM requires at least one host:port endpoint",
+            ));
+        }
+        return Ok(ShardStatement::ImportRange { first, last, addresses });
+    }
+    if let Some(after_abort) = strip_kw_chain(tail, &["ABORT"]) {
+        let rem = after_abort.trim();
+        if rem.is_empty() {
+            return Ok(ShardStatement::ImportAbort {
+                first,
+                last,
+                force: false,
+            });
+        }
+        if rem.eq_ignore_ascii_case("FORCE") {
+            return Ok(ShardStatement::ImportAbort {
+                first,
+                last,
+                force: true,
+            });
+        }
+        return Err(Error::sql_parse(format!(
+            "unexpected tokens after IMPORT SHARD RANGE ABORT: {rem}"
+        )));
+    }
+    if let Some(after_fin) = strip_kw_chain(tail, &["FINALIZE", "FORCE"]) {
+        if !after_fin.trim().is_empty() {
+            return Err(Error::sql_parse(format!(
+                "unexpected tokens after IMPORT SHARD RANGE FINALIZE FORCE: {}",
+                after_fin.trim()
+            )));
+        }
+        return Ok(ShardStatement::ImportFinalizeForce { first, last });
+    }
+    Err(Error::sql_parse(format!(
+        "expected FROM '<addr>', ABORT [FORCE], or FINALIZE FORCE after IMPORT SHARD RANGE: {tail}"
+    )))
+}
+
+fn parse_leading_u64<'a>(raw: &'a str, ctx: &str) -> Result<(u64, &'a str)> {
+    let s = raw.trim();
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    let tok = s.get(..end).unwrap_or("");
+    let val = tok
+        .parse::<u64>()
+        .map_err(|_| Error::sql_state("22023", format!("invalid integer {tok:?} in {ctx}")))?;
+    let rem = s.get(end..).unwrap_or("").trim();
+    Ok((val, rem))
+}
+
+fn parse_export_shard_range(rest: &str) -> Result<ShardStatement> {
+    let ((first, last), mut tail) = split_leading_slot_range(rest)?;
+    if let Some(after_abort) = strip_kw_chain(tail, &["ABORT"]) {
+        if !after_abort.trim().is_empty() {
+            return Err(Error::sql_parse(format!(
+                "unexpected tokens after EXPORT SHARD RANGE ABORT: {}",
+                after_abort.trim()
+            )));
+        }
+        return Ok(ShardStatement::ExportAbort { first, last });
+    }
+
+    let mut target_shard: Option<String> = None;
+    if let Some(after_to) = strip_kw_chain(tail, &["TO"]) {
+        let s = after_to.trim();
+        let Some(after_quote) = s.strip_prefix('\'') else {
+            return Err(Error::sql_parse(
+                "EXPORT SHARD RANGE ... TO expects a single-quoted target shard_id",
+            ));
+        };
+        let mut idx = 0usize;
+        let bytes = after_quote.as_bytes();
+        let mut closed_at = None;
+        while idx < bytes.len() {
+            if bytes.get(idx) == Some(&b'\'') {
+                if bytes.get(idx + 1) == Some(&b'\'') {
+                    idx += 2;
+                    continue;
+                }
+                closed_at = Some(idx);
+                break;
+            }
+            idx += 1;
+        }
+        let Some(end_q) = closed_at else {
+            return Err(Error::sql_parse("unterminated string literal in TO clause"));
+        };
+        let shard_val = after_quote.get(..end_q).unwrap_or("").replace("''", "'");
+        validate_shard_id(&shard_val)?;
+        target_shard = Some(shard_val);
+        tail = after_quote.get(end_q + 1..).unwrap_or("").trim();
+    }
+
+    let Some(mut opts) = strip_kw_chain(tail, &["FINALIZE"]) else {
+        return Err(Error::sql_parse(format!(
+            "expected FINALIZE or ABORT in EXPORT SHARD RANGE: {tail}"
+        )));
+    };
+    let mut version: Option<u64> = None;
+    let mut timeout_ms: u64 = 10_000;
+    let mut max_lag: u64 = 10_000;
+    let mut verify = false;
+
+    loop {
+        opts = opts.trim();
+        if opts.is_empty() {
+            break;
+        }
+        if let Some(after_ver) = strip_kw_chain(opts, &["VERSION"]) {
+            let (v, rem) = parse_leading_u64(after_ver, "FINALIZE VERSION")?;
+            if v == 0 {
+                return Err(Error::sql_state("22023", "FINALIZE VERSION must be >= 1"));
+            }
+            version = Some(v);
+            opts = rem;
+            continue;
+        }
+        if let Some(after_to) = strip_kw_chain(opts, &["TIMEOUT"]) {
+            let (ms, rem) = parse_leading_u64(after_to, "FINALIZE TIMEOUT")?;
+            timeout_ms = ms.max(1);
+            opts = rem;
+            continue;
+        }
+        if let Some(after_lag) = strip_kw_chain(opts, &["MAX", "LAG"]) {
+            let (lag, rem) = parse_leading_u64(after_lag, "FINALIZE MAX LAG")?;
+            max_lag = lag;
+            opts = rem;
+            continue;
+        }
+        if let Some(after_v) = strip_kw_chain(opts, &["VERIFY"]) {
+            verify = true;
+            opts = after_v;
+            continue;
+        }
+        return Err(Error::sql_parse(format!(
+            "unrecognized EXPORT SHARD RANGE FINALIZE option: {opts}"
+        )));
+    }
+
+    Ok(ShardStatement::ExportFinalize(ExportFinalizeSpec {
+        first,
+        last,
+        target_shard,
+        version,
+        timeout_ms,
+        max_lag,
+        verify,
+    }))
+}
+
+fn parse_alter_shard_move(rest: &str) -> Result<ShardStatement> {
+    let ((first, last), tail) = split_leading_slot_range(rest)?;
+    if let Some(after_abort) = strip_kw_chain(tail, &["ABORT"]) {
+        if !after_abort.trim().is_empty() {
+            return Err(Error::sql_parse(format!(
+                "unexpected tokens after ALTER SHARD MOVE ABORT: {}",
+                after_abort.trim()
+            )));
+        }
+        return Ok(ShardStatement::AlterMoveAbort { first, last });
+    }
+    Err(Error::sql_parse(format!(
+        "expected ABORT after ALTER SHARD MOVE (first, last): {tail}"
+    )))
+}
+
+fn parse_drop_shard_range(rest: &str) -> Result<ShardStatement> {
+    let ((first, last), tail) = split_leading_slot_range(rest)?;
+    let rem = tail.trim();
+    if rem.is_empty() {
+        return Ok(ShardStatement::DropRange {
+            first,
+            last,
+            force: false,
+        });
+    }
+    if rem.eq_ignore_ascii_case("FORCE") {
+        return Ok(ShardStatement::DropRange {
+            first,
+            last,
+            force: true,
+        });
+    }
+    Err(Error::sql_parse(format!(
+        "unexpected tokens after DROP SHARD RANGE: {rem}"
+    )))
+}
+
+fn parse_rebalancer_statement(rest: &str) -> Result<ShardStatement> {
+    let kw = rest.trim();
+    if kw.eq_ignore_ascii_case("ENABLE") {
+        return Ok(ShardStatement::Rebalancer(RebalancerAction::Enable));
+    }
+    if kw.eq_ignore_ascii_case("DISABLE") {
+        return Ok(ShardStatement::Rebalancer(RebalancerAction::Disable));
+    }
+    if kw.eq_ignore_ascii_case("STEP") {
+        return Ok(ShardStatement::Rebalancer(RebalancerAction::Step));
+    }
+    if kw.eq_ignore_ascii_case("CHECK") {
+        return Ok(ShardStatement::Rebalancer(RebalancerAction::Check));
+    }
+    Err(Error::sql_parse(format!(
+        "expected ENABLE, DISABLE, STEP, or CHECK after ALTER SHARD REBALANCER, got {kw:?}"
+    )))
+}
+
 /// Parse a single slot range written either as `(first, last)` or `first..=last`.
 pub fn parse_single_slot_range(raw: &str) -> Result<(u16, u16)> {
     let s = raw.trim();
@@ -313,22 +615,20 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
-    /// Refuse `ALTER SYSTEM SET CLUSTER ID | SHARD ID` inside a session transaction block (`25001`).
+    /// Refuse shard administrative DDL/move statements inside a session transaction block (`25001`).
     pub(crate) fn refuse_shard_statement_in_session_transaction(sql: &str) -> Result<()> {
-        if let Some(Ok(
-            ShardStatement::SetClusterId(_)
-            | ShardStatement::SetShardId(_)
-            | ShardStatement::ResetShardId
-            | ShardStatement::SetMap(_)
-            | ShardStatement::ConfirmMap(_),
-        )) = parse_shard_statement(sql)
-        {
+        if let Some(Ok(_)) = parse_shard_statement(sql) {
             return Err(Error::sql_state(
                 "25001",
                 "shard administrative statement cannot run inside a transaction block",
             ));
         }
         Ok(())
+    }
+
+    /// Actual bound `SocketAddr` of this database's `NSHRD001` move listener, when active.
+    pub fn shard_move_listen_addr(&self) -> Option<std::net::SocketAddr> {
+        self.storage.shard_state().bound_move_addr()
     }
 
     pub(crate) fn try_handle_shard_statement(&self, sql: &str) -> Result<Option<u64>> {
@@ -342,23 +642,30 @@ impl EmbeddedDatabase {
                 "shard administrative statement cannot run inside a transaction block",
             ));
         }
-        self.execute_shard_statement(stmt)?;
-        Ok(Some(0))
+        let rows = self.execute_shard_statement(stmt)?;
+        Ok(Some(rows.map_or(0, |(r, _)| r.len() as u64)))
     }
 
     pub(crate) fn try_handle_shard_query(&self, sql: &str) -> Result<Option<(Vec<Tuple>, Arc<Schema>)>> {
-        if let Some(count) = self.try_handle_shard_statement(sql)? {
-            let _ = count;
-            return Ok(Some((Vec::new(), Self::empty_result_schema())));
+        let Some(parsed) = parse_shard_statement(sql) else {
+            if let Some(count) = self.try_handle_shard_alter_table(sql)? {
+                let _ = count;
+                return Ok(Some((Vec::new(), Self::empty_result_schema())));
+            }
+            return Ok(None);
+        };
+        let stmt = parsed?;
+        if self.global_txn_visible() {
+            return Err(Error::sql_state(
+                "25001",
+                "shard administrative statement cannot run inside a transaction block",
+            ));
         }
-        if let Some(count) = self.try_handle_shard_alter_table(sql)? {
-            let _ = count;
-            return Ok(Some((Vec::new(), Self::empty_result_schema())));
-        }
-        Ok(None)
+        let res = self.execute_shard_statement(stmt)?;
+        Ok(Some(res.unwrap_or_else(|| (Vec::new(), Self::empty_result_schema()))))
     }
 
-    fn execute_shard_statement(&self, stmt: ShardStatement) -> Result<()> {
+    fn execute_shard_statement(&self, stmt: ShardStatement) -> Result<Option<(Vec<Tuple>, Arc<Schema>)>> {
         match stmt {
             ShardStatement::SetClusterId(raw_uuid) => {
                 self.require_shard_admin("ALTER SYSTEM SET CLUSTER ID")?;
@@ -388,7 +695,7 @@ impl EmbeddedDatabase {
                 next.cluster_id = parsed.to_string();
                 next.cluster_id_origin = ClusterIdOrigin::Joined;
                 write_identity_record(&self.storage, &next)?;
-                Ok(())
+                Ok(None)
             }
             ShardStatement::SetShardId(shard_id) => {
                 self.require_shard_admin("ALTER SYSTEM SET SHARD ID")?;
@@ -410,7 +717,7 @@ impl EmbeddedDatabase {
                 next.shard_id_set_at = Some(now_unix_secs() as i64);
                 write_identity_record(&self.storage, &next)?;
                 self.invalidate_plan_cache();
-                Ok(())
+                Ok(None)
             }
             ShardStatement::ResetShardId => {
                 self.require_shard_admin("ALTER SYSTEM RESET SHARD ID")?;
@@ -432,7 +739,7 @@ impl EmbeddedDatabase {
                     install_map(&self.storage, ShardMap::default())?;
                 }
                 self.invalidate_plan_cache();
-                Ok(())
+                Ok(None)
             }
             ShardStatement::ConfirmMap(expected_v) => {
                 self.require_shard_admin("ALTER SHARD MAP CONFIRM")?;
@@ -465,12 +772,112 @@ impl EmbeddedDatabase {
                 updated.confirmed = true;
                 install_map(&self.storage, updated)?;
                 self.invalidate_plan_cache();
-                Ok(())
+                Ok(None)
             }
             ShardStatement::SetMap(spec) => {
                 self.require_shard_admin("ALTER SHARD MAP")?;
                 self.require_writable_node_for_shard_admin("ALTER SHARD MAP")?;
-                self.apply_set_shard_map(spec)
+                self.apply_set_shard_map(spec)?;
+                Ok(None)
+            }
+            ShardStatement::ImportRange { first, last, addresses } => {
+                self.require_shard_admin("IMPORT SHARD RANGE")?;
+                self.require_writable_node_for_shard_admin("IMPORT SHARD RANGE")?;
+                super::moves::execute_import_range(&self.storage, first, last, addresses)?;
+                self.invalidate_plan_cache();
+                Ok(None)
+            }
+            ShardStatement::ImportAbort { first, last, force } => {
+                self.require_shard_admin("IMPORT SHARD RANGE ABORT")?;
+                self.require_writable_node_for_shard_admin("IMPORT SHARD RANGE ABORT")?;
+                super::moves::execute_abort_move(
+                    &self.storage,
+                    first,
+                    last,
+                    Some(super::moves::MoveSide::Target),
+                    force,
+                )?;
+                self.invalidate_plan_cache();
+                Ok(None)
+            }
+            ShardStatement::ImportFinalizeForce { first, last } => {
+                self.require_shard_admin("IMPORT SHARD RANGE FINALIZE FORCE")?;
+                self.require_writable_node_for_shard_admin("IMPORT SHARD RANGE FINALIZE FORCE")?;
+                super::moves::execute_import_finalize_force(&self.storage, first, last)?;
+                self.invalidate_plan_cache();
+                self.mark_sharded_mvs_stale();
+                Ok(None)
+            }
+            ShardStatement::ExportFinalize(spec) => {
+                self.require_shard_admin("EXPORT SHARD RANGE FINALIZE")?;
+                self.require_writable_node_for_shard_admin("EXPORT SHARD RANGE FINALIZE")?;
+                let sum = super::moves::execute_export_finalize(
+                    &self.storage,
+                    spec.first,
+                    spec.last,
+                    spec.target_shard.as_deref(),
+                    spec.version,
+                    spec.timeout_ms,
+                    spec.max_lag,
+                    spec.verify,
+                )?;
+                self.invalidate_plan_cache();
+                self.mark_sharded_mvs_stale();
+                let schema = Arc::new(Schema::new(vec![
+                    Column::new("move_id", DataType::Text),
+                    Column::new("first_slot", DataType::Int4),
+                    Column::new("last_slot", DataType::Int4),
+                    Column::new("handover_position", DataType::Text),
+                    Column::new("shard_map_version", DataType::Int8),
+                    Column::new("target_shard_id", DataType::Text),
+                    Column::new("freeze_ms", DataType::Int8),
+                    Column::new("no_server_ms", DataType::Int8),
+                ]));
+                let row = Tuple::new(vec![
+                    Value::String(sum.move_id.to_string()),
+                    Value::Int4(i32::from(sum.first_slot)),
+                    Value::Int4(i32::from(sum.last_slot)),
+                    Value::String(sum.handover_position),
+                    Value::Int8(sum.shard_map_version as i64),
+                    Value::String(sum.target_shard_id),
+                    Value::Int8(sum.freeze_ms),
+                    Value::Int8(sum.no_server_ms),
+                ]);
+                Ok(Some((vec![row], schema)))
+            }
+            ShardStatement::ExportAbort { first, last } => {
+                self.require_shard_admin("EXPORT SHARD RANGE ABORT")?;
+                self.require_writable_node_for_shard_admin("EXPORT SHARD RANGE ABORT")?;
+                super::moves::execute_abort_move(
+                    &self.storage,
+                    first,
+                    last,
+                    Some(super::moves::MoveSide::Source),
+                    false,
+                )?;
+                self.invalidate_plan_cache();
+                Ok(None)
+            }
+            ShardStatement::AlterMoveAbort { first, last } => {
+                self.require_shard_admin("ALTER SHARD MOVE ABORT")?;
+                self.require_writable_node_for_shard_admin("ALTER SHARD MOVE ABORT")?;
+                super::moves::execute_abort_move(&self.storage, first, last, None, false)?;
+                self.invalidate_plan_cache();
+                Ok(None)
+            }
+            ShardStatement::DropRange { first, last, force } => {
+                self.require_shard_admin("DROP SHARD RANGE")?;
+                self.require_writable_node_for_shard_admin("DROP SHARD RANGE")?;
+                super::moves::execute_drop_shard_range(&self.storage, first, last, force)?;
+                self.invalidate_plan_cache();
+                Ok(None)
+            }
+            ShardStatement::Rebalancer(action) => {
+                self.require_shard_admin("ALTER SHARD REBALANCER")?;
+                if !matches!(action, RebalancerAction::Check) {
+                    self.require_writable_node_for_shard_admin("ALTER SHARD REBALANCER")?;
+                }
+                super::execute_rebalancer_statement(self, action)
             }
         }
     }
