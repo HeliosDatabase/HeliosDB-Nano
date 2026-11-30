@@ -39,18 +39,13 @@ Prebuilt release binaries require no Rust toolchain.
 | `encryption` | ✅ | TDE at-rest (AES-256-GCM) | Encrypted storage |
 | `vector-search` | ✅ | HNSW indexing, PQ codebook | Similarity search |
 | `ring-crypto` | ✅ | `ring` + BLAKE3 | Standard crypto provider |
-| `ha-tier1` | ✅ | Physical WAL over one replication port, sync/semi-sync commits (no failover/promotion yet) | Read-only physical standby (active-passive) |
+| `ha-tier1` | ✅ | Physical WAL replication, sync/semi-sync commits, WAL archiving, online promotion (`pg_promote`), `SWITCHOVER`, and `FENCE`/`DEMOTE` | Physical standby & online HA (active-passive) |
 | `code-graph` | — | tree-sitter (rust/python/ts/go/md/sql), `_hdb_code_*` tables, LSP API | Index source code |
 | `graph-rag` | — | `_hdb_graph_*` schema, seed+expand+rerank API; **implies `code-graph`** | RAG knowledge graph |
 | `code-embed` | — | fastembed-rs (ONNX), local in-process embedder; **implies `code-graph`** | Embed without external HTTP service |
 | `mcp-endpoint` | — | JSON-RPC 2.0 dispatcher, stdio/HTTP/WS, 17-tool catalog | MCP server for AI agents |
 | `fips` | — (exclusive with `ring-crypto`) | AWS-LC FIPS #4816 + SHA-256 + PBKDF2 | FIPS 140-3 compliance |
-| `ha-tier2` | — | Deprecated: selects nothing beyond `ha-tier1` (no multi-primary, sharding, cross-node dedup or branch-to-server sync exists) | Nothing — do not rely on it |
-| `ha-tier3` | — | Deprecated: selects nothing beyond `ha-tier1` (no multi-primary, sharding, cross-node dedup or branch-to-server sync exists) | Nothing — do not rely on it |
-| `ha-dedup` | — | Deprecated: selects nothing beyond `ha-tier1` (no multi-primary, sharding, cross-node dedup or branch-to-server sync exists) | Nothing — do not rely on it |
-| `ha-ab-testing` | — | Branch-to-experiment routing | A/B test branches |
-| `ha-branch-replication` | — | Deprecated: selects nothing beyond `ha-tier1` (no multi-primary, sharding, cross-node dedup or branch-to-server sync exists) | Nothing — do not rely on it |
-| `ha-full` | — | Bundle: `ha-tier1 + ha-ab-testing` (plus the deprecated names) | Physical standby + A/B routing |
+| `ha-full` | — | Convenience alias for `ha-tier1` | Physical standby & online HA |
 | `compression` | — | MySQL wire-protocol packet compression (zlib via flate2) | Bandwidth on slow links |
 | `server` | — | Server-mode async runtime knobs | Heavyweight server build |
 

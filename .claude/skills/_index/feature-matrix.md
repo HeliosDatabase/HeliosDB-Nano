@@ -15,7 +15,7 @@ Authoritative source: `Cargo.toml:189-299`. Re-check with `cargo info heliosdb-n
 | `encryption` | TDE at-rest (AES-256-GCM) | `heliosdb-nano-server` (encryption config) |
 | `vector-search` | HNSW indexing, PQ codebook | `heliosdb-nano-vector`, `heliosdb-nano-mcp` (`hybrid_search`), `heliosdb-nano-graph-rag` |
 | `ring-crypto` | `ring` + BLAKE3 crypto provider | `heliosdb-nano-server` (TLS, password hashing) |
-| `ha-tier1` | Read-only physical standby over one replication port; sync/semi-sync commits (no failover/promotion yet) | `heliosdb-nano-server` (HA recipes), `heliosdb-nano-deploy` |
+| `ha-tier1` | Physical standby over one replication port, sync/semi-sync commits, online promotion (`pg_promote`), `SWITCHOVER`, `FENCE`/`DEMOTE`, and online HA settings | `heliosdb-nano-server` (HA recipes), `heliosdb-nano-deploy` |
 
 ## Optional features
 
@@ -44,17 +44,12 @@ cargo install heliosdb-nano \
     --features fips,encryption,vector-search,ha-tier1
 ```
 
-## HA tiers
+## HA features
 
 | Feature | Adds | Implies | Skills |
 |---------|------|---------|--------|
-| `ha-tier1` (default) | Read-only physical standby (active-passive), physical WAL over one replication port | — | `heliosdb-nano-server` |
-| `ha-tier2` | Deprecated: selects nothing beyond `ha-tier1` | `ha-tier1` | — |
-| `ha-tier3` | Deprecated: selects nothing beyond `ha-tier1` | `ha-tier1` | — |
-| `ha-dedup` | Deprecated: selects nothing beyond `ha-tier1` | `ha-tier1` | — |
-| `ha-ab-testing` | Branch-to-experiment routing | — | `heliosdb-nano-branches`, `heliosdb-nano-server` |
-| `ha-branch-replication` | Deprecated: selects nothing beyond `ha-tier1` | `ha-tier1` | — |
-| `ha-full` | Bundle: all `ha-*` features | (all of the above) | `heliosdb-nano-server`, `heliosdb-nano-deploy` |
+| `ha-tier1` (default) | Physical standby (active-passive), WAL archiving, online promotion, switchover, fencing, and online HA operations | — | `heliosdb-nano-server` |
+| `ha-full` | Convenience bundle alias for `ha-tier1` | `ha-tier1` | `heliosdb-nano-server`, `heliosdb-nano-deploy` |
 
 ## Build presets (common combinations)
 
@@ -78,7 +73,7 @@ cargo install heliosdb-nano \
 | `heliosdb-nano-schema` | (none) | `vector-search` for HNSW DDL (default) |
 | `heliosdb-nano-query` | (none) | — |
 | `heliosdb-nano-transactions` | (none) | — |
-| `heliosdb-nano-branches` | (none) | `ha-ab-testing` |
+| `heliosdb-nano-branches` | (none) | — |
 | `heliosdb-nano-time-travel` | (none) | — |
 | `heliosdb-nano-backup` | (none) | — |
 | `heliosdb-nano-vector` | `vector-search` (default) | `code-embed` for in-process embedder |

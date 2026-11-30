@@ -369,10 +369,6 @@ should fork, test, and discard. If an agent merges, it should dry-run first
 (`MERGE BRANCH … WITH (dry_run = true)` or `hdb_branch_diff`) and keep the default
 `fail` strategy, so a row main changed meanwhile is never silently overwritten.
 
-### Recipe 5: A/B experiment routing (`ha-ab-testing` feature)
-With `--features ha-ab-testing`, branches can be wired to traffic-split experiment
-rules. See `docs/guides/ha_cluster_tutorial.md` and the `heliosdb-nano-server` skill.
-
 ## Pitfalls
 - **Conflict detection is into main only** (from a branch of main, time travel on). Into a branch a row
   both sides changed is last-writer-wins, the branch being last.

@@ -842,20 +842,23 @@ heliosdb-nano start --data-dir /srv/nano/standby --port 5442 --http-port 8081 \
   `needs_recovery`, refusing data reads with SQLSTATE 55000 that names the reason. It is rebuilt by
   starting it on a new, empty data directory. An interrupted bootstrap copy resumes where it
   stopped (the primary leases the snapshot for `[replication] snapshot_export_lease_secs`).
-- **Limits of this release**: no promotion or failover yet (`SWITCHOVER` is refused); writes are
-  never forwarded from a standby; key rotation is not supported with standbys attached; a 4.41.x
-  logical standby directory is not converted — rebuild it once.
+- **Online HA administration**: promote a running standby (`SELECT pg_promote(true, 60)` or
+  `heliosdb-nano promote`), run a zero-data-loss planned switchover (`SWITCHOVER TO`), fence/unfence or
+  demote a node for proxy-driven failover (`FENCE`, `UNFENCE`, `DEMOTE TO`), re-point standbys
+  (`ALTER REPLICATION SET PRIMARY`), manage standby membership (`REMOVE`/`REFUSE`/`ADMIT STANDBY`),
+  enable/disable primary replication (`ALTER REPLICATION SET ROLE PRIMARY | STANDALONE`), and tune
+  `sync_mode` / `min_acks` / `max_standby_lag` online without restarts.
+- **Current scope**: writes are never forwarded from a standby; key rotation is not supported while
+  standbys are attached; a 4.41.x logical standby directory is not converted — rebuild it once.
 
-Full guide: [docs/guides/physical-standby.md](docs/guides/physical-standby.md).
+Full guides: [docs/guides/physical-standby.md](docs/guides/physical-standby.md) and [docs/guides/ha-operations.md](docs/guides/ha-operations.md).
 
-Optional HA features (opt-in at compile time):
+HA Cargo features:
 
 | Flag | Description |
 |------|-------------|
-| `ha-tier1` | Physical standby — **enabled by default** |
-| `ha-ab-testing` | Branch-based experiment routing |
-| `ha-full` | `ha-tier1` + `ha-ab-testing` (plus the deprecated names below) |
-| `ha-tier2`, `ha-tier3`, `ha-dedup`, `ha-branch-replication` | Deprecated: select nothing beyond `ha-tier1`; kept so existing builds work |
+| `ha-tier1` | Physical standby, WAL archiving, online promotion, switchover, and fencing — **enabled by default** |
+| `ha-full` | Convenience alias for `ha-tier1` |
 
 Multi-primary replication and sharding are on the roadmap; no release contains
 them. `SELECT * FROM hdb_features` (also under its older name `heliosdb_features`, or `\version` in the shell) lists what a
