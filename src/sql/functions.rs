@@ -290,16 +290,59 @@ impl FunctionRegistry {
         Ok(())
     }
 
-    /// Get a function by name
+    /// Get a function by name (with internal metadata header stripped and dialect surfaced).
     pub fn get_function(&self, name: &str) -> Option<StoredFunction> {
-        let functions = self.functions.read().ok()?;
-        functions.get(&name.to_lowercase()).cloned()
+        let (mut func, meta) = self.get_function_with_meta(name)?;
+        let (clean_body, _) = super::procedural::meta::unpack_body(&func.body);
+        if let Some(my) = meta.mysql {
+            func.language = "mysql".to_string();
+            func.body = if my.raw_body.is_empty() {
+                clean_body.to_string()
+            } else {
+                my.raw_body
+            };
+        } else {
+            func.body = clean_body.to_string();
+        }
+        Some(func)
     }
 
-    /// Get a procedure by name
+    /// Get a function together with its parsed [`super::procedural::meta::RoutineMeta`],
+    /// preserving the exact stored body text for `routine_cache` lookups.
+    pub fn get_function_with_meta(&self, name: &str) -> Option<(StoredFunction, super::procedural::meta::RoutineMeta)> {
+        let functions = self.functions.read().ok()?;
+        let stored = functions.get(&name.to_lowercase()).cloned()?;
+        let (_, meta) = super::procedural::meta::unpack_body(&stored.body);
+        Some((stored, meta))
+    }
+
+    /// Get a procedure by name (with internal metadata header stripped and dialect surfaced).
     pub fn get_procedure(&self, name: &str) -> Option<StoredProcedure> {
+        let (mut proc, meta) = self.get_procedure_with_meta(name)?;
+        let (clean_body, _) = super::procedural::meta::unpack_body(&proc.body);
+        if let Some(my) = meta.mysql {
+            proc.language = "mysql".to_string();
+            proc.body = if my.raw_body.is_empty() {
+                clean_body.to_string()
+            } else {
+                my.raw_body
+            };
+        } else {
+            proc.body = clean_body.to_string();
+        }
+        Some(proc)
+    }
+
+    /// Get a procedure together with its parsed [`super::procedural::meta::RoutineMeta`],
+    /// preserving the exact stored body text for `routine_cache` lookups.
+    pub fn get_procedure_with_meta(
+        &self,
+        name: &str,
+    ) -> Option<(StoredProcedure, super::procedural::meta::RoutineMeta)> {
         let procedures = self.procedures.read().ok()?;
-        procedures.get(&name.to_lowercase()).cloned()
+        let stored = procedures.get(&name.to_lowercase()).cloned()?;
+        let (_, meta) = super::procedural::meta::unpack_body(&stored.body);
+        Some((stored, meta))
     }
 
     pub(crate) fn begin_function_drop(
@@ -358,22 +401,26 @@ impl FunctionRegistry {
         })
     }
 
-    // Preserve the public Option lookup and its healthy map/body-clone cost.
-    // Only a negative invocation lookup consults the cold unresolved-name fence.
-    fn get_function_checked(&self, name: &str) -> Result<Option<StoredFunction>> {
-        let function = self.get_function(name);
-        if function.is_none() {
+    fn get_function_with_meta_checked(
+        &self,
+        name: &str,
+    ) -> Result<Option<(StoredFunction, super::procedural::meta::RoutineMeta)>> {
+        let found = self.get_function_with_meta(name);
+        if found.is_none() {
             self.check_routine_available("function", &name.to_lowercase())?;
         }
-        Ok(function)
+        Ok(found)
     }
 
-    fn get_procedure_checked(&self, name: &str) -> Result<Option<StoredProcedure>> {
-        let procedure = self.get_procedure(name);
-        if procedure.is_none() {
+    fn get_procedure_with_meta_checked(
+        &self,
+        name: &str,
+    ) -> Result<Option<(StoredProcedure, super::procedural::meta::RoutineMeta)>> {
+        let found = self.get_procedure_with_meta(name);
+        if found.is_none() {
             self.check_routine_available("procedure", &name.to_lowercase())?;
         }
-        Ok(procedure)
+        Ok(found)
     }
 
     pub(crate) fn function_exists_checked(&self, name: &str) -> Result<bool> {
@@ -432,48 +479,25 @@ impl FunctionRegistry {
             .unwrap_or_default()
     }
 
-    /// Execute a stored function with arguments
+    /// Execute a stored function with arguments (scalar invocation).
     pub fn execute_function(
         &self,
         name: &str,
         args: &[Value],
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<Value> {
-        let func = self
-            .get_function_checked(name)?
+        let (func, meta) = self
+            .get_function_with_meta_checked(name)?
             .ok_or_else(|| Error::query_execution(format!("Function '{}' does not exist", name)))?;
 
-        // Validate argument count
-        let required_params: Vec<_> = func
-            .params
-            .iter()
-            .filter(|p| p.default.is_none() && p.mode != ParamMode::Out)
-            .collect();
-
-        if args.len() < required_params.len() {
-            return Err(Error::query_execution(format!(
-                "Function '{}' requires at least {} arguments, got {}",
-                name,
-                required_params.len(),
-                args.len()
-            )));
+        let effective_args = build_effective_function_args(&func.name, &func.params, args)?;
+        if meta.strict_on_null && effective_args.iter().any(|v| matches!(v, Value::Null)) {
+            return Ok(Value::Null);
         }
 
-        let max_in_params = func.params.iter().filter(|p| p.mode != ParamMode::Out).count();
-
-        if args.len() > max_in_params {
-            return Err(Error::query_execution(format!(
-                "Function '{}' accepts at most {} arguments, got {}",
-                name,
-                max_in_params,
-                args.len()
-            )));
-        }
-
-        // Execute based on language
         match func.language.to_lowercase().as_str() {
-            "sql" => self.execute_sql_function(&func, args, sql_executor),
-            "plpgsql" => self.execute_plpgsql_function(&func, args, sql_executor),
+            "sql" => self.execute_sql_function(&func, &meta, &effective_args, sql_executor),
+            "plpgsql" => self.execute_plpgsql_function(&func, &meta, &effective_args, sql_executor),
             lang => Err(Error::query_execution(format!(
                 "Unsupported function language: {}",
                 lang
@@ -481,49 +505,120 @@ impl FunctionRegistry {
         }
     }
 
-    /// Execute a SQL language function
-    // SAFETY: results[0][0] guarded by is_empty() checks.
-    #[allow(clippy::indexing_slicing)]
+    /// Execute a set-returning or composite-OUT stored function, returning its output rows.
+    pub fn execute_set_function(
+        &self,
+        name: &str,
+        args: &[Value],
+        expected_cols: Option<&[(String, DataType)]>,
+        sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let (func, meta) = self
+            .get_function_with_meta_checked(name)?
+            .ok_or_else(|| Error::query_execution(format!("Function '{}' does not exist", name)))?;
+
+        let effective_args = build_effective_function_args(&func.name, &func.params, args)?;
+        if meta.strict_on_null && effective_args.iter().any(|v| matches!(v, Value::Null)) {
+            return Ok(Vec::new());
+        }
+
+        match func.language.to_lowercase().as_str() {
+            "sql" => self.execute_sql_set_function(&func, &effective_args, sql_executor),
+            "plpgsql" => self.execute_plpgsql_set_function(&func, &meta, &effective_args, expected_cols, sql_executor),
+            lang => Err(Error::query_execution(format!(
+                "Unsupported function language: {}",
+                lang
+            ))),
+        }
+    }
+
+    /// Execute a SQL language function (single- or multi-statement).
     fn execute_sql_function(
+        &self,
+        func: &StoredFunction,
+        meta: &super::procedural::meta::RoutineMeta,
+        args: &[Value],
+        mut sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
+    ) -> Result<Value> {
+        let in_params: Vec<FunctionParam> = func
+            .params
+            .iter()
+            .filter(|p| p.mode != ParamMode::Out)
+            .cloned()
+            .collect();
+        let raw_body = super::procedural::meta::unpack_body(&func.body).0;
+        let body = interpolate_sql_placeholders(raw_body, |ph| resolve_from_args(&in_params, args, ph));
+
+        let stmts = split_sql_statements(&body);
+        let last_rows = if stmts.is_empty() {
+            sql_executor(&body)?
+        } else {
+            let mut rows = Vec::new();
+            for stmt_sql in stmts {
+                rows = sql_executor(stmt_sql)?;
+            }
+            rows
+        };
+
+        if matches!(meta.return_shape, super::procedural::meta::RoutineReturnShape::Void) {
+            return Ok(Value::Null);
+        }
+        if let super::procedural::meta::RoutineReturnShape::CompositeOut(ref cols) = meta.return_shape {
+            if let Some(first_row) = last_rows.first() {
+                return Ok(format_composite_row(first_row, cols.len()));
+            }
+            return Ok(Value::Null);
+        }
+
+        let raw_val = last_rows
+            .first()
+            .and_then(|r| r.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        cast_optional_return(raw_val, func.return_type.as_ref())
+    }
+
+    /// Execute a SQL language set-returning function (single- or multi-statement).
+    fn execute_sql_set_function(
         &self,
         func: &StoredFunction,
         args: &[Value],
         mut sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
-    ) -> Result<Value> {
-        // For SQL functions the body is raw SQL: interpolate `$1`/`$<paramname>` from the
-        // call's arguments. See `crate::sql::interpolate` — the shared scanner is the only
-        // implementation, and it never substitutes inside literals or comments.
-        let body = interpolate_sql_placeholders(&func.body, |ph| resolve_from_args(&func.params, args, ph));
+    ) -> Result<Vec<Vec<Value>>> {
+        let in_params: Vec<FunctionParam> = func
+            .params
+            .iter()
+            .filter(|p| p.mode != ParamMode::Out)
+            .cloned()
+            .collect();
+        let raw_body = super::procedural::meta::unpack_body(&func.body).0;
+        let body = interpolate_sql_placeholders(raw_body, |ph| resolve_from_args(&in_params, args, ph));
 
-        // Execute the SQL and get the result
-        let results = sql_executor(&body)?;
-
-        if results.is_empty() || results[0].is_empty() {
-            Ok(Value::Null)
+        let stmts = split_sql_statements(&body);
+        let last_rows = if stmts.is_empty() {
+            sql_executor(&body)?
         } else {
-            Ok(results[0][0].clone())
-        }
+            let mut rows = Vec::new();
+            for stmt_sql in stmts {
+                rows = sql_executor(stmt_sql)?;
+            }
+            rows
+        };
+        Ok(last_rows)
     }
 
     /// Refuse a PL/pgSQL FUNCTION body that contains a construct this engine
-    /// cannot run in a function, instead of running it and returning a wrong
-    /// answer.
-    ///
-    /// Control flow, assignments and DECLARE defaults are evaluated (see
-    /// `ProceduralExecutor::eval_expr`: each procedural expression runs as
-    /// `SELECT <text>` with the variables it names bound as parameters), so
-    /// they are admitted, as are RAISE, EXECUTE of dynamic SQL, cursor
-    /// variables and EXCEPTION handlers. Still refused: RETURN NEXT / RETURN
-    /// QUERY, CALL and PRINT. Procedures are not gated.
+    /// cannot run in a function (`PRINT` or `CALL`), instead of running it and
+    /// returning a wrong answer.
     pub(crate) fn reject_unevaluable_constructs(func_name: &str, block: &ProceduralBlock) -> Result<()> {
         let refuse = |construct: &str| -> Error {
             Error::query_execution(format!(
                 "Function '{}' was NOT executed: its PL/pgSQL body uses {}, which HeliosDB Nano \
                  does not run inside a function. Supported in a PL/pgSQL function body: SQL \
                  statements, `SELECT … INTO <var>`, PERFORM, `:=` assignments, DECLARE defaults, \
-                 IF/ELSIF/ELSE, CASE, LOOP, WHILE, FOR (numeric, over a query or a cursor), EXIT, \
-                 CONTINUE, RETURN, RAISE, EXECUTE, cursor variables, EXCEPTION handlers and nested \
-                 BEGIN/END blocks.",
+                 IF/ELSIF/ELSE, CASE, LOOP, WHILE, REPEAT, FOR, FOREACH, EXIT, CONTINUE, RETURN, \
+                 RETURN NEXT, RETURN QUERY, RAISE, ASSERT, GET DIAGNOSTICS, EXECUTE, cursor \
+                 variables, EXCEPTION handlers and nested BEGIN/END blocks.",
                 func_name, construct
             ))
         };
@@ -535,6 +630,9 @@ impl FunctionRegistry {
         for handler in &block.exception_handlers {
             Self::reject_unevaluable_statements(refuse, &handler.body)?;
         }
+        for handler in &block.continue_handlers {
+            Self::reject_unevaluable_statements(refuse, &handler.body)?;
+        }
         Ok(())
     }
 
@@ -542,21 +640,24 @@ impl FunctionRegistry {
     ///
     /// Written as an EXHAUSTIVE allow-list on purpose: there is NO catch-all
     /// `_` arm, so a `ProceduralStatement` variant added later is a compile
-    /// error here rather than being silently admitted as evaluable. Admitting a
-    /// construct that is not really implemented is exactly the failure mode this
-    /// gate exists to prevent. Do not add a `_ =>` arm.
+    /// error here rather than being silently admitted as evaluable.
     fn reject_unevaluable_statements(refuse: &dyn Fn(&str) -> Error, statements: &[ProceduralStatement]) -> Result<()> {
         for stmt in statements {
             match stmt {
                 ProceduralStatement::Execute { .. }
                 | ProceduralStatement::SelectInto { .. }
                 | ProceduralStatement::Raise { .. }
+                | ProceduralStatement::Assert { .. }
+                | ProceduralStatement::GetDiagnostics { .. }
                 | ProceduralStatement::ExecuteDynamic { .. }
                 | ProceduralStatement::OpenCursor { .. }
                 | ProceduralStatement::FetchCursor { .. }
                 | ProceduralStatement::CloseCursor { .. }
                 | ProceduralStatement::Null
                 | ProceduralStatement::Return { .. }
+                | ProceduralStatement::ReturnNext { .. }
+                | ProceduralStatement::ReturnQuery { .. }
+                | ProceduralStatement::ReturnQueryExecute { .. }
                 | ProceduralStatement::Assignment { .. }
                 | ProceduralStatement::Exit { .. }
                 | ProceduralStatement::Continue { .. } => {}
@@ -593,10 +694,12 @@ impl FunctionRegistry {
                 }
                 ProceduralStatement::Loop { body, .. }
                 | ProceduralStatement::While { body, .. }
+                | ProceduralStatement::Repeat { body, .. }
                 | ProceduralStatement::ForNumeric { body, .. }
-                | ProceduralStatement::ForQuery { body, .. } => Self::reject_unevaluable_statements(refuse, body)?,
-                ProceduralStatement::ReturnNext { .. } | ProceduralStatement::ReturnQuery { .. } => {
-                    return Err(refuse("RETURN NEXT / RETURN QUERY (set-returning functions)"))
+                | ProceduralStatement::ForQuery { body, .. }
+                | ProceduralStatement::ForExecute { body, .. }
+                | ProceduralStatement::ForEachArray { body, .. } => {
+                    Self::reject_unevaluable_statements(refuse, body)?;
                 }
                 ProceduralStatement::Print { .. } => return Err(refuse("a PRINT statement")),
                 ProceduralStatement::Call { .. } => return Err(refuse("a CALL statement")),
@@ -605,83 +708,163 @@ impl FunctionRegistry {
         Ok(())
     }
 
-    /// Execute a PL/pgSQL function
-    // SAFETY: args[i] guarded by i < args.len() check.
-    #[allow(clippy::indexing_slicing)]
+    /// Execute a PL/pgSQL function in scalar position.
     fn execute_plpgsql_function(
         &self,
         func: &StoredFunction,
+        meta: &super::procedural::meta::RoutineMeta,
         args: &[Value],
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<Value> {
-        // Parse the function body into a procedural block
-        // Parsed once per body text and reused by every later call.
         let block = super::routine_cache::parsed_block(&func.body)
             .map_err(|e| Error::query_execution(format!("Failed to parse function body: {}", e)))?;
 
-        // LOUD GATE — see `reject_unevaluable_constructs`. A PL/pgSQL body whose
-        // control flow or assignments depend on the procedural EXPRESSION parser
-        // cannot be executed correctly today, and running it anyway silently
-        // produces a wrong answer. Refuse instead.
         Self::reject_unevaluable_constructs(&func.name, &block)?;
+        super::procedural::meta::validate_function_return_shape(&func.name, &func.params, meta, &block)?;
 
-        // Create execution context
         let schema = Arc::new(crate::Schema { columns: vec![] });
         let evaluator = Evaluator::new(schema);
         let mut ctx = ExecutionContext::new(&evaluator, sql_executor);
         self.apply_procedural_limits(&mut ctx);
         ctx.set_routine_name(&func.name);
-
-        // Bind parameters to context
-        for (i, param) in func.params.iter().enumerate() {
-            if param.mode == ParamMode::Out {
-                continue;
-            }
-
-            let value = if i < args.len() {
-                args[i].clone()
-            } else if let Some(ref default) = param.default {
-                evaluator.evaluate(default, &crate::Tuple::new(vec![]))?
-            } else {
-                Value::Null
-            };
-
-            ctx.scope.declare(
-                param.name.clone(),
-                super::procedural::Variable {
-                    value,
-                    data_type: Some(param.data_type.clone()),
-                    is_constant: false,
-                    not_null: false,
-                },
-            )?;
+        ctx.disallow_txn_control = true;
+        ctx.keep_returned_cursor = matches!(
+            meta.return_shape,
+            super::procedural::meta::RoutineReturnShape::RefCursor
+        );
+        if meta.return_shape.is_set_returning() {
+            ctx.srf_columns = Some(default_srf_columns_from_meta(func, meta));
         }
 
-        // `$1..$N` in body SQL resolve against the call's arguments, exactly as they do
-        // in a `LANGUAGE sql` body (PostgreSQL allows `$n` in PL/pgSQL too).
+        bind_plpgsql_params(&mut ctx, &evaluator, &func.params, args, None)?;
         ctx.positional_params = args.to_vec();
 
-        // Execute the block
         ProceduralExecutor::execute_routine(&block, &mut ctx)?;
 
-        // Return the result
-        Ok(ctx.return_value.unwrap_or(Value::Null))
+        if matches!(meta.return_shape, super::procedural::meta::RoutineReturnShape::Void) {
+            return Ok(Value::Null);
+        }
+        if let super::procedural::meta::RoutineReturnShape::CompositeOut(ref cols) = meta.return_shape {
+            let mut vals = Vec::with_capacity(cols.len());
+            for (col_name, _) in cols {
+                let v = ctx
+                    .scope
+                    .find(col_name, false)
+                    .map(|(_, var)| var.value.clone())
+                    .unwrap_or(Value::Null);
+                vals.push(v);
+            }
+            return Ok(format_composite_row(&vals, cols.len()));
+        }
+        if meta.return_shape.is_set_returning() {
+            if let Some(first_row) = ctx.result_rows.first() {
+                if first_row.len() <= 1 {
+                    return Ok(first_row.first().cloned().unwrap_or(Value::Null));
+                }
+                return Ok(format_composite_row(first_row, first_row.len()));
+            }
+            return Ok(Value::Null);
+        }
+        // Single OUT or INOUT parameter returns that parameter's final value when no RETURN value was given.
+        if ctx.return_value.is_none() {
+            let out_params: Vec<&FunctionParam> = func
+                .params
+                .iter()
+                .filter(|p| matches!(p.mode, ParamMode::Out | ParamMode::InOut))
+                .collect();
+            if let [single_out] = out_params.as_slice() {
+                let v = ctx
+                    .scope
+                    .find(&single_out.name, false)
+                    .map(|(_, var)| var.value.clone())
+                    .unwrap_or(Value::Null);
+                return cast_optional_return(v, func.return_type.as_ref());
+            }
+        }
+
+        cast_optional_return(ctx.return_value.unwrap_or(Value::Null), func.return_type.as_ref())
     }
 
-    /// Execute a stored procedure with arguments
+    /// Execute a PL/pgSQL set-returning or composite-OUT function, returning all emitted rows.
+    fn execute_plpgsql_set_function(
+        &self,
+        func: &StoredFunction,
+        meta: &super::procedural::meta::RoutineMeta,
+        args: &[Value],
+        expected_cols: Option<&[(String, DataType)]>,
+        sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let block = super::routine_cache::parsed_block(&func.body)
+            .map_err(|e| Error::query_execution(format!("Failed to parse function body: {}", e)))?;
+
+        Self::reject_unevaluable_constructs(&func.name, &block)?;
+        super::procedural::meta::validate_function_return_shape(&func.name, &func.params, meta, &block)?;
+
+        let cols = expected_cols
+            .map(|c| c.to_vec())
+            .unwrap_or_else(|| default_srf_columns_from_meta(func, meta));
+
+        let schema = Arc::new(crate::Schema { columns: vec![] });
+        let evaluator = Evaluator::new(schema);
+        let mut ctx = ExecutionContext::new(&evaluator, sql_executor);
+        self.apply_procedural_limits(&mut ctx);
+        ctx.set_routine_name(&func.name);
+        ctx.disallow_txn_control = true;
+        if meta.return_shape.is_set_returning() {
+            ctx.srf_columns = Some(cols.clone());
+        }
+
+        let table_vars = matches!(meta.return_shape, super::procedural::meta::RoutineReturnShape::Table(_))
+            .then_some(cols.as_slice());
+        bind_plpgsql_params(&mut ctx, &evaluator, &func.params, args, table_vars)?;
+        ctx.positional_params = args.to_vec();
+
+        ProceduralExecutor::execute_routine(&block, &mut ctx)?;
+
+        if let super::procedural::meta::RoutineReturnShape::CompositeOut(ref out_cols) = meta.return_shape {
+            let mut row = Vec::with_capacity(out_cols.len());
+            for (col_name, _) in out_cols {
+                let v = ctx
+                    .scope
+                    .find(col_name, false)
+                    .map(|(_, var)| var.value.clone())
+                    .unwrap_or(Value::Null);
+                row.push(v);
+            }
+            return Ok(vec![row]);
+        }
+
+        Ok(ctx.result_rows)
+    }
+
+    /// Execute a stored procedure with arguments.
     pub fn execute_procedure(
         &self,
         name: &str,
         args: &[Value],
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<()> {
-        let proc = self
-            .get_procedure_checked(name)?
+        let _ = self.execute_procedure_with_outs(name, args, sql_executor)?;
+        Ok(())
+    }
+
+    /// Execute a stored procedure and return `(param_index, param_name, final_value)` for all
+    /// `OUT` and `INOUT` parameters.
+    pub fn execute_procedure_with_outs(
+        &self,
+        name: &str,
+        args: &[Value],
+        sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
+    ) -> Result<Vec<(usize, String, Value)>> {
+        let (proc, _meta) = self
+            .get_procedure_with_meta_checked(name)?
             .ok_or_else(|| Error::query_execution(format!("Procedure '{}' does not exist", name)))?;
 
-        // Execute based on language
         match proc.language.to_lowercase().as_str() {
-            "sql" => self.execute_sql_procedure(&proc, args, sql_executor),
+            "sql" => {
+                self.execute_sql_procedure(&proc, args, sql_executor)?;
+                Ok(Vec::new())
+            }
             "plpgsql" => self.execute_plpgsql_procedure(&proc, args, sql_executor),
             lang => Err(Error::query_execution(format!(
                 "Unsupported procedure language: {}",
@@ -690,31 +873,35 @@ impl FunctionRegistry {
         }
     }
 
-    /// Execute a SQL language procedure
+    /// Execute a SQL language procedure (single- or multi-statement).
     fn execute_sql_procedure(
         &self,
         proc: &StoredProcedure,
         args: &[Value],
         mut sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<()> {
-        // Same interpolation contract as `execute_sql_function`; see
-        // `crate::sql::interpolate`.
-        let body = interpolate_sql_placeholders(&proc.body, |ph| resolve_from_args(&proc.params, args, ph));
+        let raw_body = super::procedural::meta::unpack_body(&proc.body).0;
+        let effective_args = build_effective_procedure_args(&proc.params, args)?;
+        let body = interpolate_sql_placeholders(raw_body, |ph| resolve_from_args(&proc.params, &effective_args, ph));
 
-        sql_executor(&body)?;
+        let stmts = split_sql_statements(&body);
+        if stmts.is_empty() {
+            sql_executor(&body)?;
+        } else {
+            for stmt_sql in stmts {
+                sql_executor(stmt_sql)?;
+            }
+        }
         Ok(())
     }
 
-    /// Execute a PL/pgSQL procedure
-    // SAFETY: args[i] guarded by i < args.len() check.
-    #[allow(clippy::indexing_slicing)]
+    /// Execute a PL/pgSQL procedure and collect any `OUT` / `INOUT` parameter values.
     fn execute_plpgsql_procedure(
         &self,
         proc: &StoredProcedure,
         args: &[Value],
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
-    ) -> Result<()> {
-        // Parsed once per body text and reused by every later call.
+    ) -> Result<Vec<(usize, String, Value)>> {
         let block = super::routine_cache::parsed_block(&proc.body)
             .map_err(|e| Error::query_execution(format!("Failed to parse procedure body: {}", e)))?;
 
@@ -724,35 +911,66 @@ impl FunctionRegistry {
         self.apply_procedural_limits(&mut ctx);
         ctx.set_routine_name(&proc.name);
 
-        for (i, param) in proc.params.iter().enumerate() {
-            if param.mode == ParamMode::Out {
-                continue;
-            }
+        let all_slots_supplied = !proc.params.is_empty()
+            && args.len() == proc.params.len()
+            && proc.params.iter().any(|p| p.mode == ParamMode::Out);
 
-            let value = if i < args.len() {
-                args[i].clone()
+        let mut pos_args = Vec::with_capacity(args.len().max(proc.params.len()));
+        let mut in_idx = 0usize;
+        for (slot_idx, param) in proc.params.iter().enumerate() {
+            let value = if all_slots_supplied {
+                match param.mode {
+                    ParamMode::Out => Value::Null,
+                    ParamMode::In | ParamMode::InOut => args.get(slot_idx).cloned().unwrap_or(Value::Null),
+                }
+            } else if param.mode == ParamMode::Out {
+                Value::Null
+            } else if let Some(supplied) = args.get(in_idx) {
+                in_idx += 1;
+                supplied.clone()
             } else if let Some(ref default) = param.default {
+                in_idx += 1;
                 evaluator.evaluate(default, &crate::Tuple::new(vec![]))?
             } else {
+                in_idx += 1;
                 Value::Null
             };
-
-            ctx.scope.declare(
-                param.name.clone(),
-                super::procedural::Variable {
-                    value,
-                    data_type: Some(param.data_type.clone()),
-                    is_constant: false,
-                    not_null: false,
-                },
-            )?;
+            pos_args.push(value.clone());
+            if !param.name.is_empty() {
+                ctx.scope.declare(
+                    param.name.clone(),
+                    super::procedural::Variable {
+                        value,
+                        data_type: Some(param.data_type.clone()),
+                        is_constant: false,
+                        not_null: false,
+                    },
+                )?;
+            }
+        }
+        // Preserve any extra positional arguments passed beyond `proc.params`.
+        if !all_slots_supplied && args.len() > in_idx {
+            if let Some(rest) = args.get(in_idx..) {
+                pos_args.extend_from_slice(rest);
+            }
         }
 
-        // Same as the function variant: make `$1..$N` resolvable inside the body.
-        ctx.positional_params = args.to_vec();
+        ctx.positional_params = if pos_args.is_empty() { args.to_vec() } else { pos_args };
 
         ProceduralExecutor::execute_routine(&block, &mut ctx)?;
-        Ok(())
+
+        let mut outs = Vec::new();
+        for (idx, param) in proc.params.iter().enumerate() {
+            if matches!(param.mode, ParamMode::Out | ParamMode::InOut) {
+                let val = ctx
+                    .scope
+                    .find(&param.name, false)
+                    .map(|(_, var)| var.value.clone())
+                    .unwrap_or(Value::Null);
+                outs.push((idx, param.name.clone(), val));
+            }
+        }
+        Ok(outs)
     }
 
     /// Run an anonymous PL/pgSQL block (`DO`): a procedure with no name and
@@ -769,6 +987,194 @@ impl FunctionRegistry {
         ProceduralExecutor::execute_routine(block, &mut ctx)?;
         Ok(())
     }
+}
+
+fn build_effective_function_args(name: &str, params: &[FunctionParam], args: &[Value]) -> Result<Vec<Value>> {
+    let in_params: Vec<&FunctionParam> = params.iter().filter(|p| p.mode != ParamMode::Out).collect();
+    let required_count = in_params.iter().filter(|p| p.default.is_none()).count();
+    if args.len() < required_count {
+        return Err(Error::query_execution(format!(
+            "Function '{}' requires at least {} arguments, got {}",
+            name,
+            required_count,
+            args.len()
+        )));
+    }
+    if args.len() > in_params.len() {
+        return Err(Error::query_execution(format!(
+            "Function '{}' accepts at most {} arguments, got {}",
+            name,
+            in_params.len(),
+            args.len()
+        )));
+    }
+    if args.len() == in_params.len() {
+        return Ok(args.to_vec());
+    }
+    let eval = Evaluator::new(Arc::new(crate::Schema { columns: vec![] }));
+    let empty_tuple = crate::Tuple::new(vec![]);
+    let mut out = Vec::with_capacity(in_params.len());
+    for (idx, param) in in_params.iter().enumerate() {
+        if let Some(supplied) = args.get(idx) {
+            out.push(supplied.clone());
+        } else if let Some(ref def_expr) = param.default {
+            out.push(eval.evaluate(def_expr, &empty_tuple)?);
+        } else {
+            out.push(Value::Null);
+        }
+    }
+    Ok(out)
+}
+
+fn build_effective_procedure_args(params: &[FunctionParam], args: &[Value]) -> Result<Vec<Value>> {
+    if args.len() >= params.len() {
+        return Ok(args.to_vec());
+    }
+    let eval = Evaluator::new(Arc::new(crate::Schema { columns: vec![] }));
+    let empty_tuple = crate::Tuple::new(vec![]);
+    let mut out = Vec::with_capacity(params.len());
+    for (idx, param) in params.iter().enumerate() {
+        if let Some(supplied) = args.get(idx) {
+            out.push(supplied.clone());
+        } else if let Some(ref def_expr) = param.default {
+            out.push(eval.evaluate(def_expr, &empty_tuple)?);
+        } else {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn bind_plpgsql_params(
+    ctx: &mut ExecutionContext<'_>,
+    evaluator: &Evaluator,
+    params: &[FunctionParam],
+    in_args: &[Value],
+    table_cols: Option<&[(String, DataType)]>,
+) -> Result<()> {
+    let mut in_idx = 0usize;
+    for param in params {
+        let value = if param.mode == ParamMode::Out {
+            Value::Null
+        } else {
+            let raw = if let Some(v) = in_args.get(in_idx) {
+                v.clone()
+            } else if let Some(ref default) = param.default {
+                evaluator.evaluate(default, &crate::Tuple::new(vec![]))?
+            } else {
+                Value::Null
+            };
+            in_idx += 1;
+            raw
+        };
+        if !param.name.is_empty() {
+            ctx.scope.declare(
+                param.name.clone(),
+                super::procedural::Variable {
+                    value,
+                    data_type: Some(param.data_type.clone()),
+                    is_constant: false,
+                    not_null: false,
+                },
+            )?;
+        }
+    }
+    if let Some(cols) = table_cols {
+        for (col_name, dt) in cols {
+            if !col_name.is_empty() && ctx.scope.find(col_name, false).is_none() {
+                ctx.scope.declare(
+                    col_name.clone(),
+                    super::procedural::Variable {
+                        value: Value::Null,
+                        data_type: Some(dt.clone()),
+                        is_constant: false,
+                        not_null: false,
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn default_srf_columns_from_meta(
+    func: &StoredFunction,
+    meta: &super::procedural::meta::RoutineMeta,
+) -> Vec<(String, DataType)> {
+    match &meta.return_shape {
+        super::procedural::meta::RoutineReturnShape::Table(cols)
+        | super::procedural::meta::RoutineReturnShape::CompositeOut(cols) => cols.clone(),
+        super::procedural::meta::RoutineReturnShape::SetOfScalar(dt) => {
+            vec![(func.name.clone(), dt.clone())]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn cast_optional_return(val: Value, return_type: Option<&DataType>) -> Result<Value> {
+    match (&val, return_type) {
+        (Value::Null, _) | (_, None) => Ok(val),
+        (_, Some(dt)) => {
+            let eval = Evaluator::new(Arc::new(crate::Schema { columns: vec![] }));
+            eval.cast_value(val, dt)
+        }
+    }
+}
+
+fn format_composite_row(values: &[Value], width: usize) -> Value {
+    let mut out = String::from("(");
+    for idx in 0..width {
+        if idx > 0 {
+            out.push(',');
+        }
+        match values.get(idx).unwrap_or(&Value::Null) {
+            Value::Null => {}
+            Value::String(s) => {
+                let needs_quotes = s.is_empty()
+                    || s.chars()
+                        .any(|c| matches!(c, ',' | '(' | ')' | '"' | '\\') || c.is_whitespace());
+                if needs_quotes {
+                    out.push('"');
+                    for ch in s.chars() {
+                        if ch == '"' || ch == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(s);
+                }
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    out.push(')');
+    Value::String(out)
+}
+
+fn split_sql_statements(sql: &str) -> Vec<&str> {
+    let toks = super::sql_scan::tokens(sql);
+    let mut stmts = Vec::new();
+    let mut start = 0usize;
+    for tok in &toks {
+        if tok.depth == 0 && tok.is_punct(sql, ';') {
+            if let Some(piece) = sql.get(start..tok.start) {
+                let trimmed = piece.trim();
+                if !trimmed.is_empty() {
+                    stmts.push(trimmed);
+                }
+            }
+            start = tok.end;
+        }
+    }
+    if let Some(tail) = sql.get(start..) {
+        let trimmed = tail.trim();
+        if !trimmed.is_empty() {
+            stmts.push(trimmed);
+        }
+    }
+    stmts
 }
 
 impl Default for FunctionRegistry {

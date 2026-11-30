@@ -53,15 +53,60 @@ fn portal_of(ctx: &ExecutionContext<'_>, name: &str) -> Result<String> {
     }
 }
 
-/// `OPEN cursor [(arguments)]` or `OPEN cursor FOR query`.
+/// `OPEN cursor [(arguments)]`, `OPEN cursor FOR query`, or `OPEN cursor FOR EXECUTE expr [USING ...]`.
 pub(super) fn open(
     ctx: &mut ExecutionContext<'_>,
     name: &str,
     query: Option<&str>,
+    dynamic_query: Option<&PlExpr>,
     arguments: &[PlExpr],
 ) -> Result<()> {
     let declared = pg_ext::declared_name(ctx, name).ok_or_else(|| not_a_variable(name))?;
     let bound = ctx.pg.cursors.bound.get(&declared).cloned();
+    if let Some(dyn_expr) = dynamic_query {
+        if bound.is_some() {
+            return Err(Error::sql_state(
+                "42601",
+                format!("cursor variable \"{name}\" was declared with its query: open it without FOR"),
+            ));
+        }
+        let cmd = match ProceduralExecutor::eval_expr(dyn_expr, ctx, "OPEN … FOR EXECUTE")? {
+            Value::String(s) => s,
+            Value::Null => {
+                return Err(Error::sql_state(
+                    "22004",
+                    "query string argument of OPEN … FOR EXECUTE is null",
+                ))
+            }
+            other => {
+                return Err(Error::sql_state(
+                    "42804",
+                    format!("OPEN … FOR EXECUTE command must be text, got {}", other.data_type()),
+                ))
+            }
+        };
+        let mut params = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            params.push(ProceduralExecutor::eval_expr(arg, ctx, "OPEN … FOR EXECUTE USING")?);
+        }
+        let portal = match ctx.scope.find(&declared, true) {
+            Some((
+                _,
+                Variable {
+                    value: Value::String(given),
+                    ..
+                },
+            )) if !given.is_empty() => given.clone(),
+            _ => declared.clone(),
+        };
+        pg_ext::run_host(
+            ctx,
+            &format!("DECLARE {} SCROLL CURSOR FOR {cmd}", quoted(&portal)),
+            params,
+        )?;
+        ctx.pg.cursors.open.push(portal.clone());
+        return ctx.scope.set(&declared, Value::String(portal));
+    }
     let mut argument_values = Vec::new();
     let (query, argument_names) = match (query, bound) {
         (Some(query), None) => (query.to_string(), Vec::new()),
@@ -159,6 +204,9 @@ pub(super) fn fetch(
         pg_ext::assign_into(ctx, targets, outcome, false)?;
     }
     pg_ext::set_found(ctx, found);
+    if !found && !move_only {
+        pg_ext::notify_not_found(ctx)?;
+    }
     Ok(())
 }
 
@@ -170,9 +218,20 @@ pub(super) fn close(ctx: &mut ExecutionContext<'_>, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The routine ended: close what it left open.
+/// The routine ended: close what it left open, except a `refcursor` portal returned to the caller.
 pub(super) fn close_all(ctx: &mut ExecutionContext<'_>) {
+    let keep = if ctx.keep_returned_cursor {
+        match &ctx.return_value {
+            Some(Value::String(portal)) => Some(portal.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     for portal in std::mem::take(&mut ctx.pg.cursors.open) {
+        if keep.as_deref() == Some(portal.as_str()) {
+            continue;
+        }
         let _ = pg_ext::run_host(ctx, &format!("CLOSE {}", quoted(&portal)), Vec::new());
     }
 }
@@ -198,10 +257,10 @@ pub(super) fn loop_rows(ctx: &mut ExecutionContext<'_>, source: &str) -> Result<
     let mut arguments = Vec::new();
     match toks.get(1..).unwrap_or(&[]) {
         [] => {}
-        [open, inner @ .., close] if open.is_punct(source, '(') && close.is_punct(source, ')') => {
-            let mut from = inner.first().map_or(close.start, |t| t.start);
-            for tok in inner.iter().chain(std::iter::once(close)) {
-                let ends = (tok.depth == 1 && tok.is_punct(source, ',')) || tok.start == close.start;
+        [open_tok, inner @ .., close_tok] if open_tok.is_punct(source, '(') && close_tok.is_punct(source, ')') => {
+            let mut from = inner.first().map_or(close_tok.start, |t| t.start);
+            for tok in inner.iter().chain(std::iter::once(close_tok)) {
+                let ends = (tok.depth == 1 && tok.is_punct(source, ',')) || tok.start == close_tok.start;
                 if ends {
                     let text = source.get(from..tok.start).unwrap_or("").trim();
                     if !text.is_empty() {
@@ -218,7 +277,7 @@ pub(super) fn loop_rows(ctx: &mut ExecutionContext<'_>, source: &str) -> Result<
             ))
         }
     }
-    open(ctx, &declared, None, &arguments)?;
+    open(ctx, &declared, None, None, &arguments)?;
     let portal = portal_of(ctx, &declared)?;
     let rows = pg_ext::run_host(ctx, &format!("FETCH ALL FROM {}", quoted(&portal)), Vec::new());
     let closed = close(ctx, &declared);

@@ -148,6 +148,17 @@ fn resolve_contextless(installed: &[InstalledBridge], name: &str) -> Option<Arc<
     None
 }
 
+/// Look up the bridge bound to a specific `StorageEngine` instance, if any.
+pub(crate) fn bridge_for_engine(engine: &crate::storage::StorageEngine) -> Option<Arc<UdfBridge>> {
+    let target = Some(engine.instance_id());
+    let guard = bridges().lock();
+    guard
+        .iter()
+        .rev()
+        .filter(|entry| entry.engine == target)
+        .find_map(|entry| entry.bridge.upgrade())
+}
+
 /// SQL invocation lookup. An installed calling owner is authoritative even
 /// when its name is absent: never invoke a different database's routine body.
 /// Only a missing engine context permits the legacy contextless lookup.
@@ -261,17 +272,159 @@ pub fn current_call_depth() -> u32 {
 pub fn call_scalar(bridge: &UdfBridge, name: &str, args: &[Value]) -> Result<Value> {
     let depth = CALL_DEPTH.with(|d| d.get());
     if depth >= bridge.max_call_depth {
-        return Err(Error::query_execution(format!(
-            "Function '{}' was NOT executed: UDF call depth limit ({}) exceeded (recursive \
-             function?). Raise `[session] udf_max_call_depth` in config.toml if the nesting is \
-             legitimate.",
-            name, bridge.max_call_depth
-        )));
+        return Err(Error::sql_state(
+            "54001",
+            format!(
+                "Function '{}' was NOT executed: UDF call depth limit ({}) exceeded (recursive \
+                 function?). Raise `[session] udf_max_call_depth` in config.toml if the nesting is \
+                 legitimate.",
+                name, bridge.max_call_depth
+            ),
+        ));
     }
     CALL_DEPTH.with(|d| d.set(depth.saturating_add(1)));
     let _guard = DepthGuard;
 
-    bridge.registry.execute_function(name, args, |sql| (bridge.exec)(sql))
+    let meta_info = bridge.registry.get_function_with_meta(name);
+    let needs_stmt_txn = meta_info.as_ref().is_some_and(|(func, _)| {
+        func.language.eq_ignore_ascii_case("plpgsql")
+            && super::routine_cache::parsed_block(&func.body)
+                .is_ok_and(|b| super::procedural::meta::block_needs_statement_txn(&b))
+    });
+    let meta = meta_info.map(|(_, m)| m).unwrap_or_default();
+
+    run_under_routine_scope(name, &meta, needs_stmt_txn, || {
+        bridge.registry.execute_function(name, args, |sql| (bridge.exec)(sql))
+    })
+}
+
+/// Invoke a set-returning or composite-OUT user-defined function `name` with `args`.
+pub fn call_set(
+    bridge: &UdfBridge,
+    name: &str,
+    args: &[Value],
+    expected_cols: Option<&[(String, crate::DataType)]>,
+) -> Result<Vec<Vec<Value>>> {
+    let depth = CALL_DEPTH.with(|d| d.get());
+    if depth >= bridge.max_call_depth {
+        return Err(Error::sql_state(
+            "54001",
+            format!(
+                "Function '{}' was NOT executed: UDF call depth limit ({}) exceeded (recursive \
+                 function?). Raise `[session] udf_max_call_depth` in config.toml if the nesting is \
+                 legitimate.",
+                name, bridge.max_call_depth
+            ),
+        ));
+    }
+    CALL_DEPTH.with(|d| d.set(depth.saturating_add(1)));
+    let _guard = DepthGuard;
+
+    let meta_info = bridge.registry.get_function_with_meta(name);
+    let needs_stmt_txn = meta_info.as_ref().is_some_and(|(func, _)| {
+        func.language.eq_ignore_ascii_case("plpgsql")
+            && super::routine_cache::parsed_block(&func.body)
+                .is_ok_and(|b| super::procedural::meta::block_needs_statement_txn(&b))
+    });
+    let meta = meta_info.map(|(_, m)| m).unwrap_or_default();
+
+    run_under_routine_scope(name, &meta, needs_stmt_txn, || {
+        bridge
+            .registry
+            .execute_set_function(name, args, expected_cols, |sql| (bridge.exec)(sql))
+    })
+}
+
+/// Apply `SECURITY DEFINER`, routine `SET search_path`, and an autocommit
+/// statement-scoped transaction (when needed for `EXCEPTION` savepoints or DML)
+/// around a routine invocation, restoring all session state on exit.
+pub(crate) fn run_under_routine_scope<R>(
+    routine_name: &str,
+    meta: &super::procedural::meta::RoutineMeta,
+    needs_stmt_txn: bool,
+    body: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    let engine = super::sequences::current_engine();
+
+    // 1. SECURITY DEFINER role switch (restored on Drop even on error/unwind).
+    struct RoleRestoreGuard {
+        scoped: std::sync::Arc<crate::session::scoped::SessionScopedState>,
+        prev_role: Option<std::sync::Arc<str>>,
+    }
+    impl Drop for RoleRestoreGuard {
+        fn drop(&mut self) {
+            self.scoped.access().set_role(self.prev_role.as_deref());
+        }
+    }
+
+    let _role_guard = if meta.security_definer {
+        if let (Some(eng), Some(scoped)) = (engine.as_ref(), crate::session_scoped_state_tls()) {
+            let owners = crate::privileges::catalog::snapshot(eng)?;
+            let owner = owners
+                .owner_of(
+                    crate::privileges::catalog::FUNCTION,
+                    &crate::privileges::gate::routine_key(routine_name),
+                )
+                .to_string();
+            let prev_role = scoped.access().role();
+            scoped.access().set_role(Some(&owner));
+            Some(RoleRestoreGuard { scoped, prev_role })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 2. Routine-level `SET search_path = ...` override (restored on Drop).
+    let run_with_tx = || -> Result<R> {
+        if needs_stmt_txn {
+            if let Some(eng) = engine.as_ref() {
+                let has_caller = with_matching_caller_transaction(eng.instance_id(), |t| t.is_some());
+                if !has_caller {
+                    let _statement_locks = eng.table_locks().statement_scope();
+                    let stmt_txn = eng.begin_autocommit_transaction()?;
+                    let res = with_caller_transaction(eng.instance_id(), Some(&stmt_txn), body);
+                    match res {
+                        Ok(val) => {
+                            stmt_txn.commit()?;
+                            return Ok(val);
+                        }
+                        Err(err) => {
+                            let _ = stmt_txn.rollback();
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+        body()
+    };
+
+    if let Some(sp) = meta.search_path.as_deref() {
+        crate::with_routine_search_path(sp, run_with_tx)
+    } else {
+        run_with_tx()
+    }
+}
+
+/// Enter/restore `CALL_DEPTH` for a `CALL` procedure invocation (`54001` on overflow).
+pub(crate) fn with_procedure_depth<R>(proc_name: &str, max_depth: u32, body: impl FnOnce() -> Result<R>) -> Result<R> {
+    let depth = CALL_DEPTH.with(|d| d.get());
+    if depth >= max_depth {
+        return Err(Error::sql_state(
+            "54001",
+            format!(
+                "Procedure '{}' was NOT executed: routine call depth limit ({}) exceeded (recursive \
+                 procedure?). Raise `[session] udf_max_call_depth` in config.toml if the nesting is \
+                 legitimate.",
+                proc_name, max_depth
+            ),
+        ));
+    }
+    CALL_DEPTH.with(|d| d.set(depth.saturating_add(1)));
+    let _guard = DepthGuard;
+    body()
 }
 
 #[cfg(test)]

@@ -2927,7 +2927,20 @@ impl LogicalPlan {
                 column_alias,
                 ..
             } => {
-                if let Some(schema) = crate::sql::branch_diff_functions::schema(function_name, alias.as_deref()) {
+                let decoded = crate::sql::procedural::srf::decode_column_alias(column_alias);
+                let src = alias.clone().unwrap_or_else(|| function_name.clone());
+                if let Some(mut schema) =
+                    crate::sql::procedural::srf::show_routine_schema(function_name, alias.as_deref())
+                {
+                    if decoded.with_ordinality {
+                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+                    }
+                    return Arc::new(schema);
+                }
+                if let Some(mut schema) = crate::sql::branch_diff_functions::schema(function_name, alias.as_deref()) {
+                    if decoded.with_ordinality {
+                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+                    }
                     return Arc::new(schema);
                 }
                 if matches!(
@@ -2940,35 +2953,49 @@ impl LogicalPlan {
                         "jsonb_each" => DataType::Jsonb,
                         _ => DataType::Text,
                     };
-                    let src = alias.clone().unwrap_or_else(|| function_name.clone());
-                    return Arc::new(Schema {
+                    let mut schema = Schema {
                         columns: vec![
                             crate::Column::new("key", DataType::Text).with_source_table(&src),
                             crate::Column::new("value", val_type).with_source_table(&src),
                         ],
-                    });
+                    };
+                    if decoded.with_ordinality {
+                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+                    }
+                    return Arc::new(schema);
                 }
-                // Table functions produce a virtual table with a single column
+                if !matches!(
+                    function_name.as_str(),
+                    "generate_series" | "unnest" | "pg_listening_channels"
+                ) {
+                    if let Some(schema) = crate::sql::procedural::srf::user_table_function_schema(
+                        function_name,
+                        alias.as_deref(),
+                        &decoded,
+                    ) {
+                        return Arc::new(schema);
+                    }
+                }
+                // Built-in single-column table functions
                 use crate::DataType;
-                let col_name = match function_name.as_str() {
+                let default_col_name = match function_name.as_str() {
                     "generate_series" => "generate_series",
                     "unnest" => "unnest",
                     _ => function_name.as_str(),
                 };
-                // Column-name precedence, same as PostgreSQL and as the
-                // executor's `build_table_function_schema` (keep both in sync,
-                // `SELECT *` expands from THIS schema while rows carry THAT one):
-                // explicit column list (`g(i)` -> `i`, Priority #6) beats the
-                // table alias (`AS g` -> `g`, PGConf.Brasil #10) beats the
-                // function name (`generate_series`).
-                let col_name = column_alias
-                    .clone()
+                let dt = if function_name == "pg_listening_channels" {
+                    DataType::Text
+                } else {
+                    DataType::Int8
+                };
+                let col_name = decoded
+                    .single_alias
                     .or_else(|| alias.clone())
-                    .unwrap_or_else(|| col_name.to_string());
-                Arc::new(Schema {
+                    .unwrap_or_else(|| default_col_name.to_string());
+                let mut schema = Schema {
                     columns: vec![crate::Column {
                         name: col_name,
-                        data_type: DataType::Int8,
+                        data_type: dt,
                         nullable: false,
                         primary_key: false,
                         source_table: alias.clone(),
@@ -2977,7 +3004,11 @@ impl LogicalPlan {
                         unique: false,
                         storage_mode: Default::default(),
                     }],
-                })
+                };
+                if decoded.with_ordinality {
+                    crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+                }
+                Arc::new(schema)
             }
             LogicalPlan::With { query, .. } => {
                 // With clause returns the schema of the inner query
@@ -3025,7 +3056,9 @@ impl LogicalPlan {
             LogicalPlan::CreateProcedure { .. } => Arc::new(Schema { columns: vec![] }),
             LogicalPlan::DropFunction { .. } => Arc::new(Schema { columns: vec![] }),
             LogicalPlan::DropProcedure { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Call { .. } => Arc::new(Schema { columns: vec![] }),
+            LogicalPlan::Call { name, .. } => {
+                Arc::new(crate::sql::procedural::srf::procedure_out_schema(name))
+            }
             // The RETURNING shape needs the catalog: `merge_returning_schema`.
             LogicalPlan::MergeInto { .. } => Arc::new(Schema { columns: vec![] }),
             LogicalPlan::Do { .. } => Arc::new(Schema { columns: vec![] }),

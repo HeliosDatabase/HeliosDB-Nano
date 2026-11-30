@@ -12,8 +12,12 @@
 pub mod ast;
 pub(crate) mod conditions;
 pub(crate) mod host_channel;
+pub mod meta;
+pub mod mysql;
 pub mod parser;
+pub mod routine_ddl;
 pub mod runtime;
+pub mod srf;
 
 pub use ast::{
     ExceptionCondition, ExceptionHandler, FetchDirection, ParameterMode, ProceduralBlock, ProceduralDialect,

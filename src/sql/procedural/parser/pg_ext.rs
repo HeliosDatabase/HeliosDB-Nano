@@ -267,10 +267,28 @@ impl ProceduralParser {
                     }
                     let query_toks = after.get(for_at + 1..).unwrap_or(&[]);
                     if query_toks.first().is_some_and(|t| t.is_word(text, "EXECUTE")) {
-                        return Err(Error::sql_state(
-                            "0A000",
-                            "OPEN … FOR EXECUTE is not supported; open the cursor for a query written in the routine",
-                        ));
+                        let exec_toks = query_toks.get(1..).unwrap_or(&[]);
+                        let using_at = exec_toks.iter().position(|t| t.depth == 0 && t.is_word(text, "USING"));
+                        let cmd_end = using_at.unwrap_or(exec_toks.len());
+                        let cmd = span(text, exec_toks.get(..cmd_end).unwrap_or(&[]));
+                        if cmd.is_empty() {
+                            return Err(syntax("OPEN … FOR EXECUTE: a command expression is expected"));
+                        }
+                        let mut arguments = Vec::new();
+                        if let Some(using_idx) = using_at {
+                            for val in split_commas(text, exec_toks.get(using_idx + 1..).unwrap_or(&[])) {
+                                if val.is_empty() {
+                                    return Err(syntax("OPEN … FOR EXECUTE USING: a value is missing"));
+                                }
+                                arguments.push(PlExpr::new(val));
+                            }
+                        }
+                        return Ok(ProceduralStatement::OpenCursor {
+                            cursor_name,
+                            query: None,
+                            dynamic_query: Some(PlExpr::new(cmd)),
+                            arguments,
+                        });
                     }
                     let query = span(text, query_toks).to_string();
                     if query.is_empty() {
@@ -279,6 +297,7 @@ impl ProceduralParser {
                     return Ok(ProceduralStatement::OpenCursor {
                         cursor_name,
                         query: Some(query),
+                        dynamic_query: None,
                         arguments: Vec::new(),
                     });
                 }
@@ -309,6 +328,7 @@ impl ProceduralParser {
                 Ok(ProceduralStatement::OpenCursor {
                     cursor_name,
                     query: None,
+                    dynamic_query: None,
                     arguments,
                 })
             }
@@ -344,27 +364,40 @@ impl ProceduralParser {
         }
     }
 
-    /// In a declaration, after the variable's name: skip a type that names no
-    /// scalar type (`RECORD`, `table%ROWTYPE`, `table.column%TYPE`). `true`
-    /// when one was there; the variable then has no declared type.
-    pub(super) fn skip_untyped_declaration_type(&mut self) -> bool {
+    /// In a declaration, after the variable's name: parse a type that names no
+    /// fixed scalar type (`RECORD`, `refcursor`, `table%ROWTYPE`, `table.column%TYPE`).
+    /// Returns `Some((rowtype_table, copied_type))` when matched.
+    pub(super) fn parse_special_declaration_type(&mut self) -> Option<(Option<String>, Option<(String, String)>)> {
         let head = self.rest().split(';').next().unwrap_or("");
         let toks = sql_scan::tokens(head);
-        let end = match toks.first() {
-            Some(first) if first.is_word(head, "RECORD") || first.is_word(head, "REFCURSOR") => Some(first.end),
-            Some(_) => toks.iter().take(8).enumerate().find_map(|(i, tok)| {
-                let next = toks.get(i + 1)?;
-                (tok.is_punct(head, '%') && (next.is_word(head, "ROWTYPE") || next.is_word(head, "TYPE")))
-                    .then_some(next.end)
-            }),
-            None => None,
-        };
-        match end {
-            Some(end) => {
-                self.advance_bytes(end);
-                true
-            }
-            None => false,
+        let first = toks.first()?;
+        if first.is_word(head, "RECORD") || first.is_word(head, "REFCURSOR") {
+            self.advance_bytes(first.end);
+            return Some((None, None));
+        }
+        let pct_idx = toks.iter().take(8).enumerate().find_map(|(i, tok)| {
+            let next = toks.get(i + 1)?;
+            (tok.is_punct(head, '%') && (next.is_word(head, "ROWTYPE") || next.is_word(head, "TYPE"))).then_some(i)
+        })?;
+        let kw_tok = toks.get(pct_idx + 1)?;
+        let is_rowtype = kw_tok.is_word(head, "ROWTYPE");
+        let prefix_toks = toks.get(..pct_idx).unwrap_or(&[]);
+        let parts: Vec<String> = prefix_toks
+            .iter()
+            .filter(|t| matches!(t.kind, TokKind::Word | TokKind::Quoted))
+            .map(|t| sql_scan::ident_value(t, head))
+            .collect();
+        self.advance_bytes(kw_tok.end);
+        if is_rowtype {
+            let table = if parts.is_empty() { None } else { Some(parts.join(".")) };
+            Some((table, None))
+        } else {
+            let copied = match parts.as_slice() {
+                [table, col] => Some((table.clone(), col.clone())),
+                [schema, table, col] => Some((format!("{schema}.{table}"), col.clone())),
+                _ => None,
+            };
+            Some((None, copied))
         }
     }
 
@@ -480,40 +513,111 @@ impl ProceduralParser {
         if self.dialect == ProceduralDialect::TSql {
             return Ok(None);
         }
+        if self.check_keyword("ASSERT") {
+            let after = self.rest().get("ASSERT".len()..).unwrap_or("").trim_start();
+            if !(after.starts_with(":=") || after.starts_with('=')) {
+                let text = self.parse_until_semicolon();
+                let toks = sql_scan::tokens(&text);
+                let body_toks = toks.get(1..).unwrap_or(&[]);
+                let parts = split_commas(&text, body_toks);
+                let cond_str = parts.first().copied().unwrap_or("").trim();
+                if cond_str.is_empty() {
+                    return Err(syntax("ASSERT: a boolean condition is expected"));
+                }
+                let message = match parts.get(1..) {
+                    None | Some([]) => None,
+                    Some([msg]) => {
+                        let m = msg.trim();
+                        if m.is_empty() {
+                            return Err(syntax("ASSERT: message expression is empty"));
+                        }
+                        Some(PlExpr::new(m))
+                    }
+                    Some(_) => return Err(syntax("ASSERT takes at most two arguments: condition [, message]")),
+                };
+                return Ok(Some(ProceduralStatement::Assert {
+                    condition: PlExpr::new(cond_str),
+                    message,
+                }));
+            }
+        }
         if self.check_keyword("GET") {
             let save = (self.pos, self.line, self.col);
             let text = self.parse_until_semicolon();
             let toks = sql_scan::tokens(&text);
             let mut at = 1usize;
+            let mut stacked = false;
             if toks.get(at).is_some_and(|t| t.is_word(&text, "CURRENT")) {
+                at += 1;
+            } else if toks.get(at).is_some_and(|t| t.is_word(&text, "STACKED")) {
+                stacked = true;
                 at += 1;
             }
             if !toks.get(at).is_some_and(|t| t.is_word(&text, "DIAGNOSTICS")) {
                 (self.pos, self.line, self.col) = save;
                 return Ok(None);
             }
-            let target = toks
-                .get(at + 1)
-                .filter(|t| matches!(t.kind, TokKind::Word | TokKind::Quoted))
-                .map(|t| t.text(&text).trim_matches('"').to_string())
-                .ok_or_else(|| syntax("GET DIAGNOSTICS: a variable name is expected"))?;
-            let mut item = at + 2;
-            if toks.get(item).is_some_and(|t| t.is_punct(&text, ':')) {
-                item += 1;
+            let item_parts = split_commas(&text, toks.get(at + 1..).unwrap_or(&[]));
+            let mut items = Vec::with_capacity(item_parts.len());
+            for part in item_parts {
+                let p_toks = sql_scan::tokens(part);
+                let target = p_toks
+                    .first()
+                    .filter(|t| matches!(t.kind, TokKind::Word | TokKind::Quoted))
+                    .map(|t| t.text(part).trim_matches('"').to_string())
+                    .ok_or_else(|| syntax("GET DIAGNOSTICS: a variable name is expected"))?;
+                let mut eq_idx = 1usize;
+                if p_toks.get(eq_idx).is_some_and(|t| t.is_punct(part, ':')) {
+                    eq_idx += 1;
+                }
+                if !p_toks.get(eq_idx).is_some_and(|t| t.is_punct(part, '=')) {
+                    return Err(syntax("GET DIAGNOSTICS: `variable = item` is expected"));
+                }
+                let item_name = match p_toks.get(eq_idx + 1..).unwrap_or(&[]) {
+                    [one] if one.kind == TokKind::Word => one.text(part).to_ascii_uppercase(),
+                    _ => return Err(syntax("GET DIAGNOSTICS: a diagnostic item name is expected")),
+                };
+                if stacked {
+                    if !matches!(
+                        item_name.as_str(),
+                        "RETURNED_SQLSTATE"
+                            | "MESSAGE_TEXT"
+                            | "PG_EXCEPTION_DETAIL"
+                            | "PG_EXCEPTION_HINT"
+                            | "PG_EXCEPTION_CONTEXT"
+                            | "COLUMN_NAME"
+                            | "CONSTRAINT_NAME"
+                            | "DATATYPE_NAME"
+                            | "TABLE_NAME"
+                            | "SCHEMA_NAME"
+                    ) {
+                        return Err(Error::sql_state(
+                            "42601",
+                            format!("unrecognized GET STACKED DIAGNOSTICS item \"{item_name}\""),
+                        ));
+                    }
+                } else if !matches!(item_name.as_str(), "ROW_COUNT" | "PG_CONTEXT") {
+                    return Err(Error::sql_state(
+                        "0A000",
+                        format!("GET DIAGNOSTICS: item `{item_name}` is not supported (ROW_COUNT and PG_CONTEXT are)"),
+                    ));
+                }
+                items.push((target, item_name));
             }
-            if !toks.get(item).is_some_and(|t| t.is_punct(&text, '=')) {
-                return Err(syntax("GET DIAGNOSTICS: `variable = item` is expected"));
+            if items.is_empty() {
+                return Err(syntax("GET DIAGNOSTICS: at least one `variable = item` is expected"));
             }
-            return match toks.get(item + 1..).unwrap_or(&[]) {
-                [one] if one.is_word(&text, "ROW_COUNT") => Ok(Some(ProceduralStatement::Assignment {
-                    target,
-                    value: PlExpr::new(ROW_COUNT_EXPR),
-                })),
-                _ => Err(Error::sql_state(
-                    "0A000",
-                    "GET DIAGNOSTICS: only `variable = ROW_COUNT` is supported",
-                )),
-            };
+            if !stacked {
+                if let [(target, item)] = items.as_slice() {
+                    if item == "ROW_COUNT" {
+                        return Ok(Some(ProceduralStatement::Assignment {
+                            target: target.clone(),
+                            value: PlExpr::new(ROW_COUNT_EXPR),
+                        }));
+                    }
+                }
+            }
+            return Ok(Some(ProceduralStatement::GetDiagnostics { stacked, items }));
         }
         let cursor_verb = ["OPEN", "FETCH", "MOVE", "CLOSE"]
             .into_iter()
@@ -709,7 +813,7 @@ mod tests {
         let s = &block.statements;
         assert_eq!(s.len(), 10, "{s:?}");
         assert!(
-            matches!(&s[0], ProceduralStatement::OpenCursor { cursor_name, query: None, arguments }
+            matches!(&s[0], ProceduralStatement::OpenCursor { cursor_name, query: None, dynamic_query: None, arguments }
             if cursor_name == "c" && arguments.is_empty())
         );
         assert!(matches!(&s[1], ProceduralStatement::OpenCursor { arguments, .. }

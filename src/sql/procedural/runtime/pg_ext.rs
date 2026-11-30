@@ -63,6 +63,8 @@ pub struct PgState {
     handling: Vec<Caught>,
     table_columns: HashMap<String, Vec<String>>,
     savepoints: u64,
+    /// Active MySQL `(continue_handlers, not_found_watched)` frames, innermost last.
+    continue_frames: Vec<(Vec<ExceptionHandler>, bool)>,
     /// The routine's cursor variables.
     pub(super) cursors: super::cursor_vars::CursorVars,
 }
@@ -140,6 +142,148 @@ pub(super) fn forget_record(ctx: &mut ExecutionContext<'_>, name: &str) {
     ctx.pg.records.remove(name);
 }
 
+/// Pre-populate a `table%ROWTYPE` variable with `table`'s columns initialized to NULL.
+pub(super) fn init_rowtype(ctx: &mut ExecutionContext<'_>, name: &str, table: &str) {
+    let bare = table.rsplit('.').next().unwrap_or(table);
+    let cols = table_columns(ctx, bare);
+    if !cols.is_empty() {
+        let values = vec![Value::Null; cols.len()];
+        ctx.pg
+            .records
+            .insert(name.to_string(), Record { columns: cols, values });
+    }
+}
+
+/// Look up the declared SQL `DataType` of `table.column` for `%TYPE` declarations.
+pub(super) fn resolve_copied_type(
+    ctx: &mut ExecutionContext<'_>,
+    table: &str,
+    column: &str,
+) -> Option<crate::DataType> {
+    let bare = table.rsplit('.').next().unwrap_or(table);
+    let sql = format!(
+        "SELECT data_type FROM information_schema.columns WHERE table_name = '{}' AND column_name = '{}'",
+        bare.to_lowercase().replace('\'', "''"),
+        column.to_lowercase().replace('\'', "''"),
+    );
+    host_channel::clear();
+    let rows = (ctx.sql_executor)(&sql).unwrap_or_default();
+    host_channel::clear();
+    let dt_str = rows.into_iter().next().and_then(|r| match r.into_iter().next() {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    })?;
+    crate::sql::Planner::parse_data_type_string(&dt_str).ok()
+}
+
+/// Return the field values of a record variable, if `name` holds a record.
+pub(super) fn record_values(ctx: &ExecutionContext<'_>, name: &str) -> Option<Vec<Value>> {
+    let (declared, _) = ctx.scope.find(name, false)?;
+    ctx.pg.records.get(declared).map(|r| r.values.clone())
+}
+
+/// Assign `value` to `rec_name.field_name` on a `RECORD` or `%ROWTYPE` variable.
+pub(super) fn set_record_field(
+    ctx: &mut ExecutionContext<'_>,
+    rec_name: &str,
+    field_name: &str,
+    value: Value,
+) -> Result<()> {
+    let declared = declared_name(ctx, rec_name)
+        .ok_or_else(|| Error::sql_state("42703", format!("record variable \"{rec_name}\" is not declared")))?;
+    let is_untyped = ctx
+        .scope
+        .find(&declared, true)
+        .is_some_and(|(_, var)| var.data_type.is_none());
+    if !is_untyped && !ctx.pg.records.contains_key(&declared) {
+        return Err(Error::sql_state(
+            "42809",
+            format!("\"{rec_name}\" is not a composite or record variable"),
+        ));
+    }
+    let rec = ctx.pg.records.entry(declared.clone()).or_insert_with(|| Record {
+        columns: Vec::new(),
+        values: Vec::new(),
+    });
+    let idx = match rec.columns.iter().position(|c| c.eq_ignore_ascii_case(field_name)) {
+        Some(i) => {
+            if let Some(slot) = rec.values.get_mut(i) {
+                *slot = value.clone();
+            }
+            i
+        }
+        None => {
+            rec.columns.push(field_name.to_lowercase());
+            rec.values.push(value.clone());
+            rec.values.len().saturating_sub(1)
+        }
+    };
+    if idx == 0 {
+        ctx.scope.set(&declared, value)?;
+    }
+    Ok(())
+}
+
+/// Push active MySQL `CONTINUE HANDLER` / `NOT FOUND` rules for a block.
+pub(super) fn enter_continue_frame(
+    ctx: &mut ExecutionContext<'_>,
+    handlers: &[ExceptionHandler],
+    not_found_watched: bool,
+) -> bool {
+    if handlers.is_empty() && !not_found_watched {
+        return false;
+    }
+    ctx.pg.continue_frames.push((handlers.to_vec(), not_found_watched));
+    true
+}
+
+/// Pop active MySQL `CONTINUE HANDLER` / `NOT FOUND` rules on block exit.
+pub(super) fn leave_continue_frame(ctx: &mut ExecutionContext<'_>, entered: bool) {
+    if entered {
+        ctx.pg.continue_frames.pop();
+    }
+}
+
+/// Check if an active MySQL handler watches `NOT FOUND` (`02000`), running a matching
+/// `CONTINUE HANDLER` inline or raising `02000` for an enclosing `EXIT HANDLER`.
+pub(super) fn notify_not_found(ctx: &mut ExecutionContext<'_>) -> Result<()> {
+    let watched = ctx.pg.continue_frames.iter().any(|(_, nf)| *nf);
+    if !watched {
+        return Ok(());
+    }
+    let nf_err = Error::sql_state("02000", "No data - zero rows fetched, selected, or processed");
+    if let Some(body) = find_continue_handler_body(ctx, &nf_err) {
+        return ProceduralExecutor::execute_statements(&body, ctx);
+    }
+    Err(nf_err)
+}
+
+/// True when any active MySQL `CONTINUE HANDLER` watches SQL errors (other than `NOT FOUND` alone).
+pub(super) fn has_error_continue_handlers(ctx: &ExecutionContext<'_>) -> bool {
+    ctx.pg.continue_frames.iter().any(|(handlers, _)| {
+        handlers.iter().any(|h| {
+            h.conditions.iter().any(|c| match c {
+                ExceptionCondition::Named(n) => !n.eq_ignore_ascii_case("not_found"),
+                ExceptionCondition::SqlState(s) => !s.eq_ignore_ascii_case("02000"),
+                ExceptionCondition::Others => true,
+            })
+        })
+    })
+}
+
+/// Find the innermost active `CONTINUE HANDLER` body matching `error`.
+pub(super) fn find_continue_handler_body(
+    ctx: &ExecutionContext<'_>,
+    error: &Error,
+) -> Option<Vec<crate::sql::procedural::ProceduralStatement>> {
+    for (handlers, _) in ctx.pg.continue_frames.iter().rev() {
+        if let Some(h) = matching_handler_with_not_found(handlers, error) {
+            return Some(h.body.clone());
+        }
+    }
+    None
+}
+
 /// Hand one statement text to the host with `params` bound to its `$n`.
 pub(super) fn run_host(ctx: &mut ExecutionContext<'_>, sql: &str, params: Vec<Value>) -> Result<SqlOutcome> {
     host_channel::clear();
@@ -150,8 +294,12 @@ pub(super) fn run_host(ctx: &mut ExecutionContext<'_>, sql: &str, params: Vec<Va
     let result = (ctx.sql_executor)(sql);
     let untaken = host_channel::params_pending();
     let report = host_channel::take_report();
+    let call_outs = host_channel::take_call_outs();
     host_channel::clear();
     let rows = result?;
+    if !call_outs.is_empty() {
+        apply_call_out_writebacks(ctx, sql, &call_outs)?;
+    }
     if bound && untaken {
         return Err(unsupported(
             "this execution path cannot bind a routine's variables to its statements; \
@@ -167,6 +315,58 @@ pub(super) fn run_host(ctx: &mut ExecutionContext<'_>, sql: &str, params: Vec<Va
         columns,
         row_count,
     })
+}
+
+fn apply_call_out_writebacks(
+    ctx: &mut ExecutionContext<'_>,
+    original_sql: &str,
+    call_outs: &[(usize, Value)],
+) -> Result<()> {
+    let toks = sql_scan::tokens(original_sql);
+    let Some(open_idx) = toks.iter().position(|t| t.depth == 0 && t.is_punct(original_sql, '(')) else {
+        return Ok(());
+    };
+    let close_idx = toks
+        .iter()
+        .enumerate()
+        .skip(open_idx + 1)
+        .find(|(_, t)| t.depth == 0 && t.is_punct(original_sql, ')'))
+        .map(|(i, _)| i)
+        .unwrap_or(toks.len());
+    let inner = toks.get(open_idx + 1..close_idx).unwrap_or(&[]);
+    let mut arg_slices: Vec<&[sql_scan::Tok]> = Vec::new();
+    let mut from = 0usize;
+    for (i, t) in inner.iter().enumerate() {
+        if t.depth == 1 && t.is_punct(original_sql, ',') {
+            arg_slices.push(inner.get(from..i).unwrap_or(&[]));
+            from = i + 1;
+        }
+    }
+    if from <= inner.len() && !inner.is_empty() {
+        arg_slices.push(inner.get(from..).unwrap_or(&[]));
+    }
+    for (param_idx, val) in call_outs {
+        let Some([single]) = arg_slices.get(*param_idx).copied() else {
+            continue;
+        };
+        let cand_name = match single.kind {
+            TokKind::Word => Some((single.text(original_sql).trim_start_matches('$').to_lowercase(), false)),
+            TokKind::Quoted => Some((sql_scan::ident_value(single, original_sql), true)),
+            _ => None,
+        };
+        if let Some((lookup, quoted)) = cand_name {
+            if let Some((declared, var)) = ctx.scope.find(&lookup, quoted) {
+                let declared_owned = declared.to_string();
+                let target_dt = var.data_type.clone();
+                let casted = match (val, target_dt.as_ref()) {
+                    (Value::Null, _) | (_, None) => val.clone(),
+                    (v, Some(dt)) => ctx.evaluator.cast_value(v.clone(), dt)?,
+                };
+                ctx.scope.set(&declared_owned, casted)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Does the statement read only (as far as its first word says)?
@@ -191,7 +391,36 @@ pub(super) fn run_sql(ctx: &mut ExecutionContext<'_>, sql: &str) -> Result<SqlOu
     if !reads_only(&text) {
         ctx.pg.writes += 1;
     }
-    run_host(ctx, &text, params)
+    let is_call = crate::starts_with_icase(sql.trim_start(), "CALL");
+    host_channel::clear();
+    let bound = !params.is_empty();
+    if bound {
+        host_channel::offer_params(params);
+    }
+    let result = (ctx.sql_executor)(&text);
+    let untaken = host_channel::params_pending();
+    let report = host_channel::take_report();
+    let call_outs = host_channel::take_call_outs();
+    host_channel::clear();
+    let rows = result?;
+    if is_call && !call_outs.is_empty() {
+        apply_call_out_writebacks(ctx, sql, &call_outs)?;
+    }
+    if bound && untaken {
+        return Err(unsupported(
+            "this execution path cannot bind a routine's variables to its statements; \
+             write them with the `$` sigil here",
+        ));
+    }
+    let (row_count, columns) = match report {
+        Some(report) => (report.row_count, report.columns),
+        None => (rows.len() as u64, Vec::new()),
+    };
+    Ok(SqlOutcome {
+        rows,
+        columns,
+        row_count,
+    })
 }
 
 /// Run a computed command (`EXECUTE`) with its USING values. Nothing of the
@@ -514,7 +743,26 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
     if params.is_empty() {
         return unchanged();
     }
-    Ok((statement.to_string(), params))
+    let rendered = statement.to_string();
+    // `routine_body` binds `$1…` on queries (`SELECT`, `WITH`) and DML (`INSERT`,
+    // `UPDATE`, `DELETE`) only; for `CALL` or `SET` statements we splice the
+    // escaped SQL literals directly so `CALL inner_proc(local_var)` and
+    // `SET @uvar = local_var` execute cleanly.
+    let head = rendered.trim_start();
+    if !(crate::starts_with_icase(head, "SELECT")
+        || crate::starts_with_icase(head, "WITH")
+        || crate::starts_with_icase(head, "INSERT")
+        || crate::starts_with_icase(head, "UPDATE")
+        || crate::starts_with_icase(head, "DELETE"))
+    {
+        use crate::sql::interpolate::{interpolate_sql_placeholders, value_to_sql_literal, Placeholder};
+        let spliced = interpolate_sql_placeholders(&rendered, |ph| match ph {
+            Placeholder::Positional(n) => n.checked_sub(1).and_then(|i| params.get(i)).map(value_to_sql_literal),
+            Placeholder::Named(_) => None,
+        });
+        return Ok((spliced, Vec::new()));
+    }
+    Ok((rendered, params))
 }
 
 /// Put the first row of a result into the INTO targets.
@@ -731,17 +979,93 @@ pub(super) fn raise(
 
 /// The handler that takes `error`, if one does.
 pub(super) fn matching_handler<'h>(handlers: &'h [ExceptionHandler], error: &Error) -> Option<&'h ExceptionHandler> {
-    let sqlstate = sqlstate_of(error);
+    matching_handler_with_not_found(handlers, error)
+}
+
+fn matching_handler_with_not_found<'h>(
+    handlers: &'h [ExceptionHandler],
+    error: &Error,
+) -> Option<&'h ExceptionHandler> {
+    let sqlstate = match error {
+        Error::Raised { sqlstate, .. } => sqlstate.clone(),
+        _ => sqlstate_of(error),
+    };
     handlers.iter().find(|handler| {
         handler.conditions.iter().any(|condition| match condition {
             // A cancelled query and a failed assertion are not for OTHERS.
-            ExceptionCondition::Others => !matches!(sqlstate.as_str(), "57014" | "P0004"),
+            // MySQL SQLEXCEPTION (`OTHERS` when `02000` is separate) does not catch `02000`.
+            ExceptionCondition::Others => !matches!(sqlstate.as_str(), "57014" | "P0004" | "02000"),
             ExceptionCondition::SqlState(code) => sqlstate_matches(code, &sqlstate),
             ExceptionCondition::Named(name) => {
-                condition_sqlstate(&name.to_ascii_lowercase()).is_some_and(|code| sqlstate_matches(code, &sqlstate))
+                let lower = name.to_ascii_lowercase();
+                if lower == "not_found" {
+                    sqlstate_matches("02000", &sqlstate) || sqlstate_matches("P0002", &sqlstate)
+                } else {
+                    condition_sqlstate(&lower).is_some_and(|code| sqlstate_matches(code, &sqlstate))
+                }
             }
         })
     })
+}
+
+/// Execute `GET [CURRENT | STACKED] DIAGNOSTICS`.
+pub(super) fn exec_get_diagnostics(
+    ctx: &mut ExecutionContext<'_>,
+    stacked: bool,
+    items: &[(String, String)],
+) -> Result<()> {
+    if stacked {
+        let caught = ctx.pg.handling.last().cloned().ok_or_else(|| {
+            Error::sql_state(
+                "0Z002",
+                "GET STACKED DIAGNOSTICS cannot be used outside an exception handler",
+            )
+        })?;
+        let routine_ctx = ctx.pg.routine_name.clone().map_or_else(
+            || "PL/pgSQL inline code block".to_string(),
+            |n| format!("PL/pgSQL function {n}()"),
+        );
+        for (target, item) in items {
+            let text = match item.as_str() {
+                "RETURNED_SQLSTATE" => caught.sqlstate.clone(),
+                "MESSAGE_TEXT" => caught.message.clone(),
+                "PG_EXCEPTION_DETAIL" => caught.detail.clone().unwrap_or_default(),
+                "PG_EXCEPTION_HINT" => caught.hint.clone().unwrap_or_default(),
+                "PG_EXCEPTION_CONTEXT" => routine_ctx.clone(),
+                _ => String::new(),
+            };
+            let target_decl = declared_name(ctx, target)
+                .ok_or_else(|| Error::sql_state("42601", format!("\"{target}\" is not a known variable")))?;
+            let dt = ctx
+                .scope
+                .find(&target_decl, true)
+                .and_then(|(_, v)| v.data_type.clone());
+            let val = ProceduralExecutor::cast_to_declared(ctx, Value::String(text), dt.as_ref(), &target_decl)?;
+            forget_record(ctx, &target_decl);
+            ctx.scope.set(&target_decl, val)?;
+        }
+        return Ok(());
+    }
+    let routine_ctx = ctx.pg.routine_name.clone().map_or_else(
+        || "PL/pgSQL inline code block".to_string(),
+        |n| format!("PL/pgSQL function {n}()"),
+    );
+    for (target, item) in items {
+        let raw_val = match item.as_str() {
+            "ROW_COUNT" => row_count(ctx),
+            _ => Value::String(routine_ctx.clone()),
+        };
+        let target_decl = declared_name(ctx, target)
+            .ok_or_else(|| Error::sql_state("42601", format!("\"{target}\" is not a known variable")))?;
+        let dt = ctx
+            .scope
+            .find(&target_decl, true)
+            .and_then(|(_, v)| v.data_type.clone());
+        let val = ProceduralExecutor::cast_to_declared(ctx, raw_val, dt.as_ref(), &target_decl)?;
+        forget_record(ctx, &target_decl);
+        ctx.scope.set(&target_decl, val)?;
+    }
+    Ok(())
 }
 
 /// Where a block with an `EXCEPTION` clause started.

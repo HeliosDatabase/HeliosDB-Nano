@@ -386,6 +386,7 @@ impl<'a> Planner<'a> {
         let ast_alias: Option<String> = match table_factor {
             TableFactor::Table { alias, .. }
             | TableFactor::Derived { alias, .. }
+            | TableFactor::Function { alias, .. }
             | TableFactor::TableFunction { alias, .. }
             | TableFactor::UNNEST { alias, .. }
             | TableFactor::NestedJoin { alias, .. } => alias.as_ref().map(|a| Self::normalize_ident(&a.name)),
@@ -2687,13 +2688,25 @@ impl<'a> Planner<'a> {
                 if_not_exists,
             }),
             // Procedural statements
-            Statement::CreateFunction(cf) => self.create_function_to_plan(cf),
+            Statement::CreateFunction(cf) => {
+                if let Some(ref raw_sql) = self.original_sql {
+                    if let Some(plan) = super::procedural::routine_ddl::try_plan_create_routine(raw_sql)? {
+                        return Ok(plan);
+                    }
+                }
+                self.create_function_to_plan(cf)
+            }
             Statement::CreateProcedure {
                 or_alter,
                 name,
                 params,
                 body,
             } => {
+                if let Some(ref raw_sql) = self.original_sql {
+                    if let Some(plan) = super::procedural::routine_ddl::try_plan_create_routine(raw_sql)? {
+                        return Ok(plan);
+                    }
+                }
                 // ProcedureParam has fields: name: Ident, data_type: DataType (no mode field)
                 let param_list = params
                     .unwrap_or_default()
@@ -2741,26 +2754,59 @@ impl<'a> Planner<'a> {
                 }
             }
             Statement::Call(call) => {
-                // FunctionArguments is an enum: None, Subquery, List(FunctionArgumentList)
+                let proc_name = call.name.to_string();
                 let args: Result<Vec<_>> = match call.args {
                     sqlparser::ast::FunctionArguments::None => Ok(vec![]),
                     sqlparser::ast::FunctionArguments::Subquery(_) => {
                         Err(Error::query_execution("CALL with subquery not supported"))
                     }
-                    sqlparser::ast::FunctionArguments::List(arg_list) => arg_list
-                        .args
-                        .into_iter()
-                        .map(|arg| match arg {
-                            sqlparser::ast::FunctionArg::Unnamed(fe) => match fe {
-                                sqlparser::ast::FunctionArgExpr::Expr(e) => self.expr_to_logical(&e),
-                                _ => Err(Error::query_execution("Unsupported CALL argument")),
-                            },
-                            _ => Err(Error::query_execution("Named CALL arguments not supported")),
-                        })
-                        .collect(),
+                    sqlparser::ast::FunctionArguments::List(arg_list) => {
+                        let has_named = arg_list
+                            .args
+                            .iter()
+                            .any(|a| !matches!(a, sqlparser::ast::FunctionArg::Unnamed(_)));
+                        if let Some((stored_proc, _)) = super::procedural::srf::lookup_user_procedure(&proc_name) {
+                            if has_named
+                                || stored_proc
+                                    .params
+                                    .last()
+                                    .is_some_and(|p| matches!(p.data_type, DataType::Array(_)))
+                            {
+                                super::procedural::srf::resolve_routine_call_args(
+                                    &proc_name,
+                                    &stored_proc.params,
+                                    &arg_list.args,
+                                    |e| self.expr_to_logical(e),
+                                )
+                            } else {
+                                arg_list
+                                    .args
+                                    .into_iter()
+                                    .map(|arg| match arg {
+                                        sqlparser::ast::FunctionArg::Unnamed(
+                                            sqlparser::ast::FunctionArgExpr::Expr(e),
+                                        ) => self.expr_to_logical(&e),
+                                        _ => Err(Error::query_execution("Unsupported CALL argument")),
+                                    })
+                                    .collect()
+                            }
+                        } else {
+                            arg_list
+                                .args
+                                .into_iter()
+                                .map(|arg| match arg {
+                                    sqlparser::ast::FunctionArg::Unnamed(fe) => match fe {
+                                        sqlparser::ast::FunctionArgExpr::Expr(e) => self.expr_to_logical(&e),
+                                        _ => Err(Error::query_execution("Unsupported CALL argument")),
+                                    },
+                                    _ => Err(Error::query_execution("Named CALL arguments not supported")),
+                                })
+                                .collect()
+                        }
+                    }
                 };
                 Ok(LogicalPlan::Call {
-                    name: call.name.to_string(),
+                    name: proc_name,
                     args: args?,
                 })
             }
@@ -3996,12 +4042,21 @@ impl<'a> Planner<'a> {
             #[allow(clippy::indexing_slicing)]
             for from_item in &select.from[1..] {
                 let right = self.table_with_joins_to_plan(from_item)?;
+                let explicit_lateral = matches!(
+                    &from_item.relation,
+                    TableFactor::Derived { lateral: true, .. } | TableFactor::Function { lateral: true, .. }
+                );
+                let is_lateral = explicit_lateral || Self::is_implicit_lateral_plan(&cross, &right);
                 cross = LogicalPlan::Join {
                     left: Box::new(cross),
                     right: Box::new(right),
-                    join_type: crate::sql::JoinType::Cross,
+                    join_type: if is_lateral {
+                        crate::sql::JoinType::Inner
+                    } else {
+                        crate::sql::JoinType::Cross
+                    },
                     on: None,
-                    lateral: false,
+                    lateral: is_lateral,
                 };
             }
             cross
@@ -4177,33 +4232,13 @@ impl<'a> Planner<'a> {
             };
         } else {
             // No aggregates - just add projection (SELECT columns)
-            let (exprs, aliases, from_wildcard) = self.select_items_to_exprs(&select.projection, &plan)?;
-            // GH#29 (V1): an unknown column in the select list is 42703 at
-            // plan time — the sprinter root: `SELECT nosuch FROM empty_table`
-            // used to return Ok with zero rows because resolution only
-            // happened per row.
-            //
-            // GH#29 (c10): a reference a BARE `*` manufactured is NOT checked.
-            // `*` names no column, so it cannot be an unknown one; and the
-            // names it expands to are by construction the input's own. The
-            // only verdict it could draw is the 42702 a range entry carrying
-            // one name twice earns — which this engine manufactures for itself,
-            // because it does not merge the shared output column of a
-            // `NATURAL`/`USING` join (it projects `(id, a, id, b)` where
-            // PostgreSQL projects `(id, a, b)`, tracked separately). That made
-            // `SELECT * FROM j NATURAL JOIN c`, `j` a CTE / view / derived
-            // table over another `NATURAL`/`USING` join, refused 42702 —
-            // ordinary working PostgreSQL, refused over an artifact of our own
-            // output shape. A WRITTEN `id`, a written `j.id` and `j.*` over
-            // such an entry are NOT refused either (c12, M1/M2): v4.31.1
-            // answers all three. What keeps its 42702 is a name an
-            // AUTHOR-WRITTEN select list carries twice — including a list that
-            // MIXES a wildcard with a written item (c12, M3).
+            let (mut exprs, aliases, from_wildcard) = self.select_items_to_exprs(&select.projection, &plan)?;
             for (expr, expanded) in exprs.iter().zip(from_wildcard.iter().copied()) {
                 if !expanded {
                     self.refuse_unresolved(std::slice::from_ref(expr), &[])?;
                 }
             }
+            Self::lower_projection_srfs(&mut plan, &mut exprs);
 
             // Handle DISTINCT and DISTINCT ON
             let (distinct, distinct_on) = match &select.distinct {
@@ -4242,8 +4277,11 @@ impl<'a> Planner<'a> {
         for join in &table_with_joins.joins {
             let right = self.table_factor_to_plan(&join.relation)?;
 
-            // Check if this is a LATERAL join (right side is a LATERAL subquery)
-            let is_lateral = matches!(&join.relation, TableFactor::Derived { lateral: true, .. });
+            // Check if this is a LATERAL join (explicit LATERAL or table function referencing left)
+            let is_lateral = matches!(
+                &join.relation,
+                TableFactor::Derived { lateral: true, .. } | TableFactor::Function { lateral: true, .. }
+            ) || Self::is_implicit_lateral_plan(&plan, &right);
 
             let join_type = match &join.join_operator {
                 JoinOperator::Inner(_) => JoinType::Inner,
@@ -4422,7 +4460,78 @@ impl<'a> Planner<'a> {
         function_name: &str,
         tf_args: &sqlparser::ast::TableFunctionArgs,
     ) -> Result<Vec<LogicalExpr>> {
-        super::table_func_args::resolve_table_function_args(function_name, &tf_args.args, |e| self.expr_to_logical(e))
+        self.extract_function_arg_slice(function_name, &tf_args.args)
+    }
+
+    fn extract_function_arg_slice(
+        &self,
+        function_name: &str,
+        raw_args: &[sqlparser::ast::FunctionArg],
+    ) -> Result<Vec<LogicalExpr>> {
+        if let Some((stored_fn, _)) = super::procedural::srf::lookup_user_function(function_name) {
+            return super::procedural::srf::resolve_routine_call_args(
+                function_name,
+                &stored_fn.params,
+                raw_args,
+                |e| self.expr_to_logical(e),
+            );
+        }
+        if super::procedural::srf::is_show_routine_table_function(function_name) {
+            return raw_args
+                .iter()
+                .map(|arg| match arg {
+                    sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(e)) => {
+                        self.expr_to_logical(e)
+                    }
+                    _ => Err(Error::query_execution("Invalid routine metadata argument")),
+                })
+                .collect();
+        }
+        super::table_func_args::resolve_table_function_args(function_name, raw_args, |e| self.expr_to_logical(e))
+    }
+
+    fn build_table_function_plan(
+        &self,
+        lower_name: String,
+        logical_args: Vec<LogicalExpr>,
+        alias: Option<&sqlparser::ast::TableAlias>,
+        with_ordinality: bool,
+    ) -> Result<LogicalPlan> {
+        let table_alias = alias.map(|a| Self::normalize_ident(&a.name));
+        let mut typed_cols: Vec<(String, DataType)> = Vec::new();
+        if let Some(a) = alias {
+            if !a.columns.is_empty() && a.columns.iter().all(|c| c.data_type.is_some()) {
+                for col_def in &a.columns {
+                    if let Some(ref sql_dt) = col_def.data_type {
+                        let dt = self.sql_data_type_to_data_type(sql_dt)?;
+                        typed_cols.push((Self::normalize_ident(&col_def.name), dt));
+                    }
+                }
+            }
+        }
+        let single_col_alias = if typed_cols.is_empty() {
+            alias
+                .and_then(|a| (a.columns.len() == 1).then(|| a.columns.first()).flatten())
+                .map(|c| c.name.value.clone())
+        } else {
+            None
+        };
+        let encoded_col_alias =
+            super::procedural::srf::encode_column_alias(single_col_alias, &typed_cols, with_ordinality);
+        let plan = LogicalPlan::TableFunction {
+            function_name: lower_name,
+            args: logical_args,
+            alias: table_alias,
+            column_alias: encoded_col_alias,
+        };
+        if typed_cols.is_empty() {
+            let base_col_count = plan.schema().columns.len().saturating_sub(usize::from(with_ordinality));
+            if let Some(a) = alias.filter(|a| a.columns.len() > 1 || (a.columns.len() == 1 && base_col_count > 1)) {
+                let column_list: Vec<String> = a.columns.iter().map(|c| Self::normalize_ident(&c.name)).collect();
+                return Self::stamp_derived_plan(plan, &Self::normalize_ident(&a.name), &column_list);
+            }
+        }
+        Ok(plan)
     }
 
     /// `FROM f(args)` for a scalar `f`: one row, one column holding the value.
@@ -4482,10 +4591,11 @@ impl<'a> Planner<'a> {
         Self::stamp_derived_plan(plan, &relation, &[])
     }
 
-    /// Check if a table name is a known table-valued function
+    /// Check if a table name is a known table-valued function (built-in, SHOW routine, or user SRF/composite-OUT)
     fn is_table_function(name: &str) -> bool {
+        let lower = name.to_lowercase();
         matches!(
-            name.to_lowercase().as_str(),
+            lower.as_str(),
             "generate_series"
                 | "unnest"
                 | "pg_listening_channels"
@@ -4493,7 +4603,167 @@ impl<'a> Planner<'a> {
                 | "json_each_text"
                 | "jsonb_each"
                 | "jsonb_each_text"
-        ) || crate::sql::branch_diff_functions::is_branch_diff_function(&name.to_lowercase())
+        ) || crate::sql::branch_diff_functions::is_branch_diff_function(&lower)
+            || super::procedural::srf::is_show_routine_table_function(&lower)
+            || super::procedural::srf::lookup_user_function(&lower).is_some_and(|(_, meta)| {
+                meta.return_shape.is_set_returning()
+                    || matches!(
+                        meta.return_shape,
+                        super::procedural::meta::RoutineReturnShape::CompositeOut(_)
+                    )
+            })
+    }
+
+    /// True if `right` is a `TableFunction` (or stamped `Project` over `TableFunction`)
+    /// whose argument expressions reference any column or table alias of `left`.
+    fn is_implicit_lateral_plan(left: &LogicalPlan, right: &LogicalPlan) -> bool {
+        let tf_args = match right {
+            LogicalPlan::TableFunction { args, .. } => Some(args.as_slice()),
+            LogicalPlan::Project { input, .. } => match input.as_ref() {
+                LogicalPlan::TableFunction { args, .. } => Some(args.as_slice()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(args) = tf_args else {
+            return false;
+        };
+        let left_schema = left.schema();
+        let mut left_quals = std::collections::HashSet::new();
+        Self::collect_plan_qualifiers_for_lateral(left, &mut left_quals);
+
+        args.iter().any(|expr| {
+            let mut refs_left = false;
+            let _ = super::evaluator::map_column_refs(expr.clone(), &mut |table, col_name| {
+                let matched = match table.as_deref() {
+                    Some(q) => {
+                        left_schema.get_qualified_column_index(Some(q), &col_name).is_some()
+                            || (left_quals.contains(&q.to_ascii_lowercase())
+                                && left_schema
+                                    .columns
+                                    .iter()
+                                    .any(|c| c.name.eq_ignore_ascii_case(&col_name)))
+                    }
+                    None => left_schema
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&col_name)),
+                };
+                if matched {
+                    refs_left = true;
+                }
+                LogicalExpr::Column { table, name: col_name }
+            });
+            refs_left
+        })
+    }
+
+    fn collect_plan_qualifiers_for_lateral(plan: &LogicalPlan, quals: &mut std::collections::HashSet<String>) {
+        match plan {
+            LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } => {
+                quals.insert(table_name.to_ascii_lowercase());
+                if let Some((_, bare)) = table_name.rsplit_once('.') {
+                    quals.insert(bare.to_ascii_lowercase());
+                }
+                if let Some(a) = alias {
+                    quals.insert(a.to_ascii_lowercase());
+                }
+            }
+            LogicalPlan::TableFunction {
+                function_name, alias, ..
+            } => {
+                quals.insert(function_name.to_ascii_lowercase());
+                if let Some(a) = alias {
+                    quals.insert(a.to_ascii_lowercase());
+                }
+            }
+            LogicalPlan::Project {
+                input, source_alias, ..
+            } => {
+                if let Some(a) = source_alias {
+                    quals.insert(a.to_ascii_lowercase());
+                }
+                Self::collect_plan_qualifiers_for_lateral(input, quals);
+            }
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. } => {
+                Self::collect_plan_qualifiers_for_lateral(input, quals);
+            }
+            LogicalPlan::Join { left, right, .. } => {
+                Self::collect_plan_qualifiers_for_lateral(left, quals);
+                Self::collect_plan_qualifiers_for_lateral(right, quals);
+            }
+            _ => {}
+        }
+    }
+
+    /// Lower top-level set-returning function calls in `SELECT` projections
+    /// (`SELECT id, my_srf(n) FROM t` or `SELECT generate_series(1, 3)`) into
+    /// `LATERAL` `TableFunction` joins (PostgreSQL 10+ SRF-in-SELECT semantics).
+    fn lower_projection_srfs(plan: &mut LogicalPlan, exprs: &mut [LogicalExpr]) {
+        for (idx, expr) in exprs.iter_mut().enumerate() {
+            let LogicalExpr::ScalarFunction { fun, args } = expr else {
+                continue;
+            };
+            let lower_fun = Self::canonical_table_function_name(fun);
+            let is_srf = matches!(lower_fun.as_str(), "generate_series" | "unnest")
+                || super::procedural::srf::lookup_user_function(&lower_fun)
+                    .is_some_and(|(_, meta)| meta.return_shape.is_set_returning());
+            if !is_srf {
+                continue;
+            }
+            let srf_alias = format!("hdb_proj_srf_{idx}");
+            let srf_col = format!("hdb_proj_col_{idx}");
+            let tf_plan = LogicalPlan::TableFunction {
+                function_name: lower_fun,
+                args: args.clone(),
+                alias: Some(srf_alias.clone()),
+                column_alias: super::procedural::srf::encode_column_alias(Some(srf_col), &[], false),
+            };
+            let tf_schema = tf_plan.schema();
+            if matches!(plan, LogicalPlan::DualScan) {
+                *plan = tf_plan;
+            } else {
+                let prev = std::mem::replace(plan, LogicalPlan::DualScan);
+                *plan = LogicalPlan::Join {
+                    left: Box::new(prev),
+                    right: Box::new(tf_plan),
+                    join_type: JoinType::Inner,
+                    on: None,
+                    lateral: true,
+                };
+            }
+            if tf_schema.columns.len() <= 1 {
+                let col_name = tf_schema
+                    .columns
+                    .first()
+                    .map_or_else(|| format!("hdb_proj_col_{idx}"), |c| c.name.clone());
+                *expr = LogicalExpr::Column {
+                    table: Some(srf_alias),
+                    name: col_name,
+                };
+            } else {
+                let mut concat_args = Vec::with_capacity(tf_schema.columns.len() * 2 + 1);
+                concat_args.push(LogicalExpr::Literal(Value::String("(".to_string())));
+                for (c_idx, col) in tf_schema.columns.iter().enumerate() {
+                    if c_idx > 0 {
+                        concat_args.push(LogicalExpr::Literal(Value::String(",".to_string())));
+                    }
+                    concat_args.push(LogicalExpr::Column {
+                        table: Some(srf_alias.clone()),
+                        name: col.name.clone(),
+                    });
+                }
+                concat_args.push(LogicalExpr::Literal(Value::String(")".to_string())));
+                *expr = LogicalExpr::ScalarFunction {
+                    fun: "concat".to_string(),
+                    args: concat_args,
+                };
+            }
+        }
     }
 
     /// GH#40: `pg_catalog.pg_listening_channels()` (and any schema-scoped
@@ -4530,37 +4800,31 @@ impl<'a> Planner<'a> {
                 alias,
                 args,
                 with_hints,
+                with_ordinality,
                 ..
             } => {
                 let table_name = self.resolve_table_ref(name);
 
-                // Check if this is a table-valued function call (e.g., generate_series(1, 10))
-                // In sqlparser, FROM generate_series(1, 10) is parsed as Table with args
+                // Check if this is a table-valued function call (e.g., generate_series(1, 10) or user SRF)
                 if let Some(tf_args) = args {
-                    let lower_name = Self::canonical_table_function_name(&table_name);
-                    if Self::is_table_function(&lower_name) {
+                    let raw_fn_name = Self::canonical_table_function_name(&Self::normalize_object_name(name));
+                    let lower_name = if Self::is_table_function(&raw_fn_name)
+                        || super::procedural::srf::is_user_table_function(&raw_fn_name)
+                    {
+                        raw_fn_name
+                    } else {
+                        Self::canonical_table_function_name(&table_name)
+                    };
+                    if Self::is_table_function(&lower_name)
+                        || (*with_ordinality && super::procedural::srf::is_user_table_function(&lower_name))
+                    {
                         let logical_args = self.extract_table_function_args(&lower_name, tf_args)?;
-                        let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
-                        // Priority #6: `FROM generate_series(1, 10) g(i)`
-                        // parses as this Table-with-args shape (not
-                        // TableFactor::TableFunction), so the column alias
-                        // `(i)` lives on `alias.columns` here too.
-                        let column_alias = alias
-                            .as_ref()
-                            .and_then(|a| a.columns.first())
-                            .map(|c| c.name.value.clone());
-                        let plan = LogicalPlan::TableFunction {
-                            function_name: lower_name,
-                            args: logical_args,
-                            alias: table_alias.clone(),
-                            column_alias,
-                        };
-                        if let Some(a) = alias.as_ref().filter(|a| a.columns.len() > 1) {
-                            let column_list: Vec<String> =
-                                a.columns.iter().map(|c| Self::normalize_ident(&c.name)).collect();
-                            return Self::stamp_derived_plan(plan, &Self::normalize_ident(&a.name), &column_list);
-                        }
-                        return Ok(plan);
+                        return self.build_table_function_plan(
+                            lower_name,
+                            logical_args,
+                            alias.as_ref(),
+                            *with_ordinality,
+                        );
                     }
                 }
 
@@ -4645,6 +4909,16 @@ impl<'a> Planner<'a> {
                         schema,
                         projection: None,
                         as_of: None,
+                    });
+                }
+
+                if table_name.eq_ignore_ascii_case("information_schema.routines") {
+                    let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
+                    return Ok(LogicalPlan::TableFunction {
+                        function_name: "hdb_info_schema_routines".to_string(),
+                        args: Vec::new(),
+                        alias: table_alias,
+                        column_alias: None,
                     });
                 }
 
@@ -4873,33 +5147,59 @@ impl<'a> Planner<'a> {
                 self.set_written_select_list_of_factor(subquery_writes_out_its_select_list);
                 Ok(stamped)
             }
+            TableFactor::Function { name, args, alias, .. } => {
+                let raw_name = Self::normalize_object_name(name);
+                let (stripped_name, with_ordinality) = match raw_name.rsplit_once('.') {
+                    Some((prefix, base)) => {
+                        match base.strip_prefix(super::procedural::routine_ddl::LATERAL_ORDINALITY_PREFIX) {
+                            Some(clean_base) => (format!("{prefix}.{clean_base}"), true),
+                            None => (raw_name.clone(), false),
+                        }
+                    }
+                    None => match raw_name.strip_prefix(super::procedural::routine_ddl::LATERAL_ORDINALITY_PREFIX) {
+                        Some(clean_base) => (clean_base.to_string(), true),
+                        None => (raw_name.clone(), false),
+                    },
+                };
+                let func_name = Self::canonical_table_function_name(&stripped_name);
+                if Self::is_table_function(&func_name)
+                    || super::procedural::srf::is_user_table_function(&func_name)
+                    || with_ordinality
+                {
+                    let logical_args = self.extract_function_arg_slice(&func_name, args)?;
+                    self.build_table_function_plan(func_name, logical_args, alias.as_ref(), with_ordinality)
+                } else {
+                    let mut clean_obj = name.clone();
+                    if let Some(last) = clean_obj.0.last_mut() {
+                        if let Some(clean_val) = last
+                            .value
+                            .strip_prefix(super::procedural::routine_ddl::LATERAL_ORDINALITY_PREFIX)
+                        {
+                            last.value = clean_val.to_string();
+                        }
+                    }
+                    let tf_args = sqlparser::ast::TableFunctionArgs {
+                        args: args.clone(),
+                        settings: None,
+                    };
+                    self.scalar_function_in_from(&clean_obj, &tf_args, alias.as_ref())
+                }
+            }
             TableFactor::TableFunction { expr, alias } => {
                 // Handle TABLE(expr) syntax
                 match expr {
                     Expr::Function(func) => {
-                        let func_name = Self::canonical_table_function_name(&func.name.to_string());
-                        if Self::is_table_function(&func_name) {
+                        let func_name = Self::canonical_table_function_name(&Self::normalize_object_name(&func.name));
+                        if Self::is_table_function(&func_name)
+                            || super::procedural::srf::is_user_table_function(&func_name)
+                        {
                             let logical_args = match &func.args {
                                 sqlparser::ast::FunctionArguments::List(arg_list) => {
-                                    super::table_func_args::resolve_table_function_args(
-                                        &func_name,
-                                        &arg_list.args,
-                                        |e| self.expr_to_logical(e),
-                                    )?
+                                    self.extract_function_arg_slice(&func_name, &arg_list.args)?
                                 }
                                 _ => Vec::new(),
                             };
-                            let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
-                            let column_alias = alias
-                                .as_ref()
-                                .and_then(|a| a.columns.first())
-                                .map(|c| c.name.value.clone());
-                            Ok(LogicalPlan::TableFunction {
-                                function_name: func_name,
-                                args: logical_args,
-                                alias: table_alias,
-                                column_alias,
-                            })
+                            self.build_table_function_plan(func_name, logical_args, alias.as_ref(), false)
                         } else {
                             Err(Error::query_execution(format!(
                                 "Table function '{}' not supported",
@@ -4913,23 +5213,18 @@ impl<'a> Planner<'a> {
                     ))),
                 }
             }
-            TableFactor::UNNEST { alias, array_exprs, .. } => {
-                // Handle UNNEST(ARRAY[...]) syntax
+            TableFactor::UNNEST {
+                alias,
+                array_exprs,
+                with_ordinality,
+                ..
+            } => {
+                // Handle UNNEST(ARRAY[...]) [WITH ORDINALITY] syntax
                 let mut logical_args = Vec::new();
                 for expr in array_exprs {
                     logical_args.push(self.expr_to_logical(expr)?);
                 }
-                let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
-                let column_alias = alias
-                    .as_ref()
-                    .and_then(|a| a.columns.first())
-                    .map(|c| c.name.value.clone());
-                Ok(LogicalPlan::TableFunction {
-                    function_name: "unnest".to_string(),
-                    args: logical_args,
-                    alias: table_alias,
-                    column_alias,
-                })
+                self.build_table_function_plan("unnest".to_string(), logical_args, alias.as_ref(), *with_ordinality)
             }
             TableFactor::NestedJoin {
                 table_with_joins,
@@ -6844,20 +7139,55 @@ impl<'a> Planner<'a> {
                 }
 
                 // Otherwise treat as scalar function
+                let fn_name_norm = Self::normalize_object_name(&func.name);
                 let args = match &func.args {
                     sqlparser::ast::FunctionArguments::List(arg_list) => {
-                        let args: Result<Vec<_>> = arg_list
+                        let has_named = arg_list
                             .args
                             .iter()
-                            .map(|arg| match arg {
-                                sqlparser::ast::FunctionArg::Unnamed(func_arg_expr) => match func_arg_expr {
-                                    sqlparser::ast::FunctionArgExpr::Expr(expr) => self.expr_to_logical(&expr),
-                                    _ => Err(Error::query_execution("Complex function args not supported")),
-                                },
-                                _ => Err(Error::query_execution("Named function args not supported")),
-                            })
-                            .collect();
-                        args?
+                            .any(|a| !matches!(a, sqlparser::ast::FunctionArg::Unnamed(_)));
+                        if let Some((stored_fn, _)) = super::procedural::srf::lookup_user_function(&fn_name_norm) {
+                            if has_named
+                                || stored_fn
+                                    .params
+                                    .iter()
+                                    .filter(|p| p.mode != ParamMode::Out)
+                                    .last()
+                                    .is_some_and(|p| matches!(p.data_type, DataType::Array(_)))
+                            {
+                                super::procedural::srf::resolve_routine_call_args(
+                                    &fn_name_norm,
+                                    &stored_fn.params,
+                                    &arg_list.args,
+                                    |e| self.expr_to_logical(e),
+                                )?
+                            } else {
+                                let args: Result<Vec<_>> = arg_list
+                                    .args
+                                    .iter()
+                                    .map(|arg| match arg {
+                                        sqlparser::ast::FunctionArg::Unnamed(
+                                            sqlparser::ast::FunctionArgExpr::Expr(expr),
+                                        ) => self.expr_to_logical(expr),
+                                        _ => Err(Error::query_execution("Complex function args not supported")),
+                                    })
+                                    .collect();
+                                args?
+                            }
+                        } else {
+                            let args: Result<Vec<_>> = arg_list
+                                .args
+                                .iter()
+                                .map(|arg| match arg {
+                                    sqlparser::ast::FunctionArg::Unnamed(func_arg_expr) => match func_arg_expr {
+                                        sqlparser::ast::FunctionArgExpr::Expr(expr) => self.expr_to_logical(expr),
+                                        _ => Err(Error::query_execution("Complex function args not supported")),
+                                    },
+                                    _ => Err(Error::query_execution("Named function args not supported")),
+                                })
+                                .collect();
+                            args?
+                        }
                     }
                     _ => vec![],
                 };

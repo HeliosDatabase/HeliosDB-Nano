@@ -2608,21 +2608,80 @@ pub(super) fn handle_join(
     // are unaffected.
     let memory_limit = join_memory_limit_for(executor.storage());
 
-    // LATERAL joins require nested loop join (right side depends on left row)
+    // LATERAL joins evaluate the right side per left row, binding free outer
+    // column references from the current left row into `right`.
     if lateral {
-        let left_op = executor.plan_to_operator(left)?;
-        let right_op = executor.plan_to_operator(right)?;
+        if matches!(join_type, crate::sql::JoinType::Right | crate::sql::JoinType::Full) {
+            return Err(Error::sql_state(
+                "0A000",
+                "The combining JOIN type must be INNER or LEFT for a LATERAL reference",
+            ));
+        }
+        let mut left_op = executor.plan_to_operator(left)?;
+        let left_schema = left_op.schema();
+        let right_schema = right.schema();
+        let right_col_count = right_schema.columns.len();
+
+        let mut combined_columns = Vec::with_capacity(left_schema.columns.len() + right_col_count);
+        for col in &left_schema.columns {
+            combined_columns.push(col.clone());
+        }
+        for col in &right_schema.columns {
+            let mut c = col.clone();
+            if matches!(join_type, crate::sql::JoinType::Left) {
+                c.nullable = true;
+            }
+            combined_columns.push(c);
+        }
+        let output_schema = Arc::new(Schema {
+            columns: combined_columns,
+        });
+        let cond_eval =
+            crate::sql::Evaluator::with_parameters(Arc::clone(&output_schema), executor.parameters().to_vec());
         let timeout_ctx = executor.timeout_ctx();
-        let parameters = executor.parameters().to_vec();
-        return Ok(Box::new(NestedLoopJoinOperator::with_memory_limit(
-            left_op,
-            right_op,
-            join_type.clone(),
-            on.clone(),
-            parameters,
-            memory_limit,
-            timeout_ctx,
-        )?));
+
+        let mut out_rows: Vec<Tuple> = Vec::new();
+        let mut total_bytes: usize = 0;
+
+        while let Some(left_tuple) = left_op.next()? {
+            if let Some(ref tc) = timeout_ctx {
+                tc.check_timeout()?;
+            }
+            let right_rows = executor.execute_lateral_right(right, &left_schema, &left_tuple)?;
+            let mut matched = false;
+
+            for right_tuple in right_rows {
+                let mut vals = Vec::with_capacity(left_tuple.values.len() + right_tuple.values.len());
+                vals.extend(left_tuple.values.iter().cloned());
+                vals.extend(right_tuple.values.into_iter());
+                let candidate = Tuple::new(vals);
+
+                let passes = match on {
+                    None => true,
+                    Some(cond) => matches!(cond_eval.evaluate(cond, &candidate)?, crate::Value::Boolean(true)),
+                };
+                if passes {
+                    matched = true;
+                    total_bytes = total_bytes.saturating_add(HashJoinOperator::estimate_tuple_size(&candidate));
+                    if total_bytes > memory_limit {
+                        return Err(join_memory_limit_exceeded(memory_limit));
+                    }
+                    out_rows.push(candidate);
+                }
+            }
+
+            if !matched && matches!(join_type, crate::sql::JoinType::Left) {
+                let mut vals = Vec::with_capacity(left_tuple.values.len() + right_col_count);
+                vals.extend(left_tuple.values.into_iter());
+                vals.resize(vals.len() + right_col_count, crate::Value::Null);
+                out_rows.push(Tuple::new(vals));
+            }
+        }
+
+        return Ok(Box::new(super::scan::MaterializedOperator::new(
+            out_rows,
+            output_schema,
+        )));
     }
 
     let left_rows = estimate_hash_join_rows(executor, left);

@@ -75,8 +75,14 @@ pub struct ProceduralBlock {
     pub declarations: Vec<VariableDeclaration>,
     /// Statements in the block
     pub statements: Vec<ProceduralStatement>,
-    /// Exception handlers
+    /// Exception handlers (exit the block after running)
     pub exception_handlers: Vec<ExceptionHandler>,
+    /// MySQL `DECLARE CONTINUE HANDLER` handlers (resume at next statement)
+    #[serde(default)]
+    pub continue_handlers: Vec<ExceptionHandler>,
+    /// Whether `NOT FOUND` (`02000`) is watched by a handler in this block
+    #[serde(default)]
+    pub not_found_watched: bool,
 }
 
 impl ProceduralBlock {
@@ -86,6 +92,8 @@ impl ProceduralBlock {
             declarations: Vec::new(),
             statements: Vec::new(),
             exception_handlers: Vec::new(),
+            continue_handlers: Vec::new(),
+            not_found_watched: false,
         }
     }
 }
@@ -112,6 +120,12 @@ pub struct VariableDeclaration {
     /// `name CURSOR [(arguments)] FOR query`: the variable is a bound cursor.
     #[serde(default)]
     pub cursor: Option<CursorDeclaration>,
+    /// `name table%ROWTYPE`: composite row variable pre-populated with `table`'s columns.
+    #[serde(default)]
+    pub rowtype_table: Option<String>,
+    /// `name table.column%TYPE`: scalar variable typed after `table.column`.
+    #[serde(default)]
+    pub copied_type: Option<(String, String)>,
 }
 
 /// A bound cursor variable's declaration: `CURSOR [(arguments)] FOR query`.
@@ -163,6 +177,13 @@ pub enum ProceduralStatement {
         body: Vec<ProceduralStatement>,
     },
 
+    /// REPEAT ... UNTIL cond END REPEAT loop (MySQL)
+    Repeat {
+        label: Option<String>,
+        body: Vec<ProceduralStatement>,
+        until_condition: PlExpr,
+    },
+
     /// FOR loop (numeric range)
     ForNumeric {
         label: Option<String>,
@@ -182,6 +203,24 @@ pub enum ProceduralStatement {
         body: Vec<ProceduralStatement>,
     },
 
+    /// `FOR rec IN EXECUTE dyn_sql [USING a, b] LOOP ... END LOOP`
+    ForExecute {
+        label: Option<String>,
+        record_variable: String,
+        sql_expression: PlExpr,
+        using_parameters: Vec<PlExpr>,
+        body: Vec<ProceduralStatement>,
+    },
+
+    /// `FOREACH var [SLICE n] IN ARRAY expr LOOP ... END LOOP`
+    ForEachArray {
+        label: Option<String>,
+        variable: String,
+        slice: u32,
+        array_expr: PlExpr,
+        body: Vec<ProceduralStatement>,
+    },
+
     /// EXIT (break out of loop)
     Exit {
         label: Option<String>,
@@ -197,11 +236,26 @@ pub enum ProceduralStatement {
     /// RETURN statement
     Return { value: Option<PlExpr> },
 
-    /// RETURN NEXT (for set-returning functions)
-    ReturnNext { value: LogicalExpr },
+    /// RETURN NEXT [expr] (for set-returning functions)
+    ReturnNext { value: Option<PlExpr> },
 
-    /// RETURN QUERY (for set-returning functions)
+    /// RETURN QUERY <static sql> (for set-returning functions)
     ReturnQuery { query: String },
+
+    /// RETURN QUERY EXECUTE <dyn sql> [USING a, b] (for set-returning functions)
+    ReturnQueryExecute {
+        sql_expression: PlExpr,
+        using_parameters: Vec<PlExpr>,
+    },
+
+    /// `ASSERT condition [, message]`
+    Assert { condition: PlExpr, message: Option<PlExpr> },
+
+    /// `GET [CURRENT | STACKED] DIAGNOSTICS var = item [, ...]`
+    GetDiagnostics {
+        stacked: bool,
+        items: Vec<(String, String)>,
+    },
 
     /// `RAISE [level] 'format', args… [USING option = expr, …]`,
     /// `RAISE [level] condition_name | SQLSTATE 'code' [USING …]`, or a bare
@@ -246,12 +300,15 @@ pub enum ProceduralStatement {
         strict: bool,
     },
 
-    /// `OPEN cursor [(arguments)]` for a bound cursor variable, or
-    /// `OPEN cursor FOR query` for an unbound one.
+    /// `OPEN cursor [(arguments)]` for a bound cursor variable,
+    /// `OPEN cursor FOR query` for an unbound static cursor, or
+    /// `OPEN cursor FOR EXECUTE dyn_sql [USING ...]` for a dynamic cursor.
     OpenCursor {
         cursor_name: String,
         query: Option<String>,
-        /// The argument values of a bound cursor, in order.
+        #[serde(default)]
+        dynamic_query: Option<PlExpr>,
+        /// The argument values of a bound cursor (or `USING` values of `FOR EXECUTE`), in order.
         arguments: Vec<PlExpr>,
     },
 
@@ -411,6 +468,8 @@ mod tests {
             is_constant: false,
             not_null: false,
             cursor: None,
+            rowtype_table: None,
+            copied_type: None,
         });
         block.statements.push(ProceduralStatement::Null);
 
@@ -436,6 +495,8 @@ mod tests {
             is_constant: true,
             not_null: true,
             cursor: None,
+            rowtype_table: None,
+            copied_type: None,
         };
 
         assert!(decl.is_constant);
