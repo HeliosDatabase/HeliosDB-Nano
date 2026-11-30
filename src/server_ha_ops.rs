@@ -29,6 +29,11 @@ pub(crate) struct ServerNodeOps {
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) switchover: Option<Arc<NodeSwitchover>>,
     pub(crate) active_archive: Arc<parking_lot::Mutex<Option<SharedArchive>>>,
+    pub(crate) standby_commands: Arc<
+        parking_lot::Mutex<
+            Option<tokio::sync::mpsc::Sender<heliosdb_nano::replication::physical_receiver::ReceiverCommand>>,
+        >,
+    >,
     pub(crate) pg_addr: SocketAddr,
     pub(crate) tls_cert: Option<PathBuf>,
     pub(crate) tls_key: Option<PathBuf>,
@@ -712,5 +717,316 @@ impl NodeOpsHost for ServerNodeOps {
             })?;
         switchover::uninstall();
         Ok((follow, target_epoch, final_seq, this_node))
+    }
+
+    async fn archive_list_json(&self) -> std::result::Result<String, OnlineOpError> {
+        let Some(ref switchover) = self.switchover else {
+            return Err(OnlineOpError::not_implemented("SHOW ARCHIVE LIST"));
+        };
+        let (dir, _) = switchover.archive_dir_and_config().map_err(|message| OnlineOpError {
+            sqlstate: "55000",
+            message,
+            hint: None,
+        })?;
+        tokio::task::spawn_blocking(move || {
+            use heliosdb_nano::replication::archive_catalog::{ArchiveCatalog, PartialPolicy};
+            let (catalog, _) = ArchiveCatalog::scan(&dir, PartialPolicy::Leave).map_err(|e| OnlineOpError {
+                sqlstate: "55000",
+                message: format!("cannot read archive directory {}: {e}", dir.display()),
+                hint: None,
+            })?;
+            let entries: Vec<serde_json::Value> = catalog
+                .entries()
+                .map(|entry| {
+                    let info = entry.info.as_ref();
+                    serde_json::json!({
+                        "state": entry.state_name(),
+                        "path": entry.path.display().to_string(),
+                        "history": entry.history.map(|h| h.to_string()),
+                        "epoch": entry.epoch,
+                        "first_sequence": entry.first_sequence,
+                        "last_sequence": entry.last_sequence,
+                        "batches": info.map(|i| i.batch_count()),
+                        "bytes": entry.file_bytes,
+                        "first_observed_at": info.map(|i| i.first_observed_at()),
+                        "last_observed_at": info.map(|i| i.last_observed_at()),
+                        "sealed_at": info.and_then(|i| i.sealed_at),
+                        "sealed_frames": info.map(|i| i.sealed_frames()),
+                        "sha256": info.map(|i| i.sha256_hex()),
+                        "reason": entry.reason(),
+                    })
+                })
+                .collect();
+            let open: Vec<String> = catalog
+                .open_segments()
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            Ok(serde_json::json!({
+                "dir": dir.display().to_string(),
+                "segment_count": catalog.segment_count(),
+                "bytes_retained": catalog.bytes_retained(),
+                "entries": entries,
+                "open": open,
+            })
+            .to_string())
+        })
+        .await
+        .map_err(|e| OnlineOpError {
+            sqlstate: "55000",
+            message: format!("archive list worker failed: {e}"),
+            hint: None,
+        })?
+    }
+
+    async fn archive_verify_json(&self, deep: bool) -> std::result::Result<String, OnlineOpError> {
+        let Some(ref switchover) = self.switchover else {
+            return Err(OnlineOpError::not_implemented("SHOW ARCHIVE VERIFY"));
+        };
+        let (dir, config) = switchover.archive_dir_and_config().map_err(|message| OnlineOpError {
+            sqlstate: "55000",
+            message,
+            hint: None,
+        })?;
+        tokio::task::spawn_blocking(move || {
+            use heliosdb_nano::crypto::KeyManager;
+            use heliosdb_nano::replication::archive_catalog::{ArchiveCatalog, PartialPolicy};
+            let key = if config.encryption.enabled {
+                Some(
+                    KeyManager::from_source(&config.encryption.key_source).map_err(|e| OnlineOpError {
+                        sqlstate: "55000",
+                        message: e.to_string(),
+                        hint: None,
+                    })?,
+                )
+            } else {
+                None
+            };
+            let (catalog, _) = ArchiveCatalog::scan(&dir, PartialPolicy::Leave).map_err(|e| OnlineOpError {
+                sqlstate: "55000",
+                message: format!("cannot read archive directory {}: {e}", dir.display()),
+                hint: None,
+            })?;
+            let mut lines = Vec::new();
+            let mut failed = 0_usize;
+            for entry in catalog.entries() {
+                let outcome = match &entry.info {
+                    Some(info) if deep => info.verify_deep(key.as_ref()).map_err(|e| e.to_string()),
+                    Some(_) => Ok(()),
+                    None => Err(format!(
+                        "segment {}: {}",
+                        entry.path.display(),
+                        entry.reason().unwrap_or("unreadable")
+                    )),
+                };
+                match outcome {
+                    Ok(()) => lines.push(serde_json::json!({ "ok": true, "text": entry.path.display().to_string() })),
+                    Err(reason) => {
+                        failed += 1;
+                        lines.push(serde_json::json!({ "ok": false, "text": reason }));
+                    }
+                }
+            }
+            let open: Vec<String> = catalog
+                .open_segments()
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            Ok(serde_json::json!({
+                "dir": dir.display().to_string(),
+                "checked": lines.len(),
+                "failed": failed,
+                "lines": lines,
+                "open": open,
+            })
+            .to_string())
+        })
+        .await
+        .map_err(|e| OnlineOpError {
+            sqlstate: "55000",
+            message: format!("archive verify worker failed: {e}"),
+            hint: None,
+        })?
+    }
+
+    async fn archive_gaps_json(&self, from: Option<u64>) -> std::result::Result<String, OnlineOpError> {
+        let Some(ref switchover) = self.switchover else {
+            return Err(OnlineOpError::not_implemented("SHOW ARCHIVE GAPS"));
+        };
+        let (dir, _) = switchover.archive_dir_and_config().map_err(|message| OnlineOpError {
+            sqlstate: "55000",
+            message,
+            hint: None,
+        })?;
+        tokio::task::spawn_blocking(move || {
+            use heliosdb_nano::replication::archive_catalog::{ArchiveCatalog, PartialPolicy};
+            let (catalog, _) = ArchiveCatalog::scan(&dir, PartialPolicy::Leave).map_err(|e| OnlineOpError {
+                sqlstate: "55000",
+                message: format!("cannot read archive directory {}: {e}", dir.display()),
+                hint: None,
+            })?;
+            let gaps: Vec<String> = catalog
+                .gaps()
+                .into_iter()
+                .filter(|g| from.is_none_or(|f| g.to_sequence >= f))
+                .map(|g| {
+                    format!(
+                        "{}/{}  {}..{}  {}",
+                        g.history, g.epoch, g.from_sequence, g.to_sequence, g.reason
+                    )
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "dir": dir.display().to_string(),
+                "gaps": gaps,
+            })
+            .to_string())
+        })
+        .await
+        .map_err(|e| OnlineOpError {
+            sqlstate: "55000",
+            message: format!("archive gaps worker failed: {e}"),
+            hint: None,
+        })?
+    }
+
+    async fn archive_prune_json(
+        &self,
+        dry_run: bool,
+        recovery_window: Option<String>,
+        max_bytes: Option<String>,
+        disk_reserve: Option<String>,
+    ) -> std::result::Result<String, OnlineOpError> {
+        let Some(ref switchover) = self.switchover else {
+            return Err(OnlineOpError::not_implemented("ALTER REPLICATION PRUNE ARCHIVE"));
+        };
+        let (dir, config) = switchover.archive_dir_and_config().map_err(|message| OnlineOpError {
+            sqlstate: "55000",
+            message,
+            hint: None,
+        })?;
+        tokio::task::spawn_blocking(move || {
+            use heliosdb_nano::replication::archiver::{prune_installed_or_offline, ArchiveSettings};
+            let mut archive = config.replication.archive;
+            if let Some(v) = recovery_window {
+                archive.recovery_window = v;
+            }
+            if let Some(v) = max_bytes {
+                archive.max_bytes = v;
+            }
+            if let Some(v) = disk_reserve {
+                archive.disk_reserve = v;
+            }
+            let settings = ArchiveSettings::from_config(&archive, dir.clone()).map_err(|e| OnlineOpError {
+                sqlstate: "22023",
+                message: e.to_string(),
+                hint: None,
+            })?;
+            let pruned = prune_installed_or_offline(&settings, dry_run).map_err(|e| OnlineOpError {
+                sqlstate: "55000",
+                message: e.to_string(),
+                hint: None,
+            })?;
+            let items: Vec<serde_json::Value> = pruned
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "path": s.path.display().to_string(),
+                        "reason": s.reason.as_str(),
+                        "bytes": s.bytes,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "dir": dir.display().to_string(),
+                "dry_run": dry_run,
+                "recovery_window": archive.recovery_window,
+                "max_bytes": archive.max_bytes,
+                "disk_reserve": archive.disk_reserve,
+                "pruned": items,
+            })
+            .to_string())
+        })
+        .await
+        .map_err(|e| OnlineOpError {
+            sqlstate: "55000",
+            message: format!("archive prune worker failed: {e}"),
+            hint: None,
+        })?
+    }
+
+    async fn standby_verify_json(
+        &self,
+        against: Option<String>,
+        leaf_bytes: Option<u32>,
+    ) -> std::result::Result<String, OnlineOpError> {
+        let role = ha_state().get_role();
+        if role != HARole::Standby {
+            return Err(OnlineOpError {
+                sqlstate: "55000",
+                message: format!(
+                    "standby verify refused: this node's role is {} (not a physical standby)",
+                    role.as_str()
+                ),
+                hint: None,
+            });
+        }
+        let Some(ref switchover) = self.switchover else {
+            return Err(OnlineOpError {
+                sqlstate: "55000",
+                message: "standby verify refused: live verification is not available on an archive-only standby"
+                    .to_string(),
+                hint: None,
+            });
+        };
+        let Some(tx) = self.standby_commands.lock().clone() else {
+            return Err(OnlineOpError {
+                sqlstate: "55000",
+                message: "standby verify refused: standby receiver is not currently streaming".to_string(),
+                hint: None,
+            });
+        };
+        let opts = switchover
+            .build_live_verify_options(against.as_deref(), leaf_bytes)
+            .map_err(|m| OnlineOpError {
+                sqlstate: "55000",
+                message: format!("standby verify refused: {m}"),
+                hint: None,
+            })?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(heliosdb_nano::replication::physical_receiver::ReceiverCommand::Verify {
+            options: Box::new(opts),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| OnlineOpError {
+            sqlstate: "55000",
+            message: "standby verify failed: standby receiver channel closed".to_string(),
+            hint: None,
+        })?;
+        let report = tokio::time::timeout(std::time::Duration::from_secs(120), reply_rx)
+            .await
+            .map_err(|_| OnlineOpError {
+                sqlstate: "55000",
+                message: "standby verify failed: timed out waiting for receiver verification".to_string(),
+                hint: None,
+            })?
+            .map_err(|_| OnlineOpError {
+                sqlstate: "55000",
+                message: "standby verify failed: receiver dropped verification reply".to_string(),
+                hint: None,
+            })?
+            .map_err(|e| OnlineOpError {
+                sqlstate: "55000",
+                message: e.to_string(),
+                hint: None,
+            })?;
+        Ok(serde_json::json!({
+            "identical": report.identical(),
+            "summary": report.summary(),
+            "leaf_lines": report.leaf_lines(),
+            "report": report.to_json(),
+        })
+        .to_string())
     }
 }

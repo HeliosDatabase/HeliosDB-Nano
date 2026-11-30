@@ -3701,6 +3701,14 @@ async fn start_server(
     let active_archive: Arc<parking_lot::Mutex<Option<heliosdb_nano::replication::fence::SharedArchive>>> =
         Arc::new(parking_lot::Mutex::new(None));
     #[cfg(feature = "ha-tier1")]
+    let standby_commands: Arc<
+        parking_lot::Mutex<
+            Option<tokio::sync::mpsc::Sender<heliosdb_nano::replication::physical_receiver::ReceiverCommand>>,
+        >,
+    > = Arc::new(parking_lot::Mutex::new(
+        standby_runtime.as_ref().and_then(StandbyRuntime::receiver_commands),
+    ));
+    #[cfg(feature = "ha-tier1")]
     {
         let ops_placeholder = node_switchover
             .as_ref()
@@ -3713,6 +3721,7 @@ async fn start_server(
             data_dir: (!memory_mode).then(|| data_dir.clone()),
             switchover: node_switchover.clone(),
             active_archive: Arc::clone(&active_archive),
+            standby_commands: Arc::clone(&standby_commands),
             pg_addr,
             tls_cert: tls_cert.clone(),
             tls_key: tls_key.clone(),
@@ -4423,6 +4432,7 @@ async fn start_server(
                                         "the demoted node cannot be promoted online (SELECT pg_promote): {error}"
                                     );
                                 }
+                                *standby_commands.lock() = runtime.receiver_commands();
                                 standby_runtime = Some(runtime);
                                 Ok(())
                             }
@@ -4439,6 +4449,7 @@ async fn start_server(
                         if let Some(forward) = serving_forward.take() {
                             forward.abort();
                         }
+                        *standby_commands.lock() = None;
                         let _ = reply.send(standby_runtime.take());
                     }
                     #[cfg(not(feature = "ha-tier1"))]
@@ -6804,6 +6815,12 @@ impl StandbyRuntime {
         })
     }
 
+    pub(crate) fn receiver_commands(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Sender<heliosdb_nano::replication::physical_receiver::ReceiverCommand>> {
+        self.control.supervisor.lock().as_ref().and_then(|s| s.commands.clone())
+    }
+
     /// The serving database, once attached (spec P3.2 §4: a cascading
     /// standby's replication port serves its store from then on).
     fn store_watch(&self) -> tokio::sync::watch::Receiver<Option<std::sync::Arc<EmbeddedDatabase>>> {
@@ -8790,6 +8807,50 @@ impl NodeSwitchover {
             new_epoch,
             format!("following primary {endpoint} at epoch {new_epoch} (persisted beside data directory)"),
         ))
+    }
+
+    pub(crate) fn archive_dir_and_config(&self) -> std::result::Result<(PathBuf, Config), String> {
+        let dir = match &self.ha.archive.dir {
+            Some(dir) => dir.clone(),
+            None => self
+                .ha
+                .archive
+                .resolve_dir(&self.data_dir, None)
+                .map_err(|e| e.to_string())?,
+        };
+        Ok((dir, self.config.clone()))
+    }
+
+    pub(crate) fn build_live_verify_options(
+        &self,
+        against: Option<&str>,
+        leaf_bytes: Option<u32>,
+    ) -> std::result::Result<heliosdb_nano::replication::standby_verify::VerifyOptions, String> {
+        let primary_host = match against {
+            Some(ep) => ep.to_string(),
+            None => heliosdb_nano::standby_posture::standby()
+                .map(|h| h.snapshot().primary)
+                .or_else(|| self.ha.primary_host.clone())
+                .ok_or_else(|| "no primary endpoint configured; specify --against HOST:PORT".to_string())?,
+        };
+        let pair_tls = self.ha.replication_tls.primary_tls == Some(true);
+        let (sources, transport) = self
+            .follow_transport(&primary_host, pair_tls)
+            .map_err(|e| e.to_string())?;
+        let token = self.token().map_err(|e| e.to_string())?;
+        let mut config = self.config.clone();
+        config.storage.path = Some(self.data_dir.clone());
+        config.storage.memory_only = false;
+        Ok(heliosdb_nano::replication::standby_verify::VerifyOptions {
+            data_dir: self.data_dir.clone(),
+            config,
+            primary_host,
+            sources,
+            transport,
+            token,
+            wire: physical_wire_limits(&self.ha.physical),
+            leaf_bytes: leaf_bytes.unwrap_or(4 * 1024 * 1024),
+        })
     }
 
     /// The data directory, resolved (the rewind's stage checks refuse a `..`
@@ -11856,8 +11917,88 @@ fn rfc3339(secs: i64) -> String {
     chrono::DateTime::from_timestamp(secs, 0).map_or_else(|| secs.to_string(), |at| at.to_rfc3339())
 }
 
+#[cfg(all(feature = "ha-tier1", unix))]
+fn locate_running_archive_socket(location: &ArchiveLocationArgs) -> Option<PathBuf> {
+    if location.archive_dir.is_some() {
+        return None;
+    }
+    let data_dir = location.data_dir.clone().or_else(|| {
+        location
+            .config
+            .as_ref()
+            .and_then(|p| Config::from_file(p.clone()).ok())
+            .and_then(|c| c.storage.path)
+    })?;
+    heliosdb_nano::admin::client::locate(heliosdb_nano::admin::client::AdminLocator::DataDir(&data_dir))
+        .ok()
+        .filter(|ep| ep.listening)
+        .map(|ep| ep.socket)
+}
+
+#[cfg(all(feature = "ha-tier1", unix))]
+fn query_admin_json(socket: &std::path::Path, sql: &str, timeout_secs: u64) -> Result<serde_json::Value> {
+    let mut client = heliosdb_nano::admin::client::AdminClient::connect_with_timeout(
+        socket,
+        heliosdb_nano::admin::BOOTSTRAP_SUPERUSER,
+        std::time::Duration::from_secs(timeout_secs),
+    )
+    .map_err(|e| Error::config(e.to_string()))?;
+    let rows = client.simple_query(sql).map_err(|e| Error::config(e.to_string()))?;
+    let payload = rows
+        .first("payload")
+        .ok_or_else(|| Error::config("empty response from admin socket"))?;
+    serde_json::from_str(payload).map_err(|e| Error::config(format!("invalid JSON from admin socket: {e}")))
+}
+
 #[cfg(feature = "ha-tier1")]
 fn archive_list(location: &ArchiveLocationArgs, json: bool) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(socket) = locate_running_archive_socket(location) {
+        let body = query_admin_json(&socket, "SHOW ARCHIVE LIST", 30)?;
+        let dir = body["dir"].as_str().unwrap_or_default();
+        if let Some(entries) = body["entries"].as_array() {
+            for entry in entries {
+                if json {
+                    println!("{entry}");
+                } else if entry["state"].as_str() == Some("available") {
+                    println!(
+                        "available  {}/{}  {}..{}  {} write groups  {} bytes  {}",
+                        entry["history"].as_str().unwrap_or("-"),
+                        entry["epoch"].as_u64().unwrap_or(0),
+                        entry["first_sequence"].as_u64().unwrap_or(0),
+                        entry["last_sequence"].as_u64().unwrap_or(0),
+                        entry["batches"].as_u64().unwrap_or(0),
+                        entry["bytes"].as_u64().unwrap_or(0),
+                        entry["path"].as_str().unwrap_or("-")
+                    );
+                } else {
+                    println!(
+                        "corrupt    {}: {}",
+                        entry["path"].as_str().unwrap_or("-"),
+                        entry["reason"].as_str().unwrap_or("unreadable")
+                    );
+                }
+            }
+        }
+        if let Some(open_list) = body["open"].as_array() {
+            for open in open_list {
+                let p = open.as_str().unwrap_or_default();
+                if json {
+                    println!("{}", serde_json::json!({ "state": "open", "path": p }));
+                } else {
+                    println!("open       {p} (being written by running node)");
+                }
+            }
+        }
+        if !json {
+            println!(
+                "{} segment(s), {} bytes in {dir}",
+                body["segment_count"].as_u64().unwrap_or(0),
+                body["bytes_retained"].as_u64().unwrap_or(0)
+            );
+        }
+        return Ok(());
+    }
     let (dir, _) = resolve_archive_location(location)?;
     let catalog = scan_archive(&dir)?;
     for entry in catalog.entries() {
@@ -11940,6 +12081,57 @@ fn archive_verify(
     key_file: Option<PathBuf>,
     keep_going: bool,
 ) -> Result<()> {
+    #[cfg(unix)]
+    if key_file.is_none() {
+        if let Some(socket) = locate_running_archive_socket(location) {
+            let sql = if deep {
+                "SHOW ARCHIVE VERIFY DEEP"
+            } else {
+                "SHOW ARCHIVE VERIFY"
+            };
+            let body = query_admin_json(&socket, sql, 60)?;
+            let dir = body["dir"].as_str().unwrap_or_default();
+            let (mut checked, mut failed) = (0_usize, 0_usize);
+            if let Some(lines) = body["lines"].as_array() {
+                for item in lines {
+                    checked += 1;
+                    let text = item["text"].as_str().unwrap_or_default();
+                    if item["ok"].as_bool() == Some(true) {
+                        println!("ok      {text}");
+                    } else {
+                        failed += 1;
+                        println!("FAILED  {text}");
+                        if !keep_going {
+                            println!(
+                                "verify stopped at the first failure ({checked} checked); --keep-going reports them all"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            if let Some(open_list) = body["open"].as_array() {
+                for open in open_list {
+                    println!(
+                        "skipped {} (an open segment, not sealed yet)",
+                        open.as_str().unwrap_or_default()
+                    );
+                }
+            }
+            println!(
+                "{checked} segment(s) verified{} in {dir}: {failed} failed",
+                if deep {
+                    " (header, footer, file hash, every frame)"
+                } else {
+                    " (header and footer)"
+                }
+            );
+            if failed > 0 {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
     use heliosdb_nano::crypto::KeyManager;
     let (dir, config) = resolve_archive_location(location)?;
     let key = match key_file {
@@ -11994,6 +12186,25 @@ fn archive_verify(
 
 #[cfg(feature = "ha-tier1")]
 fn archive_gaps(location: &ArchiveLocationArgs, from: Option<u64>) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(socket) = locate_running_archive_socket(location) {
+        let sql = match from {
+            Some(seq) => format!("SHOW ARCHIVE GAPS FROM {seq}"),
+            None => "SHOW ARCHIVE GAPS".to_string(),
+        };
+        let body = query_admin_json(&socket, &sql, 30)?;
+        let dir = body["dir"].as_str().unwrap_or_default();
+        let gaps = body["gaps"].as_array().map_or(0, |arr| {
+            for g in arr {
+                if let Some(s) = g.as_str() {
+                    println!("{s}");
+                }
+            }
+            arr.len()
+        });
+        println!("{gaps} gap(s) in {dir}");
+        return Ok(());
+    }
     let (dir, _) = resolve_archive_location(location)?;
     let catalog = scan_archive(&dir)?;
     let gaps: Vec<_> = catalog
@@ -12019,6 +12230,45 @@ fn archive_prune(
     max_bytes: Option<String>,
     disk_reserve: Option<String>,
 ) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(socket) = locate_running_archive_socket(location) {
+        let esc = |s: &str| s.replace('\'', "''");
+        let mut sql = String::from("ALTER REPLICATION PRUNE ARCHIVE");
+        if dry_run {
+            sql.push_str(" DRY RUN");
+        }
+        if let Some(ref rw) = recovery_window {
+            sql.push_str(&format!(" RECOVERY WINDOW '{}'", esc(rw)));
+        }
+        if let Some(ref mb) = max_bytes {
+            sql.push_str(&format!(" MAX BYTES '{}'", esc(mb)));
+        }
+        if let Some(ref dr) = disk_reserve {
+            sql.push_str(&format!(" DISK RESERVE '{}'", esc(dr)));
+        }
+        let body = query_admin_json(&socket, &sql, 60)?;
+        let dir = body["dir"].as_str().unwrap_or_default();
+        let verb = if dry_run { "would prune" } else { "pruned" };
+        let mut total_bytes = 0_u64;
+        let mut count = 0_usize;
+        if let Some(pruned) = body["pruned"].as_array() {
+            count = pruned.len();
+            for seg in pruned {
+                let p = seg["path"].as_str().unwrap_or_default();
+                let r = seg["reason"].as_str().unwrap_or_default();
+                let b = seg["bytes"].as_u64().unwrap_or(0);
+                total_bytes += b;
+                println!("{verb} {p} ({r}, {b} bytes)");
+            }
+        }
+        println!(
+            "{count} segment(s) {verb}, {total_bytes} bytes, in {dir} (recovery_window {}, max_bytes {}, disk_reserve {})",
+            body["recovery_window"].as_str().unwrap_or("-"),
+            body["max_bytes"].as_str().unwrap_or("-"),
+            body["disk_reserve"].as_str().unwrap_or("-")
+        );
+        return Ok(());
+    }
     use heliosdb_nano::replication::archiver::{prune_offline, ArchiveSettings};
     let (dir, config) = resolve_archive_location(location)?;
     let mut archive = config.map(|config| config.replication.archive).unwrap_or_default();
@@ -13413,6 +13663,53 @@ async fn run_standby_verify(args: StandbyVerifyArgs) -> Result<()> {
             primary_tls,
             allow_insecure_replication_remote,
         } = args;
+        #[cfg(unix)]
+        if let Ok(ep) =
+            heliosdb_nano::admin::client::locate(heliosdb_nano::admin::client::AdminLocator::DataDir(&data_dir))
+        {
+            if ep.listening {
+                let mut sql = String::from("SHOW STANDBY VERIFY");
+                if let Some(ref host) = against {
+                    sql.push_str(&format!(" AGAINST '{}'", host.replace('\'', "''")));
+                }
+                sql.push_str(&format!(" LEAF BYTES {leaf_bytes}"));
+                let client_res = heliosdb_nano::admin::client::AdminClient::connect_with_timeout(
+                    &ep.socket,
+                    heliosdb_nano::admin::BOOTSTRAP_SUPERUSER,
+                    std::time::Duration::from_secs(120),
+                )
+                .and_then(|mut c| c.simple_query(&sql));
+                let rows = match client_res {
+                    Ok(rows) => rows,
+                    Err(heliosdb_nano::admin::client::AdminClientError::Server { message, .. }) => {
+                        standby_not_verified(json, &message)
+                    }
+                    Err(err) => standby_not_verified(json, &format!("standby verify failed: {err}")),
+                };
+                let Some(raw) = rows.first("payload") else {
+                    standby_not_verified(json, "standby verify failed: empty payload from admin socket");
+                };
+                let Ok(body) = serde_json::from_str::<serde_json::Value>(raw) else {
+                    standby_not_verified(json, "standby verify failed: malformed JSON payload from admin socket");
+                };
+                if json {
+                    println!("{}", body["report"]);
+                } else {
+                    println!("{}", body["summary"].as_str().unwrap_or_default());
+                    if let Some(lines) = body["leaf_lines"].as_array() {
+                        for line in lines {
+                            if let Some(s) = line.as_str() {
+                                println!("{s}");
+                            }
+                        }
+                    }
+                }
+                if body["identical"].as_bool() == Some(true) {
+                    return Ok(());
+                }
+                std::process::exit(1);
+            }
+        }
         let mut config = match &config_path {
             Some(path) => match Config::from_file(path.clone()) {
                 Ok(config) => config,
@@ -13719,6 +14016,48 @@ async fn run_promote(args: PromoteArgs) -> Result<()> {
             then: _,
             start_args,
         } = args;
+        #[cfg(unix)]
+        if let Ok(ep) =
+            heliosdb_nano::admin::client::locate(heliosdb_nano::admin::client::AdminLocator::DataDir(&data_dir))
+        {
+            if ep.listening {
+                if no_fence {
+                    println!(
+                        "promote refused: --no-fence is an offline disaster-recovery option; stop the running standby first (`heliosdb-nano stop --data-dir {}`), or omit --no-fence to promote online via pg_promote",
+                        data_dir.display()
+                    );
+                    std::process::exit(2);
+                }
+                let sql = format!("SELECT pg_promote(true, {fence_timeout})");
+                let timeout = std::time::Duration::from_secs(fence_timeout.saturating_add(65));
+                let res = heliosdb_nano::admin::client::AdminClient::connect_with_timeout(
+                    &ep.socket,
+                    heliosdb_nano::admin::BOOTSTRAP_SUPERUSER,
+                    timeout,
+                )
+                .and_then(|mut c| c.simple_query(&sql));
+                match res {
+                    Ok(_) => {
+                        println!(
+                            "promote: promoted running standby {} online via `{sql}` over admin socket {}",
+                            data_dir.display(),
+                            ep.socket.display()
+                        );
+                        return Ok(());
+                    }
+                    Err(heliosdb_nano::admin::client::AdminClientError::Server { message, .. }) => {
+                        println!("promote refused: {message}");
+                        std::process::exit(2);
+                    }
+                    Err(err) => {
+                        return Err(Error::config(format!(
+                            "online promotion over admin socket {} failed: {err}",
+                            ep.socket.display()
+                        )));
+                    }
+                }
+            }
+        }
         // Spec P5.1 §11.B: --no-fence never contacts the primary, so it
         // promotes without its final sequence: it implies --force.
         let force = force || no_fence;
@@ -13835,10 +14174,24 @@ async fn run_promote(args: PromoteArgs) -> Result<()> {
 /// process takes later — and names the process holding it.
 #[cfg(feature = "ha-tier1")]
 fn refuse_running_node(data_dir: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Ok(ep) = heliosdb_nano::admin::client::locate(heliosdb_nano::admin::client::AdminLocator::DataDir(data_dir))
+    {
+        if ep.listening {
+            return Err(Error::config(format!(
+                "recover refused: {} is served by a running node (admin socket {}); `recover` is an offline rebuild \
+                 command — stop the server first (`heliosdb-nano stop --data-dir {}`), or use `ALTER REPLICATION SET \
+                 PRIMARY '<host:port>'` for online standby re-pointing",
+                data_dir.display(),
+                ep.socket.display(),
+                data_dir.display()
+            )));
+        }
+    }
     if let Some(holder) = lock_holder_pid(data_dir) {
         return Err(Error::config(format!(
             "recover refused: {} is in use by a running node (process {holder} holds its LOCK); stop it first: recover \
-             works on a stopped standby",
+             is an offline command that works on a stopped standby",
             data_dir.display()
         )));
     }

@@ -242,6 +242,14 @@ pub enum ReceiverCommand {
         node: Uuid,
         events: mpsc::UnboundedSender<FenceEvent>,
     },
+    /// Pause apply between two polls, tail to a primary checkpoint cut, verify
+    /// every leaf digest against the primary, and resume polling automatically.
+    Verify {
+        options: Box<super::standby_verify::VerifyOptions>,
+        reply: oneshot::Sender<
+            std::result::Result<super::standby_verify::VerifyReport, super::standby_verify::VerifyError>,
+        >,
+    },
 }
 
 /// How a [`ReceiverCommand::Fence`] goes.
@@ -518,6 +526,10 @@ enum Command {
     },
     Position {
         reply: Reply<Position>,
+    },
+    CompareLeaves {
+        plan: super::physical_wire::LeafPlan,
+        reply: Reply<(u64, Vec<super::standby_verify::LeafDifference>)>,
     },
     Publish {
         reply: Reply<ClosedPhysicalStage>,
@@ -800,6 +812,15 @@ fn worker_loop(
                     position.epoch = epoch;
                     position
                 });
+                let _ = reply.send(result);
+            }
+            Command::CompareLeaves { plan, reply } => {
+                let result = match state.writer() {
+                    Some(writer) => {
+                        super::standby_verify::compare_db_leaves(writer.db(), &plan).map_err(|e| storage(e.to_string()))
+                    }
+                    None => Err(storage("compare leaves outside live stage state")),
+                };
                 let _ = reply.send(result);
             }
             Command::Publish { reply } => {
@@ -1817,9 +1838,108 @@ async fn run_inner(
         // fence is sent on a session that announces the promotion's
         // identity, renewed here (no delay), once its first poll was served.
         // Spec P5.2 §8.E: a later fence is accepted whatever the state.
-        if let Some(ReceiverCommand::Fence { epoch, node, events }) =
-            commands.as_mut().and_then(|commands| commands.try_recv().ok())
+        let next_cmd = commands.as_mut().and_then(|commands| commands.try_recv().ok());
+        if let Some(ReceiverCommand::Verify {
+            options: verify_opts,
+            reply,
+        }) = next_cmd
         {
+            let started = Instant::now();
+            let outcome: std::result::Result<
+                (super::standby_verify::VerifyReport, bool),
+                super::standby_verify::VerifyError,
+            > = async {
+                let _ = worker
+                    .request(|r| Command::Sync { reply: r })
+                    .await
+                    .map_err(|e| super::standby_verify::VerifyError::Failed(e.to_string()))?;
+                let pos = worker
+                    .position()
+                    .await
+                    .map_err(|e| super::standby_verify::VerifyError::Failed(e.to_string()))?;
+                let epoch = pos.epoch.unwrap_or(super::epoch::INITIAL_EPOCH);
+                let (path, cur) = pos
+                    .initialized()
+                    .map_err(|e| super::standby_verify::VerifyError::Failed(e.to_string()))?;
+                let history = super::checkpoint_transfer::physical_stage_history(&path)
+                    .map_err(|e| super::standby_verify::VerifyError::Refused(e.to_string()))?;
+                let from = cur.source_sequence();
+                let last = cur
+                    .last_group()
+                    .map(|(first_sequence, digest)| super::physical_wire::LastGroup { first_sequence, digest });
+
+                let (cut_seq, plan, tail_batches) =
+                    super::standby_verify::fetch_live_cut_and_tail(&verify_opts, history, epoch, from, last).await?;
+                let tailed_groups = tail_batches.len() as u64;
+                if !tail_batches.is_empty() {
+                    worker
+                        .request(|r| Command::Apply {
+                            batches: tail_batches,
+                            durability: Durability::Deferred,
+                            reply: r,
+                        })
+                        .await
+                        .map_err(|e| super::standby_verify::VerifyError::Failed(e.to_string()))?;
+                    worker
+                        .request(|r| Command::Sync { reply: r })
+                        .await
+                        .map_err(|e| super::standby_verify::VerifyError::Failed(e.to_string()))?;
+                }
+                let bytes_compared: u64 = plan.leaves.iter().map(|l| l.bytes).sum();
+                let leaves = plan.leaves.len() as u64;
+                let (differing_leaves, differing) = worker
+                    .request(|r| Command::CompareLeaves { plan, reply: r })
+                    .await
+                    .map_err(|e| super::standby_verify::VerifyError::Failed(e.to_string()))?;
+                Ok((
+                    super::standby_verify::VerifyReport {
+                        data_dir: verify_opts.data_dir.clone(),
+                        primary_host: verify_opts.primary_host.clone(),
+                        history,
+                        from,
+                        sequence: cut_seq,
+                        tailed_groups,
+                        leaf_bytes: verify_opts.leaf_bytes,
+                        leaves,
+                        bytes_compared,
+                        differing_leaves,
+                        differing,
+                        duration: started.elapsed(),
+                    },
+                    tailed_groups > 0,
+                ))
+            }
+            .await;
+            match outcome {
+                Ok((report, advanced)) => {
+                    let _ = reply.send(Ok(report));
+                    if advanced {
+                        drop(client);
+                        client = resume_session(
+                            options,
+                            shutdown,
+                            progress,
+                            worker,
+                            &mut reconnects,
+                            serving,
+                            promotion,
+                            "resuming replication session after live standby verify".to_string(),
+                            Duration::ZERO,
+                            None,
+                        )
+                        .await?;
+                        session += 1;
+                        observed_barrier = check_session_barrier(&client, observed_barrier)?;
+                        acks = Acknowledgements::new();
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    continue;
+                }
+            }
+        } else if let Some(ReceiverCommand::Fence { epoch, node, events }) = next_cmd {
             if events.is_closed() {
                 // Its owner gave up before it was taken: nothing to do.
             } else if let Some(done) = fenced.as_mut() {

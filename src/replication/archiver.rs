@@ -1848,6 +1848,60 @@ pub fn prune_offline(settings: &ArchiveSettings, dry_run: bool) -> crate::Result
         .collect())
 }
 
+/// Apply `settings`' retention policy to `settings.dir`: if a running archiver
+/// in this process owns `settings.dir` ([`ArchiveStatus::installed`]), prune
+/// under its catalog mutex (respecting connected standbys and keeping the live
+/// catalog in sync); otherwise fall back to [`prune_offline`].
+pub fn prune_installed_or_offline(settings: &ArchiveSettings, dry_run: bool) -> crate::Result<Vec<OfflinePruned>> {
+    if let Some(status) = ArchiveStatus::installed() {
+        if status.disabled_reason().is_none() && status.dir() == settings.dir.as_path() {
+            let dir = &settings.dir;
+            let standbys = connected_standbys();
+            let mut catalog = status.catalog();
+            let (paths, candidates) = candidates_of(&catalog);
+            let policy = PrunePolicy {
+                now: unix_now(),
+                window_secs: settings.recovery_window_secs,
+                max_bytes: settings.max_bytes,
+                reserve_bytes: reserve_bytes(settings.disk_reserve, dir),
+            };
+            let decisions = if dry_run {
+                let mut target = Simulated {
+                    free: measured_free_bytes(dir),
+                    bytes: candidates.iter().map(|c| c.bytes).collect(),
+                };
+                prune(&candidates, catalog.bytes_retained(), &policy, &standbys, &mut target)
+            } else {
+                let mut target = DirectoryTarget {
+                    dir,
+                    paths: &paths,
+                    touched: BTreeSet::new(),
+                };
+                let decisions = prune(&candidates, catalog.bytes_retained(), &policy, &standbys, &mut target);
+                for (index, _) in &decisions {
+                    if let Some(path) = paths.get(*index) {
+                        catalog.remove(path);
+                    }
+                }
+                drop(catalog);
+                target.sync();
+                decisions
+            };
+            return Ok(decisions
+                .into_iter()
+                .filter_map(|(index, reason)| {
+                    Some(OfflinePruned {
+                        path: paths.get(index)?.clone(),
+                        reason,
+                        bytes: candidates.get(index)?.bytes,
+                    })
+                })
+                .collect());
+        }
+    }
+    prune_offline(settings, dry_run)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {

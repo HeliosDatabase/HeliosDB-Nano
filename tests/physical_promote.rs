@@ -883,7 +883,16 @@ async fn a_running_standby_is_refused_and_left_as_it_is() {
     let writer = connect(pair.pg_p).await;
     create_table(&writer).await;
     assert_eq!(insert(&writer, 1..=5, "x").await, 0);
-    let standby = Daemon::spawn(&dir, "standby", &s_data, &pair.token, &pair.standby_args, Some(ARCHIVE));
+    let mut no_sock_standby_args = pair.standby_args.clone();
+    no_sock_standby_args.extend(["--admin-socket".to_string(), "off".to_string()]);
+    let standby = Daemon::spawn(
+        &dir,
+        "standby",
+        &s_data,
+        &pair.token,
+        &no_sock_standby_args,
+        Some(ARCHIVE),
+    );
     wait_http(pair.http_s, "/ready", 200, Duration::from_secs(120), &standby).await;
     let output = cli_async(promote_args(&s_data, pair.repl_p, &pair.token, &[]), Vec::new()).await;
     let out = stdout(&output);

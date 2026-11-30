@@ -295,7 +295,9 @@ async fn a_running_standby_is_refused() {
     create_table(&writer).await;
     assert_eq!(insert(&writer, 1..=10, "row").await, 0);
     let standby_dir = dir.join("standby");
-    let mut standby = Daemon::spawn(&dir, "standby", &standby_dir, &pair.token, &pair.standby_args, None);
+    let mut no_sock_standby_args = pair.standby_args.clone();
+    no_sock_standby_args.extend(["--admin-socket".to_string(), "off".to_string()]);
+    let mut standby = Daemon::spawn(&dir, "standby", &standby_dir, &pair.token, &no_sock_standby_args, None);
     wait_http(pair.http_s, "/ready", 200, Duration::from_secs(90), &standby).await;
 
     let output = verify(&pair, &standby_dir, &[]).await;

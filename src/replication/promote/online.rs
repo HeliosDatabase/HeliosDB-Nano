@@ -1819,6 +1819,7 @@ mod tests {
                 assert_eq!(epoch, 2, "the store's epoch + 1");
                 events
             }
+            Some(ReceiverCommand::Verify { .. }) => panic!("unexpected verify command"),
             None => panic!("no fence asked"),
         }
     }

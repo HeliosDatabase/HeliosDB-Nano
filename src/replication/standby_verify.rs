@@ -114,6 +114,16 @@ pub struct VerifyOptions {
     pub leaf_bytes: u32,
 }
 
+impl std::fmt::Debug for VerifyOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifyOptions")
+            .field("data_dir", &self.data_dir)
+            .field("primary_host", &self.primary_host)
+            .field("leaf_bytes", &self.leaf_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Why a standby was not verified: nothing was compared. `standby verify`
 /// exits 2 on either.
 #[derive(Debug, thiserror::Error)]
@@ -533,12 +543,9 @@ fn leaf_end(plan: &LeafPlan, index: usize) -> Vec<u8> {
         .map_or_else(|| LEAF_END.to_vec(), |next| next.start.clone())
 }
 
-/// Step 5 (blocking): the standby's digests against the primary's plan.
-/// Returns how many leaves differ and the first [`MAX_LISTED_LEAVES`] of them
-/// described.
-fn compare(held: &Held, plan: &LeafPlan) -> Result<(u64, Vec<LeafDifference>), VerifyError> {
+/// Compare `db`'s default column family against `plan`'s leaf digests (blocking).
+pub fn compare_db_leaves(db: &DB, plan: &LeafPlan) -> Result<(u64, Vec<LeafDifference>), VerifyError> {
     let starts: Vec<Vec<u8>> = plan.leaves.iter().map(|leaf| leaf.start.clone()).collect();
-    let db: &DB = held.stage.writer().db();
     let local = local_leaf_digests(db, &starts)
         .map_err(|error| failed(format!("the standby's digest pass failed: {error}")))?;
     if local.len() != plan.leaves.len() {
@@ -578,6 +585,146 @@ fn compare(held: &Held, plan: &LeafPlan) -> Result<(u64, Vec<LeafDifference>), V
         });
     }
     Ok((differing, listed))
+}
+
+/// Step 5 (blocking): the standby's digests against the primary's plan.
+/// Returns how many leaves differ and the first [`MAX_LISTED_LEAVES`] of them
+/// described.
+fn compare(held: &Held, plan: &LeafPlan) -> Result<(u64, Vec<LeafDifference>), VerifyError> {
+    compare_db_leaves(held.stage.writer().db(), plan)
+}
+
+/// Fetch the primary's cut `P`, its [`LeafPlan`], and any tail write groups
+/// `from + 1 ..= P` for a live serving standby paused between two polls.
+pub async fn fetch_live_cut_and_tail(
+    options: &VerifyOptions,
+    history: Uuid,
+    epoch: u64,
+    from: u64,
+    last: Option<LastGroup>,
+) -> Result<(u64, LeafPlan, Vec<PhysicalBatch>), VerifyError> {
+    if !valid_leaf_bytes(options.leaf_bytes) {
+        return Err(refused(format!("invalid --leaf-bytes {}", options.leaf_bytes)));
+    }
+    let identity = ReceiverIdentity {
+        node_id: Uuid::new_v4(),
+        role: PeerRole::Resync,
+        epoch,
+        pg_port: 0,
+        sync_mode: WireSyncMode::Async,
+    };
+    let (_stop, shutdown) = watch::channel(false);
+    let connect = |cursor: u64| {
+        let sources = options.sources.clone();
+        let transport = options.transport.clone();
+        let token = options.token.clone();
+        let hello = identity.hello(Some(history), Some(cursor));
+        let wire = options.wire;
+        let shutdown = shutdown.clone();
+        async move {
+            let mut last_err = None;
+            for source in &sources {
+                match PhysicalClient::connect_replication(
+                    *source,
+                    &transport,
+                    &token,
+                    hello.clone(),
+                    wire,
+                    shutdown.clone(),
+                )
+                .await
+                {
+                    Ok(c) => return Ok(c),
+                    Err(e @ WireError::Refused(_)) => return Err(e),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| WireError::Protocol("no address of the primary".into())))
+        }
+    };
+    let map_err = |error: WireError| -> VerifyError {
+        match error.refusal() {
+            Some(refusal) => refused(format!("the primary at {} refused: {refusal}", options.primary_host)),
+            None => failed(format!(
+                "the primary at {} could not be reached or failed: {error}",
+                options.primary_host
+            )),
+        }
+    };
+
+    // 1. Probe tail
+    {
+        let mut client = connect(from).await.map_err(map_err)?;
+        client.resume(history, from, last).await.map_err(map_err)?;
+        let _ = client.close().await;
+    }
+
+    // 2. Pin primary cut + LeafPlan
+    let (cut_seq, plan) = {
+        let mut client = connect(from).await.map_err(map_err)?;
+        if !client.fast_forward() || !client.fast_forward_at_cut() {
+            return Err(refused(
+                "the primary's release does not support live fast-forward at cut",
+            ));
+        }
+        let info = client
+            .open_fast_forward(history, from, options.leaf_bytes, None)
+            .await
+            .map_err(map_err)?;
+        let SourceSessionInfo::FastForward {
+            snapshot_id, sequence, ..
+        } = info
+        else {
+            return Err(failed("the primary opened another kind of session than fast-forward"));
+        };
+        let plan = client.fetch_leaf_digests().await.map_err(map_err)?;
+        let _ = client.close().await;
+        if plan.snapshot_id != snapshot_id || sequence < from || plan.leaves.is_empty() {
+            return Err(failed("invalid primary leaf plan for live standby verify"));
+        }
+        (sequence, plan)
+    };
+
+    // 3. Collect tail batches S+1..=cut_seq
+    let mut tail = Vec::new();
+    if from < cut_seq {
+        let mut client = connect(from).await.map_err(map_err)?;
+        client.resume(history, from, last).await.map_err(map_err)?;
+        let budget = options.wire.operation_timeout.saturating_mul(TAIL_DEADLINES);
+        let mut deadline = Instant::now() + budget;
+        let mut cursor = from;
+        while cursor < cut_seq {
+            let mut sink = TailSink {
+                through: cut_seq,
+                batches: Vec::new(),
+                straddling: None,
+            };
+            let summary = client.poll(cursor, TAIL_POLL_BYTES, &mut sink).await.map_err(map_err)?;
+            if let Some((first, last_seq)) = sink.straddling {
+                return Err(failed(format!(
+                    "the primary's write group {first}..{last_seq} crosses its own cut {cut_seq}"
+                )));
+            }
+            if sink.batches.is_empty() {
+                if summary.through > cursor {
+                    return Err(failed("the primary served sequences past its cut before reaching it"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(failed("timed out waiting for tail batches up to primary cut"));
+                }
+                tokio::time::sleep(IDLE_POLL_WAIT).await;
+                continue;
+            }
+            if let Some(last_b) = sink.batches.last() {
+                cursor = last_b.last_sequence();
+            }
+            tail.extend(sink.batches);
+            deadline = Instant::now() + budget;
+        }
+        let _ = client.close().await;
+    }
+
+    Ok((cut_seq, plan, tail))
 }
 
 /// The verification's sessions with the primary.
