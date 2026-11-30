@@ -521,7 +521,7 @@ fn to_roman(mut n: u32, upper: bool) -> String {
 }
 
 /// Format a numeric `Value` according to a PostgreSQL numeric template.
-pub(crate) fn format_pg_number(val: &Value, fmt: &str) -> Result<String> {
+pub fn format_pg_number(val: &Value, fmt: &str) -> Result<String> {
     let tmpl = parse_numeric_template(fmt)?;
     let mut parts = value_to_decimal_parts(val)?;
 
@@ -884,7 +884,7 @@ fn format_fixed_number(tmpl: &NumTemplate, parts: &DecimalParts) -> Result<Strin
 }
 
 /// Parse text according to a PostgreSQL numeric template (`TO_NUMBER(text, fmt)`).
-pub(crate) fn parse_pg_number(input: &str, fmt: &str) -> Result<String> {
+pub fn parse_pg_number(input: &str, fmt: &str) -> Result<String> {
     let tmpl = parse_numeric_template(fmt)?;
 
     let trimmed = input.trim();
@@ -1217,7 +1217,7 @@ fn tokenize_datetime_template(fmt: &str) -> Result<Vec<DtItem>> {
 
 /// Format a `NaiveDateTime` using PostgreSQL date/time template patterns
 /// (`FM`, `TM`, `TH`/`th` supported; unsupported tokens rejected).
-pub(crate) fn format_pg_datetime(ndt: NaiveDateTime, fmt: &str) -> Result<String> {
+pub fn format_pg_datetime(ndt: NaiveDateTime, fmt: &str) -> Result<String> {
     let items = tokenize_datetime_template(fmt)?;
     let mut out = String::new();
 
@@ -1387,7 +1387,7 @@ pub(crate) fn format_pg_datetime(ndt: NaiveDateTime, fmt: &str) -> Result<String
 
 /// Validate a PostgreSQL date/time template and translate it to a `chrono`
 /// parse format for `TO_DATE` / `TO_TIMESTAMP`.
-pub(crate) fn pg_datetime_parse_to_chrono(fmt: &str) -> Result<String> {
+pub fn pg_datetime_parse_to_chrono(fmt: &str) -> Result<String> {
     let items = tokenize_datetime_template(fmt)?;
     let mut out = String::new();
     for item in items {

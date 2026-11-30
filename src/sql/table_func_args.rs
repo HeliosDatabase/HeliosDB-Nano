@@ -5,7 +5,7 @@ use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArgOperator};
 
 /// Resolves positional and named (`=>` / `:=`) arguments for supported
 /// table-valued functions, rejecting unknown, duplicate, or out-of-order names.
-pub(crate) fn resolve_table_function_args<F>(
+pub fn resolve_table_function_args<F>(
     function_name: &str,
     raw_args: &[FunctionArg],
     mut lower_expr: F,
@@ -186,7 +186,7 @@ fn schema_for(function_name: &str) -> Option<TableFuncSpec> {
 fn find_slot(function_name: &str, slots: &[&[&str]], param: &str) -> Result<usize> {
     slots
         .iter()
-        .position(|aliases| aliases.iter().any(|alias| *alias == param))
+        .position(|aliases| aliases.contains(&param))
         .ok_or_else(|| {
             Error::query_execution(format!(
                 "unknown parameter name \"{param}\" for function {function_name}()"
@@ -230,7 +230,7 @@ where
 /// Token-aware fallback rewrite converting `<ident> := <expr>` named-argument
 /// syntax inside parenthesized call lists into `<ident> => <expr>`, which
 /// `sqlparser`'s PostgreSQL dialect accepts natively.
-pub(crate) fn rewrite_colon_assign_named_args(sql: &str) -> Option<String> {
+pub fn rewrite_colon_assign_named_args(sql: &str) -> Option<String> {
     if !sql.contains(":=") {
         return strip_unnest_named_prefix(sql);
     }

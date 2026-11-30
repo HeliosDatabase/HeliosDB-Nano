@@ -6,19 +6,14 @@ use crate::{Error, Result, Tuple, Value};
 
 /// Marker wrapping the LHS of `<op> ANY/ALL(subquery)` inside `LogicalExpr::InSubquery`
 /// so all subplan walkers, RLS rewriters, and correlation binders handle it uniformly.
-pub(crate) const QUANTIFIED_SUBQUERY_LHS: &str = "__hdb_quantified_subquery_lhs";
+pub const QUANTIFIED_SUBQUERY_LHS: &str = "__hdb_quantified_subquery_lhs";
 
 /// Mode string indicating packed subquery rows (`Vec<Value>`, where row-constructor
 /// targets are `Value::Array` per row).
-pub(crate) const QUANTIFIED_SUBQUERY_ROWS_MODE: &str = "subquery_rows";
+pub const QUANTIFIED_SUBQUERY_ROWS_MODE: &str = "subquery_rows";
 
 /// Lower `left op ANY/ALL (subquery)` (or row constructor `= ANY(subquery)`).
-pub(crate) fn wrap_subquery_quantified(
-    op_symbol: &str,
-    all: bool,
-    left: LogicalExpr,
-    subquery: LogicalPlan,
-) -> LogicalExpr {
+pub fn wrap_subquery_quantified(op_symbol: &str, all: bool, left: LogicalExpr, subquery: LogicalPlan) -> LogicalExpr {
     let wrapped_left = LogicalExpr::ScalarFunction {
         fun: QUANTIFIED_SUBQUERY_LHS.to_string(),
         args: vec![
@@ -35,7 +30,7 @@ pub(crate) fn wrap_subquery_quantified(
 }
 
 /// If `expr` is `QUANTIFIED_SUBQUERY_LHS(op, all, real_left)`, unpack `(op, all, real_left)`.
-pub(crate) fn unpack_subquery_lhs(expr: &LogicalExpr) -> Option<(&str, bool, &LogicalExpr)> {
+pub fn unpack_subquery_lhs(expr: &LogicalExpr) -> Option<(&str, bool, &LogicalExpr)> {
     let LogicalExpr::ScalarFunction { fun, args } = expr else {
         return None;
     };
@@ -51,7 +46,7 @@ pub(crate) fn unpack_subquery_lhs(expr: &LogicalExpr) -> Option<(&str, bool, &Lo
 }
 
 /// Pack materialized subquery rows into a single `QUANTIFIED_MARKER_FUNCTION` call.
-pub(crate) fn pack_materialized_subquery_quantified(
+pub fn pack_materialized_subquery_quantified(
     marker_fn: &str,
     op: &str,
     all: bool,
@@ -83,7 +78,7 @@ pub(crate) fn pack_materialized_subquery_quantified(
 
 /// Evaluate `QUANTIFIED_MARKER_FUNCTION(op, all, left_expr, mode, rest...)`,
 /// supporting both scalar LHS and `LogicalExpr::Tuple` row-constructor LHS.
-pub(crate) fn evaluate_quantified_call(evaluator: &Evaluator, args: &[LogicalExpr], tuple: &Tuple) -> Result<Value> {
+pub fn evaluate_quantified_call(evaluator: &Evaluator, args: &[LogicalExpr], tuple: &Tuple) -> Result<Value> {
     let malformed = || Error::query_execution("malformed ANY/ALL marker");
     let [op_expr, all_expr, left_expr, mode_expr, rest_exprs @ ..] = args else {
         return Err(malformed());
@@ -287,7 +282,7 @@ fn compare_row_values(evaluator: &Evaluator, lhs: &[Value], op: &BinaryOperator,
 /// Token-aware fallback rewrite for `[NOT] [I]LIKE ALL (<rhs>)` (which sqlparser 0.53
 /// does not parse into an AST node), turning `<lhs> [NOT] [I]LIKE ALL (<rhs>)`
 /// into `(NOT (<lhs> [inverted-NOT] [I]LIKE ANY (<rhs>)))`.
-pub(crate) fn rewrite_like_all(sql: &str) -> Option<String> {
+pub fn rewrite_like_all(sql: &str) -> Option<String> {
     let tokens = tokenize_sql(sql);
     if tokens.is_empty() {
         return None;

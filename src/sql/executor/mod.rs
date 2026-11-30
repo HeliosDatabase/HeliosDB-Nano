@@ -3571,10 +3571,11 @@ impl<'a> Executor<'a> {
                     group_by,
                     ..
                 } => {
-                    let mut raw_schema = agg_input.schema();
-                    if let Some((scan_schema, visible)) = Self::base_scan_rel(agg_input) {
-                        raw_schema = Arc::new(scan::schema_with_source(scan_schema.as_ref(), &visible, &visible));
-                    }
+                    let raw_schema = if let Some((scan_schema, visible)) = Self::base_scan_rel(agg_input) {
+                        Arc::new(scan::schema_with_source(scan_schema.as_ref(), &visible, &visible))
+                    } else {
+                        agg_input.schema()
+                    };
                     return Arc::new(Self::aggregate_having_outer_schema(&raw_schema, group_by, input_schema));
                 }
                 _ => return Arc::clone(input_schema),

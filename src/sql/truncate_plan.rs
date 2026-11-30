@@ -7,11 +7,7 @@ use std::collections::HashSet;
 
 /// Resolve the full ordered set of tables to truncate, enforcing foreign-key
 /// `RESTRICT` or expanding `CASCADE` across referencing tables.
-pub(crate) fn expand_truncate_targets(
-    storage: &StorageEngine,
-    requested: &[String],
-    cascade: bool,
-) -> Result<Vec<String>> {
+pub fn expand_truncate_targets(storage: &StorageEngine, requested: &[String], cascade: bool) -> Result<Vec<String>> {
     let catalog = storage.catalog();
     let mut ordered: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -54,7 +50,7 @@ pub(crate) fn expand_truncate_targets(
 
 /// Reset identity/serial row-id counters and any named sequences referenced in
 /// `DEFAULT nextval(...)` for `table_name` (`TRUNCATE ... RESTART IDENTITY`).
-pub(crate) fn restart_table_identities(storage: &StorageEngine, table_name: &str) -> Result<()> {
+pub fn restart_table_identities(storage: &StorageEngine, table_name: &str) -> Result<()> {
     let catalog = storage.catalog();
     let schema = catalog.get_table_schema(table_name)?;
 

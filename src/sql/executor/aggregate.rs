@@ -216,10 +216,8 @@ impl AggregateOperator {
                     if let Some(LogicalExpr::ScalarFunction { fun: mf, args: margs }) = args.get(1) {
                         if mf == "__hdb_agg_order" && margs.len().is_multiple_of(2) {
                             let mut specs = Vec::with_capacity(margs.len() / 2);
-                            for pair in margs.chunks_exact(2) {
-                                let (Some(LogicalExpr::Literal(Value::Boolean(asc))), Some(key_expr)) =
-                                    (pair.first(), pair.get(1))
-                                else {
+                            for [asc_expr, key_expr] in margs.as_chunks::<2>().0 {
+                                let LogicalExpr::Literal(Value::Boolean(asc)) = asc_expr else {
                                     return Err(Error::query_execution("Malformed aggregate ORDER BY specification"));
                                 };
                                 specs.push((*asc, key_expr));
