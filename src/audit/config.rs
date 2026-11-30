@@ -34,6 +34,10 @@ pub struct AuditConfig {
     /// Replace string and numeric literals in recorded statements with `?`.
     pub redact_literals: bool,
 
+    /// Include prompt and model response text in audited AI calls (`false` by default).
+    #[serde(default)]
+    pub log_ai_content: bool,
+
     /// Rotate a segment at this many bytes.
     pub max_segment_bytes: u64,
 
@@ -94,6 +98,7 @@ impl Default for AuditConfig {
             tables: Vec::new(),
             on_error: super::chain::OnError::Refuse,
             redact_literals: false,
+            log_ai_content: false,
             max_segment_bytes: 64 * 1024 * 1024,
             max_segment_age_secs: 0,
             max_segments: 0,

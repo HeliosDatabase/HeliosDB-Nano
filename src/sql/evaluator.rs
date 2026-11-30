@@ -868,12 +868,8 @@ impl Evaluator {
             "l2_distance" | "euclidean_distance" => self.vector_l2_distance(&arg_values),
             "inner_product" => self.vector_inner_product(&arg_values),
             "code_embed" | "heliosdb_code_embed" => Self::code_embed(&arg_values),
-
-            // Agentic database surface (MVP): local deterministic inference
-            // smoke tests plus explicit provider hooks for LLM generation.
-            "predict" => Self::predict_builtin(&arg_values),
-            "infer" => Self::infer_builtin(&arg_values),
-            "generate" => Self::generate_hook(&arg_values),
+            "embed" => Self::embed_builtin(&arg_values),
+            "generate" => Self::generate_builtin(&arg_values),
             "heliosdb_recommend_indexes" => Self::recommend_indexes_json(&arg_values),
             "heliosdb_self_drive_plan" => Self::self_drive_plan_json(&arg_values),
 
@@ -1680,72 +1676,93 @@ impl Evaluator {
         }
     }
 
-    fn predict_builtin(args: &[Value]) -> Result<Value> {
-        let model = Self::required_string_arg(args, 0, "predict")?.to_ascii_lowercase();
-        let features = args
-            .get(1)
-            .ok_or_else(|| Error::query_execution("predict() requires model and feature arguments"))?;
-        let vector = Self::numeric_vector_from_value(features)?;
-
-        match model.as_str() {
-            "sum" => Ok(Value::Float8(vector.iter().map(|v| *v as f64).sum())),
-            "mean" | "avg" => {
-                if vector.is_empty() {
-                    return Ok(Value::Null);
-                }
-                let sum: f64 = vector.iter().map(|v| *v as f64).sum();
-                Ok(Value::Float8(sum / vector.len() as f64))
-            }
-            "max" => {
-                let Some(value) = vector.iter().copied().reduce(f32::max) else {
-                    return Ok(Value::Null);
-                };
-                Ok(Value::Float8(value as f64))
-            }
-            "min" => {
-                let Some(value) = vector.iter().copied().reduce(f32::min) else {
-                    return Ok(Value::Null);
-                };
-                Ok(Value::Float8(value as f64))
-            }
-            other => Err(Error::query_execution(format!(
-                "predict() model '{other}' is not registered; configure an external provider or code-embed model"
-            ))),
+    fn embed_builtin(args: &[Value]) -> Result<Value> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(Error::query_execution(
+                "embed() requires 1 or 2 arguments: embed(text [, provider])",
+            ));
         }
+        let text = match args.first() {
+            Some(Value::Null) => return Ok(Value::Null),
+            Some(Value::String(s)) => s.as_str(),
+            Some(other) => {
+                return Err(Error::query_execution(format!(
+                    "embed() requires a text argument, got {other:?}"
+                )));
+            }
+            None => return Ok(Value::Null),
+        };
+        let provider = match args.get(1) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(p)) => Some(p.as_str()),
+            Some(other) => {
+                return Err(Error::query_execution(format!(
+                    "embed() optional provider argument must be text, got {other:?}"
+                )));
+            }
+        };
+        let rt = crate::ai::AiRuntime::current().ok_or_else(|| {
+            Error::sql_state(
+                "0A000",
+                "AI embedding provider is not configured; set [ai] default_embedding and [ai.provider.<name>]",
+            )
+        })?;
+        let vec = rt.embed_one(text, provider)?;
+        Ok(Value::Vector(vec))
     }
 
-    fn infer_builtin(args: &[Value]) -> Result<Value> {
-        let model = Self::required_string_arg(args, 0, "infer")?;
-        let prediction = Self::predict_builtin(args)?;
-        let features = args
-            .get(1)
-            .ok_or_else(|| Error::query_execution("infer() requires model and feature arguments"))?;
-        let vector = Self::numeric_vector_from_value(features)?;
-        let response = serde_json::json!({
-            "model": model,
-            "runtime": "builtin",
-            "input_dimension": vector.len(),
-            "prediction": Self::value_to_json(&prediction),
-        });
-        Ok(Value::Json(response.to_string()))
-    }
-
-    fn generate_hook(args: &[Value]) -> Result<Value> {
-        let prompt = Self::required_string_arg(args, 0, "generate")?;
-        let model = args
-            .get(1)
-            .and_then(|v| match v {
-                Value::String(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .unwrap_or("default");
-        let response = serde_json::json!({
-            "status": "provider_required",
-            "model": model,
-            "prompt_chars": prompt.chars().count(),
-            "message": "SQL generate() is registered; configure an AI provider or call the REST chat/RAG APIs for execution",
-        });
-        Ok(Value::Json(response.to_string()))
+    fn generate_builtin(args: &[Value]) -> Result<Value> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(Error::query_execution(
+                "generate() requires 1 or 2 arguments: generate(prompt [, options])",
+            ));
+        }
+        let prompt = match args.first() {
+            Some(Value::Null) => return Ok(Value::Null),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => {
+                return Err(Error::query_execution(format!(
+                    "generate() requires a text prompt argument, got {other:?}"
+                )));
+            }
+            None => return Ok(Value::Null),
+        };
+        let opts: crate::ai::AiChatOptions = match args.get(1) {
+            None | Some(Value::Null) => crate::ai::AiChatOptions::default(),
+            Some(Value::Json(raw)) => serde_json::from_str(raw)
+                .map_err(|e| Error::query_execution(format!("generate() options JSON is invalid: {e}")))?,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.starts_with('{') {
+                    serde_json::from_str(trimmed)
+                        .map_err(|e| Error::query_execution(format!("generate() options JSON is invalid: {e}")))?
+                } else {
+                    crate::ai::AiChatOptions {
+                        provider: Some(trimmed.to_string()),
+                        ..crate::ai::AiChatOptions::default()
+                    }
+                }
+            }
+            Some(other) => {
+                return Err(Error::query_execution(format!(
+                    "generate() options must be jsonb or text, got {other:?}"
+                )));
+            }
+        };
+        let rt = crate::ai::AiRuntime::current().ok_or_else(|| {
+            Error::sql_state(
+                "0A000",
+                "AI chat provider is not configured; set [ai] default_chat and [ai.provider.<name>]",
+            )
+        })?;
+        let res = rt.chat(
+            &[crate::ai::AiChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+            }],
+            &opts,
+        )?;
+        Ok(Value::String(res.content))
     }
 
     fn recommend_indexes_json(args: &[Value]) -> Result<Value> {
@@ -5214,8 +5231,17 @@ impl Evaluator {
                 ))),
             }
         }
-        let left_vec = operand("left", left, right)?;
-        let right_vec = operand("right", right, left)?;
+        let left_opt = match left {
+            Value::Null => None,
+            _ => Some(operand("left", left, right)?),
+        };
+        let right_opt = match right {
+            Value::Null => None,
+            _ => Some(operand("right", right, left)?),
+        };
+        let (Some(left_vec), Some(right_vec)) = (left_opt, right_opt) else {
+            return Ok(Value::Null);
+        };
         if left_vec.len() != right_vec.len() {
             return Err(Error::query_execution(format!(
                 "Vector dimension mismatch: {} vs {}",
@@ -5236,6 +5262,7 @@ impl Evaluator {
         };
         let distance = self.vector_distance_op(a, b, crate::vector::cosine_distance)?;
         match distance {
+            Value::Null => Ok(Value::Null),
             Value::Float4(d) => Ok(Value::Float4(1.0 - d)),
             _ => Err(Error::query_execution("Unexpected result type".to_string())),
         }

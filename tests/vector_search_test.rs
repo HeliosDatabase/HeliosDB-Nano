@@ -200,7 +200,6 @@ fn test_multiple_vector_columns() -> Result<()> {
 }
 
 #[test]
-#[ignore = "TODO: Vector NULL value handling needs implementation"]
 fn test_vector_with_null() -> Result<()> {
     let db = EmbeddedDatabase::new_in_memory()?;
 

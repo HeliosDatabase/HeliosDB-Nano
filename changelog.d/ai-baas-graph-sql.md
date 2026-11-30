@@ -1,0 +1,3 @@
+**Register SQL graph table functions (`hdb_graph_neighbors`, `hdb_graph_traverse`, `hdb_graph_path`) and serialize cross-process code-graph ingestion.**
+
+Previously, graph traversal over `_hdb_graph_nodes` and `_hdb_graph_edges` had no SQL table-function surface, and running two `code-graph` indexers against the same data directory raced on the RocksDB lock. SQL queries can now call `hdb_graph_neighbors`, `hdb_graph_traverse`, and `hdb_graph_path` with full `SELECT` privilege and row-level security enforcement on the underlying graph tables, and code-graph ingestion acquires an advisory file lock in the data directory so concurrent processes serialize cleanly (`tests/ai5_graph_sql.rs`).

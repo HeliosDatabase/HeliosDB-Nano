@@ -179,6 +179,38 @@ fn schema_for(function_name: &str) -> Option<TableFuncSpec> {
             slots: &[&["from_json"]],
             required: 1,
         }),
+        "hdb_hybrid_search" => Some(TableFuncSpec {
+            slots: &[
+                &["table", "table_name"],
+                &["text_col", "text_column"],
+                &["vec_col", "vector_col", "vector_column"],
+                &["query"],
+                &["k", "limit"],
+            ],
+            required: 5,
+        }),
+        "hdb_graph_neighbors" => Some(TableFuncSpec {
+            slots: &[&["node_id", "node"], &["direction"], &["edge_kinds", "edge_type"]],
+            required: 1,
+        }),
+        "hdb_graph_traverse" => Some(TableFuncSpec {
+            slots: &[
+                &["start_id", "start", "node_id"],
+                &["max_depth", "max_hops", "hops", "depth"],
+                &["edge_kinds", "edge_type"],
+                &["direction"],
+            ],
+            required: 1,
+        }),
+        "hdb_graph_path" => Some(TableFuncSpec {
+            slots: &[
+                &["start_id", "src_id", "src", "source"],
+                &["target_id", "dst_id", "dst", "target"],
+                &["edge_kinds", "edge_type"],
+                &["direction"],
+            ],
+            required: 2,
+        }),
         _ => None,
     }
 }

@@ -453,36 +453,22 @@ pub async fn text_search(
 
     let raw_results = state
         .db
-        .text_search(&req.text)
-        .map_err(|e| ApiError::internal(format!("Text search failed: {}", e)))?;
+        .text_search_in_store(
+            &store_name,
+            &req.text,
+            req.top_k,
+            req.filter.as_ref(),
+            req.namespace.as_deref(),
+        )
+        .map_err(ApiError::from)?;
 
-    let results: Vec<_> = raw_results
-        .into_iter()
-        .map(|id| crate::api::models::VectorSearchResult {
-            id,
-            score: 0.0,
-            values: None,
-            metadata: None,
-        })
-        .collect();
-
-    let search_results: Vec<SearchResult> = results
+    let search_results: Vec<SearchResult> = raw_results
         .into_iter()
         .map(|r| SearchResult {
             id: r.id,
             score: r.score,
             values: None,
-            metadata: if req.include_metadata {
-                r.metadata.and_then(|v| {
-                    if let serde_json::Value::Object(map) = v {
-                        Some(map.into_iter().collect())
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            },
+            metadata: if req.include_metadata { r.metadata } else { None },
         })
         .collect();
 
@@ -499,25 +485,23 @@ pub async fn store_texts(
     Path(store_name): Path<String>,
     Json(req): Json<StoreTextsRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
-    let ids = req
-        .ids
-        .unwrap_or_else(|| req.texts.iter().map(|_| uuid::Uuid::new_v4().to_string()).collect());
-
-    if ids.len() != req.texts.len() {
-        return Err(ApiError::bad_request("Number of IDs must match number of texts"));
+    if let Some(ref explicit_ids) = req.ids {
+        if explicit_ids.len() != req.texts.len() {
+            return Err(ApiError::bad_request("Number of IDs must match number of texts"));
+        }
     }
 
-    let _stored_ids = state
+    let stored_ids = state
         .db
-        .store_texts(&store_name, req.texts.clone())
-        .map_err(|e| ApiError::internal(format!("Failed to store texts: {}", e)))?;
-    let count = ids.len();
+        .store_texts_with_options(&store_name, req.ids, req.texts, req.metadatas, req.namespace)
+        .map_err(ApiError::from)?;
+    let count = stored_ids.len();
 
     Ok((
         StatusCode::CREATED,
         Json(ApiResponse::success(serde_json::json!({
             "stored_count": count,
-            "ids": ids,
+            "ids": stored_ids,
         }))),
     ))
 }
@@ -534,36 +518,44 @@ pub async fn hybrid_search(
         return Err(ApiError::bad_request("Either text or vector must be provided"));
     }
 
-    let raw_results = state
-        .db
-        .hybrid_search(&store_name, req.text.as_deref().unwrap_or(""), req.top_k)
-        .map_err(|e| ApiError::internal(format!("Hybrid search failed: {}", e)))?;
-
-    let results: Vec<_> = raw_results
-        .into_iter()
-        .map(|(id, score)| crate::api::models::VectorSearchResult {
-            id,
-            score,
-            values: None,
-            metadata: None,
-        })
-        .collect();
-
-    let search_results: Vec<SearchResult> = results
-        .into_iter()
-        .map(|r| SearchResult {
-            id: r.id,
-            score: r.score,
-            values: None,
-            metadata: r.metadata.and_then(|v| {
-                if let serde_json::Value::Object(map) = v {
-                    Some(map.into_iter().collect())
-                } else {
-                    None
-                }
-            }),
-        })
-        .collect();
+    let search_results: Vec<SearchResult> = match req.text.as_deref() {
+        Some(text) => {
+            let raw_results = state
+                .db
+                .hybrid_search(&store_name, text, req.top_k)
+                .map_err(ApiError::from)?;
+            raw_results
+                .into_iter()
+                .map(|(id, score)| SearchResult {
+                    id,
+                    score,
+                    values: None,
+                    metadata: None,
+                })
+                .collect()
+        }
+        None => {
+            let vec = req.vector.unwrap_or_default();
+            let raw = state
+                .db
+                .search_vectors_with_options(
+                    &store_name,
+                    vec,
+                    req.top_k,
+                    req.filter.as_ref(),
+                    req.namespace.as_deref(),
+                )
+                .map_err(ApiError::from)?;
+            raw.into_iter()
+                .map(|r| SearchResult {
+                    id: r.id,
+                    score: r.score,
+                    values: None,
+                    metadata: r.metadata,
+                })
+                .collect()
+        }
+    };
 
     Ok(Json(ApiResponse::success(SearchResponse {
         results: search_results,

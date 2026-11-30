@@ -1,20 +1,31 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
+
 use heliosdb_nano::{EmbeddedDatabase, Result, Value};
 
+// `predict` and `infer` arithmetic stand-ins were removed in favor of real
+// `[ai]`-backed `embed()` and `generate()`, which refuse explicitly (`0A000`)
+// when no model provider is configured.
 #[test]
-fn predict_and_infer_sql_surface_is_registered() -> Result<()> {
+fn ai_sql_functions_refuse_explicitly_without_provider_and_predict_infer_are_removed() -> Result<()> {
     let db = EmbeddedDatabase::new_in_memory()?;
 
-    let rows = db.query("SELECT predict('sum', ARRAY[1.0, 2.5, 3.5])", &[])?;
-    assert_eq!(rows[0].values[0], Value::Float8(7.0));
+    assert!(db.query("SELECT predict('sum', ARRAY[1.0, 2.5, 3.5])", &[]).is_err());
+    assert!(db.query("SELECT infer('mean', ARRAY[2.0, 4.0, 6.0])", &[]).is_err());
 
-    let rows = db.query("SELECT infer('mean', ARRAY[2.0, 4.0, 6.0])", &[])?;
-    let Value::Json(body) = &rows[0].values[0] else {
-        panic!("infer should return JSON");
-    };
-    let json: serde_json::Value = serde_json::from_str(body).expect("valid json");
-    assert_eq!(json["runtime"], "builtin");
-    assert_eq!(json["input_dimension"], 3);
-    assert_eq!(json["prediction"], 4.0);
+    let embed_err = db.query("SELECT embed('hello')", &[]).unwrap_err();
+    assert_eq!(embed_err.raised_sqlstate(), Some("0A000"));
+    assert!(embed_err.to_string().contains("[ai] default_embedding"));
+
+    let gen_err = db.query("SELECT generate('summarize')", &[]).unwrap_err();
+    assert_eq!(gen_err.raised_sqlstate(), Some("0A000"));
+    assert!(gen_err.to_string().contains("[ai] default_chat"));
+
     Ok(())
 }
 

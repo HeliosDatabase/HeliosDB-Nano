@@ -172,15 +172,6 @@ pub async fn rest_insert(
         ApiError::from(e)
     })?;
 
-    // ── Notify subscribers ───────────────────────────────────────────
-    if affected > 0 {
-        if let Some(notifier) = &state.change_notifier {
-            for row in &rows {
-                notifier.notify(&table, "INSERT", Some(row.clone()), None);
-            }
-        }
-    }
-
     let response = serde_json::json!({
         "message": format!("{affected} row(s) inserted"),
         "count": affected,
@@ -229,13 +220,6 @@ pub async fn rest_update(
         })?
     };
 
-    // ── Notify subscribers ───────────────────────────────────────────
-    if affected > 0 {
-        if let Some(notifier) = &state.change_notifier {
-            notifier.notify(&table, "UPDATE", Some(body), None);
-        }
-    }
-
     Ok(Json(serde_json::json!({
         "message": format!("{affected} row(s) updated"),
         "count": affected,
@@ -279,13 +263,6 @@ pub async fn rest_delete(
             ApiError::from(e)
         })?
     };
-
-    // ── Notify subscribers ───────────────────────────────────────────
-    if affected > 0 {
-        if let Some(notifier) = &state.change_notifier {
-            notifier.notify(&table, "DELETE", None, None);
-        }
-    }
 
     Ok(Json(serde_json::json!({
         "message": format!("{affected} row(s) deleted"),

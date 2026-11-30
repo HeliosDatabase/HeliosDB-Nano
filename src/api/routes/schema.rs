@@ -1,31 +1,17 @@
-//! Schema inference API routes
-//!
-//! Routes for AI-powered schema inference and optimization.
+//! Schema inference, validation, and comparison API routes.
 
-use axum::{
-    routing::{get, post},
-    Router,
-};
+use axum::{routing::post, Router};
 
 use crate::api::handlers::schema_handler;
 use crate::api::server::AppState;
 
-/// Create schema routes
+/// Create schema routes (`/v1/schema/*`).
 pub fn routes() -> Router<AppState> {
     Router::new()
-        // Schema inference
         .route("/infer", post(schema_handler::infer_schema))
         .route("/infer/batch", post(schema_handler::batch_infer_schema))
-        .route("/infer/file", post(schema_handler::infer_from_file))
-        // Schema operations
-        .route("/optimize", post(schema_handler::optimize_schema))
         .route("/compare", post(schema_handler::compare_schemas))
         .route("/validate", post(schema_handler::validate_schema))
-        // Natural language
-        .route("/generate", post(schema_handler::generate_from_description))
-        // Templates
-        .route("/templates", get(schema_handler::list_templates))
-        .route("/templates/instantiate", post(schema_handler::instantiate_template))
 }
 
 #[cfg(test)]
@@ -37,11 +23,10 @@ mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
-    /// v10.2: /schema/compare used to answer every request with no
-    /// differences and `is_compatible: true` without comparing anything.
+    // Updated from schema_compare_answers_501: /schema/compare now performs a real SQL AST diff.
     #[tokio::test]
     #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-    async fn schema_compare_answers_501() {
+    async fn schema_compare_diffs_two_ddls() {
         let state = AppState {
             db: Arc::new(EmbeddedDatabase::new_in_memory().unwrap()),
             query_registry: Arc::new(crate::compute::QueryRegistry::new()),
@@ -63,10 +48,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        let text = String::from_utf8_lossy(&body);
-        assert!(!text.contains("No changes detected"), "{text}");
-        assert!(text.contains("not implemented"), "{text}");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["is_compatible"], serde_json::json!(false));
+        assert_eq!(parsed["changes"].as_array().unwrap().len(), 2);
     }
 }

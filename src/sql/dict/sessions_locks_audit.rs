@@ -583,6 +583,7 @@ fn event_class_name(class: Option<crate::audit::chain::EventClass>) -> &'static 
         Some(EventClass::Admin) => "admin",
         Some(EventClass::Write) => "write",
         Some(EventClass::Read) => "read",
+        Some(EventClass::Ai) => "ai",
         None => "other",
     }
 }

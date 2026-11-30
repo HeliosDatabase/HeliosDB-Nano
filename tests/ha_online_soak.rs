@@ -159,6 +159,26 @@ async fn run_online_ha_soak(rounds: usize) {
             acked.insert(next_id);
             next_id += 1;
         }
+        // Synchronize both standbys via an online sync (min_acks = 2) barrier write
+        // before planned primary rotation so neither standby lags behind the cut.
+        p_admin
+            .simple_query("ALTER REPLICATION SET min_acks = 2")
+            .await
+            .unwrap();
+        p_admin
+            .simple_query("ALTER REPLICATION SET sync_mode = 'sync'")
+            .await
+            .unwrap();
+        p_admin
+            .simple_query(&format!("INSERT INTO soak_ledger VALUES ({next_id}, {round})"))
+            .await
+            .unwrap();
+        acked.insert(next_id);
+        next_id += 1;
+        p_admin
+            .simple_query("ALTER REPLICATION SET min_acks = 1")
+            .await
+            .unwrap();
 
         // Rotate primary -> next_primary via FENCE + pg_promote + SET PRIMARY (sibling) + DEMOTE (old primary)!
         let next_primary_idx = (primary_idx + 1) % 3;

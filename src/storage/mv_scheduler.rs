@@ -496,6 +496,12 @@ impl MVScheduler {
             Err(e) => {
                 error!("Failed to refresh MV '{}': {}", mv_name, e);
 
+                let catalog = super::MaterializedViewCatalog::new(&self.storage);
+                if let Ok(mut meta) = catalog.get_view(&mv_name) {
+                    meta.metadata.insert("last_error".to_string(), e.to_string());
+                    let _ = catalog.update_view(&meta);
+                }
+
                 // Handle retry logic
                 let should_retry = self.config.lock().auto_retry;
                 if should_retry {

@@ -897,8 +897,17 @@ impl Ladder<'_> {
         } else {
             RecoverRoute::FastForward
         };
+        // Across a promotion (`adopted > store_epoch`), `from` is numbered in
+        // the superseded primary's sequence space rather than the promoted
+        // primary's own RocksDB sequence space, so fast-forward compares leaves
+        // from `0` while `promotion_note` still reports the old cursor `from`.
+        let ff_from = if self.epoch.load(Ordering::Acquire) > store_epoch {
+            0
+        } else {
+            from
+        };
         match self
-            .fast_forward(writer, history, from, record, route, progress)
+            .fast_forward(writer, history, ff_from, record, route, progress)
             .await?
         {
             Routed::Done(mut report) => {
@@ -1615,7 +1624,12 @@ impl Ladder<'_> {
 
     /// Open the fast-forward session (step 4), preferring the export an
     /// interrupted run used.
-    async fn open_fast_forward(&self, history: Uuid, after: u64, prefer: Option<Uuid>) -> Result<Opened, RecoverError> {
+    async fn open_fast_forward(
+        &self,
+        history: Uuid,
+        mut after: u64,
+        prefer: Option<Uuid>,
+    ) -> Result<Opened, RecoverError> {
         let mut attempt = 0;
         loop {
             let outcome = async {
@@ -1668,6 +1682,7 @@ impl Ladder<'_> {
                     // the primary's epoch — the re-cut makes it the standby's.
                     RefuseCode::EpochStale { have, want } if have > want => {
                         self.adopt_epoch(*have);
+                        after = 0;
                         continue;
                     }
                     RefuseCode::SourceStale { have, want } => return Err(self.superseded(*have, *want)),

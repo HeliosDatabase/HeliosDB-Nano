@@ -183,15 +183,33 @@ pub(crate) fn dictionary_rows(registry: &SystemViewRegistry) -> Vec<Tuple> {
         .collect()
 }
 
-/// The rows of `hdb_features`.
-pub(crate) fn features_rows() -> Vec<Tuple> {
-    crate::sql::features::features()
+/// The rows of `hdb_features`, including configured `[ai]` capabilities.
+pub(crate) fn features_rows(storage: Option<&crate::storage::StorageEngine>) -> Vec<Tuple> {
+    let ai_rt = storage.and_then(crate::storage::StorageEngine::ai_runtime);
+    let (chat_on, chat_src) = match ai_rt.as_ref().and_then(|rt| rt.live_config().default_chat) {
+        Some(p) => (true, format!("configured [ai] default_chat provider ({p})")),
+        None => (false, "unconfigured ([ai] default_chat)".to_string()),
+    };
+    let (emb_on, emb_src) = match ai_rt.as_ref().and_then(|rt| rt.live_config().default_embedding) {
+        Some(p) => (true, format!("configured [ai] default_embedding provider ({p})")),
+        None => (false, "unconfigured ([ai] default_embedding)".to_string()),
+    };
+
+    let mut items: Vec<(String, bool, String)> = crate::sql::features::features()
         .into_iter()
-        .map(|feature| {
+        .map(|f| (f.name.to_string(), f.compiled, f.source.to_string()))
+        .collect();
+    items.push(("ai-chat".to_string(), chat_on, chat_src));
+    items.push(("ai-embedding".to_string(), emb_on, emb_src));
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+
+    items
+        .into_iter()
+        .map(|(name, compiled, source)| {
             Tuple::new(vec![
-                Value::String(feature.name.to_string()),
-                Value::Boolean(feature.compiled),
-                Value::String(feature.source.to_string()),
+                Value::String(name),
+                Value::Boolean(compiled),
+                Value::String(source),
             ])
         })
         .collect()

@@ -3334,6 +3334,23 @@ impl Transaction {
             }
         }
 
+        let pending_commit_events = if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+            if engine.should_track_mv_deltas() || engine.commit_bus().has_any_listeners() {
+                match engine.prepare_txn_commit_notifications_and_deltas(
+                    &self.insert_log.read(),
+                    &self.write_set,
+                    &mut batch,
+                ) {
+                    Ok(events) => events,
+                    Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
         // W2.5: raise the committed-write watermark for every table this
         // transaction wrote to `commit_ts` BEFORE the batch is applied. The
         // ordering is load-bearing (opposite of the row-cache fence below): a
@@ -3579,6 +3596,11 @@ impl Transaction {
         if let Some(journal) = self.ddl_journal.get() {
             if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
                 journal.settle_commit(&engine, result.is_ok());
+            }
+        }
+        if result.is_ok() && !pending_commit_events.is_empty() {
+            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                engine.commit_bus().publish(&pending_commit_events);
             }
         }
 

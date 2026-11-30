@@ -178,6 +178,10 @@ pub fn is_statement_endpoint(method: &Method, path: &str) -> bool {
         ["rest", "v1", table] => {
             *table != "rpc" && matches!(*method, Method::GET | Method::POST | Method::PATCH | Method::DELETE)
         }
+        ["v1", "documents" | "agents" | "chat" | "schema", ..] => {
+            matches!(*method, Method::GET | Method::POST | Method::PUT | Method::DELETE)
+        }
+        ["realtime", "v1", "websocket"] => *method == Method::GET,
         _ => false,
     }
 }

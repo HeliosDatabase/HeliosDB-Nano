@@ -4308,7 +4308,7 @@ impl SystemViewRegistry {
             "hdb_code_languages" => Self::execute_hdb_code_languages(),
             // The dictionary's own listing, and the compiled features.
             "hdb_dictionary" => Ok(crate::sql::dict::dictionary::dictionary_rows(self)),
-            "hdb_features" => Ok(crate::sql::dict::dictionary::features_rows()),
+            "hdb_features" => Ok(crate::sql::dict::dictionary::features_rows(Some(ctx.storage()))),
             // v07.2: the one parameter registry.
             "pg_settings" => Ok(crate::sql::params::pg_settings_rows()
                 .into_iter()

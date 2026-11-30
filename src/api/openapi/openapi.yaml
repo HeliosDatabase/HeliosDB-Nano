@@ -616,12 +616,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/MemorySearchResponse'
 
-  # Document Ingestion (RAG)
-  /documents/ingest:
+  # Document Management & RAG (`hdb_app.documents`)
+  /documents:
+    get:
+      tags: [Documents]
+      summary: List visible documents with pagination
+      operationId: listDocuments
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Paginated document list
     post:
       tags: [Documents]
-      summary: Ingest documents (auto-chunk, embed, store)
-      operationId: ingestDocuments
+      summary: Create document (optional chunking and embedding)
+      operationId: createDocument
       security:
         - bearerAuth: []
       requestBody:
@@ -632,16 +641,27 @@ paths:
               $ref: '#/components/schemas/IngestDocumentsRequest'
       responses:
         '201':
-          description: Documents ingested
+          description: Document created
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/IngestDocumentsResponse'
+                $ref: '#/components/schemas/Document'
+
+  /documents/batch:
+    post:
+      tags: [Documents]
+      summary: Batch create documents
+      operationId: batchCreateDocuments
+      security:
+        - bearerAuth: []
+      responses:
+        '201':
+          description: Documents created
 
   /documents/search:
     post:
       tags: [Documents]
-      summary: Semantic document search
+      summary: Full-text, semantic, or hybrid document search
       operationId: searchDocuments
       security:
         - bearerAuth: []
@@ -679,117 +699,93 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Document'
+    put:
+      tags: [Documents]
+      summary: Update document content or metadata
+      operationId: updateDocument
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated document
+    delete:
+      tags: [Documents]
+      summary: Delete document and its chunks
+      operationId: deleteDocument
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Document deleted
 
-  # Chat Sessions
-  /chat/sessions:
+  # OpenAI-Compatible Chat & Embeddings
+  /chat/completions:
+    post:
+      tags: [Chat]
+      summary: Create chat completion via configured `[ai]` provider
+      operationId: createChatCompletion
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Chat completion
+        '422':
+          description: AI chat provider not configured
+
+  /chat/models:
     get:
       tags: [Chat]
-      summary: List chat sessions
-      operationId: listChatSessions
+      summary: List configured AI models
+      operationId: listChatModels
       security:
         - bearerAuth: []
       responses:
         '200':
-          description: List of sessions
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  sessions:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ChatSession'
-    post:
-      tags: [Chat]
-      summary: Create chat session
-      operationId: createChatSession
-      security:
-        - bearerAuth: []
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateChatSessionRequest'
-      responses:
-        '201':
-          description: Session created
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChatSession'
+          description: Configured model list
 
-  /chat/sessions/{id}/messages:
+  /chat/models/{model_id}:
     get:
       tags: [Chat]
-      summary: Get chat messages
-      operationId: getChatMessages
+      summary: Get configured AI model metadata
+      operationId: getChatModel
       security:
         - bearerAuth: []
       parameters:
-        - name: id
+        - name: model_id
           in: path
           required: true
           schema:
             type: string
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            default: 100
       responses:
         '200':
-          description: Chat messages
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChatMessagesResponse'
-    post:
-      tags: [Chat]
-      summary: Add chat message
-      operationId: addChatMessage
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/AddChatMessageRequest'
-      responses:
-        '201':
-          description: Message added
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChatMessage'
+          description: Model metadata
+        '404':
+          description: Model not found
 
-  /chat/sessions/{id}/summarize:
+  /chat/embeddings:
     post:
       tags: [Chat]
-      summary: Summarize conversation
-      operationId: summarizeChat
+      summary: Generate embeddings via configured `[ai]` provider
+      operationId: createEmbeddings
       security:
         - bearerAuth: []
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
       responses:
         '200':
-          description: Summary generated
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChatSummaryResponse'
+          description: Embedding vectors
+        '422':
+          description: AI embedding provider not configured
 
   # Time Travel
   /branches/{branch}/time-travel:
@@ -847,7 +843,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/HistoryResponse'
 
-  # Schema Inference
+  # Schema Inference, Validation, and Comparison
   /schema/infer:
     post:
       tags: [Schema]
@@ -868,6 +864,39 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/InferSchemaResponse'
+
+  /schema/infer/batch:
+    post:
+      tags: [Schema]
+      summary: Infer schemas for multiple tables
+      operationId: batchInferSchema
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Batch inferred schemas
+
+  /schema/validate:
+    post:
+      tags: [Schema]
+      summary: Parse and validate SQL schema DDL
+      operationId: validateSchema
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Validation report
+
+  /schema/compare:
+    post:
+      tags: [Schema]
+      summary: Diff source and target SQL DDLs and generate migrations
+      operationId: compareSchemas
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Structural schema comparison and SQL migrations
 
 components:
   securitySchemes:

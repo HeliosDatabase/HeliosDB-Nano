@@ -374,17 +374,7 @@ pub enum MetaCommand {
     /// \stats - Show database statistics
     ShowStats,
 
-    // v2.6 AI Feature Commands
-    /// \ai templates - List AI schema templates
-    AiTemplates,
-    /// \ai template `<name>` - Show template details
-    AiTemplateDetails(String),
-    /// \ai infer `<format>` - Infer schema from clipboard/stdin
-    AiInferSchema(String),
-    /// \ai generate `<description>` - Generate schema from description
-    AiGenerateSchema(String),
-    /// \ai optimize `<table>` - AI-powered optimization
-    AiOptimize(String),
+    // AI Feature Commands
     /// \ai models - List available AI models
     AiModels,
     /// \ai embed `<text>` - Create embedding for text
@@ -938,46 +928,10 @@ impl MetaCommand {
             }
             Some("stats") => Some(MetaCommand::ShowStats),
 
-            // v2.6 AI Feature commands
+            // AI Feature commands
             Some("ai") => {
                 if parts.len() > 1 {
                     match parts.get(1).copied() {
-                        Some("templates") => Some(MetaCommand::AiTemplates),
-                        Some("template") => {
-                            if parts.len() > 2 {
-                                Some(MetaCommand::AiTemplateDetails(
-                                    parts.get(2).copied().unwrap_or("").to_string(),
-                                ))
-                            } else {
-                                eprintln!("Usage: \\ai template <name>");
-                                None
-                            }
-                        }
-                        Some("infer") => {
-                            let format = if parts.len() > 2 {
-                                parts.get(2).copied().unwrap_or("json")
-                            } else {
-                                "json"
-                            };
-                            Some(MetaCommand::AiInferSchema(format.to_string()))
-                        }
-                        Some("generate") => {
-                            if parts.len() > 2 {
-                                let desc = parts.get(2..).map_or(String::new(), |s| s.join(" "));
-                                Some(MetaCommand::AiGenerateSchema(desc))
-                            } else {
-                                eprintln!("Usage: \\ai generate <description>");
-                                None
-                            }
-                        }
-                        Some("optimize") => {
-                            if parts.len() > 2 {
-                                Some(MetaCommand::AiOptimize(parts.get(2).copied().unwrap_or("").to_string()))
-                            } else {
-                                eprintln!("Usage: \\ai optimize <table>");
-                                None
-                            }
-                        }
                         Some("models") => Some(MetaCommand::AiModels),
                         Some("embed") => {
                             if parts.len() > 2 {
@@ -1000,12 +954,12 @@ impl MetaCommand {
                             }
                         }
                         _ => {
-                            eprintln!("Unknown AI command. Try: \\ai templates, \\ai template <name>, \\ai infer, \\ai generate, \\ai optimize, \\ai models, \\ai embed, \\ai compare-schema");
+                            eprintln!("Unknown AI command. Try: \\ai models, \\ai embed <text>, \\ai compare-schema <s1> <s2>");
                             None
                         }
                     }
                 } else {
-                    eprintln!("AI Commands: templates, template <name>, infer [format], generate <desc>, optimize <table>, models, embed <text>, compare-schema <s1> <s2>");
+                    eprintln!("AI Commands: models, embed <text>, compare-schema <s1> <s2>");
                     None
                 }
             }
@@ -2443,475 +2397,7 @@ impl MetaCommand {
                 Ok(MetaCommandResult::Continue)
             }
 
-            // v2.6 AI Feature commands
-            MetaCommand::AiTemplates => {
-                println!("\n{}", "AI Schema Templates:".bold());
-                println!("{}", "═".repeat(70));
-
-                let templates = vec![
-                    ("ecommerce", "E-commerce store with products, orders, and customers"),
-                    ("blog", "Blog with posts, comments, tags, and authors"),
-                    ("saas", "Multi-tenant SaaS with users, organizations, subscriptions"),
-                    ("analytics", "Event tracking and analytics schema"),
-                    ("iot", "IoT device data with time-series measurements"),
-                    ("social", "Social network with profiles, posts, follows, likes"),
-                    ("inventory", "Inventory management with products, warehouses, stock"),
-                    ("crm", "CRM with contacts, deals, activities, pipelines"),
-                    (
-                        "rag",
-                        "RAG (Retrieval-Augmented Generation) schema with documents, chunks, embeddings",
-                    ),
-                    ("agents", "AI agent memory with sessions, messages, tools, context"),
-                    ("vector-store", "Vector database schema with indexes and metadata"),
-                    ("chatbot", "Chatbot with conversations, intents, responses"),
-                ];
-
-                println!("\n{}", "Available Templates:".bold());
-                println!("{}", "─".repeat(70));
-                for (name, desc) in templates {
-                    println!("  {} - {}", name.cyan(), desc.dimmed());
-                }
-                println!();
-                println!("{}", "Usage:".dimmed());
-                println!("  {} - Show template DDL", "\\ai template <name>".cyan());
-                println!(
-                    "  {} - Apply template",
-                    "SELECT * FROM apply_template('<name>');".cyan()
-                );
-                println!();
-                Ok(MetaCommandResult::Continue)
-            }
-
-            MetaCommand::AiTemplateDetails(name) => {
-                println!("\n{}: {}", "Template".bold(), name.cyan());
-                println!("{}", "═".repeat(70));
-
-                let ddl = match name.as_str() {
-                    "ecommerce" => {
-                        r#"
--- E-commerce Schema Template
-CREATE TABLE customers (
-    id SERIAL PRIMARY KEY,
-    email TEXT UNIQUE NOT NULL,
-    name TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE products (
-    id SERIAL PRIMARY KEY,
-    name TEXT NOT NULL,
-    description TEXT,
-    price DECIMAL(10,2) NOT NULL,
-    inventory INT DEFAULT 0,
-    embedding VECTOR(384)  -- For semantic search
-);
-
-CREATE TABLE orders (
-    id SERIAL PRIMARY KEY,
-    customer_id INT REFERENCES customers(id),
-    status TEXT DEFAULT 'pending',
-    total DECIMAL(10,2),
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE order_items (
-    id SERIAL PRIMARY KEY,
-    order_id INT REFERENCES orders(id),
-    product_id INT REFERENCES products(id),
-    quantity INT NOT NULL,
-    price DECIMAL(10,2) NOT NULL
-);
-
-CREATE INDEX idx_products_embedding ON products USING hnsw(embedding);
-"#
-                    }
-                    "blog" => {
-                        r#"
--- Blog Schema Template
-CREATE TABLE authors (
-    id SERIAL PRIMARY KEY,
-    username TEXT UNIQUE NOT NULL,
-    email TEXT UNIQUE NOT NULL,
-    bio TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE posts (
-    id SERIAL PRIMARY KEY,
-    author_id INT REFERENCES authors(id),
-    title TEXT NOT NULL,
-    slug TEXT UNIQUE NOT NULL,
-    content TEXT NOT NULL,
-    embedding VECTOR(384),  -- For semantic search
-    published_at TIMESTAMP,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE tags (
-    id SERIAL PRIMARY KEY,
-    name TEXT UNIQUE NOT NULL,
-    slug TEXT UNIQUE NOT NULL
-);
-
-CREATE TABLE post_tags (
-    post_id INT REFERENCES posts(id),
-    tag_id INT REFERENCES tags(id),
-    PRIMARY KEY (post_id, tag_id)
-);
-
-CREATE TABLE comments (
-    id SERIAL PRIMARY KEY,
-    post_id INT REFERENCES posts(id),
-    author_name TEXT NOT NULL,
-    content TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX idx_posts_embedding ON posts USING hnsw(embedding);
-"#
-                    }
-                    "rag" => {
-                        r#"
--- RAG (Retrieval-Augmented Generation) Schema Template
-CREATE TABLE documents (
-    id SERIAL PRIMARY KEY,
-    source TEXT NOT NULL,
-    content TEXT NOT NULL,
-    metadata JSONB DEFAULT '{}',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE chunks (
-    id SERIAL PRIMARY KEY,
-    document_id INT REFERENCES documents(id),
-    content TEXT NOT NULL,
-    chunk_index INT NOT NULL,
-    start_offset INT,
-    end_offset INT,
-    embedding VECTOR(1536) NOT NULL,
-    metadata JSONB DEFAULT '{}'
-);
-
-CREATE TABLE conversations (
-    id SERIAL PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE messages (
-    id SERIAL PRIMARY KEY,
-    conversation_id INT REFERENCES conversations(id),
-    role TEXT NOT NULL,
-    content TEXT NOT NULL,
-    sources JSONB,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX idx_chunks_embedding ON chunks USING hnsw(embedding);
-CREATE INDEX idx_chunks_document ON chunks(document_id);
-CREATE INDEX idx_messages_conversation ON messages(conversation_id);
-"#
-                    }
-                    "agents" => {
-                        r#"
--- AI Agent Memory Schema Template
-CREATE TABLE sessions (
-    id TEXT PRIMARY KEY,
-    metadata JSONB DEFAULT '{}',
-    token_limit INT,
-    summarization TEXT DEFAULT 'rolling',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE messages (
-    id SERIAL PRIMARY KEY,
-    session_id TEXT REFERENCES sessions(id),
-    role TEXT NOT NULL,
-    content TEXT NOT NULL,
-    name TEXT,
-    function_call JSONB,
-    tool_calls JSONB,
-    embedding VECTOR(1536),
-    metadata JSONB DEFAULT '{}',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE summaries (
-    id SERIAL PRIMARY KEY,
-    session_id TEXT REFERENCES sessions(id),
-    content TEXT NOT NULL,
-    token_count INT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE tools (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    description TEXT,
-    parameters JSONB NOT NULL,
-    enabled BOOLEAN DEFAULT true
-);
-
-CREATE INDEX idx_messages_session ON messages(session_id);
-CREATE INDEX idx_messages_embedding ON messages USING hnsw(embedding);
-"#
-                    }
-                    "vector-store" => {
-                        r#"
--- Vector Store Schema Template
-CREATE TABLE vector_stores (
-    id SERIAL PRIMARY KEY,
-    name TEXT UNIQUE NOT NULL,
-    dimensions INT NOT NULL,
-    metric TEXT DEFAULT 'cosine',
-    index_type TEXT DEFAULT 'hnsw',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE vectors (
-    id TEXT PRIMARY KEY,
-    store_id INT REFERENCES vector_stores(id),
-    values VECTOR(1536) NOT NULL,
-    metadata JSONB DEFAULT '{}',
-    namespace TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE namespaces (
-    id SERIAL PRIMARY KEY,
-    store_id INT REFERENCES vector_stores(id),
-    name TEXT NOT NULL,
-    description TEXT,
-    UNIQUE(store_id, name)
-);
-
-CREATE INDEX idx_vectors_store ON vectors(store_id);
-CREATE INDEX idx_vectors_namespace ON vectors(namespace);
-CREATE INDEX idx_vectors_values ON vectors USING hnsw(values);
-"#
-                    }
-                    _ => {
-                        println!("{}", format!("Template '{}' not found.", name).yellow());
-                        println!("{}", "Use \\ai templates to list available templates.".dimmed());
-                        return Ok(MetaCommandResult::Continue);
-                    }
-                };
-
-                println!("{}", ddl.green());
-                println!();
-                println!("{}", "To apply this template:".dimmed());
-                println!("  Copy the DDL above and execute, or use:");
-                println!("  {}", format!("SELECT * FROM apply_template('{}');", name).cyan());
-                println!();
-                Ok(MetaCommandResult::Continue)
-            }
-
-            MetaCommand::AiInferSchema(format) => {
-                println!("\n{}", "Schema Inference:".bold());
-                println!("{}", "─".repeat(60));
-                println!("Format: {}", format.cyan());
-                println!();
-
-                // For REPL, we provide sample inference with placeholder data
-                // In practice, users would provide data via SQL or API
-                println!("{}", "Inferring schema from sample data...".dimmed());
-
-                // Create sample data for demonstration
-                let sample_data = vec![vec![
-                    crate::Value::String("example".to_string()),
-                    crate::Value::Int4(42),
-                    crate::Value::Boolean(true),
-                ]];
-
-                match db.batch_infer_schema(sample_data) {
-                    Ok(schema) => {
-                        println!("\n{}", "Inferred Schema:".green().bold());
-                        println!("{}", "─".repeat(50));
-                        println!("{:<20} {:<15} {}", "Column".bold(), "Type".bold(), "Nullable".bold());
-                        println!("{}", "─".repeat(50));
-                        for col in &schema.columns {
-                            println!(
-                                "{:<20} {:<15} {}",
-                                col.name.cyan(),
-                                format!("{:?}", col.data_type).yellow(),
-                                if col.nullable { "YES" } else { "NO" }
-                            );
-                        }
-                        println!();
-                        println!("{}", "To use with your data:".dimmed());
-                        println!("  1. Load data into a table");
-                        println!("  2. Use {} to optimize", "\\ai optimize <table>".cyan());
-                    }
-                    Err(e) => {
-                        println!("{}: {}", "Error".red(), e);
-                    }
-                }
-                println!();
-                Ok(MetaCommandResult::Continue)
-            }
-
-            MetaCommand::AiGenerateSchema(description) => {
-                println!("\n{}", "AI Schema Generation:".bold());
-                println!("{}", "─".repeat(60));
-                println!("Description: {}", description.cyan());
-                println!();
-
-                // Use the generate_schema API
-                match db.generate_schema(&description) {
-                    Ok(ddl) => {
-                        println!("{}", "Generated Schema:".green().bold());
-                        println!();
-                        println!("{}", ddl.green());
-                        println!();
-                        println!("{}", "To apply this schema:".dimmed());
-                        println!("  Copy the DDL above and execute it, or save to a file.");
-                    }
-                    Err(e) => {
-                        // If generation fails (e.g., no LLM configured), show templates instead
-                        println!(
-                            "{}: {}",
-                            "Note".yellow(),
-                            "Schema generation requires LLM configuration"
-                        );
-                        println!("  {}", format!("{}", e).dimmed());
-                        println!();
-                        println!("{}", "Try using a template instead:".dimmed());
-                        println!("  {} - List available templates", "\\ai templates".cyan());
-                        println!("  {} - Show template DDL", "\\ai template <name>".cyan());
-                        println!();
-
-                        // Suggest matching template based on description
-                        let desc_lower = description.to_lowercase();
-                        let suggested = if desc_lower.contains("ecommerce")
-                            || desc_lower.contains("shop")
-                            || desc_lower.contains("store")
-                        {
-                            "ecommerce"
-                        } else if desc_lower.contains("blog")
-                            || desc_lower.contains("post")
-                            || desc_lower.contains("article")
-                        {
-                            "blog"
-                        } else if desc_lower.contains("rag")
-                            || desc_lower.contains("document")
-                            || desc_lower.contains("search")
-                        {
-                            "rag"
-                        } else if desc_lower.contains("agent")
-                            || desc_lower.contains("chat")
-                            || desc_lower.contains("session")
-                        {
-                            "agents"
-                        } else if desc_lower.contains("vector") || desc_lower.contains("embedding") {
-                            "vector-store"
-                        } else if desc_lower.contains("saas")
-                            || desc_lower.contains("tenant")
-                            || desc_lower.contains("subscription")
-                        {
-                            "saas"
-                        } else {
-                            "ecommerce"
-                        };
-                        println!("{}: {}", "Suggested template".green(), suggested.cyan());
-                        println!("  {}", format!("\\ai template {}", suggested).cyan());
-                    }
-                }
-                println!();
-                Ok(MetaCommandResult::Continue)
-            }
-
-            MetaCommand::AiOptimize(table_name) => {
-                println!("\n{}: {}", "AI Optimization Analysis".bold(), table_name.cyan());
-                println!("{}", "═".repeat(60));
-
-                // Check if table exists
-                let catalog = db.storage.catalog();
-                match catalog.get_table_schema(&table_name) {
-                    Ok(schema) => {
-                        println!("\n{}", "Current Schema:".bold());
-                        println!("{}", "─".repeat(50));
-                        for col in &schema.columns {
-                            println!(
-                                "  {} {} {}",
-                                col.name.cyan(),
-                                format!("{:?}", col.data_type).yellow(),
-                                if col.primary_key { "(PK)".green() } else { "".into() }
-                            );
-                        }
-
-                        println!("\n{}", "Optimization Recommendations:".bold());
-                        println!("{}", "─".repeat(50));
-
-                        // Check for missing indexes on common patterns
-                        let mut recommendations = Vec::new();
-
-                        for col in &schema.columns {
-                            let col_lower = col.name.to_lowercase();
-
-                            // Suggest indexes for common patterns
-                            if col_lower.contains("id") && !col.primary_key {
-                                recommendations.push(format!("Consider index on '{}' (foreign key pattern)", col.name));
-                            }
-                            if col_lower.contains("email") || col_lower.contains("username") {
-                                recommendations.push(format!("Consider unique index on '{}' (lookup field)", col.name));
-                            }
-                            if col_lower.contains("created")
-                                || col_lower.contains("updated")
-                                || col_lower.contains("date")
-                            {
-                                recommendations.push(format!("Consider index on '{}' (time-based queries)", col.name));
-                            }
-                            if col_lower.contains("status")
-                                || col_lower.contains("type")
-                                || col_lower.contains("category")
-                            {
-                                recommendations.push(format!("Consider index on '{}' (filter field)", col.name));
-                            }
-                            // Vector column recommendations
-                            if format!("{:?}", col.data_type).contains("Vector") {
-                                recommendations.push(format!(
-                                    "Add HNSW index on '{}' for vector search:\n    CREATE INDEX idx_{}_vec ON {} USING hnsw({});",
-                                    col.name, col.name, table_name, col.name
-                                ));
-                            }
-                        }
-
-                        if recommendations.is_empty() {
-                            println!("  {}", "No immediate optimizations identified.".green());
-                            println!("  {}", "Table schema looks well-designed.".dimmed());
-                        } else {
-                            for (i, rec) in recommendations.iter().enumerate() {
-                                println!("  {}. {}", (i + 1).to_string().cyan(), rec);
-                            }
-                        }
-
-                        // General tips
-                        println!("\n{}", "General Tips:".bold());
-                        println!("  • Use {} to analyze query patterns", "EXPLAIN ANALYZE".cyan());
-                        println!(
-                            "  • Enable compression for large tables: {}",
-                            format!("ALTER TABLE {} SET COMPRESSION zstd;", table_name).cyan()
-                        );
-                        println!("  • Consider materialized views for complex aggregations");
-                        println!();
-                    }
-                    Err(e) => {
-                        println!("{}: Table '{}' not found", "Error".red(), table_name);
-                        println!("  {}", format!("{}", e).dimmed());
-                        println!();
-                        println!("{}", "Available tables:".dimmed());
-                        if let Ok(tables) = catalog.list_tables() {
-                            for t in tables.iter().take(10) {
-                                println!("  {}", t.cyan());
-                            }
-                        }
-                    }
-                }
-                println!();
-                Ok(MetaCommandResult::Continue)
-            }
-
+            // AI Feature commands
             MetaCommand::AiModels => {
                 println!("\n{}", "Available AI Models:".bold());
                 println!("{}", "─".repeat(60));
@@ -2923,14 +2409,26 @@ CREATE INDEX idx_vectors_values ON vectors USING hnsw(values);
                             println!();
                             println!("{}", "To configure AI models, add to config.toml:".dimmed());
                             println!("  [ai]");
-                            println!("  provider = \"openai\"");
-                            println!("  api_key = \"sk-...\"");
+                            println!("  default_chat = \"openai\"");
+                            println!("  [ai.provider.openai]");
+                            println!("  kind = \"openai-compatible\"");
+                            println!("  base_url = \"https://api.openai.com/v1\"");
+                            println!("  model = \"gpt-4o-mini\"");
+                            println!("  api_key_file = \"/etc/heliosdb/openai.key\"");
                         } else {
-                            println!("{:<30} {}", "Model".bold(), "Info".bold());
+                            println!("{:<30} {}", "Model".bold(), "Provider".bold());
                             println!("{}", "─".repeat(60));
                             for model in models {
-                                let name = model.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
-                                let provider = model.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                                let name = model
+                                    .get("id")
+                                    .or_else(|| model.get("name"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown");
+                                let provider = model
+                                    .get("owned_by")
+                                    .or_else(|| model.get("provider"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
                                 println!("{:<30} {}", name.cyan(), provider.dimmed());
                             }
                         }

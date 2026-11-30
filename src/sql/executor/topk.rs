@@ -120,24 +120,34 @@ impl TopKOperator {
             }
             // Build the sort key for this tuple
             let mut key = Vec::with_capacity(key_accessors.len());
+            let mut skip_null_knn_row = false;
             for accessor in &key_accessors {
                 match accessor {
                     SortKeyAccessor::Column(index) => {
                         key.push(tuple.get(*index).cloned().unwrap_or(Value::Null));
                     }
-                    // SURFACE evaluation errors — never sort on a swallowed one.
-                    // `Err(_) => key.push(Value::Null)` made every row's key NULL
-                    // whenever the ORDER BY expression could not be evaluated
-                    // (an unmaterialised scalar subquery, a vector literal in an
-                    // unrecognised format, a dimension mismatch, a NULL
-                    // parameter), so `ORDER BY embedding <=> … LIMIT 5` returned
-                    // the first k rows in arbitrary order with NO error — the
-                    // worst outcome for a vector store. `SortOperator` was
-                    // already fixed for exactly this class (aggregate.rs, "the
-                    // old continue-on-error produced silently mis-sorted
-                    // output"); the fix never reached the LIMIT path.
-                    SortKeyAccessor::Expr(expr) => key.push(evaluator.evaluate(expr, &tuple)?),
+                    SortKeyAccessor::Expr(expr) => {
+                        let val = evaluator.evaluate(expr, &tuple)?;
+                        if matches!(val, Value::Null)
+                            && matches!(
+                                expr,
+                                crate::sql::LogicalExpr::BinaryExpr {
+                                    op: crate::sql::BinaryOperator::VectorCosineDistance
+                                        | crate::sql::BinaryOperator::VectorL2Distance
+                                        | crate::sql::BinaryOperator::VectorInnerProduct,
+                                    ..
+                                }
+                            )
+                        {
+                            skip_null_knn_row = true;
+                            break;
+                        }
+                        key.push(val);
+                    }
                 }
+            }
+            if skip_null_knn_row {
+                continue;
             }
             let entry = HeapEntry {
                 key,

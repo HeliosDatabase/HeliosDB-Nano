@@ -152,6 +152,9 @@ pub struct Config {
     /// Interactive REPL / developer shell preferences (`[repl]`)
     #[serde(default)]
     pub repl: ReplSectionConfig,
+    /// Configured AI model providers (`[ai]`, none built in by default)
+    #[serde(default)]
+    pub ai: crate::ai::AiConfig,
 }
 
 /// `[repl]`: interactive shell defaults loaded alongside server/client config.
@@ -233,6 +236,7 @@ impl Default for Config {
             observability: ObservabilityConfig::default(),
             mcp: McpConfig::default(),
             repl: ReplSectionConfig::default(),
+            ai: crate::ai::AiConfig::default(),
         }
     }
 }
@@ -283,6 +287,7 @@ const KNOWN_SECTIONS: &[&str] = &[
     "observability",
     "mcp",
     "repl",
+    "ai",
 ];
 
 /// Keys that the configuration file accepts and that no code acts on, with
@@ -602,6 +607,7 @@ impl Config {
         self.resource_quotas.validate()?;
         self.vector.validate()?;
         self.mcp.validate()?;
+        self.ai.validate()?;
         Ok(())
     }
 }

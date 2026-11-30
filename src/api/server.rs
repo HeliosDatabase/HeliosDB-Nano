@@ -91,6 +91,7 @@ impl ApiServer {
     /// ```
     pub fn new(addr: SocketAddr, db: Arc<EmbeddedDatabase>) -> Self {
         let change_notifier = Arc::new(ChangeNotifier::new(db.clone()));
+        change_notifier.attach_to_storage();
         Self {
             addr,
             state: AppState {
@@ -111,6 +112,8 @@ impl ApiServer {
         db: Arc<EmbeddedDatabase>,
         query_registry: Arc<QueryRegistry>,
     ) -> Self {
+        let change_notifier = Arc::new(ChangeNotifier::new(db.clone()));
+        change_notifier.attach_to_storage();
         Self {
             addr,
             state: AppState {
@@ -118,7 +121,7 @@ impl ApiServer {
                 query_registry,
                 auth_bridge: None,
                 oauth_registry: None,
-                change_notifier: None,
+                change_notifier: Some(change_notifier),
             },
             auth_middleware: None,
             rate_limit_middleware: None,
@@ -182,6 +185,13 @@ impl ApiServer {
             warnings.push(format!(
                 "auth schema bootstrap failed: {e}; /auth/v1/* endpoints will return errors until this is resolved"
             ));
+        }
+        if !crate::standby_posture::in_recovery(Some(&db.storage)) && db.storage.write_gate().is_open() {
+            if let Err(e) = super::app_store::ensure_app_schema(&db) {
+                warnings.push(format!(
+                    "hdb_app schema bootstrap failed: {e}; /v1/documents and /v1/agents endpoints will return errors until this is resolved"
+                ));
+            }
         }
 
         let (registry, oauth_warnings) = OAuthRegistry::from_config(&api_config.oauth_providers);

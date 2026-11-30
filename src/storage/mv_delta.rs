@@ -474,6 +474,43 @@ impl DeltaTracker {
         Ok(())
     }
 
+    /// Stage an update delta into the caller's RocksDB `WriteBatch`.
+    pub fn stage_update(
+        &self,
+        batch: &mut rocksdb::WriteBatch,
+        table_name: &str,
+        row_id: u64,
+        old_tuple: Tuple,
+        new_tuple: Tuple,
+    ) -> Result<()> {
+        let delta_id = self.next_delta_id()?;
+        let delta = Delta::update(delta_id, table_name.to_string(), row_id, old_tuple, new_tuple);
+        let key = format!("delta:{}:{:020}", table_name, delta_id);
+        let value =
+            bincode::serialize(&delta).map_err(|e| Error::storage(format!("Failed to serialize delta: {}", e)))?;
+        let stored = super::tde::seal_row_value(self.key_manager.as_deref(), key.as_bytes(), &value)?;
+        batch.put(key.as_bytes(), stored.as_ref());
+        Ok(())
+    }
+
+    /// Stage a delete delta into the caller's RocksDB `WriteBatch`.
+    pub fn stage_delete(
+        &self,
+        batch: &mut rocksdb::WriteBatch,
+        table_name: &str,
+        row_id: u64,
+        old_tuple: Tuple,
+    ) -> Result<()> {
+        let delta_id = self.next_delta_id()?;
+        let delta = Delta::delete(delta_id, table_name.to_string(), row_id, old_tuple);
+        let key = format!("delta:{}:{:020}", table_name, delta_id);
+        let value =
+            bincode::serialize(&delta).map_err(|e| Error::storage(format!("Failed to serialize delta: {}", e)))?;
+        let stored = super::tde::seal_row_value(self.key_manager.as_deref(), key.as_bytes(), &value)?;
+        batch.put(key.as_bytes(), stored.as_ref());
+        Ok(())
+    }
+
     /// Record an insert delta
     pub fn record_insert(&self, table_name: &str, row_id: u64, tuple: Tuple) -> Result<()> {
         let delta_id = self.next_delta_id()?;
@@ -646,6 +683,84 @@ impl DeltaTracker {
     /// Get current delta ID
     pub fn current_delta_id(&self) -> u64 {
         self.gate.current_delta_id()
+    }
+
+    /// Retrieve all deltas strictly after `after_id` for `table_names`, ordered by `delta_id`
+    /// within each table, returning `(max_seen_delta_id, deltas_by_table)`.
+    pub fn get_deltas_after_id(
+        &self,
+        table_names: &[String],
+        after_id: u64,
+    ) -> Result<(u64, HashMap<String, DeltaSet>)> {
+        let mut result: HashMap<String, DeltaSet> = HashMap::new();
+        let mut max_id = after_id;
+
+        for table_name in table_names {
+            let prefix = format!("delta:{}:", table_name);
+            let prefix_bytes = prefix.as_bytes();
+            let seek_key = format!("delta:{}:{:020}", table_name, after_id.saturating_add(1));
+
+            let mut delta_set = DeltaSet::new(table_name.clone());
+            let mut read_opts = rocksdb::ReadOptions::default();
+            read_opts.set_total_order_seek(true);
+            let iter = self.db.iterator_opt(
+                rocksdb::IteratorMode::From(seek_key.as_bytes(), rocksdb::Direction::Forward),
+                read_opts,
+            );
+            for item in iter {
+                let (key, value) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+                if !key.starts_with(prefix_bytes) {
+                    break;
+                }
+                let Some(id) = delta_key_id(&key) else {
+                    continue;
+                };
+                if id <= after_id {
+                    continue;
+                }
+                max_id = max_id.max(id);
+                let stored = super::tde::open_ref(self.key_manager.as_deref(), &key, &value)?;
+                let mut delta: Delta = bincode::deserialize(&stored)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize delta: {e}")))?;
+                delta.delta_id = id;
+                delta_set.add(delta);
+            }
+
+            if !delta_set.is_empty() {
+                result.insert(table_name.clone(), delta_set);
+            }
+        }
+
+        Ok((max_id, result))
+    }
+
+    /// Count deltas strictly after `after_id` across `table_names` without deserializing payloads.
+    pub fn count_deltas_after_id(&self, table_names: &[String], after_id: u64) -> Result<u64> {
+        let mut count = 0u64;
+        for table_name in table_names {
+            let prefix = format!("delta:{}:", table_name);
+            let prefix_bytes = prefix.as_bytes();
+            let seek_key = format!("delta:{}:{:020}", table_name, after_id.saturating_add(1));
+
+            let mut read_opts = rocksdb::ReadOptions::default();
+            read_opts.set_total_order_seek(true);
+            let iter = self.db.iterator_opt(
+                rocksdb::IteratorMode::From(seek_key.as_bytes(), rocksdb::Direction::Forward),
+                read_opts,
+            );
+            for item in iter {
+                let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+                if !key.starts_with(prefix_bytes) {
+                    break;
+                }
+                if let Some(id) = delta_key_id(&key) {
+                    if id > after_id {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        Ok(count)
     }
 }
 

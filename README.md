@@ -42,9 +42,9 @@ If Nano saves you a Postgres container, a ⭐ helps others find it.
 - **Full-text search:** `tsvector` / `tsquery` / `@@` / `ts_rank_cd`, BM25-backed (see [limits](docs/compatibility/fts.md)).
 - **Branching and time travel:** git-like database branches, `AS OF TIMESTAMP` queries.
 - **Security:** AES-256-GCM encryption at rest (opt-in), SCRAM auth, TLS.
-- **Built-in BaaS layer:** Auth, REST API, Realtime.
+- **Built-in BaaS layer:** Auth (`/auth/v1`), PostgREST & SQL-backed application API (`/rest/v1`, `/v1/documents`, `/v1/agents/memory`, `/v1/chat`, `/v1/schema`), Realtime WebSockets (`/realtime/v1/websocket`).
 - **Replication:** read-only physical standbys over one replication connection, with promotion and planned switchover (see [High Availability](#high-availability) for what is and is not automatic).
-- **Opt-in at build time:** code-graph indexing, graph-RAG, MCP server (`--features code-graph,graph-rag,mcp-endpoint`). Graph traversal is a Rust/MCP API, not SQL.
+- **Opt-in at build time:** code-graph indexing, graph-RAG (`hdb_graph_neighbors`, `hdb_graph_traverse`, `hdb_graph_path`), MCP server (`--features code-graph,graph-rag,mcp-endpoint`).
 
 ## Who it's for
 
@@ -320,9 +320,9 @@ applied before top-k selection in the REST/embedded vector-store API.
 Via REST:
 
 ```bash
-curl -X POST http://localhost:8080/api/vectors/search \
+curl -X POST http://localhost:8080/v1/vectors/stores/docs/search \
     -H 'Content-Type: application/json' \
-    -d '{"collection":"docs","query":[0.15,0.25],"k":5,"metric":"cosine"}'
+    -d '{"vector":[0.15,0.25],"top_k":5}'
 ```
 
 ## Full-Text Search
@@ -741,7 +741,8 @@ reports `C.UTF-8`). See the SQL dialect notes in `docs/llms.txt`.
 - **Row-Level Security**: Per-tenant data isolation via policies
 - **EXPLAIN**: Cost-based optimizer, ANALYZE, JSON/XML/YAML output
 - **Code-graph** *(opt-in, `--features code-graph`)*: tree-sitter-backed AST index + `lsp_definition` / `lsp_references` / `lsp_call_hierarchy` / `lsp_hover` as Rust API & SQL table functions — see [code-graph overview](docs/code_graph/overview.md)
-- **Agentic SQL hooks**: `predict`, `infer`, `generate`, and preview-only self-driving optimizer plans
+- **REST `/rest/v1/rpc/<fn>`**: invokes stored functions and procedures under caller `EXECUTE` privileges (replacing the earlier 501 stub)
+- **AI & hybrid search SQL**: `embed`, `generate`, `hdb_hybrid_search`, and preview-only self-driving optimizer plans (outbound/local calls require explicit `[ai]` provider configuration)
 - **Backup/Restore**: Compressed dumps (zstd/gzip/brotli)
 - **Import/Export**: CSV, JSON, JSONL, Parquet, Arrow, SQL
 - **Audit logging**: tamper-evident trail (SHA-256 hash chain, `heliosdb-nano audit verify`; see docs/guides/audit.md)

@@ -330,20 +330,6 @@ const PROJECTIONS: &[Projection] = &[
         columns: &[],
         relation: None,
     },
-    Projection {
-        name: "hdb_vector_indexes",
-        description: "One row per vector index, with its statistics",
-        source: "pg_vector_index_stats",
-        columns: &[
-            ("index_name", Src::Col("index_name")),
-            ("vector_count", Src::Col("num_vectors")),
-            ("dimensions", Src::Col("dimensions")),
-            ("quantization", Src::Col("quantization")),
-            ("memory_bytes", Src::Col("memory_bytes")),
-            ("recall_at_10", Src::Col("recall_at_10")),
-        ],
-        relation: None,
-    },
 ];
 
 fn column(name: &str, data_type: DataType) -> Column {
@@ -557,6 +543,10 @@ const CUSTOM: &[(&str, &str)] = &[
         "Per-table row count, MVCC history byte footprint, oldest readable snapshot, and retention setting",
     ),
     (
+        "hdb_vector_indexes",
+        "One row per vector index, with its target table, state, HNSW parameters, quantization, and persistence",
+    ),
+    (
         "hdb_locks",
         "One row per held or awaited relation, row, or advisory lock",
     ),
@@ -601,6 +591,10 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
                 ("last_refreshed_at", mv("last_update")?),
                 ("pending_changes", mv("pending_changes")?),
                 ("staleness_seconds", mv("staleness_sec")?),
+                ("last_refresh_duration_ms", DataType::Int8),
+                ("next_refresh_at", DataType::Timestamp),
+                ("last_error", t.clone()),
+                ("last_refresh_mode", t.clone()),
             ]
         }
         "hdb_indexes" => vec![
@@ -740,6 +734,20 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
             ("oldest_readable_scn", DataType::Int8),
             ("history_retention_secs", DataType::Int8),
         ],
+        "hdb_vector_indexes" => vec![
+            ("table_name", t.clone()),
+            ("column_name", t.clone()),
+            ("index_name", t.clone()),
+            ("vector_count", DataType::Int8),
+            ("dimensions", DataType::Int4),
+            ("state", t.clone()),
+            ("m", DataType::Int4),
+            ("ef_construction", DataType::Int4),
+            ("ef_search", DataType::Int4),
+            ("quantization", t.clone()),
+            ("is_persistent", b),
+            ("memory_bytes", DataType::Int8),
+        ],
         "hdb_locks" => super::sessions_locks_audit::hdb_locks_columns(),
         "hdb_audit_log" => super::sessions_locks_audit::hdb_audit_log_columns(),
         "hdb_audit_verify" => super::sessions_locks_audit::hdb_audit_verify_columns(),
@@ -799,6 +807,7 @@ pub(crate) fn produce(registry: &SystemViewRegistry, name: &str, ctx: &DictConte
         "hdb_backup_progress" => Ok(backup_progress_view(ctx)),
         "hdb_backups" => backups_view(ctx),
         "hdb_table_stats" => table_stats_view(ctx),
+        "hdb_vector_indexes" => vector_indexes_view(ctx),
         "pg_stat_activity" => super::sessions_locks_audit::pg_stat_activity_rows(ctx),
         "pg_locks" => super::sessions_locks_audit::pg_locks_rows(ctx),
         "hdb_locks" => super::sessions_locks_audit::hdb_locks_rows(ctx),
@@ -884,17 +893,88 @@ fn materialized_views(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> R
     let views = Rel::read(registry, "pg_matviews", ctx)?;
     let staleness = Rel::read(registry, "pg_mv_staleness", ctx)?;
     let visibility = Visibility::of(ctx)?;
+    let storage = ctx.storage();
+    let mv_catalog = storage.mv_catalog();
+    let delta_tracker = storage.mv_delta_tracker();
     Ok(views
         .rows
         .iter()
         .filter(|row| visibility.sees_relation(&views.get(row, "schemaname"), &views.get(row, "matviewname")))
         .map(|row| {
             let name = views.get(row, "matviewname");
+            let name_str = text(&name);
             let stale = staleness
                 .rows
                 .iter()
-                .find(|s| text(&staleness.get(s, "view_name")) == text(&name));
+                .find(|s| text(&staleness.get(s, "view_name")) == name_str);
             let from = |column: &str| stale.map_or(Value::Null, |s| staleness.get(s, column));
+
+            let meta_opt = mv_catalog.get_view(&name_str).ok();
+            let last_refreshed_at = match meta_opt.as_ref().and_then(|m| m.last_refresh) {
+                Some(dt) => Value::Timestamp(dt),
+                None => Value::Null,
+            };
+            let staleness_seconds = match meta_opt.as_ref().and_then(|m| m.staleness_seconds()) {
+                Some(sec) => Value::Int8(sec),
+                None => Value::Null,
+            };
+            let pending_changes = match meta_opt.as_ref() {
+                Some(m) => {
+                    let after_id = m
+                        .metadata
+                        .get("last_delta_id")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    Value::Int8(
+                        delta_tracker
+                            .count_deltas_after_id(&m.base_tables, after_id)
+                            .unwrap_or(0) as i64,
+                    )
+                }
+                None => from("pending_changes"),
+            };
+            let duration_ms = meta_opt
+                .as_ref()
+                .and_then(|m| m.metadata.get("last_refresh_duration_ms"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .map_or(Value::Null, Value::Int8);
+            let next_refresh_at = meta_opt
+                .as_ref()
+                .and_then(|m| {
+                    if let Some(raw) = m.metadata.get("next_refresh_at") {
+                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+                            return Some(dt.with_timezone(&chrono::Utc));
+                        }
+                    }
+                    let auto = m
+                        .metadata
+                        .get("auto_refresh")
+                        .and_then(|v| v.parse::<bool>().ok())
+                        .unwrap_or(false);
+                    if auto {
+                        let interval = m
+                            .metadata
+                            .get("refresh_interval_secs")
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .unwrap_or(60)
+                            .max(1);
+                        m.last_refresh.map(|last| last + chrono::Duration::seconds(interval))
+                    } else {
+                        None
+                    }
+                })
+                .map_or(Value::Null, Value::Timestamp);
+            let last_error = meta_opt
+                .as_ref()
+                .and_then(|m| m.metadata.get("last_error"))
+                .filter(|s| !s.is_empty())
+                .map_or(Value::Null, |s| Value::String(s.clone()));
+            let last_refresh_mode = meta_opt
+                .as_ref()
+                .and_then(|m| m.metadata.get("last_refresh_mode"))
+                .filter(|s| !s.is_empty())
+                .map_or(Value::Null, |s| Value::String(s.clone()));
+
             Tuple::new(vec![
                 views.get(row, "schemaname"),
                 name,
@@ -902,9 +982,13 @@ fn materialized_views(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> R
                 views.get(row, "ispopulated"),
                 views.get(row, "definition"),
                 from("status"),
-                from("last_update"),
-                from("pending_changes"),
-                from("staleness_sec"),
+                last_refreshed_at,
+                pending_changes,
+                staleness_seconds,
+                duration_ms,
+                next_refresh_at,
+                last_error,
+                last_refresh_mode,
             ])
         })
         .collect())
@@ -1592,6 +1676,41 @@ fn table_stats_view(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
                 .oldest_version_ts
                 .map_or(Value::Null, |ts| Value::Int8(ts as i64)),
             hstats.retention_secs.map_or(Value::Null, |s| Value::Int8(s as i64)),
+        ]));
+    }
+    Ok(rows)
+}
+
+fn vector_indexes_view(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+    let storage = ctx.storage();
+    let visibility = Visibility::of(ctx)?;
+    let descriptors = storage.vector_indexes().describe_indexes();
+    let mut rows = Vec::with_capacity(descriptors.len());
+    for d in descriptors {
+        if !d.table_name.is_empty() && !visibility.sees(&d.table_name) {
+            continue;
+        }
+        rows.push(Tuple::new(vec![
+            if d.table_name.is_empty() {
+                Value::Null
+            } else {
+                Value::String(d.table_name)
+            },
+            if d.column_name.is_empty() {
+                Value::Null
+            } else {
+                Value::String(d.column_name)
+            },
+            Value::String(d.index_name),
+            d.vector_count.map_or(Value::Null, Value::Int8),
+            d.dimensions.map_or(Value::Null, Value::Int4),
+            Value::String(d.state),
+            d.m.map_or(Value::Null, Value::Int4),
+            d.ef_construction.map_or(Value::Null, Value::Int4),
+            d.ef_search.map_or(Value::Null, Value::Int4),
+            Value::String(d.quantization),
+            Value::Boolean(d.is_persistent),
+            d.memory_bytes.map_or(Value::Null, Value::Int8),
         ]));
     }
     Ok(rows)

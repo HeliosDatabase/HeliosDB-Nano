@@ -174,6 +174,9 @@ impl HelpManager {
         println!("\n{}", "Indexes:".yellow());
         Self::print_entries(Category::Schema, "Indexes");
 
+        println!("\n{}", "Data Import & Export:".yellow());
+        Self::print_entries(Category::Schema, "Data Import & Export");
+
         println!();
     }
 
@@ -195,6 +198,7 @@ impl HelpManager {
 
         println!("\n{}", "Compare and Merge:".yellow());
         Self::print_entries(Category::Branching, "Compare and Merge");
+        Self::print_entries(Category::Branching, "Branch Commands");
 
         println!("\n{}", "Merging:".yellow());
         Self::print_command(
@@ -343,24 +347,13 @@ impl HelpManager {
 
     /// Help for AI features
     fn help_ai() {
-        Self::print_category_header("AI", "AI Inference and Generation");
-
-        println!("\n{}", "Templates:".yellow());
-        Self::print_entries(Category::Ai, "Templates");
-
-        println!("\n{}", "Inference:".yellow());
-        Self::print_entries(Category::Ai, "Inference");
-
-        println!("\n{}", "Generation:".yellow());
-        Self::print_entries(Category::Ai, "Generation");
+        Self::print_category_header("AI", "AI Models, Embeddings, and Schema Comparison");
 
         println!("\n{}", "Embeddings & Models:".yellow());
         Self::print_entries(Category::Ai, "Embeddings & Models");
 
         println!("\n{}", "Chat Mode:".yellow());
         println!("  {}", "Interactive mode for multi-turn conversations".dimmed());
-
-        println!("\n{}", "Configuration:".yellow());
 
         println!();
     }
