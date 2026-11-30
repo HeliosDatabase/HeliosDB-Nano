@@ -158,6 +158,23 @@ pub static ALIASES: &[DictAlias] = &[
         columns: SQLITE_MASTER_COLUMNS,
         filter: Some("is_temporary"),
     },
+    DictAlias {
+        alias: "information_schema.processlist",
+        canonical: "hdb_sessions",
+        family: DictFamily::InformationSchema,
+        wire: AliasWire::Any,
+        columns: &[
+            ("id", "pid"),
+            ("user", "role_name"),
+            ("host", "COALESCE(client_address, 'localhost')"),
+            ("db", "database_name"),
+            ("command", "CASE WHEN state = 'active' THEN 'Query' ELSE 'Sleep' END"),
+            ("time", "0"),
+            ("state", "state"),
+            ("info", "current_statement"),
+        ],
+        filter: None,
+    },
 ];
 
 static BY_NAME: LazyLock<HashMap<&'static str, Vec<&'static DictAlias>>> = LazyLock::new(|| {

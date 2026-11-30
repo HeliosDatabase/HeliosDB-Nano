@@ -244,6 +244,7 @@ pub enum AdvisoryScope {
 #[derive(Debug, Clone, Copy)]
 struct Holder {
     owner: SessionId,
+    pid: i32,
     session_count: u64,
     xact_count: u64,
 }
@@ -252,6 +253,7 @@ impl Holder {
     fn new(owner: SessionId) -> Self {
         Self {
             owner,
+            pid: crate::session_scoped_state_tls().map_or(0, |s| s.backend_pid()),
             session_count: 0,
             xact_count: 0,
         }
@@ -276,32 +278,30 @@ pub struct AdvisoryLockInfo {
     pub key: AdvisoryKey,
     /// The session that holds it.
     pub owner: SessionId,
+    /// Backend PID of the holder (`pg_locks.pid`).
+    pub pid: i32,
     /// Session-level acquisitions outstanding (needs this many unlocks).
     pub session_count: u64,
     /// Transaction-level acquisitions outstanding (released at COMMIT/ROLLBACK).
     pub xact_count: u64,
 }
 
+/// Read-only snapshot of a backend waiting for an advisory lock (`pg_locks` / `pg_blocking_pids`).
+#[derive(Debug, Clone, Copy)]
+pub struct AdvisoryWaiterInfo {
+    pub key: AdvisoryKey,
+    pub owner: SessionId,
+    pub pid: i32,
+    pub wait_start_us: i64,
+}
+
 /// The process-global advisory-lock table.
 pub struct AdvisoryLockManager {
     locks: parking_lot::Mutex<HashMap<AdvisoryKey, Holder>>,
+    waiters: parking_lot::Mutex<Vec<AdvisoryWaiterInfo>>,
     /// Signalled every time a key becomes free, so blocking waiters re-check.
     released: parking_lot::Condvar,
-    /// Lock-free mirror of `locks.len()`.
-    ///
-    /// PERF, and the reason it exists: the release hooks sit on paths that run
-    /// for every connection teardown and every COMMIT/ROLLBACK — including on
-    /// deployments that never call an advisory function. Taking one
-    /// process-global mutex there would put every connection on the same cache
-    /// line for nothing. These two counters make "there is nothing to release"
-    /// a single load. They are only ever written while `locks` is held, so they
-    /// cannot drift, and they are `Release`/`Acquire` so a session whose
-    /// statements hop Tokio worker threads still observes its own acquisition
-    /// when its COMMIT lands on a different worker.
     entries: std::sync::atomic::AtomicUsize,
-    /// Lock-free count of entries with a TRANSACTION-scope hold. Lets
-    /// COMMIT/ROLLBACK skip the mutex entirely in the overwhelmingly common
-    /// case where no transaction-scope advisory lock exists in this process.
     xact_entries: std::sync::atomic::AtomicUsize,
 }
 
@@ -309,6 +309,7 @@ impl AdvisoryLockManager {
     fn new() -> Self {
         Self {
             locks: parking_lot::Mutex::new(HashMap::new()),
+            waiters: parking_lot::Mutex::new(Vec::new()),
             released: parking_lot::Condvar::new(),
             entries: std::sync::atomic::AtomicUsize::new(0),
             xact_entries: std::sync::atomic::AtomicUsize::new(0),
@@ -410,8 +411,15 @@ impl AdvisoryLockManager {
         max_per_session: u32,
     ) -> Result<()> {
         let deadline = timeout.map(|t| Instant::now() + t);
+        let waiter_pid = crate::session_scoped_state_tls().map_or(0, |s| s.backend_pid());
+        let wait_start_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+        let mut wait_guard: Option<crate::session::scoped::WaitEventGuard> = None;
+        let mut registered_waiter = false;
+
         let mut locks = self.locks.lock();
-        loop {
+        let outcome = loop {
             let current_owner = locks.get(&key).map(|holder| holder.owner);
             match current_owner {
                 Some(current) if current == owner => {
@@ -419,36 +427,70 @@ impl AdvisoryLockManager {
                         holder.bump(scope);
                     }
                     self.refresh_counters(&locks);
-                    return Ok(());
+                    break Ok(());
                 }
                 None => {
-                    Self::check_quota(&locks, owner, max_per_session)?;
+                    if let Err(e) = Self::check_quota(&locks, owner, max_per_session) {
+                        break Err(e);
+                    }
                     let mut holder = Holder::new(owner);
                     holder.bump(scope);
                     locks.insert(key, holder);
                     self.refresh_counters(&locks);
-                    return Ok(());
+                    break Ok(());
                 }
                 Some(_) => {}
             }
 
-            match deadline {
-                None => {
-                    self.released.wait(&mut locks);
+            if let Some(scoped) = crate::session_scoped_state_tls() {
+                if scoped.is_terminated() {
+                    let _ = crate::session_take_cancel_request();
+                    break Err(Error::query_execution(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE));
                 }
-                Some(deadline) => {
+            }
+            if crate::session_take_cancel_request() {
+                break Err(Error::query_cancelled(
+                    "canceling statement due to user request while waiting for advisory lock",
+                ));
+            }
+            if let Err(role_err) = crate::session::role_limits::check_role_statement_timeout() {
+                break Err(role_err);
+            }
+
+            if !registered_waiter {
+                registered_waiter = true;
+                wait_guard = crate::session::scoped::SessionScopedState::enter_current_wait("Lock", "advisory");
+                self.waiters.lock().push(AdvisoryWaiterInfo {
+                    key,
+                    owner,
+                    pid: waiter_pid,
+                    wait_start_us,
+                });
+            }
+
+            let tick = match deadline {
+                None => Duration::from_millis(25),
+                Some(dl) => {
                     let now = Instant::now();
-                    if now >= deadline {
-                        // PostgreSQL cancels the STATEMENT on statement_timeout
-                        // (57014); it does not report a lock-specific error.
-                        return Err(Error::query_timeout(
+                    if now >= dl {
+                        break Err(Error::query_timeout(
                             "canceling statement due to statement timeout while waiting for advisory lock",
                         ));
                     }
-                    let _ = self.released.wait_for(&mut locks, deadline - now);
+                    Duration::from_millis(25).min(dl - now)
                 }
+            };
+            let _ = self.released.wait_for(&mut locks, tick);
+        };
+        drop(locks);
+        drop(wait_guard);
+        if registered_waiter {
+            let mut waiters = self.waiters.lock();
+            if let Some(pos) = waiters.iter().position(|w| w.owner == owner && w.key == key) {
+                waiters.swap_remove(pos);
             }
         }
+        outcome
     }
 
     /// `pg_advisory_unlock(...)` — release ONE session-level acquisition.
@@ -599,12 +641,52 @@ impl AdvisoryLockManager {
             .map(|(key, holder)| AdvisoryLockInfo {
                 key: *key,
                 owner: holder.owner,
+                pid: holder.pid,
                 session_count: holder.session_count,
                 xact_count: holder.xact_count,
             })
             .collect();
         rows.sort_by(|a, b| a.key.cmp(&b.key).then(a.owner.0.cmp(&b.owner.0)));
         rows
+    }
+
+    /// Snapshot backends currently waiting on advisory locks in `database`.
+    pub fn snapshot_waiters_for_database(&self, database: u64) -> Vec<AdvisoryWaiterInfo> {
+        self.waiters
+            .lock()
+            .iter()
+            .filter(|w| w.key.database() == database)
+            .copied()
+            .collect()
+    }
+
+    /// Backend PIDs holding advisory locks that `waiter_pid` is currently waiting on.
+    pub fn blocking_pids_of(&self, database: u64, waiter_pid: i32) -> Vec<i32> {
+        if waiter_pid <= 0 {
+            return Vec::new();
+        }
+        let wanted_keys: Vec<AdvisoryKey> = self
+            .waiters
+            .lock()
+            .iter()
+            .filter(|w| w.key.database() == database && w.pid == waiter_pid)
+            .map(|w| w.key)
+            .collect();
+        if wanted_keys.is_empty() {
+            return Vec::new();
+        }
+        let locks = self.locks.lock();
+        let mut blockers = Vec::new();
+        for key in wanted_keys {
+            if let Some(holder) = locks.get(&key) {
+                if holder.pid > 0 && holder.pid != waiter_pid {
+                    blockers.push(holder.pid);
+                }
+            }
+        }
+        blockers.sort_unstable();
+        blockers.dedup();
+        blockers
     }
 }
 

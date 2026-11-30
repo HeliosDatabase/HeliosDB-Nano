@@ -817,6 +817,9 @@ impl Evaluator {
         if crate::privileges::functions::is_access_function(fun_dispatch) {
             return crate::privileges::functions::evaluate(fun_dispatch, &arg_values);
         }
+        if crate::session::functions::is_session_function(fun_dispatch) {
+            return crate::session::functions::evaluate(fun_dispatch, &arg_values);
+        }
         match fun_dispatch {
             // JSONB extraction functions
             "jsonb_extract_path" | "json_extract_path" => self.jsonb_extract_path(&arg_values),

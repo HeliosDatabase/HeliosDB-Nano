@@ -214,22 +214,11 @@ const PROJECTIONS: &[Projection] = &[
             ("current_statement", Src::Col("query")),
             ("started_at", Src::Col("backend_start")),
             ("state_changed_at", Src::Col("state_change")),
-        ],
-        relation: None,
-    },
-    Projection {
-        name: "hdb_locks",
-        description: "One row per held or awaited lock",
-        source: "pg_advisory_locks",
-        columns: &[
-            ("lock_kind", Src::Col("key_kind")),
-            ("class_id", Src::Col("classid")),
-            ("object_id", Src::Col("objid")),
-            ("sub_id", Src::Col("objsubid")),
-            ("session_id", Src::Col("session_id")),
-            ("session_locks", Src::Col("session_locks")),
-            ("transaction_locks", Src::Col("xact_locks")),
-            ("lock_mode", Src::Col("mode")),
+            ("branch_name", Src::Col("branch")),
+            ("transaction_started_at", Src::Col("xact_start")),
+            ("statement_started_at", Src::Col("query_start")),
+            ("wait_event_type", Src::Col("wait_event_type")),
+            ("wait_event", Src::Col("wait_event")),
         ],
         relation: None,
     },
@@ -551,6 +540,18 @@ const CUSTOM: &[(&str, &str)] = &[
         "hdb_schema_objects",
         "One row per user table, index, view, materialized view and trigger, with the SQL that creates it",
     ),
+    (
+        "hdb_locks",
+        "One row per held or awaited relation, row, or advisory lock",
+    ),
+    (
+        "hdb_audit_log",
+        "Tamper-evident audit log records in hash-chain sequence order (superuser only)",
+    ),
+    (
+        "hdb_audit_verify",
+        "Verification report of the tamper-evident audit hash chain (superuser only)",
+    ),
 ];
 
 fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
@@ -677,6 +678,9 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
             ("sql", t.clone()),
             ("is_temporary", b),
         ],
+        "hdb_locks" => super::sessions_locks_audit::hdb_locks_columns(),
+        "hdb_audit_log" => super::sessions_locks_audit::hdb_audit_log_columns(),
+        "hdb_audit_verify" => super::sessions_locks_audit::hdb_audit_verify_columns(),
         _ => return None,
     };
     Some(Schema {
@@ -686,6 +690,7 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
 
 /// Register every canonical view whose source is registered.
 pub(crate) fn register(registry: &mut SystemViewRegistry) {
+    super::sessions_locks_audit::register_pg_views(registry);
     let mut found = Vec::new();
     for projection in PROJECTIONS {
         if let Some(schema) = projection_schema(registry, projection) {
@@ -728,6 +733,11 @@ pub(crate) fn produce(registry: &SystemViewRegistry, name: &str, ctx: &DictConte
         "hdb_branches" => branches(registry, ctx),
         "hdb_storage_stats" => storage_stats(registry, ctx),
         "hdb_schema_objects" => schema_objects(ctx),
+        "pg_stat_activity" => super::sessions_locks_audit::pg_stat_activity_rows(ctx),
+        "pg_locks" => super::sessions_locks_audit::pg_locks_rows(ctx),
+        "hdb_locks" => super::sessions_locks_audit::hdb_locks_rows(ctx),
+        "hdb_audit_log" => super::sessions_locks_audit::hdb_audit_log_rows(ctx),
+        "hdb_audit_verify" => super::sessions_locks_audit::hdb_audit_verify_rows(ctx),
         _ => return None,
     })
 }

@@ -593,6 +593,21 @@ impl TimeoutContext {
     /// This check is optimized to only examine the clock every N rows
     /// to minimize performance overhead. Returns an error if timeout exceeded.
     pub fn check_timeout(&self) -> Result<()> {
+        const CANCEL_CHECK_INTERVAL: usize = 256;
+        let count = self.rows_since_check.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if count % CANCEL_CHECK_INTERVAL == 0 {
+            if let Some(scoped) = crate::session_scoped_state_tls() {
+                if scoped.is_terminated() {
+                    let _ = crate::session_take_cancel_request();
+                    return Err(Error::query_execution(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE));
+                }
+            }
+            if crate::session_take_cancel_request() {
+                return Err(Error::query_cancelled("canceling statement due to user request"));
+            }
+            crate::session::role_limits::check_role_statement_timeout()?;
+        }
+
         // Skip check if no timeout is set
         let timeout = match self.timeout {
             Some(t) => t,
@@ -602,8 +617,6 @@ impl TimeoutContext {
         // Only check time every 1000 rows to minimize overhead
         // This amortizes the cost of Instant::now() across many rows
         const CHECK_INTERVAL: usize = 1000;
-        let count = self.rows_since_check.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
         if count % CHECK_INTERVAL != 0 {
             return Ok(());
         }

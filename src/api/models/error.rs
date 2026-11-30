@@ -119,6 +119,22 @@ impl From<Error> for ApiError {
             // sprinter 6bc4a4040eb7 (B1): a route under `/v1/branches/:name/…`
             // naming a branch that is not active (never created, dropped,
             // merged) is a missing resource, not a failed statement.
+            Error::QueryExecution(msg)
+                if msg.contains(crate::session::role_limits::CONFIGURATION_LIMIT_EXCEEDED_MARKER) =>
+            {
+                ApiError::with_details(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "ConfigurationLimitExceeded",
+                    msg,
+                    "53400",
+                )
+            }
+            Error::QueryExecution(msg) if msg.contains("audit log is not writable") => {
+                ApiError::with_details(StatusCode::SERVICE_UNAVAILABLE, "AuditLogUnavailable", msg, "58030")
+            }
+            Error::QueryExecution(msg) if msg.contains(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE) => {
+                ApiError::with_details(StatusCode::SERVICE_UNAVAILABLE, "AdminShutdown", msg, "57P01")
+            }
             Error::QueryExecution(msg) if branch_unavailable => ApiError::not_found(msg),
             // B1 second fix pass: the branch is being dropped or merged right
             // now, or a DROP / MERGE timed out on its running statements —

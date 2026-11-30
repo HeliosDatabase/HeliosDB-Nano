@@ -7777,12 +7777,62 @@ impl<'a> Catalog<'a> {
         Ok(role)
     }
 
+    fn encode_role_with_limits(role: &RoleRecord, limits: &crate::session::RoleLimits) -> Result<Vec<u8>> {
+        if limits.is_default() {
+            Self::encode_tagged(ROLE_MAGIC, ROLE_FORMAT_VERSION, role, "role")
+        } else {
+            Self::encode_tagged(ROLE_MAGIC, 2, &(role, limits), "role")
+        }
+    }
+
+    fn decode_role_with_limits(bytes: &[u8]) -> Result<(RoleRecord, crate::session::RoleLimits)> {
+        let Some(after_magic) = bytes.strip_prefix(ROLE_MAGIC) else {
+            return Err(Error::storage(format!(
+                "role catalog record is not in a recognised format ({} bytes)",
+                bytes.len()
+            )));
+        };
+        let Some((&found, body)) = after_magic.split_first() else {
+            return Err(Error::storage(format!(
+                "role catalog record is not in a recognised format ({} bytes)",
+                bytes.len()
+            )));
+        };
+        match found {
+            ROLE_FORMAT_VERSION => {
+                let role: RoleRecord = bincode::deserialize(body)
+                    .map_err(|e| Error::storage(format!("Failed to decode role catalog record: {e}")))?;
+                Ok((role, crate::session::RoleLimits::default()))
+            }
+            2 => bincode::deserialize(body)
+                .map_err(|e| Error::storage(format!("Failed to decode role catalog record: {e}"))),
+            other => Err(Error::storage(format!(
+                "role catalog record has on-disk format version {other}, this binary supports v1..=v2"
+            ))),
+        }
+    }
+
     /// Persist a role record, overwriting any existing entry with the same
-    /// name. Existence/duplicate semantics belong to the caller (the
-    /// executor's CREATE/ALTER ROLE arms).
+    /// name while preserving any extended [`crate::session::RoleLimits`].
     pub fn save_role(&self, role: &RoleRecord) -> Result<()> {
-        let key = Self::role_key(&role.name);
-        let value = Self::encode_tagged(ROLE_MAGIC, ROLE_FORMAT_VERSION, role, "role")?;
+        let mut limits = self
+            .get_role_with_limits(&role.name)?
+            .map(|(_, lim)| lim)
+            .unwrap_or_default();
+        if limits.max_connections.is_some() {
+            limits.max_connections = (role.rolconnlimit >= 0).then_some(role.rolconnlimit);
+        }
+        self.save_role_with_limits(role, &limits)
+    }
+
+    /// Persist a role record together with its [`crate::session::RoleLimits`].
+    pub fn save_role_with_limits(&self, role: &RoleRecord, limits: &crate::session::RoleLimits) -> Result<()> {
+        let mut synced = role.clone();
+        if let Some(max_conns) = limits.max_connections {
+            synced.rolconnlimit = max_conns;
+        }
+        let key = Self::role_key(&synced.name);
+        let value = Self::encode_role_with_limits(&synced, limits)?;
         let mut ddl = super::DdlBatch::new(self.storage);
         ddl.put(key, &value)?;
         ddl.on_commit_engine(|s| s.bump_schema_generation());
@@ -7792,13 +7842,13 @@ impl<'a> Catalog<'a> {
 
     /// Look up one persisted role by name.
     pub fn get_role(&self, name: &str) -> Result<Option<RoleRecord>> {
+        Ok(self.get_role_with_limits(name)?.map(|(role, _)| role))
+    }
+
+    /// Look up one persisted role together with its [`crate::session::RoleLimits`].
+    pub fn get_role_with_limits(&self, name: &str) -> Result<Option<(RoleRecord, crate::session::RoleLimits)>> {
         match self.storage.get(&Self::role_key(name))? {
-            Some(bytes) => Ok(Some(Self::decode_tagged(
-                ROLE_MAGIC,
-                ROLE_FORMAT_VERSION,
-                &bytes,
-                "role",
-            )?)),
+            Some(bytes) => Ok(Some(Self::decode_role_with_limits(&bytes)?)),
             None => Ok(None),
         }
     }
@@ -7821,21 +7871,21 @@ impl<'a> Catalog<'a> {
     }
 
     /// Every persisted role, sorted by name.
-    ///
-    /// Reads through [`StorageEngine::meta_blobs_with_prefix`], NOT off a raw
-    /// RocksDB iterator: `save_role` writes through `StorageEngine::put`, which
-    /// ENCRYPTS when a key manager is configured, so on a TDE data dir a raw
-    /// iterator hands back ciphertext and `decode_tagged` rejects every record.
-    /// `get_role` already reads through `get`; this keeps ONE on-disk read
-    /// discipline for the `meta:role:` namespace. The `meta:role:` prefix does
-    /// not match the `meta:role_oid_next` counter (they diverge at byte 10), so
-    /// the counter is not scanned.
     pub fn list_roles(&self) -> Result<Vec<RoleRecord>> {
+        Ok(self
+            .list_roles_with_limits()?
+            .into_iter()
+            .map(|(role, _)| role)
+            .collect())
+    }
+
+    /// Every persisted role with its [`crate::session::RoleLimits`], sorted by name.
+    pub fn list_roles_with_limits(&self) -> Result<Vec<(RoleRecord, crate::session::RoleLimits)>> {
         let mut roles = Vec::new();
         for (_suffix, value) in self.storage.meta_blobs_with_prefix("meta:role:")? {
-            roles.push(Self::decode_tagged(ROLE_MAGIC, ROLE_FORMAT_VERSION, &value, "role")?);
+            roles.push(Self::decode_role_with_limits(&value)?);
         }
-        roles.sort_by(|a: &RoleRecord, b: &RoleRecord| a.name.cmp(&b.name));
+        roles.sort_by(|a, b| a.0.name.cmp(&b.0.name));
         Ok(roles)
     }
 

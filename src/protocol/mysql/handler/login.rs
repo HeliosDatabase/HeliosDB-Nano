@@ -157,6 +157,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             LoginOutcome::Accepted => return Ok(()),
         };
         info!("MySQL login refused for connection {}", self.connection_id);
+        let mut ctx = self.audit_context();
+        ctx.role = user.to_string();
+        if let Err(audit) = crate::audit::sink::record_connection(&ctx, "login failed", &message, "28000") {
+            tracing::error!("audit log: MySQL failed login not recorded: {audit}");
+        }
         self.send_error(1045, "28000", &message).await?;
         Err(MySqlError::ConnectionClosed)
     }
@@ -231,13 +236,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
         self.reset_session_state();
         self.username = Some(user);
-        self.database
-            .set_session_login_user(self.session_id, self.username.clone())?;
+        self.current_database = database;
+        self.admit_mysql_login().await?;
         let _ = self.database.set_session_origin(
             self.session_id,
             crate::admin::SessionOrigin::mysql_authenticated(auth_kind),
         );
-        self.current_database = database;
         self.bind_current_database_tenant().await?;
         self.send_ok(0, 0).await
     }

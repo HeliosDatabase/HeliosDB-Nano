@@ -197,7 +197,10 @@ impl EmbeddedDatabase {
     pub fn create_network_session(&self, user_name: &str) -> Result<crate::session::SessionId> {
         let session_id = self.create_wire_session(user_name)?;
         let session = self.session_manager.get_session(session_id)?;
-        session.read().scoped.access().mark_network();
+        let guard = session.read();
+        guard.scoped.access().mark_network();
+        guard.scoped.clear_on_terminate();
+        drop(guard);
         Ok(session_id)
     }
 

@@ -146,6 +146,18 @@ pub enum AccessStatement {
         /// Its new name.
         new_name: String,
     },
+    /// `ALTER ROLE name SET LIMITS (...)`.
+    SetRoleLimits {
+        /// Target role name.
+        name: String,
+        /// Partial resource limit updates.
+        patch: crate::session::RoleLimitsPatch,
+    },
+    /// `ALTER ROLE name RESET LIMITS`.
+    ResetRoleLimits {
+        /// Target role name.
+        name: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +220,7 @@ fn tokenize(sql: &str) -> Option<Vec<Token>> {
                 }
             }
             tokens.push(Token::Word(value));
-        } else if matches!(c, '(' | ')' | ',' | '.' | ';' | '[' | ']' | '=') {
+        } else if matches!(c, '(' | ')' | ',' | '.' | ';' | '[' | ']' | '=' | '-') {
             tokens.push(Token::Punct(c));
             chars.next();
         } else {
@@ -705,6 +717,36 @@ fn parse_alter(cursor: &mut Cursor, resolver: &dyn Resolver) -> Result<Option<Ac
             cursor.expect_end()?;
             return Ok(Some(AccessStatement::RenameRole { name, new_name }));
         }
+        if cursor.eat_kws(&["SET", "LIMITS"]) {
+            let patch = parse_role_limits_patch(cursor)?;
+            cursor.expect_end()?;
+            return Ok(Some(AccessStatement::SetRoleLimits { name, patch }));
+        }
+        if cursor.eat_kws(&["RESET", "LIMITS"]) {
+            cursor.expect_end()?;
+            return Ok(Some(AccessStatement::ResetRoleLimits { name }));
+        }
+        let saved = cursor.position;
+        let _ = cursor.eat_kw("WITH");
+        if cursor.eat_kws(&["CONNECTION", "LIMIT"]) {
+            let raw = parse_limit_raw_value(cursor)?;
+            if cursor.at_end() {
+                let n = raw
+                    .parse::<i64>()
+                    .map_err(|_| Error::query_execution(format!("invalid value for CONNECTION LIMIT: \"{raw}\"")))?;
+                if n < -1 {
+                    return Err(Error::query_execution(format!(
+                        "CONNECTION LIMIT cannot be less than -1 (got {n})"
+                    )));
+                }
+                let patch = crate::session::RoleLimitsPatch {
+                    max_connections: Some(Some(n)),
+                    ..Default::default()
+                };
+                return Ok(Some(AccessStatement::SetRoleLimits { name, patch }));
+            }
+        }
+        cursor.position = saved;
         return Ok(None);
     }
     let (kind, kind_word) = if cursor.eat_kw("TABLE") {
@@ -841,6 +883,8 @@ pub(crate) fn execute(storage: &StorageEngine, statement: &AccessStatement) -> R
             new_owner,
         } => exec_alter_owner(storage, kind, name, kind_word, new_owner),
         AccessStatement::RenameRole { name, new_name } => exec_rename_role(storage, name, new_name),
+        AccessStatement::SetRoleLimits { name, patch } => exec_set_role_limits(storage, name, patch),
+        AccessStatement::ResetRoleLimits { name } => exec_reset_role_limits(storage, name),
         AccessStatement::SetRole(_) | AccessStatement::SetSessionAuthorization(_) => Ok(()),
     })
 }
@@ -1515,7 +1559,7 @@ fn exec_rename_role(storage: &StorageEngine, name: &str, new_name: &str) -> Resu
             "role \"{new_name}\" is reserved and cannot be created"
         )));
     }
-    let Some(mut record) = catalog.get_role(name)? else {
+    let Some((mut record, limits)) = catalog.get_role_with_limits(name)? else {
         return Err(catalog::no_such_role(name));
     };
     if catalog.role_exists(new_name)? {
@@ -1540,9 +1584,227 @@ fn exec_rename_role(storage: &StorageEngine, name: &str, new_name: &str) -> Resu
         )));
     }
     record.name = new_name.to_string();
-    catalog.save_role(&record)?;
+    catalog.save_role_with_limits(&record, &limits)?;
     catalog.delete_role(name)?;
     catalog::rename_role_references(&catalog, name, new_name)
+}
+
+fn parse_limit_raw_value(cursor: &mut Cursor) -> Result<String> {
+    let mut sign = String::new();
+    if cursor.eat_punct('-') {
+        sign.push('-');
+    }
+    match cursor.peek().cloned() {
+        Some(Token::Word(w)) | Some(Token::Quoted(w)) => {
+            cursor.position += 1;
+            Ok(format!("{sign}{w}"))
+        }
+        _ => Err(syntax(format!("expected a limit value{}", cursor.found()))),
+    }
+}
+
+fn parse_duration_limit_ms(raw: &str) -> Result<Option<u64>> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed == "0"
+        || trimmed == "-1"
+    {
+        return Ok(None);
+    }
+    if let Ok(ms) = trimmed.parse::<u64>() {
+        return Ok((ms > 0).then_some(ms));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_part, factor_ms) = if let Some(n) = lower.strip_suffix("ms") {
+        (n.trim(), 1_u64)
+    } else if let Some(n) = lower.strip_suffix("min") {
+        (n.trim(), 60_000_u64)
+    } else if let Some(n) = lower.strip_suffix('s') {
+        (n.trim(), 1_000_u64)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n.trim(), 60_000_u64)
+    } else if let Some(n) = lower.strip_suffix('h') {
+        (n.trim(), 3_600_000_u64)
+    } else {
+        return Err(Error::query_execution(format!(
+            "invalid input syntax for statement_timeout: \"{raw}\""
+        )));
+    };
+    let n = num_part
+        .parse::<u64>()
+        .map_err(|_| Error::query_execution(format!("invalid input syntax for statement_timeout: \"{raw}\"")))?;
+    let ms = n
+        .checked_mul(factor_ms)
+        .ok_or_else(|| Error::query_execution(format!("statement_timeout overflow: \"{raw}\"")))?;
+    Ok((ms > 0).then_some(ms))
+}
+
+fn parse_bytes_limit(raw: &str, key_name: &str) -> Result<Option<u64>> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed == "0"
+        || trimmed == "-1"
+    {
+        return Ok(None);
+    }
+    if let Ok(b) = trimmed.parse::<u64>() {
+        return Ok((b > 0).then_some(b));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_part, factor) = if let Some(n) = lower.strip_suffix("tib").or_else(|| lower.strip_suffix("tb")) {
+        (n.trim(), 1024_u64 * 1024 * 1024 * 1024)
+    } else if let Some(n) = lower.strip_suffix("gib").or_else(|| lower.strip_suffix("gb")) {
+        (n.trim(), 1024_u64 * 1024 * 1024)
+    } else if let Some(n) = lower.strip_suffix("mib").or_else(|| lower.strip_suffix("mb")) {
+        (n.trim(), 1024_u64 * 1024)
+    } else if let Some(n) = lower.strip_suffix("kib").or_else(|| lower.strip_suffix("kb")) {
+        (n.trim(), 1024_u64)
+    } else if let Some(n) = lower.strip_suffix('b') {
+        (n.trim(), 1_u64)
+    } else {
+        return Err(Error::query_execution(format!(
+            "invalid input syntax for {key_name}: \"{raw}\""
+        )));
+    };
+    let n = num_part
+        .parse::<u64>()
+        .map_err(|_| Error::query_execution(format!("invalid input syntax for {key_name}: \"{raw}\"")))?;
+    let bytes = n
+        .checked_mul(factor)
+        .ok_or_else(|| Error::query_execution(format!("{key_name} overflow: \"{raw}\"")))?;
+    Ok((bytes > 0).then_some(bytes))
+}
+
+fn parse_role_limits_patch(cursor: &mut Cursor) -> Result<crate::session::RoleLimitsPatch> {
+    if !cursor.eat_punct('(') {
+        return Err(syntax(format!("expected '(' after SET LIMITS{}", cursor.found())));
+    }
+    let mut patch = crate::session::RoleLimitsPatch::default();
+    let mut count = 0_usize;
+    loop {
+        if cursor.eat_punct(')') {
+            if count == 0 {
+                return Err(syntax("SET LIMITS requires at least one limit setting"));
+            }
+            return Ok(patch);
+        }
+        let key = cursor.ident()?;
+        if !cursor.eat_punct('=') {
+            return Err(syntax(format!("expected '=' after {key}{}", cursor.found())));
+        }
+        let raw = parse_limit_raw_value(cursor)?;
+        match key.as_str() {
+            "max_connections" | "connection_limit" => {
+                if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("none") {
+                    patch.max_connections = Some(Some(-1));
+                } else {
+                    let n = raw
+                        .parse::<i64>()
+                        .map_err(|_| Error::query_execution(format!("invalid value for max_connections: \"{raw}\"")))?;
+                    if n < -1 {
+                        return Err(Error::query_execution(format!(
+                            "max_connections cannot be less than -1 (got {n})"
+                        )));
+                    }
+                    patch.max_connections = Some(Some(n));
+                }
+            }
+            "max_concurrent_queries" | "concurrent_statements" => {
+                if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("none") || raw == "0" || raw == "-1"
+                {
+                    patch.max_concurrent_queries = Some(None);
+                } else {
+                    let n = raw
+                        .parse::<u32>()
+                        .map_err(|_| Error::query_execution(format!("invalid value for {key}: \"{raw}\"")))?;
+                    patch.max_concurrent_queries = Some((n > 0).then_some(n));
+                }
+            }
+            "statement_timeout" | "statement_timeout_ms" => {
+                patch.statement_timeout_ms = Some(parse_duration_limit_ms(&raw)?);
+            }
+            "max_result_rows" => {
+                if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("none") || raw == "0" || raw == "-1"
+                {
+                    patch.max_result_rows = Some(None);
+                } else {
+                    let n = raw
+                        .parse::<u64>()
+                        .map_err(|_| Error::query_execution(format!("invalid value for max_result_rows: \"{raw}\"")))?;
+                    patch.max_result_rows = Some((n > 0).then_some(n));
+                }
+            }
+            "max_memory_bytes" => {
+                patch.max_memory_bytes = Some(parse_bytes_limit(&raw, &key)?);
+            }
+            "statements_per_minute" => {
+                if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("none") || raw == "0" || raw == "-1"
+                {
+                    patch.statements_per_minute = Some(None);
+                } else {
+                    let n = raw.parse::<u32>().map_err(|_| {
+                        Error::query_execution(format!("invalid value for statements_per_minute: \"{raw}\""))
+                    })?;
+                    patch.statements_per_minute = Some((n > 0).then_some(n));
+                }
+            }
+            other => {
+                return Err(Error::query_execution(format!("unrecognized role limit \"{other}\"")));
+            }
+        }
+        count += 1;
+        if cursor.eat_punct(',') {
+            continue;
+        }
+        if cursor.eat_punct(')') {
+            return Ok(patch);
+        }
+        return Err(syntax(format!("expected ',' or ')'{}", cursor.found())));
+    }
+}
+
+fn check_may_alter_role_limits(storage: &StorageEngine, target: &crate::storage::RoleRecord) -> Result<()> {
+    if let Some(gate) = Gate::current(storage)? {
+        if !gate.is_superuser() {
+            let own = gate.principal().name().unwrap_or("");
+            let createrole = gate.snapshot().role(own).is_some_and(|role| role.rolcreaterole);
+            if !createrole || target.rolsuper {
+                return Err(denied_to("alter role limits"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn exec_set_role_limits(storage: &StorageEngine, name: &str, patch: &crate::session::RoleLimitsPatch) -> Result<()> {
+    let catalog = storage.catalog();
+    if crate::storage::is_reserved_role_name(name) {
+        return Err(Error::query_execution(format!("cannot alter built-in role \"{name}\"")));
+    }
+    let Some((mut record, mut limits)) = catalog.get_role_with_limits(name)? else {
+        return Err(catalog::no_such_role(name));
+    };
+    check_may_alter_role_limits(storage, &record)?;
+    limits.apply_patch(patch);
+    if let Some(Some(conn_limit)) = patch.max_connections {
+        record.rolconnlimit = conn_limit;
+    }
+    catalog.save_role_with_limits(&record, &limits)
+}
+
+fn exec_reset_role_limits(storage: &StorageEngine, name: &str) -> Result<()> {
+    let catalog = storage.catalog();
+    if crate::storage::is_reserved_role_name(name) {
+        return Err(Error::query_execution(format!("cannot alter built-in role \"{name}\"")));
+    }
+    let Some((mut record, _)) = catalog.get_role_with_limits(name)? else {
+        return Err(catalog::no_such_role(name));
+    };
+    check_may_alter_role_limits(storage, &record)?;
+    record.rolconnlimit = -1;
+    catalog.save_role_with_limits(&record, &crate::session::RoleLimits::default())
 }
 
 /// Refuse `SECURITY DEFINER` on a routine definition. A routine runs with the

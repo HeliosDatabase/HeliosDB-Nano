@@ -492,6 +492,10 @@ enum StartupError {
     /// The authenticated role does not hold `CONNECT` on the database it asked
     /// for (42501). Raised after authentication, like the two above.
     InsufficientPrivilege(String),
+    /// Per-role connection limit exceeded (`SQLSTATE 53400`).
+    ConfigurationLimitExceeded(String),
+    /// Audit log write refusal (`SQLSTATE 58030`).
+    AuditRefused(String),
 }
 
 impl StartupError {
@@ -537,12 +541,32 @@ impl StartupError {
                 crate::network::protocol::sqlstate::INSUFFICIENT_PRIVILEGE,
                 wire_message,
             ),
+            Self::ConfigurationLimitExceeded(wire_message) => (
+                Error::query_execution(wire_message.clone()),
+                crate::network::protocol::sqlstate::CONFIGURATION_LIMIT_EXCEEDED,
+                wire_message,
+            ),
+            Self::AuditRefused(wire_message) => (
+                Error::query_execution(wire_message.clone()),
+                crate::network::protocol::sqlstate::IO_ERROR,
+                wire_message,
+            ),
         }
     }
 }
 
 impl From<Error> for StartupError {
     fn from(error: Error) -> Self {
+        let text = error.to_string();
+        if text.contains(crate::session::role_limits::CONFIGURATION_LIMIT_EXCEEDED_MARKER) {
+            let clean = text
+                .strip_prefix("Query execution error: ")
+                .unwrap_or(&text)
+                .strip_prefix("configuration_limit_exceeded: ")
+                .unwrap_or(&text)
+                .to_string();
+            return Self::ConfigurationLimitExceeded(clean);
+        }
         Self::Protocol(error)
     }
 }
@@ -646,6 +670,10 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     /// The listener this connection arrived on and how it logged in
     /// (`crate::admin`): what decides whether it may administer the server.
     admin: crate::admin::SessionOrigin,
+    /// Client socket address captured at accept time (`None` on Unix/embedded streams).
+    peer_addr: Option<std::net::SocketAddr>,
+    /// Resolved database name for this connection (`pg_stat_activity.datname` / audit log).
+    database_name: String,
 }
 
 /// Spec P5.2 §1: a termination this session sends once its message cycle is
@@ -723,6 +751,26 @@ async fn wait_for_notification(mailbox: Option<&crate::notify::Mailbox>) {
     }
 }
 
+/// Resolves when `pg_terminate_backend` or `KILL CONNECTION` signals this session's
+/// `SessionScopedState::subscribe_terminate()` watch channel.
+async fn next_backend_terminate(watch: &mut Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    match watch {
+        Some(rx) => {
+            if *rx.borrow_and_update() {
+                return true;
+            }
+            match rx.changed().await {
+                Ok(()) => *rx.borrow_and_update(),
+                Err(_) => {
+                    *watch = None;
+                    std::future::pending().await
+                }
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn sleep_until_owed(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -768,12 +816,19 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
             buffer.extend_from_slice(data);
         }
 
+        let peer_addr = stream.peer_addr().ok();
         let session_id = database
             .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
+        if let Some(addr) = peer_addr {
+            let ip = addr.ip().to_string();
+            let _ = database.set_session_client_address(session_id, Some(&ip), i32::from(addr.port()));
+        }
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
             admin: crate::admin::SessionOrigin::tcp(false),
+            peer_addr,
+            database_name: "heliosdb".to_string(),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -810,9 +865,12 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
         let session_id = database
             .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
+        let _ = database.set_session_client_address(session_id, None, -1);
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
             admin: crate::admin::SessionOrigin::new(crate::admin::Listener::Unix),
+            peer_addr: None,
+            database_name: "heliosdb".to_string(),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -916,6 +974,8 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
             admin: crate::admin::SessionOrigin::tcp(matches!(stream, SecureConnection::Tls(_))),
+            peer_addr: None,
+            database_name: "heliosdb".to_string(),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -956,6 +1016,8 @@ where
     pub(super) fn new_for_tests(database: Arc<EmbeddedDatabase>, stream: S) -> Self {
         let mut handler = Self {
             admin: crate::admin::SessionOrigin::tcp(false),
+            peer_addr: None,
+            database_name: "heliosdb".to_string(),
             stream,
             policy: ConnectionPolicy::embedded_default(&database),
             idle_guc_overridden: false,
@@ -1037,6 +1099,19 @@ where
     /// connection). Queryable via `SHOW ssl_key_exchange`.
     pub(super) fn with_tls_kx_group(mut self, group: Option<String>) -> Self {
         self.tls_kx_group = group;
+        self
+    }
+
+    /// Record the peer socket address captured at `accept` time and publish it
+    /// to `pg_stat_activity` / `hdb_sessions` and the audit log.
+    pub(super) fn with_peer_address(mut self, addr: Option<std::net::SocketAddr>) -> Self {
+        self.peer_addr = addr;
+        if let Some(a) = addr {
+            let ip = a.ip().to_string();
+            let _ = self
+                .database
+                .set_session_client_address(self.session_id, Some(&ip), i32::from(a.port()));
+        }
         self
     }
 
@@ -1146,10 +1221,21 @@ where
             .ok()
             .and_then(|pid| u64::try_from(pid).ok())
             .unwrap_or(self.session_id.0);
+        let branch = self
+            .database
+            .session_manager
+            .get_session(self.session_id)
+            .ok()
+            .map_or_else(|| "main".to_string(), |s| s.read().scoped.branch_name());
+        let client = self
+            .peer_addr
+            .map_or_else(|| self.admin.listener.as_str().to_string(), |a| a.to_string());
         crate::audit::sink::Context {
             session,
             role: self.username.clone().unwrap_or_default(),
-            ..Default::default()
+            client,
+            database: self.database_name.clone(),
+            branch,
         }
     }
 
@@ -1225,6 +1311,12 @@ where
         // it was authenticating shows as changed at once). A session that is
         // part-way through a message cycle finishes it first.
         let mut terminations = self.session_ticket.as_ref().map(super::sessions::SessionTicket::watch);
+        let mut backend_terminated = self
+            .database
+            .session_manager
+            .get_session(self.session_id)
+            .ok()
+            .map(|s| s.read().scoped.subscribe_terminate());
         if let Some(ticket) = &self.session_ticket {
             ticket.established(self.database.session_backend_pid(self.session_id).ok());
         }
@@ -1237,6 +1329,10 @@ where
                     let terminate = watch.borrow_and_update().clone();
                     self.note_termination(&terminate);
                 }
+            }
+            if backend_terminated.as_mut().is_some_and(|rx| *rx.borrow_and_update()) {
+                backend_terminated = None;
+                self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
             }
             if let Some(pending) = &self.terminating {
                 if at_ready_for_query || tokio::time::Instant::now() >= pending.deadline {
@@ -1267,6 +1363,13 @@ where
             // of that function): a dropped read consumed nothing.
             let outcome = tokio::select! {
                 biased;
+                terminated = next_backend_terminate(&mut backend_terminated) => {
+                    if terminated {
+                        backend_terminated = None;
+                        self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+                    }
+                    continue;
+                }
                 terminate = next_termination(&mut terminations) => {
                     match terminate {
                         Some(terminate) => self.note_termination(&terminate),
@@ -1309,6 +1412,13 @@ where
                     }
 
                     self.dispatch_message(msg).await?;
+                    if backend_terminated.as_mut().is_some_and(|rx| *rx.borrow_and_update()) {
+                        self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+                    }
+                    if self.terminating.is_some() && at_ready_for_query {
+                        self.send_owed_termination().await;
+                        break;
+                    }
                 }
                 Ok(ReadOutcome::Eof) => {
                     // Connection closed gracefully
@@ -1845,7 +1955,14 @@ where
                 if let Err(refusal) = self.database.check_connect_privilege(&login, &requested) {
                     return Err(StartupError::InsufficientPrivilege(refusal));
                 }
+                self.database_name = requested;
             }
+            if let Err(e) = crate::audit::sink::preflight(Some(crate::audit::chain::EventClass::Connection)) {
+                return Err(StartupError::AuditRefused(e.to_string()));
+            }
+            let _ = self
+                .database
+                .set_session_database_name(self.session_id, &self.database_name);
 
             // sprinter 6bc4a4040eb7 (B1): bind the startup branch, if any, on
             // THIS session. The `database` form was resolved ACTIVE above; the
@@ -5129,9 +5246,13 @@ where
     }
 
     async fn send_error_for_query(&mut self, error: &Error, wait_for_sync: bool) -> Result<()> {
+        let code = sqlstate_for_error(error);
+        if code == crate::network::protocol::sqlstate::ADMIN_SHUTDOWN {
+            self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+            return Ok(());
+        }
         self.mark_transaction_failed_after_error();
         self.suppress_ready_for_query = false;
-        let code = sqlstate_for_error(error);
         let (detail, hint) = detail_hint_for_error(code, error);
         let (schema_name, table_name) = match error.serialization_table() {
             Some(qualified) => match qualified.split_once('.') {
@@ -7694,6 +7815,15 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     //
     // Checked BEFORE the wording arms below: the limiter's message names the
     // tenant, and a tenant id is free text.
+    if message.contains(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE) {
+        return sqlstate::ADMIN_SHUTDOWN; // 57P01
+    }
+    if message.contains(crate::session::role_limits::CONFIGURATION_LIMIT_EXCEEDED_MARKER) {
+        return sqlstate::CONFIGURATION_LIMIT_EXCEEDED; // 53400
+    }
+    if message.contains("audit log is not writable") {
+        return sqlstate::IO_ERROR; // 58030
+    }
     if lower.contains(crate::TENANT_QUOTA_EXCEEDED_MARKER) {
         return sqlstate::CONFIGURATION_LIMIT_EXCEEDED; // 53400
     }
@@ -8278,6 +8408,8 @@ mod failed_transaction_state_tests {
         (
             PgConnectionHandler {
                 admin: crate::admin::SessionOrigin::tcp(false),
+                peer_addr: None,
+                database_name: "heliosdb".to_string(),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,
@@ -8428,6 +8560,8 @@ mod show_branches_wire_tests {
         (
             PgConnectionHandler {
                 admin: crate::admin::SessionOrigin::tcp(false),
+                peer_addr: None,
+                database_name: "heliosdb".to_string(),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,
@@ -9091,6 +9225,8 @@ mod md5_auth_wire_tests {
         (
             PgConnectionHandler {
                 admin: crate::admin::SessionOrigin::tcp(false),
+                peer_addr: None,
+                database_name: "heliosdb".to_string(),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,

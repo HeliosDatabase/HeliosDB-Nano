@@ -61,6 +61,10 @@ pub fn install(cfg: &AuditConfig, data_dir: Option<&Path>, node: &str) -> io::Re
             "[audit] enabled = true needs [audit] log_path when the server has no data directory",
         ));
     };
+    let mut slot = SINK.write().map_err(|_| io::Error::other("audit sink lock poisoned"))?;
+    if let Some(old) = slot.as_ref() {
+        let _ = old.writer.flush();
+    }
     let dir = chain.dir.clone();
     let on_error = chain.on_error;
     let writer = ChainWriter::open(chain)?;
@@ -72,13 +76,8 @@ pub fn install(cfg: &AuditConfig, data_dir: Option<&Path>, node: &str) -> io::Re
         tables: cfg.tables.iter().map(|t| t.to_ascii_lowercase()).collect(),
         on_error,
     });
-    if let Ok(mut slot) = SINK.write() {
-        if let Some(old) = slot.as_ref() {
-            let _ = old.writer.flush();
-        }
-        *slot = Some(sink);
-        INSTALLED.store(true, Ordering::Release);
-    }
+    *slot = Some(sink);
+    INSTALLED.store(true, Ordering::Release);
     Ok(true)
 }
 
@@ -223,22 +222,37 @@ pub fn classify(sql: &str) -> Option<EventClass> {
             match object.as_str() {
                 // `ALTER DEFAULT PRIVILEGES`, `DROP OWNED BY`.
                 "ROLE" | "USER" | "GROUP" | "POLICY" | "DEFAULT" | "OWNED" => Some(EventClass::Role),
+                "SYSTEM" => Some(EventClass::Admin),
                 _ => Some(EventClass::Ddl),
             }
         }
         "TRUNCATE" | "COMMENT" | "RENAME" | "REINDEX" => Some(EventClass::Ddl),
+        "BACKUP" | "RESTORE" | "SWITCHOVER" | "KILL" | "VACUUM" | "CHECKPOINT" => Some(EventClass::Admin),
         "SET" | "RESET" => {
             let second = words.next().unwrap_or_default();
             let third = words.next().unwrap_or_default();
             match second.as_str() {
                 "ROLE" => Some(EventClass::Connection),
+                "PASSWORD" => Some(EventClass::Role),
                 "SESSION" if third == "AUTHORIZATION" => Some(EventClass::Connection),
                 _ => None,
             }
         }
+        "USE" => {
+            let second = words.next().unwrap_or_default();
+            (second == "BRANCH").then_some(EventClass::Connection)
+        }
+        "MERGE" => {
+            let second = words.next().unwrap_or_default();
+            if matches!(second.as_str(), "BRANCH" | "DATABASE") {
+                Some(EventClass::Ddl)
+            } else {
+                Some(EventClass::Write)
+            }
+        }
         // `CALL`, `DO` and a SQL-level `EXECUTE` run statements this function
         // does not see: they are recorded as writes, never passed over.
-        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "UPSERT" | "REPLACE" | "CALL" | "DO" | "EXECUTE" => {
+        "INSERT" | "UPDATE" | "DELETE" | "COPY" | "UPSERT" | "REPLACE" | "CALL" | "DO" | "EXECUTE" => {
             Some(EventClass::Write)
         }
         "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "EXPLAIN" => Some(EventClass::Read),

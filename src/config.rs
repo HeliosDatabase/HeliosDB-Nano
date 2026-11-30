@@ -610,6 +610,7 @@ impl Config {
         self.dump.validate()?;
         self.resource_quotas.validate()?;
         self.vector.validate()?;
+        self.mcp.validate()?;
         Ok(())
     }
 }
@@ -5091,12 +5092,32 @@ mod byte_size_tests {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct McpConfig {
+    /// Whether the HTTP MCP mount is enabled (`None` or `Some(true)` = enabled).
+    pub enabled: Option<bool>,
+    /// Optional dedicated TCP bind address for MCP (`host:port`).
+    pub bind: Option<String>,
+    /// Optional HTTP mount path (default `"/mcp"`).
+    pub mount_path: Option<String>,
     /// Allow a superuser role to serve MCP.
     pub allow_superuser: bool,
     /// Allow several statements in one `query` call.
     pub allow_batches: bool,
-    /// Bearer tokens of the HTTP mount, each mapped to exactly one role.
+    /// Automatically open an isolated session branch for mutating sessions.
+    pub auto_session_branch: bool,
+    /// Bearer tokens of the HTTP mount, each mapped to exactly one role via file.
     pub tokens: Vec<McpTokenConfig>,
+    /// Inline role-to-token map (`[mcp.role_tokens] role = "token"`).
+    pub role_tokens: std::collections::BTreeMap<String, String>,
+    /// Default per-statement timeout in milliseconds for MCP calls.
+    pub statement_timeout_ms: Option<u64>,
+    /// Sliding-window tool call rate limit per minute per session.
+    pub rate_limit_per_minute: Option<u32>,
+    /// Maximum live `_mcp_*` session branches per role.
+    pub max_branches_per_role: Option<usize>,
+    /// Maximum storage bytes allowed in a session branch before merge.
+    pub max_branch_bytes: Option<u64>,
+    /// Default TTL in milliseconds for newly opened session branches.
+    pub session_branch_ttl_ms: Option<u64>,
     /// Maximum rows one tool call returns (the rest is cut, `truncated: true`).
     pub max_rows: Option<usize>,
     /// Maximum bytes of rows one tool call returns.
@@ -5108,6 +5129,82 @@ pub struct McpConfig {
     /// Per-role statement-class policy: `[mcp.role.<name>] allow = [...]`.
     #[serde(rename = "role")]
     pub roles: std::collections::BTreeMap<String, McpRoleConfig>,
+}
+
+impl McpConfig {
+    /// Validate `[mcp]` configuration values.
+    pub fn validate(&self) -> crate::Result<()> {
+        const KNOWN_CLASSES: &[&str] = &["select", "insert", "update", "delete", "ddl", "branch"];
+        if let Some(ref bind) = self.bind {
+            if bind.parse::<std::net::SocketAddr>().is_err() {
+                return Err(crate::Error::config(format!(
+                    "[mcp] bind \"{bind}\" is not a valid socket address (expected host:port)"
+                )));
+            }
+        }
+        if let Some(ref mount) = self.mount_path {
+            if mount.is_empty() || !mount.starts_with('/') {
+                return Err(crate::Error::config(format!(
+                    "[mcp] mount_path \"{mount}\" must start with '/'"
+                )));
+            }
+        }
+        if self.max_rows == Some(0) {
+            return Err(crate::Error::config("[mcp] max_rows must be greater than 0"));
+        }
+        if self.max_bytes == Some(0) {
+            return Err(crate::Error::config("[mcp] max_bytes must be greater than 0"));
+        }
+        if self.max_calls == Some(0) {
+            return Err(crate::Error::config("[mcp] max_calls must be greater than 0"));
+        }
+        if self.max_concurrent == Some(0) {
+            return Err(crate::Error::config("[mcp] max_concurrent must be greater than 0"));
+        }
+        if self.rate_limit_per_minute == Some(0) {
+            return Err(crate::Error::config(
+                "[mcp] rate_limit_per_minute must be greater than 0",
+            ));
+        }
+        for entry in &self.tokens {
+            if entry.role.trim().is_empty() {
+                return Err(crate::Error::config("[[mcp.tokens]] role must not be empty"));
+            }
+            if entry.token_file.as_os_str().is_empty() {
+                return Err(crate::Error::config("[[mcp.tokens]] token_file must not be empty"));
+            }
+        }
+        let mut seen_inline = std::collections::BTreeSet::new();
+        for (role, tok) in &self.role_tokens {
+            if role.trim().is_empty() {
+                return Err(crate::Error::config("[mcp.role_tokens] role name must not be empty"));
+            }
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                return Err(crate::Error::config(format!(
+                    "[mcp.role_tokens] token for role \"{role}\" must not be empty"
+                )));
+            }
+            if !seen_inline.insert(trimmed.to_string()) {
+                return Err(crate::Error::config(
+                    "[mcp.role_tokens] duplicate token: each token maps to one role",
+                ));
+            }
+        }
+        for (role, cfg) in &self.roles {
+            if let Some(ref classes) = cfg.allow {
+                for class in classes {
+                    let norm = class.trim().to_ascii_lowercase();
+                    if !KNOWN_CLASSES.contains(&norm.as_str()) {
+                        return Err(crate::Error::config(format!(
+                            "[mcp.role.{role}] unknown statement class \"{class}\""
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One `[[mcp.tokens]]` entry: a file holding the bearer token, and its role.

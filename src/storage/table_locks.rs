@@ -81,9 +81,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::panic::Location;
-use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -170,6 +170,24 @@ impl TableKey {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         Self { level, table: hash }
+    }
+
+    /// Public constructor for read-only catalog lock introspection (`pg_locks` / `hdb_locks`).
+    #[inline]
+    pub fn key_for(level: u64, table: &str) -> Self {
+        Self::new(level, table.as_bytes())
+    }
+
+    /// Branch level (`MAIN_LEVEL` for main).
+    #[inline]
+    pub fn level(self) -> u64 {
+        self.level
+    }
+
+    /// FNV-1a hash of the table name.
+    #[inline]
+    pub fn table_hash(self) -> u64 {
+        self.table
     }
 
     #[inline]
@@ -337,12 +355,37 @@ pub enum OwnerKind {
     Transaction,
 }
 
+fn current_backend_pid() -> i32 {
+    crate::session_scoped_state_tls().map_or(0, |s| s.backend_pid())
+}
+
+fn now_unix_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
+/// Read-only snapshot of one held or awaited table lock for `pg_locks` / `hdb_locks`.
+#[derive(Debug, Clone)]
+pub struct TableLockSnapshot {
+    pub level: u64,
+    pub table_hash: u64,
+    pub table_name: Option<String>,
+    pub owner_id: u64,
+    pub pid: i32,
+    pub is_transaction: bool,
+    pub mode: &'static str,
+    pub granted: bool,
+    pub wait_start_us: Option<i64>,
+}
+
 /// One owner of locks.
 #[derive(Debug)]
 pub struct LockOwner {
     id: u64,
     engine: u64,
     kind: OwnerKind,
+    backend_pid: AtomicI32,
     held: Mutex<HeldSet>,
 }
 
@@ -351,12 +394,22 @@ impl LockOwner {
     fn holds(&self, key: TableKey) -> bool {
         self.held.lock().find(key).is_some()
     }
+
+    #[inline]
+    fn refresh_pid(&self) {
+        let pid = current_backend_pid();
+        if pid > 0 {
+            self.backend_pid.store(pid, Ordering::Relaxed);
+        }
+    }
 }
 
 /// An exclusive holder of a table.
 #[derive(Debug)]
 struct ExclusiveHolder {
     owner: u64,
+    pid: i32,
+    wait_start_us: i64,
     what: String,
 }
 
@@ -364,12 +417,24 @@ struct ExclusiveHolder {
 #[derive(Debug)]
 struct ExclusiveWaiter {
     ticket: u64,
+    owner: u64,
+    pid: i32,
+    wait_start_us: i64,
     what: String,
+}
+
+/// A shared request waiting behind an exclusive holder or request.
+#[derive(Debug, Clone)]
+struct SharedWaiter {
+    owner: u64,
+    pid: i32,
+    wait_start_us: i64,
 }
 
 /// A table with an exclusive holder or request. Nothing else has an entry.
 #[derive(Debug)]
 struct TableEntry {
+    table_name: Option<String>,
     holder: Option<ExclusiveHolder>,
     /// An owner holding the table shared that waits for everybody else to go. It goes
     /// ahead of `waiters`, which are waiting for its hold.
@@ -377,6 +442,7 @@ struct TableEntry {
     waiters: VecDeque<ExclusiveWaiter>,
     /// Shared requests waiting behind them (a test's handshake).
     shared_waiting: usize,
+    shared_waiters: Vec<SharedWaiter>,
     /// Whoever waits for this table sleeps here, with [`TableLocks::state`]: nothing
     /// that happens to another table wakes it. An `Arc` because a waiter can still be
     /// on it when the entry goes.
@@ -386,10 +452,12 @@ struct TableEntry {
 impl TableEntry {
     fn new() -> Self {
         Self {
+            table_name: None,
             holder: None,
             upgrader: None,
             waiters: VecDeque::new(),
             shared_waiting: 0,
+            shared_waiters: Vec::new(),
             released: Arc::new(Condvar::new()),
         }
     }
@@ -475,11 +543,18 @@ impl WaitBudget {
     /// start where an entry point recorded it ([`TableLocks::statement_deadline`]).
     /// Nothing it would change has been touched, so these are the normal 57014s.
     fn check_statement(&self, table: &str) -> Result<()> {
+        if let Some(scoped) = crate::session_scoped_state_tls() {
+            if scoped.is_terminated() {
+                let _ = crate::session_take_cancel_request();
+                return Err(Error::query_execution(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE));
+            }
+        }
         if crate::session_take_cancel_request() {
             return Err(Error::query_cancelled(format!(
                 "canceling statement due to user request while waiting for a lock on table {table}"
             )));
         }
+        crate::session::role_limits::check_role_statement_timeout()?;
         if self
             .statement_deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -778,6 +853,7 @@ impl TableLocks {
             id: NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed),
             engine: self.engine,
             kind,
+            backend_pid: AtomicI32::new(current_backend_pid()),
             held: Mutex::new(HeldSet::new()),
         });
         let mut registry = self.registry.lock();
@@ -809,7 +885,10 @@ impl TableLocks {
         }
         let cached = THREAD_OWNER.with(|cached| cached.borrow_mut().take());
         let owner = match cached {
-            Some(owner) if owner.engine == self.engine => owner,
+            Some(owner) if owner.engine == self.engine => {
+                owner.refresh_pid();
+                owner
+            }
             _ => self.new_owner(OwnerKind::Statement),
         };
         let previous = CURRENT.with(|current| current.replace(Some(owner)));
@@ -841,6 +920,8 @@ impl TableLocks {
     /// An exclusive request exists on this table, or on one sharing its bucket.
     #[cold]
     fn lock_shared_contended(&self, owner: &LockOwner, key: TableKey, table: &str) -> Result<()> {
+        let waiter_pid = owner.backend_pid.load(Ordering::Relaxed);
+        let wait_started = now_unix_micros();
         let slot = {
             let mut state = self.state.lock();
             if !state.blocks_shared(key) {
@@ -851,11 +932,20 @@ impl TableLocks {
             state.wake(key);
             let slot = self.begin_wait(table)?;
             if let Some(entry) = state.tables.get_mut(&key) {
+                if entry.table_name.is_none() {
+                    entry.table_name = Some(table.to_string());
+                }
                 entry.shared_waiting += 1;
+                entry.shared_waiters.push(SharedWaiter {
+                    owner: owner.id,
+                    pid: waiter_pid,
+                    wait_start_us: wait_started,
+                });
             }
             slot
         };
         let budget = WaitBudget::new(self, self.timeout());
+        let _wait_event = crate::session::scoped::SessionScopedState::enter_current_wait("Lock", "relation");
         crate::runtime_offload::off_worker(|| {
             let _slot = slot;
             let mut state = self.state.lock();
@@ -883,6 +973,9 @@ impl TableLocks {
             };
             if let Some(entry) = state.tables.get_mut(&key) {
                 entry.shared_waiting = entry.shared_waiting.saturating_sub(1);
+                if let Some(pos) = entry.shared_waiters.iter().position(|w| w.owner == owner.id) {
+                    entry.shared_waiters.swap_remove(pos);
+                }
             }
             outcome
         })
@@ -947,6 +1040,8 @@ impl TableLocks {
             entry.waiters.pop_front();
             entry.holder = Some(ExclusiveHolder {
                 owner: owner.id,
+                pid: owner.backend_pid.load(Ordering::Relaxed),
+                wait_start_us: 0,
                 what: what.to_string(),
             });
         }
@@ -977,15 +1072,17 @@ impl TableLocks {
             let mut state = self.state.lock();
             let ticket = state.next_ticket;
             state.next_ticket = state.next_ticket.wrapping_add(1);
-            state
-                .tables
-                .entry(key)
-                .or_insert_with(TableEntry::new)
-                .waiters
-                .push_back(ExclusiveWaiter {
-                    ticket,
-                    what: what.to_string(),
-                });
+            let entry = state.tables.entry(key).or_insert_with(TableEntry::new);
+            if entry.table_name.is_none() {
+                entry.table_name = Some(table.to_string());
+            }
+            entry.waiters.push_back(ExclusiveWaiter {
+                ticket,
+                owner: owner.id,
+                pid: owner.backend_pid.load(Ordering::Relaxed),
+                wait_start_us: now_unix_micros(),
+                what: what.to_string(),
+            });
             self.raise_pressure(key);
             if self.try_take_exclusive(&mut state, owner, key, ticket, what) {
                 return Ok(ExclusiveGrant::Granted(key));
@@ -999,6 +1096,7 @@ impl TableLocks {
             }
         };
         let budget = WaitBudget::new(self, timeout);
+        let _wait_event = crate::session::scoped::SessionScopedState::enter_current_wait("Lock", "relation");
         crate::runtime_offload::off_worker(|| {
             let _slot = slot;
             let mut state = self.state.lock();
@@ -1052,15 +1150,7 @@ impl TableLocks {
         }
     }
 
-    /// Shared held, exclusive wanted, by one owner. It waits, bounded like any other
-    /// request, for the other holders to go: an autocommit statement is about to finish,
-    /// and a transaction may. New shared requests wait behind it, and so do the exclusive
-    /// requests already queued, which are waiting for this owner's hold and would never
-    /// be granted ahead of it.
-    ///
-    /// Refused at once in the one case where waiting is certain to deadlock: another
-    /// owner is already waiting to upgrade this table. Each holds it shared and waits for
-    /// the other's hold to go.
+    /// Shared held, exclusive wanted, by one owner.
     fn upgrade_exclusive(
         &self,
         owner: &LockOwner,
@@ -1072,12 +1162,17 @@ impl TableLocks {
         let slot = {
             let mut state = self.state.lock();
             let entry = state.tables.entry(key).or_insert_with(TableEntry::new);
+            if entry.table_name.is_none() {
+                entry.table_name = Some(table.to_string());
+            }
             if let Some(other) = &entry.upgrader {
                 let who = format!("{} is waiting to upgrade it too", other.what);
                 return Err(Error::table_lock_upgrade_refused(table, &who));
             }
             entry.upgrader = Some(ExclusiveHolder {
                 owner: owner.id,
+                pid: owner.backend_pid.load(Ordering::Relaxed),
+                wait_start_us: now_unix_micros(),
                 what: what.to_string(),
             });
             self.raise_pressure(key);
@@ -1093,6 +1188,7 @@ impl TableLocks {
             }
         };
         let budget = WaitBudget::new(self, timeout);
+        let _wait_event = crate::session::scoped::SessionScopedState::enter_current_wait("Lock", "relation");
         crate::runtime_offload::off_worker(|| {
             let _slot = slot;
             let mut state = self.state.lock();
@@ -1127,6 +1223,8 @@ impl TableLocks {
         entry.upgrader = None;
         entry.holder = Some(ExclusiveHolder {
             owner: owner.id,
+            pid: owner.backend_pid.load(Ordering::Relaxed),
+            wait_start_us: 0,
             what: what.to_string(),
         });
         owner.held.lock().upgrade(key);
@@ -1292,6 +1390,177 @@ impl TableLocks {
         ExclusiveTableLocks::empty(self)
     }
 
+    /// Read-only snapshot of all held and awaited table locks (`pg_locks` / `hdb_locks`).
+    pub fn snapshot_locks(&self) -> Vec<TableLockSnapshot> {
+        let owners: Vec<Arc<LockOwner>> = self.registry.lock().owners.iter().filter_map(Weak::upgrade).collect();
+
+        let mut held_items: Vec<(u64, i32, bool, Held)> = Vec::new();
+        for owner in &owners {
+            let pid = owner.backend_pid.load(Ordering::Relaxed);
+            let is_txn = owner.kind == OwnerKind::Transaction;
+            let list: Vec<Held> = owner.held.lock().iter().copied().collect();
+            for item in list {
+                held_items.push((owner.id, pid, is_txn, item));
+            }
+        }
+
+        let mut names_by_key: HashMap<TableKey, String> = HashMap::new();
+        let mut waiting_rows: Vec<TableLockSnapshot> = Vec::new();
+        {
+            let state = self.state.lock();
+            for (&key, entry) in &state.tables {
+                if let Some(name) = &entry.table_name {
+                    names_by_key.insert(key, name.clone());
+                }
+                if let Some(upgrader) = &entry.upgrader {
+                    waiting_rows.push(TableLockSnapshot {
+                        level: key.level,
+                        table_hash: key.table,
+                        table_name: entry.table_name.clone(),
+                        owner_id: upgrader.owner,
+                        pid: upgrader.pid,
+                        is_transaction: owners
+                            .iter()
+                            .any(|o| o.id == upgrader.owner && o.kind == OwnerKind::Transaction),
+                        mode: "AccessExclusiveLock",
+                        granted: false,
+                        wait_start_us: (upgrader.wait_start_us > 0).then_some(upgrader.wait_start_us),
+                    });
+                }
+                for waiter in &entry.waiters {
+                    waiting_rows.push(TableLockSnapshot {
+                        level: key.level,
+                        table_hash: key.table,
+                        table_name: entry.table_name.clone(),
+                        owner_id: waiter.owner,
+                        pid: waiter.pid,
+                        is_transaction: owners
+                            .iter()
+                            .any(|o| o.id == waiter.owner && o.kind == OwnerKind::Transaction),
+                        mode: "AccessExclusiveLock",
+                        granted: false,
+                        wait_start_us: (waiter.wait_start_us > 0).then_some(waiter.wait_start_us),
+                    });
+                }
+                for sw in &entry.shared_waiters {
+                    waiting_rows.push(TableLockSnapshot {
+                        level: key.level,
+                        table_hash: key.table,
+                        table_name: entry.table_name.clone(),
+                        owner_id: sw.owner,
+                        pid: sw.pid,
+                        is_transaction: owners
+                            .iter()
+                            .any(|o| o.id == sw.owner && o.kind == OwnerKind::Transaction),
+                        mode: "RowExclusiveLock",
+                        granted: false,
+                        wait_start_us: (sw.wait_start_us > 0).then_some(sw.wait_start_us),
+                    });
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(held_items.len() + waiting_rows.len());
+        for (owner_id, pid, is_transaction, held) in held_items {
+            let mode = match held.mode {
+                LockMode::Exclusive => "AccessExclusiveLock",
+                LockMode::Shared => "RowExclusiveLock",
+            };
+            out.push(TableLockSnapshot {
+                level: held.key.level,
+                table_hash: held.key.table,
+                table_name: names_by_key.get(&held.key).cloned(),
+                owner_id,
+                pid,
+                is_transaction,
+                mode,
+                granted: true,
+                wait_start_us: None,
+            });
+        }
+        out.extend(waiting_rows);
+        out
+    }
+
+    /// Backend PIDs currently blocking `waiter_pid` on any table lock (`pg_blocking_pids`).
+    pub fn blocking_pids_of(&self, waiter_pid: i32) -> Vec<i32> {
+        if waiter_pid <= 0 {
+            return Vec::new();
+        }
+        let owners: Vec<Arc<LockOwner>> = self.registry.lock().owners.iter().filter_map(Weak::upgrade).collect();
+        let mut holders_by_key: HashMap<TableKey, Vec<(u64, i32)>> = HashMap::new();
+        for owner in &owners {
+            let pid = owner.backend_pid.load(Ordering::Relaxed);
+            if pid <= 0 {
+                continue;
+            }
+            let list: Vec<Held> = owner.held.lock().iter().copied().collect();
+            for item in list {
+                holders_by_key.entry(item.key).or_default().push((owner.id, pid));
+            }
+        }
+
+        let mut blockers = Vec::new();
+        let state = self.state.lock();
+        for (&key, entry) in &state.tables {
+            if entry.upgrader.as_ref().is_some_and(|u| u.pid == waiter_pid) {
+                if let Some(holders) = holders_by_key.get(&key) {
+                    for &(_, h_pid) in holders {
+                        if h_pid != waiter_pid {
+                            blockers.push(h_pid);
+                        }
+                    }
+                }
+            }
+            for (idx, w) in entry.waiters.iter().enumerate() {
+                if w.pid == waiter_pid {
+                    if let Some(holder) = &entry.holder {
+                        if holder.pid > 0 && holder.pid != waiter_pid {
+                            blockers.push(holder.pid);
+                        }
+                    }
+                    if let Some(upgrader) = &entry.upgrader {
+                        if upgrader.pid > 0 && upgrader.pid != waiter_pid {
+                            blockers.push(upgrader.pid);
+                        }
+                    }
+                    if let Some(holders) = holders_by_key.get(&key) {
+                        for &(_, h_pid) in holders {
+                            if h_pid != waiter_pid {
+                                blockers.push(h_pid);
+                            }
+                        }
+                    }
+                    for earlier in entry.waiters.iter().take(idx) {
+                        if earlier.pid > 0 && earlier.pid != waiter_pid {
+                            blockers.push(earlier.pid);
+                        }
+                    }
+                }
+            }
+            if entry.shared_waiters.iter().any(|sw| sw.pid == waiter_pid) {
+                if let Some(holder) = &entry.holder {
+                    if holder.pid > 0 && holder.pid != waiter_pid {
+                        blockers.push(holder.pid);
+                    }
+                }
+                if let Some(upgrader) = &entry.upgrader {
+                    if upgrader.pid > 0 && upgrader.pid != waiter_pid {
+                        blockers.push(upgrader.pid);
+                    }
+                }
+                for w in &entry.waiters {
+                    if w.pid > 0 && w.pid != waiter_pid {
+                        blockers.push(w.pid);
+                    }
+                }
+            }
+        }
+        blockers.sort_unstable();
+        blockers.dedup();
+        blockers
+    }
+
     /// An owner of its own for what runs on this thread until it drops: a MERGE
     /// BRANCH, which lands its rows in commits of its own, so a transaction it runs
     /// inside must not count as itself (see [`SeparateLockOwner::outer_holds`]).
@@ -1419,7 +1688,10 @@ impl ExclusiveTableLocks {
         } else {
             let cached = THREAD_OWNER.with(|cached| cached.borrow_mut().take());
             let owner = match cached {
-                Some(owner) if owner.engine == locks.engine => owner,
+                Some(owner) if owner.engine == locks.engine => {
+                    owner.refresh_pid();
+                    owner
+                }
                 _ => locks.new_owner(OwnerKind::Statement),
             };
             Some(Replaced(CURRENT.with(|current| current.replace(Some(owner)))))
@@ -1672,6 +1944,7 @@ impl Drop for BoundLockOwner {
 }
 
 fn bind_owner(owner: Arc<LockOwner>) -> BoundLockOwner {
+    owner.refresh_pid();
     let same = CURRENT.with(|current| current.borrow().as_ref().is_some_and(|bound| bound.id == owner.id));
     if same {
         return BoundLockOwner::inert();

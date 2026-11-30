@@ -432,21 +432,40 @@ impl PgServer {
     ) -> Result<Option<PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>>>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // Read message length
+        let peer_addr = stream.peer_addr().ok();
+
+        // Read message length + request code; if the client probes GSSENCRequest
+        // (80877104) first, decline with 'N' and read the follow-up SSLRequest or
+        // StartupMessage header on the same connection.
         let mut len_buf = [0u8; 4];
-        stream
-            .read_exact(&mut len_buf)
-            .await
-            .map_err(|e| Error::network(format!("Failed to read message length: {}", e)))?;
-
-        // Read request code
         let mut code_buf = [0u8; 4];
-        stream
-            .read_exact(&mut code_buf)
-            .await
-            .map_err(|e| Error::network(format!("Failed to read request code: {}", e)))?;
+        let mut code: i32;
+        let mut gss_declined = false;
+        loop {
+            stream
+                .read_exact(&mut len_buf)
+                .await
+                .map_err(|e| Error::network(format!("Failed to read message length: {}", e)))?;
+            stream
+                .read_exact(&mut code_buf)
+                .await
+                .map_err(|e| Error::network(format!("Failed to read request code: {}", e)))?;
+            code = i32::from_be_bytes(code_buf);
+            if !gss_declined && i32::from_be_bytes(len_buf) == 8 && code == super::ssl::GSSENC_REQUEST_CODE {
+                gss_declined = true;
+                stream
+                    .write_all(b"N")
+                    .await
+                    .map_err(|e| Error::network(format!("Failed to send GSSENC rejection: {}", e)))?;
+                stream
+                    .flush()
+                    .await
+                    .map_err(|e| Error::network(format!("Failed to flush stream: {}", e)))?;
+                continue;
+            }
+            break;
+        }
 
-        let code = i32::from_be_bytes(code_buf);
         // Spec R5.1: PostgreSQL's cancel, ahead of everything a real connection is asked:
         // a client sends it in the clear on a connection of its own, and is told nothing.
         // What it reaches is a wait for a table lock (`storage::table_locks`).
@@ -492,7 +511,12 @@ impl PgServer {
                             auth_manager,
                             None, // TLS stream starts fresh
                         );
-                        return Ok(Some(handler.with_connection_policy(policy).with_tls_kx_group(kx_group)));
+                        return Ok(Some(
+                            handler
+                                .with_connection_policy(policy)
+                                .with_tls_kx_group(kx_group)
+                                .with_peer_address(peer_addr),
+                        ));
                     }
                 } else if negotiator.is_required() {
                     return Err(Error::network("SSL is required but was rejected"));
@@ -517,7 +541,9 @@ impl PgServer {
             // So initial_data should be None for the handler.
             let secure_conn = SecureConnection::Plain(stream);
             let handler = PgConnectionHandler::new_with_stream(secure_conn, database, auth_manager, None);
-            return Ok(Some(handler.with_connection_policy(policy)));
+            return Ok(Some(
+                handler.with_connection_policy(policy).with_peer_address(peer_addr),
+            ));
         }
 
         // Plain connection with potentially consumed startup header
@@ -527,7 +553,9 @@ impl PgServer {
 
         let secure_conn = SecureConnection::Plain(stream);
         let handler = PgConnectionHandler::new_with_stream(secure_conn, database, auth_manager, Some(&initial_data));
-        Ok(Some(handler.with_connection_policy(policy)))
+        Ok(Some(
+            handler.with_connection_policy(policy).with_peer_address(peer_addr),
+        ))
     }
 
     /// Spec R5.1: the rest of a CancelRequest whose 8-byte header has been read, its pid
@@ -570,6 +598,15 @@ impl PgServer {
         let Some((mut len, mut code)) = Self::read_request_header(&mut stream).await else {
             return;
         };
+        if len == 8 && code == super::ssl::GSSENC_REQUEST_CODE {
+            if stream.write_all(b"N").await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+            let Some(next) = Self::read_request_header(&mut stream).await else {
+                return;
+            };
+            (len, code) = next;
+        }
         if len == 8 && code == super::ssl::SSL_REQUEST_CODE {
             if let Some(acceptor) = ssl_negotiator.as_ref().and_then(|negotiator| negotiator.acceptor()) {
                 if stream.write_all(b"S").await.is_err() || stream.flush().await.is_err() {

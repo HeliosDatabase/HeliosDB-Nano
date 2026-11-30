@@ -1,6 +1,7 @@
 //! CLI module for HeliosDB-Lite commands
 
 pub mod admin;
+pub mod audit;
 pub mod dump;
 pub mod import_export;
 pub mod restore;
