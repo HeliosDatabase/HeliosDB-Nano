@@ -202,7 +202,7 @@ impl AggregateOperator {
     }
 
     /// Evaluate an aggregate expression over a group of tuples
-    fn evaluate_aggregate(
+    pub(crate) fn evaluate_aggregate(
         expr: &crate::sql::LogicalExpr,
         tuples: &[Tuple],
         evaluator: &crate::sql::Evaluator,
@@ -1165,8 +1165,27 @@ impl SortOperator {
                 ctx.check_timeout()?;
             }
             let mut key = Vec::with_capacity(exprs.len());
+            let mut skip_null_knn_row = false;
             for expr in &exprs {
-                key.push(evaluator.evaluate(expr, &tuple)?);
+                let val = evaluator.evaluate(expr, &tuple)?;
+                if matches!(val, crate::Value::Null)
+                    && matches!(
+                        expr,
+                        crate::sql::LogicalExpr::BinaryExpr {
+                            op: crate::sql::BinaryOperator::VectorCosineDistance
+                                | crate::sql::BinaryOperator::VectorL2Distance
+                                | crate::sql::BinaryOperator::VectorInnerProduct,
+                            ..
+                        }
+                    )
+                {
+                    skip_null_knn_row = true;
+                    break;
+                }
+                key.push(val);
+            }
+            if skip_null_knn_row {
+                continue;
             }
             decorated.push((key, tuple));
         }

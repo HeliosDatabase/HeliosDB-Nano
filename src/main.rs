@@ -3362,6 +3362,7 @@ async fn start_server(
     // configuration is moved).
     let audit_config = db_config.audit.clone();
     let observability_config = db_config.observability.clone();
+    let mv_config = db_config.materialized_views.clone();
 
     // Open database (in-memory mode avoids disk I/O for all operations)
     let db = if let Some(db) = standby_db {
@@ -3375,6 +3376,11 @@ async fn start_server(
     };
     println!("      Database initialized successfully");
     let _backup_scheduler = heliosdb_nano::storage::backup::BackupScheduler::maybe_start(Arc::clone(&db), None)?;
+    if !guarded_standby && (mv_config.auto_refresh_default || mv_config.enable_scheduler) {
+        if let Err(error) = db.start_auto_refresh(None).await {
+            tracing::warn!("materialized view auto-refresh did not start: {error}");
+        }
+    }
     // `[audit] enabled = true`: the tamper-evident file log every listener
     // appends to (`heliosdb_nano::audit::sink`). One that cannot be opened
     // refuses the start: a server asked to audit does not run unaudited.

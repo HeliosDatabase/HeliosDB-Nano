@@ -493,6 +493,15 @@ impl AutoRefreshWorker {
 
         debug!("Performing staleness check");
 
+        // Periodically prune expired base-table delta records past delta_retention_hours.
+        let retention_hours = storage.config().materialized_views.delta_retention_hours;
+        if retention_hours > 0 {
+            let cutoff = Utc::now() - chrono::Duration::hours(retention_hours as i64);
+            if let Err(e) = storage.mv_delta_tracker().purge_deltas_before(cutoff) {
+                debug!("MV delta retention purge skipped: {e}");
+            }
+        }
+
         // Check CPU usage
         let cpu_stats = scheduler.get_stats();
         if cpu_stats.cpu_usage > cfg.max_cpu_percent {
@@ -546,6 +555,20 @@ impl AutoRefreshWorker {
 
             if !auto_refresh_enabled {
                 continue;
+            }
+
+            if let Some(view_max_cpu) = metadata
+                .metadata
+                .get("max_cpu_percent")
+                .and_then(|v| v.parse::<f64>().ok())
+            {
+                if cpu_stats.cpu_usage > view_max_cpu {
+                    debug!(
+                        "Skipping view '{}' due to per-view CPU cap ({:.1}% > {:.1}%)",
+                        view_name, cpu_stats.cpu_usage, view_max_cpu
+                    );
+                    continue;
+                }
             }
 
             // Check staleness

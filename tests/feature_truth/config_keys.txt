@@ -20,12 +20,6 @@ compression.default_type | runtime-config | no reader in the source
 compression.enable_alp | runtime-config | no reader in the source
 compression.enable_fsst | runtime-config | no reader in the source
 compression.min_size_bytes | runtime-config | no reader in the source
-materialized_views.auto_refresh_default | ai-baas | no reader in the source
-materialized_views.enable_scheduler | ai-baas | no reader in the source
-materialized_views.delta_retention_hours | ai-baas | no reader in the source
-vector.enable_pq | ai-baas | no reader in the source
-vector.pq_subvectors | ai-baas | no reader in the source
-vector.pq_bits | ai-baas | no reader in the source
 session.cleanup_interval_secs | sessions-audit | no reader in the source
 locks.deadlock_check_interval_ms | sessions-audit | no reader in the source
 locks.max_lock_holders | sessions-audit | no reader in the source
@@ -87,8 +81,6 @@ replication.promote_fence_timeout | ha-online
 performance.lock_census | runtime-config
 performance.copy_phase_stats | runtime-config
 performance.insert_select_txn_batch_rows | runtime-config
-materialized_views.enable_incremental | ai-baas
-vector.default_index_type | ai-baas
 session.timeout_secs | sessions-audit
 session.max_sessions_per_user | sessions-audit
 api.http_auth_max_failures | pgwire-rest

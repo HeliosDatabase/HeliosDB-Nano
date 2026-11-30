@@ -7,7 +7,6 @@
 use super::scan::{MaterializedOperator, ScanOperator};
 use super::{Executor, PhysicalOperator};
 use crate::sql::LogicalPlan;
-use crate::storage::{MvDeltaOperation, MvDeltaSet};
 use crate::{Error, Result};
 use std::sync::Arc;
 
@@ -274,23 +273,6 @@ fn rebind_view_layouts(plan: &mut LogicalPlan, storage: &crate::storage::Storage
         Ok(())
     }
     visit(plan, storage, &HashSet::new())
-}
-
-/// Count delta operations by type (inserts, updates, deletes)
-fn count_delta_operations(delta_set: &MvDeltaSet) -> (usize, usize, usize) {
-    let mut inserts = 0;
-    let mut updates = 0;
-    let mut deletes = 0;
-
-    for delta in &delta_set.deltas {
-        match &delta.operation {
-            MvDeltaOperation::Insert { .. } => inserts += 1,
-            MvDeltaOperation::Update { .. } => updates += 1,
-            MvDeltaOperation::Delete { .. } => deletes += 1,
-        }
-    }
-
-    (inserts, updates, deletes)
 }
 
 /// Handle Phase 3 logical plan operations
@@ -692,12 +674,17 @@ fn handle_create_materialized_view(
     let storage_arc = executor
         .storage()
         .ok_or_else(|| Error::execution("No storage engine available"))?;
+    let init_start = std::time::Instant::now();
+    let pre_scan_delta_id = storage_arc.mv_delta_tracker().current_delta_id();
     let mut mat_exec = Executor::with_storage(storage_arc);
     let mut query_operator = mat_exec.plan_to_operator(&optimized_query)?;
     let schema = query_operator.schema();
 
-    // Extract base tables from the query (simplified - just look at Scan nodes)
-    let base_tables = extract_base_tables(query);
+    // Extract base tables from the query (including FilteredScan / set ops)
+    let mut base_tables = extract_base_tables(&optimized_query);
+    if base_tables.is_empty() {
+        base_tables = extract_base_tables(query);
+    }
 
     // Serialize the OPTIMIZED query plan for re-execution during REFRESH
     let query_plan_bytes = bincode::serialize(&optimized_query)
@@ -706,7 +693,7 @@ fn handle_create_materialized_view(
     // Store a human-readable query text for display/debugging
     let query_text = format!("{:?}", query);
 
-    // Create metadata
+    // Create metadata seeded from [materialized_views] defaults before explicit WITH (...) options.
     let mut metadata = crate::storage::MaterializedViewMetadata::new(
         name.to_string(),
         query_text,
@@ -714,6 +701,29 @@ fn handle_create_materialized_view(
         base_tables.clone(),
         (*schema).clone(),
     );
+    {
+        let mv_cfg = &storage_arc.config().materialized_views;
+        metadata
+            .metadata
+            .insert("auto_refresh".to_string(), mv_cfg.auto_refresh_default.to_string());
+        if mv_cfg.auto_refresh_default {
+            metadata.refresh_strategy = "auto".to_string();
+        }
+        metadata.metadata.insert(
+            "max_cpu_percent".to_string(),
+            mv_cfg.default_max_cpu_percent.to_string(),
+        );
+        metadata.metadata.insert(
+            "refresh_interval_secs".to_string(),
+            mv_cfg.refresh_check_interval_secs.max(1).to_string(),
+        );
+        if mv_cfg.enable_incremental {
+            metadata.enable_incremental();
+            if mv_cfg.auto_refresh_default {
+                metadata.refresh_strategy = "auto".to_string();
+            }
+        }
+    }
 
     // Process WITH options.
     //
@@ -775,6 +785,8 @@ fn handle_create_materialized_view(
     while let Some(tuple) = query_operator.next()? {
         tuples.push(tuple);
     }
+    let post_scan_delta_id = storage_arc.mv_delta_tracker().current_delta_id();
+    let init_duration_ms = init_start.elapsed().as_millis();
 
     // Now access storage again to store the data (mutable borrow is done)
     {
@@ -782,6 +794,23 @@ fn handle_create_materialized_view(
             .storage()
             .ok_or_else(|| Error::execution("No storage engine available"))?;
         let mv_catalog = storage.mv_catalog();
+
+        metadata.last_full_refresh = Some(chrono::Utc::now());
+        metadata
+            .metadata
+            .insert("last_refresh_duration_ms".to_string(), init_duration_ms.to_string());
+        metadata
+            .metadata
+            .insert("last_refresh_mode".to_string(), "full (initial)".to_string());
+        metadata
+            .metadata
+            .insert("last_delta_id".to_string(), pre_scan_delta_id.to_string());
+        if post_scan_delta_id != pre_scan_delta_id {
+            metadata
+                .metadata
+                .insert("needs_full_refresh".to_string(), "true".to_string());
+        }
+        stamp_next_refresh_at(&mut metadata);
 
         // The definition, populated table, refreshed record and all logical WAL
         // entries become durable together. A failure publishes no partial view.
@@ -849,206 +878,215 @@ fn handle_refresh_materialized_view(
         )?
     };
 
-    // Phase 1: Read metadata from storage
-    let (metadata, delta_count, use_incremental, total_deltas) = {
-        let storage = executor
-            .storage()
-            .ok_or_else(|| Error::execution("No storage engine available"))?;
-        // sprinter 6bc4a4040eb7 (B2 fix pass): REFRESH drops, purges and
-        // recreates the view's MAIN data table and re-inserts through the
-        // session's branch — on a branch it emptied main's view. Refused until
-        // phase B3 scopes materialized views, before anything is read or
-        // written.
-        storage.refuse_statement_on_branch("REFRESH MATERIALIZED VIEW")?;
-        let mv_catalog = storage.mv_catalog();
-
-        // Get view metadata
-        let metadata = mv_catalog.get_view(name)?;
-        tracing::debug!(
-            "Refreshing materialized view '{}' with query: {}",
-            name,
-            metadata.query_text
-        );
-
-        // Check if incremental refresh is possible
-        let can_use_incremental = metadata.last_refresh.is_some() && !concurrent;
-
-        // Check delta count for incremental refresh decision
-        let delta_count = if can_use_incremental {
-            if let Some(last_refresh) = metadata.last_refresh {
-                let delta_tracker = storage.mv_delta_tracker();
-                delta_tracker
-                    .count_deltas_since(&metadata.base_tables, last_refresh)
-                    .unwrap_or(0)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-
-        // Decide refresh strategy
-        let use_incremental = if incremental_requested {
-            if !can_use_incremental {
-                if metadata.last_refresh.is_none() {
-                    tracing::warn!(
-                        "INCREMENTALLY requested but MV '{}' has never been refreshed. Using full refresh.",
-                        name
-                    );
-                } else if concurrent {
-                    tracing::warn!(
-                        "INCREMENTALLY requested but CONCURRENT mode is enabled for MV '{}'. Using full refresh.",
-                        name
-                    );
-                }
-                false
-            } else if delta_count == 0 {
-                tracing::info!(
-                    "INCREMENTALLY requested but no deltas found for MV '{}'. Using full refresh.",
-                    name
-                );
-                false
-            } else {
-                true
-            }
-        } else {
-            can_use_incremental && delta_count > 0 && delta_count < 1000
-        };
-
-        // For incremental, check if there are actually deltas to apply
-        let total_deltas = if use_incremental {
-            if let Some(last_refresh) = metadata.last_refresh {
-                let delta_tracker = storage.mv_delta_tracker();
-                match delta_tracker.get_deltas_since(&metadata.base_tables, last_refresh) {
-                    Ok(delta_map) => {
-                        for (table_name, delta_set) in &delta_map {
-                            let (inserts, updates, deletes) = count_delta_operations(delta_set);
-                            tracing::debug!(
-                                "Table '{}': {} inserts, {} updates, {} deletes",
-                                table_name,
-                                inserts,
-                                updates,
-                                deletes
-                            );
-                        }
-                        delta_map.values().map(|ds| ds.deltas.len()).sum()
-                    }
-                    Err(_) => 0,
-                }
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-
-        (metadata, delta_count, use_incremental, total_deltas)
-    }; // Storage borrow ends here
-
-    // Handle case with no deltas to apply
-    if use_incremental && total_deltas == 0 {
-        tracing::info!("No deltas to apply, MV '{}' is already up to date", name);
-        let storage = executor
-            .storage()
-            .ok_or_else(|| Error::execution("No storage engine available"))?;
-        let mv_catalog = storage.mv_catalog();
-        let mut updated_metadata = metadata.clone();
-        updated_metadata.mark_refreshed(metadata.row_count.unwrap_or(0));
-        mv_catalog.refresh_metadata_in_one_group(&updated_metadata, concurrent, incremental_requested)?;
-
-        return Ok(Box::new(ScanOperator::new(
-            "".to_string(),
-            Arc::new(crate::Schema { columns: vec![] }),
-            None,
-            vec![],
-            vec![],
-        )));
-    }
-
-    // Phase 2: Execute query (requires mutable borrow of executor)
-    let mut query_plan = metadata.get_query_plan()?;
-    rebind_view_layouts(
-        &mut query_plan,
-        executor
-            .storage()
-            .ok_or_else(|| Error::execution("No storage engine available"))?,
-    )?;
-    let schema = Arc::new(metadata.schema.clone());
-
-    if use_incremental {
-        tracing::info!("Incremental refresh for MV '{}': {} deltas to apply", name, delta_count);
-    } else if delta_count > 0 {
-        tracing::info!(
-            "Full refresh for MV '{}': {} deltas (threshold exceeded or concurrent mode)",
-            name,
-            delta_count
-        );
-    } else {
-        tracing::info!("Full refresh for MV '{}'", name);
-    }
-
-    // Re-materialize against the current branch-aware view via a FRESH executor —
-    // not the REFRESH statement's transaction snapshot, which under-counts at scale
-    // (issue #2 / Quirk J; see the CREATE path for the full diagnosis).
+    let refresh_start = std::time::Instant::now();
     let storage_arc = executor
         .storage()
         .ok_or_else(|| Error::execution("No storage engine available"))?;
-    let mut mat_exec = Executor::with_storage(storage_arc);
-    let mut query_operator = mat_exec.plan_to_operator(&query_plan)?;
-    let mut tuples = Vec::new();
-    while let Some(tuple) = query_operator.next()? {
-        tuples.push(tuple);
+    storage_arc.refuse_statement_on_branch("REFRESH MATERIALIZED VIEW")?;
+    let mv_catalog = storage_arc.mv_catalog();
+    let metadata = mv_catalog.get_view(name)?;
+    tracing::debug!(
+        "Refreshing materialized view '{}' with query: {}",
+        name,
+        metadata.query_text
+    );
+
+    let query_plan = match metadata.get_query_plan().and_then(|mut p| {
+        rebind_view_layouts(&mut p, storage_arc)?;
+        Ok(p)
+    }) {
+        Ok(plan) => plan,
+        Err(err) => {
+            let mut failed = metadata;
+            failed.metadata.insert("last_error".to_string(), err.to_string());
+            let _ = mv_catalog.update_view(&failed);
+            return Err(err);
+        }
+    };
+    let schema = Arc::new(metadata.schema.clone());
+
+    let incremental_enabled = incremental_requested
+        || metadata.incremental_enabled
+        || storage_arc.config().materialized_views.enable_incremental;
+    let forced_full = metadata.metadata.get("needs_full_refresh").is_some_and(|v| v == "true");
+    let last_delta_id = metadata
+        .metadata
+        .get("last_delta_id")
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let mut fallback_reason: Option<&'static str> = None;
+
+    if incremental_enabled && !concurrent && metadata.last_refresh.is_some() && !forced_full {
+        match crate::storage::mv_delta_apply::check_incremental_plan_support(&query_plan) {
+            Err(reason) => {
+                fallback_reason = Some(reason);
+            }
+            Ok(()) => {
+                if let Some(after_id) = last_delta_id {
+                    let (max_seen_id, delta_map) = storage_arc
+                        .mv_delta_tracker()
+                        .get_deltas_after_id(&metadata.base_tables, after_id)?;
+                    if delta_map.is_empty() {
+                        let mut updated = metadata.clone();
+                        updated.mark_refreshed(metadata.row_count.unwrap_or(0));
+                        updated.metadata.remove("last_error");
+                        updated.metadata.insert(
+                            "last_refresh_duration_ms".to_string(),
+                            refresh_start.elapsed().as_millis().to_string(),
+                        );
+                        updated
+                            .metadata
+                            .insert("last_refresh_mode".to_string(), "incremental (noop)".to_string());
+                        updated
+                            .metadata
+                            .insert("last_delta_id".to_string(), max_seen_id.to_string());
+                        stamp_next_refresh_at(&mut updated);
+                        mv_catalog.refresh_metadata_in_one_group(&updated, concurrent, incremental_requested)?;
+                        return Ok(Box::new(ScanOperator::new(
+                            "".to_string(),
+                            Arc::new(crate::Schema { columns: vec![] }),
+                            None,
+                            vec![],
+                            vec![],
+                        )));
+                    }
+
+                    match crate::storage::mv_delta_apply::apply_incremental_refresh(
+                        storage_arc,
+                        name,
+                        &query_plan,
+                        &schema,
+                        &delta_map,
+                    ) {
+                        Ok(crate::storage::mv_delta_apply::IncrementalOutcome::Applied {
+                            tuples,
+                            deltas_processed,
+                        }) => {
+                            let row_count = tuples.len() as u64;
+                            let mut refreshed = metadata;
+                            refreshed.mark_incremental_refreshed(deltas_processed);
+                            refreshed.row_count = Some(row_count);
+                            refreshed.metadata.remove("last_error");
+                            refreshed.metadata.insert(
+                                "last_refresh_duration_ms".to_string(),
+                                refresh_start.elapsed().as_millis().to_string(),
+                            );
+                            refreshed
+                                .metadata
+                                .insert("last_refresh_mode".to_string(), "incremental".to_string());
+                            refreshed
+                                .metadata
+                                .insert("last_delta_id".to_string(), max_seen_id.to_string());
+                            stamp_next_refresh_at(&mut refreshed);
+
+                            let refresh_entry = crate::storage::WalOperation::RefreshMaterializedView {
+                                name: name.to_string(),
+                                concurrent: false,
+                                incremental: true,
+                            };
+                            mv_catalog.refresh_view_in_one_group(name, &tuples, &schema, &refreshed, refresh_entry)?;
+                            tracing::info!(
+                                "Incremental refresh completed for MV '{}': {} rows (processed {} deltas)",
+                                name,
+                                row_count,
+                                deltas_processed
+                            );
+                            return Ok(Box::new(ScanOperator::new(
+                                "".to_string(),
+                                Arc::new(crate::Schema { columns: vec![] }),
+                                None,
+                                vec![],
+                                vec![],
+                            )));
+                        }
+                        Ok(crate::storage::mv_delta_apply::IncrementalOutcome::Fallback(reason)) => {
+                            fallback_reason = Some(reason);
+                        }
+                        Err(err) => {
+                            let mut failed = metadata;
+                            failed.metadata.insert("last_error".to_string(), err.to_string());
+                            let _ = mv_catalog.update_view(&failed);
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    fallback_reason = Some("missing_delta_watermark");
+                }
+            }
+        }
     }
+
+    // Full materialization path (CONCURRENTLY, manual full refresh, or documented fallback).
+    let pre_scan_delta_id = storage_arc.mv_delta_tracker().current_delta_id();
+    let tuples = {
+        let mut mat_exec = Executor::with_storage(storage_arc);
+        let mut run_full = || -> Result<Vec<crate::Tuple>> {
+            let mut query_operator = mat_exec.plan_to_operator(&query_plan)?;
+            let mut out = Vec::new();
+            while let Some(tuple) = query_operator.next()? {
+                out.push(tuple);
+            }
+            Ok(out)
+        };
+        match run_full() {
+            Ok(rows) => rows,
+            Err(err) => {
+                let mut failed = metadata;
+                failed.metadata.insert("last_error".to_string(), err.to_string());
+                let _ = mv_catalog.update_view(&failed);
+                return Err(err);
+            }
+        }
+    };
+    let post_scan_delta_id = storage_arc.mv_delta_tracker().current_delta_id();
     let row_count = tuples.len() as u64;
 
-    // Phase 3: Store results (re-borrow storage)
     {
-        let storage = executor
-            .storage()
-            .ok_or_else(|| Error::execution("No storage engine available"))?;
-        let mv_catalog = storage.mv_catalog();
-
-        // The refreshed record, marked before the write that carries it.
         let mut refreshed = metadata;
-        if use_incremental {
-            refreshed.delta_count_since_full = 0;
+        refreshed.mark_full_refreshed(row_count);
+        refreshed.metadata.remove("last_error");
+        refreshed.metadata.insert(
+            "last_refresh_duration_ms".to_string(),
+            refresh_start.elapsed().as_millis().to_string(),
+        );
+        let mode_label = if concurrent {
+            "concurrent_full".to_string()
+        } else if let Some(reason) = fallback_reason {
+            format!("full ({reason})")
+        } else if forced_full {
+            "full (concurrent_dml_recovery)".to_string()
+        } else {
+            "full".to_string()
+        };
+        refreshed.metadata.insert("last_refresh_mode".to_string(), mode_label);
+        refreshed
+            .metadata
+            .insert("last_delta_id".to_string(), pre_scan_delta_id.to_string());
+        if post_scan_delta_id == pre_scan_delta_id {
+            refreshed.metadata.remove("needs_full_refresh");
+        } else {
+            refreshed
+                .metadata
+                .insert("needs_full_refresh".to_string(), "true".to_string());
         }
-        refreshed.mark_refreshed(row_count);
+        stamp_next_refresh_at(&mut refreshed);
 
-        // GH#36: the refresh in the logical WAL (the rows have entries of their own);
-        // spec R5.3: in the refresh's own write group.
         let refresh_entry = crate::storage::WalOperation::RefreshMaterializedView {
             name: name.to_string(),
             concurrent,
             incremental: incremental_requested,
         };
-        // Spec R5.3: ONE write group for every row deleted, every row inserted, the
-        // refreshed record and the entries. A reader never sees an empty or a partial
-        // view, which is also what CONCURRENTLY promises, so it takes the same path;
-        // the temporary-table swap is left only for a data table this path cannot
-        // rewrite in place (see `refresh_view_in_one_group`).
         mv_catalog.refresh_view_in_one_group(name, &tuples, &schema, &refreshed, refresh_entry)?;
-
-        if use_incremental {
-            // Applied-delta cleanup rides the refresh's own group too.
-            tracing::info!(
-                "Incremental refresh completed for MV '{}': {} rows (processed {} deltas)",
-                name,
-                row_count,
-                total_deltas
-            );
-        } else {
-            tracing::info!(
-                "Successfully refreshed materialized view '{}' with {} rows{}",
-                name,
-                row_count,
-                if concurrent {
-                    " (CONCURRENT mode - zero downtime)"
-                } else {
-                    ""
-                }
-            );
-        }
+        tracing::info!(
+            "Successfully refreshed materialized view '{}' with {} rows{}",
+            name,
+            row_count,
+            if concurrent {
+                " (CONCURRENT mode - zero downtime)"
+            } else {
+                ""
+            }
+        );
     }
 
     // Return empty result set
@@ -1215,6 +1253,28 @@ fn should_delete_branch_after_merge(options: &[crate::sql::logical_plan::MergeOp
     false
 }
 
+fn stamp_next_refresh_at(metadata: &mut crate::storage::MaterializedViewMetadata) {
+    let auto_enabled = metadata
+        .metadata
+        .get("auto_refresh")
+        .and_then(|v| v.parse::<bool>().ok())
+        .unwrap_or(false);
+    if auto_enabled {
+        let interval_secs = metadata
+            .metadata
+            .get("refresh_interval_secs")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(60)
+            .max(1);
+        let next_dt = chrono::Utc::now() + chrono::Duration::seconds(interval_secs);
+        metadata
+            .metadata
+            .insert("next_refresh_at".to_string(), next_dt.to_rfc3339());
+    } else {
+        metadata.metadata.remove("next_refresh_at");
+    }
+}
+
 /// Extract base table names from a logical plan
 ///
 /// Recursively walks the plan tree and collects all table names from Scan nodes.
@@ -1222,28 +1282,26 @@ fn extract_base_tables(plan: &LogicalPlan) -> Vec<String> {
     let mut tables = Vec::new();
 
     match plan {
-        LogicalPlan::Scan { table_name, .. } => {
+        LogicalPlan::Scan { table_name, .. } | LogicalPlan::FilteredScan { table_name, .. } => {
             tables.push(table_name.clone());
         }
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => {
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Aggregate { input, .. } => {
             tables.extend(extract_base_tables(input));
         }
-        LogicalPlan::Aggregate { input, .. } => {
-            tables.extend(extract_base_tables(input));
-        }
-        LogicalPlan::Join { left, right, .. } => {
+        LogicalPlan::Join { left, right, .. }
+        | LogicalPlan::Union { left, right, .. }
+        | LogicalPlan::Intersect { left, right, .. }
+        | LogicalPlan::Except { left, right, .. } => {
             tables.extend(extract_base_tables(left));
             tables.extend(extract_base_tables(right));
         }
-        _ => {
-            // Other plan types don't contain table references
-        }
+        _ => {}
     }
 
-    // Remove duplicates
     tables.sort();
     tables.dedup();
     tables

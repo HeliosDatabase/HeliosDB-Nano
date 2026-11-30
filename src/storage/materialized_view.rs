@@ -250,27 +250,80 @@ impl<'a> MaterializedViewCatalog<'a> {
         metadata: &MaterializedViewMetadata,
         ddl: &mut super::DdlBatch<'_>,
     ) -> Result<()> {
-        let Some(refreshed_at) = metadata.last_refresh else {
+        let Some(this_refreshed_at) = metadata.last_refresh else {
             return Ok(());
         };
-        let cutoff: std::time::SystemTime = refreshed_at.into();
-        let prefix = b"delta:";
-        let mut opts = rocksdb::ReadOptions::default();
-        opts.set_total_order_seek(true);
-        for item in self
-            .storage
-            .db
-            .iterator_opt(rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward), opts)
-        {
-            let (key, value) = item.map_err(|e| Error::storage(format!("MV delta cleanup scan: {e}")))?;
-            if !key.starts_with(prefix) {
-                break;
+        let all_views = self.list_views()?;
+        let mut all_meta: Vec<MaterializedViewMetadata> = Vec::with_capacity(all_views.len());
+        for vname in all_views {
+            if vname == metadata.view_name {
+                all_meta.push(metadata.clone());
+            } else if let Ok(m) = self.get_view(&vname) {
+                all_meta.push(m);
             }
-            let plain = super::tde::open_ref(self.storage.key_manager_ref(), &key, &value)?;
-            let delta: super::mv_delta::Delta =
-                bincode::deserialize(&plain).map_err(|e| Error::storage(format!("MV delta cleanup record: {e}")))?;
-            if delta.timestamp < cutoff {
-                ddl.delete(&key);
+        }
+
+        let retention_hours = self.storage.config().materialized_views.delta_retention_hours;
+        let retention_cutoff: Option<std::time::SystemTime> =
+            (retention_hours > 0).then(|| (Utc::now() - chrono::Duration::hours(retention_hours as i64)).into());
+
+        for table_name in &metadata.base_tables {
+            let mut min_refreshed_at = this_refreshed_at;
+            let mut min_delta_id: Option<u64> = metadata
+                .metadata
+                .get("last_delta_id")
+                .and_then(|s| s.parse::<u64>().ok());
+            let mut unrefreshed_consumer = false;
+
+            for other in &all_meta {
+                if !other.base_tables.iter().any(|t| t == table_name) {
+                    continue;
+                }
+                let Some(other_ts) = other.last_refresh else {
+                    unrefreshed_consumer = true;
+                    break;
+                };
+                if other_ts < min_refreshed_at {
+                    min_refreshed_at = other_ts;
+                }
+                match (
+                    min_delta_id,
+                    other.metadata.get("last_delta_id").and_then(|s| s.parse::<u64>().ok()),
+                ) {
+                    (Some(cur), Some(oid)) => min_delta_id = Some(cur.min(oid)),
+                    _ => min_delta_id = None,
+                }
+            }
+
+            let min_cutoff: std::time::SystemTime = min_refreshed_at.into();
+            let prefix = format!("delta:{table_name}:");
+            let prefix_bytes = prefix.as_bytes();
+            let mut opts = rocksdb::ReadOptions::default();
+            opts.set_total_order_seek(true);
+            for item in self.storage.db.iterator_opt(
+                rocksdb::IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward),
+                opts,
+            ) {
+                let (key, value) = item.map_err(|e| Error::storage(format!("MV delta cleanup scan: {e}")))?;
+                if !key.starts_with(prefix_bytes) {
+                    break;
+                }
+                let plain = super::tde::open_ref(self.storage.key_manager_ref(), &key, &value)?;
+                let delta: super::mv_delta::Delta = bincode::deserialize(&plain)
+                    .map_err(|e| Error::storage(format!("MV delta cleanup record: {e}")))?;
+
+                let expired_by_retention = retention_cutoff.is_some_and(|rc| delta.timestamp < rc);
+                let consumed_by_all = if unrefreshed_consumer {
+                    false
+                } else if let Some(watermark_id) = min_delta_id {
+                    super::mv_delta::delta_key_id(&key).is_some_and(|id| id <= watermark_id)
+                } else {
+                    delta.timestamp < min_cutoff
+                };
+
+                if expired_by_retention || consumed_by_all {
+                    ddl.delete(&key);
+                }
             }
         }
         Ok(())

@@ -115,7 +115,7 @@ Columns: `lock_kind`, `class_id`, `object_id`, `sub_id`, `session_id`, `session_
 
 One row per materialized view, with staleness and last refresh
 
-Columns: `schema_name`, `view_name`, `owner`, `is_populated`, `definition`, `status`, `last_refreshed_at`, `pending_changes`, `staleness_seconds`
+Columns: `schema_name`, `view_name`, `owner`, `is_populated`, `definition`, `status`, `last_refreshed_at`, `pending_changes`, `staleness_seconds`, `last_refresh_duration_ms`, `next_refresh_at`, `last_error`, `last_refresh_mode`
 
 ## `hdb_policies`
 
@@ -233,9 +233,9 @@ Columns: `oid`, `type_name`, `type_kind`, `category`, `length_bytes`, `element_o
 
 ## `hdb_vector_indexes`
 
-One row per vector index, with its statistics
+One row per vector index, with its target table, state, HNSW parameters, quantization, and persistence
 
-Columns: `index_name`, `vector_count`, `dimensions`, `quantization`, `memory_bytes`, `recall_at_10`
+Columns: `table_name`, `column_name`, `index_name`, `vector_count`, `dimensions`, `state`, `m`, `ef_construction`, `ef_search`, `quantization`, `is_persistent`, `memory_bytes`
 
 ## `hdb_views`
 

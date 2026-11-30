@@ -1,6 +1,6 @@
-//! Storage layer for HeliosDB Lite
+//! Storage layer for HeliosDB Nano
 //!
-//! Basic RocksDB wrapper with standard MVCC (no proprietary optimizations).
+//! RocksDB storage engine with MVCC, WAL, branching, and vector indexes.
 
 #![allow(deprecated)]
 
@@ -24,6 +24,7 @@ pub(crate) mod branch_freeze;
 pub(crate) mod branch_view;
 mod catalog;
 pub mod catalog_history;
+pub mod commit_bus;
 #[cfg(test)]
 pub(crate) use catalog::BRANCH_FK_CACHE_HITS;
 mod copy_marker;
@@ -48,6 +49,7 @@ mod lock_manager;
 mod materialized_view;
 mod mv_auto_refresh;
 pub(crate) mod mv_delta;
+pub(crate) mod mv_delta_apply;
 mod mv_incremental;
 mod mv_scheduler;
 mod mv_system_views;
