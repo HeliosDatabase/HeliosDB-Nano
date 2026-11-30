@@ -272,6 +272,9 @@ impl ReplShell {
             }
             Err(e) => {
                 eprintln!("{}", formatter::format_error(&e.to_string()));
+                if e.is_retryable() {
+                    eprintln!("retryable: yes");
+                }
             }
         }
         false
@@ -355,6 +358,9 @@ impl ReplShell {
             }
             Err(e) => {
                 eprintln!("{}", formatter::format_error(&e.to_string()));
+                if e.is_retryable() {
+                    eprintln!("retryable: yes");
+                }
             }
         }
     }

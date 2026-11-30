@@ -2551,6 +2551,8 @@ pub struct StorageEngine {
     /// Write-write conflict registry (R0.2): first-committer-wins
     /// validation for snapshot-isolation transactions.
     conflict_registry: Arc<super::conflict::WriteConflictRegistry>,
+    /// Commit-time backward validation registry (`SERIALIZABLE`) and `H1` snapshot probe log.
+    serializable_registry: Arc<super::serializable::SerializableRegistry>,
     /// Census of explicit transactions holding staged (uncommitted) writes.
     /// One atomic load tells a reader whether the eagerly-maintained PK ART
     /// index may contain rows it must not see — see
@@ -4377,6 +4379,11 @@ impl StorageEngine {
             None
         };
 
+        let serializable_registry = Arc::new(super::serializable::SerializableRegistry::new(
+            config.storage.serializable_read_set_limit,
+            config.storage.serializable_write_log_limit,
+            config.storage.serializable_autocommit_retries,
+        ));
         let engine = Self {
             instance_id,
             db: Arc::clone(&db),
@@ -4387,6 +4394,7 @@ impl StorageEngine {
             vector_indexes: Arc::new(vector_indexes),
             snapshot_manager,
             conflict_registry,
+            serializable_registry,
             write_census: Arc::new(super::UncommittedWriteCensus::new()),
             table_locks,
             row_locks: Arc::new(super::row_locks::RowLocks::new()),
@@ -4459,6 +4467,14 @@ impl StorageEngine {
         // store this engine never writes moves its epochs through its applier.
         if writes {
             engine.wire_layout_hook();
+            engine
+                .gate
+                .install_serializable(super::write_gate::SerializableGateWiring {
+                    registry: Arc::clone(&engine.serializable_registry),
+                    conflict_registry: Arc::clone(&engine.conflict_registry),
+                    clock: Arc::clone(&engine.timestamp),
+                    table_locks: Arc::clone(&engine.table_locks),
+                });
         }
 
         // Load counters from storage
@@ -4770,6 +4786,11 @@ impl StorageEngine {
         gate.install_counter_values(Arc::clone(&row_counters));
         let vector_indexes = Arc::new(VectorIndexManager::new());
         vector_indexes.set_persistent_key_manager(key_manager.clone());
+        let serializable_registry = Arc::new(super::serializable::SerializableRegistry::new(
+            config.storage.serializable_read_set_limit,
+            config.storage.serializable_write_log_limit,
+            config.storage.serializable_autocommit_retries,
+        ));
         let engine = Self {
             instance_id,
             db: Arc::clone(&db),
@@ -4780,6 +4801,7 @@ impl StorageEngine {
             vector_indexes,
             snapshot_manager,
             conflict_registry,
+            serializable_registry,
             write_census: Arc::new(super::UncommittedWriteCensus::new()),
             table_locks,
             row_locks: Arc::new(super::row_locks::RowLocks::new()),
@@ -4850,6 +4872,14 @@ impl StorageEngine {
         };
         // Spec R5.6: before the store takes a write.
         engine.wire_layout_hook();
+        engine
+            .gate
+            .install_serializable(super::write_gate::SerializableGateWiring {
+                registry: Arc::clone(&engine.serializable_registry),
+                conflict_registry: Arc::clone(&engine.conflict_registry),
+                clock: Arc::clone(&engine.timestamp),
+                table_locks: Arc::clone(&engine.table_locks),
+            });
         Ok(engine)
     }
 
@@ -6454,6 +6484,7 @@ impl StorageEngine {
         // R0.2: embedded global-slot transactions read from a snapshot, so
         // complete those semantics with first-committer-wins validation.
         txn.set_conflict_registry(self.conflict_registry(), true);
+        txn.set_serializable_registry(Arc::clone(&self.serializable_registry));
         // ROADMAP_V5.md §1.8: every statement in an explicit transaction runs
         // with `skip_fast_paths = true`, which suppresses the per-statement
         // `log_data_*` calls, so COMMIT is the only place these writes can
@@ -6503,6 +6534,7 @@ impl StorageEngine {
         txn.set_write_watermarks(self.write_watermarks_arc());
         txn.set_vector_row_context(self.vector_row_context());
         txn.set_conflict_registry(self.conflict_registry(), false);
+        txn.set_serializable_registry(Arc::clone(&self.serializable_registry));
         // Autocommit statements log per statement; buffering those operations until the
         // commit lets them be written atomically with the data (or dropped on rollback).
         txn.set_statement_wal(self.wal.clone());
@@ -6694,6 +6726,16 @@ impl StorageEngine {
     /// engine (R0.2).
     pub fn conflict_registry(&self) -> Arc<super::conflict::WriteConflictRegistry> {
         Arc::clone(&self.conflict_registry)
+    }
+
+    /// Commit-time backward validation registry (`SERIALIZABLE`) and `H1` snapshot probe log.
+    pub fn serializable_registry(&self) -> &Arc<super::serializable::SerializableRegistry> {
+        &self.serializable_registry
+    }
+
+    /// Current engine timestamp without advancing the clock.
+    pub fn current_timestamp(&self) -> u64 {
+        *self.timestamp.read()
     }
 
     /// R4.3: build the version GC (recovers the persisted low watermark)
@@ -15330,11 +15372,6 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Get current timestamp (read-only)
-    pub fn current_timestamp(&self) -> u64 {
-        *self.timestamp.read()
-    }
-
     // --- Materialized View Management API ---
 
     /// Get a materialized view catalog reference
@@ -17709,17 +17746,20 @@ impl StorageEngine {
                     .plan
                     .stage_tuple(table_name, row_id, schema, Some(&tuple), &mut batch)?;
             }
-            let applied = self.write_direct_batch_observed(
-                batch,
-                Some(WalOperation::Insert {
-                    table: table_name.to_string(),
-                    key: key.clone(),
-                    tuple: logical_value.clone(),
-                }),
-                options,
-                claim._vector_write.as_mut(),
-                Some(&claim.attempt),
-            );
+            let applied = {
+                let _declared = super::serializable::audit::DeclaredWriteGuard::enter();
+                self.write_direct_batch_observed(
+                    batch,
+                    Some(WalOperation::Insert {
+                        table: table_name.to_string(),
+                        key: key.clone(),
+                        tuple: logical_value.clone(),
+                    }),
+                    options,
+                    claim._vector_write.as_mut(),
+                    Some(&claim.attempt),
+                )
+            };
             if let Some(side) = side_write {
                 side.finish(&self.db, applied.is_ok());
             }
@@ -17731,6 +17771,16 @@ impl StorageEngine {
             self.fence_uncertain_row_write(table_name, &claim.attempt, &written);
         }
         if let Some(timestamp) = version_timestamp {
+            if written.is_ok() || claim.attempt.outcome() != super::write_outcome::WriteOutcome::NotWritten {
+                let stamp = self.serializable_registry.make_stamp(timestamp);
+                self.serializable_registry.write_log().publish_rows(
+                    &stamp,
+                    super::table_locks::MAIN_LEVEL,
+                    table_name,
+                    &[row_id],
+                    self.serializable_registry.stats(),
+                );
+            }
             self.conflict_registry.end_commit(timestamp);
         }
         let (staged_version, replication_barrier) = written?;
@@ -17928,13 +17978,16 @@ impl StorageEngine {
                     .plan
                     .stage_tuple(table_name, row_id, schema, Some(&tuple), &mut batch)?;
             }
-            let applied = self.write_direct_batch_observed(
-                batch,
-                operation,
-                options,
-                claim._vector_write.as_mut(),
-                Some(&claim.attempt),
-            );
+            let applied = {
+                let _declared = super::serializable::audit::DeclaredWriteGuard::enter();
+                self.write_direct_batch_observed(
+                    batch,
+                    operation,
+                    options,
+                    claim._vector_write.as_mut(),
+                    Some(&claim.attempt),
+                )
+            };
             if let Some(side) = side_write {
                 side.finish(&self.db, applied.is_ok());
             }
@@ -17946,6 +17999,16 @@ impl StorageEngine {
             self.fence_uncertain_row_write(table_name, &claim.attempt, &written);
         }
         if let Some(timestamp) = version_timestamp {
+            if written.is_ok() || claim.attempt.outcome() != super::write_outcome::WriteOutcome::NotWritten {
+                let stamp = self.serializable_registry.make_stamp(timestamp);
+                self.serializable_registry.write_log().publish_rows(
+                    &stamp,
+                    super::table_locks::MAIN_LEVEL,
+                    table_name,
+                    &[row_id],
+                    self.serializable_registry.stats(),
+                );
+            }
             self.conflict_registry.end_commit(timestamp);
         }
         let (staged_version, replication_barrier) = written?;
@@ -18308,19 +18371,22 @@ impl StorageEngine {
             }
             publication.plan.write_call_started();
         }
-        let result = match batch_claim._vector_write.as_ref() {
-            Some(publication) => self.gate.write_observed(
-                &self.db,
-                batch,
-                self.memory_write_options.as_ref(),
-                &publication.attempt,
-            ),
-            None => self.gate.write_observed(
-                &self.db,
-                batch,
-                self.memory_write_options.as_ref(),
-                &batch_claim.attempt,
-            ),
+        let result = {
+            let _declared = commit_ts.map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
+            match batch_claim._vector_write.as_ref() {
+                Some(publication) => self.gate.write_observed(
+                    &self.db,
+                    batch,
+                    self.memory_write_options.as_ref(),
+                    &publication.attempt,
+                ),
+                None => self.gate.write_observed(
+                    &self.db,
+                    batch,
+                    self.memory_write_options.as_ref(),
+                    &batch_claim.attempt,
+                ),
+            }
         };
         drop(columnar_guard);
         drop(counter_guard);
@@ -18347,6 +18413,17 @@ impl StorageEngine {
             // it immediately (the durable `vmeta:` key is already in the batch).
             if let Some((first, last)) = vrange {
                 self.snapshot_manager.record_copy_marker(table_name, first, last, ts);
+            }
+            if self.serializable_registry.should_publish() {
+                let stamp = self.serializable_registry.make_stamp(ts);
+                let row_ids: Vec<u64> = indexed_rows.iter().map(|(rid, _)| *rid).collect();
+                self.serializable_registry.write_log().publish_rows(
+                    &stamp,
+                    super::table_locks::MAIN_LEVEL,
+                    table_name,
+                    &row_ids,
+                    self.serializable_registry.stats(),
+                );
             }
         }
         // The batch is applied and published: REPEATABLE READ snapshots may proceed.
@@ -19125,6 +19202,7 @@ impl StorageEngine {
                 Some(ts) => self.note_committed_write(table_name, ts),
                 None => self.invalidate_write_watermark(table_name),
             }
+            let _declared = timestamp.map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
             match (log_entry, &self.wal) {
                 (true, Some(wal)) => {
                     let operation = match image {
@@ -19183,6 +19261,16 @@ impl StorageEngine {
             self.fence_uncertain_row_write(table_name, &attempt, &written);
         }
         if let Some(ts) = timestamp {
+            if written.is_ok() || attempt.outcome() != super::write_outcome::WriteOutcome::NotWritten {
+                let stamp = self.serializable_registry.make_stamp(ts);
+                self.serializable_registry.write_log().publish_rows(
+                    &stamp,
+                    super::table_locks::MAIN_LEVEL,
+                    table_name,
+                    &[row_id],
+                    self.serializable_registry.stats(),
+                );
+            }
             self.conflict_registry.end_commit(ts);
         }
         // Moved after a failure too: the write may have reached RocksDB.
@@ -19488,6 +19576,28 @@ impl StorageEngine {
     /// write to a row changed since does.
     pub(crate) fn scan_table_at_transaction_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
         self.scan_snapshot(table_name, snapshot_ts)
+    }
+
+    /// Reconstruct and shape a single row's `Tuple` at `snapshot_ts` for `SERIALIZABLE`
+    /// predicate validation and `H1` snapshot-validated index probes.
+    pub(crate) fn read_row_version(&self, table_name: &str, row_id: u64, snapshot_ts: u64) -> Result<Option<Tuple>> {
+        self.check_table_readable(table_name)?;
+        if !self.config.storage.time_travel_enabled {
+            let schema = self.catalog().get_table_schema(table_name)?;
+            return self.get_row_by_id(table_name, row_id, &schema);
+        }
+        let Some(mut tuple) = self
+            .snapshot_manager
+            .read_row_tuple_at_snapshot(table_name, row_id, snapshot_ts)?
+        else {
+            return Ok(None);
+        };
+        if self.null_pad_snapshot_schema() {
+            if let Ok(schema) = self.catalog().get_table_schema(table_name) {
+                self.shape_row(table_name, schema.columns.len(), &mut tuple)?;
+            }
+        }
+        Ok(Some(tuple))
     }
 
     /// Spec R5.5: refuse a read of `table_name` at `snapshot_ts` from before a cut of

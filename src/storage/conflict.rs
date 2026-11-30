@@ -359,6 +359,97 @@ impl WriteConflictRegistry {
         self.applied_watermark.load(Ordering::Acquire)
     }
 
+    /// Highest commit timestamp guaranteed to have no pending commit at or below it
+    /// across BOTH the main write-set ring and the INSERT-only ring.
+    pub fn applied_watermark_combined(&self) -> u64 {
+        let mut bound = self
+            .applied_watermark
+            .load(Ordering::Acquire)
+            .max(self.insert_ledger.as_ref().map_or(0, |l| l.applied_watermark()));
+        if let Some(p) = self.lowest_pending_ts() {
+            bound = bound.min(p.saturating_sub(1));
+        }
+        if let Some(ledger) = &self.insert_ledger {
+            if let Some(p) = ledger.lowest_pending_ts() {
+                bound = bound.min(p.saturating_sub(1));
+            }
+        }
+        bound
+    }
+
+    fn lowest_pending_ts(&self) -> Option<u64> {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        loop {
+            let t = self.tail.load(Ordering::Acquire);
+            let h = self.head.load(Ordering::Acquire);
+            let mut s = t;
+            let mut found = None;
+            while s != h {
+                let v = self.slot(s).load(Ordering::Acquire);
+                if slot_is_pending(v) {
+                    found = Some(slot_ts(v));
+                    break;
+                }
+                s += 1;
+            }
+            if self.tail.load(Ordering::Acquire) == t {
+                return found;
+            }
+        }
+    }
+
+    /// Wait with `timeout` until every announced commit at or below `target_ts` (in both
+    /// the write-set ring and the INSERT-only ring) has finished applying.
+    pub fn wait_applied_at_or_below(
+        &self,
+        target_ts: u64,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<(), ()> {
+        let deadline = std::time::Instant::now() + timeout;
+        self.wait_ring_at_or_below(target_ts, deadline)?;
+        if let Some(ledger) = &self.insert_ledger {
+            ledger.wait_ring_at_or_below(target_ts, deadline)?;
+        }
+        Ok(())
+    }
+
+    fn wait_ring_at_or_below(&self, target_ts: u64, deadline: std::time::Instant) -> std::result::Result<(), ()> {
+        if self.pending_count.load(Ordering::Acquire) == 0
+            || self.applied_watermark.load(Ordering::Acquire) >= target_ts
+            || !self.has_pending_at_or_below(target_ts)
+        {
+            return Ok(());
+        }
+        for _ in 0..BARRIER_SPINS {
+            std::thread::yield_now();
+            if !self.has_pending_at_or_below(target_ts) {
+                return Ok(());
+            }
+        }
+        crate::runtime_offload::off_worker(|| {
+            let mut guard = self.barrier_lock.lock();
+            self.barrier_waiters.fetch_add(1, Ordering::Relaxed);
+            let res = loop {
+                fence(Ordering::SeqCst);
+                if !self.has_pending_at_or_below(target_ts) {
+                    break Ok(());
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break Err(());
+                }
+                let wait_slice = deadline
+                    .saturating_duration_since(now)
+                    .min(std::time::Duration::from_millis(25));
+                let _ = self.barrier_cv.wait_for(&mut guard, wait_slice);
+            };
+            self.barrier_waiters.fetch_sub(1, Ordering::Relaxed);
+            res
+        })
+    }
+
     /// Announce a commit whose write set is about to be validated/applied.
     /// MUST be paired with `end_commit` on every path (use try/finally
     /// discipline in the caller). Called with strictly increasing

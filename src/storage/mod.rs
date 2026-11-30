@@ -65,6 +65,8 @@ pub mod replication_wait;
 pub(crate) mod row_shape;
 // Spec R5.4 (P12): per-row write locks and per-table change epochs.
 pub mod row_locks;
+/// Commit-time backward validation (`SERIALIZABLE`) and snapshot-validated index probes (`H1`).
+pub mod serializable;
 pub mod statistics;
 mod stats;
 // Spec P3.1: archived WAL segments of an encrypted dataset are sealed with
@@ -77,6 +79,7 @@ pub(crate) mod table_locks;
 // read under its definition now (`meta:table_layout:`).
 pub(crate) mod table_layout;
 mod transaction;
+pub(crate) use transaction::StatementQueryReadGuard;
 mod vector_index;
 pub mod version_gc;
 mod view_catalog;

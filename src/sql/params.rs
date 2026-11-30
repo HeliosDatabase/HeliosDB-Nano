@@ -646,12 +646,6 @@ pub fn fixed_value(name: &str) -> Option<String> {
         "datestyle" => "ISO, MDY",
         "timezone" => "UTC",
         "standard_conforming_strings" | "integer_datetimes" | "is_superuser" => "on",
-        "transaction_isolation" | "default_transaction_isolation" => "read committed",
-        "transaction_read_only" | "default_transaction_read_only" => {
-            return Some(on_off(
-                crate::standby_posture::in_recovery(None) || crate::standby_posture::is_fenced(),
-            ))
-        }
         "in_hot_standby" => return Some(on_off(crate::standby_posture::in_recovery(None))),
         _ => return None,
     };
@@ -727,6 +721,31 @@ pub fn current_value(name: &str) -> Option<String> {
         return Some(fixed);
     }
     match name {
+        "transaction_isolation" => {
+            return Some(
+                crate::session_scoped_state_tls()
+                    .map(|state| state.transaction_isolation_pg().to_string())
+                    .unwrap_or_else(|| "read committed".to_string()),
+            )
+        }
+        "default_transaction_isolation" => {
+            return Some(
+                crate::session_scoped_state_tls()
+                    .map(|state| state.default_transaction_isolation_pg().to_string())
+                    .unwrap_or_else(|| "read committed".to_string()),
+            )
+        }
+        "transaction_read_only" => {
+            let forced = crate::standby_posture::in_recovery(None) || crate::standby_posture::is_fenced();
+            let session_ro = crate::session_scoped_state_tls().is_some_and(|state| state.transaction_read_only());
+            return Some(on_off(forced || session_ro));
+        }
+        "default_transaction_read_only" => {
+            let forced = crate::standby_posture::in_recovery(None) || crate::standby_posture::is_fenced();
+            let session_ro =
+                crate::session_scoped_state_tls().is_some_and(|state| state.default_transaction_read_only());
+            return Some(on_off(forced || session_ro));
+        }
         "application_name" => {
             return Some(
                 crate::session_scoped_state_tls()

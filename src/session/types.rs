@@ -216,8 +216,29 @@ pub struct Session {
     pub id: SessionId,
     /// User who owns this session
     pub user_id: UserId,
-    /// Transaction isolation level for this session
+    /// Effective isolation level of the active transaction (or `default_isolation` when idle).
     pub isolation_level: IsolationLevel,
+    /// Session default isolation level (honoured on plain `BEGIN`; not altered by `BEGIN ISOLATION LEVEL ...`).
+    pub default_isolation: IsolationLevel,
+    /// True when the session default was set to `READ UNCOMMITTED` (served as `ReadCommitted`).
+    pub default_read_uncommitted: bool,
+    /// Session default `READ ONLY` characteristic (`SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`).
+    pub default_read_only: bool,
+    /// Session default `DEFERRABLE` characteristic.
+    pub default_deferrable: bool,
+    /// Pending one-shot characteristics from `SET TRANSACTION ...` (MySQL pre-BEGIN).
+    pub next_txn_modes: super::isolation::TransactionModes,
+    /// True when the currently open transaction was requested as `READ UNCOMMITTED`.
+    pub txn_read_uncommitted: bool,
+    /// True when the currently open transaction is `READ ONLY`.
+    pub txn_read_only: bool,
+    /// True when the currently open transaction is `DEFERRABLE`.
+    pub txn_deferrable: bool,
+    /// True once at least one query/DML statement has executed inside the open transaction
+    /// (`SET TRANSACTION` after this point is refused with SQLSTATE 25001).
+    pub txn_query_started: bool,
+    /// Last commit timestamp allocated by a committed transaction on this session (diagnostics/history checker).
+    pub last_commit_ts: u64,
     /// R1.3-p2: per-session `synchronous_commit` override (PostgreSQL-
     /// compatible: `SET synchronous_commit = off|on`). `None` inherits
     /// `storage.durable_commit`; `Some(false)` skips the group-fsync wait
@@ -316,6 +337,16 @@ impl Session {
             id: SessionId::new(),
             user_id,
             isolation_level,
+            default_isolation: isolation_level,
+            default_read_uncommitted: false,
+            default_read_only: false,
+            default_deferrable: false,
+            next_txn_modes: super::isolation::TransactionModes::default(),
+            txn_read_uncommitted: false,
+            txn_read_only: false,
+            txn_deferrable: false,
+            txn_query_started: false,
+            last_commit_ts: 0,
             synchronous_commit: None,
             fast_autocommit: false,
             current_schema: None,

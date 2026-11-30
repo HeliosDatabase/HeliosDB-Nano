@@ -268,7 +268,7 @@ pub static VARS: &[VarDef] = &[
     v("system_time_zone", "UTC", Rule::ReadOnly, "read only"),
     v("time_zone", "SYSTEM", Rule::TimeZone, "UTC only (SYSTEM, UTC, +00:00): sessions run in UTC"),
     v("tmp_table_size", "16777216", INT_ANY, NO_EFFECT),
-    v("transaction_isolation", "READ-COMMITTED", Rule::Isolation, "the isolation level of this session's next transactions"),
+    v("transaction_isolation", "REPEATABLE-READ", Rule::Isolation, "the isolation level of this session's next transactions"),
     v("transaction_read_only", "OFF", Rule::Bool, "ON: this session's next transactions refuse writes (error 1792)"),
     v("unique_checks", "ON", Rule::Bool, "no effect in Nano: unique constraints are always checked"),
     v("version", "", Rule::ReadOnly, "read only"),

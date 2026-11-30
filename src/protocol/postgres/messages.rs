@@ -164,6 +164,9 @@ pub enum BackendMessage {
         detail: Option<String>,
         hint: Option<String>,
         position: Option<i32>,
+        /// `s` and `t`: optional PostgreSQL schema and table names (e.g. on 40001).
+        schema_name: Option<String>,
+        table_name: Option<String>,
         /// `F` and `R`: the PostgreSQL source file and routine that raises the
         /// same error, where a driver keys its recovery on them (decision 2(h):
         /// asyncpg and pgjdbc re-prepare on `R = RevalidateCachedQuery`).
@@ -710,6 +713,8 @@ impl BackendMessage {
                 detail,
                 hint,
                 position,
+                schema_name,
+                table_name,
                 source,
             } => {
                 buf.put_u8(BackendMessageType::ErrorResponse as u8);
@@ -731,6 +736,12 @@ impl BackendMessage {
                 }
                 if let Some(p) = &position_text {
                     len += 1 + p.len() + 1; // P field
+                }
+                if let Some(s) = schema_name {
+                    len += 1 + s.len() + 1; // s field
+                }
+                if let Some(t) = table_name {
+                    len += 1 + t.len() + 1; // t field
                 }
                 if let Some((file, routine)) = source {
                     len += 1 + file.len() + 1; // F field
@@ -762,6 +773,14 @@ impl BackendMessage {
                 if let Some(p) = &position_text {
                     buf.put_u8(b'P');
                     write_cstring(buf, p);
+                }
+                if let Some(s) = schema_name {
+                    buf.put_u8(b's');
+                    write_cstring(buf, s);
+                }
+                if let Some(t) = table_name {
+                    buf.put_u8(b't');
+                    write_cstring(buf, t);
                 }
                 if let Some((file, routine)) = source {
                     buf.put_u8(b'F');
@@ -950,6 +969,8 @@ mod tests {
                     detail: Some("detail".to_string()),
                     hint: Some("hint".to_string()),
                     position,
+                    schema_name: Some("public".to_string()),
+                    table_name: Some("accounts".to_string()),
                     source,
                 }
                 .encode(&mut buf);

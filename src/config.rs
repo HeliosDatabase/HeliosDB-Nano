@@ -1438,6 +1438,27 @@ pub struct StorageConfig {
     /// `None` = 1 MiB (1048576).
     #[serde(default)]
     pub rocksdb_bytes_per_sync: Option<u64>,
+    /// Per-transaction read-set memory cap for `SERIALIZABLE` validation (default 4 MiB).
+    #[serde(default = "default_serializable_read_set_limit")]
+    pub serializable_read_set_limit: usize,
+    /// Engine-wide committed write-log memory cap for `SERIALIZABLE` validation (default 64 MiB).
+    #[serde(default = "default_serializable_write_log_limit")]
+    pub serializable_write_log_limit: usize,
+    /// Maximum transparent retries for single-statement autocommit writes on `40001` (default 3).
+    #[serde(default = "default_serializable_autocommit_retries")]
+    pub serializable_autocommit_retries: usize,
+}
+
+fn default_serializable_read_set_limit() -> usize {
+    4 * 1024 * 1024
+}
+
+fn default_serializable_write_log_limit() -> usize {
+    64 * 1024 * 1024
+}
+
+fn default_serializable_autocommit_retries() -> usize {
+    3
 }
 
 fn default_slow_query_threshold() -> Option<u64> {
@@ -1746,9 +1767,7 @@ impl Default for StorageConfig {
             query_timeout_ms: None,      // Unlimited by default
             statement_timeout_ms: None,  // Unlimited by default
             transaction_isolation: TransactionIsolation::ReadCommitted, // PostgreSQL default
-            // #103: warn (never silently accept) that SERIALIZABLE is served
-            // as snapshot isolation. `"error"` refuses it instead.
-            serializable_policy: SerializablePolicy::Warn,
+            serializable_policy: SerializablePolicy::Enforce,
             partition_policy: PartitionPolicy::Warn,
             slow_query_threshold_ms: Some(1000), // 1 second default
             logical_wal_per_statement: false,    // rely on RocksDB WAL at commit (see field docs)
@@ -1774,6 +1793,9 @@ impl Default for StorageConfig {
             rocksdb_level0_file_num_compaction_trigger: None,
             rocksdb_max_background_jobs: None,
             rocksdb_bytes_per_sync: None,
+            serializable_read_set_limit: default_serializable_read_set_limit(),
+            serializable_write_log_limit: default_serializable_write_log_limit(),
+            serializable_autocommit_retries: default_serializable_autocommit_retries(),
         }
     }
 }
@@ -1958,72 +1980,41 @@ pub enum CompressionType {
 
 /// Transaction isolation level
 ///
-/// Controls how transactions see concurrent changes from other transactions.
-/// HeliosDB-Nano implements SNAPSHOT ISOLATION. Read the per-variant docs
-/// before choosing: `RepeatableRead` and `Serializable` are the SAME level
-/// here, and `Serializable` is **not** serializable (task #103).
+/// Controls how transactions see concurrent changes from other transactions:
+/// `ReadCommitted` (per-statement snapshot), `RepeatableRead` (snapshot
+/// isolation with first-committer-wins write-write conflict detection), and
+/// `Serializable` (serializable snapshot isolation with read-set and predicate
+/// validation when `storage.serializable_policy = "enforce"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TransactionIsolation {
-    /// Read Uncommitted (not recommended)
-    ///
-    /// Transactions can see uncommitted changes from other transactions (dirty reads).
-    /// Not fully supported - maps to ReadCommitted for safety.
+    /// Read Uncommitted (maps to ReadCommitted; dirty reads are never served).
+    #[serde(alias = "read_uncommitted", alias = "read uncommitted")]
     ReadUncommitted,
-    /// Read Committed (PostgreSQL default)
-    ///
-    /// Transactions only see committed changes from other transactions.
-    /// Each statement sees a fresh snapshot at statement start.
+    /// Read Committed (PostgreSQL default): each statement sees a fresh
+    /// snapshot at statement start.
+    #[serde(alias = "read_committed", alias = "read committed")]
     ReadCommitted,
-    /// Repeatable Read — i.e. SNAPSHOT ISOLATION.
-    ///
-    /// The transaction reads one consistent snapshot taken at BEGIN, so no
-    /// dirty reads and no non-repeatable reads. Concurrent writers to the same
-    /// row are resolved first-committer-wins: the loser aborts with a
-    /// `40001 serialization_failure`.
-    ///
-    /// WRITE SKEW is permitted — two transactions may each read a set the
-    /// other is about to change, and both commit.
+    /// Repeatable Read (snapshot isolation): one snapshot taken at transaction
+    /// start, with first-committer-wins write-write validation (`40001`).
+    #[serde(alias = "repeatable_read", alias = "repeatable read")]
     RepeatableRead,
-    /// Serializable — **accepted as a name, served as SNAPSHOT ISOLATION**.
-    ///
-    /// Task #103: HeliosDB-Nano has no read-set tracking and no
-    /// dangerous-structure detection (no SSI), so this level is byte-identical
-    /// to [`TransactionIsolation::RepeatableRead`] — same snapshot, same
-    /// first-committer-wins write-write validation, and the same WRITE SKEW
-    /// exposure. The classic anomaly it does NOT prevent:
-    ///
-    /// ```text
-    /// -- both transactions read the same rows, each then writes a DIFFERENT one
-    /// T1: BEGIN; SELECT count(*) FROM doctors WHERE on_call;  -- 2
-    /// T2: BEGIN; SELECT count(*) FROM doctors WHERE on_call;  -- 2
-    /// T1: UPDATE doctors SET on_call=false WHERE name='alice'; COMMIT;
-    /// T2: UPDATE doctors SET on_call=false WHERE name='bob';   COMMIT;
-    /// -- PostgreSQL SERIALIZABLE: one transaction aborts (40001).
-    /// -- HeliosDB-Nano: BOTH commit; nobody is left on call.
-    /// ```
-    ///
-    /// Requesting this level raises a wire `WARNING` — or an error — according
-    /// to [`SerializablePolicy`] (`storage.serializable_policy`).
+    /// Serializable: serializable snapshot isolation (`40001` on read-write and
+    /// write-write cycles) when `storage.serializable_policy = "enforce"` (the
+    /// default); governed by [`SerializablePolicy`] under `"warn"` or `"error"`.
+    #[serde(alias = "serializable")]
     Serializable,
 }
 
-/// Task #103: how a request for `SERIALIZABLE` isolation is answered.
-///
-/// `SERIALIZABLE` is served as snapshot isolation (see
-/// [`TransactionIsolation::Serializable`]). Rather than silently accept a level
-/// it does not implement, the engine either says so or refuses. There is
-/// deliberately NO "silent" variant: the point of the knob is that a client
-/// asking for serializability is never left believing it got it.
+/// How a request for `SERIALIZABLE` isolation is answered (`storage.serializable_policy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SerializablePolicy {
-    /// Default. Run the transaction (as snapshot isolation) and warn: a
-    /// PostgreSQL `WARNING` notice on the wire naming write skew, plus a
-    /// server-log `WARN` line.
+    /// Default in 5.0: full commit-time backward validation for `SERIALIZABLE`.
+    Enforce,
+    /// Deprecated: run as snapshot isolation and emit a wire `WARNING` notice.
     Warn,
-    /// Refuse `BEGIN … ISOLATION LEVEL SERIALIZABLE` with an error, for
-    /// deployments that need the real guarantee or nothing.
+    /// Deprecated: refuse `BEGIN ... ISOLATION LEVEL SERIALIZABLE` with an error.
     Error,
 }
 
@@ -2032,20 +2023,17 @@ impl<'de> Deserialize<'de> for SerializablePolicy {
     where
         D: serde::Deserializer<'de>,
     {
-        // Hand-rolled (not derived), like `SnapshotSchemaEvolution`: a typo in
-        // a knob whose whole job is honesty must fail config parse loudly
-        // rather than fall back to a default the operator did not choose.
         let raw = String::deserialize(deserializer)?;
         match raw.as_str() {
+            "enforce" => Ok(SerializablePolicy::Enforce),
             "warn" => Ok(SerializablePolicy::Warn),
             "error" => Ok(SerializablePolicy::Error),
             "silent" | "accept" | "off" => Err(serde::de::Error::custom(
-                "storage.serializable_policy has no silent-accept value: SERIALIZABLE is served as \
-                 snapshot isolation and does not prevent write skew, so the request is always \
-                 reported. Use \"warn\" (the default) or \"error\"",
+                "storage.serializable_policy has no silent-accept value: use \"enforce\" (the default), \
+                 or deprecated \"warn\" / \"error\"",
             )),
             other => Err(serde::de::Error::custom(format!(
-                "invalid storage.serializable_policy '{}': expected \"warn\" or \"error\"",
+                "invalid storage.serializable_policy '{}': expected \"enforce\", \"warn\" or \"error\"",
                 other
             ))),
         }
@@ -3940,10 +3928,13 @@ redirect_uri = "http://localhost:8080/auth/v1/callback"
     // ------------------------------------------------------------------
 
     #[test]
-    fn test_serializable_policy_defaults_to_warn() {
-        // The default must never be "accept silently": a client asking for a
-        // level the engine does not implement has to be told.
-        assert_eq!(StorageConfig::default().serializable_policy, SerializablePolicy::Warn);
+    fn test_serializable_policy_defaults_to_enforce() {
+        assert_eq!(
+            StorageConfig::default().serializable_policy,
+            SerializablePolicy::Enforce
+        );
+        let config = Config::from_toml_str("[storage]\nserializable_policy = \"enforce\"\n").expect("parse");
+        assert_eq!(config.storage.serializable_policy, SerializablePolicy::Enforce);
     }
 
     #[test]

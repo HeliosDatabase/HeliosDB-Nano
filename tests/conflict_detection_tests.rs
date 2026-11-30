@@ -32,7 +32,7 @@ fn lost_update_aborts_under_repeatable_read() {
     db.execute_in_session(b, "UPDATE t SET v = 150 WHERE id = 1").unwrap();
     let err = db.commit_transaction_for_session(b).unwrap_err();
     assert!(
-        err.to_string().contains("serialization failure"),
+        err.is_serialization_failure(),
         "expected serialization failure, got: {err}"
     );
 
@@ -99,7 +99,7 @@ fn embedded_global_transaction_validates() {
         .and_then(|_| db.execute("COMMIT"))
         .unwrap_err();
     assert!(
-        err.to_string().contains("serialization failure"),
+        err.is_serialization_failure(),
         "expected serialization failure, got: {err}"
     );
     let _ = db.execute("ROLLBACK");
@@ -129,7 +129,7 @@ fn a_wait_for_this_threads_own_global_transaction_is_refused() {
         "refused at once, not at the lock timeout"
     );
     assert!(
-        err.to_string().contains("serialization failure"),
+        err.is_serialization_failure(),
         "expected serialization failure, got: {err}"
     );
     let _ = db.rollback_transaction_for_session(s);
@@ -172,7 +172,7 @@ fn delete_conflicts_are_detected() {
     db.commit_transaction_for_session(a).unwrap();
     db.execute_in_session(b, "DELETE FROM t WHERE id = 1").unwrap();
     let err = db.commit_transaction_for_session(b).unwrap_err();
-    assert!(err.to_string().contains("serialization failure"));
+    assert!(err.is_serialization_failure());
 
     db.destroy_session(a).unwrap();
     db.destroy_session(b).unwrap();
@@ -230,8 +230,9 @@ fn wire_serialization_failure_maps_to_40001_text() {
     db.commit_transaction_for_session(a).unwrap();
     db.execute_in_session(b, "UPDATE t SET v = 2 WHERE id = 1").unwrap();
     let err = db.commit_transaction_for_session(b).unwrap_err();
-    assert!(err.to_string().contains("serialization failure"));
-    assert!(err.to_string().contains("retry"));
+    assert!(err.is_serialization_failure(), "{err}");
+    assert!(err.is_retryable());
+    assert!(err.to_string().contains("could not serialize access"));
     db.destroy_session(a).unwrap();
     db.destroy_session(b).unwrap();
 }

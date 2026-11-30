@@ -260,6 +260,74 @@ pub struct WriteGate {
     /// Writes of main's index-definition records (`meta:index:{name}`), and
     /// the table each names ([`IndexDefinitionWrites`]).
     index_definition_writes: IndexDefinitionWrites,
+    /// Optional serializable Layer-3 safety-net and schema-change publisher.
+    serializable: OnceLock<SerializableGateWiring>,
+}
+
+/// Engine handles allowing `WriteGate` to publish Layer-3 coarse row writes and
+/// layout `Schema { owner }` entries into the serializable write log.
+pub(crate) struct SerializableGateWiring {
+    pub registry: Arc<super::serializable::SerializableRegistry>,
+    pub conflict_registry: Arc<super::conflict::WriteConflictRegistry>,
+    pub clock: Arc<parking_lot::RwLock<u64>>,
+    pub table_locks: Arc<super::table_locks::TableLocks>,
+}
+
+impl std::fmt::Debug for SerializableGateWiring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SerializableGateWiring").finish_non_exhaustive()
+    }
+}
+
+struct PendingGateStamp<'a> {
+    conflict_registry: &'a super::conflict::WriteConflictRegistry,
+    stamp: super::serializable::write_log::CommitStamp,
+}
+
+impl Drop for PendingGateStamp<'_> {
+    fn drop(&mut self) {
+        self.conflict_registry.end_commit(self.stamp.ts);
+    }
+}
+
+fn parse_gate_row_table(key: &[u8]) -> Option<(u64, &str)> {
+    if let Some(rest) = key.strip_prefix(b"data:") {
+        let s = std::str::from_utf8(rest).ok()?;
+        let pos = s.rfind(':')?;
+        let table = &s[..pos];
+        let row_part = &s[pos + 1..];
+        if !table.is_empty() && !row_part.is_empty() && row_part.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((super::table_locks::MAIN_LEVEL, table));
+        }
+        return None;
+    }
+    let rest = key.strip_prefix(b"bdata:").or_else(|| key.strip_prefix(b"bdel:"))?;
+    let s = std::str::from_utf8(rest).ok()?;
+    let (lvl_str, after_lvl) = s.split_once(':')?;
+    let level = lvl_str.parse::<u64>().ok()?;
+    let pos = after_lvl.rfind(':')?;
+    let table = &after_lvl[..pos];
+    if table.is_empty() {
+        return None;
+    }
+    Some((level, table))
+}
+
+struct UndeclaredBatchCollector {
+    tables: std::collections::BTreeSet<(u64, String)>,
+}
+
+impl rocksdb::WriteBatchIterator for UndeclaredBatchCollector {
+    fn put(&mut self, key: Box<[u8]>, _value: Box<[u8]>) {
+        if let Some((lvl, tbl)) = parse_gate_row_table(&key) {
+            self.tables.insert((lvl, tbl.to_string()));
+        }
+    }
+    fn delete(&mut self, key: Box<[u8]>) {
+        if let Some((lvl, tbl)) = parse_gate_row_table(&key) {
+            self.tables.insert((lvl, tbl.to_string()));
+        }
+    }
 }
 
 /// The prefix of main's index-definition records (`meta:index:{name}`).
@@ -840,6 +908,7 @@ impl WriteGate {
             constraint_writes: ConstraintWrites::default(),
             index_definition_writes: IndexDefinitionWrites::default(),
             constraint_records_sealed: AtomicBool::new(false),
+            serializable: OnceLock::new(),
         })
     }
 
@@ -1059,6 +1128,39 @@ impl WriteGate {
         let _ = self.layout.set(LayoutWiring { epochs, hook });
     }
 
+    pub(crate) fn install_serializable(&self, wiring: SerializableGateWiring) {
+        let _ = self.serializable.set(wiring);
+    }
+
+    fn allocate_gate_stamp<'a>(&'a self, wiring: &'a SerializableGateWiring) -> PendingGateStamp<'a> {
+        let mut ts = wiring.clock.write();
+        *ts += 1;
+        let commit_ts = *ts;
+        wiring.conflict_registry.begin_commit(commit_ts);
+        let stamp = wiring.registry.make_stamp(commit_ts);
+        PendingGateStamp {
+            conflict_registry: &wiring.conflict_registry,
+            stamp,
+        }
+    }
+
+    fn undeclared_batch_tables(&self, batch: &WriteBatch) -> Vec<(u64, String)> {
+        if super::serializable::audit::is_write_declared() {
+            return Vec::new();
+        }
+        let Some(wiring) = self.serializable.get() else {
+            return Vec::new();
+        };
+        if !wiring.registry.should_publish() {
+            return Vec::new();
+        }
+        let mut collector = UndeclaredBatchCollector {
+            tables: std::collections::BTreeSet::new(),
+        };
+        batch.iterate(&mut collector);
+        collector.tables.into_iter().collect()
+    }
+
     /// Spec R5.6: the tables a layout key names, into `tables`.
     fn layout_tables_of(
         wiring: &LayoutWiring,
@@ -1197,6 +1299,26 @@ impl WriteGate {
     fn end_layout_change(&self, change: LayoutChange) {
         if change.is_empty() {
             return;
+        }
+        if let Some(ser) = self.serializable.get() {
+            if ser.registry.should_publish() {
+                let owner = ser.table_locks.current_owner_id().unwrap_or(0);
+                let pending = self.allocate_gate_stamp(ser);
+                for table in change.tables() {
+                    ser.registry.write_log().publish_schema(
+                        &pending.stamp,
+                        super::table_locks::MAIN_LEVEL,
+                        &table,
+                        owner,
+                        ser.registry.stats(),
+                    );
+                }
+                for (level, table) in change.branch_tables() {
+                    ser.registry
+                        .write_log()
+                        .publish_schema(&pending.stamp, level, &table, owner, ser.registry.stats());
+                }
+            }
         }
         if let Some(wiring) = self.layout.get() {
             let tables = change.tables();
@@ -1549,6 +1671,13 @@ impl WriteGate {
             super::layout_epochs::at_durable_effect()?;
         }
         let (change, floors, constraints, index_definitions) = self.begin_batch_change(db, &batch)?;
+        let caller_loc = std::panic::Location::caller();
+        let undeclared_tables = self.undeclared_batch_tables(&batch);
+        let layer3_stamp = if !undeclared_tables.is_empty() {
+            self.serializable.get().map(|w| (w, self.allocate_gate_stamp(w)))
+        } else {
+            None
+        };
         let constraint_write = constraints.map(|delta| ConstraintWrite::begin(&self.constraint_writes, delta));
         let index_definition_write =
             index_definitions.map(|delta| IndexDefinitionWrite::begin(&self.index_definition_writes, delta));
@@ -1559,6 +1688,19 @@ impl WriteGate {
             drop(slot);
             applied
         };
+        if let Some((wiring, pending)) = layer3_stamp {
+            let loc_str = format!("{}:{}", caller_loc.file(), caller_loc.line());
+            for (level, table) in &undeclared_tables {
+                wiring.registry.write_log().publish_coarse(
+                    &pending.stamp,
+                    *level,
+                    table,
+                    Some(&loc_str),
+                    wiring.registry.stats(),
+                );
+            }
+            drop(pending);
+        }
         if let Some(constraint_write) = constraint_write {
             constraint_write.finish(applied.is_ok());
         }
@@ -1594,6 +1736,17 @@ impl WriteGate {
         // Spec R5.6: as `write`.
         super::layout_epochs::at_durable_effect()?;
         let change = self.begin_layout_change_of_key(key, Some(value));
+        let caller_loc = std::panic::Location::caller();
+        let point_layer3 = if !super::serializable::audit::is_write_declared() {
+            self.serializable
+                .get()
+                .filter(|w| w.registry.should_publish())
+                .and_then(|w| {
+                    parse_gate_row_table(key).map(|(lvl, tbl)| (w, lvl, tbl.to_string(), self.allocate_gate_stamp(w)))
+                })
+        } else {
+            None
+        };
         // Ends when this function returns, after RocksDB has.
         let _constraint_write = touches_constraint_records(key, None)
             .then(|| ConstraintWrite::begin(&self.constraint_writes, OwnerDelta::Unknown));
@@ -1639,6 +1792,17 @@ impl WriteGate {
             drop(slot);
             applied
         };
+        if let Some((wiring, lvl, tbl, pending)) = point_layer3 {
+            let loc_str = format!("{}:{}", caller_loc.file(), caller_loc.line());
+            wiring.registry.write_log().publish_coarse(
+                &pending.stamp,
+                lvl,
+                &tbl,
+                Some(&loc_str),
+                wiring.registry.stats(),
+            );
+            drop(pending);
+        }
         if let Some(index_definition_write) = index_definition_write {
             index_definition_write.finish(applied.is_ok());
         }
@@ -1666,6 +1830,17 @@ impl WriteGate {
         // Spec R5.6: as `write`.
         super::layout_epochs::at_durable_effect()?;
         let change = self.begin_layout_change_of_key(key, None);
+        let caller_loc = std::panic::Location::caller();
+        let point_layer3 = if !super::serializable::audit::is_write_declared() {
+            self.serializable
+                .get()
+                .filter(|w| w.registry.should_publish())
+                .and_then(|w| {
+                    parse_gate_row_table(key).map(|(lvl, tbl)| (w, lvl, tbl.to_string(), self.allocate_gate_stamp(w)))
+                })
+        } else {
+            None
+        };
         // Ends when this function returns, after RocksDB has.
         let _constraint_write = touches_constraint_records(key, None)
             .then(|| ConstraintWrite::begin(&self.constraint_writes, OwnerDelta::Unknown));
@@ -1691,6 +1866,17 @@ impl WriteGate {
             drop(slot);
             applied
         };
+        if let Some((wiring, lvl, tbl, pending)) = point_layer3 {
+            let loc_str = format!("{}:{}", caller_loc.file(), caller_loc.line());
+            wiring.registry.write_log().publish_coarse(
+                &pending.stamp,
+                lvl,
+                &tbl,
+                Some(&loc_str),
+                wiring.registry.stats(),
+            );
+            drop(pending);
+        }
         if let Some(index_definition_write) = index_definition_write {
             index_definition_write.finish(applied.is_ok());
         }

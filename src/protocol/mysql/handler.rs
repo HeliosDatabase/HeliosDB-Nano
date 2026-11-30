@@ -1477,6 +1477,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             })
             .unwrap_or_default();
         super::listener_started();
+        let _ = database.set_session_isolation(session_id, crate::session::IsolationLevel::RepeatableRead);
         Self {
             database,
             stream,
@@ -1508,7 +1509,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             txn_read_only: false,
             next_txn_isolation: None,
             next_txn_read_only: None,
-            applied_isolation: "READ-COMMITTED".to_string(),
+            applied_isolation: "REPEATABLE-READ".to_string(),
             questions: 0,
             backend_pid,
             kill_switch,
@@ -4481,9 +4482,18 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
     if lower.contains("current transaction is aborted") {
         return (1105, "25000"); // ER_UNKNOWN_ERROR number, invalid-transaction-state SQLSTATE
     }
-    if lower.contains("serialization failure") || lower.contains("deadlock") {
+    if err_msg.contains(crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER) {
+        return (1568, "25001");
+    }
+    if err_msg.contains(crate::error::READ_ONLY_SQL_TRANSACTION_MARKER) {
+        return (1792, "25006");
+    }
+    if lower.contains("could not serialize access")
+        || lower.contains("serialization failure")
+        || lower.contains("deadlock")
+    {
         // ER_LOCK_DEADLOCK — clients retry the transaction. Covers both the
-        // R0.2 first-committer-wins conflict ("serialization failure: ...")
+        // R0.2 first-committer-wins conflict, read/write serializable conflicts,
         // and the LockManager victim path ("Deadlock detected for
         // transaction N", storage/lock_manager.rs). MySQL reports SQLSTATE
         // 40001 for deadlocks (no 40P01 in MySQL).

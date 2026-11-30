@@ -439,6 +439,17 @@ pub struct SessionScopedState {
     /// `StorageEngine::is_bulk_load_mode` on per-row insert paths, so it has to
     /// be exactly this cheap.
     bulk_load_mode: AtomicI8,
+    /// Server-configured initial isolation code (`0` RC, `1` RU, `2` RR, `3` SER)
+    /// restored on `RESET ALL` / `DISCARD ALL`.
+    initial_isolation_code: AtomicI8,
+    /// Session default isolation code (`default_transaction_isolation`).
+    default_isolation_code: AtomicI8,
+    /// Active transaction isolation code (`-1` when idle -> falls back to `default_isolation_code`).
+    active_isolation_code: AtomicI8,
+    /// Session default read-only mode (`default_transaction_read_only`).
+    default_read_only: AtomicBool,
+    /// Active transaction read-only mode (`-1` when idle -> falls back to `default_read_only`).
+    active_read_only: AtomicI8,
     /// sprinter d03de7fc3b22 (the KEYSTONE): the tenant THIS connection is
     /// bound to, resolved once from the database name the client asked for (see
     /// `EmbeddedDatabase::bind_session_tenant`).
@@ -570,6 +581,11 @@ impl SessionScopedState {
             guc_overrides_present: AtomicBool::new(false),
             statement_timeout_ms: AtomicI64::new(GUC_TIMEOUT_UNSET),
             bulk_load_mode: AtomicI8::new(GUC_TRISTATE_UNSET),
+            initial_isolation_code: AtomicI8::new(0),
+            default_isolation_code: AtomicI8::new(0),
+            active_isolation_code: AtomicI8::new(GUC_TRISTATE_UNSET),
+            default_read_only: AtomicBool::new(false),
+            active_read_only: AtomicI8::new(GUC_TRISTATE_UNSET),
             gucs_saved: parking_lot::Mutex::new(None),
             tenant: parking_lot::RwLock::new(None),
             tenant_bound: AtomicBool::new(false),
@@ -620,6 +636,11 @@ impl SessionScopedState {
             guc_overrides_present: AtomicBool::new(false),
             statement_timeout_ms: AtomicI64::new(GUC_TIMEOUT_UNSET),
             bulk_load_mode: AtomicI8::new(GUC_TRISTATE_UNSET),
+            initial_isolation_code: AtomicI8::new(0),
+            default_isolation_code: AtomicI8::new(0),
+            active_isolation_code: AtomicI8::new(GUC_TRISTATE_UNSET),
+            default_read_only: AtomicBool::new(false),
+            active_read_only: AtomicI8::new(GUC_TRISTATE_UNSET),
             gucs_saved: parking_lot::Mutex::new(None),
             tenant: parking_lot::RwLock::new(None),
             tenant_bound: AtomicBool::new(false),
@@ -860,6 +881,9 @@ impl SessionScopedState {
             self.reset_guc(&name);
         }
         *self.gucs_saved.lock() = None;
+        let init = self.initial_isolation_code.load(Ordering::Relaxed);
+        self.default_isolation_code.store(init, Ordering::Relaxed);
+        self.default_read_only.store(false, Ordering::Relaxed);
     }
 
     /// This session's override for `name`, if it has one.
@@ -968,6 +992,100 @@ impl SessionScopedState {
                     None => self.reset_guc(&name),
                 }
             }
+        }
+        self.clear_active_transaction_mirrors();
+    }
+
+    #[inline]
+    fn isolation_code(level: crate::session::IsolationLevel, read_uncommitted: bool) -> i8 {
+        if read_uncommitted && level == crate::session::IsolationLevel::ReadCommitted {
+            return 1;
+        }
+        match level {
+            crate::session::IsolationLevel::ReadCommitted => 0,
+            crate::session::IsolationLevel::RepeatableRead => 2,
+            crate::session::IsolationLevel::Serializable => 3,
+        }
+    }
+
+    #[inline]
+    fn isolation_pg_name(code: i8) -> &'static str {
+        match code {
+            1 => "read uncommitted",
+            2 => "repeatable read",
+            3 => "serializable",
+            _ => "read committed",
+        }
+    }
+
+    /// Seed the initial and default isolation mirrors from server config when the session opens.
+    pub fn seed_initial_isolation(&self, level: crate::session::IsolationLevel, read_uncommitted: bool) {
+        let code = Self::isolation_code(level, read_uncommitted);
+        self.initial_isolation_code.store(code, Ordering::Relaxed);
+        self.default_isolation_code.store(code, Ordering::Relaxed);
+    }
+
+    /// Update the session-default isolation mirror (`SET SESSION CHARACTERISTICS` / `SET default_transaction_isolation`).
+    pub fn set_default_isolation_mirror(&self, level: crate::session::IsolationLevel, read_uncommitted: bool) {
+        let code = Self::isolation_code(level, read_uncommitted);
+        self.default_isolation_code.store(code, Ordering::Relaxed);
+    }
+
+    /// Reset `default_transaction_isolation` back to the initial server-configured value.
+    pub fn reset_default_isolation_mirror(&self) {
+        let init = self.initial_isolation_code.load(Ordering::Relaxed);
+        self.default_isolation_code.store(init, Ordering::Relaxed);
+    }
+
+    /// Update the active-transaction isolation mirror (`BEGIN` / `SET TRANSACTION`).
+    pub fn set_active_isolation_mirror(&self, level: crate::session::IsolationLevel, read_uncommitted: bool) {
+        let code = Self::isolation_code(level, read_uncommitted);
+        self.active_isolation_code.store(code, Ordering::Relaxed);
+    }
+
+    /// Update the session-default read-only mirror (`SET default_transaction_read_only`).
+    pub fn set_default_read_only_mirror(&self, read_only: bool) {
+        self.default_read_only.store(read_only, Ordering::Relaxed);
+    }
+
+    /// Update the active-transaction read-only mirror (`BEGIN READ ONLY` / `SET TRANSACTION READ ONLY`).
+    pub fn set_active_read_only_mirror(&self, read_only: bool) {
+        self.active_read_only.store(i8::from(read_only), Ordering::Relaxed);
+    }
+
+    /// Clear active-transaction mirrors when a transaction commits or rolls back.
+    pub fn clear_active_transaction_mirrors(&self) {
+        self.active_isolation_code.store(GUC_TRISTATE_UNSET, Ordering::Relaxed);
+        self.active_read_only.store(GUC_TRISTATE_UNSET, Ordering::Relaxed);
+    }
+
+    /// PostgreSQL spelling of `default_transaction_isolation` for this session.
+    pub fn default_transaction_isolation_pg(&self) -> &'static str {
+        Self::isolation_pg_name(self.default_isolation_code.load(Ordering::Relaxed))
+    }
+
+    /// PostgreSQL spelling of `transaction_isolation` for this session (active txn else session default).
+    pub fn transaction_isolation_pg(&self) -> &'static str {
+        let active = self.active_isolation_code.load(Ordering::Relaxed);
+        if active != GUC_TRISTATE_UNSET {
+            Self::isolation_pg_name(active)
+        } else {
+            self.default_transaction_isolation_pg()
+        }
+    }
+
+    /// Session `default_transaction_read_only` flag (excluding standby/fenced posture).
+    pub fn default_transaction_read_only(&self) -> bool {
+        self.default_read_only.load(Ordering::Relaxed)
+    }
+
+    /// Effective `transaction_read_only` flag for this session (active txn else session default, excluding standby).
+    pub fn transaction_read_only(&self) -> bool {
+        let active = self.active_read_only.load(Ordering::Relaxed);
+        if active != GUC_TRISTATE_UNSET {
+            active != 0
+        } else {
+            self.default_transaction_read_only()
         }
     }
 
@@ -1149,6 +1267,12 @@ impl SessionScopedState {
     /// handle it runs on, so a handle-level `SET statement_timeout` or
     /// `SET bulk_load_mode` still applies to it (sprinter 6bc4a4040eb7, B1).
     pub fn copy_gucs_from(&self, other: &SessionScopedState) {
+        self.initial_isolation_code
+            .store(other.initial_isolation_code.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.default_isolation_code
+            .store(other.default_isolation_code.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.default_read_only
+            .store(other.default_read_only.load(Ordering::Relaxed), Ordering::Relaxed);
         if !other.guc_overrides_present.load(Ordering::Relaxed) {
             return;
         }

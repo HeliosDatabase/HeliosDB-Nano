@@ -201,20 +201,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let session_level = self
             .vars
             .get_named("transaction_isolation")
-            .unwrap_or_else(|| "READ-COMMITTED".to_string());
-        let level = self.next_txn_isolation.take().unwrap_or(session_level);
-        let next_read_only = self.next_txn_read_only.take();
-        if level != self.applied_isolation {
+            .unwrap_or_else(|| "REPEATABLE-READ".to_string());
+        if session_level != self.applied_isolation {
             self.database
-                .set_session_isolation(self.session_id, isolation_level(&level))?;
-            self.applied_isolation = level;
+                .set_session_isolation(self.session_id, isolation_level(&session_level))?;
+            self.applied_isolation = session_level.clone();
         }
-        self.database.begin_transaction_for_session(self.session_id)?;
-        self.in_transaction = true;
-        self.status_flags.set(StatusFlags::SERVER_STATUS_IN_TRANS);
-        self.txn_read_only = read_only
+        let next_iso = self.next_txn_isolation.take();
+        let next_read_only = self.next_txn_read_only.take();
+        let effective_read_only = read_only
             .or(next_read_only)
             .unwrap_or_else(|| self.vars.is_on("transaction_read_only"));
+        let modes = crate::session::isolation::TransactionModes {
+            isolation: next_iso.as_deref().map(isolation_level),
+            requested_read_uncommitted: false,
+            read_only: Some(effective_read_only),
+            deferrable: None,
+        };
+        self.database
+            .begin_transaction_for_session_with_modes(self.session_id, modes)?;
+        self.in_transaction = true;
+        self.status_flags.set(StatusFlags::SERVER_STATUS_IN_TRANS);
+        self.txn_read_only = effective_read_only;
         Ok(())
     }
 

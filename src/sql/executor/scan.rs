@@ -589,6 +589,11 @@ pub(super) fn try_index_point_lookup_for_scan(
         let actual_schema =
             actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
         let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
+        if let Some(txn) = executor.transaction() {
+            if let Some(ser) = txn.serializable_txn() {
+                ser.record_whole(view.branch_id(), table_name, true);
+            }
+        }
         return Ok(Some(Box::new(
             ScanOperator::new(
                 table_name.clone(),
@@ -600,11 +605,8 @@ pub(super) fn try_index_point_lookup_for_scan(
             .with_timeout(executor.timeout_ctx()),
         )));
     }
-    // R2.3: inside a transaction the ART probe stays enabled only for
-    // ReadCommitted session transactions with no staged writes touching this
-    // table (statement-fresh snapshot ⇒ current-storage probe is equivalent;
-    // staged writes ⇒ slow path for read-your-writes).
-    if executor.txn_forces_slow_reads_for_table(table_name) {
+    let slow_txn = executor.txn_forces_slow_reads_for_table(table_name);
+    if slow_txn && executor.transaction().and_then(|t| t.serializable_txn()).is_none() {
         return Ok(None);
     }
     if as_of.is_some()
@@ -636,17 +638,46 @@ pub(super) fn try_index_point_lookup_for_scan(
     // schema, but has not fetched a row or acquired its storage scan lock.
     #[cfg(test)]
     after_scan_layout_check(table_name)?;
-    let decode_hint = executor.scan_decode_hint_for(table_name);
-    let mut tuples = Vec::with_capacity(row_ids.len());
-    for row_id in row_ids {
-        if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), decode_hint)? {
-            tuples.push(tuple);
+    let tuples = if slow_txn {
+        let Some(txn) = executor.transaction() else {
+            return Ok(None);
+        };
+        let Some(probed) =
+            crate::storage::serializable::snapshot_probe::probe_rows_at_snapshot(storage, txn, table_name, &row_ids)?
+        else {
+            return Ok(None);
+        };
+        probed
+    } else {
+        let decode_hint = executor.scan_decode_hint_for(table_name);
+        let mut tuples = Vec::with_capacity(row_ids.len());
+        for row_id in row_ids {
+            if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), decode_hint)?
+            {
+                tuples.push(tuple);
+            }
         }
-    }
+        tuples
+    };
 
     let actual_schema =
         actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
     let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
+    if let Some(txn) = executor.transaction() {
+        if let Some(ser) = txn.serializable_txn() {
+            let matched: Option<Vec<u64>> =
+                (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
+            ser.record_filter(
+                crate::storage::table_locks::MAIN_LEVEL,
+                table_name,
+                schema.as_ref(),
+                Some(&materialized_predicate),
+                executor.parameters(),
+                matched.as_deref(),
+                false,
+            );
+        }
+    }
 
     Ok(Some(Box::new(
         ScanOperator::new(
@@ -779,6 +810,11 @@ pub(super) fn try_index_in_list_for_scan(
         let actual_schema =
             actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
         let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
+        if let Some(txn) = executor.transaction() {
+            if let Some(ser) = txn.serializable_txn() {
+                ser.record_whole(view.branch_id(), table_name, true);
+            }
+        }
         return Ok(Some(Box::new(
             ScanOperator::new(
                 table_name.clone(),
@@ -790,7 +826,8 @@ pub(super) fn try_index_in_list_for_scan(
             .with_timeout(executor.timeout_ctx()),
         )));
     }
-    if executor.txn_forces_slow_reads_for_table(table_name) {
+    let slow_txn = executor.txn_forces_slow_reads_for_table(table_name);
+    if slow_txn && executor.transaction().and_then(|t| t.serializable_txn()).is_none() {
         return Ok(None);
     }
     if as_of.is_some()
@@ -830,19 +867,48 @@ pub(super) fn try_index_in_list_for_scan(
         }
     }
 
-    let decode_hint = executor.scan_decode_hint_for(table_name);
-    let mut tuples = Vec::with_capacity(row_ids.len());
-    for row_id in row_ids {
-        if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), decode_hint)? {
-            tuples.push(tuple);
+    let tuples = if slow_txn {
+        let Some(txn) = executor.transaction() else {
+            return Ok(None);
+        };
+        let Some(probed) =
+            crate::storage::serializable::snapshot_probe::probe_rows_at_snapshot(storage, txn, table_name, &row_ids)?
+        else {
+            return Ok(None);
+        };
+        probed
+    } else {
+        let decode_hint = executor.scan_decode_hint_for(table_name);
+        let mut tuples = Vec::with_capacity(row_ids.len());
+        for row_id in row_ids {
+            if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), decode_hint)?
+            {
+                tuples.push(tuple);
+            }
         }
-    }
+        tuples
+    };
 
     // Re-filter with the full predicate: an `IN (…) AND other` keeps `other`,
     // and this is the correctness backstop for the index probe.
     let actual_schema =
         actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
     let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
+    if let Some(txn) = executor.transaction() {
+        if let Some(ser) = txn.serializable_txn() {
+            let matched: Option<Vec<u64>> =
+                (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
+            ser.record_filter(
+                crate::storage::table_locks::MAIN_LEVEL,
+                table_name,
+                schema.as_ref(),
+                Some(&materialized_predicate),
+                executor.parameters(),
+                matched.as_deref(),
+                false,
+            );
+        }
+    }
 
     Ok(Some(Box::new(
         ScanOperator::new(
@@ -1159,8 +1225,8 @@ pub(super) fn try_index_range_scan_for_scan(
     if storage.is_branch_active() {
         return Ok(None);
     }
-    // Same transaction / snapshot gates as the point-lookup fast path.
-    if executor.txn_forces_slow_reads_for_table(table_name) {
+    let slow_txn = executor.txn_forces_slow_reads_for_table(table_name);
+    if slow_txn && executor.transaction().and_then(|t| t.serializable_txn()).is_none() {
         return Ok(None);
     }
     if executor.get_cte(table_name).is_some()
@@ -1198,30 +1264,59 @@ pub(super) fn try_index_range_scan_for_scan(
     const ABORT_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
     let fetch_started = std::time::Instant::now();
 
-    let mut tuples = Vec::with_capacity(row_ids.len());
-    let decode_hint = executor.scan_decode_hint_for(table_name);
-    for (i, row_id) in row_ids.iter().enumerate() {
-        if row_ids.len() >= ABORT_MIN_ROWS && i & 0x3F == 0x3F && fetch_started.elapsed() > ABORT_BUDGET {
-            tracing::debug!(
-                "index range scan aborted after {} of {} fetches in {:?} (cold storage); \
-                 falling back to sequential scan for '{}' on {} ({})",
-                i + 1,
-                row_ids.len(),
-                fetch_started.elapsed(),
-                spec.index_name,
-                table_name,
-                spec.display,
-            );
+    let tuples = if slow_txn {
+        let Some(txn) = executor.transaction() else {
             return Ok(None);
+        };
+        let Some(probed) =
+            crate::storage::serializable::snapshot_probe::probe_rows_at_snapshot(storage, txn, table_name, &row_ids)?
+        else {
+            return Ok(None);
+        };
+        probed
+    } else {
+        let mut tuples = Vec::with_capacity(row_ids.len());
+        let decode_hint = executor.scan_decode_hint_for(table_name);
+        for (i, row_id) in row_ids.iter().enumerate() {
+            if row_ids.len() >= ABORT_MIN_ROWS && i & 0x3F == 0x3F && fetch_started.elapsed() > ABORT_BUDGET {
+                tracing::debug!(
+                    "index range scan aborted after {} of {} fetches in {:?} (cold storage); \
+                     falling back to sequential scan for '{}' on {} ({})",
+                    i + 1,
+                    row_ids.len(),
+                    fetch_started.elapsed(),
+                    spec.index_name,
+                    table_name,
+                    spec.display,
+                );
+                return Ok(None);
+            }
+            if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, *row_id, schema.as_ref(), decode_hint)?
+            {
+                tuples.push(tuple);
+            }
         }
-        if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, *row_id, schema.as_ref(), decode_hint)? {
-            tuples.push(tuple);
-        }
-    }
+        tuples
+    };
 
     let actual_schema =
         actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
     let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
+    if let Some(txn) = executor.transaction() {
+        if let Some(ser) = txn.serializable_txn() {
+            let matched: Option<Vec<u64>> =
+                (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
+            ser.record_filter(
+                crate::storage::table_locks::MAIN_LEVEL,
+                table_name,
+                schema.as_ref(),
+                Some(&materialized_predicate),
+                executor.parameters(),
+                matched.as_deref(),
+                false,
+            );
+        }
+    }
 
     tracing::debug!(
         "index range scan: '{}' on {}.{} ({}) served {} rows",
@@ -2540,7 +2635,15 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
             let tuples = if let Some(txn) = transaction_for_scan(executor, as_of.as_ref()) {
                 // Transactional scan: at the txn snapshot (W2.5 fast-outs to a
                 // direct current-`data:` read for tables unchanged since it).
-                txn_base_tuples(storage, txn, &actual_table_name, table_name, &schema, as_of.is_none())?
+                let rows = txn_base_tuples(storage, txn, &actual_table_name, table_name, &schema, as_of.is_none())?;
+                if let Some(ser) = txn.serializable_txn() {
+                    if let Some(view) = storage.branch_view()? {
+                        ser.record_whole(view.branch_id(), &actual_table_name, true);
+                    } else {
+                        ser.record_whole(crate::storage::table_locks::MAIN_LEVEL, &actual_table_name, false);
+                    }
+                }
+                rows
             } else if let Some(as_of_clause) = as_of {
                 let as_of_clause = &evaluate_as_of_anchor(executor, as_of_clause)?;
                 // P0#1: AS OF / historical queries require version history.
@@ -3279,6 +3382,27 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
             } else {
                 tuples
             };
+            if let Some(txn) = transaction_for_scan(executor, as_of.as_ref()) {
+                if let Some(ser) = txn.serializable_txn() {
+                    if let Some(view) = storage.branch_view()? {
+                        ser.record_whole(view.branch_id(), &actual_table_name, true);
+                    } else if actual_table_name != *table_name {
+                        ser.record_whole(crate::storage::table_locks::MAIN_LEVEL, &actual_table_name, false);
+                    } else {
+                        let matched: Option<Vec<u64>> =
+                            (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
+                        ser.record_filter(
+                            crate::storage::table_locks::MAIN_LEVEL,
+                            &actual_table_name,
+                            &schema,
+                            materialized_predicate.as_ref(),
+                            executor.parameters(),
+                            matched.as_deref(),
+                            false,
+                        );
+                    }
+                }
+            }
             (actual_schema, tuples)
         } else {
             // No storage, use placeholder schema from plan

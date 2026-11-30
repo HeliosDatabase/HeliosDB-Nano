@@ -1897,6 +1897,34 @@ impl SnapshotManager {
         Ok(result)
     }
 
+    /// Reconstruct and normalize a single row's `Tuple` as of `snapshot_ts`,
+    /// applying the table's layout history (`DROP COLUMN` bring-forward and history-cut refusal).
+    pub(crate) fn read_row_tuple_at_snapshot(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        snapshot_ts: u64,
+    ) -> Result<Option<crate::Tuple>> {
+        let layout = self.table_layout(table_name)?;
+        if let Some(layout) = layout.as_deref() {
+            self.refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
+        }
+        let Some((source, value)) = self.read_at_snapshot_sourced(table_name, row_id, snapshot_ts)? else {
+            return Ok(None);
+        };
+        let mut tuple: crate::Tuple =
+            bincode::deserialize(&value).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        tuple.row_id = Some(row_id);
+        if let (Some(layout), ImageSource::Version(written)) = (layout.as_deref(), source) {
+            if layout.changed_since(written) {
+                let time = self.version_layout_time(table_name, row_id, written)?;
+                layout.bring_forward(table_name, time, &mut tuple)?;
+            }
+        }
+        self.normalize_snapshot_tuple(table_name, row_id, source, &mut tuple)?;
+        Ok(Some(tuple))
+    }
+
     /// Read a versioned value without using cache (internal method)
     ///
     /// This is the core implementation that performs the actual database lookup.

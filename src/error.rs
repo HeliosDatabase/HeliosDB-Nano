@@ -157,6 +157,32 @@ pub const PG_PROMOTE_SERVER_ONLY: &str = "pg_promote is answered by the server s
 /// shared const because the commit path emits it and the docs and tests key on it.
 pub const SYNC_REPLICATION_UNCONFIRMED: &str = "synchronous replication not confirmed";
 
+/// Marker for statements refused inside an explicit or multi-statement transaction block (`SQLSTATE 25001`).
+pub const CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER: &str = "cannot run inside a transaction block";
+
+/// Marker for writes refused inside a `READ ONLY` transaction (`SQLSTATE 25006`).
+pub const READ_ONLY_SQL_TRANSACTION_MARKER: &str = "cannot execute write statement in a read-only transaction";
+
+/// Classification of a `40001` serialization failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerializationKind {
+    /// First-committer-wins write-write conflict or row changed after snapshot.
+    ConcurrentUpdate,
+    /// Commit-time backward validation detected a read/write dependency cycle risk.
+    ReadWriteDependency,
+}
+
+impl std::fmt::Display for SerializationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConcurrentUpdate => f.write_str("could not serialize access due to concurrent update"),
+            Self::ReadWriteDependency => {
+                f.write_str("could not serialize access due to read/write dependencies among transactions")
+            }
+        }
+    }
+}
+
 /// sprinter 6bc4a4040eb7 (phase B1): the marker of the refusal a branch
 /// BINDING gets when the name does not resolve to an ACTIVE branch — `USE
 /// BRANCH x`, `SET heliosdb.branch = 'x'`, the PostgreSQL startup forms, a REST
@@ -420,6 +446,20 @@ pub enum Error {
         waiter_txn: u64,
         /// Milliseconds the waiter spun before giving up (the lock-acquire timeout).
         waited_ms: u64,
+    },
+
+    /// Typed serialization failure (`SQLSTATE 40001`).
+    #[error("{kind}{table_clause} (serialization failure: {reason}); retry the transaction", table_clause = table.as_deref().map(|t| format!(" on table {t}")).unwrap_or_default())]
+    SerializationFailure {
+        /// Whether this was a write-write conflict or a read/write dependency conflict.
+        kind: SerializationKind,
+        /// Diagnostic reason tag (`rw_row`, `rw_predicate`, `rw_table`, `schema`, `write_log_overflow`,
+        /// `validation_budget`, `order_wait_timeout`, `ww_commit`, `ww_row_lock`).
+        reason: &'static str,
+        /// Optional relation involved in the conflict.
+        table: Option<String>,
+        /// Optional key or row description.
+        key: Option<String>,
     },
 
     /// Type conversion error
@@ -959,10 +999,86 @@ impl Error {
     /// row it is about to change was changed by a transaction that committed after
     /// its snapshot. PostgreSQL's words. SQLSTATE 40001.
     pub fn concurrent_update(table: &str) -> Self {
-        Error::Transaction(format!(
-            "could not serialize access due to concurrent update of a row of table {table} (serialization \
-             failure); retry the transaction"
-        ))
+        Error::SerializationFailure {
+            kind: SerializationKind::ConcurrentUpdate,
+            reason: "ww_row_lock",
+            table: Some(table.to_string()),
+            key: None,
+        }
+    }
+
+    /// Statement refused inside an explicit or implicit transaction block (`SQLSTATE 25001`).
+    pub fn cannot_run_in_transaction_block(statement: &str, reason: &str) -> Self {
+        if reason.is_empty() {
+            Error::QueryExecution(format!("{statement} {CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER}"))
+        } else {
+            Error::QueryExecution(format!(
+                "{statement} {CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER}: {reason}"
+            ))
+        }
+    }
+
+    /// Optional relation name on a `40001` serialization failure.
+    pub fn serialization_table(&self) -> Option<&str> {
+        match self {
+            Error::SerializationFailure { table, .. } => table.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// PostgreSQL `DETAIL` string for a `40001` serialization failure.
+    pub fn serialization_detail(&self) -> Option<String> {
+        match self {
+            Error::SerializationFailure { reason, table, key, .. } => {
+                let mut detail = format!("Reason code: {reason}");
+                if let Some(t) = table {
+                    detail.push_str(&format!("; table \"{t}\""));
+                }
+                if let Some(k) = key {
+                    detail.push_str(&format!("; {k}"));
+                }
+                detail.push('.');
+                Some(detail)
+            }
+            _ => None,
+        }
+    }
+
+    /// PostgreSQL `HINT` string for a `40001` serialization failure.
+    pub fn serialization_hint(&self) -> Option<String> {
+        match self {
+            Error::SerializationFailure { .. } => Some("The transaction might succeed if retried.".to_string()),
+            _ => None,
+        }
+    }
+
+    /// Write statement refused inside a `READ ONLY` transaction (`SQLSTATE 25006`).
+    pub fn read_only_sql_transaction(statement: &str) -> Self {
+        Error::Transaction(format!("{READ_ONLY_SQL_TRANSACTION_MARKER}: {statement}"))
+    }
+
+    /// True when the error represents a transient conflict or lock contention that a client may retry.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Error::SerializationFailure { .. } | Error::WriteConflict { .. } => true,
+            Error::Transaction(msg) | Error::Storage(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("serialization failure") || lower.contains("deadlock")
+            }
+            Error::QueryExecution(msg) => {
+                msg.contains(TABLE_LOCK_TIMEOUT_MARKER) || msg.contains(ROW_LOCK_TIMEOUT_MARKER)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when the error is a `40001` serialization failure.
+    pub fn is_serialization_failure(&self) -> bool {
+        match self {
+            Error::SerializationFailure { .. } | Error::WriteConflict { .. } => true,
+            Error::Transaction(msg) | Error::Storage(msg) => msg.to_ascii_lowercase().contains("serialization failure"),
+            _ => false,
+        }
     }
 
     /// Spec R5.4 (P12): row `row_id` of `table` is held by the embedded handle's own

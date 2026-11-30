@@ -366,7 +366,7 @@ impl StatementRetryPolicy {
         if self.max_attempts == 0 || retries_done >= self.max_attempts {
             return None;
         }
-        if !matches!(err, Error::WriteConflict { .. }) {
+        if !matches!(err, Error::WriteConflict { .. } | Error::SerializationFailure { .. }) {
             return None;
         }
         Some(self.backoff_delay(retries_done + 1))

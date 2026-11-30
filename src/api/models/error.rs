@@ -25,6 +25,10 @@ pub struct ApiError {
     /// Optional details for debugging
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
+
+    /// Whether the client can safely retry the failed statement/transaction
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 impl ApiError {
@@ -35,6 +39,7 @@ impl ApiError {
             error: error.into(),
             message: message.into(),
             details: None,
+            retryable: None,
         }
     }
 
@@ -50,7 +55,14 @@ impl ApiError {
             error: error.into(),
             message: message.into(),
             details: Some(details.into()),
+            retryable: None,
         }
+    }
+
+    /// Mark an API error as retryable (or non-retryable).
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = Some(retryable);
+        self
     }
 
     /// Create a bad request error (400)
@@ -160,9 +172,15 @@ impl From<Error> for ApiError {
             Error::BranchMerge(msg) => ApiError::unprocessable_entity(msg),
             Error::MergeConflict(msg) => ApiError::conflict(msg),
             Error::ConstraintViolation(msg) => ApiError::conflict(msg),
-            // Write-write conflict (serialization failure) — 409 Conflict; the
+            // Write-write or read-write serialization conflict — 409 Conflict; the
             // client retries the whole statement/transaction.
-            Error::WriteConflict { .. } => ApiError::conflict(format!("{}", err)),
+            Error::WriteConflict { .. } => ApiError::conflict(format!("{}", err)).with_retryable(true),
+            Error::SerializationFailure { .. } => {
+                let mut api_err =
+                    ApiError::new(StatusCode::CONFLICT, "SerializationFailure", err.to_string()).with_retryable(true);
+                api_err.details = err.serialization_detail();
+                api_err
+            }
             // An error raised with its own SQLSTATE (RAISE, or a statement's
             // defined refusal): the caller's request could not be carried out.
             Error::Raised { .. } => ApiError::unprocessable_entity(format!("{}", err)),

@@ -657,6 +657,42 @@ impl TableLocks {
             .is_some_and(|entry| entry.holder.is_some())
     }
 
+    /// Does anything other than `self_owner_id` hold or wait exclusively on `(level, table)`?
+    /// One relaxed bucket load when no exclusive lock is active on the bucket.
+    #[inline]
+    pub(crate) fn has_foreign_exclusive_activity(&self, level: u64, table: &str, self_owner_id: Option<u64>) -> bool {
+        let key = TableKey::new(level, table.as_bytes());
+        if self.bucket(key).load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let state = self.state.lock();
+        let Some(entry) = state.tables.get(&key) else {
+            return false;
+        };
+        if let Some(holder) = &entry.holder {
+            if Some(holder.owner) != self_owner_id {
+                return true;
+            }
+        }
+        if let Some(upgrader) = &entry.upgrader {
+            if Some(upgrader.owner) != self_owner_id {
+                return true;
+            }
+        }
+        !entry.waiters.is_empty()
+    }
+
+    /// Return the lock-owner id currently bound on this thread, if any.
+    pub(crate) fn current_owner_id(&self) -> Option<u64> {
+        CURRENT.with(|current| {
+            current
+                .borrow()
+                .as_ref()
+                .filter(|o| o.engine == self.engine)
+                .map(|o| o.id)
+        })
+    }
+
     /// Does this thread's statement hold `table` exclusively already?
     pub(crate) fn current_statement_holds_exclusively(&self, level: u64, table: &str) -> bool {
         let key = TableKey::new(level, table.as_bytes());
@@ -1528,6 +1564,10 @@ impl TransactionLocks {
             locks,
             hold: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn locks(&self) -> &TableLocks {
+        &self.locks
     }
 
     fn hold(&self) -> &Arc<TransactionLockHold> {

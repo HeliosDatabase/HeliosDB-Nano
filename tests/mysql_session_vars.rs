@@ -207,16 +207,28 @@ async fn the_isolation_level_is_the_engines_and_is_read_back() {
     let mut c = trust_session(&db, CAPS).await;
     let mut other = trust_session(&db, CAPS).await;
     c.ok("CREATE TABLE iso (a INT PRIMARY KEY)").await;
-    assert_eq!(c.scalar("SELECT @@transaction_isolation").await, "READ-COMMITTED");
+    assert_eq!(c.scalar("SELECT @@transaction_isolation").await, "REPEATABLE-READ");
 
-    // READ COMMITTED: a commit by another session is seen inside the transaction.
+    // REPEATABLE READ (MySQL default): the transaction keeps the snapshot it started with.
     c.ok("BEGIN").await;
     assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "0");
     other.ok("INSERT INTO iso VALUES (1)").await;
-    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "1");
+    assert_eq!(
+        c.scalar("SELECT COUNT(*) FROM iso").await,
+        "0",
+        "the snapshot of a REPEATABLE READ transaction"
+    );
     c.ok("COMMIT").await;
 
-    // REPEATABLE READ: the transaction keeps the snapshot it started with.
+    // READ COMMITTED: a commit by another session is seen inside the transaction.
+    c.ok("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").await;
+    c.ok("BEGIN").await;
+    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "1");
+    other.ok("INSERT INTO iso VALUES (2)").await;
+    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "2");
+    c.ok("COMMIT").await;
+
+    // Explicit REPEATABLE READ again: the transaction keeps the snapshot it started with.
     c.ok("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ").await;
     assert_eq!(c.scalar("SELECT @@transaction_isolation").await, "REPEATABLE-READ");
     assert_eq!(c.scalar("SELECT @@tx_isolation").await, "REPEATABLE-READ");
@@ -226,15 +238,15 @@ async fn the_isolation_level_is_the_engines_and_is_read_back() {
     );
     assert_eq!(c.variable("transaction_isolation").await, "REPEATABLE-READ");
     c.ok("BEGIN").await;
-    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "1");
-    other.ok("INSERT INTO iso VALUES (2)").await;
+    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "2");
+    other.ok("INSERT INTO iso VALUES (10)").await;
     assert_eq!(
         c.scalar("SELECT COUNT(*) FROM iso").await,
-        "1",
+        "2",
         "the snapshot of a REPEATABLE READ transaction"
     );
     c.ok("COMMIT").await;
-    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "2");
+    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "3");
 
     // The variable spellings.
     c.ok("SET transaction_isolation = 'READ-COMMITTED'").await;
@@ -256,21 +268,21 @@ async fn the_isolation_level_is_the_engines_and_is_read_back() {
         "the session's level is unchanged"
     );
     c.ok("BEGIN").await;
-    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "2");
+    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "3");
     other.ok("INSERT INTO iso VALUES (3)").await;
     assert_eq!(
         c.scalar("SELECT COUNT(*) FROM iso").await,
-        "2",
+        "3",
         "this one transaction is REPEATABLE READ"
     );
     assert_eq!(c.err("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE").await.0, 1568);
     c.ok("COMMIT").await;
     c.ok("BEGIN").await;
-    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "3");
+    assert_eq!(c.scalar("SELECT COUNT(*) FROM iso").await, "4");
     other.ok("INSERT INTO iso VALUES (4)").await;
     assert_eq!(
         c.scalar("SELECT COUNT(*) FROM iso").await,
-        "4",
+        "5",
         "the one after it is READ COMMITTED again"
     );
     c.ok("COMMIT").await;
@@ -753,7 +765,7 @@ async fn reset_connection_forgets_session_state() {
         c.query("SELECT @@autocommit, @@sql_select_limit, @kept, @@foreign_key_checks, @@transaction_isolation, @@transaction_read_only, @@max_execution_time")
             .await
             .rows(),
-        [["1", "18446744073709551615", "NULL", "1", "READ-COMMITTED", "0", "0"]]
+        [["1", "18446744073709551615", "NULL", "1", "REPEATABLE-READ", "0", "0"]]
     );
     assert_eq!(c.scalar("SHOW statement_timeout").await, "0");
     // Autocommit is back: a statement is durable by itself.

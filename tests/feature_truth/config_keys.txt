@@ -59,7 +59,6 @@ dump.dump_dir | backup | module not wired to the loaded configuration
 encryption.rotation_interval_days | backup | module not wired to the loaded configuration
 
 [no_test_sets_it]
-storage.transaction_isolation | runtime-config
 storage.version_gc_max_per_cycle | runtime-config
 storage.rocksdb_min_write_buffer_number_to_merge | runtime-config
 encryption.zke.enabled | backup

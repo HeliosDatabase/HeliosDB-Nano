@@ -171,6 +171,38 @@ fn is_quoted_identifier(s: &str) -> bool {
     closed && chars.next().is_none()
 }
 
+pub(crate) fn extract_begin_modes_sql(
+    sql: &str,
+) -> std::result::Result<crate::session::isolation::TransactionModes, String> {
+    fn strip_icase<'a>(s: &'a str, p: &str) -> Option<&'a str> {
+        let head = s.get(..p.len())?;
+        if head.eq_ignore_ascii_case(p) {
+            s.get(p.len()..)
+        } else {
+            None
+        }
+    }
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let rest = if let Some(after) = strip_icase(trimmed, "BEGIN") {
+        let after = after.trim_start();
+        if let Some(w) = strip_icase(after, "TRANSACTION") {
+            w.trim_start()
+        } else if let Some(w) = strip_icase(after, "WORK") {
+            w.trim_start()
+        } else {
+            after
+        }
+    } else if let Some(after) = strip_icase(trimmed, "START") {
+        let after = after.trim_start();
+        strip_icase(after, "TRANSACTION")
+            .map(str::trim_start)
+            .ok_or_else(|| "syntax error in START TRANSACTION".to_string())?
+    } else {
+        ""
+    };
+    crate::session::isolation::parse_transaction_modes_strict(rest)
+}
+
 pub(crate) fn classify_transaction_control(sql: &str) -> Option<TxnControl> {
     let mut words = sql
         .split(|c: char| c.is_ascii_whitespace() || c == ';')
@@ -1830,6 +1862,25 @@ where
                 }
             }
 
+            if let Some(iso) = params.get("default_transaction_isolation").cloned().or_else(|| {
+                params
+                    .get("options")
+                    .and_then(|opts| startup_options_param(opts, "default_transaction_isolation"))
+            }) {
+                let _ = self
+                    .database
+                    .set_session_default_isolation_by_name(self.session_id, &iso);
+            }
+            if let Some(ro) = params.get("default_transaction_read_only").cloned().or_else(|| {
+                params
+                    .get("options")
+                    .and_then(|opts| startup_options_param(opts, "default_transaction_read_only"))
+            }) {
+                let _ = self
+                    .database
+                    .set_session_default_read_only_by_name(self.session_id, &ro);
+            }
+
             // Send parameter status messages
             self.send_parameter_status("server_version", &crate::sql::params::pg_server_version_string())
                 .await?;
@@ -2957,30 +3008,15 @@ where
         let trimmed = query.trim();
         let txn_control = classify_transaction_control(trimmed);
         if txn_control == Some(TxnControl::Begin) {
-            // Parse isolation level if specified
-            // Supported: BEGIN [TRANSACTION] [ISOLATION LEVEL {READ UNCOMMITTED | READ COMMITTED | REPEATABLE READ | SERIALIZABLE}]
-            let isolation_level = Self::parse_isolation_level(trimmed);
+            let modes = match Self::extract_begin_modes(trimmed) {
+                Ok(m) => m,
+                Err(msg) => {
+                    return self.send_error("ERROR", "42601", &msg, None, None).await;
+                }
+            };
 
-            // HDB-004: BEGIN inside the implicit block that a multi-statement
-            // simple query opened CONVERTS that block into the client's
-            // explicit one, exactly as PostgreSQL does — no warning, and no
-            // second `begin_transaction_for_session` (the session transaction
-            // is already open). Everything the batch already wrote now belongs
-            // to the explicit block and lives or dies with its COMMIT/ROLLBACK.
             if self.implicit_transaction {
-                // …but an isolation level CANNOT be applied retroactively: the
-                // block already holds a snapshot taken at another level, and
-                // silently ignoring the request would hand the client a
-                // transaction that is not the one it asked for. PostgreSQL
-                // answers 25001 here for exactly this reason ("a query has
-                // already run in this transaction"), and the batch aborts, so
-                // the implicit block rolls back through the normal machinery.
-                //
-                // Because the block is opened lazily, a read-only prelude keeps
-                // working: `SELECT 1; BEGIN ISOLATION LEVEL SERIALIZABLE; …`
-                // has no block open at the BEGIN, so the BEGIN takes the
-                // ordinary path below and the level is honoured.
-                if isolation_level.is_some() {
+                if !modes.is_empty() {
                     return self
                         .send_error(
                             "ERROR",
@@ -2994,7 +3030,6 @@ where
                 self.implicit_transaction = false;
                 self.transaction_status = TransactionStatus::InTransaction;
             } else if self.transaction_status == TransactionStatus::InTransaction {
-                // Already in a transaction — PostgreSQL warns but continues.
                 self.send_message(BackendMessage::NoticeResponse {
                     severity: "WARNING".to_string(),
                     code: "25001".to_string(),
@@ -3003,19 +3038,12 @@ where
                 .await?;
             } else {
                 self.rollback_failed_transaction_for_recovery()?;
-                // Map the requested isolation level onto the session before
-                // BEGIN (READ UNCOMMITTED runs as READ COMMITTED, like
-                // PostgreSQL itself).
-                if let Some(level) = isolation_level.as_deref() {
-                    let mapped = match level {
-                        "SERIALIZABLE" => crate::session::IsolationLevel::Serializable,
-                        "REPEATABLE READ" => crate::session::IsolationLevel::RepeatableRead,
-                        _ => crate::session::IsolationLevel::ReadCommitted,
-                    };
-                    let _ = self.database.set_session_isolation(self.session_id, mapped);
-                    tracing::debug!("Transaction starting with isolation level: {}", level);
+                if let Err(e) = self
+                    .database
+                    .begin_transaction_for_session_with_modes(self.session_id, modes)
+                {
+                    return self.send_error_for_query(&e, false).await;
                 }
-                self.database.begin_transaction_for_session(self.session_id)?;
                 self.emit_pending_session_notices().await?;
                 self.transaction_status = TransactionStatus::InTransaction;
             }
@@ -3023,10 +3051,6 @@ where
             self.send_ready_for_query().await?;
             return Ok(());
         } else if starts_with_icase(trimmed, "MERGE ") && EmbeddedDatabase::is_branch_binding_statement(trimmed) {
-            // sprinter 6bc4a4040eb7 (B3 second fix pass): `MERGE BRANCH x ABORT`
-            // answers with the tables it may have left partially changed.
-            // Off the async worker (sprinter ccebc95977f1): it can wait for the
-            // statements on the branch.
             let session_id = self.session_id;
             let database = std::sync::Arc::clone(&self.database);
             let answered = crate::runtime_offload::offload_statement(|| {
@@ -3046,22 +3070,73 @@ where
             self.send_ready_for_query().await?;
             return Ok(());
         } else if self.answer_set_node_alias(trimmed).await? {
-            // `SET NODE ALIAS`: server control (`crate::admin`), not a parameter.
             return Ok(());
-        } else if starts_with_icase(trimmed, "SET TRANSACTION ISOLATION LEVEL ")
-            || starts_with_icase(trimmed, "SET SESSION CHARACTERISTICS")
-        {
-            // SET TRANSACTION ISOLATION LEVEL is valid before any queries in a transaction
-            let level = Self::parse_isolation_level(trimmed);
-            if level.is_some() {
-                self.send_command_complete("SET").await?;
-            } else {
-                self.send_error("ERROR", "22023", "Invalid isolation level", None, None)
-                    .await?;
-                return Ok(());
+        } else if starts_with_icase(trimmed, "SET SESSION CHARACTERISTICS") {
+            let tail = Self::strip_prefix_icase(trimmed, "SET SESSION CHARACTERISTICS")
+                .map(str::trim)
+                .and_then(|s| Self::strip_prefix_icase(s, "AS"))
+                .map(str::trim)
+                .and_then(|s| Self::strip_prefix_icase(s, "TRANSACTION"))
+                .map(str::trim);
+            let Some(tail) = tail else {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "42601",
+                        "syntax error in SET SESSION CHARACTERISTICS",
+                        None,
+                        None,
+                    )
+                    .await;
+            };
+            match crate::session::isolation::parse_transaction_modes_strict(tail) {
+                Ok(modes) if !modes.is_empty() => {
+                    if let Err(e) = self.database.set_session_characteristics(self.session_id, modes) {
+                        return self.send_error_for_query(&e, false).await;
+                    }
+                    self.send_command_complete("SET").await?;
+                    self.send_ready_for_query().await?;
+                    return Ok(());
+                }
+                _ => {
+                    return self
+                        .send_error("ERROR", "22023", "Invalid transaction mode", None, None)
+                        .await;
+                }
             }
-            self.send_ready_for_query().await?;
-            return Ok(());
+        } else if starts_with_icase(trimmed, "SET TRANSACTION")
+            && !starts_with_icase(trimmed, "SET TRANSACTION SNAPSHOT")
+        {
+            let tail = Self::strip_prefix_icase(trimmed, "SET TRANSACTION")
+                .map(str::trim)
+                .unwrap_or("");
+            match crate::session::isolation::parse_transaction_modes_strict(tail) {
+                Ok(modes) if !modes.is_empty() => {
+                    if self.transaction_status == TransactionStatus::Idle && !self.implicit_transaction {
+                        self.send_message(BackendMessage::NoticeResponse {
+                            severity: "WARNING".to_string(),
+                            code: "25P01".to_string(),
+                            message: "SET TRANSACTION can only be used in transaction blocks".to_string(),
+                        })
+                        .await?;
+                        self.send_command_complete("SET").await?;
+                        self.send_ready_for_query().await?;
+                        return Ok(());
+                    }
+                    if let Err(e) = self.database.set_session_transaction_modes(self.session_id, modes) {
+                        return self.send_error_for_query(&e, false).await;
+                    }
+                    self.emit_pending_session_notices().await?;
+                    self.send_command_complete("SET").await?;
+                    self.send_ready_for_query().await?;
+                    return Ok(());
+                }
+                _ => {
+                    return self
+                        .send_error("ERROR", "22023", "Invalid transaction mode", None, None)
+                        .await;
+                }
+            }
         } else if starts_with_icase(trimmed, "SET ")
             && !starts_with_icase(trimmed, "SET TRANSACTION")
             && !starts_with_icase(trimmed, "SET SESSION CHARACTERISTICS")
@@ -3152,6 +3227,14 @@ where
                     self.send_error("ERROR", "22023", &e.to_string(), None, None).await?;
                     return Ok(());
                 }
+            } else if EmbeddedDatabase::is_session_isolation_guc_statement(trimmed) {
+                if let Err(e) = self.database.try_handle_session_isolation_guc(self.session_id, trimmed) {
+                    return self.send_error_for_query(&e, false).await;
+                }
+                self.emit_pending_session_notices().await?;
+                self.send_command_complete("SET").await?;
+                self.send_ready_for_query().await?;
+                return Ok(());
             } else if EmbeddedDatabase::is_session_guc_statement(trimmed) {
                 // sprinter a3077a3f68d8: a USER-SETTABLE GUC — `statement_timeout`,
                 // `work_mem`, `bulk_load_mode`, the planner switches. It lands on
@@ -3300,6 +3383,14 @@ where
             if let Err(e) = self.database.set_session_current_schema(self.session_id, None) {
                 self.send_error("ERROR", "22023", &e.to_string(), None, None).await?;
                 return Ok(());
+            }
+            self.send_command_complete("RESET").await?;
+            self.send_ready_for_query().await?;
+            return Ok(());
+        } else if starts_with_icase(trimmed, "RESET ") && EmbeddedDatabase::is_session_isolation_guc_statement(trimmed)
+        {
+            if let Err(e) = self.database.try_handle_session_isolation_guc(self.session_id, trimmed) {
+                return self.send_error_for_query(&e, false).await;
             }
             self.send_command_complete("RESET").await?;
             self.send_ready_for_query().await?;
@@ -4977,10 +5068,22 @@ where
         hint: Option<String>,
         source: Option<(&'static str, &'static str)>,
     ) -> Result<()> {
-        // HDB-004: the ONE place an ErrorResponse is built, and therefore the
-        // one place that can tell the multi-statement simple-query loop that
-        // this statement already reported an error — even though it is about to
-        // return `Ok(())`. See `handle_query`.
+        self.send_error_message_full(severity, code, message, detail, hint, None, None, source)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_error_message_full(
+        &mut self,
+        severity: &str,
+        code: &str,
+        message: &str,
+        detail: Option<String>,
+        hint: Option<String>,
+        schema_name: Option<String>,
+        table_name: Option<String>,
+        source: Option<(&'static str, &'static str)>,
+    ) -> Result<()> {
         self.statement_error_reported = true;
         code.clone_into(&mut self.last_error_code);
         self.send_message(BackendMessage::ErrorResponse {
@@ -4990,6 +5093,8 @@ where
             detail,
             hint,
             position: None,
+            schema_name,
+            table_name,
             source,
         })
         .await
@@ -5028,20 +5133,24 @@ where
         self.suppress_ready_for_query = false;
         let code = sqlstate_for_error(error);
         let (detail, hint) = detail_hint_for_error(code, error);
+        let (schema_name, table_name) = match error.serialization_table() {
+            Some(qualified) => match qualified.split_once('.') {
+                Some((s, t)) => (Some(s.to_string()), Some(t.to_string())),
+                None => (Some("public".to_string()), Some(qualified.to_string())),
+            },
+            None => (None, None),
+        };
         let message = error.to_string();
         let (message, detail, source) = match cached_plan_error_fields(&message) {
             Some(cached_plan) => (cached_plan.message, cached_plan.detail, cached_plan.source),
             None => (message, detail, None),
         };
         if wait_for_sync {
-            // Extended-query protocol: emit ErrorResponse now and defer
-            // ReadyForQuery until the client's Sync, discarding messages in
-            // between. Sending ReadyForQuery early closes/wedges drivers.
-            self.send_error_message_from("ERROR", code, &message, detail, hint, source)
+            self.send_error_message_full("ERROR", code, &message, detail, hint, schema_name, table_name, source)
                 .await?;
             self.flush().await
         } else {
-            self.send_error_message_from("ERROR", code, &message, detail, hint, source)
+            self.send_error_message_full("ERROR", code, &message, detail, hint, schema_name, table_name, source)
                 .await?;
             self.send_ready_for_query().await
         }
@@ -5244,15 +5353,21 @@ where
         }
     }
 
-    /// Parse isolation level from transaction command
-    ///
-    /// Supports:
-    /// - BEGIN [TRANSACTION] [ISOLATION LEVEL {READ UNCOMMITTED | READ COMMITTED | REPEATABLE READ | SERIALIZABLE}]
-    /// - START TRANSACTION [ISOLATION LEVEL ...]
-    /// - SET TRANSACTION ISOLATION LEVEL ...
-    // SAFETY: pos is found by .find() so pos+15 is within the string
-    // ("ISOLATION LEVEL" is exactly 15 chars).
-    #[allow(clippy::indexing_slicing)]
+    fn strip_prefix_icase<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        let head = s.get(..prefix.len())?;
+        if head.eq_ignore_ascii_case(prefix) {
+            s.get(prefix.len()..)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn extract_begin_modes(
+        sql: &str,
+    ) -> std::result::Result<crate::session::isolation::TransactionModes, String> {
+        extract_begin_modes_sql(sql)
+    }
+
     /// Resolve a SHOW parameter name to (column_name, value).
     ///
     /// Returns PostgreSQL-compatible values for the parameters this server
@@ -5335,6 +5450,11 @@ where
                 // sprinter 6bc4a4040eb7 (B1): THIS session's branch, on both
                 // protocols.
                 | "heliosdb.branch"
+                | "transaction_isolation"
+                | "transaction isolation level"
+                | "default_transaction_isolation"
+                | "transaction_read_only"
+                | "default_transaction_read_only"
         ) {
             return Some(name);
         }
@@ -5380,8 +5500,41 @@ where
             // primary a promoted standby fenced — its write gate refuses every
             // write (also when the gate was fenced at open, with no posture to
             // say so: a build without HA, an embedder).
-            "transaction_read_only" | "default_transaction_read_only" => {
-                if self.session_is_read_only() {
+            "transaction_isolation" | "transaction isolation level" => {
+                let col = if lower == "transaction isolation level" {
+                    "transaction_isolation".to_string()
+                } else {
+                    lower
+                };
+                let val = self
+                    .database
+                    .session_transaction_isolation_pg(self.session_id)
+                    .unwrap_or_else(|_| "read committed".to_string());
+                return Ok((col, val));
+            }
+            "default_transaction_isolation" => self
+                .database
+                .session_default_transaction_isolation_pg(self.session_id)
+                .unwrap_or_else(|_| "read committed".to_string()),
+            "transaction_read_only" => {
+                let ro = self.session_is_read_only()
+                    || self
+                        .database
+                        .session_transaction_read_only(self.session_id)
+                        .unwrap_or(false);
+                if ro {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                }
+            }
+            "default_transaction_read_only" => {
+                let ro = self.session_is_read_only()
+                    || self
+                        .database
+                        .session_default_transaction_read_only(self.session_id)
+                        .unwrap_or(false);
+                if ro {
                     "on".to_string()
                 } else {
                     "off".to_string()
@@ -5718,27 +5871,6 @@ where
             Some("SEQUENCES")
         } else if arg.eq_ignore_ascii_case("TEMP") || arg.eq_ignore_ascii_case("TEMPORARY") {
             Some("TEMP")
-        } else {
-            None
-        }
-    }
-
-    fn parse_isolation_level(query: &str) -> Option<String> {
-        // Find "ISOLATION LEVEL" case-insensitively without allocating
-        let query_bytes = query.as_bytes();
-        let needle = b"ISOLATION LEVEL";
-        let pos = query_bytes
-            .windows(needle.len())
-            .position(|w| w.eq_ignore_ascii_case(needle))?;
-        let rest = query[pos + needle.len()..].trim();
-        if starts_with_icase(rest, "READ UNCOMMITTED") {
-            Some("READ UNCOMMITTED".to_string())
-        } else if starts_with_icase(rest, "READ COMMITTED") {
-            Some("READ COMMITTED".to_string())
-        } else if starts_with_icase(rest, "REPEATABLE READ") {
-            Some("REPEATABLE READ".to_string())
-        } else if starts_with_icase(rest, "SERIALIZABLE") {
-            Some("SERIALIZABLE".to_string())
         } else {
             None
         }
@@ -6983,6 +7115,10 @@ pub(crate) async fn run_with_retry<T>(
 /// `options`). When the parameter is given more than once the LAST wins, as a
 /// repeated `-c` does in PostgreSQL.
 pub(crate) fn startup_options_branch(options: &str) -> Option<String> {
+    startup_options_param(options, crate::BRANCH_GUC)
+}
+
+pub(crate) fn startup_options_param(options: &str, target_name: &str) -> Option<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -7021,7 +7157,7 @@ pub(crate) fn startup_options_branch(options: &str) -> Option<String> {
             continue;
         };
         if let Some((name, value)) = setting.split_once('=') {
-            if name.trim().eq_ignore_ascii_case(crate::BRANCH_GUC) {
+            if name.trim().eq_ignore_ascii_case(target_name) {
                 found = Some(value.trim().trim_matches('\'').to_string());
             }
         }
@@ -7161,7 +7297,7 @@ pub(crate) fn sqlstate_for_error(error: &Error) -> &'static str {
         // Typed write-write conflict (pessimistic row-lock timeout,
         // storage/lock_manager.rs): a retriable serialization failure, like the
         // string-sniffed first-committer-wins path below.
-        Error::WriteConflict { .. } => sqlstate::SERIALIZATION_FAILURE, // 40001
+        Error::WriteConflict { .. } | Error::SerializationFailure { .. } => sqlstate::SERIALIZATION_FAILURE, // 40001
         // Spec R5 decision 6: the write gate's ceiling (`Error::write_group_too_large`),
         // wrapped by a commit ("Commit failed: …") or a storage site on its way out.
         // Anchored on the emitter's const.
@@ -7198,11 +7334,19 @@ pub(crate) fn sqlstate_for_error(error: &Error) -> &'static str {
                 // (`Error::primary_fenced_write_refused`): read-only from
                 // here on, like a hot standby.
                 sqlstate::READ_ONLY_SQL_TRANSACTION // 25006
-            } else if message.starts_with("ALTER SYSTEM ")
-                && message.ends_with(crate::runtime_config::IN_TRANSACTION_BLOCK_MARKER)
+            } else if message.contains(crate::error::READ_ONLY_SQL_TRANSACTION_MARKER) {
+                sqlstate::READ_ONLY_SQL_TRANSACTION // 25006
+            } else if message.contains(crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER)
+                || message.contains("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+                || (message.starts_with("ALTER SYSTEM ")
+                    && message.ends_with(crate::runtime_config::IN_TRANSACTION_BLOCK_MARKER))
             {
-                // `ALTER SYSTEM` inside a transaction block, as PostgreSQL.
+                // `ALTER SYSTEM` or `SET TRANSACTION` after first query or non-transactional utility inside a transaction block.
                 sqlstate::ACTIVE_SQL_TRANSACTION // 25001
+            } else if message.contains(crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER)
+                || message.contains("storage.time_travel_enabled")
+            {
+                sqlstate::FEATURE_NOT_SUPPORTED // 0A000
             } else {
                 sqlstate::INVALID_TRANSACTION_STATE // 25000
             }
@@ -7411,6 +7555,15 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     }
     if message.contains(crate::error::APPLIED_PUBLICATION_FAILURE_MARKER) {
         return sqlstate::SYSTEM_ERROR; // 58000, before nested cause markers
+    }
+    if message.contains(crate::error::READ_ONLY_SQL_TRANSACTION_MARKER) {
+        return sqlstate::READ_ONLY_SQL_TRANSACTION; // 25006
+    }
+    if message.contains(crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER) {
+        return sqlstate::ACTIVE_SQL_TRANSACTION; // 25001
+    }
+    if message.contains("storage.time_travel_enabled") {
+        return sqlstate::FEATURE_NOT_SUPPORTED; // 0A000
     }
 
     // An index expression or predicate that is not immutable: 42P17
@@ -7899,6 +8052,9 @@ pub(crate) fn detail_hint_for_error(code: &str, error: &Error) -> (Option<String
 
     if let Error::Raised { detail, hint, .. } = error {
         return (detail.clone(), hint.clone());
+    }
+    if let Error::SerializationFailure { .. } = error {
+        return (error.serialization_detail(), error.serialization_hint());
     }
     let message = error.to_string();
     match code {

@@ -434,6 +434,87 @@ pub struct Transaction {
     /// Spec R5.4 (review F3): this transaction holds index keys it took out
     /// ([`Self::first_index_key_hold`]).
     holds_index_keys: AtomicBool,
+    /// Engine-wide serializable registry for Layer-1 commit publication.
+    serializable_registry: Option<Arc<super::serializable::SerializableRegistry>>,
+    /// Per-transaction serializable read-set / repeatable-read snapshot pin.
+    serializable_txn: parking_lot::Mutex<Option<Arc<super::serializable::SerializableTxn>>>,
+    /// True when this transaction is `READ ONLY` (`SQLSTATE 25006` on writes).
+    read_only_mode: AtomicBool,
+    /// Command-id statement snapshot flag (`StatementView`).
+    stmt_view_active: AtomicBool,
+    stmt_insert_log_mark: AtomicUsize,
+    stmt_shadow: parking_lot::Mutex<std::collections::HashMap<Key, Option<Option<Vec<u8>>>>>,
+    /// Per-table high-water row-id masks for `DROP TABLE t; CREATE TABLE t` in one transaction.
+    ddl_row_masks: parking_lot::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+thread_local! {
+    static STATEMENT_QUERY_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII scope marking reads on this thread as belonging to a statement's query part
+/// (honouring `StatementView`), rather than constraint checks or AFTER triggers.
+pub struct StatementQueryReadGuard {
+    prev: bool,
+}
+
+impl StatementQueryReadGuard {
+    #[inline]
+    pub fn enter(enable: bool) -> Self {
+        let prev = STATEMENT_QUERY_READ.with(|c| c.replace(enable));
+        Self { prev }
+    }
+}
+
+impl Drop for StatementQueryReadGuard {
+    #[inline]
+    fn drop(&mut self) {
+        STATEMENT_QUERY_READ.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+fn is_statement_query_read() -> bool {
+    STATEMENT_QUERY_READ.with(std::cell::Cell::get)
+}
+
+/// RAII guard capturing pre-statement staged state for command-id statement visibility.
+pub struct StatementView<'a> {
+    txn: &'a Transaction,
+    armed_by_this: bool,
+}
+
+impl Drop for StatementView<'_> {
+    fn drop(&mut self) {
+        if self.armed_by_this {
+            self.txn.stmt_view_active.store(false, Ordering::Release);
+            self.txn.stmt_shadow.lock().clear();
+        }
+    }
+}
+
+fn parse_txn_row_key(key: &[u8]) -> Option<(u64, &str, u64)> {
+    if let Some(rest) = key.strip_prefix(b"data:") {
+        let s = std::str::from_utf8(rest).ok()?;
+        let pos = s.rfind(':')?;
+        let table = &s[..pos];
+        let row_id = s[pos + 1..].parse::<u64>().ok()?;
+        if !table.is_empty() {
+            return Some((super::table_locks::MAIN_LEVEL, table, row_id));
+        }
+        return None;
+    }
+    let rest = key.strip_prefix(b"bdata:").or_else(|| key.strip_prefix(b"bdel:"))?;
+    let s = std::str::from_utf8(rest).ok()?;
+    let (lvl_str, after_lvl) = s.split_once(':')?;
+    let level = lvl_str.parse::<u64>().ok()?;
+    let pos = after_lvl.rfind(':')?;
+    let table = &after_lvl[..pos];
+    let row_id = after_lvl[pos + 1..].parse::<u64>().ok()?;
+    if !table.is_empty() {
+        return Some((level, table, row_id));
+    }
+    None
 }
 
 /// Spec R5.4: what a transaction needs to lock rows and to commit after the rows'
@@ -1149,6 +1230,13 @@ impl Transaction {
             statement_scoped: false,
             staged_bytes: AtomicUsize::new(0),
             holds_index_keys: AtomicBool::new(false),
+            serializable_registry: None,
+            serializable_txn: parking_lot::Mutex::new(None),
+            read_only_mode: AtomicBool::new(false),
+            stmt_view_active: AtomicBool::new(false),
+            stmt_insert_log_mark: AtomicUsize::new(0),
+            stmt_shadow: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            ddl_row_masks: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -2011,6 +2099,13 @@ impl Transaction {
             statement_scoped: false,
             staged_bytes: AtomicUsize::new(0),
             holds_index_keys: AtomicBool::new(false),
+            serializable_registry: None,
+            serializable_txn: parking_lot::Mutex::new(None),
+            read_only_mode: AtomicBool::new(false),
+            stmt_view_active: AtomicBool::new(false),
+            stmt_insert_log_mark: AtomicUsize::new(0),
+            stmt_shadow: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            ddl_row_masks: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -2027,23 +2122,25 @@ impl Transaction {
         match self.read_staged(key)? {
             StagedValue::Put(value) => Ok(Some(value)),
             StagedValue::Deleted => Ok(None),
-            // Read from database at snapshot using MVCC
-            StagedValue::Nothing => self.read_at_version(key, self.snapshot_ts.load(Ordering::Acquire)),
+            StagedValue::Nothing => {
+                if self.is_key_masked_by_ddl(key) {
+                    return Ok(None);
+                }
+                self.read_at_version(key, self.snapshot_ts.load(Ordering::Acquire))
+            }
         }
     }
 
-    /// [`Self::get`] for a row the caller will change and write back: what this
-    /// transaction staged, else the row as it is NOW, never as its version history has
-    /// it. That history is for readers, and it is not the row: `ADD COLUMN` and `DROP
-    /// COLUMN` rewrite `data:` in place and every fast UPDATE overwrites it, none with a
-    /// new version. Written back, a version undoes all of those. A transaction that
-    /// validates still gets its serialization failure at COMMIT if the row moved after
-    /// its snapshot.
     pub(crate) fn get_latest(&self, key: &Key) -> Result<Option<Vec<u8>>> {
         match self.read_staged(key)? {
             StagedValue::Put(value) => Ok(Some(value)),
             StagedValue::Deleted => Ok(None),
-            StagedValue::Nothing => self.read_raw_decoded(key),
+            StagedValue::Nothing => {
+                if self.is_key_masked_by_ddl(key) {
+                    return Ok(None);
+                }
+                self.read_raw_decoded(key)
+            }
         }
     }
 
@@ -2072,6 +2169,41 @@ impl Transaction {
                     // No read locks for READ COMMITTED
                 }
             }
+        }
+
+        if self.stmt_view_active.load(Ordering::Acquire) && is_statement_query_read() {
+            if let Some(prior) = self.stmt_shadow.lock().get(key).cloned() {
+                return Ok(match prior {
+                    Some(Some(value)) => StagedValue::Put(value),
+                    Some(None) => StagedValue::Deleted,
+                    None => {
+                        let mark = self.stmt_insert_log_mark.load(Ordering::Acquire);
+                        let log = self.insert_log.read();
+                        let capped = mark.min(log.len());
+                        for (logged_key, logged_value) in log.get(..capped).unwrap_or_default().iter().rev() {
+                            if logged_key == key {
+                                return Ok(StagedValue::Put(logged_value.clone()));
+                            }
+                        }
+                        StagedValue::Nothing
+                    }
+                });
+            }
+            if let Some(entry) = self.write_set.get(key) {
+                return Ok(match entry.value() {
+                    Some(value) => StagedValue::Put(value.clone()),
+                    None => StagedValue::Deleted,
+                });
+            }
+            let mark = self.stmt_insert_log_mark.load(Ordering::Acquire);
+            let log = self.insert_log.read();
+            let capped = mark.min(log.len());
+            for (logged_key, logged_value) in log.get(..capped).unwrap_or_default().iter().rev() {
+                if logged_key == key {
+                    return Ok(StagedValue::Put(logged_value.clone()));
+                }
+            }
+            return Ok(StagedValue::Nothing);
         }
 
         // Lock-free write set lookup using DashMap
@@ -2216,8 +2348,12 @@ impl Transaction {
         if state != TransactionState::Active {
             return Err(Error::transaction("Transaction is not active"));
         }
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return Err(Error::read_only_sql_transaction("write"));
+        }
 
         self.enroll_staged_key(&key)?;
+        self.record_stmt_shadow(&key);
 
         if let Some(table) = key.strip_prefix(b"counter:") {
             let table = std::str::from_utf8(table).map_err(|_| Error::storage("invalid row counter table name"))?;
@@ -2278,6 +2414,9 @@ impl Transaction {
         let state = TransactionState::from_u8(state_value);
         if state != TransactionState::Active {
             return Err(Error::transaction("Transaction is not active"));
+        }
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return Err(Error::read_only_sql_transaction("write"));
         }
 
         if self.lock_manager.is_some() || self.dirty_tracker.is_some() {
@@ -2356,8 +2495,12 @@ impl Transaction {
         if state != TransactionState::Active {
             return Err(Error::transaction("Transaction is not active"));
         }
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return Err(Error::read_only_sql_transaction("write"));
+        }
 
         self.enroll_staged_key(&key)?;
+        self.record_stmt_shadow(&key);
 
         // R2.3: attribute the staged tombstone to its table (see `written_tables`).
         self.note_written_key(&key, StagedKey::Tombstone)?;
@@ -2628,6 +2771,59 @@ impl Transaction {
             return Err(Error::transaction("Transaction is not active"));
         }
 
+        // Step (C): Serializable commit-time backward validation (Phase Delta) inside
+        // the ordered commit window, before first-committer-wins write-set publication.
+        if let Some(ser) = self.serializable_txn() {
+            if ser.is_serializable() && !ser.is_read_only() {
+                if ser.has_reads() {
+                    if let Some(registry) = &self.conflict_registry {
+                        let timeout = self
+                            .table_locks
+                            .as_ref()
+                            .or_else(|| self.raw_table_locks.get())
+                            .map_or(std::time::Duration::from_secs(30), |tl| tl.locks().timeout());
+                        if registry
+                            .wait_applied_at_or_below(commit_ts.saturating_sub(1), timeout)
+                            .is_err()
+                        {
+                            ser.registry().stats().note_failure("order_wait_timeout", None);
+                            let err = Error::SerializationFailure {
+                                kind: crate::error::SerializationKind::ReadWriteDependency,
+                                reason: "order_wait_timeout",
+                                table: None,
+                                key: None,
+                            };
+                            return Err(self.abort_partial_commit(commit_ts, err));
+                        }
+                    }
+                    let tl_ref = self
+                        .table_locks
+                        .as_ref()
+                        .or_else(|| self.raw_table_locks.get())
+                        .map(|tl| tl.locks());
+                    let owner_lock_id = tl_ref.and_then(|tl| tl.current_owner_id());
+                    if let Err(err) = super::serializable::validate::delta_validate_with_reader(
+                        tl_ref,
+                        &ser,
+                        commit_ts,
+                        owner_lock_id,
+                        &|tbl, rid, ts| self.snapshot_manager.read_row_tuple_at_snapshot(tbl, rid, ts),
+                    ) {
+                        return Err(self.abort_partial_commit(commit_ts, err));
+                    }
+                    ser.registry()
+                        .stats()
+                        .serializable_commits_validated
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    ser.registry()
+                        .stats()
+                        .serializable_commits_read_only
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
         // R0.2: first-committer-wins. Validate the write set against commits
         // newer than our snapshot and record ours — atomically w.r.t. other
         // committers. Runs before the batch is built; insert_log rows use
@@ -2651,12 +2847,21 @@ impl Transaction {
                     committed_ts = committed_ts,
                     "Commit aborted: write-write conflict"
                 );
-                return Err(Error::transaction(format!(
-                    "serialization failure: write-write conflict on key '{}' (committed at ts {}, transaction snapshot ts {}); retry the transaction",
-                    String::from_utf8_lossy(&key),
-                    committed_ts,
-                    self.snapshot_ts.load(Ordering::Acquire)
-                )));
+                let parsed = parse_txn_row_key(&key);
+                let table_opt = parsed.map(|(_, t, _)| t.to_string());
+                let key_opt = Some(match parsed {
+                    Some((_, _, r)) => format!("row {r}"),
+                    None => String::from_utf8_lossy(&key).into_owned(),
+                });
+                if let Some(ser_reg) = &self.serializable_registry {
+                    ser_reg.stats().note_failure("ww_commit", table_opt.as_deref());
+                }
+                return Err(Error::SerializationFailure {
+                    kind: crate::error::SerializationKind::ConcurrentUpdate,
+                    reason: "ww_commit",
+                    table: table_opt,
+                    key: key_opt,
+                });
             }
         }
         if write_count > 0 {
@@ -3129,6 +3334,10 @@ impl Transaction {
         if let Some(plan) = &mut vector_plan {
             plan.write_call_started();
         }
+        let _declared_write = self
+            .serializable_registry
+            .as_ref()
+            .map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
         let result = if batch.is_empty() {
             if self.rocksdb_wal_enabled && ((self.sync_commit && !group_fsync) || wal_force_sync) && self.gate.is_open()
             {
@@ -3334,6 +3543,28 @@ impl Transaction {
         }
         if result.is_ok() {
             self.release_row_locks();
+        }
+
+        // Layer-1 serializable write-log publication BEFORE lifting the commit barrier:
+        // guarantees Rule P (every announced commit <= w is in write_log once wait_applied_at_or_below(w) returns).
+        if let Some(ser_reg) = &self.serializable_registry {
+            let may_have_applied = result.is_ok()
+                || attempt.is_some_and(|a| a.outcome() != super::write_outcome::WriteOutcome::NotWritten);
+            if may_have_applied && ser_reg.should_publish() {
+                let stamp = ser_reg.make_stamp(commit_ts);
+                self.publish_committed_rows_to_write_log(ser_reg, &stamp);
+            }
+            if self
+                .serializable_txn
+                .lock()
+                .as_ref()
+                .is_some_and(|s| s.is_serializable() && !s.is_read_only())
+            {
+                ser_reg
+                    .stats()
+                    .validation_window_micros
+                    .record(commit_start.elapsed().as_micros() as u64);
+            }
         }
 
         // The write is applied (or definitively failed): new snapshots may
@@ -4427,6 +4658,165 @@ impl Transaction {
         keys
     }
 
+    pub fn set_serializable_registry(&mut self, registry: Arc<super::serializable::SerializableRegistry>) {
+        self.serializable_registry = Some(registry);
+    }
+
+    pub fn attach_serializable(&self, ser: Option<Arc<super::serializable::SerializableTxn>>) {
+        *self.serializable_txn.lock() = ser;
+    }
+
+    pub fn has_any_writes(&self) -> bool {
+        !self.write_set.is_empty() || !self.insert_log.read().is_empty()
+    }
+
+    pub fn staged_row_state(&self, table_name: &str, row_id: u64) -> Result<Option<Option<crate::Tuple>>> {
+        let key = format!("data:{table_name}:{row_id}").into_bytes();
+        if let Some(entry) = self.write_set.get(&key) {
+            return match entry.value() {
+                Some(bytes) => {
+                    let mut tuple: crate::Tuple = bincode::deserialize(bytes)
+                        .map_err(|e| Error::storage(format!("Failed to deserialize staged tuple: {e}")))?;
+                    tuple.row_id = Some(row_id);
+                    Ok(Some(Some(tuple)))
+                }
+                None => Ok(Some(None)),
+            };
+        }
+        let log = self.insert_log.read();
+        if let Some((_, bytes)) = log.iter().rev().find(|(k, _)| k == &key) {
+            let mut tuple: crate::Tuple = bincode::deserialize(bytes)
+                .map_err(|e| Error::storage(format!("Failed to deserialize staged insert tuple: {e}")))?;
+            tuple.row_id = Some(row_id);
+            return Ok(Some(Some(tuple)));
+        }
+        Ok(None)
+    }
+
+    pub fn serializable_txn(&self) -> Option<Arc<super::serializable::SerializableTxn>> {
+        self.serializable_txn.lock().clone()
+    }
+
+    pub fn set_read_only_mode(&self, read_only: bool) {
+        self.read_only_mode.store(read_only, Ordering::Release);
+    }
+
+    pub fn is_read_only_mode(&self) -> bool {
+        self.read_only_mode.load(Ordering::Acquire)
+    }
+
+    pub fn set_isolation_level_in_place(&mut self, isolation: IsolationLevel, conflict_validation: bool) {
+        self.isolation_level = isolation;
+        self.conflict_validation = conflict_validation;
+        if let Some(reg) = &self.conflict_registry {
+            let snap = self.snapshot_ts.load(Ordering::Acquire);
+            if conflict_validation {
+                reg.repeatable_snapshot_barrier(snap);
+                reg.register_txn(self.transaction_id, snap);
+            } else {
+                reg.deregister_txn(self.transaction_id);
+            }
+        }
+    }
+
+    pub fn is_on_branch(&self) -> bool {
+        self.branch_binding.lock().is_some()
+    }
+
+    pub fn mask_table_rows_through(&self, table: &str, max_row_id: u64) {
+        self.ddl_row_masks
+            .lock()
+            .entry(table.to_string())
+            .and_modify(|m| *m = (*m).max(max_row_id))
+            .or_insert(max_row_id);
+    }
+
+    #[inline]
+    pub fn is_row_masked_by_ddl(&self, table: &str, row_id: u64) -> bool {
+        let masks = self.ddl_row_masks.lock();
+        masks.get(table).is_some_and(|&floor| row_id <= floor)
+    }
+
+    #[inline]
+    fn is_key_masked_by_ddl(&self, key: &[u8]) -> bool {
+        let masks = self.ddl_row_masks.lock();
+        if masks.is_empty() {
+            return false;
+        }
+        let Some((lvl, tbl, row_id)) = parse_txn_row_key(key) else {
+            return false;
+        };
+        lvl == super::table_locks::MAIN_LEVEL && masks.get(tbl).is_some_and(|&floor| row_id <= floor)
+    }
+
+    /// Arm a command-id `StatementView` so nested query reads in the current statement
+    /// see only writes from earlier statements in this transaction.
+    pub fn begin_statement_view(&self) -> StatementView<'_> {
+        if self
+            .stmt_view_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.stmt_shadow.lock().clear();
+            let mark = self.insert_log.read().len();
+            self.stmt_insert_log_mark.store(mark, Ordering::Release);
+            StatementView {
+                txn: self,
+                armed_by_this: true,
+            }
+        } else {
+            StatementView {
+                txn: self,
+                armed_by_this: false,
+            }
+        }
+    }
+
+    #[inline]
+    fn record_stmt_shadow(&self, key: &Key) {
+        if !self.stmt_view_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut shadow = self.stmt_shadow.lock();
+        if shadow.contains_key(key) {
+            return;
+        }
+        let prior = self.write_set.get(key).map(|e| e.value().clone());
+        shadow.insert(key.clone(), prior);
+    }
+
+    fn publish_committed_rows_to_write_log(
+        &self,
+        ser_reg: &super::serializable::SerializableRegistry,
+        stamp: &super::serializable::write_log::CommitStamp,
+    ) {
+        if !stamp.publish {
+            return;
+        }
+        let mut by_table: std::collections::HashMap<(u64, String), Vec<u64>> = std::collections::HashMap::new();
+        for entry in self.write_set.iter() {
+            if let Some((lvl, tbl, rid)) = parse_txn_row_key(entry.key()) {
+                by_table.entry((lvl, tbl.to_string())).or_default().push(rid);
+            }
+        }
+        let has_ws = !self.write_set.is_empty();
+        for (key, _) in self.insert_log.read().iter() {
+            if has_ws && self.write_set.contains_key(key) {
+                continue;
+            }
+            if let Some((lvl, tbl, rid)) = parse_txn_row_key(key) {
+                by_table.entry((lvl, tbl.to_string())).or_default().push(rid);
+            }
+        }
+        for ((lvl, tbl), mut ids) in by_table {
+            ids.sort_unstable();
+            ids.dedup();
+            ser_reg
+                .write_log()
+                .publish_rows(stamp, lvl, &tbl, &ids, ser_reg.stats());
+        }
+    }
+
     fn merge_with_write_set_inner(
         &self,
         table_name: &str,
@@ -4439,6 +4829,117 @@ impl Transaction {
             }
         };
         let prefix = format!("data:{}:", table_name);
+        let mask_floor = self.ddl_row_masks.lock().get(table_name).copied();
+        if let Some(floor) = mask_floor {
+            tuples.retain(|t| t.row_id.is_none_or(|rid| rid > floor));
+        }
+        let use_stmt_view = self.stmt_view_active.load(Ordering::Acquire) && is_statement_query_read();
+
+        if use_stmt_view {
+            let shadow = self.stmt_shadow.lock();
+            let mark = self.stmt_insert_log_mark.load(Ordering::Acquire);
+            let mut handled_row_ids = std::collections::HashSet::new();
+
+            let mut i = 0;
+            while i < tuples.len() {
+                let current_row_id = tuples.get(i).and_then(|t| t.row_id);
+                if let Some(row_id) = current_row_id {
+                    handled_row_ids.insert(row_id);
+                    let key = format!("{}{}", prefix, row_id).into_bytes();
+                    let effective: Option<Option<Vec<u8>>> = match shadow.get(&key) {
+                        Some(prior) => prior.clone(),
+                        None => self.write_set.get(&key).map(|e| e.value().clone()),
+                    };
+                    if let Some(staged_opt) = effective {
+                        match staged_opt {
+                            Some(data) => {
+                                let mut updated_tuple: Tuple = bincode::deserialize(&data)
+                                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                updated_tuple.row_id = Some(row_id);
+                                pad(&mut updated_tuple);
+                                if let Some(slot) = tuples.get_mut(i) {
+                                    *slot = updated_tuple;
+                                }
+                                i += 1;
+                            }
+                            None => {
+                                tuples.remove(i);
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+
+            // Include pre-statement write_set inserts (shadow overrides current statement writes)
+            for (key, prior) in shadow.iter() {
+                if let Some(Some(data)) = prior {
+                    if let Ok(key_str) = std::str::from_utf8(key) {
+                        if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
+                            if let Ok(row_id) = row_id_str.parse::<u64>() {
+                                if handled_row_ids.insert(row_id) {
+                                    let mut new_tuple: Tuple = bincode::deserialize(data)
+                                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                    new_tuple.row_id = Some(row_id);
+                                    pad(&mut new_tuple);
+                                    tuples.push(new_tuple);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for entry in self.write_set.iter() {
+                let key = entry.key();
+                if shadow.contains_key(key) {
+                    continue;
+                }
+                if let Ok(key_str) = std::str::from_utf8(key) {
+                    if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
+                        if let Ok(row_id) = row_id_str.parse::<u64>() {
+                            if !handled_row_ids.contains(&row_id) {
+                                if let Some(data) = entry.value() {
+                                    let mut new_tuple: Tuple = bincode::deserialize(data)
+                                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                    new_tuple.row_id = Some(row_id);
+                                    pad(&mut new_tuple);
+                                    tuples.push(new_tuple);
+                                    handled_row_ids.insert(row_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let log = self.insert_log.read();
+            let capped = mark.min(log.len());
+            for (key, data) in log.get(..capped).unwrap_or_default() {
+                let overridden_by_pre_ws = match shadow.get(key) {
+                    Some(prior) => prior.is_some(),
+                    None => self.write_set.contains_key(key),
+                };
+                if overridden_by_pre_ws {
+                    continue;
+                }
+                if let Ok(key_str) = std::str::from_utf8(key) {
+                    if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
+                        if let Ok(row_id) = row_id_str.parse::<u64>() {
+                            if handled_row_ids.insert(row_id) {
+                                let mut new_tuple: Tuple = bincode::deserialize(data)
+                                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                new_tuple.row_id = Some(row_id);
+                                pad(&mut new_tuple);
+                                tuples.push(new_tuple);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(tuples);
+        }
 
         // Track which row IDs we've already handled from the base set
         let mut handled_row_ids = std::collections::HashSet::new();

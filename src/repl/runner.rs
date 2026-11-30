@@ -69,16 +69,36 @@ impl Default for BatchOptions {
 }
 
 /// How a statement is reported when it fails.
-fn report_error(err: &mut dyn Write, format: OutputFormat, number: usize, sql: &str, message: &str) -> io::Result<()> {
+fn report_error(
+    err: &mut dyn Write,
+    format: OutputFormat,
+    number: usize,
+    sql: &str,
+    message: &str,
+    retryable: bool,
+) -> io::Result<()> {
     if matches!(format, OutputFormat::Json | OutputFormat::Jsonl) {
-        let object = serde_json::json!({
-            "error": message,
-            "statement": number,
-            "sql": sql,
-        });
+        let object = if retryable {
+            serde_json::json!({
+                "error": message,
+                "statement": number,
+                "sql": sql,
+                "retryable": true,
+            })
+        } else {
+            serde_json::json!({
+                "error": message,
+                "statement": number,
+                "sql": sql,
+            })
+        };
         writeln!(err, "{object}")
     } else {
-        writeln!(err, "{}", formatter::format_error(message))
+        writeln!(err, "{}", formatter::format_error(message))?;
+        if retryable {
+            writeln!(err, "retryable: yes")?;
+        }
+        Ok(())
     }
 }
 
@@ -320,7 +340,7 @@ pub fn run_batch(
             let effective = match super::pipe_syntax::desugar_if_pipe(sql, pipe_on, Some(&col_lookup)) {
                 Ok(s) => s,
                 Err(msg) => {
-                    report_error(err, options.format, number, sql, &msg)?;
+                    report_error(err, options.format, number, sql, &msg, false)?;
                     return Ok(false);
                 }
             };
@@ -336,7 +356,14 @@ pub fn run_batch(
                     Ok(true)
                 }
                 Err(error) => {
-                    report_error(err, options.format, number, sql, &error.to_string())?;
+                    report_error(
+                        err,
+                        options.format,
+                        number,
+                        sql,
+                        &error.to_string(),
+                        error.is_retryable(),
+                    )?;
                     Ok(false)
                 }
             }
@@ -358,7 +385,7 @@ pub fn run_batch(
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(message) => {
-                            report_error(err, options.format, index + 1, line, &message)?;
+                            report_error(err, options.format, index + 1, line, &message, false)?;
                             failed = true;
                             if options.single_transaction {
                                 let _ = run("ROLLBACK", false, 0, out, err)?;

@@ -354,16 +354,16 @@ pub use crypto::{
     ZkeRequestContext,
 };
 pub use error::{
-    Error, Result, ATOMIC_REWRITE_TOO_LARGE_MARKER, BRANCH_ANCHOR_UNREADABLE_MARKER, BRANCH_BINDING_GONE_MARKER,
-    BRANCH_BUSY_MARKER, BRANCH_CLOSING_MARKER, BRANCH_HAS_CHILD_MARKER, BRANCH_IN_USE_MARKER,
-    BRANCH_MATERIALIZE_TOO_LARGE_MARKER, BRANCH_MERGE_BUSY_MARKER, BRANCH_MERGE_DUPLICATE_KEY_MARKER,
-    BRANCH_MERGE_KEY_CLAIMED_MARKER, BRANCH_MERGE_PENDING_MARKER, BRANCH_MERGE_SCHEMA_REFUSED_MARKER,
-    BRANCH_NOT_ACTIVE_MARKER, BRANCH_SCHEMA_RUNNING_MARKER, BRANCH_SCHEMA_UNSUPPORTED_MARKER,
-    BRANCH_STATEMENT_UNSUPPORTED_MARKER, BRANCH_SWITCH_IN_TRANSACTION_MARKER, BRANCH_TABLE_BUSY_MARKER,
-    BRANCH_WRITE_UNSUPPORTED_MARKER, COMMIT_OF_FAILED_TRANSACTION_MESSAGE, DDL_OVER_STAGED_ROWS_MARKER,
-    EXPLAIN_ANALYZE_UNSUPPORTED_MARKER, IN_FAILED_TRANSACTION_MESSAGE, NOT_NULL_VIOLATION_MARKER,
-    PG_PROMOTE_SERVER_ONLY, PHYSICAL_STANDBY_WRITE_REFUSED, ROW_DESCRIPTION_MISMATCH_MARKER, ROW_LOCK_TIMEOUT_MARKER,
-    TABLE_LOCK_TIMEOUT_MARKER, TABLE_NAME_HOLDS_COLON_MARKER,
+    Error, Result, SerializationKind, ATOMIC_REWRITE_TOO_LARGE_MARKER, BRANCH_ANCHOR_UNREADABLE_MARKER,
+    BRANCH_BINDING_GONE_MARKER, BRANCH_BUSY_MARKER, BRANCH_CLOSING_MARKER, BRANCH_HAS_CHILD_MARKER,
+    BRANCH_IN_USE_MARKER, BRANCH_MATERIALIZE_TOO_LARGE_MARKER, BRANCH_MERGE_BUSY_MARKER,
+    BRANCH_MERGE_DUPLICATE_KEY_MARKER, BRANCH_MERGE_KEY_CLAIMED_MARKER, BRANCH_MERGE_PENDING_MARKER,
+    BRANCH_MERGE_SCHEMA_REFUSED_MARKER, BRANCH_NOT_ACTIVE_MARKER, BRANCH_SCHEMA_RUNNING_MARKER,
+    BRANCH_SCHEMA_UNSUPPORTED_MARKER, BRANCH_STATEMENT_UNSUPPORTED_MARKER, BRANCH_SWITCH_IN_TRANSACTION_MARKER,
+    BRANCH_TABLE_BUSY_MARKER, BRANCH_WRITE_UNSUPPORTED_MARKER, COMMIT_OF_FAILED_TRANSACTION_MESSAGE,
+    DDL_OVER_STAGED_ROWS_MARKER, EXPLAIN_ANALYZE_UNSUPPORTED_MARKER, IN_FAILED_TRANSACTION_MESSAGE,
+    NOT_NULL_VIOLATION_MARKER, PG_PROMOTE_SERVER_ONLY, PHYSICAL_STANDBY_WRITE_REFUSED, ROW_DESCRIPTION_MISMATCH_MARKER,
+    ROW_LOCK_TIMEOUT_MARKER, TABLE_LOCK_TIMEOUT_MARKER, TABLE_NAME_HOLDS_COLON_MARKER,
 };
 pub use storage::StorageEngine;
 pub use types::{
@@ -3489,19 +3489,44 @@ impl EmbeddedDatabase {
                 Ok((Vec::new(), Self::empty_result_schema()))
             }
             DbSettingStatement::Show { .. } => {
-                // v07.2: a compatibility name this engine does not vary
-                // (`timezone`, `datestyle`, `client_encoding`,
-                // `transaction_isolation`, ...) answers its fixed value, as the
-                // wire and `current_setting()` do; the shadowed `SET` is not
-                // reported as though it were in force.
-                let value = sql::params::fixed_value(name).unwrap_or_else(|| {
-                    state
-                        .and_then(|s| s.guc(name))
-                        .or_else(|| self.session_settings.get(name))
+                let value = match name {
+                    "transaction_isolation" => state
                         .as_ref()
-                        .map(sql::render_value)
-                        .unwrap_or_default()
-                });
+                        .map(|s| s.transaction_isolation_pg().to_string())
+                        .or_else(|| sql::params::current_value(name))
+                        .unwrap_or_else(|| "read committed".to_string()),
+                    "default_transaction_isolation" => state
+                        .as_ref()
+                        .map(|s| s.default_transaction_isolation_pg().to_string())
+                        .or_else(|| sql::params::current_value(name))
+                        .unwrap_or_else(|| "read committed".to_string()),
+                    "transaction_read_only" => {
+                        let forced = crate::standby_posture::in_recovery(None) || crate::standby_posture::is_fenced();
+                        let ro = forced || state.as_ref().is_some_and(|s| s.transaction_read_only());
+                        if ro {
+                            "on".to_string()
+                        } else {
+                            "off".to_string()
+                        }
+                    }
+                    "default_transaction_read_only" => {
+                        let forced = crate::standby_posture::in_recovery(None) || crate::standby_posture::is_fenced();
+                        let ro = forced || state.as_ref().is_some_and(|s| s.default_transaction_read_only());
+                        if ro {
+                            "on".to_string()
+                        } else {
+                            "off".to_string()
+                        }
+                    }
+                    _ => sql::params::fixed_value(name).unwrap_or_else(|| {
+                        state
+                            .and_then(|s| s.guc(name))
+                            .or_else(|| self.session_settings.get(name))
+                            .as_ref()
+                            .map(sql::render_value)
+                            .unwrap_or_default()
+                    }),
+                };
                 Ok((
                     vec![Tuple {
                         values: vec![Value::String(value)],
@@ -6947,35 +6972,52 @@ impl EmbeddedDatabase {
         Some(self.current_transaction.lock())
     }
 
-    /// Internal method to begin a transaction
+    /// Internal method to begin a transaction at the default Snapshot / RepeatableRead level.
     fn begin_transaction_internal(&self) -> Result<()> {
+        self.begin_transaction_internal_with_isolation(None)
+    }
+
+    fn begin_transaction_internal_with_isolation(
+        &self,
+        isolation_override: Option<crate::session::IsolationLevel>,
+    ) -> Result<()> {
         let mut txn_ref = self.current_transaction.lock();
         if txn_ref.is_some() {
             return Err(Error::transaction("Transaction already active"));
         }
-        let txn = self.storage.begin_transaction()?;
-        // sprinter 6bc4a4040eb7 (B1 second fix pass): capture the branch this
-        // transaction runs on — the BEGIN statement's snapshot, or (for the
-        // `begin()` API, outside every statement) the handle's own session's
-        // binding. COMMIT re-validates THIS (`commit_internal_locked`).
+        let requested =
+            isolation_override.unwrap_or_else(|| match self.embedded_scoped.default_transaction_isolation_pg() {
+                "serializable" => crate::session::IsolationLevel::Serializable,
+                "read committed" | "read uncommitted" => {
+                    if isolation_override.is_none() {
+                        // `db.begin()` keeps snapshot isolation with write validation unless overridden.
+                        crate::session::IsolationLevel::RepeatableRead
+                    } else {
+                        crate::session::IsolationLevel::ReadCommitted
+                    }
+                }
+                _ => crate::session::IsolationLevel::RepeatableRead,
+            });
+        let effective = self.enforce_embedded_serializable_policy(requested)?;
+        let in_standby = crate::standby_posture::in_recovery(Some(self.storage.as_ref()));
+        let read_only = in_standby || self.embedded_scoped.default_transaction_read_only();
+        self.activate_serializable_log_for_level(effective, read_only);
+        let mut txn = self.storage.begin_transaction()?;
+        txn.set_isolation_level_in_place(effective, effective != crate::session::IsolationLevel::ReadCommitted);
+        txn.set_read_only_mode(read_only);
+        self.attach_serializable_to_txn(&txn, effective, read_only);
+        self.embedded_scoped.set_active_isolation_mirror(effective, false);
+        self.embedded_scoped.set_active_read_only_mirror(read_only);
         {
             let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
             txn.capture_branch_binding(self.storage.active_branch());
         }
-        // Spec R5.4: only this thread can COMMIT it, so a statement of this thread
-        // that would wait for one of its rows is refused instead of waiting forever.
         txn.bind_row_locks_to_this_thread();
         *txn_ref = Some(txn);
-        // sprinter 0d6695bf8a86: stamp the OWNER before the flag goes up, so a
-        // reader that sees `global_txn_active` can never read a stale token.
         self.global_txn_owner
             .store(caller_thread_token(), std::sync::atomic::Ordering::Release);
-        // Updated under the mutex: readers that skip the lock on a `false`
-        // load behave exactly as if they had locked before this BEGIN.
         self.global_txn_active.store(true, std::sync::atomic::Ordering::Release);
-        // GH#40: this block's NOTIFYs wait for its COMMIT.
         crate::notify::hub().txn_begin(self.embedded_scoped.backend_pid());
-        // `SET CONSTRAINTS ... DEFERRED` is transaction-scoped — start clean.
         self.constraints_all_deferred
             .store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -7048,6 +7090,7 @@ impl EmbeddedDatabase {
             let validation = {
                 let txn = txn_ref.as_ref().expect("transaction present");
                 self.validate_deferred_fk_checks(Some(txn))
+                    .and_then(|()| self.pre_validate_serializable_txn(txn))
             };
             if let Err(e) = validation {
                 let _ = self.abort_global_slot_locked(&mut txn_ref);
@@ -11092,11 +11135,16 @@ impl EmbeddedDatabase {
                                             ),
                                         };
                                         if !matches_target {
-                                            // Same classification the no-ON-CONFLICT
-                                            // arm below uses, so the wire still maps
-                                            // it to 23505.
                                             return Err(Error::constraint_violation(e.to_string()));
                                         }
+                                        Self::record_serializable_conflict_read(
+                                            Some(txn),
+                                            self.active_branch_level(),
+                                            table_name,
+                                            &schema,
+                                            &tuple,
+                                            conflict_target.as_deref(),
+                                        );
                                         continue;
                                     }
                                     Some(sql::logical_plan::OnConflictAction::DoUpdate {
@@ -11790,13 +11838,17 @@ impl EmbeddedDatabase {
                     None => source,
                 };
 
+                let _stmt_view = txn.begin_statement_view();
                 // Execute the source SELECT plan to get rows
                 let mut executor = sql::Executor::with_storage(&self.storage)
                     .with_timeout(self.effective_statement_timeout_ms())
                     // #100: the source SELECT must see rows this transaction staged
                     // earlier (a chained INSERT … SELECT via a staging table).
                     .with_transaction(txn);
-                let source_rows = executor.execute(source_plan)?;
+                let source_rows = {
+                    let _query_guard = storage::StatementQueryReadGuard::enter(true);
+                    executor.execute(source_plan)?
+                };
 
                 let catalog = self.storage.catalog();
                 let schema = catalog.get_table_schema(table_name)?;
@@ -12175,7 +12227,21 @@ impl EmbeddedDatabase {
                 } else {
                     self.storage.scan_table_branch_aware(table_name)?
                 };
+                let _stmt_view = if trg.is_some()
+                    || dml_per_row
+                    || assignments
+                        .iter()
+                        .any(|(_, expr)| sql::Executor::expr_contains_subquery(expr))
+                {
+                    Some(txn.begin_statement_view())
+                } else {
+                    None
+                };
                 let mut updates: Vec<(u64, Tuple, Tuple)> = Vec::new();
+                if let Some(ser) = txn.serializable_txn() {
+                    let level = self.active_branch_level();
+                    ser.record_filter(level, table_name, &schema, dml_selection, &[], None, true);
+                }
                 let mut seen_column_unique_update_keys: Vec<(String, Value, Option<u64>)> = Vec::new();
                 let mut seen_table_unique_update_keys: Vec<(Vec<String>, Vec<Value>, Option<u64>)> = Vec::new();
                 // The column sets the LIVE ART registry enforces (a
@@ -12597,6 +12663,15 @@ impl EmbeddedDatabase {
                 } else {
                     self.storage.scan_table_branch_aware(table_name)?
                 };
+                let _stmt_view = if trg.is_some() || dml_per_row {
+                    Some(txn.begin_statement_view())
+                } else {
+                    None
+                };
+                if let Some(ser) = txn.serializable_txn() {
+                    let level = self.active_branch_level();
+                    ser.record_filter(level, table_name, &schema_arc, dml_selection, &[], None, true);
+                }
                 let mut row_ids_to_delete: Vec<u64> = Vec::new();
                 // Track deleted tuples for ART index cleanup
                 let mut deleted_tuples: Vec<(u64, Tuple)> = Vec::new();
@@ -23438,10 +23513,16 @@ impl EmbeddedDatabase {
                                 ),
                             };
                             if !matches_target {
-                                // Same classification the `(Err(e), None)` arm
-                                // below uses, so the wire still maps it to 23505.
                                 return Err(Error::constraint_violation(e.to_string()));
                             }
+                            Self::record_serializable_conflict_read(
+                                active_txn,
+                                self.active_branch_level(),
+                                table_name,
+                                &schema,
+                                &tuple,
+                                conflict_target.as_deref(),
+                            );
                         }
                         (
                             Err(e),
@@ -23844,13 +23925,17 @@ impl EmbeddedDatabase {
                 // can see rows staged earlier in the same transaction (#100). With
                 // the statement's parameters: without them every `$n` in the source
                 // failed "Parameter $n not provided", on every driver that binds.
+                let _stmt_view = active_txn.map(storage::Transaction::begin_statement_view);
                 let mut executor = sql::Executor::with_storage(&self.storage)
                     .with_timeout(self.effective_statement_timeout_ms())
                     .with_parameters(params.to_vec());
                 if let Some(t) = active_txn {
                     executor = executor.with_transaction(t);
                 }
-                let source_rows = executor.execute(source_plan)?;
+                let source_rows = {
+                    let _query_guard = storage::StatementQueryReadGuard::enter(true);
+                    executor.execute(source_plan)?
+                };
 
                 let staging = active_txn.is_some() && self.insert_select_should_stage();
                 // The table's triggers for this statement (BEFORE STATEMENT fires here).
@@ -24144,7 +24229,23 @@ impl EmbeddedDatabase {
                 } else {
                     base_tuples
                 };
+                let _stmt_view = active_txn.and_then(|txn| {
+                    if trg.is_some()
+                        || dml_per_row
+                        || assignments
+                            .iter()
+                            .any(|(_, expr)| sql::Executor::expr_contains_subquery(expr))
+                    {
+                        Some(txn.begin_statement_view())
+                    } else {
+                        None
+                    }
+                });
                 let mut updates: Vec<(u64, Tuple, Tuple)> = Vec::new();
+                if let Some(ser) = active_txn.and_then(storage::Transaction::serializable_txn) {
+                    let level = self.active_branch_level();
+                    ser.record_filter(level, table_name, &schema, dml_selection, params, None, true);
+                }
                 // Intra-statement UNIQUE/PK dedup state — declared before the
                 // per-row loop so a multi-row UPDATE that creates a duplicate
                 // *within itself* is caught, exactly as in the text family.
@@ -24514,6 +24615,17 @@ impl EmbeddedDatabase {
                 } else {
                     base_tuples
                 };
+                let _stmt_view = active_txn.and_then(|txn| {
+                    if trg.is_some() || dml_per_row {
+                        Some(txn.begin_statement_view())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(ser) = active_txn.and_then(storage::Transaction::serializable_txn) {
+                    let level = self.active_branch_level();
+                    ser.record_filter(level, table_name, &schema, dml_selection, params, None, true);
+                }
                 let mut row_ids_to_delete: Vec<u64> = Vec::new();
                 let mut deleted_tuples: Vec<(u64, Tuple)> = Vec::new();
                 let mut returned_tuples: Vec<Tuple> = Vec::new();
@@ -26737,7 +26849,12 @@ impl EmbeddedDatabase {
         isolation: crate::session::IsolationLevel,
     ) -> Result<crate::session::SessionId> {
         let user = crate::session::User::new_passwordless(user_name);
-        self.session_manager.create_session(&user, isolation)
+        let session_id = self.session_manager.create_session(&user, isolation)?;
+        if let Ok(session_lock) = self.session_manager.get_session(session_id) {
+            let session = session_lock.read();
+            session.scoped.seed_initial_isolation(isolation, false);
+        }
+        Ok(session_id)
     }
 
     /// Destroy an active session and release all resources
@@ -26862,25 +26979,59 @@ impl EmbeddedDatabase {
     /// Called from [`Self::begin_transaction_for_session`], which is the ONE
     /// funnel every wire BEGIN reaches — simple query (`handler.rs`) and
     /// extended protocol (`handle_transaction_control_for_session`) alike.
+    fn enforce_embedded_serializable_policy(
+        &self,
+        isolation: crate::session::IsolationLevel,
+    ) -> Result<crate::session::IsolationLevel> {
+        if isolation != crate::session::IsolationLevel::Serializable {
+            return Ok(isolation);
+        }
+        match self.storage.config().storage.serializable_policy {
+            crate::config::SerializablePolicy::Enforce => {
+                if !self.storage.time_travel_enabled() {
+                    return Err(Error::transaction(
+                        "cannot start a SERIALIZABLE transaction when storage.time_travel_enabled = false",
+                    ));
+                }
+                Ok(crate::session::IsolationLevel::Serializable)
+            }
+            crate::config::SerializablePolicy::Error => Err(Error::transaction(format!(
+                "cannot start a SERIALIZABLE transaction: {} \
+                 (storage.serializable_policy = \"error\" is deprecated; set it to \"enforce\" to \
+                 enable real SERIALIZABLE isolation, or \"warn\" to run as snapshot isolation)",
+                SERIALIZABLE_IS_SNAPSHOT_ISOLATION
+            ))),
+            crate::config::SerializablePolicy::Warn => Ok(crate::session::IsolationLevel::RepeatableRead),
+        }
+    }
+
     fn enforce_serializable_policy(
         &self,
         session_id: crate::session::SessionId,
         isolation: crate::session::IsolationLevel,
-    ) -> Result<()> {
+    ) -> Result<crate::session::IsolationLevel> {
         if isolation != crate::session::IsolationLevel::Serializable {
-            return Ok(());
+            return Ok(isolation);
         }
         match self.storage.config().storage.serializable_policy {
+            crate::config::SerializablePolicy::Enforce => {
+                if !self.storage.time_travel_enabled() {
+                    return Err(Error::transaction(
+                        "cannot start a SERIALIZABLE transaction when storage.time_travel_enabled = false",
+                    ));
+                }
+                Ok(crate::session::IsolationLevel::Serializable)
+            }
             crate::config::SerializablePolicy::Error => Err(Error::transaction(format!(
                 "cannot start a SERIALIZABLE transaction: {} \
-                 (storage.serializable_policy = \"error\"; set it to \"warn\" to run the \
-                 transaction as snapshot isolation instead)",
+                 (storage.serializable_policy = \"error\" is deprecated; set it to \"enforce\" to \
+                 enable real SERIALIZABLE isolation, or \"warn\" to run as snapshot isolation)",
                 SERIALIZABLE_IS_SNAPSHOT_ISOLATION
             ))),
             crate::config::SerializablePolicy::Warn => {
                 let message = format!(
-                    "{} Set storage.serializable_policy = \"error\" to reject this level instead \
-                     of downgrading it.",
+                    "{} storage.serializable_policy = \"warn\" is deprecated; set it to \"enforce\" \
+                     (the 5.0 default) for real SERIALIZABLE isolation or \"error\" to reject it.",
                     SERIALIZABLE_IS_SNAPSHOT_ISOLATION
                 );
                 tracing::warn!(session_id = session_id.0, "{}", message);
@@ -26888,34 +27039,97 @@ impl EmbeddedDatabase {
                     session_id,
                     SessionNotice {
                         severity: "WARNING".to_string(),
-                        // 01000 `warning` — PostgreSQL's generic warning class.
                         code: "01000".to_string(),
                         message,
                     },
                 );
-                Ok(())
+                Ok(crate::session::IsolationLevel::RepeatableRead)
             }
         }
     }
 
-    /// Begin an explicit transaction for a specific session
-    ///
-    /// Starts a new transaction within the session context. The transaction
-    /// uses the isolation level specified when the session was created.
-    ///
-    /// # Arguments
-    ///
-    /// * `session_id` - ID of the session to begin transaction in
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the session already has an active transaction, or
-    /// if the session asked for `SERIALIZABLE` and
-    /// `storage.serializable_policy = "error"` (#103 — `SERIALIZABLE` is served
-    /// as snapshot isolation and does not prevent write skew; under the default
-    /// `"warn"` policy the transaction runs and a `WARNING` notice is queued for
-    /// the wire instead).
+    #[inline]
+    fn active_branch_level(&self) -> u64 {
+        self.storage
+            .active_branch()
+            .map_or(storage::table_locks::MAIN_LEVEL, |b| b.branch_id)
+    }
+
+    fn activate_serializable_log_for_level(&self, isolation: crate::session::IsolationLevel, read_only: bool) {
+        let cold = match isolation {
+            crate::session::IsolationLevel::Serializable if !read_only => self
+                .storage
+                .serializable_registry()
+                .activate_before_snapshot(true, self.storage.current_timestamp()),
+            crate::session::IsolationLevel::RepeatableRead => self
+                .storage
+                .serializable_registry()
+                .activate_before_snapshot(false, self.storage.current_timestamp()),
+            _ => false,
+        };
+        if cold {
+            let _ = self
+                .storage
+                .write_gate()
+                .wait_for_writes(std::time::Duration::from_secs(5));
+        }
+    }
+
+    fn attach_serializable_to_txn(
+        &self,
+        txn: &storage::Transaction,
+        isolation: crate::session::IsolationLevel,
+        read_only: bool,
+    ) {
+        let ser = match isolation {
+            crate::session::IsolationLevel::Serializable => Some(std::sync::Arc::new(
+                storage::serializable::SerializableTxn::new_serializable(
+                    txn.transaction_id(),
+                    txn.snapshot_id(),
+                    read_only,
+                    std::sync::Arc::clone(self.storage.serializable_registry()),
+                ),
+            )),
+            crate::session::IsolationLevel::RepeatableRead => Some(std::sync::Arc::new(
+                storage::serializable::SerializableTxn::new_repeatable_read_pin(
+                    txn.transaction_id(),
+                    txn.snapshot_id(),
+                    std::sync::Arc::clone(self.storage.serializable_registry()),
+                ),
+            )),
+            crate::session::IsolationLevel::ReadCommitted => None,
+        };
+        txn.attach_serializable(ser);
+    }
+
+    fn pre_validate_serializable_txn(&self, txn: &storage::Transaction) -> Result<()> {
+        let Some(ser) = txn.serializable_txn() else {
+            return Ok(());
+        };
+        if !ser.is_serializable() || ser.is_read_only() {
+            return Ok(());
+        }
+        if !txn.has_any_writes() {
+            storage::serializable::validate::validate_non_writing(&self.storage, &ser)
+        } else {
+            storage::serializable::validate::pre_validate_converging(&self.storage, &ser)
+        }
+    }
+
+    /// Begin an explicit transaction for a specific session using its default/next modes.
     pub fn begin_transaction_for_session(&self, session_id: crate::session::SessionId) -> Result<()> {
+        self.begin_transaction_for_session_with_modes(
+            session_id,
+            crate::session::isolation::TransactionModes::default(),
+        )
+    }
+
+    /// Begin an explicit transaction for `session_id` with optional non-sticky `BEGIN` modes.
+    pub fn begin_transaction_for_session_with_modes(
+        &self,
+        session_id: crate::session::SessionId,
+        begin_modes: crate::session::isolation::TransactionModes,
+    ) -> Result<()> {
         let session_lock = self.session_manager.get_session(session_id)?;
         let mut session = session_lock.write();
 
@@ -26923,13 +27137,22 @@ impl EmbeddedDatabase {
             return Err(Error::transaction("Session already has an active transaction"));
         }
 
-        // #103: never let a SERIALIZABLE request through silently. Runs BEFORE
-        // any state is mutated, so the "error" policy leaves the session
-        // exactly as it was (no half-started transaction).
-        self.enforce_serializable_policy(session_id, session.isolation_level)?;
+        let defaults = crate::session::isolation::TransactionModes {
+            isolation: Some(session.default_isolation),
+            requested_read_uncommitted: session.default_read_uncommitted,
+            read_only: Some(session.default_read_only),
+            deferrable: Some(session.default_deferrable),
+        };
+        let next_override = std::mem::take(&mut session.next_txn_modes);
+        let resolved = crate::session::isolation::resolve_modes(&defaults, &begin_modes, &next_override);
+        let effective_isolation = self.enforce_serializable_policy(session_id, resolved.isolation)?;
+        let in_standby = crate::standby_posture::in_recovery(Some(self.storage.as_ref()))
+            || crate::standby_posture::is_fenced()
+            || self.storage.write_gate().is_fenced();
+        let effective_read_only = in_standby || resolved.read_only;
 
-        // Create a real storage transaction with a FRESH snapshot (spec R5.1: the
-        // schema generation first, then the snapshot).
+        self.activate_serializable_log_for_level(effective_isolation, effective_read_only);
+
         let snapshot_generation = self.storage.schema_generation();
         let mut txn = storage::Transaction::new_with_session(
             self.storage.db.clone(),
@@ -26937,97 +27160,65 @@ impl EmbeddedDatabase {
             self.storage.next_timestamp(),
             self.storage.snapshot_manager_arc(),
             session_id,
-            session.isolation_level,
+            effective_isolation,
             self.lock_manager.clone(),
             self.dirty_tracker.clone(),
         )?;
         txn.set_snapshot_generation(snapshot_generation);
-        // The commit batch writes `data:`/`v:`/`counter:` straight to RocksDB,
-        // so it seals them itself (see `Transaction::key_manager`).
         txn.set_key_manager(self.storage.key_manager_arc());
-        // sprinter 6bc4a4040eb7 (B1 second fix pass): the branch this session
-        // is on at BEGIN — what its COMMIT re-validates.
         txn.capture_branch_binding(
             session
                 .scoped
                 .branch_binding()
                 .filter(|binding| binding.engine_instance == self.storage.instance_id()),
         );
-        // Session transactions are built here rather than by
-        // `StorageEngine::begin_transaction`, so they enroll in the
-        // uncommitted-write census here. Without it, a `COUNT(*)` on ANOTHER
-        // connection answers from the PK ART index while this transaction's
-        // staged rows are in it (sprinter ca2bd77d03d8). The census is armed
-        // only if this transaction actually writes.
         txn.set_write_census(self.storage.write_census());
-        // Spec R5.1: and it keeps its table locks across its statements.
         txn.set_table_locks(std::sync::Arc::clone(self.storage.table_locks()));
-        // Spec R5.4 (P12): and the rows it changes until it ends.
         self.storage.attach_row_locks(&mut txn);
-        // P0#1: session transactions must honor time_travel_enabled too
-        // (new_with_session defaults versioning on).
         txn.set_versioning_enabled(self.storage.time_travel_enabled());
         txn.set_rocksdb_wal_enabled(!self.storage.config().storage.memory_only);
-        // R1.3-p2: the session's SET synchronous_commit overrides
-        // storage.durable_commit (off = skip the group-fsync wait; on =
-        // wait even when the storage default is non-durable).
         txn.set_sync_commit(
             session
                 .synchronous_commit
                 .unwrap_or(self.storage.config().storage.durable_commit)
                 && !self.storage.config().storage.memory_only,
         );
-        // R1.3-p2: durable commits share one group fsync per cohort.
         txn.set_group_committer(self.storage.group_committer());
-        // R1.3-p2: invalidate written rows inside commit, before the
-        // snapshot barrier lifts (stale-row-cache lost-update fence).
         txn.set_row_cache(std::sync::Arc::clone(self.storage.row_cache()));
-        // W2.5: commit raises per-table committed-write watermarks in-band so
-        // concurrent in-transaction readers can fast-path unchanged tables.
         txn.set_write_watermarks(self.storage.write_watermarks_arc());
         txn.set_vector_row_context(self.storage.vector_row_context());
-        // R0.2: record commits always; validate (first-committer-wins) for
-        // RepeatableRead/Serializable. ReadCommitted keeps PostgreSQL's
-        // blind-write semantics.
-        //
-        // #103: this is WRITE-set validation only — `validate_and_record`
-        // (src/storage/conflict.rs) never sees a read set, and none is tracked
-        // anywhere in the engine. That makes RepeatableRead and Serializable
-        // the SAME level (snapshot isolation, write skew permitted); the
-        // difference is only that a Serializable request is reported to the
-        // client by `enforce_serializable_policy` above. Real SSI is an
-        // unshipped milestone — do not read this line as one.
         txn.set_conflict_registry(
             self.storage.conflict_registry(),
-            session.isolation_level != crate::session::IsolationLevel::ReadCommitted,
+            effective_isolation != crate::session::IsolationLevel::ReadCommitted,
         );
-        // ROADMAP_V5.md §1.8: a session transaction's statements all run
-        // through `execute_in_transaction_no_fast_path`, which suppresses the
-        // per-statement `log_data_*` calls, so COMMIT is the only place its
-        // writes can reach the logical WAL and the HA broadcast. Wire autocommit
-        // traffic here and it would double-log — but it never lands here:
-        // `execute_for_session` short-circuits to the embedded autocommit path
-        // whenever no explicit session transaction is open.
+        txn.set_serializable_registry(std::sync::Arc::clone(self.storage.serializable_registry()));
+        txn.set_read_only_mode(effective_read_only);
+        self.attach_serializable_to_txn(&txn, effective_isolation, effective_read_only);
         txn.set_wal(
             self.storage.wal_arc(),
             self.storage.config().storage.logical_wal_per_statement,
         );
 
         let txn_id = txn.snapshot_id();
+        session.isolation_level = effective_isolation;
+        session.txn_read_uncommitted = resolved.read_uncommitted;
+        session.txn_read_only = effective_read_only;
+        session.txn_deferrable = resolved.deferrable;
+        session.txn_query_started = false;
+        session
+            .scoped
+            .set_active_isolation_mirror(effective_isolation, resolved.read_uncommitted);
+        session.scoped.set_active_read_only_mirror(effective_read_only);
         session.active_txn = Some(txn_id);
         session.stats.transactions_started += 1;
 
-        // Store transaction in map
         self.session_transactions
             .insert(session_id, std::sync::Arc::new(parking_lot::RwLock::new(Some(txn))));
         self.session_txn_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
-        // `SET CONSTRAINTS ALL DEFERRED` is transaction-scoped — start each
-        // session transaction clean (mirrors `begin_internal`).
         self.constraints_all_deferred
             .store(false, std::sync::atomic::Ordering::Relaxed);
 
-        // GH#40: this block's NOTIFYs wait for its COMMIT.
         crate::notify::hub().txn_begin(session.scoped.backend_pid());
 
         Ok(())
@@ -27169,12 +27360,10 @@ impl EmbeddedDatabase {
             // COMMIT that trips a deferred constraint — instead of silently
             // persisting a dangling reference. `validate_deferred_fk_checks`
             // fast-returns on the (common) empty queue.
-            if let Err(e) = self.validate_deferred_fk_checks(Some(&txn)) {
-                // ORDER: undo the eager ART index mutations before the
-                // transaction is dropped — its `Drop` clears this
-                // transaction's slot in the uncommitted-write census, which is
-                // what keeps a concurrent `COUNT(*)` off the index (see
-                // `rollback_transaction_for_session_inner`).
+            if let Err(e) = self
+                .validate_deferred_fk_checks(Some(&txn))
+                .and_then(|()| self.pre_validate_serializable_txn(&txn))
+            {
                 self.finish_session_art_undo(session_id, true);
                 let _ = txn.rollback();
                 self.deferred_fk_checks.lock().clear();
@@ -27182,27 +27371,21 @@ impl EmbeddedDatabase {
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 self.invalidate_result_cache();
                 session.active_txn = None;
+                session.isolation_level = session.default_isolation;
+                session.txn_read_uncommitted = session.default_read_uncommitted;
+                session.txn_read_only = session.default_read_only;
+                session.txn_deferrable = session.default_deferrable;
+                session.txn_query_started = false;
                 session.stats.transactions_aborted += 1;
                 return Err(e);
             }
-            // R1.3-p2: commit itself runs the row-cache fence when the cache
-            // is wired; only unwired transactions need the caller-side sweep.
             let written = if txn.has_row_cache() {
                 Vec::new()
             } else {
                 txn.written_data_keys()
             };
             let commit_ts = self.storage.next_txn_commit_timestamp(&txn);
-            // `commit_with_timestamp` CONSUMES the transaction, so its
-            // uncommitted-write census slot is gone the moment it returns —
-            // including when it returns an error, at which point this
-            // transaction's eager ART index entries are still in place and are
-            // only removed by the undo replay below. This standalone hold keeps
-            // the count fast paths off the index across that window; it is
-            // dropped at the end of this block (after the undo on the failure
-            // path, after the commit is applied on the success path).
             let _commit_hold = txn.write_census_hold();
-            // Spec R5.1: and the table locks, for the same window.
             let _commit_locks = txn.table_locks_hold();
             let attempt = storage::write_outcome::WriteAttempt::default();
             if let Err(e) = txn.commit_with_timestamp_settled(commit_ts, &attempt, |txn, outcome, succeeded| {
@@ -27214,9 +27397,15 @@ impl EmbeddedDatabase {
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 self.invalidate_result_cache();
                 session.active_txn = None;
+                session.isolation_level = session.default_isolation;
+                session.txn_read_uncommitted = session.default_read_uncommitted;
+                session.txn_read_only = session.default_read_only;
+                session.txn_deferrable = session.default_deferrable;
+                session.txn_query_started = false;
                 session.stats.transactions_aborted += 1;
                 return Err(e);
             }
+            session.last_commit_ts = commit_ts;
             if !written.is_empty() {
                 self.invalidate_row_cache_for(&written);
             }
@@ -27234,6 +27423,11 @@ impl EmbeddedDatabase {
             .store(false, std::sync::atomic::Ordering::Relaxed);
 
         session.active_txn = None;
+        session.isolation_level = session.default_isolation;
+        session.txn_read_uncommitted = session.default_read_uncommitted;
+        session.txn_read_only = session.default_read_only;
+        session.txn_deferrable = session.default_deferrable;
+        session.txn_query_started = false;
         session.stats.transactions_committed += 1;
         Ok(())
     }
@@ -27309,6 +27503,11 @@ impl EmbeddedDatabase {
             .store(false, std::sync::atomic::Ordering::Relaxed);
 
         session.active_txn = None;
+        session.isolation_level = session.default_isolation;
+        session.txn_read_uncommitted = session.default_read_uncommitted;
+        session.txn_read_only = session.default_read_only;
+        session.txn_deferrable = session.default_deferrable;
+        session.txn_query_started = false;
         session.stats.transactions_aborted += 1;
         Ok(())
     }
@@ -27375,12 +27574,9 @@ impl EmbeddedDatabase {
         if let Some(_handled) = self.try_handle_session_application_name(session_id, sql)? {
             return Ok(0);
         }
-        // sprinter a3077a3f68d8: the same treatment for every USER-SETTABLE GUC
-        // (`statement_timeout`, `work_mem`, `bulk_load_mode`, the planner
-        // switches). They used to write the ONE process-global settings registry
-        // — so `SET statement_timeout = 1` here cancelled every OTHER
-        // connection's queries — and now land on THIS session's backend,
-        // resolved from `session_id`, never from the per-statement thread-local.
+        if let Some(_handled) = self.try_handle_session_isolation_guc(session_id, sql)? {
+            return Ok(0);
+        }
         if let Some(_handled) = self.try_handle_session_guc(session_id, sql)? {
             return Ok(0);
         }
@@ -27488,8 +27684,11 @@ impl EmbeddedDatabase {
 
             match result {
                 Ok(count) => {
-                    // R1.3-p2: commit runs the row-cache fence itself when
-                    // the cache is wired (it always is on this path).
+                    if let Err(e) = self.pre_validate_serializable_txn(&txn) {
+                        self.finish_session_art_undo(session_id, true);
+                        let _ = txn.rollback();
+                        return Err(e);
+                    }
                     let written = if txn.has_row_cache() {
                         Vec::new()
                     } else {
@@ -27807,32 +28006,634 @@ impl EmbeddedDatabase {
     /// bounded by the server's `max_connections` semaphore instead.
     pub fn create_wire_session(&self, user_name: &str) -> Result<crate::session::SessionId> {
         let user = crate::session::User::new_passwordless(user_name);
-        let session_id = self
-            .session_manager
-            .create_session_unchecked(&user, crate::session::IsolationLevel::ReadCommitted)?;
-        // GH#40: a PostgreSQL wire session is the one kind that can LISTEN — it
-        // has a connection to deliver NotificationResponse on.
+        let (cfg_iso, cfg_ru) =
+            crate::session::isolation::from_config(self.storage.config().storage.transaction_isolation);
+        let session_id = self.session_manager.create_session_unchecked(&user, cfg_iso)?;
         if let Ok(session_lock) = self.session_manager.get_session(session_id) {
-            let session = session_lock.read();
+            let mut session = session_lock.write();
+            session.default_isolation = cfg_iso;
+            session.default_read_uncommitted = cfg_ru;
+            session.txn_read_uncommitted = cfg_ru;
+            session.scoped.seed_initial_isolation(cfg_iso, cfg_ru);
             crate::notify::hub().attach(session.scoped.backend_pid(), session.scoped.engine_instance());
         }
         Ok(session_id)
     }
 
-    /// Set the isolation level used by the session's next transaction.
+    /// Set the default isolation level used by the session's future transactions.
     pub fn set_session_isolation(
         &self,
         session_id: crate::session::SessionId,
         isolation: crate::session::IsolationLevel,
     ) -> Result<()> {
         if self.session_transactions.contains_key(&session_id) {
-            return Err(Error::transaction(
-                "cannot change isolation level inside an active transaction",
+            return Err(Error::cannot_run_in_transaction_block(
+                "SET TRANSACTION ISOLATION LEVEL",
+                "",
             ));
         }
         let session_lock = self.session_manager.get_session(session_id)?;
-        session_lock.write().isolation_level = isolation;
+        let mut session = session_lock.write();
+        session.default_isolation = isolation;
+        session.default_read_uncommitted = false;
+        session.isolation_level = isolation;
+        session.txn_read_uncommitted = false;
+        session.scoped.set_default_isolation_mirror(isolation, false);
         Ok(())
+    }
+
+    /// Apply `SET SESSION CHARACTERISTICS AS TRANSACTION ...` to `session_id`.
+    pub fn set_session_characteristics(
+        &self,
+        session_id: crate::session::SessionId,
+        modes: crate::session::isolation::TransactionModes,
+    ) -> Result<()> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let mut session = session_lock.write();
+        if let Some(iso) = modes.isolation {
+            session.default_isolation = iso;
+            session.default_read_uncommitted = modes.requested_read_uncommitted;
+            if session.active_txn.is_none() {
+                session.isolation_level = iso;
+                session.txn_read_uncommitted = modes.requested_read_uncommitted;
+            }
+            session
+                .scoped
+                .set_default_isolation_mirror(iso, modes.requested_read_uncommitted);
+        }
+        if let Some(ro) = modes.read_only {
+            session.default_read_only = ro;
+            if session.active_txn.is_none() {
+                session.txn_read_only = ro;
+            }
+            session.scoped.set_default_read_only_mirror(ro);
+        }
+        if let Some(def) = modes.deferrable {
+            session.default_deferrable = def;
+            if session.active_txn.is_none() {
+                session.txn_deferrable = def;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply `SET TRANSACTION ...` inside an active transaction (before its first query)
+    /// or arm `next_txn_modes` when called outside a transaction.
+    pub fn set_session_transaction_modes(
+        &self,
+        session_id: crate::session::SessionId,
+        modes: crate::session::isolation::TransactionModes,
+    ) -> Result<()> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let mut session = session_lock.write();
+        if session.active_txn.is_none() {
+            session.next_txn_modes = modes;
+            return Ok(());
+        }
+        if session.txn_query_started {
+            return Err(Error::transaction(format!(
+                "SET TRANSACTION ISOLATION LEVEL must be called before any query ({})",
+                crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER
+            )));
+        }
+
+        let in_standby = crate::standby_posture::in_recovery(Some(self.storage.as_ref()))
+            || crate::standby_posture::is_fenced()
+            || self.storage.write_gate().is_fenced();
+        let next_iso = modes.isolation.unwrap_or(session.isolation_level);
+        let next_ru = if modes.isolation.is_some() {
+            modes.requested_read_uncommitted
+        } else {
+            session.txn_read_uncommitted
+        };
+        let effective_iso = self.enforce_serializable_policy(session_id, next_iso)?;
+        let effective_ro = in_standby || modes.read_only.unwrap_or(session.txn_read_only);
+        let effective_def = modes.deferrable.unwrap_or(session.txn_deferrable);
+
+        self.activate_serializable_log_for_level(effective_iso, effective_ro);
+
+        if let Some(slot) = self.session_txn_slot(session_id) {
+            if let Some(txn) = slot.write().as_mut() {
+                let generation = self.storage.schema_generation();
+                let fresh_snap = self.storage.next_timestamp();
+                txn.refresh_snapshot(fresh_snap);
+                txn.set_snapshot_generation(generation);
+                txn.set_isolation_level_in_place(
+                    effective_iso,
+                    effective_iso != crate::session::IsolationLevel::ReadCommitted,
+                );
+                txn.set_read_only_mode(effective_ro);
+                self.attach_serializable_to_txn(txn, effective_iso, effective_ro);
+            }
+        }
+
+        session.isolation_level = effective_iso;
+        session.txn_read_uncommitted = next_ru;
+        session.txn_read_only = effective_ro;
+        session.txn_deferrable = effective_def;
+        session.scoped.set_active_isolation_mirror(effective_iso, next_ru);
+        session.scoped.set_active_read_only_mirror(effective_ro);
+        Ok(())
+    }
+
+    pub(crate) fn set_session_default_isolation_by_name(
+        &self,
+        session_id: crate::session::SessionId,
+        raw: &str,
+    ) -> Result<()> {
+        let normalized = raw.trim().trim_matches('\'').trim_matches('"');
+        let (iso, ru) = crate::session::isolation::from_name(normalized).map_err(|_| {
+            Error::query_execution(format!(
+                "invalid value for parameter \"default_transaction_isolation\": \"{normalized}\""
+            ))
+        })?;
+        self.set_session_characteristics(
+            session_id,
+            crate::session::isolation::TransactionModes {
+                isolation: Some(iso),
+                requested_read_uncommitted: ru,
+                read_only: None,
+                deferrable: None,
+            },
+        )
+    }
+
+    pub(crate) fn set_session_default_read_only_by_name(
+        &self,
+        session_id: crate::session::SessionId,
+        raw: &str,
+    ) -> Result<()> {
+        let normalized = raw.trim().trim_matches('\'').trim_matches('"').to_ascii_lowercase();
+        let ro = match normalized.as_str() {
+            "on" | "true" | "1" | "yes" => true,
+            "off" | "false" | "0" | "no" => false,
+            _ => {
+                return Err(Error::query_execution(format!(
+                    "invalid value for parameter \"default_transaction_read_only\": \"{raw}\""
+                )));
+            }
+        };
+        self.set_session_characteristics(
+            session_id,
+            crate::session::isolation::TransactionModes {
+                isolation: None,
+                requested_read_uncommitted: false,
+                read_only: Some(ro),
+                deferrable: None,
+            },
+        )
+    }
+
+    pub(crate) fn is_session_isolation_guc_statement(sql: &str) -> bool {
+        let Some(stmt) = Self::parse_db_setting_statement(sql) else {
+            return false;
+        };
+        let name = match &stmt {
+            DbSettingStatement::Set { name, .. }
+            | DbSettingStatement::Reset { name }
+            | DbSettingStatement::Show { name } => name.as_str(),
+        };
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "default_transaction_isolation"
+                | "transaction_isolation"
+                | "default_transaction_read_only"
+                | "transaction_read_only"
+        )
+    }
+
+    pub(crate) fn try_handle_session_isolation_guc(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+    ) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        let trimmed = sql.trim_start();
+        if starts_with_icase(trimmed, "SET SESSION CHARACTERISTICS") {
+            let tail = trimmed
+                .get("SET SESSION CHARACTERISTICS".len()..)
+                .map(str::trim)
+                .and_then(|s| {
+                    if s.get(..2).is_some_and(|h| h.eq_ignore_ascii_case("AS")) {
+                        s.get(2..)
+                    } else {
+                        None
+                    }
+                })
+                .map(str::trim)
+                .and_then(|s| {
+                    if s.get(..11).is_some_and(|h| h.eq_ignore_ascii_case("TRANSACTION")) {
+                        s.get(11..)
+                    } else {
+                        None
+                    }
+                })
+                .map(str::trim)
+                .ok_or_else(|| Error::sql_parse("syntax error in SET SESSION CHARACTERISTICS"))?;
+            let modes = crate::session::isolation::parse_transaction_modes_strict(tail)
+                .map_err(|m| Error::query_execution(format!("invalid value for parameter: {m}")))?;
+            if modes.is_empty() {
+                return Err(Error::sql_parse("syntax error in SET SESSION CHARACTERISTICS"));
+            }
+            self.set_session_characteristics(session_id, modes)?;
+            return Ok(Some((Vec::new(), Self::empty_result_schema())));
+        }
+        if starts_with_icase(trimmed, "SET TRANSACTION") && !starts_with_icase(trimmed, "SET TRANSACTION SNAPSHOT") {
+            let tail = trimmed.get("SET TRANSACTION".len()..).unwrap_or("").trim();
+            let modes = crate::session::isolation::parse_transaction_modes_strict(tail)
+                .map_err(|m| Error::query_execution(format!("invalid value for parameter: {m}")))?;
+            if modes.is_empty() {
+                return Err(Error::sql_parse("syntax error in SET TRANSACTION"));
+            }
+            if !self.session_has_open_transaction(session_id) {
+                self.push_session_notice(
+                    session_id,
+                    SessionNotice {
+                        severity: "WARNING".to_string(),
+                        code: "25P01".to_string(),
+                        message: "SET TRANSACTION can only be used in transaction blocks".to_string(),
+                    },
+                );
+                return Ok(Some((Vec::new(), Self::empty_result_schema())));
+            }
+            self.set_session_transaction_modes(session_id, modes)?;
+            return Ok(Some((Vec::new(), Self::empty_result_schema())));
+        }
+
+        let Some(stmt) = Self::parse_db_setting_statement(trimmed) else {
+            return Ok(None);
+        };
+        let raw_name = match &stmt {
+            DbSettingStatement::Set { name, .. }
+            | DbSettingStatement::Reset { name }
+            | DbSettingStatement::Show { name } => name.to_ascii_lowercase(),
+        };
+        if !matches!(
+            raw_name.as_str(),
+            "default_transaction_isolation"
+                | "transaction_isolation"
+                | "default_transaction_read_only"
+                | "transaction_read_only"
+        ) {
+            return Ok(None);
+        }
+
+        match stmt {
+            DbSettingStatement::Set { value, .. } => {
+                if value.trim().eq_ignore_ascii_case("DEFAULT") {
+                    return self.try_handle_session_isolation_guc(session_id, &format!("RESET {raw_name}"));
+                }
+                match raw_name.as_str() {
+                    "default_transaction_isolation" => {
+                        self.set_session_default_isolation_by_name(session_id, &value)?;
+                    }
+                    "transaction_isolation" => {
+                        let norm = value.trim().trim_matches('\'').trim_matches('"');
+                        let (iso, ru) = crate::session::isolation::from_name(norm).map_err(|_| {
+                            Error::query_execution(format!(
+                                "invalid value for parameter \"transaction_isolation\": \"{norm}\""
+                            ))
+                        })?;
+                        if self.session_has_open_transaction(session_id) {
+                            self.set_session_transaction_modes(
+                                session_id,
+                                crate::session::isolation::TransactionModes {
+                                    isolation: Some(iso),
+                                    requested_read_uncommitted: ru,
+                                    read_only: None,
+                                    deferrable: None,
+                                },
+                            )?;
+                        } else {
+                            self.push_session_notice(
+                                session_id,
+                                SessionNotice {
+                                    severity: "WARNING".to_string(),
+                                    code: "25P01".to_string(),
+                                    message: "SET TRANSACTION can only be used in transaction blocks".to_string(),
+                                },
+                            );
+                        }
+                    }
+                    "default_transaction_read_only" => {
+                        self.set_session_default_read_only_by_name(session_id, &value)?;
+                    }
+                    "transaction_read_only" => {
+                        let norm = value.trim().trim_matches('\'').trim_matches('"').to_ascii_lowercase();
+                        let ro = match norm.as_str() {
+                            "on" | "true" | "1" | "yes" => true,
+                            "off" | "false" | "0" | "no" => false,
+                            _ => {
+                                return Err(Error::query_execution(format!(
+                                    "invalid value for parameter \"transaction_read_only\": \"{value}\""
+                                )));
+                            }
+                        };
+                        if self.session_has_open_transaction(session_id) {
+                            self.set_session_transaction_modes(
+                                session_id,
+                                crate::session::isolation::TransactionModes {
+                                    isolation: None,
+                                    requested_read_uncommitted: false,
+                                    read_only: Some(ro),
+                                    deferrable: None,
+                                },
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(Some((Vec::new(), Self::empty_result_schema())))
+            }
+            DbSettingStatement::Reset { .. } => {
+                let (cfg_iso, cfg_ru) =
+                    crate::session::isolation::from_config(self.storage.config().storage.transaction_isolation);
+                match raw_name.as_str() {
+                    "default_transaction_isolation" => {
+                        self.set_session_characteristics(
+                            session_id,
+                            crate::session::isolation::TransactionModes {
+                                isolation: Some(cfg_iso),
+                                requested_read_uncommitted: cfg_ru,
+                                read_only: None,
+                                deferrable: None,
+                            },
+                        )?;
+                    }
+                    "default_transaction_read_only" => {
+                        self.set_session_characteristics(
+                            session_id,
+                            crate::session::isolation::TransactionModes {
+                                isolation: None,
+                                requested_read_uncommitted: false,
+                                read_only: Some(false),
+                                deferrable: None,
+                            },
+                        )?;
+                    }
+                    _ => {}
+                }
+                Ok(Some((Vec::new(), Self::empty_result_schema())))
+            }
+            DbSettingStatement::Show { .. } => {
+                let session_lock = self.session_manager.get_session(session_id)?;
+                let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+                self.apply_session_guc_setting(&stmt, &raw_name, trimmed, false, Some(scoped))
+                    .map(Some)
+            }
+        }
+    }
+
+    pub(crate) fn session_transaction_isolation_pg(&self, session_id: crate::session::SessionId) -> Result<String> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let out = session_lock.read().scoped.transaction_isolation_pg().to_string();
+        Ok(out)
+    }
+
+    pub(crate) fn session_default_transaction_isolation_pg(
+        &self,
+        session_id: crate::session::SessionId,
+    ) -> Result<String> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let out = session_lock
+            .read()
+            .scoped
+            .default_transaction_isolation_pg()
+            .to_string();
+        Ok(out)
+    }
+
+    pub(crate) fn session_transaction_read_only(&self, session_id: crate::session::SessionId) -> Result<bool> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let out = session_lock.read().scoped.transaction_read_only();
+        Ok(out)
+    }
+
+    pub(crate) fn session_default_transaction_read_only(&self, session_id: crate::session::SessionId) -> Result<bool> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let out = session_lock.read().scoped.default_transaction_read_only();
+        Ok(out)
+    }
+
+    #[doc(hidden)]
+    pub fn session_last_commit_ts(&self, session_id: crate::session::SessionId) -> Result<u64> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let out = session_lock.read().last_commit_ts;
+        Ok(out)
+    }
+
+    fn session_runs_autocommit_serializable(&self, session_id: crate::session::SessionId) -> bool {
+        if self.storage.config().storage.serializable_policy != crate::config::SerializablePolicy::Enforce {
+            return false;
+        }
+        self.session_manager.get_session(session_id).ok().is_some_and(|lock| {
+            let s = lock.read();
+            s.default_isolation == crate::session::IsolationLevel::Serializable && !s.default_read_only
+        })
+    }
+
+    fn try_execute_autocommit_serializable_for_session(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+    ) -> Result<Option<u64>> {
+        if !self.session_runs_autocommit_serializable(session_id) {
+            return Ok(None);
+        }
+        let head = sql::classifier::classify_sql(sql);
+        if !head.is_pure_dml() {
+            return Ok(None);
+        }
+        let max_retries = self.storage.config().storage.serializable_autocommit_retries;
+        let mut attempts = 0usize;
+        loop {
+            self.begin_transaction_for_session(session_id)?;
+            let exec_res = {
+                let slot = self
+                    .session_txn_slot(session_id)
+                    .ok_or_else(|| Error::transaction("Session transaction disappeared during execute"))?;
+                let txn = parking_lot::RwLockReadGuard::try_map(slot.read(), |t| t.as_ref())
+                    .map_err(|_| Error::transaction("Session transaction disappeared during execute"))?;
+                self.execute_in_transaction_no_fast_path(sql, &txn)
+            };
+            match exec_res {
+                Ok(count) => match self.commit_transaction_for_session(session_id) {
+                    Ok(()) => return Ok(Some(count)),
+                    Err(e) if e.is_serialization_failure() && attempts < max_retries => {
+                        attempts += 1;
+                        self.storage
+                            .serializable_registry()
+                            .stats()
+                            .autocommit_retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+                Err(e) => {
+                    let _ = self.rollback_transaction_for_session(session_id);
+                    if e.is_serialization_failure() && attempts < max_retries {
+                        attempts += 1;
+                        self.storage
+                            .serializable_registry()
+                            .stats()
+                            .autocommit_retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn try_execute_params_autocommit_serializable_for_session(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Option<u64>> {
+        if !self.session_runs_autocommit_serializable(session_id) {
+            return Ok(None);
+        }
+        let head = sql::classifier::classify_sql(sql);
+        if !head.is_pure_dml() {
+            return Ok(None);
+        }
+        let max_retries = self.storage.config().storage.serializable_autocommit_retries;
+        let mut attempts = 0usize;
+        loop {
+            self.begin_transaction_for_session(session_id)?;
+            let exec_res = {
+                let slot = self
+                    .session_txn_slot(session_id)
+                    .ok_or_else(|| Error::transaction("Session transaction disappeared during execute"))?;
+                let txn = parking_lot::RwLockReadGuard::try_map(slot.read(), |t| t.as_ref())
+                    .map_err(|_| Error::transaction("Session transaction disappeared during execute"))?;
+                let plan = self.parameterized_plan_cached(sql)?;
+                self.execute_plan_with_params_with_sql(&plan, params, Some(&txn), Some(sql))
+                    .map(|(count, _)| count)
+            };
+            match exec_res {
+                Ok(count) => match self.commit_transaction_for_session(session_id) {
+                    Ok(()) => return Ok(Some(count)),
+                    Err(e) if e.is_serialization_failure() && attempts < max_retries => {
+                        attempts += 1;
+                        self.storage
+                            .serializable_registry()
+                            .stats()
+                            .autocommit_retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+                Err(e) => {
+                    let _ = self.rollback_transaction_for_session(session_id);
+                    if e.is_serialization_failure() && attempts < max_retries {
+                        attempts += 1;
+                        self.storage
+                            .serializable_registry()
+                            .stats()
+                            .autocommit_retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn record_serializable_conflict_read(
+        active_txn: Option<&storage::Transaction>,
+        level: u64,
+        table_name: &str,
+        schema: &Schema,
+        tuple: &Tuple,
+        conflict_target: Option<&[String]>,
+    ) {
+        let Some(ser) = active_txn.and_then(storage::Transaction::serializable_txn) else {
+            return;
+        };
+        if !ser.is_serializable() || ser.is_read_only() {
+            return;
+        }
+        let mut bounds: Vec<storage::serializable::predicate::ColBound> = Vec::new();
+        if let Some(cols) = conflict_target {
+            for col_name in cols {
+                if let Some(idx) = schema
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                {
+                    if let (Ok(col_u16), Some(val)) = (
+                        u16::try_from(idx),
+                        tuple.values.get(idx).filter(|v| !matches!(v, Value::Null)),
+                    ) {
+                        bounds.push(storage::serializable::predicate::ColBound {
+                            column: col_u16,
+                            set: storage::serializable::predicate::ValueIntervals::exact_point(val.clone()),
+                        });
+                    }
+                }
+            }
+        } else {
+            for (idx, col) in schema.columns.iter().enumerate() {
+                if col.primary_key || col.unique {
+                    if let (Ok(col_u16), Some(val)) = (
+                        u16::try_from(idx),
+                        tuple.values.get(idx).filter(|v| !matches!(v, Value::Null)),
+                    ) {
+                        bounds.push(storage::serializable::predicate::ColBound {
+                            column: col_u16,
+                            set: storage::serializable::predicate::ValueIntervals::exact_point(val.clone()),
+                        });
+                    }
+                }
+            }
+        }
+        if bounds.is_empty() {
+            ser.record_whole(level, table_name, true);
+        } else {
+            ser.record_exists_bounds(level, table_name, bounds, true);
+        }
+    }
+
+    fn record_serializable_fk_exists(
+        active_txn: Option<&storage::Transaction>,
+        level: u64,
+        table_name: &str,
+        schema: &Schema,
+        column_names: &[String],
+        values: &[Value],
+    ) {
+        let Some(ser) = active_txn.and_then(storage::Transaction::serializable_txn) else {
+            return;
+        };
+        if !ser.is_serializable() || ser.is_read_only() {
+            return;
+        }
+        let mut bounds: Vec<storage::serializable::predicate::ColBound> = Vec::new();
+        for (col_name, val) in column_names.iter().zip(values.iter()) {
+            let Some(idx) = schema
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                .and_then(|i| u16::try_from(i).ok())
+            else {
+                ser.record_whole(level, table_name, true);
+                return;
+            };
+            bounds.push(storage::serializable::predicate::ColBound {
+                column: idx,
+                set: storage::serializable::predicate::ValueIntervals::exact_point(val.clone()),
+            });
+        }
+        if bounds.is_empty() {
+            ser.record_whole(level, table_name, true);
+        } else {
+            ser.record_exists_bounds(level, table_name, bounds, true);
+        }
     }
 
     /// R1.3-p2: set (or with `None` reset) the session's
@@ -28538,6 +29339,7 @@ impl EmbeddedDatabase {
         let mut session = session_lock.write();
         session.touch();
         session.stats.queries_executed += 1;
+        session.txn_query_started = true;
         if session.isolation_level == crate::session::IsolationLevel::ReadCommitted {
             if let Some(slot) = self.session_txn_slot(session_id) {
                 if let Some(txn) = slot.write().as_mut() {
@@ -28569,7 +29371,9 @@ impl EmbeddedDatabase {
         match classify_transaction_control(sql) {
             Some(TxnControl::Begin) => {
                 if !self.session_transactions.contains_key(&session_id) {
-                    self.begin_transaction_for_session(session_id)?;
+                    let modes =
+                        crate::protocol::postgres::handler::extract_begin_modes_sql(sql).map_err(Error::sql_parse)?;
+                    self.begin_transaction_for_session_with_modes(session_id, modes)?;
                 }
                 Ok(0)
             }
@@ -28690,12 +29494,9 @@ impl EmbeddedDatabase {
         if let Some(_handled) = self.try_handle_session_application_name(session_id, sql)? {
             return Ok(0);
         }
-        // sprinter a3077a3f68d8: the same treatment for every USER-SETTABLE GUC
-        // (`statement_timeout`, `work_mem`, `bulk_load_mode`, the planner
-        // switches). They used to write the ONE process-global settings registry
-        // — so `SET statement_timeout = 1` here cancelled every OTHER
-        // connection's queries — and now land on THIS session's backend,
-        // resolved from `session_id`, never from the per-statement thread-local.
+        if let Some(_handled) = self.try_handle_session_isolation_guc(session_id, sql)? {
+            return Ok(0);
+        }
         if let Some(_handled) = self.try_handle_session_guc(session_id, sql)? {
             return Ok(0);
         }
@@ -28731,6 +29532,9 @@ impl EmbeddedDatabase {
         let _schema_override = self.session_schema_override_guard(session_id);
         if !self.session_transactions.contains_key(&session_id) {
             let _sync_override = self.session_durability_override_guard(session_id);
+            if let Some(res) = self.try_execute_autocommit_serializable_for_session(session_id, sql)? {
+                return Ok(res);
+            }
             return self.execute(sql);
         }
 
@@ -28835,12 +29639,9 @@ impl EmbeddedDatabase {
         if let Some(handled) = self.try_handle_session_application_name(session_id, sql)? {
             return Ok(handled);
         }
-        // sprinter a3077a3f68d8: the same treatment for every USER-SETTABLE GUC
-        // (`statement_timeout`, `work_mem`, `bulk_load_mode`, the planner
-        // switches). They used to write the ONE process-global settings registry
-        // — so `SET statement_timeout = 1` here cancelled every OTHER
-        // connection's queries — and now land on THIS session's backend,
-        // resolved from `session_id`, never from the per-statement thread-local.
+        if let Some(handled) = self.try_handle_session_isolation_guc(session_id, sql)? {
+            return Ok(handled);
+        }
         if let Some(handled) = self.try_handle_session_guc(session_id, sql)? {
             return Ok(handled);
         }
@@ -29301,12 +30102,9 @@ impl EmbeddedDatabase {
         if let Some(_handled) = self.try_handle_session_application_name(session_id, sql)? {
             return Ok(0);
         }
-        // sprinter a3077a3f68d8: the same treatment for every USER-SETTABLE GUC
-        // (`statement_timeout`, `work_mem`, `bulk_load_mode`, the planner
-        // switches). They used to write the ONE process-global settings registry
-        // — so `SET statement_timeout = 1` here cancelled every OTHER
-        // connection's queries — and now land on THIS session's backend,
-        // resolved from `session_id`, never from the per-statement thread-local.
+        if let Some(_handled) = self.try_handle_session_isolation_guc(session_id, sql)? {
+            return Ok(0);
+        }
         if let Some(_handled) = self.try_handle_session_guc(session_id, sql)? {
             return Ok(0);
         }
@@ -29340,6 +30138,9 @@ impl EmbeddedDatabase {
         let plan_override = plan_override.filter(|_| !sql::temp_tables::caller_holds_temp_tables());
         if !self.session_transactions.contains_key(&session_id) {
             let _sync_override = self.session_durability_override_guard(session_id);
+            if let Some(res) = self.try_execute_params_autocommit_serializable_for_session(session_id, sql, params)? {
+                return Ok(res);
+            }
             return self.execute_params_inner(sql, params, plan_override);
         }
 
@@ -29602,12 +30403,9 @@ impl EmbeddedDatabase {
         if let Some(handled) = self.try_handle_session_application_name(session_id, sql)? {
             return Ok(handled);
         }
-        // sprinter a3077a3f68d8: the same treatment for every USER-SETTABLE GUC
-        // (`statement_timeout`, `work_mem`, `bulk_load_mode`, the planner
-        // switches). They used to write the ONE process-global settings registry
-        // — so `SET statement_timeout = 1` here cancelled every OTHER
-        // connection's queries — and now land on THIS session's backend,
-        // resolved from `session_id`, never from the per-statement thread-local.
+        if let Some(handled) = self.try_handle_session_isolation_guc(session_id, sql)? {
+            return Ok(handled);
+        }
         if let Some(handled) = self.try_handle_session_guc(session_id, sql)? {
             return Ok(handled);
         }
@@ -30329,6 +31127,11 @@ impl EmbeddedDatabase {
         self.begin_transaction_internal()
     }
 
+    /// Begin a transaction with an explicit isolation level on the embedded handle.
+    pub fn begin_with(&self, isolation: crate::session::IsolationLevel) -> Result<()> {
+        self.begin_transaction_internal_with_isolation(Some(isolation))
+    }
+
     /// Commit the current transaction
     ///
     /// Permanently applies all changes made during the transaction.
@@ -30649,11 +31452,19 @@ impl EmbeddedDatabase {
     /// ```
     #[deprecated(since = "2.1.0", note = "Use `begin()`, `commit()`, and `rollback()` instead")]
     pub fn begin_transaction(&self) -> Result<Transaction<'_>> {
-        let tx = self.storage.begin_transaction()?;
-        // sprinter 6bc4a4040eb7 (B1 second fix pass): capture the branch the
-        // handle's session is on — what `Transaction::commit` re-validates —
-        // and count the transaction open, so the session's branch cannot be
-        // switched under it (`shared_session_in_transaction`).
+        self.begin_transaction_with(crate::session::IsolationLevel::RepeatableRead)
+    }
+
+    /// Begin an explicit RAII transaction handle with the requested isolation level.
+    pub fn begin_transaction_with(&self, isolation: crate::session::IsolationLevel) -> Result<Transaction<'_>> {
+        let effective = self.enforce_embedded_serializable_policy(isolation)?;
+        let in_standby = crate::standby_posture::in_recovery(Some(self.storage.as_ref()));
+        let read_only = in_standby || self.embedded_scoped.default_transaction_read_only();
+        self.activate_serializable_log_for_level(effective, read_only);
+        let mut tx = self.storage.begin_transaction()?;
+        tx.set_isolation_level_in_place(effective, effective != crate::session::IsolationLevel::ReadCommitted);
+        tx.set_read_only_mode(read_only);
+        self.attach_serializable_to_txn(&tx, effective, read_only);
         {
             let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
             tx.capture_branch_binding(self.storage.active_branch());
@@ -30662,10 +31473,6 @@ impl EmbeddedDatabase {
         let open = RaiiOpenTxn {
             count: std::sync::Arc::clone(&self.open_raii_txns),
         };
-        // sprinter 8a9b60eeef87: claim this transaction's own ART undo slot
-        // BEFORE any statement can run on the handle, so `push_art_undo` routes
-        // its eager index ops here instead of into the shared `art_undo_log`
-        // that an unrelated autocommit statement may `clear()` at any moment.
         let txn_id = tx.transaction_id();
         self.raii_art_undo.insert(txn_id, Vec::new());
         Ok(Transaction {
@@ -33765,38 +34572,36 @@ impl EmbeddedDatabase {
         // refused a delete because of children only main had.
         if let Some(view) = self.storage.branch_view()? {
             let schema = self.storage.catalog().get_table_schema(table_name)?;
+            Self::record_serializable_fk_exists(
+                active_txn,
+                self.active_branch_level(),
+                table_name,
+                &schema,
+                column_names,
+                values,
+            );
             return Ok(!view
                 .rows_with_key(active_txn, table_name, &schema, column_names, values)?
                 .is_empty());
         }
 
-        // Fast path: ART index lookup. KanttBan / Token-Dashboard Quirk H
-        // (DELETE / DROP on 11k-row table hangs >5min) introduced the
-        // O(log N) ART path for autocommit/implicit-tx callers. The
-        // original v3.30.0 gate `active_txn.is_none()` carved out
-        // explicit transactions to preserve read-your-own-writes
-        // semantics — but that left the v3.28.0 per-write FK validator
-        // (`check_fk_constraints_on_write`) on the O(parent_size) scan
-        // path inside every explicit txn, which made the codekb-mcp
-        // plugin's bulk-ingest workload O(N×M) and ~338× slower than
-        // pre-v3.28 (117k refs × 18k symbol-table scans = 1.15B tuple
-        // comparisons, ~3.3 ks observed; see
-        // `ENGINE_REGRESSION_BISECT_v3.28.0.md`).
-        //
-        // v3.31.2: the ART path is now taken for the explicit-txn case
-        // too. This is safe because the INSERT/UPDATE/DELETE write paths
-        // already update the ART index eagerly inside the txn
-        // (`art_indexes().on_insert` at `lib.rs:1433`, on_delete at
-        // `lib.rs:2303`), so the ART view is consistent with the txn's
-        // own writes. `art_undo_log` reverts the on_insert side on
-        // rollback (`lib.rs:578-583`). The remaining concern —
-        // concurrent txns seeing each other's in-flight ART updates —
-        // is pre-existing (it's already the case for the autocommit
-        // path) and is tracked separately for the planned `helios.
-        // fk_validation_source = proxy` work in v3.33+.
+        if let Some(ser) = active_txn.and_then(storage::Transaction::serializable_txn) {
+            if ser.is_serializable() && !ser.is_read_only() {
+                if let Ok(schema) = self.storage.catalog().get_table_schema(table_name) {
+                    Self::record_serializable_fk_exists(
+                        active_txn,
+                        storage::table_locks::MAIN_LEVEL,
+                        table_name,
+                        &schema,
+                        column_names,
+                        values,
+                    );
+                }
+            }
+        }
+
         if column_names.len() == values.len() && !column_names.is_empty() {
             let art = self.storage.art_indexes();
-            // Try to find any index covering exactly these columns.
             let index_name = if column_names.len() == 1 {
                 #[allow(clippy::indexing_slicing)]
                 art.find_column_index(table_name, &column_names[0])
@@ -33806,14 +34611,28 @@ impl EmbeddedDatabase {
             if let Some(name) = index_name {
                 let key = storage::ArtIndexManager::encode_key(values);
                 let row_ids = art.index_get_all(&name, &key);
-                if !row_ids.is_empty() {
-                    return Ok(true);
+                if row_ids.is_empty() {
+                    return Ok(false);
                 }
-                // Index says no match — but the index could be stale
-                // if the caller registered the constraint without
-                // also rebuilding the index. Fall through to a scan
-                // only when we have *no* index for the table at all
-                // (defensive); otherwise trust the index.
+                let schema = self.storage.catalog().get_table_schema(table_name)?;
+                let col_idx = schema
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(&column_names[0]));
+                for row_id in row_ids {
+                    let row_opt = match active_txn {
+                        Some(txn) => match txn.staged_row_state(table_name, row_id)? {
+                            Some(staged) => staged,
+                            None => self.storage.get_row_by_id(table_name, row_id, &schema)?,
+                        },
+                        None => self.storage.get_row_by_id(table_name, row_id, &schema)?,
+                    };
+                    if let (Some(row), Some(idx)) = (row_opt, col_idx) {
+                        if row.values.get(idx) == values.first() {
+                            return Ok(true);
+                        }
+                    }
+                }
                 return Ok(false);
             }
         }
@@ -34212,7 +35031,10 @@ impl EmbeddedDatabase {
                 if let Some(txn) = txn {
                     executor = executor.with_transaction(txn);
                 }
-                let rows = executor.execute(&bound_plan)?;
+                let rows = {
+                    let _query_guard = storage::StatementQueryReadGuard::enter(true);
+                    executor.execute(&bound_plan)?
+                };
                 let value = rows
                     .first()
                     .and_then(|t| t.values.first().cloned())
@@ -35214,7 +36036,11 @@ impl Transaction<'_> {
         // Deferred constraints must fail while the transaction's write census,
         // table locks and eager ART undo are all still owned here. In particular,
         // do not announce a commit timestamp for a pre-write refusal.
-        if let Err(error) = self.tx.preflight_parent_fk_checks() {
+        if let Err(error) = self
+            .tx
+            .preflight_parent_fk_checks()
+            .and_then(|()| self.db.pre_validate_serializable_txn(&self.tx))
+        {
             let undo = self.db.take_raii_art_undo(txn_id);
             self.db.replay_art_undo(undo);
             self.tx.rollback()?;
@@ -37280,24 +38106,44 @@ mod tests {
     // ========================================================================
 
     #[test]
-    fn test_serializable_request_queues_a_wire_warning_by_default() {
+    fn test_serializable_policy_enforce_is_default_without_warning() {
         use crate::session::IsolationLevel;
 
         let db = EmbeddedDatabase::new_in_memory().unwrap();
+        let session = db.create_session("s103_enforce", IsolationLevel::Serializable).unwrap();
+        db.begin_transaction_for_session(session)
+            .expect("the default enforce policy runs real SERIALIZABLE without warning");
+        assert!(db.take_session_notices(session).is_empty(), "no notice under enforce");
+        assert_eq!(db.session_transaction_isolation_pg(session).unwrap(), "serializable");
+        db.rollback_transaction_for_session(session).unwrap();
+        db.destroy_session(session).unwrap();
+    }
+
+    #[test]
+    fn test_serializable_request_queues_a_wire_warning_when_configured_warn() {
+        use crate::session::IsolationLevel;
+
+        let mut config = Config::in_memory();
+        config.storage.serializable_policy = SerializablePolicy::Warn;
+        let db = EmbeddedDatabase::with_config(config).unwrap();
         let session = db.create_session("s103_warn", IsolationLevel::Serializable).unwrap();
         assert!(db.take_session_notices(session).is_empty(), "quiet before BEGIN");
 
         db.begin_transaction_for_session(session)
-            .expect("the default policy runs the transaction, as snapshot isolation");
+            .expect("the warn policy runs the transaction as snapshot isolation");
 
+        assert_eq!(
+            db.session_transaction_isolation_pg(session).unwrap(),
+            "repeatable read",
+            "SHOW transaction_isolation reports the level actually served under warn"
+        );
         let notices = db.take_session_notices(session);
         assert_eq!(notices.len(), 1, "one notice per SERIALIZABLE BEGIN");
         assert_eq!(notices[0].severity, "WARNING");
         assert_eq!(notices[0].code, "01000", "PostgreSQL generic `warning` class");
         assert!(
             notices[0].message.contains("WRITE SKEW"),
-            "the warning must name the anomaly that is NOT prevented — \
-             'not fully serializable' is not actionable: {}",
+            "the warning must name the anomaly that is NOT prevented: {}",
             notices[0].message
         );
         assert!(
@@ -37305,8 +38151,12 @@ mod tests {
             "the warning must say what the client actually got instead: {}",
             notices[0].message
         );
+        assert!(
+            notices[0].message.contains("deprecated") && notices[0].message.contains("enforce"),
+            "the warning must note deprecation and name enforce: {}",
+            notices[0].message
+        );
 
-        // Draining is destructive: a notice is delivered at most once.
         assert!(db.take_session_notices(session).is_empty());
 
         db.rollback_transaction_for_session(session).unwrap();
@@ -37363,7 +38213,9 @@ mod tests {
         use crate::session::IsolationLevel;
 
         let cap = EmbeddedDatabase::MAX_PENDING_SESSION_NOTICES;
-        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        let mut config = Config::in_memory();
+        config.storage.serializable_policy = SerializablePolicy::Warn;
+        let db = EmbeddedDatabase::with_config(config).unwrap();
         let session = db.create_session("s103_cap", IsolationLevel::Serializable).unwrap();
 
         // An undrained queue must not grow without bound.
