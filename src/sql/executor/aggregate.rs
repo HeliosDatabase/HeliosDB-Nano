@@ -468,7 +468,60 @@ impl AggregateOperator {
                 op: *op,
                 expr: Box::new(Self::rewrite_having_expr(inner_expr, aggr_exprs)),
             },
-            // For other expression types, just clone them
+            LogicalExpr::Cast { expr: inner, data_type } => LogicalExpr::Cast {
+                expr: Box::new(Self::rewrite_having_expr(inner, aggr_exprs)),
+                data_type: data_type.clone(),
+            },
+            LogicalExpr::IsNull { expr: inner, is_null } => LogicalExpr::IsNull {
+                expr: Box::new(Self::rewrite_having_expr(inner, aggr_exprs)),
+                is_null: *is_null,
+            },
+            LogicalExpr::Between {
+                expr: inner,
+                low,
+                high,
+                negated,
+            } => LogicalExpr::Between {
+                expr: Box::new(Self::rewrite_having_expr(inner, aggr_exprs)),
+                low: Box::new(Self::rewrite_having_expr(low, aggr_exprs)),
+                high: Box::new(Self::rewrite_having_expr(high, aggr_exprs)),
+                negated: *negated,
+            },
+            LogicalExpr::InList {
+                expr: inner,
+                list,
+                negated,
+            } => LogicalExpr::InList {
+                expr: Box::new(Self::rewrite_having_expr(inner, aggr_exprs)),
+                list: list.iter().map(|e| Self::rewrite_having_expr(e, aggr_exprs)).collect(),
+                negated: *negated,
+            },
+            LogicalExpr::ScalarFunction { fun, args } => LogicalExpr::ScalarFunction {
+                fun: fun.clone(),
+                args: args.iter().map(|e| Self::rewrite_having_expr(e, aggr_exprs)).collect(),
+            },
+            LogicalExpr::Case {
+                expr: operand,
+                when_then,
+                else_result,
+            } => LogicalExpr::Case {
+                expr: operand
+                    .as_deref()
+                    .map(|e| Box::new(Self::rewrite_having_expr(e, aggr_exprs))),
+                when_then: when_then
+                    .iter()
+                    .map(|(w, t)| {
+                        (
+                            Self::rewrite_having_expr(w, aggr_exprs),
+                            Self::rewrite_having_expr(t, aggr_exprs),
+                        )
+                    })
+                    .collect(),
+                else_result: else_result
+                    .as_deref()
+                    .map(|e| Box::new(Self::rewrite_having_expr(e, aggr_exprs))),
+            },
+            // For other expression types (including subqueries), leave untouched.
             _ => expr.clone(),
         }
     }

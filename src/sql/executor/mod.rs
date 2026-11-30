@@ -2734,9 +2734,29 @@ impl<'a> Executor<'a> {
                         .any(|e| Self::nested_expr_names_outer(e, &mut names, outer))
                 }) || Self::plan_has_free_outer_ref(input, outer)
             }
-            LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => Self::plan_has_free_outer_ref(input, outer),
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                let extra_hit = Self::level_visible_names(input).is_some_and(|mut names| {
+                    group_by
+                        .iter()
+                        .chain(aggr_exprs.iter())
+                        .chain(having.iter())
+                        .any(|e| match e {
+                            crate::sql::LogicalExpr::AggregateFunction { args, .. } => args
+                                .iter()
+                                .any(|arg| Self::nested_expr_names_outer(arg, &mut names, outer)),
+                            other => Self::nested_expr_names_outer(other, &mut names, outer),
+                        })
+                });
+                extra_hit || Self::plan_has_free_outer_ref(input, outer)
+            }
+            LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
+                Self::plan_has_free_outer_ref(input, outer)
+            }
             _ => false,
         }
     }
@@ -2891,9 +2911,32 @@ impl<'a> Executor<'a> {
                 }
                 Self::bind_plan_mut(input, outer, row);
             }
-            LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => Self::bind_plan_mut(input, outer, row),
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                if let Some(mut names) = Self::level_visible_names(input) {
+                    for e in group_by
+                        .iter_mut()
+                        .chain(aggr_exprs.iter_mut())
+                        .chain(having.iter_mut())
+                    {
+                        if let crate::sql::LogicalExpr::AggregateFunction { args, .. } = e {
+                            for arg in args.iter_mut() {
+                                Self::bind_nested_expr_mut(arg, &mut names, outer, row);
+                            }
+                        } else {
+                            Self::bind_nested_expr_mut(e, &mut names, outer, row);
+                        }
+                    }
+                }
+                Self::bind_plan_mut(input, outer, row);
+            }
+            LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
+                Self::bind_plan_mut(input, outer, row)
+            }
             _ => {}
         }
     }
@@ -3391,6 +3434,62 @@ impl<'a> Executor<'a> {
     /// EMPTY result. The bind vector is threaded here for the same reason it is
     /// threaded in `AggregateOperator::new`: this pushdown path serves the
     /// params family too, and nothing substitutes `$n` before execution there.
+    /// Build an outer-correlation schema for a grouped/aggregated result row
+    /// (`[group_0.., agg_0..]`) by restoring each `GROUP BY` column's original
+    /// name and `source_table` metadata from `input_schema`.
+    fn aggregate_having_outer_schema(
+        input_schema: &Schema,
+        group_by: &[crate::sql::LogicalExpr],
+        output_schema: &Schema,
+    ) -> Schema {
+        let mut columns = output_schema.columns.clone();
+        for (i, gb_expr) in group_by.iter().enumerate() {
+            let Some(out_col) = columns.get_mut(i) else {
+                continue;
+            };
+            if let crate::sql::LogicalExpr::Column { table, name } = gb_expr {
+                let idx = input_schema
+                    .get_qualified_column_index(table.as_deref(), name)
+                    .or_else(|| input_schema.get_column_index(name));
+                if let Some(in_col) = idx.and_then(|pos| input_schema.columns.get(pos)) {
+                    *out_col = in_col.clone();
+                } else {
+                    out_col.name = name.clone();
+                    if table.is_some() {
+                        out_col.source_table = table.clone();
+                    }
+                }
+            }
+        }
+        Schema { columns }
+    }
+
+    /// Derive the outer-correlation schema when a `Project` sits directly (or
+    /// via `Sort`/`Limit`) above an `Aggregate`, so correlated subqueries in
+    /// the post-aggregate `SELECT` list can resolve outer `GROUP BY` columns.
+    fn project_outer_schema(&self, input: &LogicalPlan, input_schema: &Arc<Schema>) -> Arc<Schema> {
+        let mut at = input;
+        loop {
+            match at {
+                LogicalPlan::Sort { input: inner, .. } | LogicalPlan::Limit { input: inner, .. } => {
+                    at = inner.as_ref();
+                }
+                LogicalPlan::Aggregate {
+                    input: agg_input,
+                    group_by,
+                    ..
+                } => {
+                    let mut raw_schema = agg_input.schema();
+                    if let Some((scan_schema, visible)) = Self::base_scan_rel(agg_input) {
+                        raw_schema = Arc::new(scan::schema_with_source(scan_schema.as_ref(), &visible, &visible));
+                    }
+                    return Arc::new(Self::aggregate_having_outer_schema(&raw_schema, group_by, input_schema));
+                }
+                _ => return Arc::clone(input_schema),
+            }
+        }
+    }
+
     fn apply_having_post_filter(
         &mut self,
         tuples: Vec<crate::Tuple>,
@@ -3442,7 +3541,9 @@ impl<'a> Executor<'a> {
             return Ok(None);
         }
 
-        if predicate.is_some_and(Self::expr_contains_subquery) {
+        if predicate.is_some_and(Self::expr_contains_subquery)
+            || having.as_ref().is_some_and(Self::expr_contains_subquery)
+        {
             return Ok(None);
         }
         let predicate = predicate
@@ -3546,7 +3647,9 @@ impl<'a> Executor<'a> {
             return Ok(None);
         }
 
-        if predicate.is_some_and(Self::expr_contains_subquery) {
+        if predicate.is_some_and(Self::expr_contains_subquery)
+            || having.as_ref().is_some_and(Self::expr_contains_subquery)
+        {
             return Ok(None);
         }
         let predicate = predicate
@@ -4280,6 +4383,7 @@ impl<'a> Executor<'a> {
 
                     let input_op = self.plan_to_operator(input)?;
                     let input_schema = input_op.schema();
+                    let outer_schema = self.project_outer_schema(input, &input_schema);
                     // Correlated scalar subquery in a projection (e.g.
                     // `SELECT id, (SELECT COUNT(*) FROM p WHERE p.fk = t.id) FROM t`):
                     // evaluate per outer row, binding the subquery's free outer refs.
@@ -4287,7 +4391,7 @@ impl<'a> Executor<'a> {
                         && distinct_on.is_none()
                         && exprs
                             .iter()
-                            .any(|e| self.expr_has_correlated_subquery(e, &input_schema))
+                            .any(|e| self.expr_has_correlated_subquery(e, &outer_schema))
                     {
                         use crate::sql::TypeInference;
                         let columns = aliases
@@ -4316,7 +4420,7 @@ impl<'a> Executor<'a> {
                             }
                             let mut values = Vec::with_capacity(exprs.len());
                             for e in exprs.iter() {
-                                let bound = self.materialize_subqueries_with_outer(e, &input_schema, &row)?;
+                                let bound = self.materialize_subqueries_with_outer(e, &outer_schema, &row)?;
                                 values.push(evaluator.evaluate(&bound, &row)?);
                             }
                             let mut t = Tuple::new(values);
@@ -4801,10 +4905,42 @@ impl<'a> Executor<'a> {
                     return Ok(op);
                 }
                 let input_op = self.plan_to_operator(input)?;
-                // Materialize any subqueries in the HAVING expression — the Filter
-                // and Project paths already do this, but HAVING was passed raw, so a
-                // (sub)query in HAVING reached the evaluator as an opaque node, erred,
-                // and silently dropped every group (bug A1/Defect-2).
+                let input_schema = input_op.schema();
+                let output_schema = AggregateOperator::output_schema(group_by, aggr_exprs, &input_schema);
+                let having_outer_schema = Self::aggregate_having_outer_schema(&input_schema, group_by, &output_schema);
+                if let Some(having_expr) = having {
+                    if self.expr_has_correlated_subquery(having_expr, &having_outer_schema) {
+                        let mut agg_op = AggregateOperator::new(
+                            input_op,
+                            group_by.clone(),
+                            aggr_exprs.clone(),
+                            None,
+                            self.parameters.clone(),
+                            self.timeout_ctx.clone(),
+                        )?;
+                        let having_evaluator = crate::sql::Evaluator::with_parameters(
+                            Arc::new(having_outer_schema.clone()),
+                            self.parameters.clone(),
+                        );
+                        let mut kept = Vec::new();
+                        while let Some(tuple) = agg_op.next()? {
+                            if let Some(ref ctx) = self.timeout_ctx {
+                                ctx.check_timeout()?;
+                            }
+                            let bound =
+                                self.materialize_subqueries_with_outer(having_expr, &having_outer_schema, &tuple)?;
+                            let rewritten = AggregateOperator::rewrite_having_expr(&bound, aggr_exprs);
+                            if matches!(
+                                having_evaluator.evaluate(&rewritten, &tuple)?,
+                                crate::Value::Boolean(true)
+                            ) {
+                                kept.push(tuple);
+                            }
+                        }
+                        return Ok(Box::new(scan::MaterializedOperator::new(kept, output_schema)));
+                    }
+                }
+                // Materialize any uncorrelated subqueries in the HAVING expression.
                 let having = having.as_ref().map(|h| self.materialize_subqueries(h)).transpose()?;
                 Ok(Box::new(AggregateOperator::new(
                     input_op,

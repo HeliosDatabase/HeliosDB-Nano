@@ -34728,6 +34728,110 @@ impl EmbeddedDatabase {
                     outer_table,
                 )),
             },
+            LogicalExpr::Exists { subquery, negated } => LogicalExpr::Exists {
+                subquery: Box::new(Self::bind_outer_refs_in_subquery(
+                    subquery,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                negated: *negated,
+            },
+            LogicalExpr::InSubquery {
+                expr: inner,
+                subquery,
+                negated,
+            } => LogicalExpr::InSubquery {
+                expr: Box::new(Self::bind_outer_refs_in_expr(
+                    inner,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                subquery: Box::new(Self::bind_outer_refs_in_subquery(
+                    subquery,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                negated: *negated,
+            },
+            LogicalExpr::Cast { expr: inner, data_type } => LogicalExpr::Cast {
+                expr: Box::new(Self::bind_outer_refs_in_expr(
+                    inner,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                data_type: data_type.clone(),
+            },
+            LogicalExpr::InList {
+                expr: inner,
+                list,
+                negated,
+            } => LogicalExpr::InList {
+                expr: Box::new(Self::bind_outer_refs_in_expr(
+                    inner,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                list: list
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+                negated: *negated,
+            },
+            LogicalExpr::InSet {
+                expr: inner,
+                values,
+                negated,
+            } => LogicalExpr::InSet {
+                expr: Box::new(Self::bind_outer_refs_in_expr(
+                    inner,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                values: values.clone(),
+                negated: *negated,
+            },
+            LogicalExpr::ScalarFunction { fun, args } => LogicalExpr::ScalarFunction {
+                fun: fun.clone(),
+                args: args
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+            },
+            LogicalExpr::Case {
+                expr: operand,
+                when_then,
+                else_result,
+            } => LogicalExpr::Case {
+                expr: operand
+                    .as_deref()
+                    .map(|e| Box::new(Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))),
+                when_then: when_then
+                    .iter()
+                    .map(|(w, t)| {
+                        (
+                            Self::bind_outer_refs_in_expr(w, outer_row, outer_schema, outer_table),
+                            Self::bind_outer_refs_in_expr(t, outer_row, outer_schema, outer_table),
+                        )
+                    })
+                    .collect(),
+                else_result: else_result
+                    .as_deref()
+                    .map(|e| Box::new(Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))),
+            },
+            LogicalExpr::AggregateFunction { fun, args, distinct } => LogicalExpr::AggregateFunction {
+                fun: fun.clone(),
+                args: args
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+                distinct: *distinct,
+            },
             other => other.clone(),
         }
     }
