@@ -2777,6 +2777,8 @@ pub struct StorageEngine {
     /// no replication port serves it. What key rotation reads, besides the
     /// open mode.
     replication_census: RwLock<Option<ReplicationCensus>>,
+    /// Per-engine shard identity, 16,384-slot map view, and reloadable `[shard]` settings.
+    shard_state: Arc<crate::shard::identity::ShardEngineState>,
     self_weak: std::sync::OnceLock<std::sync::Weak<StorageEngine>>,
     /// RocksDB `LOG` redirect for a READ-ONLY handle (including physical
     /// snapshots): an owned directory OUTSIDE the database, kept alive through
@@ -3674,6 +3676,13 @@ impl StorageEngine {
             .store(super::replication_epoch::previous_of(record), Ordering::Release);
         self.replication_epoch
             .store(super::replication_epoch::epoch_of(record), Ordering::Release);
+        self.shard_state.refresh_posture(self);
+    }
+
+    /// Access the engine's lock-free-style shard identity & 16,384-slot map state.
+    #[inline]
+    pub fn shard_state(&self) -> &Arc<crate::shard::identity::ShardEngineState> {
+        &self.shard_state
     }
 
     /// Hydrate a physical engine's in-memory derived state from its store,
@@ -4906,6 +4915,7 @@ impl StorageEngine {
             replication_epoch: AtomicU64::new(super::replication_epoch::epoch_of(epoch_record.as_ref())),
             replication_previous_epoch: AtomicU64::new(super::replication_epoch::previous_of(epoch_record.as_ref())),
             replication_census: RwLock::new(None),
+            shard_state: Arc::new(crate::shard::identity::ShardEngineState::new_in_memory(&config.shard)),
             self_weak: std::sync::OnceLock::new(),
             _read_only_log_dir: read_only_log_dir,
         };
@@ -4987,6 +4997,9 @@ impl StorageEngine {
             }
         }
 
+        crate::shard::identity::init_engine_shard_state(&engine, writes)?;
+        engine.gate.install_shard_state(Arc::clone(&engine.shard_state));
+
         Ok(engine)
     }
 
@@ -5009,6 +5022,7 @@ impl StorageEngine {
 
     /// Open in-memory storage engine
     pub fn open_in_memory(config: &Config) -> Result<Self> {
+        config.shard.validate()?;
         // Load the key material BEFORE creating the temporary store (or opening
         // RocksDB): a missing or malformed key must fail without leaving a
         // `heliosdb-nano-*` temp directory behind. The store is always fresh, so
@@ -5305,6 +5319,7 @@ impl StorageEngine {
             replication_epoch: AtomicU64::new(super::replication_epoch::INITIAL_EPOCH),
             replication_previous_epoch: AtomicU64::new(super::replication_epoch::INITIAL_EPOCH),
             replication_census: RwLock::new(None),
+            shard_state: Arc::new(crate::shard::identity::ShardEngineState::new_in_memory(&config.shard)),
             self_weak: std::sync::OnceLock::new(),
             _read_only_log_dir: None,
         };
@@ -5318,6 +5333,7 @@ impl StorageEngine {
                 clock: Arc::clone(&engine.timestamp),
                 table_locks: Arc::clone(&engine.table_locks),
             });
+        engine.gate.install_shard_state(Arc::clone(&engine.shard_state));
         Ok(engine)
     }
 
@@ -5381,6 +5397,10 @@ impl StorageEngine {
 
     pub(crate) fn generic_mutation_generation(&self) -> u64 {
         self.generic_mutation_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_generic_mutation_generation(&self) {
+        self.generic_mutation_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Bump the schema generation (W1.3), lazily invalidating every
@@ -7034,6 +7054,8 @@ impl StorageEngine {
     /// Install a `Weak<StorageEngine>` self-reference once `Arc<StorageEngine>` is constructed.
     pub fn install_self_weak(this: &Arc<Self>) {
         let _ = this.self_weak.set(Arc::downgrade(this));
+        this.gate.install_shard_engine(this);
+        crate::sql::params::publish_storage_engine(this.instance_id(), this);
     }
 
     /// Obtain the installed `Weak<StorageEngine>` handle, if present.
@@ -10728,6 +10750,17 @@ impl StorageEngine {
         let values = crate::storage::prefix_decode::decode_tuple_column_values(&stored, columns, total_cols, missing)
             .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
         Ok(values)
+    }
+
+    pub(crate) fn decode_rowstore_key_columns_for_shard(
+        &self,
+        raw_value: &[u8],
+        columns: &[usize],
+        total_cols: usize,
+        table: &str,
+    ) -> Result<Vec<Value>> {
+        let shape = self.row_shape(table, total_cols)?;
+        self.decode_rowstore_column_values(raw_value, columns, total_cols, shape.missing())
     }
 
     fn decode_rowstore_column_values_into(

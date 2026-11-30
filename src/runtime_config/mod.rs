@@ -48,6 +48,13 @@ pub const RELOADABLE_KEYS: &[&str] = &[
     "replication.sync_mode",
     "replication.sync_timeout_action",
     "replication.sync_timeout_ms",
+    "shard.move_copy_rate",
+    "shard.rebalance_imbalance_percent",
+    "shard.rebalance_interval_secs",
+    "shard.rebalance_max_batch_slots",
+    "shard.rebalance_metric",
+    "shard.rebalancer_enabled",
+    "shard.verify_write_groups",
     "storage.query_timeout_ms",
     "storage.slow_query_threshold_ms",
     "storage.statement_timeout_ms",
@@ -762,6 +769,17 @@ fn apply_reloadable(into: &mut Config, from: &Config, key: &str) {
             into.replication.sync_timeout_action = from.replication.sync_timeout_action.clone()
         }
         "replication.sync_timeout_ms" => into.replication.sync_timeout_ms = from.replication.sync_timeout_ms,
+        "shard.move_copy_rate" => into.shard.move_copy_rate = from.shard.move_copy_rate,
+        "shard.rebalance_imbalance_percent" => {
+            into.shard.rebalance_imbalance_percent = from.shard.rebalance_imbalance_percent
+        }
+        "shard.rebalance_interval_secs" => into.shard.rebalance_interval_secs = from.shard.rebalance_interval_secs,
+        "shard.rebalance_max_batch_slots" => {
+            into.shard.rebalance_max_batch_slots = from.shard.rebalance_max_batch_slots
+        }
+        "shard.rebalance_metric" => into.shard.rebalance_metric = from.shard.rebalance_metric.clone(),
+        "shard.rebalancer_enabled" => into.shard.rebalancer_enabled = from.shard.rebalancer_enabled,
+        "shard.verify_write_groups" => into.shard.verify_write_groups = from.shard.verify_write_groups,
         "storage.query_timeout_ms" => into.storage.query_timeout_ms = from.storage.query_timeout_ms,
         "storage.slow_query_threshold_ms" => {
             into.storage.slow_query_threshold_ms = from.storage.slow_query_threshold_ms

@@ -274,6 +274,9 @@ pub fn is_foreign_file_name(name: &str) -> bool {
     if crate::storage::is_rocksdb_name(name) || is_stage_file_name(name) {
         return false;
     }
+    if name.eq_ignore_ascii_case(crate::shard::identity::NODE_IDENTITY_FILE) {
+        return true;
+    }
     if name.trim_start_matches('.').to_ascii_uppercase().starts_with("NANO-") {
         return false;
     }
@@ -2436,7 +2439,7 @@ mod tests {
     /// not one.
     #[test]
     fn a_stage_keeps_a_users_file_beside_its_store_and_counts_nothing_of_it() {
-        for name in ["heliosdb-nano.toml", "server.key", "README", ".env"] {
+        for name in ["heliosdb-nano.toml", "server.key", "README", ".env", "NANO-NODE.json"] {
             assert!(is_foreign_file_name(name), "{name}");
         }
         for name in [

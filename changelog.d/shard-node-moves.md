@@ -1,0 +1,2 @@
+### Added
+- Online slot-range moves over the CRC32-framed `NSHRD001` protocol (`[shard] move_listen`, `move_token_file`, optional rustls mutual TLS, and `shard.move_copy_rate` throttling), including `WriteGate` dirty-key delta tracking (`shard:dirty:`), `IMPORT SHARD RANGE`, `EXPORT SHARD RANGE ... FINALIZE [VERSION v] [VERIFY]`, `ALTER SHARD MOVE ... ABORT`, `DROP SHARD RANGE [FORCE]`, and live telemetry in `hdb_shard_moves`.

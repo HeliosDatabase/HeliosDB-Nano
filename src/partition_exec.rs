@@ -88,6 +88,16 @@ pub struct PartitionCreate<'a> {
     _parent_lock: Option<ParentLock<'a>>,
 }
 
+impl PartitionCreate<'_> {
+    pub(crate) fn is_partition_child(&self) -> bool {
+        self.partition_of.is_some()
+    }
+
+    pub(crate) fn parent_table(&self) -> Option<&str> {
+        self.partition_of.as_ref().map(|(p, _)| p.as_str())
+    }
+}
+
 /// A table's catalog lock, held by a statement that changes its partitions.
 struct ParentLock<'a> {
     // In this order: the lock is let go before the scope that owns it ends.
@@ -772,6 +782,19 @@ impl EmbeddedDatabase {
                 "\"{}\" is already a partition",
                 display_name(child)
             )));
+        }
+        if crate::storage::shard_catalog::key_record(&self.storage, child)?.is_some() {
+            return Err(Error::sql_state(
+                "42809",
+                format!(
+                    "cannot attach \"{}\" because it declares its own SHARD KEY; drop its SHARD KEY first",
+                    display_name(child)
+                ),
+            ));
+        }
+        if let Some(root_sk) = crate::storage::shard_catalog::shard_key_info(&self.storage, parent)? {
+            crate::shard::ddl::check_no_active_move_for_ddl(&self.storage, "ATTACH PARTITION on a sharded table")?;
+            crate::shard::ddl::validate_existing_rows_served(&self.storage, child, &root_sk.columns)?;
         }
         // A table cannot become a partition of itself, at any distance.
         let mut above = parent.to_string();
@@ -2101,6 +2124,51 @@ impl EmbeddedDatabase {
                         partition::PARTITION_CONSTRAINT_VIOLATED_BY_ROW
                     )));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Before `MERGE BRANCH`: validate that every row on the `source` branch targeting
+    /// a sharded or reference table passes `ShardGuard::check_insert` against the current
+    /// shard map (Section 8.2 & 15.1), so any refusal stops the merge before writing a byte.
+    pub(crate) fn shard_check_merge(&self, source: &str) -> Result<()> {
+        if !self.storage.shard_state().is_sharded_node() {
+            return Ok(());
+        }
+        if source.eq_ignore_ascii_case("main") {
+            return Ok(());
+        }
+        let Ok(binding) = self.storage.resolve_active_branch(source).map(Arc::new) else {
+            return Ok(());
+        };
+        let hold = self.storage.enter_branch(&binding)?;
+        self.storage.validate_branch_binding(&binding)?;
+        let _on_source = crate::BranchStatementScope::install(
+            crate::StatementBranch {
+                engine_instance: self.storage.instance_id(),
+                binding: Some(binding),
+            },
+            hold,
+        );
+        let meta = self.storage.catalog();
+        for table in meta.list_tables()? {
+            if storage::internal_relations::is_internal_relation(&table).is_some()
+                || sql::temp_tables::is_temp_key(&table)
+            {
+                continue;
+            }
+            if let Some(pt) = catalog::partitioned_table(&self.storage, &table)? {
+                if !pt.unrouted_rows {
+                    continue;
+                }
+            }
+            let Some(guard) = crate::shard::guard::ShardGuard::for_write(&self.storage, &table)? else {
+                continue;
+            };
+            let schema = meta.get_table_schema(&table)?;
+            for row in self.storage.scan_table_branch_aware_with_schema(&table, &schema)? {
+                guard.check_insert(&row, None)?;
             }
         }
         Ok(())

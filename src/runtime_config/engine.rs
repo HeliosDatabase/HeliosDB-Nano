@@ -29,7 +29,11 @@ impl EmbeddedDatabase {
     ///
     /// A file that does not load or validate; then nothing changed.
     pub fn reload_config(&self) -> Result<ReloadReport> {
-        self.effective_runtime_config().reload()
+        let rc = self.effective_runtime_config();
+        let report = rc.reload()?;
+        let live = rc.live();
+        self.storage.shard_state().apply_reloadable_config(&live.shard);
+        Ok(report)
     }
 
     /// Administrators only (`crate::admin`); an embedded handle passes.

@@ -328,9 +328,9 @@ fn insert_data_rows(
             ApiError::from(e)
         })?;
 
-    // A table with an enabled trigger leaves the raw storage route below,
-    // which cannot fire it: its rows are written as one INSERT statement.
-    if state.db.table_fires_triggers(&table_name) {
+    // A table with an enabled trigger (or on a sharded node) leaves the raw
+    // storage route below so triggers, ShardGuard, and reference-table rules fire.
+    if state.db.table_fires_triggers(&table_name) || state.db.storage.shard_state().is_sharded_node() {
         return super::data_trigger_route::insert_rows_as_statement(
             &state,
             &branch_name,

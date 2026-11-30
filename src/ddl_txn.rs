@@ -55,6 +55,10 @@ pub fn check_sql_allowed_in_transaction_block(sql: &str) -> Result<()> {
             "ALTER SYSTEM",
             "system configuration changes take effect outside transactions",
         )),
+        ("ALTER", "SHARD") => Err(refuse(
+            "ALTER SHARD",
+            "shard administrative statements commit on their own outside transactions",
+        )),
         ("BACKUP", "DATABASE") => Err(refuse(
             "BACKUP DATABASE",
             "reads committed database state outside a transaction block",

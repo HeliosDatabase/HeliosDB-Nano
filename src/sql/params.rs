@@ -231,6 +231,102 @@ pub static PARAMS: &[ParamDef] = &[
         None,
     ),
     p(
+        "hdb.allow_foreign_slots",
+        "HeliosDB / Sharding",
+        "Allows superuser sessions to read hidden or non-served shard slots.",
+        Superuser,
+        "bool",
+        None,
+    ),
+    p(
+        "hdb.expected_authority_epoch",
+        "HeliosDB / Sharding",
+        "Pins the session to an expected node authority epoch (0 disables).",
+        User,
+        "integer",
+        None,
+    ),
+    p(
+        "hdb.expected_shard_map_version",
+        "HeliosDB / Sharding",
+        "Pins the session to an expected shard map version (0 disables).",
+        User,
+        "integer",
+        None,
+    ),
+    p(
+        "hdb.reference_broadcast",
+        "HeliosDB / Sharding",
+        "Declares a superuser broadcast session permitted to write reference tables.",
+        Superuser,
+        "bool",
+        None,
+    ),
+    p(
+        "hdb_authority_epoch",
+        "Preset Options",
+        "Shows the current authority epoch of this node.",
+        Internal,
+        "integer",
+        None,
+    ),
+    p(
+        "hdb_capabilities",
+        "Preset Options",
+        "Shows the comma-separated capability tokens advertised by this node.",
+        Internal,
+        "string",
+        None,
+    ),
+    p(
+        "hdb_cluster_id",
+        "Preset Options",
+        "Shows the UUID of the cluster this node belongs to.",
+        Internal,
+        "string",
+        None,
+    ),
+    p(
+        "hdb_node_id",
+        "Preset Options",
+        "Shows the persistent UUID of this node.",
+        Internal,
+        "string",
+        None,
+    ),
+    p(
+        "hdb_role",
+        "Preset Options",
+        "Shows the current replication role of this node (primary, standby, standalone).",
+        Internal,
+        "string",
+        None,
+    ),
+    p(
+        "hdb_shard_id",
+        "Preset Options",
+        "Shows the shard identifier of this node (empty when unsharded).",
+        Internal,
+        "string",
+        None,
+    ),
+    p(
+        "hdb_shard_map_version",
+        "Preset Options",
+        "Shows the installed shard ownership map version (0 when unset).",
+        Internal,
+        "integer",
+        None,
+    ),
+    p(
+        "hdb_writable",
+        "Preset Options",
+        "Shows whether this node currently accepts client writes.",
+        Internal,
+        "bool",
+        None,
+    ),
+    p(
         "hnsw_ef_construction",
         "HeliosDB",
         "HNSW build-time candidate list size.",
@@ -734,6 +830,33 @@ pub fn publish_server_settings(instance: u64, settings: &SessionSettings) {
     }
 }
 
+type StorageEngineMap = RwLock<HashMap<u64, Weak<crate::storage::StorageEngine>>>;
+
+fn storage_engine_map() -> &'static StorageEngineMap {
+    static MAP: OnceLock<StorageEngineMap> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Publish `engine` weakly by `instance_id` so `SHOW hdb_*`, `pg_settings`, and
+/// `current_setting('hdb_*')` read live node identity even outside `EngineScope`.
+pub fn publish_storage_engine(instance: u64, engine: &std::sync::Arc<crate::storage::StorageEngine>) {
+    if let Ok(mut map) = storage_engine_map().write() {
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.insert(instance, std::sync::Arc::downgrade(engine));
+    }
+}
+
+fn thread_storage_engine() -> Option<std::sync::Arc<crate::storage::StorageEngine>> {
+    if let Some(eng) = crate::sql::sequences::current_engine() {
+        return Some(eng);
+    }
+    let instance = crate::session_scoped_state_tls().map(|state| state.engine_instance())?;
+    storage_engine_map()
+        .read()
+        .ok()
+        .and_then(|map| map.get(&instance).and_then(Weak::upgrade))
+}
+
 type RuntimeConfigMap = RwLock<HashMap<u64, Weak<crate::runtime_config::RuntimeConfig>>>;
 
 fn runtime_config_map() -> &'static RuntimeConfigMap {
@@ -882,6 +1005,16 @@ pub fn current_value(name: &str) -> Option<String> {
             });
         }
         _ => {}
+    }
+    if name.starts_with("hdb_") {
+        if let Some(eng) = thread_storage_engine() {
+            if let Some(val) = crate::shard::pins::read_only_param_value(&eng, name) {
+                return Some(val);
+            }
+        }
+        if let Some(def) = crate::shard::pins::read_only_param_default(name) {
+            return Some(def);
+        }
     }
     if name.starts_with("replication.") {
         if let Some(rc) = thread_runtime_config() {

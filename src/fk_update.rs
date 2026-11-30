@@ -780,6 +780,11 @@ impl EmbeddedDatabase {
                         }
                     }
                     action => {
+                        let child_shard_guard = if members.is_empty() {
+                            None
+                        } else {
+                            crate::shard::guard::ShardGuard::for_write(&self.storage, &fk.table_name)?
+                        };
                         for child in members {
                             let current_child = match self.lock_row_for_change_on(
                                 txn,
@@ -792,6 +797,13 @@ impl EmbeddedDatabase {
                                 LockedRow::Same(row) | LockedRow::Moved(row) => row,
                                 LockedRow::Gone => continue,
                             };
+                            if let Some(ref g) = child_shard_guard {
+                                if g.check_existing_for_write(&current_child, Some(txn))?
+                                    == crate::shard::guard::ExistingRowVerdict::SkipHidden
+                                {
+                                    continue;
+                                }
+                            }
                             let row_id = current_child
                                 .row_id
                                 .ok_or_else(|| Error::internal("FK child has no row id"))?;
@@ -881,6 +893,9 @@ impl EmbeddedDatabase {
                                     .get_mut(index)
                                     .ok_or_else(|| Error::internal("FK child value is absent from its stored row"))? =
                                     value;
+                            }
+                            if let Some(ref g) = child_shard_guard {
+                                g.check_update(&current_child, &updated, Some(txn))?;
                             }
                             if current_child.values == updated.values {
                                 // SET DEFAULT whose default is the key that is going

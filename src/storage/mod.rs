@@ -57,6 +57,7 @@ mod mvcc;
 pub mod partition_catalog;
 mod prefix_decode;
 pub mod rename_lineage;
+pub mod shard_catalog;
 pub(crate) mod vector_row;
 // Spec P5.1: the replication epoch as a stored value (`repl:epoch`), read by
 // the engine at every open in every build (`replication::epoch` re-exports it

@@ -52,6 +52,12 @@ pub(crate) fn policy_table_of_scan<'a>(table: &'a str, alias: Option<&'a str>) -
     alias.and_then(|a| a.strip_prefix(PARTITIONS_OF)).unwrap_or(table)
 }
 
+/// True when `alias` is the synthetic marker attached by partition scan expansion.
+#[inline]
+pub(crate) fn is_partition_scan_alias(alias: &str) -> bool {
+    alias.starts_with(PARTITIONS_OF)
+}
+
 /// `UNION ALL` of `plans` in order, as a balanced tree: a table with a
 /// thousand partitions is ten levels deep, not a thousand.
 fn append(mut plans: Vec<LogicalPlan>) -> Option<LogicalPlan> {

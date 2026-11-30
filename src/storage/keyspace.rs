@@ -103,6 +103,15 @@ pub enum KeyClass {
     /// `meta:partchild:{parent}` / `meta:partparent:{child}` — partition links;
     /// `meta:partkey:{parent}` / `meta:partbound:{child}` — partition key and bound.
     MetaPartition,
+    /// `meta:shardkey:{table}` and `meta:shardclass:{table}` — per-table shard key
+    /// and sharding class declarations (`storage::shard_catalog`).
+    MetaShardKey,
+    /// `shard:identity`, `shard:map`, and `meta:shardrefver:{table}` — replicated
+    /// cluster/shard identity, 16,384-slot ownership map, and reference-table version counters.
+    ShardState,
+    /// `shard:move:{id}` and `shard:dirty:{id}:{seq:020}` — durable online slot-range
+    /// move records and source dirty-row delta logs (`shard::moves::records`).
+    ShardMove,
     /// `meta:sequence:{seq}` — sequence definition.
     MetaSequence,
     /// `meta:seqstate:{seq}` — sequence high-water state.
@@ -332,6 +341,14 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:partkey:", KeyClass::MetaPartition),
     // storage/partition_catalog.rs `bound_record_key`: a partition's bound
     (b"meta:partbound:", KeyClass::MetaPartition),
+    // storage/shard_catalog.rs `shard_key_record_key` & `shard_class_record_key`
+    (b"meta:shardkey:", KeyClass::MetaShardKey),
+    (b"meta:shardclass:", KeyClass::MetaShardKey),
+    // storage/shard_catalog.rs `shard_refver_record_key`
+    (b"meta:shardrefver:", KeyClass::ShardState),
+    // shard/moves/records.rs `MOVE_RECORD_PREFIX` & `DIRTY_RECORD_PREFIX`
+    (b"shard:move:", KeyClass::ShardMove),
+    (b"shard:dirty:", KeyClass::ShardMove),
     // storage/catalog.rs:4424 `sequence_def_key`
     (b"meta:sequence:", KeyClass::MetaSequence),
     // storage/catalog.rs:4428 `sequence_state_key`
@@ -477,6 +494,9 @@ pub const FIXED_KEYS: &[(&[u8], KeyClass)] = &[
     (b"repl:applied_lsn", KeyClass::ReplAppliedLsn),
     // storage/replication_epoch.rs `EPOCH_KEY`
     (b"repl:epoch", KeyClass::ReplEpoch),
+    // shard/identity.rs `SHARD_IDENTITY_KEY` & shard/map.rs `SHARD_MAP_KEY`
+    (b"shard:identity", KeyClass::ShardState),
+    (b"shard:map", KeyClass::ShardState),
     // replication/physical.rs `LEGACY_CURSOR_KEY`
     (b"__nano_physical_replica_cursor_v1", KeyClass::PhysicalCursor),
     // storage/version_gc.rs:67 `LOW_WATERMARK_KEY` & `BUDGET_BYTES_KEY`
@@ -636,6 +656,21 @@ mod tests {
         (b"meta:partparent:events_2026", KeyClass::MetaPartition, None),
         (b"meta:partkey:events", KeyClass::MetaPartition, None),
         (b"meta:partbound:events_2026", KeyClass::MetaPartition, None),
+        (b"meta:shardkey:orders", KeyClass::MetaShardKey, None),
+        (b"meta:shardclass:countries", KeyClass::MetaShardKey, None),
+        (b"meta:shardrefver:countries", KeyClass::ShardState, None),
+        (b"shard:identity", KeyClass::ShardState, None),
+        (b"shard:map", KeyClass::ShardState, None),
+        (
+            b"shard:move:00000000-0000-0000-0000-000000000001",
+            KeyClass::ShardMove,
+            None,
+        ),
+        (
+            b"shard:dirty:00000000-0000-0000-0000-000000000001:00000000000000000001",
+            KeyClass::ShardMove,
+            None,
+        ),
         (b"meta:sequence:ids", KeyClass::MetaSequence, None),
         (b"meta:seqstate:ids", KeyClass::MetaSeqState, None),
         (b"meta:mv:totals", KeyClass::MetaMv, None),

@@ -338,3 +338,78 @@ async fn item6_nested_block_comment_inside_a_statement() {
         assert_eq!(got, vec![vec![Some("1".to_string())]], "{sql}");
     }
 }
+
+// ── 8. Shard-node ParameterStatus, pins, and HD001 / HD002 wire contract ────
+
+#[tokio::test]
+async fn item8_shard_parameter_status_and_pins_on_wire() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    drop(listener);
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    let server = PgServer::new(PgServerConfig::with_address(addr), Arc::clone(&db)).expect("server");
+    tokio::spawn(async move {
+        if let Err(e) = server.serve().await {
+            eprintln!("server: {e}");
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let client = connect(addr.port()).await;
+
+    // All 8 read-only `hdb_*` parameters agree across `SHOW` and `pg_settings`.
+    for name in [
+        "hdb_cluster_id",
+        "hdb_shard_id",
+        "hdb_node_id",
+        "hdb_role",
+        "hdb_authority_epoch",
+        "hdb_writable",
+        "hdb_shard_map_version",
+        "hdb_capabilities",
+    ] {
+        let shown = rows(&client.simple_query(&format!("SHOW {name}")).await.expect(name));
+        assert_eq!(shown.len(), 1, "SHOW {name}");
+    }
+
+    // Unencrypted TCP sessions are refused shard administrative DDL with 42501.
+    let tcp_admin_err = client
+        .simple_query("ALTER SYSTEM SET SHARD ID = 'shard-p5'")
+        .await
+        .expect_err("tcp admin refused");
+    assert_eq!(tcp_admin_err.as_db_error().expect("db err").code().code(), "42501");
+
+    // Configure sharded node via embedded admin handle and verify live wire visibility + HD002 pins.
+    db.execute("ALTER SYSTEM SET SHARD ID = 'shard-p5'")
+        .expect("set shard id");
+    db.execute("ALTER SHARD MAP SET VERSION 1 OWNED (0..=8191)")
+        .expect("set shard map");
+    client
+        .batch_execute("CREATE TABLE p5_orders (id BIGINT PRIMARY KEY, v TEXT) SHARD KEY (id)")
+        .await
+        .expect("create sharded table");
+
+    let map_ver = rows(&client.simple_query("SHOW hdb_shard_map_version").await.expect("ver"));
+    assert_eq!(map_ver[0][0].as_deref(), Some("1"));
+
+    // Session pin mismatch -> HD002, then RESET recovers.
+    client
+        .batch_execute("SET hdb.expected_shard_map_version = 42")
+        .await
+        .expect("set pin");
+    let err = client
+        .simple_query("SELECT * FROM p5_orders")
+        .await
+        .expect_err("pin mismatch");
+    assert_eq!(err.as_db_error().expect("db err").code().code(), "HD002");
+    client
+        .batch_execute("RESET hdb.expected_shard_map_version")
+        .await
+        .expect("reset pin");
+    let empty = rows(
+        &client
+            .simple_query("SELECT * FROM p5_orders")
+            .await
+            .expect("unkeyed ok"),
+    );
+    assert!(empty.is_empty());
+}

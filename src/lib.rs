@@ -301,6 +301,7 @@ pub mod replication;
 // the PostgreSQL wire's `in_hot_standby` and read guard); without an HA
 // feature a node is simply never in recovery. `replication::standby_posture`
 // re-exports it.
+pub mod shard;
 pub mod standby_posture;
 
 // Connection routing, load balancing, and failover proxy live in the
@@ -2062,6 +2063,7 @@ pub struct PhysicalSnapshotHydrationReport {
 
 impl Drop for EmbeddedDatabase {
     fn drop(&mut self) {
+        self.storage.shard_state().stop_runtimes();
         // Persist row counters at clean shutdown. The fast INSERT path only
         // re-persists the durable `counter:{table}` every 64 rows and (in
         // relaxed WAL mode) logs no counter to the logical WAL, so a table with
@@ -2285,6 +2287,11 @@ impl crate::replication::physical_applier::DerivedStateListener for EmbeddedData
     /// an old layout anyway (its stamps), but a pinned or fast-path spec is dropped here
     /// too, and the result cache with it.
     fn on_layout_change(&self, _tables: &[String]) {
+        self.invalidate_plan_cache();
+    }
+
+    fn on_shard_state_change(&self) {
+        crate::storage::shard_catalog::forget(&self.storage);
         self.invalidate_plan_cache();
     }
 }
@@ -3523,6 +3530,7 @@ impl EmbeddedDatabase {
                 };
                 // Validate through the ONE validator, so a session-scoped `SET`
                 // fails closed on a bad value exactly as the registry write did.
+                crate::shard::pins::check_superuser_for_shard_guc(&self.storage, name)?;
                 sql::SessionSettings::validate(name, &parsed)?;
                 if let Some(state) = state {
                     if Self::set_statement_is_local(sql) {
@@ -3629,6 +3637,7 @@ impl EmbeddedDatabase {
         };
         let session_lock = self.session_manager.get_session(session_id)?;
         let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+        let _ctx = self.session_statement_context_guard(session_id)?;
         self.apply_session_guc_setting(
             &statement,
             name,
@@ -4291,6 +4300,11 @@ impl EmbeddedDatabase {
 
         match statement {
             DbSettingStatement::Set { name, value } => {
+                if crate::shard::pins::read_only_param_default(&name).is_some() {
+                    return Err(Error::query_execution(format!(
+                        "parameter \"{name}\" cannot be changed now"
+                    )));
+                }
                 if self.session_settings.get(&name).is_none() {
                     return Ok(None);
                 }
@@ -5692,6 +5706,7 @@ impl EmbeddedDatabase {
         self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || crate::privileges::access::role_override_active()
+            || crate::shard::pins::allow_foreign_slots_enabled()
             || !sql::params::null_ordering_is_postgres()
             || !sql::params::row_security_enabled()
             || !crate::session_search_path_tls().is_empty()
@@ -5787,6 +5802,10 @@ impl EmbeddedDatabase {
     /// What makes a statement's result unfit for the result cache
     /// ([`Self::query_is_non_deterministic`]): text it contains in any ASCII case.
     const NON_DETERMINISTIC_MARKERS: &[&[u8]] = &[
+        b"HDB_SHARD".as_slice(),
+        b"HDB_WAIT_FOR_POSITION".as_slice(),
+        b"HDB_TABLE_DIGEST".as_slice(),
+        b"HDB_REFERENCE_EXPECT".as_slice(),
         // GH#40: `pg_notify` sends a notification on every call.
         b"PG_NOTIFY".as_slice(),
         // GH#47: a setting is written, and read, on every call.
@@ -5869,6 +5888,13 @@ impl EmbeddedDatabase {
         b"HELIOSDB_ARCHIVED_WAL".as_slice(),
         b"HELIOSDB_ARCHIVE_GAPS".as_slice(),
         b"HELIOSDB_RECOVERY_WINDOW".as_slice(),
+        // Shard-node state, causal waits, reference digests, and hdb.* session GUCs:
+        b"HDB_WAIT_FOR_POSITION".as_slice(),
+        b"HDB_SHARD_".as_slice(),
+        b"HDB_SHARDS".as_slice(),
+        b"HDB_TABLE_DIGEST".as_slice(),
+        b"HDB_REFERENCE_EXPECT".as_slice(),
+        b"HDB.".as_slice(),
         // The branch diff functions read a branch's own rows and the fork
         // point: a write on the branch moves neither the result cache's
         // epoch on main nor the storage generation, so a cached diff would
@@ -6454,6 +6480,12 @@ impl EmbeddedDatabase {
         if self.in_transaction() || storage::ddl_journal::current().is_some() {
             crate::ddl_txn::check_sql_allowed_in_transaction_block(sql)?;
         }
+        if let Some(count) = self.try_handle_shard_statement(sql)? {
+            return Ok(Some(count));
+        }
+        if let Some(count) = self.try_handle_shard_alter_table(sql)? {
+            return Ok(Some(count));
+        }
         if let Some(count) = self.try_handle_config_statement(sql)? {
             return Ok(Some(count));
         }
@@ -6535,6 +6567,9 @@ impl EmbeddedDatabase {
     /// DML, which inside a session transaction must go through the transaction,
     /// not around it).
     fn try_handle_utility_query(&self, sql: &str) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        if let Some(answer) = self.try_handle_shard_query(sql)? {
+            return Ok(Some(answer));
+        }
         if let Some(answer) = self.try_handle_config_query(sql)? {
             return Ok(Some(answer));
         }
@@ -7258,6 +7293,12 @@ impl EmbeddedDatabase {
             self.abort_global_slot_locked(&mut txn_ref)?;
             return Err(Error::commit_of_failed_transaction());
         }
+        if txn_ref.is_some() {
+            if let Err(pin_err) = crate::shard::pins::check_commit(&self.embedded_scoped, &self.storage) {
+                let _ = self.abort_global_slot_locked(&mut txn_ref);
+                return Err(pin_err);
+            }
+        }
         // sprinter 6bc4a4040eb7 (B1 fix pass, second pass): the branch this
         // transaction was opened on (captured at BEGIN — not the session's
         // live binding, which another caller of the shared embedded session
@@ -7850,6 +7891,9 @@ impl EmbeddedDatabase {
     ) -> Result<()> {
         let targets = sql::truncate_plan::expand_truncate_targets(&self.storage, table_names, cascade)?;
         let catalog = self.storage.catalog();
+        for table_name in &targets {
+            crate::shard::guard::check_truncate(&self.storage, table_name, txn)?;
+        }
         for table_name in &targets {
             let schema = catalog.get_table_schema(table_name)?;
             let _trg = self.trigger_statement(table_name, sql::trigger_exec::TriggerOp::Truncate, &[], &schema, txn)?;
@@ -9529,6 +9573,23 @@ impl EmbeddedDatabase {
         // itself (recovery, index rebuilds, a pending merge's finish) ran before any
         // statement could, so the writer-lock detector starts here.
         self.storage.write_gate().arm_row_lock_detector();
+        if !self.storage.is_physical_standby() && self.storage.write_gate().is_open() {
+            let needs_move_rt = self.storage.shard_state().move_listen_addr.read().is_some()
+                || crate::shard::moves::records::list_move_records(self.storage.db().as_ref())
+                    .map(|recs| recs.iter().any(|r| r.state.is_active()))
+                    .unwrap_or(false);
+            if needs_move_rt {
+                crate::shard::moves::MoveRuntime::ensure_started(&self.storage)?;
+            }
+            if self
+                .storage
+                .shard_state()
+                .rebalancer_enabled
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                crate::shard::rebalance::RebalancerRuntime::ensure_started(&self.storage)?;
+            }
+        }
         Ok(self)
     }
 
@@ -10416,9 +10477,21 @@ impl EmbeddedDatabase {
     }
 
     fn execute_create_table_plan(&self, plan: &sql::LogicalPlan, original_sql: Option<&str>) -> Result<u64> {
+        let (cleaned_sql_owned, create_shard_clause) = match original_sql {
+            Some(raw) => {
+                let (cleaned, clause) = crate::shard::ddl::extract_create_shard_clause(raw);
+                let parsed = match clause {
+                    Some(res) => Some(res?),
+                    None => None,
+                };
+                (Some(cleaned), parsed)
+            }
+            None => (None, None),
+        };
+        let partition_sql = cleaned_sql_owned.as_deref().or(original_sql);
         // A partitioned table or a partition: the plan with what the partition
         // inherits, and the partition records to stage with the table.
-        let partition_create = self.partition_prepare_create(plan, original_sql)?;
+        let partition_create = self.partition_prepare_create(plan, partition_sql)?;
         let plan = partition_create.as_ref().map_or(plan, |create| &create.plan);
         let (name, columns, constraints, if_not_exists) = match plan {
             sql::LogicalPlan::CreateTable {
@@ -10453,6 +10526,50 @@ impl EmbeddedDatabase {
         // here, since the table does not exist yet at this point.
         Self::validate_create_table_fk_targets(&catalog, name, columns, constraints)?;
 
+        let is_partition_child = partition_create.as_ref().is_some_and(|p| p.is_partition_child());
+        let plan_constraints = crate::shard::ddl::constraints_from_plan_list(name, constraints);
+        match &create_shard_clause {
+            Some(crate::shard::ddl::CreateShardClause::ShardKey(key_cols)) => {
+                crate::shard::ddl::check_no_active_move_for_ddl(&self.storage, "CREATE TABLE ... SHARD KEY")?;
+                crate::shard::ddl::validate_shard_key_rules(
+                    &self.storage,
+                    name,
+                    &schema,
+                    &plan_constraints,
+                    key_cols,
+                    is_partition_child,
+                )?;
+            }
+            Some(
+                crate::shard::ddl::CreateShardClause::ShardLocal | crate::shard::ddl::CreateShardClause::ShardReference,
+            ) => {
+                if is_partition_child {
+                    return Err(Error::sql_state(
+                        "42809",
+                        format!("cannot declare shard class on partition \"{name}\"; declare it on the root table"),
+                    ));
+                }
+                if crate::sql::temp_tables::is_temp_key(name) {
+                    return Err(Error::sql_state(
+                        "0A000",
+                        format!("temporary table \"{name}\" cannot declare a shard class"),
+                    ));
+                }
+                if self.storage.is_branch_active() {
+                    return Err(Error::sql_state(
+                        "0A000",
+                        "SHARD declarations are permitted on the main branch only",
+                    ));
+                }
+                crate::shard::ddl::validate_non_sharded_table_fks(&self.storage, name, &schema, &plan_constraints)?;
+            }
+            None => {
+                if !is_partition_child {
+                    crate::shard::ddl::validate_non_sharded_table_fks(&self.storage, name, &schema, &plan_constraints)?;
+                }
+            }
+        }
+
         // Spec R5.3: the whole statement is ONE write group — the schema, the counter,
         // the incarnation, the identity and partition records, every constraint record
         // and every logical-WAL entry — so no reader, standby, branch fork or crash
@@ -10479,6 +10596,30 @@ impl EmbeddedDatabase {
         // The partition key and bound records, in the statement's one write group.
         if let Some(create) = &partition_create {
             self.partition_stage_create(create, name, &mut ddl)?;
+        }
+        match &create_shard_clause {
+            Some(crate::shard::ddl::CreateShardClause::ShardKey(cols)) => {
+                crate::storage::shard_catalog::stage_key_record(
+                    name,
+                    &crate::storage::shard_catalog::ShardKeyRecord::new(cols.clone()),
+                    &mut ddl,
+                )?;
+            }
+            Some(crate::shard::ddl::CreateShardClause::ShardLocal) => {
+                crate::storage::shard_catalog::stage_class_record(
+                    name,
+                    crate::storage::shard_catalog::StoredShardClass::Local,
+                    &mut ddl,
+                )?;
+            }
+            Some(crate::shard::ddl::CreateShardClause::ShardReference) => {
+                crate::storage::shard_catalog::stage_class_record(
+                    name,
+                    crate::storage::shard_catalog::StoredShardClass::Reference,
+                    &mut ddl,
+                )?;
+            }
+            None => {}
         }
 
         // A list-less self-`REFERENCES` binds to the PRIMARY KEY this statement
@@ -10528,6 +10669,9 @@ impl EmbeddedDatabase {
 
         // Spec R1 §4: the standbys' acknowledgement last, after the publication.
         ddl.commit()?.wait_replicated();
+        if create_shard_clause.is_some() {
+            crate::storage::shard_catalog::forget(&self.storage);
+        }
         Ok(1)
     }
 
@@ -11265,6 +11409,7 @@ impl EmbeddedDatabase {
                 // tenant context is active or the table has no applicable policy —
                 // the free path every non-multi-tenant workload takes.
                 let rls_guard_insert = self.build_rls_insert_guard(table_name, &schema, returning.is_some())?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 // The DO UPDATE leg below mutates an EXISTING row, so it is governed
                 // by the UPDATE policy, not the INSERT one. Resolved only when this
                 // statement can actually reach that leg, so a plain INSERT pays
@@ -11437,6 +11582,9 @@ impl EmbeddedDatabase {
                             }
                         }
                         generated_columns::recompute_row(&schema, &mut tuple)?;
+                        if let Some(ref sg) = shard_guard {
+                            sg.check_insert(&tuple, Some(txn))?;
+                        }
 
                         // Validate CHECK constraints
                         let table_constraints = catalog.load_table_constraints(table_name)?;
@@ -11796,6 +11944,10 @@ impl EmbeddedDatabase {
                                         // the FK/CHECK/UNIQUE re-validation below: all are
                                         // gates the row must clear before it is written.
                                         Self::enforce_rls_with_check(rls_guard_update.as_ref(), &existing_tuple)?;
+                                        if let Some(ref sg) = shard_guard {
+                                            sg.check_existing_for_write(&pre_update_tuple, Some(txn))?;
+                                            sg.check_update(&pre_update_tuple, &existing_tuple, Some(txn))?;
+                                        }
 
                                         // The DO UPDATE mutated an existing row —
                                         // re-validate FK / CHECK / UNIQUE exactly
@@ -12245,6 +12397,7 @@ impl EmbeddedDatabase {
                 // RLS WITH CHECK on the TARGET table, resolved once per statement
                 // (see `RlsWriteGuard`); `None` on the free no-context path.
                 let rls_guard_insert = self.build_rls_insert_guard(table_name, &schema, returning.is_some())?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
 
                 // ONE shared row-assembly + validation gate, built once per
                 // statement and shared with the params family's InsertSelect arm
@@ -12338,6 +12491,9 @@ impl EmbeddedDatabase {
                     // WITH CHECK never filters). Placed after the BEFORE trigger block
                     // for the same reason as the plain INSERT arm.
                     Self::enforce_rls_with_check(rls_guard_insert.as_ref(), &tuple)?;
+                    if let Some(ref sg) = shard_guard {
+                        sg.check_insert(&tuple, Some(txn))?;
+                    }
 
                     if staging {
                         // #100: staged — written by the txn's WriteBatch at COMMIT,
@@ -12491,11 +12647,15 @@ impl EmbeddedDatabase {
                 // below stays exactly as it was — the per-row loop is identical code
                 // whether `tuples` holds one row or the whole table.
                 let rls_guard = self.build_rls_write_guard(table_name, "UPDATE", &schema)?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 // GH#32: a subquery in WHERE — uncorrelated ones run once here,
                 // before the rows are fetched; correlated ones per row below.
                 let (dml_materialised, dml_per_row) =
                     self.prepare_dml_predicate(selection.as_ref(), &schema, table_name, &[], Some(txn))?;
                 let dml_selection = dml_materialised.as_ref().or(selection.as_ref());
+                if let Some(ref sg) = shard_guard {
+                    sg.check_dml_selection(&schema, dml_selection, &[])?;
+                }
 
                 // v05.6: a subquery in `SET col = (SELECT … FROM protected …)` is
                 // evaluated outside the plan rewrite, so apply read policies to its
@@ -12695,6 +12855,13 @@ impl EmbeddedDatabase {
                     // it out of the RETURNING projection below. `&&` short-circuits,
                     // so the policy is only evaluated for rows the WHERE selected.
                     if matches && Self::rls_row_visible(rls_guard.as_ref(), &old_tuple)? {
+                        if let Some(ref sg) = shard_guard {
+                            if sg.check_existing_for_write(&old_tuple, Some(txn))?
+                                == crate::shard::guard::ExistingRowVerdict::SkipHidden
+                            {
+                                continue;
+                            }
+                        }
                         // Create new tuple with updated values
                         let mut new_tuple = old_tuple.clone();
                         for (col_name, value_expr) in assignments {
@@ -12728,6 +12895,9 @@ impl EmbeddedDatabase {
                         // (e.g. `SET tenant_id = <someone else>`). One more pass/fail
                         // gate alongside FK / CHECK / UNIQUE below.
                         Self::enforce_rls_with_check(rls_guard.as_ref(), &new_tuple)?;
+                        if let Some(ref sg) = shard_guard {
+                            sg.check_update(&old_tuple, &new_tuple, Some(txn))?;
+                        }
 
                         // Outgoing FK checks run against the finished staged
                         // parent/child graph below, including self references.
@@ -12954,6 +13124,7 @@ impl EmbeddedDatabase {
                 // the tuple-fetch strategy is chosen (see the UPDATE arm). DELETE has
                 // no WITH CHECK — only USING, and only as a filter.
                 let rls_guard = self.build_rls_write_guard(table_name, "DELETE", &schema)?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 let schema_arc = std::sync::Arc::new(schema);
                 // Stamp source_table_name so qualified predicates
                 // `WHERE "t"."col" = …` resolve (B31).
@@ -12964,6 +13135,9 @@ impl EmbeddedDatabase {
                 let (dml_materialised, dml_per_row) =
                     self.prepare_dml_predicate(selection.as_ref(), &schema_arc, table_name, &[], Some(txn))?;
                 let dml_selection = dml_materialised.as_ref().or(selection.as_ref());
+                if let Some(ref sg) = shard_guard {
+                    sg.check_dml_selection(&schema_arc, dml_selection, &[])?;
+                }
 
                 // The table's triggers for this statement (BEFORE STATEMENT fires here).
                 let trg = self.trigger_statement(
@@ -13094,6 +13268,13 @@ impl EmbeddedDatabase {
                     // triggers, the referencing-FK enforcement, and the RETURNING
                     // projection below — none of which may observe an invisible row.
                     if matches && Self::rls_row_visible(rls_guard.as_ref(), &tuple)? {
+                        if let Some(ref sg) = shard_guard {
+                            if sg.check_existing_for_write(&tuple, Some(txn))?
+                                == crate::shard::guard::ExistingRowVerdict::SkipHidden
+                            {
+                                continue;
+                            }
+                        }
                         // BEFORE DELETE row triggers: a function that returns NULL keeps the row.
                         if let Some(trg) = &trg {
                             if !self.trigger_before_row(trg, Some(&tuple), None, txn)? {
@@ -15736,6 +15917,7 @@ impl EmbeddedDatabase {
             || self.storage.is_branch_active()
             || self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
             || self.storage.fast_dml_requires_logical_wal()
             || self.partition_involved(table_name)
         {
@@ -16135,13 +16317,40 @@ impl EmbeddedDatabase {
         key
     }
 
+    #[inline]
+    pub(crate) fn shard_declines_fast_write(&self, table_name: &str) -> bool {
+        self.storage.shard_state().is_sharded_node()
+            && !matches!(
+                storage::shard_catalog::table_shard_class(&self.storage, table_name),
+                Ok(storage::shard_catalog::TableShardClass::Local)
+            )
+    }
+
+    #[inline]
+    pub(crate) fn shard_declines_fast_read(&self, table_name: &str) -> bool {
+        self.storage.shard_state().is_sharded_node()
+            && matches!(
+                storage::shard_catalog::table_shard_class(&self.storage, table_name),
+                Ok(storage::shard_catalog::TableShardClass::Sharded(_))
+            )
+    }
+
+    pub(crate) fn take_session_mysql_shard_error(
+        &self,
+        session_id: crate::session::SessionId,
+    ) -> Option<(u16, &'static str, String)> {
+        let session_lock = self.session_manager.get_session(session_id).ok()?;
+        let out = session_lock.read().scoped.take_mysql_shard_error();
+        out
+    }
+
     fn fast_literal_insert_spec(
         &self,
         table_name: &str,
         explicit_columns: Option<&[&str]>,
         value_count: Option<usize>,
     ) -> Option<Result<std::sync::Arc<FastLiteralInsertSpec>>> {
-        if matches!(value_count, Some(0)) {
+        if matches!(value_count, Some(0)) || self.shard_declines_fast_write(table_name) {
             return None;
         }
 
@@ -16322,7 +16531,10 @@ impl EmbeddedDatabase {
         if self.tenant_manager.should_apply_rls(table_name, "INSERT") {
             return None;
         }
-        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
+        if self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
+        {
             return None;
         }
 
@@ -16742,6 +16954,7 @@ impl EmbeddedDatabase {
             if self.tenant_manager.should_apply_rls(&spec.table_name, "UPDATE")
                 || self.trigger_registry.has_triggers_for_table(&spec.table_name)
                 || self.partition_is_parent(&spec.table_name)
+                || self.shard_declines_fast_write(&spec.table_name)
             {
                 return None;
             }
@@ -16754,6 +16967,7 @@ impl EmbeddedDatabase {
             if self.tenant_manager.should_apply_rls(&spec.table_name, "DELETE")
                 || self.trigger_registry.has_triggers_for_table(&spec.table_name)
                 || self.partition_is_parent(&spec.table_name)
+                || self.shard_declines_fast_write(&spec.table_name)
             {
                 return None;
             }
@@ -16846,6 +17060,7 @@ impl EmbeddedDatabase {
             || self.tenant_manager.should_apply_rls(table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
         {
             tracing::debug!(target: "helios::fastpath", reason = "param-update:returning-empty-rls-trigger", "fast-update bail");
             return None;
@@ -17044,6 +17259,7 @@ impl EmbeddedDatabase {
             || self.tenant_manager.should_apply_rls(table_name, "DELETE")
             || self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
         {
             return None;
         }
@@ -17198,6 +17414,7 @@ impl EmbeddedDatabase {
             || self.tenant_manager.should_apply_rls(table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
         {
             return None;
         }
@@ -17228,6 +17445,7 @@ impl EmbeddedDatabase {
             || self.tenant_manager.should_apply_rls(table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
         {
             return None;
         }
@@ -17309,6 +17527,7 @@ impl EmbeddedDatabase {
             || self.has_effective_tenant_context()
             || self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
         {
             return None;
         }
@@ -17343,6 +17562,7 @@ impl EmbeddedDatabase {
             || self.has_effective_tenant_context()
             || self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
         {
             return None;
         }
@@ -18642,7 +18862,10 @@ impl EmbeddedDatabase {
         }
 
         // Check triggers — skip fast path if triggers exist
-        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
+        if self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
+        {
             return None;
         }
 
@@ -18739,7 +18962,10 @@ impl EmbeddedDatabase {
         if self.tenant_manager.should_apply_rls(table_name, "INSERT") {
             return None;
         }
-        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
+        if self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
+        {
             return None;
         }
 
@@ -19204,6 +19430,7 @@ impl EmbeddedDatabase {
         if self.tenant_manager.should_apply_rls(table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
         {
             tracing::debug!(target: "helios::fastpath", reason = "lit-update-spec:rls-or-trigger", "fast-update bail");
             return None;
@@ -19714,7 +19941,10 @@ impl EmbeddedDatabase {
         if self.tenant_manager.should_apply_rls(table_name, "DELETE") || self.has_effective_tenant_context() {
             return None;
         }
-        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
+        if self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
+        {
             return None;
         }
         if self.storage.is_branch_active() {
@@ -19944,7 +20174,7 @@ impl EmbeddedDatabase {
     }
 
     fn fast_select_spec(&self, table_name: &str, pk_col: &str) -> Option<Result<std::sync::Arc<FastSelectSpec>>> {
-        if self.tenant_manager.should_apply_rls(table_name, "SELECT") {
+        if self.tenant_manager.should_apply_rls(table_name, "SELECT") || self.shard_declines_fast_read(table_name) {
             return None;
         }
 
@@ -20610,7 +20840,7 @@ impl EmbeddedDatabase {
         rest = strip_prefix_icase(rest, "FROM")?.trim_start();
 
         let (table_name, after_table) = Self::fast_split_table_name(rest)?;
-        if self.tenant_manager.should_apply_rls(table_name, "SELECT") {
+        if self.tenant_manager.should_apply_rls(table_name, "SELECT") || self.shard_declines_fast_read(table_name) {
             return None;
         }
         match self.storage.mv_catalog().view_exists(table_name) {
@@ -23496,6 +23726,7 @@ impl EmbeddedDatabase {
                 // Insert arm, through the same shared helpers, so the two families
                 // cannot drift. Once per statement; `None` on the free no-context path.
                 let rls_guard_insert = self.build_rls_insert_guard(table_name, &schema, returning.is_some())?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 // The DO UPDATE leg mutates an EXISTING row → UPDATE policy, resolved
                 // only when this statement can reach that leg.
                 let do_update = matches!(on_conflict, Some(sql::logical_plan::OnConflictAction::DoUpdate { .. }));
@@ -23691,6 +23922,18 @@ impl EmbeddedDatabase {
                     generated_columns::recompute_row(&schema, &mut tuple)?;
 
                     self.validate_check_constraints(&table_constraints, &schema, &tuple.values)?;
+                    let shard_defer_to_autofill = match &shard_guard {
+                        Some(crate::shard::guard::ShardGuard::Sharded { info, .. }) => info
+                            .key_indices
+                            .iter()
+                            .any(|&idx| matches!(tuple.values.get(idx), None | Some(Value::Null))),
+                        _ => false,
+                    };
+                    if !shard_defer_to_autofill {
+                        if let Some(ref sg) = shard_guard {
+                            sg.check_insert(&tuple, active_txn)?;
+                        }
+                    }
 
                     // Pre-check PK / UNIQUE constraints so a parameterised
                     // `INSERT ... ON CONFLICT(col) DO UPDATE` can route the
@@ -23809,6 +24052,11 @@ impl EmbeddedDatabase {
                                 if generated_identity {
                                     crate::note_session_lastval(row_id as i64);
                                 }
+                                if shard_defer_to_autofill {
+                                    if let Some(ref sg) = shard_guard {
+                                        sg.check_insert(&staged, Some(txn))?;
+                                    }
+                                }
                                 let mut staged_col_values =
                                     std::collections::HashMap::with_capacity(schema.columns.len());
                                 for (i, col) in schema.columns.iter().enumerate() {
@@ -23880,11 +24128,15 @@ impl EmbeddedDatabase {
                                 }
                                 row_id
                             } else {
-                                self.storage.insert_tuple_branch_aware_with_schema(
+                                let inserted_id = self.storage.insert_tuple_branch_aware_with_schema(
                                     table_name,
                                     tuple.clone(),
                                     &schema,
-                                )?
+                                )?;
+                                if let Some(ref sg) = shard_guard {
+                                    sg.finish_direct_write(&self.storage)?;
+                                }
+                                inserted_id
                             };
                             self.trigger_after_insert(trg.as_ref(), table_name, &schema, &tuple, row_id)?;
                             if has_returning {
@@ -24179,6 +24431,10 @@ impl EmbeddedDatabase {
                             // RLS WITH CHECK on the post-assignment row — an ERROR on
                             // violation, not a filter (see the text family's leg).
                             Self::enforce_rls_with_check(rls_guard_update.as_ref(), &updated_tuple)?;
+                            if let Some(ref sg) = shard_guard {
+                                sg.check_existing_for_write(&old_tuple_for_art, active_txn)?;
+                                sg.check_update(&old_tuple_for_art, &updated_tuple, active_txn)?;
+                            }
 
                             // The DO UPDATE mutated an existing row —
                             // re-validate FK / CHECK / UNIQUE exactly as an
@@ -24290,6 +24546,7 @@ impl EmbeddedDatabase {
 
                 // RLS WITH CHECK on the TARGET table, once per statement.
                 let rls_guard_insert = self.build_rls_insert_guard(table_name, &schema, returning.is_some())?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
 
                 // THE SAME gate the text family's InsertSelect arm builds
                 // (`InsertSelectGate`). Until it existed this arm assembled rows
@@ -24407,6 +24664,9 @@ impl EmbeddedDatabase {
                     // BEFORE the RETURNING projection — no point projecting a row
                     // we are about to reject.
                     Self::enforce_rls_with_check(rls_guard_insert.as_ref(), &tuple)?;
+                    if let Some(ref sg) = shard_guard {
+                        sg.check_insert(&tuple, active_txn)?;
+                    }
                     if trg.as_ref().is_some_and(|t| t.after_row) {
                         pending_after.push(tuple.clone());
                     }
@@ -24485,6 +24745,11 @@ impl EmbeddedDatabase {
                         }
                     }
                 }
+                if active_txn.is_none() && count > 0 {
+                    if let Some(ref sg) = shard_guard {
+                        sg.finish_direct_write(&self.storage)?;
+                    }
+                }
                 Ok((count, returned_tuples))
             }
             // Sibling of the InsertSelect arm above: the params family's CTAS
@@ -24551,6 +24816,7 @@ impl EmbeddedDatabase {
                 // RLS (ROADMAP_V5 §1.1): same helpers as the text family's Update arm.
                 // Once per statement, before the row loop.
                 let rls_guard = self.build_rls_write_guard(table_name, "UPDATE", &schema)?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 // v05.6: a subquery in `SET col = (SELECT … FROM protected …)` is
                 // evaluated outside the plan rewrite, so apply read policies to its
                 // plan here, once per statement. Without a tenant context the
@@ -24593,6 +24859,9 @@ impl EmbeddedDatabase {
                     active_txn,
                 )?;
                 let dml_selection = dml_materialised.as_ref().or(selection.as_ref());
+                if let Some(ref sg) = shard_guard {
+                    sg.check_dml_selection(&schema, dml_selection, params)?;
+                }
 
                 // Use branch-aware scan to read tuples, then merge any active
                 // transaction writes, so an UPDATE inside a transaction matches
@@ -24731,6 +25000,13 @@ impl EmbeddedDatabase {
                     // the WHERE selected, and an invisible row never reaches `updates`
                     // (and therefore never reaches RETURNING).
                     if matches && Self::rls_row_visible(rls_guard.as_ref(), &tuple)? {
+                        if let Some(ref sg) = shard_guard {
+                            if sg.check_existing_for_write(&tuple, active_txn)?
+                                == crate::shard::guard::ExistingRowVerdict::SkipHidden
+                            {
+                                continue;
+                            }
+                        }
                         let old_tuple = tuple.clone();
                         let mut tuple = tuple;
                         for (col_name, value_expr) in assignments {
@@ -24751,6 +25027,9 @@ impl EmbeddedDatabase {
                         // violation, unlike USING above which filters (ROADMAP_V5
                         // §1.1). Mirrors the text family's Update arm.
                         Self::enforce_rls_with_check(rls_guard.as_ref(), &tuple)?;
+                        if let Some(ref sg) = shard_guard {
+                            sg.check_update(&old_tuple, &tuple, active_txn)?;
+                        }
 
                         // FK validation on UPDATE — KanttBan #15 fix.
                         // The extended-query path (Drizzle's
@@ -24890,7 +25169,13 @@ impl EmbeddedDatabase {
                     // The storage statement owns current preimages, ART claims,
                     // commit settlement and derived publication for direct callers too.
                     let updates = updates.into_iter().map(|(row_id, _old, new)| (row_id, new)).collect();
-                    self.storage.update_tuples_branch_aware(table_name, updates)?
+                    let updated_count = self.storage.update_tuples_branch_aware(table_name, updates)?;
+                    if updated_count > 0 {
+                        if let Some(ref sg) = shard_guard {
+                            sg.finish_direct_write(&self.storage)?;
+                        }
+                    }
+                    updated_count
                 };
                 Ok((count, returned_tuples))
             }
@@ -24924,6 +25209,7 @@ impl EmbeddedDatabase {
                 // RLS (ROADMAP_V5 §1.1): same helpers as the text family's Delete arm.
                 // DELETE has USING only, and only as a filter.
                 let rls_guard = self.build_rls_write_guard(table_name, "DELETE", &schema)?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
 
                 let mut _txn_guard = None;
                 let active_txn: Option<&storage::Transaction> = match session_txn {
@@ -24950,6 +25236,9 @@ impl EmbeddedDatabase {
                     active_txn,
                 )?;
                 let dml_selection = dml_materialised.as_ref().or(selection.as_ref());
+                if let Some(ref sg) = shard_guard {
+                    sg.check_dml_selection(&schema, dml_selection, params)?;
+                }
 
                 // Use branch-aware scan to read tuples, then merge any active
                 // transaction writes, so a DELETE inside a transaction matches
@@ -25072,6 +25361,13 @@ impl EmbeddedDatabase {
                     // Ahead of the referencing-FK enforcement and the RETURNING
                     // projection below, neither of which may observe an invisible row.
                     if matches && Self::rls_row_visible(rls_guard.as_ref(), &tuple)? {
+                        if let Some(ref sg) = shard_guard {
+                            if sg.check_existing_for_write(&tuple, active_txn)?
+                                == crate::shard::guard::ExistingRowVerdict::SkipHidden
+                            {
+                                continue;
+                            }
+                        }
                         // Referencing-FK enforcement (CASCADE / SET NULL /
                         // RESTRICT / NO ACTION). Runs BEFORE the row is queued
                         // so a RESTRICT violation aborts the statement without
@@ -25191,7 +25487,13 @@ impl EmbeddedDatabase {
                     self.apply_fk_parent_deletes(txn, table_name, &schema, &deleted_tuples)?;
                     row_ids_to_delete.len() as u64
                 } else {
-                    self.storage.delete_tuples_branch_aware(table_name, row_ids_to_delete)?
+                    let del_count = self.storage.delete_tuples_branch_aware(table_name, row_ids_to_delete)?;
+                    if del_count > 0 {
+                        if let Some(ref sg) = shard_guard {
+                            sg.finish_direct_write(&self.storage)?;
+                        }
+                    }
+                    del_count
                 };
                 Ok((count, returned_tuples))
             }
@@ -25680,6 +25982,10 @@ impl EmbeddedDatabase {
         }
 
         if let Some((rows, _columns)) = self.try_handle_db_setting_statement_with_schema(sql)? {
+            return Ok(rows);
+        }
+
+        if let Some((rows, _schema)) = self.try_handle_shard_query(sql)? {
             return Ok(rows);
         }
 
@@ -27776,6 +28082,16 @@ impl EmbeddedDatabase {
             self.rollback_transaction_for_session_inner(session_id)?;
             return Err(Error::commit_of_failed_transaction());
         }
+        if let Err(pin_err) = crate::shard::pins::check_commit(&session.scoped, &self.storage) {
+            if session.scoped.is_mysql_wire() {
+                if let Some(mapped) = crate::shard::errors::mysql_shard_error(&pin_err) {
+                    session.scoped.record_mysql_shard_error(mapped);
+                }
+            }
+            drop(session);
+            self.rollback_transaction_for_session_inner(session_id)?;
+            return Err(pin_err);
+        }
 
         // Retrieve and commit transaction with a FRESH commit timestamp.
         // The slot's write lock waits out any statement still borrowing the
@@ -27846,6 +28162,11 @@ impl EmbeddedDatabase {
                 self.invalidate_plan_cache();
             }
             if let Err(e) = commit_res {
+                if session.scoped.is_mysql_wire() {
+                    if let Some(mapped) = crate::shard::errors::mysql_shard_error(&e) {
+                        session.scoped.record_mysql_shard_error(mapped);
+                    }
+                }
                 self.deferred_fk_checks.lock().clear();
                 self.constraints_all_deferred
                     .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -30149,8 +30470,12 @@ impl EmbeddedDatabase {
         // Every handler this funnel can reach is either idempotent or already
         // returned early above (`SET CONSTRAINTS`, `search_path`).
         Self::refuse_alter_system_in_session_transaction(sql)?;
-        if let Some(count) = self.try_handle_utility_statement(sql)? {
-            return Ok(count);
+        Self::refuse_shard_statement_in_session_transaction(sql)?;
+        let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
+        if !is_alter_shard {
+            if let Some(count) = self.try_handle_utility_statement(sql)? {
+                return Ok(count);
+            }
         }
 
         let start = std::time::Instant::now();
@@ -30167,8 +30492,16 @@ impl EmbeddedDatabase {
         // Result-cache invalidation is deferred to COMMIT, mirroring the
         // global-slot in-transaction arm of `execute()`.
         // HDB-008: inside the failed-transaction boundary.
-        let result =
-            self.run_statement_in_transaction(&txn, sql, || self.execute_in_transaction_no_fast_path(sql, &txn));
+        let result = self.run_statement_in_transaction(&txn, sql, || {
+            if is_alter_shard {
+                let _j = (!txn.is_statement_scoped() && storage::ddl_journal::current().is_none())
+                    .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                if let Some(count) = self.try_handle_shard_alter_table(sql)? {
+                    return Ok(count);
+                }
+            }
+            self.execute_in_transaction_no_fast_path(sql, &txn)
+        });
         let rows = result.as_ref().copied().unwrap_or(0);
         self.log_slow_query(sql, start.elapsed(), rows);
         result
@@ -30265,8 +30598,12 @@ impl EmbeddedDatabase {
         // routed through the result-set surface inside a session transaction
         // would otherwise reach the sqlparser-first planner and fail.
         Self::refuse_alter_system_in_session_transaction(sql)?;
-        if let Some(result) = self.try_handle_utility_query(sql)? {
-            return Ok(result);
+        Self::refuse_shard_statement_in_session_transaction(sql)?;
+        let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
+        if !is_alter_shard {
+            if let Some(result) = self.try_handle_utility_query(sql)? {
+                return Ok(result);
+            }
         }
 
         let start = std::time::Instant::now();
@@ -30283,6 +30620,13 @@ impl EmbeddedDatabase {
         // HDB-008: parse + plan + execute inside the failed-transaction
         // boundary.
         let result = self.run_statement_in_transaction(&txn, sql, || {
+            if is_alter_shard {
+                let _j = (!txn.is_statement_scoped() && storage::ddl_journal::current().is_none())
+                    .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                if let Some(_count) = self.try_handle_shard_alter_table(sql)? {
+                    return Ok((Vec::new(), Self::empty_result_schema()));
+                }
+            }
             let (statement, _) = self.parse_cached(sql)?;
             let catalog = self.storage.catalog();
             let planner = sql::Planner::with_catalog(&catalog)
@@ -30404,8 +30748,12 @@ impl EmbeddedDatabase {
         // Pre-parse utility statements inside an open session transaction (see
         // `execute_for_session`). A utility statement never returns rows.
         Self::refuse_alter_system_in_session_transaction(sql)?;
-        if let Some(count) = self.try_handle_utility_statement(sql)? {
-            return Ok((count, Vec::new()));
+        Self::refuse_shard_statement_in_session_transaction(sql)?;
+        let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
+        if !is_alter_shard {
+            if let Some(count) = self.try_handle_utility_statement(sql)? {
+                return Ok((count, Vec::new()));
+            }
         }
 
         let slot = self
@@ -30419,6 +30767,13 @@ impl EmbeddedDatabase {
             .map_err(|_| Error::transaction("Session transaction disappeared during execute"))?;
         // HDB-008: plan + execute inside the failed-transaction boundary.
         let out = self.run_statement_in_transaction(&txn, sql, || {
+            if is_alter_shard {
+                let _j = (!txn.is_statement_scoped() && storage::ddl_journal::current().is_none())
+                    .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                if let Some(count) = self.try_handle_shard_alter_table(sql)? {
+                    return Ok((count, Vec::new()));
+                }
+            }
             let plan = self.parameterized_plan_cached(sql)?;
             self.execute_plan_with_params(&plan, &[], Some(&txn))
         });
@@ -33547,6 +33902,7 @@ impl EmbeddedDatabase {
             })
             .unwrap_or(false);
         self.partition_check_merge(source)?;
+        self.shard_check_merge(source)?;
         let result = self.storage.merge_branch_with_fk_policy(
             source,
             target,
@@ -33583,6 +33939,7 @@ impl EmbeddedDatabase {
     ) -> Result<storage::MergeResult> {
         self.refuse_write_on_physical_standby("merge_branch")?;
         self.partition_check_merge(source)?;
+        self.shard_check_merge(source)?;
         let result = self
             .storage
             .merge_branch_with_fk_policy(source, target, strategy, false, self.merge_fk_policy());
@@ -34205,10 +34562,18 @@ impl EmbeddedDatabase {
         } else {
             committed
         };
+        let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
         let mut rows_to_delete: Vec<(u64, Tuple)> = Vec::new();
 
         for tuple in tuples {
             if Self::row_references_parent(&schema, &tuple, fk_columns, parent_values) {
+                if let Some(ref sg) = shard_guard {
+                    if sg.check_existing_for_write(&tuple, active_txn)?
+                        == crate::shard::guard::ExistingRowVerdict::SkipHidden
+                    {
+                        continue;
+                    }
+                }
                 if let Some(row_id) = tuple.row_id {
                     rows_to_delete.push((row_id, tuple));
                 }
@@ -34461,9 +34826,17 @@ impl EmbeddedDatabase {
         } else {
             committed
         };
+        let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
         let mut referencing: Vec<(u64, Tuple)> = Vec::new();
         for tuple in tuples {
             if Self::row_references_parent(&schema, &tuple, fk_columns, parent_values) {
+                if let Some(ref sg) = shard_guard {
+                    if sg.check_existing_for_write(&tuple, active_txn)?
+                        == crate::shard::guard::ExistingRowVerdict::SkipHidden
+                    {
+                        continue;
+                    }
+                }
                 if let Some(row_id) = tuple.row_id {
                     referencing.push((row_id, tuple));
                 }
@@ -37434,6 +37807,7 @@ impl Transaction<'_> {
         // thread wins) — without it no branch binding is visible here and a
         // write inside `begin_transaction()` on a branch would land on main.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.db.embedded_scoped);
+        crate::shard::pins::check(&self.db.embedded_scoped, &self.db.storage, sql)?;
         let (handled, _branch_scope) = self.db.branch_statement_gate(sql, true)?;
         if handled.is_some() {
             return Ok(0);
@@ -37495,6 +37869,7 @@ impl Transaction<'_> {
         // sprinter 6bc4a4040eb7 (B1): see `execute` — the read half needs the
         // session's branch binding just as much.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.db.embedded_scoped);
+        crate::shard::pins::check(&self.db.embedded_scoped, &self.db.storage, sql)?;
         let (handled, _branch_scope) = self.db.branch_statement_gate(sql, true)?;
         if let Some((rows, _schema)) = handled {
             return Ok(rows);

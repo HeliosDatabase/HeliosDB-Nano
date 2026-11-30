@@ -19,6 +19,10 @@ pub struct ApiError {
     /// Error type/category
     pub error: String,
 
+    /// Optional SQLSTATE / machine error code (`HD001`, `HD002`, `HD003`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+
     /// Human-readable error message
     pub message: String,
 
@@ -37,6 +41,7 @@ impl ApiError {
         Self {
             status,
             error: error.into(),
+            code: None,
             message: message.into(),
             details: None,
             retryable: None,
@@ -53,6 +58,7 @@ impl ApiError {
         Self {
             status,
             error: error.into(),
+            code: None,
             message: message.into(),
             details: Some(details.into()),
             retryable: None,
@@ -203,6 +209,42 @@ impl From<Error> for ApiError {
                 ref message,
                 ..
             } if sqlstate == "42501" => ApiError::forbidden(message.clone()),
+            // Shard-node structured refusals (§9.2): 421 for HD001, 409 for HD002 / HD003.
+            Error::Raised {
+                sqlstate,
+                message,
+                detail,
+                ..
+            } if sqlstate == crate::shard::errors::SQLSTATE_WRONG_SHARD => ApiError {
+                status: StatusCode::MISDIRECTED_REQUEST,
+                error: "WrongShard".to_string(),
+                code: Some(sqlstate),
+                message,
+                details: detail,
+                retryable: Some(true),
+            },
+            Error::Raised {
+                sqlstate,
+                message,
+                detail,
+                ..
+            } if sqlstate == crate::shard::errors::SQLSTATE_PIN_MISMATCH
+                || sqlstate == crate::shard::errors::SQLSTATE_REFERENCE_WRITE =>
+            {
+                let kind = if sqlstate == crate::shard::errors::SQLSTATE_PIN_MISMATCH {
+                    "ShardPinMismatch"
+                } else {
+                    "ReferenceTableWriteRefused"
+                };
+                ApiError {
+                    status: StatusCode::CONFLICT,
+                    error: kind.to_string(),
+                    code: Some(sqlstate),
+                    message,
+                    details: detail,
+                    retryable: None,
+                }
+            }
             // An error raised with its own SQLSTATE (RAISE, or a statement's
             // defined refusal): the caller's request could not be carried out.
             Error::Raised { .. } => ApiError::unprocessable_entity(format!("{}", err)),

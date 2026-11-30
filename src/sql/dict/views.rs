@@ -558,6 +558,30 @@ const CUSTOM: &[(&str, &str)] = &[
         "hdb_audit_verify",
         "Verification report of the tamper-evident audit hash chain (superuser only)",
     ),
+    (
+        "hdb_shard_identity",
+        "Cluster, shard, and node identity, authority epoch, writability, and capabilities",
+    ),
+    (
+        "hdb_shards",
+        "One row per hash-slot range covering all 16,384 slots on this node",
+    ),
+    (
+        "hdb_shard_keys",
+        "One row per declared shard-key column of a sharded user table",
+    ),
+    (
+        "hdb_shard_tables",
+        "One row per user table with its sharding class and reference content version",
+    ),
+    (
+        "hdb_shard_moves",
+        "Active and historical online slot-range move and drop jobs on this node",
+    ),
+    (
+        "hdb_shard_rebalancer",
+        "Automatic shard rebalancer leadership, skew evaluation, and last move status",
+    ),
 ];
 
 fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
@@ -751,7 +775,7 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
         "hdb_locks" => super::sessions_locks_audit::hdb_locks_columns(),
         "hdb_audit_log" => super::sessions_locks_audit::hdb_audit_log_columns(),
         "hdb_audit_verify" => super::sessions_locks_audit::hdb_audit_verify_columns(),
-        _ => return None,
+        other => crate::shard::views::view_columns(other)?,
     };
     Some(Schema {
         columns: cols.into_iter().map(|(n, d)| column(n, d)).collect(),
@@ -813,7 +837,7 @@ pub(crate) fn produce(registry: &SystemViewRegistry, name: &str, ctx: &DictConte
         "hdb_locks" => super::sessions_locks_audit::hdb_locks_rows(ctx),
         "hdb_audit_log" => super::sessions_locks_audit::hdb_audit_log_rows(ctx),
         "hdb_audit_verify" => super::sessions_locks_audit::hdb_audit_verify_rows(ctx),
-        _ => return None,
+        other => return crate::shard::views::produce_view(other, ctx),
     })
 }
 

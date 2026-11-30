@@ -198,6 +198,12 @@ impl RowShape {
     pub(crate) fn apply(&self, tuple: &mut Tuple) {
         shape_tuple(tuple, self.width, self.missing.as_deref());
     }
+
+    /// Optional missing-column filler table for targeted prefix column decodes.
+    #[inline]
+    pub(crate) fn missing(&self) -> Option<&MissingValues> {
+        self.missing.as_deref()
+    }
 }
 
 /// What an `ADD COLUMN` gives the rows that exist when it runs.

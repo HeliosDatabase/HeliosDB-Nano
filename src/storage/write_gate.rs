@@ -262,6 +262,10 @@ pub struct WriteGate {
     index_definition_writes: IndexDefinitionWrites,
     /// Optional serializable Layer-3 safety-net and schema-change publisher.
     serializable: OnceLock<SerializableGateWiring>,
+    /// Shared shard ownership state for commit-time map re-checks.
+    shard_state: OnceLock<Arc<crate::shard::identity::ShardEngineState>>,
+    /// Weak engine handle for the `shard.verify_write_groups` batch verifier.
+    shard_engine: OnceLock<std::sync::Weak<super::StorageEngine>>,
 }
 
 /// Engine handles allowing `WriteGate` to publish Layer-3 coarse row writes and
@@ -909,7 +913,26 @@ impl WriteGate {
             index_definition_writes: IndexDefinitionWrites::default(),
             constraint_records_sealed: AtomicBool::new(false),
             serializable: OnceLock::new(),
+            shard_state: OnceLock::new(),
+            shard_engine: OnceLock::new(),
         })
+    }
+
+    /// Install the engine's `ShardEngineState` once at open so every transaction
+    /// committing through this gate can re-verify shard map generations under `map_lock`.
+    pub(crate) fn install_shard_state(&self, state: Arc<crate::shard::identity::ShardEngineState>) {
+        let _ = self.shard_state.set(state);
+    }
+
+    /// Access the installed `ShardEngineState`, if any.
+    #[inline]
+    pub(crate) fn shard_state(&self) -> Option<&Arc<crate::shard::identity::ShardEngineState>> {
+        self.shard_state.get()
+    }
+
+    /// Install a weak `StorageEngine` handle once `Arc<StorageEngine>` is constructed.
+    pub(crate) fn install_shard_engine(&self, engine: &Arc<super::StorageEngine>) {
+        let _ = self.shard_engine.set(Arc::downgrade(engine));
     }
 
     /// The count of writes of main's constraint records, when none is in flight
@@ -1165,7 +1188,7 @@ impl WriteGate {
     }
 
     fn undeclared_batch_tables(&self, batch: &WriteBatch) -> Vec<(u64, String)> {
-        if super::serializable::audit::is_write_declared() {
+        if super::serializable::audit::is_write_declared() || crate::shard::guard::is_import_or_drop_permit_active() {
             return Vec::new();
         }
         let Some(wiring) = self.serializable.get() else {
@@ -1672,6 +1695,7 @@ impl WriteGate {
         opts: Option<&WriteOptions>,
         attempt: Option<&WriteAttempt>,
     ) -> Result<()> {
+        let mut batch = batch;
         self.check_available_batch(&batch)?;
         if batch.is_empty() && !self.is_open() {
             return Ok(());
@@ -1690,6 +1714,14 @@ impl WriteGate {
         // (refused here, nothing written), then the layout change the batch makes.
         if !batch.is_empty() {
             super::layout_epochs::at_durable_effect()?;
+            if let Some(weak) = self.shard_engine.get() {
+                if let Some(eng) = weak.upgrade() {
+                    crate::shard::guard::verify_write_batch(&eng, &batch)?;
+                    if self.shard_dirty_active() {
+                        crate::shard::moves::dirty_hook::append_dirty_keys_to_batch(&eng, db, &mut batch)?;
+                    }
+                }
+            }
         }
         let (change, floors, constraints, index_definitions) = self.begin_batch_change(db, &batch)?;
         let caller_loc = std::panic::Location::caller();
@@ -1732,6 +1764,15 @@ impl WriteGate {
         applied
     }
 
+    #[inline]
+    fn shard_dirty_active(&self) -> bool {
+        !crate::shard::guard::is_import_or_drop_permit_active()
+            && self
+                .shard_state
+                .get()
+                .is_some_and(|st| st.map.load().any_exporting_or_handover)
+    }
+
     /// `DB::put` / `DB::put_opt` behind the gate.
     #[track_caller]
     pub fn put<K, V>(&self, db: &DB, key: K, value: V, opts: Option<&WriteOptions>) -> Result<()>
@@ -1741,8 +1782,9 @@ impl WriteGate {
     {
         let key = key.as_ref();
         let value = value.as_ref();
-        if self.delta_ids_installed.load(Ordering::Acquire)
-            && (key.starts_with(b"delta:") || key.starts_with(b"meta:delta:"))
+        if (self.delta_ids_installed.load(Ordering::Acquire)
+            && (key.starts_with(b"delta:") || key.starts_with(b"meta:delta:")))
+            || (key.starts_with(b"data:") && self.shard_dirty_active())
         {
             let mut batch = WriteBatch::default();
             batch.put(key, value);
@@ -1837,8 +1879,9 @@ impl WriteGate {
     #[track_caller]
     pub fn delete<K: AsRef<[u8]>>(&self, db: &DB, key: K, opts: Option<&WriteOptions>) -> Result<()> {
         let key = key.as_ref();
-        if self.delta_ids_installed.load(Ordering::Acquire)
-            && (key.starts_with(b"delta:") || key.starts_with(b"meta:delta:"))
+        if (self.delta_ids_installed.load(Ordering::Acquire)
+            && (key.starts_with(b"delta:") || key.starts_with(b"meta:delta:")))
+            || (key.starts_with(b"data:") && self.shard_dirty_active())
         {
             let mut batch = WriteBatch::default();
             batch.delete(key);

@@ -2354,7 +2354,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         {
             return match self.database.try_handle_session_guc(self.session_id, trimmed) {
                 Ok(_) => self.send_ok(0, 0).await,
-                Err(e) => self.send_error(1064, "42000", &e.to_string()).await,
+                Err(e) => self.send_statement_error(&e.to_string()).await,
             };
         }
 
@@ -2575,6 +2575,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             // deadlock victim, a serialization failure): the status flags of
             // the next answer must say so.
             self.sync_transaction_state_after_error();
+        }
+        if let Some((code, state, text)) = self.database.take_session_mysql_shard_error(self.session_id) {
+            return self.send_error(code, state, &text).await;
         }
         // A privilege refusal is reported in MySQL's own code and wording; the
         // administrator refusal (`crate::admin`) keeps its own text, which

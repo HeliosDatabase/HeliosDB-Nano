@@ -793,6 +793,31 @@ impl Evaluator {
         if fun == QUANTIFIED_MARKER_FUNCTION {
             return super::quantified::evaluate_quantified_call(self, args, tuple);
         }
+        {
+            let lowered: String;
+            let bare = if !fun.is_ascii() || fun.bytes().any(|b| b.is_ascii_uppercase()) {
+                lowered = fun.to_lowercase();
+                lowered.as_str()
+            } else {
+                fun
+            };
+            let bare = bare.strip_prefix("pg_catalog.").unwrap_or(bare);
+            if bare == "hdb_wait_for_position" {
+                return crate::shard::identity::eval_wait_for_position(self, args, tuple);
+            }
+            if bare == "hdb_shard_visible" {
+                return crate::shard::plan::eval_shard_visible(self, args, tuple);
+            }
+            if bare == "hdb_table_digest" {
+                return crate::shard::reference::eval_table_digest(self, args, tuple);
+            }
+            if bare == "hdb_reference_expect" {
+                return crate::shard::reference::eval_reference_expect(self, args, tuple);
+            }
+            if let Some(res) = crate::shard::hash::evaluate_function(self, bare, args, tuple) {
+                return res;
+            }
+        }
 
         // Evaluate all arguments
         let arg_values: Result<Vec<Value>> = args.iter().map(|arg| self.evaluate(arg, tuple)).collect();

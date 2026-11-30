@@ -189,6 +189,14 @@ pub struct PartitionDump {
     pub bound: Option<String>,
 }
 
+/// Shard-key or shard-local table declaration carried in a logical dump (`SHRD` section).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardTableDump {
+    pub table: String,
+    pub key_columns: Vec<String>,
+    pub is_local: bool,
+}
+
 impl SchemaObjects {
     /// Decode the schema-objects section of a dump, of this format or the one
     /// before row-level security was carried.
@@ -501,6 +509,10 @@ pub trait DatabaseInterface: Send + Sync {
         Ok(Vec::new())
     }
 
+    fn get_shard_tables(&self) -> Result<Vec<ShardTableDump>> {
+        Ok(Vec::new())
+    }
+
     /// Open one read snapshot for a whole dump, so every table's rows come from
     /// the same commit point. `None` (the default) reads current rows.
     fn open_dump_snapshot(&self) -> Result<Option<DumpSnapshot>> {
@@ -673,6 +685,11 @@ pub trait DatabaseRestoreInterface {
         Err(Error::storage(
             "this restore target cannot recreate the dump's partitioned tables",
         ))
+    }
+
+    fn restore_shard_tables(&mut self, shard_tables: &[ShardTableDump]) -> Result<()> {
+        let _ = shard_tables;
+        Ok(())
     }
 
     /// Format v4 Phase 1 (before views/policies): restore roles, schemas, databases,
@@ -1049,6 +1066,7 @@ impl DumpManager {
         // Partitioned tables: PARTITION BY on the table, ATTACH PARTITION for
         // each partition once every table exists.
         let partitions = db.get_partitions()?;
+        let shard_tables = db.get_shard_tables()?;
         let mut attach_statements: Vec<String> = Vec::new();
         // Phase 1 — schemas. Collected FKs are held back for phase 3.
         let mut deferred_foreign_keys: Vec<String> = Vec::new();
@@ -1090,6 +1108,24 @@ impl DumpManager {
                             sql_text::quote_table_name(table),
                             bound
                         ));
+                    }
+                }
+            }
+            if !postgres {
+                if let Some(st) = shard_tables.iter().find(|s| s.table == *table) {
+                    let clause = if !st.key_columns.is_empty() {
+                        let cols: Vec<String> = st.key_columns.iter().map(|c| sql_text::quote_ident(c)).collect();
+                        Some(format!(" SHARD KEY ({})", cols.join(", ")))
+                    } else if st.is_local {
+                        Some(" SHARD LOCAL".to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(clause) = clause {
+                        ddl = match ddl.trim_end().strip_suffix(';') {
+                            Some(body) => format!("{body}{clause};"),
+                            None => format!("{ddl}{clause}"),
+                        };
                     }
                 }
             }
@@ -1587,6 +1623,24 @@ impl DumpManager {
             writer
                 .write_all(&bytes)
                 .map_err(|e| Error::storage(format!("Failed to write partitions: {}", e)))?;
+            uncompressed_bytes += bytes.len() as u64;
+        }
+        let mut shard_tables = db.get_shard_tables()?;
+        if narrows {
+            shard_tables.retain(|s| selected(&s.table));
+        }
+        if !shard_tables.is_empty() {
+            let bytes = bincode::serialize(&shard_tables)
+                .map_err(|e| Error::storage(format!("Failed to serialize shard declarations: {e}")))?;
+            writer
+                .write_all(b"SHRD")
+                .map_err(|e| Error::storage(format!("Failed to write SHRD marker: {e}")))?;
+            writer
+                .write_all(&(bytes.len() as u32).to_le_bytes())
+                .map_err(|e| Error::storage(format!("Failed to write SHRD length: {e}")))?;
+            writer
+                .write_all(&bytes)
+                .map_err(|e| Error::storage(format!("Failed to write SHRD payload: {e}")))?;
             uncompressed_bytes += bytes.len() as u64;
         }
 
@@ -2201,6 +2255,7 @@ impl DumpManager {
         // The TRGS section; replayed last.
         let mut trigger_statements: Vec<TriggerDump> = Vec::new();
         let mut partitions: Vec<PartitionDump> = Vec::new();
+        let mut shard_tables: Vec<ShardTableDump> = Vec::new();
         let mut extended_objects: Option<ExtendedDumpObjects> = None;
 
         // Read tables until end marker
@@ -2270,6 +2325,19 @@ impl DumpManager {
                         .map_err(|e| Error::storage(format!("Failed to read partitions: {}", e)))?;
                     partitions = bincode::deserialize(&bytes)
                         .map_err(|e| Error::storage(format!("Failed to deserialize partitions: {}", e)))?;
+                    continue;
+                }
+                b"SHRD" => {
+                    let mut len_bytes = [0u8; 4];
+                    reader
+                        .read_exact(&mut len_bytes)
+                        .map_err(|e| Error::storage(format!("Failed to read SHRD length: {e}")))?;
+                    let mut bytes = vec![0u8; u32::from_le_bytes(len_bytes) as usize];
+                    reader
+                        .read_exact(&mut bytes)
+                        .map_err(|e| Error::storage(format!("Failed to read SHRD payload: {e}")))?;
+                    shard_tables = bincode::deserialize(&bytes)
+                        .map_err(|e| Error::storage(format!("Failed to deserialize SHRD payload: {e}")))?;
                     continue;
                 }
                 b"OBJS" => {
@@ -2511,6 +2579,10 @@ impl DumpManager {
         if !selection.data_only && !partitions.is_empty() {
             partitions.retain(|p| wanted(&p.table));
             db.restore_partitions(&partitions)?;
+        }
+        if !selection.data_only && !shard_tables.is_empty() {
+            shard_tables.retain(|s| wanted(&s.table));
+            db.restore_shard_tables(&shard_tables)?;
         }
         // Format v4 Phase 2: materialized views, grants/ownership, optional settings,
         // optional branches, and optional MVCC history.

@@ -894,6 +894,8 @@ impl<'a> Executor<'a> {
         // Partitions the predicates on the partition key exclude are not scanned.
         let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
         let plan = pruned.as_deref().unwrap_or(plan);
+        let guarded = crate::shard::plan::guard_plan(plan, self.storage, &self.parameters)?;
+        let plan = guarded.as_deref().unwrap_or(plan);
         let ai_folded = crate::sql::ai_fold::fold_const_ai_in_plan(plan, &self.parameters)?;
         let plan = ai_folded.as_ref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
@@ -953,6 +955,8 @@ impl<'a> Executor<'a> {
             .map(|rt| crate::ai::AiRuntime::enter_scope(&rt));
         let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
         let plan = pruned.as_deref().unwrap_or(plan);
+        let guarded = crate::shard::plan::guard_plan(plan, self.storage, &self.parameters)?;
+        let plan = guarded.as_deref().unwrap_or(plan);
         let ai_folded = crate::sql::ai_fold::fold_const_ai_in_plan(plan, &self.parameters)?;
         let plan = ai_folded.as_ref().unwrap_or(plan);
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);

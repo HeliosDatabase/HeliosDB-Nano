@@ -420,6 +420,10 @@ pub(super) fn handle_create_index(executor: &Executor, plan: &LogicalPlan) -> Re
     } = plan
     {
         if let Some(storage) = executor.storage() {
+            crate::shard::ddl::check_create_unique_index(storage, table_name, options, column_name)?;
+            if crate::storage::shard_catalog::shard_key_info(storage, table_name)?.is_some() {
+                crate::shard::ddl::check_no_active_move_for_ddl(storage, "CREATE INDEX on a sharded table")?;
+            }
             // Multi-column, partial and expression indexes.
             if let Some(result) = super::index_form_ddl::try_create(
                 executor,

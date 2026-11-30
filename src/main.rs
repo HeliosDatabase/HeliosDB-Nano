@@ -1766,6 +1766,14 @@ enum Commands {
         /// Data directory
         #[arg(default_value = "./heliosdb-data")]
         data_dir: PathBuf,
+
+        /// Explicit cluster UUID written at creation (`origin = init`)
+        #[arg(long, value_name = "UUID")]
+        cluster_id: Option<String>,
+
+        /// Optional initial shard identifier (`1..=63` ASCII `[A-Za-z0-9_.-]`)
+        #[arg(long, value_name = "ID")]
+        shard_id: Option<String>,
     },
 
     /// Run embedded mode: the interactive shell, or a script with -c / -f
@@ -2505,7 +2513,16 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_remote_mcp,
                 allow_insecure_http,
                 allow_insecure_trust,
-                node_id: replication.node_id,
+                node_id: replication.node_id.or_else(|| {
+                    if !memory && resolved_data_dir.is_dir() {
+                        heliosdb_nano::shard::identity::read_node_identity_file(&resolved_data_dir)
+                            .ok()
+                            .flatten()
+                            .map(|id| id.to_string())
+                    } else {
+                        None
+                    }
+                }),
                 token_file: replication.token_file,
                 allow_insecure_remote: replication.allow_insecure_remote,
                 replication_tls,
@@ -2664,7 +2681,11 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
         },
-        Commands::Init { ref data_dir } => init_database(data_dir),
+        Commands::Init {
+            ref data_dir,
+            ref cluster_id,
+            ref shard_id,
+        } => init_database(data_dir, cluster_id.as_deref(), shard_id.as_deref()),
         Commands::Repl {
             data_dir,
             memory,
@@ -4606,19 +4627,51 @@ async fn start_server(
     Ok(())
 }
 
-fn init_database(data_dir: &PathBuf) -> Result<()> {
+fn init_database(data_dir: &PathBuf, cluster_id: Option<&str>, shard_id: Option<&str>) -> Result<()> {
     println!();
     println!("Initializing new HeliosDB Nano database...");
     println!("  Location: {}", data_dir.display());
+
+    // Refuse overwriting an already-initialized database when explicit cluster/shard identity is requested.
+    if (cluster_id.is_some() || shard_id.is_some()) && data_dir.join("CURRENT").exists() {
+        return Err(Error::config(format!(
+            "data directory {} is already initialized; refuses to overwrite existing identity",
+            data_dir.display()
+        )));
+    }
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(data_dir.clone());
+    if let Some(cid) = cluster_id {
+        let parsed = uuid::Uuid::parse_str(cid.trim())
+            .map_err(|e| Error::config(format!("invalid --cluster-id {cid:?}: {e}")))?;
+        if parsed.is_nil() {
+            return Err(Error::config("--cluster-id cannot be the nil UUID"));
+        }
+        cfg.shard.cluster_id = Some(parsed.to_string());
+    }
+    if let Some(sid) = shard_id {
+        heliosdb_nano::shard::identity::validate_shard_id(sid)?;
+        cfg.shard.shard_id = Some(sid.to_string());
+    }
+    cfg.shard.validate()?;
 
     // Create directory
     std::fs::create_dir_all(data_dir)?;
 
     // Initialize database
-    let db = EmbeddedDatabase::new(data_dir)?;
+    let db = EmbeddedDatabase::with_config(cfg)?;
+    let snap = db.shard_identity_snapshot();
 
     // Close database
     db.close()?;
+
+    println!("  Node ID:    {}", snap.node_id);
+    println!("  Cluster ID: {}", snap.cluster_id);
+    if !snap.shard_id.is_empty() {
+        println!("  Shard ID:   {}", snap.shard_id);
+    }
 
     println!();
     println!("Database initialized successfully!");
@@ -10103,6 +10156,16 @@ async fn run_http_listener_with_replication(
 ) -> std::io::Result<()> {
     use axum::{routing::get, Json, Router};
 
+    let identity_db = std::sync::Arc::clone(&db);
+    let identity_status: Option<heliosdb_nano::api::IdentityStatus> = Some(std::sync::Arc::new(move || {
+        let snap = identity_db.shard_identity_snapshot();
+        Some(heliosdb_nano::api::NodeIdentityReport {
+            identity: heliosdb_nano::shard::identity::identity_json_from_snapshot(&snap),
+            sync_state: snap.sync_state,
+            min_acks: snap.min_acks,
+        })
+    }));
+
     async fn health() -> Json<serde_json::Value> {
         Json(serde_json::json!({ "status": "ok" }))
     }
@@ -10120,7 +10183,7 @@ async fn run_http_listener_with_replication(
         // `/ready`) stay public because the middleware answers them with a
         // status body. REST/BaaS/MCP are never mounted here, so a valid
         // credential still lands on a 404.
-        let app = heliosdb_nano::api::attach_http_auth_with_replication(app, http_auth, replication);
+        let app = heliosdb_nano::api::attach_http_auth_with_node_status(app, http_auth, replication, identity_status);
         return axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -10200,7 +10263,7 @@ async fn run_http_listener_with_replication(
     // mount is inside the same router, `/mcp*` cannot be reached without satisfying
     // the wire policy, and a real request still passes MCP's own bearer check.
     let app = heliosdb_nano::privileges::request::attach_role_gate(app, role_gate_db);
-    let app = heliosdb_nano::api::attach_http_auth_with_replication(app, http_auth, replication);
+    let app = heliosdb_nano::api::attach_http_auth_with_node_status(app, http_auth, replication, identity_status);
 
     // Attach peer connection info so the auth layer can rate-limit per peer.
     axum::serve(

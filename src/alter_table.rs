@@ -385,7 +385,22 @@ impl EmbeddedDatabase {
             } => self.alter_set_nullability(st, column_name, *nullable),
             P::AlterTableAlterColumn {
                 column_name, action, ..
-            } => self.alter_column(st, column_name, action),
+            } => {
+                if matches!(action, sql::logical_plan::AlterColumnAction::SetDataType { .. }) {
+                    if let Some(sk) = crate::storage::shard_catalog::shard_key_info(&self.storage, &st.table)? {
+                        if sk.columns.iter().any(|c| c.eq_ignore_ascii_case(column_name)) {
+                            return Err(Error::sql_state(
+                                "2BP01",
+                                format!(
+                                    "cannot alter type of column \"{column_name}\" on table \"{}\" because it is part of the SHARD KEY",
+                                    st.table
+                                ),
+                            ));
+                        }
+                    }
+                }
+                self.alter_column(st, column_name, action)
+            }
             P::AlterTableAddUnique {
                 constraint_name,
                 columns,
@@ -591,6 +606,17 @@ impl EmbeddedDatabase {
             .get(position)
             .cloned()
             .ok_or_else(|| Error::internal("column index out of bounds"))?;
+        if let Some(sk) = crate::storage::shard_catalog::shard_key_info(&self.storage, &st.table)? {
+            if sk.columns.iter().any(|c| c.eq_ignore_ascii_case(column_name)) {
+                return Err(Error::sql_state(
+                    "2BP01",
+                    format!(
+                        "cannot drop column \"{column_name}\" of table \"{}\" because it is part of the SHARD KEY",
+                        st.table
+                    ),
+                ));
+            }
+        }
         if column.primary_key && !cascade {
             return Err(Error::query_execution(format!(
                 "Cannot drop primary key column '{}' without CASCADE",
@@ -1616,6 +1642,24 @@ impl EmbeddedDatabase {
             return Ok(0);
         }
 
+        let final_constraints_for_shard = match &constraints {
+            Some(c) => c.clone(),
+            None => self
+                .storage
+                .catalog()
+                .load_table_constraints(&change.table)
+                .unwrap_or_default(),
+        };
+        crate::shard::ddl::validate_and_stage_alter(
+            &self.storage,
+            &change.table,
+            &change.base,
+            &change.schema,
+            &final_constraints_for_shard,
+            &removed_columns,
+            &net_renames,
+            &mut ddl,
+        )?;
         // Global topology planning precedes any dictionary/zone-stats guard.
         // The actual purge stays after rename puts below; only ownership is
         // prepared here, and ordinary ALTER takes no persistent planning lease.

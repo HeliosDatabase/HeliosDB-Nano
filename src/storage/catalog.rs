@@ -3503,6 +3503,10 @@ impl<'a> Catalog<'a> {
         for key in super::partition_catalog::record_keys_of(table_name) {
             batch.delete(key);
         }
+        for key in super::shard_catalog::record_keys_of(table_name) {
+            batch.delete(key);
+        }
+        super::shard_catalog::forget(self.storage);
         let children = match self.storage.get(&Self::partition_children_key(table_name))? {
             Some(bytes) => {
                 batch.delete(Self::partition_children_key(table_name));
@@ -6068,6 +6072,16 @@ impl<'a> Catalog<'a> {
             }
         }
         super::partition_catalog::forget(self.storage);
+        for (from, to) in super::shard_catalog::record_keys_of(old)
+            .into_iter()
+            .zip(super::shard_catalog::record_keys_of(new))
+        {
+            if let Some(bytes) = self.storage.get(&from)? {
+                put(batch, to, bytes)?;
+                batch.delete(from);
+            }
+        }
+        super::shard_catalog::forget(self.storage);
         Ok(constraint_tables)
     }
 
