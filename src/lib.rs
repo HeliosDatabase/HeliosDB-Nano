@@ -301,6 +301,7 @@ pub mod replication;
 // the PostgreSQL wire's `in_hot_standby` and read guard); without an HA
 // feature a node is simply never in recovery. `replication::standby_posture`
 // re-exports it.
+pub mod shard;
 pub mod standby_posture;
 
 // Connection routing, load balancing, and failover proxy live in the

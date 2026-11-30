@@ -167,7 +167,12 @@ pub fn parse_numeric_text(s: &str) -> Option<String> {
     }
     // PG's numeric-in skips surrounding whitespace; `Decimal::from_str` does
     // not, so trim first (same rationale as the finite cast path).
-    s.trim().parse::<Decimal>().ok().map(|d| format!("{}", d))
+    let trimmed = s.trim();
+    trimmed
+        .parse::<Decimal>()
+        .or_else(|_| Decimal::from_scientific(trimmed))
+        .ok()
+        .map(|d| format!("{}", d))
 }
 
 /// Canonical `Value::Numeric` payload for an `f64` (the float→numeric cast).

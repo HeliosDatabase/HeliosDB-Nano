@@ -85,6 +85,9 @@ pub(crate) fn normalize_select_literals(sql: &str) -> Option<(String, Vec<Value>
     if !keyword_at(bytes, start, b"SELECT") {
         return None;
     }
+    if bytes.windows(10).any(|w| w.eq_ignore_ascii_case(b"hdb_shard_")) {
+        return None;
+    }
 
     let mut out = String::with_capacity(n + 16);
     let mut params: Vec<Value> = Vec::new();

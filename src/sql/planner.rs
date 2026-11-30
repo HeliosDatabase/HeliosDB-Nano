@@ -7175,12 +7175,21 @@ impl<'a> Planner<'a> {
                                 args?
                             }
                         } else {
+                            let fun_name_str = func.name.to_string();
+                            let shard_own_typed = crate::shard::hash::takes_own_typed_variadic(&fun_name_str);
                             let args: Result<Vec<_>> = arg_list
                                 .args
                                 .iter()
                                 .map(|arg| match arg {
                                     sqlparser::ast::FunctionArg::Unnamed(func_arg_expr) => match func_arg_expr {
-                                        sqlparser::ast::FunctionArgExpr::Expr(expr) => self.expr_to_logical(expr),
+                                        sqlparser::ast::FunctionArgExpr::Expr(expr) => {
+                                            if shard_own_typed {
+                                                if let Some(lit) = crate::shard::hash::lower_untyped_decimal_arg(expr) {
+                                                    return Ok(lit);
+                                                }
+                                            }
+                                            self.expr_to_logical(expr)
+                                        }
                                         _ => Err(Error::query_execution("Complex function args not supported")),
                                     },
                                     _ => Err(Error::query_execution("Named function args not supported")),

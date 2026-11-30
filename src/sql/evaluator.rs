@@ -793,6 +793,19 @@ impl Evaluator {
         if fun == QUANTIFIED_MARKER_FUNCTION {
             return super::quantified::evaluate_quantified_call(self, args, tuple);
         }
+        {
+            let lowered: String;
+            let bare = if !fun.is_ascii() || fun.bytes().any(|b| b.is_ascii_uppercase()) {
+                lowered = fun.to_lowercase();
+                lowered.as_str()
+            } else {
+                fun
+            };
+            let bare = bare.strip_prefix("pg_catalog.").unwrap_or(bare);
+            if let Some(res) = crate::shard::hash::evaluate_function(self, bare, args, tuple) {
+                return res;
+            }
+        }
 
         // Evaluate all arguments
         let arg_values: Result<Vec<Value>> = args.iter().map(|arg| self.evaluate(arg, tuple)).collect();

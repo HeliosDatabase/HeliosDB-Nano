@@ -381,7 +381,13 @@ fn parse_decimal(text: &str) -> Option<rust_decimal::Decimal> {
     rust_decimal::Decimal::from_str(trimmed)
         .or_else(|_| rust_decimal::Decimal::from_scientific(trimmed))
         .ok()
-        .map(|d| d.normalize())
+        .map(|d| {
+            if d.is_zero() {
+                rust_decimal::Decimal::ZERO
+            } else {
+                d.normalize()
+            }
+        })
 }
 
 /// True when a column of `data_type` can be a partition key column.
@@ -561,9 +567,21 @@ fn encode_datum(datum: &KeyDatum, out: &mut Vec<u8>) {
         }
         KeyDatum::Float(f) => {
             out.push(0x03);
-            out.extend_from_slice(&normal_float(*f).to_bits().to_be_bytes());
+            let bits = if f.is_nan() {
+                0x7ff8_0000_0000_0000u64
+            } else {
+                normal_float(*f).to_bits()
+            };
+            out.extend_from_slice(&bits.to_be_bytes());
         }
-        KeyDatum::Numeric(d) => with_len(0x04, d.normalize().to_string().as_bytes(), out),
+        KeyDatum::Numeric(d) => {
+            let norm = if d.is_zero() {
+                rust_decimal::Decimal::ZERO
+            } else {
+                d.normalize()
+            };
+            with_len(0x04, norm.to_string().as_bytes(), out);
+        }
         KeyDatum::Text(s) => with_len(0x05, s.as_bytes(), out),
         KeyDatum::Bytes(b) => with_len(0x06, b, out),
         KeyDatum::Date(d) => {
@@ -593,6 +611,9 @@ const XXH_PRIME_5: u64 = 0x27D4_EB2F_1656_67C5;
 
 /// The seed of [`partition_hash`]. Part of the function: never changed.
 pub const PARTITION_HASH_SEED: u64 = 0;
+
+/// Public name of [`partition_hash`].
+pub const PARTITION_HASH_NAME: &str = "partition_hash_v1";
 
 /// Up to eight bytes read as a little-endian integer.
 fn little_endian(bytes: &[u8]) -> u64 {
