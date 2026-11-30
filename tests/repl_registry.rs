@@ -214,9 +214,9 @@ fn quoted_argument_is_one_argument() {
 
 #[test]
 fn free_text_commands_keep_their_words_as_typed() {
-    // Apostrophes in free text and SQL are not quotes to the splitter.
+    // Apostrophes in free text and SQL are not quotes to the splitter (`\ai generate` was removed).
     assert!(MetaCommand::parse("\\profile SELECT * FROM t WHERE name = 'bob'").is_some());
-    assert!(MetaCommand::parse("\\ai generate a user's table").is_some());
+    assert!(MetaCommand::parse("\\ai embed a user's query").is_some());
 }
 
 #[test]

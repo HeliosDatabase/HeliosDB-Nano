@@ -1,76 +1,61 @@
-//! Document API handlers
-//!
-//! Provides REST API endpoints for document management:
-//! - Document CRUD operations
-//! - Document chunking and embedding
-//! - Full-text search with highlighting
-//! - Semantic document search
-
-#![allow(unused_variables)]
+//! Document API handlers backed by `hdb_app.documents` and `hdb_app.document_chunks`.
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as JsonValue};
 use std::collections::HashMap;
+use std::time::Instant;
 
-use crate::api::models::{ApiError, ApiResponse};
+use crate::api::app_store::{
+    build_highlights, cosine_similarity, encode_metadata_map, insert_document_and_chunks, load_document,
+    load_document_chunks, parse_doc_row, rechunk_stored_document, search_visible_documents, AppSession, StoredChunk,
+    StoredDocument,
+};
+use crate::api::models::ApiError;
 use crate::api::server::AppState;
+use crate::search::bm25::Bm25Index;
+use crate::Value;
 
-/// Document metadata
+/// Document representation returned by REST endpoints.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Document {
-    /// Document ID
     pub id: String,
-    /// Document content
     pub content: String,
-    /// Document metadata
-    pub metadata: HashMap<String, serde_json::Value>,
-    /// Creation timestamp
+    pub metadata: HashMap<String, JsonValue>,
     pub created_at: String,
-    /// Update timestamp
     pub updated_at: String,
-    /// Document chunks (if chunked)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunks: Option<Vec<DocumentChunk>>,
 }
 
-/// Document chunk
+/// Document chunk representation.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct DocumentChunk {
-    /// Chunk ID
     pub id: String,
-    /// Chunk content
     pub content: String,
-    /// Chunk index within document
     pub index: usize,
-    /// Character offset in original document
     pub start_offset: usize,
-    /// Character end offset
     pub end_offset: usize,
-    /// Chunk metadata
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<HashMap<String, serde_json::Value>>,
+    pub metadata: Option<HashMap<String, JsonValue>>,
 }
 
-/// Create document request
+/// Create document request.
 #[derive(Debug, Deserialize)]
 pub struct CreateDocumentRequest {
-    /// Optional document ID (auto-generated if not provided)
     pub id: Option<String>,
-    /// Document content
     pub content: String,
-    /// Document metadata
     #[serde(default)]
-    pub metadata: HashMap<String, serde_json::Value>,
-    /// Chunking configuration
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub metadata: HashMap<String, JsonValue>,
     pub chunking: Option<ChunkingConfig>,
-    /// Auto-embed chunks
     #[serde(default = "default_true")]
     pub embed: bool,
-    /// Vector store to embed into
     pub vector_store: Option<String>,
 }
 
@@ -78,23 +63,30 @@ fn default_true() -> bool {
     true
 }
 
-/// Chunking configuration
+/// Chunking configuration.
 #[derive(Debug, Deserialize, Clone)]
 pub struct ChunkingConfig {
-    /// Chunking strategy (fixed, sentence, paragraph, semantic)
     #[serde(default = "default_strategy")]
     pub strategy: String,
-    /// Chunk size (in chars or tokens depending on strategy)
     #[serde(default = "default_chunk_size")]
     pub chunk_size: usize,
-    /// Overlap between chunks
     #[serde(default = "default_overlap")]
     pub overlap: usize,
-    /// Split on headers for markdown
     #[serde(default)]
     pub split_on_headers: bool,
-    /// Minimum chunk size
     pub min_chunk_size: Option<usize>,
+}
+
+impl Default for ChunkingConfig {
+    fn default() -> Self {
+        Self {
+            strategy: default_strategy(),
+            chunk_size: default_chunk_size(),
+            overlap: default_overlap(),
+            split_on_headers: false,
+            min_chunk_size: None,
+        }
+    }
 }
 
 fn default_strategy() -> String {
@@ -109,55 +101,41 @@ fn default_overlap() -> usize {
     50
 }
 
-/// Batch create documents request
+/// Batch create documents request.
 #[derive(Debug, Deserialize)]
 pub struct BatchCreateRequest {
-    /// Documents to create
     pub documents: Vec<CreateDocumentRequest>,
-    /// Chunking config for all
     pub chunking: Option<ChunkingConfig>,
-    /// Vector store to embed into
     pub vector_store: Option<String>,
 }
 
-/// Update document request
+/// Update document request.
 #[derive(Debug, Deserialize)]
 pub struct UpdateDocumentRequest {
-    /// New content (optional)
     pub content: Option<String>,
-    /// Metadata to merge
-    pub metadata: Option<HashMap<String, serde_json::Value>>,
-    /// Re-chunk document
+    pub metadata: Option<HashMap<String, JsonValue>>,
     #[serde(default)]
     pub rechunk: bool,
-    /// Re-embed document
     #[serde(default)]
     pub reembed: bool,
 }
 
-/// Search documents request
+/// Search documents request.
 #[derive(Debug, Deserialize)]
 pub struct SearchDocumentsRequest {
-    /// Search query
     pub query: String,
-    /// Search type (semantic, fulltext, hybrid)
     #[serde(default = "default_search_type")]
     pub search_type: String,
-    /// Maximum results
     #[serde(default = "default_limit")]
     pub limit: usize,
-    /// Metadata filter
-    pub filter: Option<HashMap<String, serde_json::Value>>,
-    /// Include content in response
+    pub collection: Option<String>,
+    pub filter: Option<HashMap<String, JsonValue>>,
     #[serde(default = "default_true")]
     pub include_content: bool,
-    /// Include chunks in response
     #[serde(default)]
     pub include_chunks: bool,
-    /// Highlight matches
     #[serde(default)]
     pub highlight: bool,
-    /// Hybrid alpha (0=fulltext, 1=semantic)
     pub alpha: Option<f32>,
 }
 
@@ -169,410 +147,489 @@ fn default_limit() -> usize {
     10
 }
 
-/// Search result
+/// Search result entry.
 #[derive(Debug, Serialize)]
 pub struct DocumentSearchResult {
-    /// Document ID
     pub id: String,
-    /// Relevance score
     pub score: f32,
-    /// Document content (if requested)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    /// Highlighted content (if requested)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlights: Option<Vec<String>>,
-    /// Document metadata
-    pub metadata: HashMap<String, serde_json::Value>,
-    /// Matching chunks (if requested)
+    pub metadata: HashMap<String, JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunks: Option<Vec<ChunkSearchResult>>,
 }
 
-/// Chunk search result
+/// Chunk search result entry.
 #[derive(Debug, Serialize)]
 pub struct ChunkSearchResult {
-    /// Chunk ID
     pub chunk_id: String,
-    /// Chunk score
     pub score: f32,
-    /// Chunk content
     pub content: String,
-    /// Highlighted content
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlight: Option<String>,
-    /// Chunk index
     pub index: usize,
 }
 
-/// Search response
+/// Search response payload.
 #[derive(Debug, Serialize)]
 pub struct SearchResponse {
-    /// Search results
     pub results: Vec<DocumentSearchResult>,
-    /// Total matches
     pub total: usize,
-    /// Query time in ms
     pub query_time_ms: u64,
 }
 
-/// List documents query
+/// List documents query parameters.
 #[derive(Debug, Deserialize)]
 pub struct ListDocumentsQuery {
-    /// Maximum results
     pub limit: Option<usize>,
-    /// Offset for pagination
     pub offset: Option<usize>,
-    /// Sort field
+    pub collection: Option<String>,
     pub sort: Option<String>,
-    /// Sort order (asc/desc)
     pub order: Option<String>,
-    /// Filter by metadata
     pub filter: Option<String>,
 }
 
-/// Chunk document request
+/// Chunk document request.
 #[derive(Debug, Deserialize)]
 pub struct ChunkDocumentRequest {
-    /// Chunking configuration
+    #[serde(default)]
     pub config: ChunkingConfig,
-    /// Re-embed chunks
     #[serde(default = "default_true")]
     pub embed: bool,
-    /// Vector store
     pub vector_store: Option<String>,
 }
 
-/// Similar documents request
+/// Similar documents request.
 #[derive(Debug, Deserialize)]
 pub struct SimilarDocumentsRequest {
-    /// Number of similar docs
     #[serde(default = "default_limit")]
     pub limit: usize,
-    /// Include content
     #[serde(default)]
     pub include_content: bool,
 }
 
-// ============================================================================
-// Handler implementations
-// ============================================================================
+fn map_chunk(c: StoredChunk) -> DocumentChunk {
+    DocumentChunk {
+        id: c.chunk_id,
+        content: c.content,
+        index: c.index,
+        start_offset: c.start_offset,
+        end_offset: c.end_offset,
+        metadata: c.metadata,
+    }
+}
 
-/// List all documents
+fn map_doc(d: StoredDocument, chunks: Option<Vec<StoredChunk>>) -> Document {
+    Document {
+        id: d.id,
+        content: d.content,
+        metadata: d.metadata,
+        created_at: d.created_at,
+        updated_at: d.updated_at,
+        chunks: chunks.map(|cs| cs.into_iter().map(map_chunk).collect()),
+    }
+}
+
+/// List visible documents with pagination (`GET /v1/documents/`).
 pub async fn list_documents(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<ListDocumentsQuery>,
-) -> Result<Json<ApiResponse<Vec<Document>>>, ApiError> {
-    let docs = state
-        .db
-        .list_documents("default")
-        .map_err(|e| ApiError::internal(format!("Failed to list documents: {}", e)))?;
+) -> Result<Json<JsonValue>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let limit = query.limit.unwrap_or(100).min(1_000);
+    let offset = query.offset.unwrap_or(0);
+    let desc = query.order.as_deref().is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+    let dir = if desc { "DESC" } else { "ASC" };
+    let sort_col = match query.sort.as_deref() {
+        Some("updated_at") => "updated_at",
+        Some("id") => "id",
+        _ => "created_at",
+    };
 
-    let documents: Vec<Document> = docs
-        .into_iter()
-        .map(|d| {
-            // Convert Option<serde_json::Value> to HashMap
-            let metadata = match d.metadata {
-                Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
-                _ => HashMap::new(),
-            };
-
-            Document {
-                id: d.id,
-                content: d.content,
-                metadata,
-                created_at: d.created_at,
-                updated_at: d.updated_at,
-                chunks: None,
-            }
-        })
-        .collect();
-
-    Ok(Json(ApiResponse::success(documents)))
-}
-
-/// Create a document
-pub async fn create_document(
-    State(state): State<AppState>,
-    Json(req): Json<CreateDocumentRequest>,
-) -> Result<(StatusCode, Json<ApiResponse<Document>>), ApiError> {
-    let id = req.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-    // Convert HashMap to Option<serde_json::Value> for DB
-    let metadata_value = if req.metadata.is_empty() {
-        None
+    let (all_rows, paged_rows) = if let Some(ref coll) = query.collection {
+        let count_rows = sess
+            .query(
+                "SELECT id FROM hdb_app.documents WHERE collection = $1",
+                &[Value::String(coll.clone())],
+            )
+            .map_err(ApiError::from)?;
+        let sql = format!(
+            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
+             FROM hdb_app.documents WHERE collection = $1 \
+             ORDER BY {sort_col} {dir}, id ASC LIMIT $2 OFFSET $3"
+        );
+        let rows = sess
+            .query(
+                &sql,
+                &[
+                    Value::String(coll.clone()),
+                    Value::Int8(limit as i64),
+                    Value::Int8(offset as i64),
+                ],
+            )
+            .map_err(ApiError::from)?;
+        (count_rows.len(), rows)
     } else {
-        Some(serde_json::Value::Object(
-            req.metadata.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        ))
+        let count_rows = sess
+            .query("SELECT id FROM hdb_app.documents", &[])
+            .map_err(ApiError::from)?;
+        let sql = format!(
+            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
+             FROM hdb_app.documents ORDER BY {sort_col} {dir}, id ASC LIMIT $1 OFFSET $2"
+        );
+        let rows = sess
+            .query(&sql, &[Value::Int8(limit as i64), Value::Int8(offset as i64)])
+            .map_err(ApiError::from)?;
+        (count_rows.len(), rows)
     };
 
-    let _doc_id = state
-        .db
-        .create_document("default", &id, &req.content, metadata_value)
-        .map_err(|e| ApiError::internal(format!("Failed to create document: {}", e)))?;
+    let documents: Vec<Document> = paged_rows.iter().map(|r| map_doc(parse_doc_row(r), None)).collect();
 
-    let document = Document {
-        id: id.clone(),
-        content: req.content.clone(),
-        metadata: req.metadata,
-        created_at: chrono::Utc::now().to_rfc3339(),
-        updated_at: chrono::Utc::now().to_rfc3339(),
-        chunks: None,
-    };
-
-    Ok((StatusCode::CREATED, Json(ApiResponse::success(document))))
-}
-
-/// Batch create documents
-pub async fn batch_create_documents(
-    State(state): State<AppState>,
-    Json(req): Json<BatchCreateRequest>,
-) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
-    let docs_data: Vec<crate::types::DocumentData> = req
-        .documents
-        .iter()
-        .map(|d| {
-            // Convert HashMap to serde_json::Value
-            let metadata = if d.metadata.is_empty() {
-                None
-            } else {
-                Some(serde_json::Value::Object(
-                    d.metadata.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                ))
-            };
-
-            crate::types::DocumentData {
-                id: d.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                content: d.content.clone(),
-                metadata,
-                created_at: chrono::Utc::now().to_rfc3339(),
-                updated_at: chrono::Utc::now().to_rfc3339(),
-                chunks: vec![],
-            }
-        })
-        .collect();
-
-    let ids = state
-        .db
-        .batch_create_documents("default", docs_data)
-        .map_err(|e| ApiError::internal(format!("Failed to batch create: {}", e)))?;
-    let count = ids.len();
-
-    Ok((
-        StatusCode::CREATED,
-        Json(ApiResponse::success(serde_json::json!({
-            "created_count": count,
-        }))),
-    ))
-}
-
-/// Get document by ID
-pub async fn get_document(
-    State(state): State<AppState>,
-    Path(doc_id): Path<String>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<ApiResponse<Document>>, ApiError> {
-    let include_chunks = params.get("include_chunks").map(|s| s == "true").unwrap_or(false);
-
-    let doc = state
-        .db
-        .get_document("default", &doc_id)
-        .map_err(|e| ApiError::not_found(format!("Document not found: {}", e)))?;
-
-    // Convert Option<serde_json::Value> to HashMap
-    let metadata = match doc.metadata {
-        Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
-        _ => HashMap::new(),
-    };
-
-    let document = Document {
-        id: doc.id,
-        content: doc.content,
-        metadata,
-        created_at: doc.created_at,
-        updated_at: doc.updated_at,
-        chunks: if include_chunks {
-            // Note: doc.chunks is Vec<String>, not Option<Vec<ChunkStruct>>
-            // Would need to fetch actual chunk data separately
-            None
-        } else {
-            None
-        },
-    };
-
-    Ok(Json(ApiResponse::success(document)))
-}
-
-/// Update document
-pub async fn update_document(
-    State(state): State<AppState>,
-    Path(doc_id): Path<String>,
-    Json(req): Json<UpdateDocumentRequest>,
-) -> Result<Json<ApiResponse<Document>>, ApiError> {
-    // Convert HashMap to Option<serde_json::Value> for DB
-    let metadata_value = req
-        .metadata
-        .clone()
-        .map(|map| serde_json::Value::Object(map.into_iter().collect()));
-
-    state
-        .db
-        .update_document("default", &doc_id, req.content.as_deref().unwrap_or(""), metadata_value)
-        .map_err(|e| ApiError::internal(format!("Failed to update document: {}", e)))?;
-
-    let document = Document {
-        id: doc_id.clone(),
-        content: req.content.clone().unwrap_or_default(),
-        metadata: req.metadata.unwrap_or_default(),
-        created_at: chrono::Utc::now().to_rfc3339(),
-        updated_at: chrono::Utc::now().to_rfc3339(),
-        chunks: None,
-    };
-
-    Ok(Json(ApiResponse::success(document)))
-}
-
-/// Delete document
-pub async fn delete_document(
-    State(state): State<AppState>,
-    Path(doc_id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    state
-        .db
-        .delete_document("default", &doc_id)
-        .map_err(|e| ApiError::internal(format!("Failed to delete document: {}", e)))?;
-
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Search documents
-pub async fn search_documents(
-    State(state): State<AppState>,
-    Json(req): Json<SearchDocumentsRequest>,
-) -> Result<Json<ApiResponse<SearchResponse>>, ApiError> {
-    let start = std::time::Instant::now();
-
-    let raw_results = state
-        .db
-        .search_documents("default", &req.query)
-        .map_err(|e| ApiError::internal(format!("Search failed: {}", e)))?;
-
-    let total = raw_results.len();
-
-    let search_results: Vec<DocumentSearchResult> = raw_results
-        .into_iter()
-        .map(|doc| {
-            // Convert metadata
-            let metadata = match doc.metadata {
-                Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
-                _ => HashMap::new(),
-            };
-
-            DocumentSearchResult {
-                id: doc.id,
-                score: 1.0, // Default score since search_documents doesn't return scores
-                content: if req.include_content { Some(doc.content) } else { None },
-                highlights: None, // Highlighting not implemented yet
-                metadata,
-                chunks: None, // Chunks would need separate fetch
-            }
-        })
-        .collect();
-
-    Ok(Json(ApiResponse::success(SearchResponse {
-        results: search_results,
-        total,
-        query_time_ms: start.elapsed().as_millis() as u64,
+    Ok(Json(json!({
+        "documents": documents,
+        "total": all_rows,
+        "limit": limit,
+        "offset": offset,
     })))
 }
 
-/// Get document chunks
+/// Create a document (`POST /v1/documents/`).
+pub async fn create_document(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateDocumentRequest>,
+) -> Result<(StatusCode, Json<Document>), ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let id = req
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let collection = req.collection.as_deref().unwrap_or("default");
+    let spec = req
+        .chunking
+        .as_ref()
+        .map(|c| (c.strategy.as_str(), c.chunk_size, c.overlap, c.min_chunk_size));
+    let (doc, chunks) =
+        insert_document_and_chunks(&sess, collection, &id, &req.content, &req.metadata, spec, req.embed)
+            .map_err(ApiError::from)?;
+
+    if let (Some(ref store_name), Some(ref built_chunks)) = (&req.vector_store, &chunks) {
+        let texts: Vec<String> = built_chunks.iter().map(|c| c.content.clone()).collect();
+        if !texts.is_empty() && req.embed {
+            let _ = state.db.store_texts(store_name, texts).map_err(ApiError::from)?;
+        }
+    }
+
+    Ok((StatusCode::CREATED, Json(map_doc(doc, chunks))))
+}
+
+/// Batch create documents (`POST /v1/documents/batch`).
+pub async fn batch_create_documents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BatchCreateRequest>,
+) -> Result<(StatusCode, Json<JsonValue>), ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let mut ids = Vec::with_capacity(req.documents.len());
+    for item in &req.documents {
+        let id = item
+            .id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let collection = item.collection.as_deref().unwrap_or("default");
+        let chosen_chunk = item.chunking.as_ref().or(req.chunking.as_ref());
+        let spec = chosen_chunk.map(|c| (c.strategy.as_str(), c.chunk_size, c.overlap, c.min_chunk_size));
+        insert_document_and_chunks(&sess, collection, &id, &item.content, &item.metadata, spec, item.embed)
+            .map_err(ApiError::from)?;
+        ids.push(id);
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "created_count": ids.len(),
+            "ids": ids,
+        })),
+    ))
+}
+
+/// Get document by ID (`GET /v1/documents/:doc_id`).
+pub async fn get_document(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(doc_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Document>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let include_chunks = params.get("include_chunks").is_some_and(|s| s == "true");
+    let doc = load_document(&sess, None, &doc_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Document '{doc_id}' not found")))?;
+    let chunks = if include_chunks {
+        Some(load_document_chunks(&sess, &doc_id).map_err(ApiError::from)?)
+    } else {
+        None
+    };
+    Ok(Json(map_doc(doc, chunks)))
+}
+
+/// Update document (`PUT /v1/documents/:doc_id`).
+pub async fn update_document(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(doc_id): Path<String>,
+    Json(req): Json<UpdateDocumentRequest>,
+) -> Result<Json<Document>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let mut existing = load_document(&sess, None, &doc_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Document '{doc_id}' not found")))?;
+
+    if let Some(new_content) = req.content {
+        existing.content = new_content;
+    }
+    if let Some(extra_meta) = req.metadata {
+        for (k, v) in extra_meta {
+            existing.metadata.insert(k, v);
+        }
+    }
+    existing.updated_at = chrono::Utc::now().to_rfc3339();
+
+    let affected = sess
+        .exec(
+            "UPDATE hdb_app.documents SET content = $1, metadata = $2, updated_at = $3 WHERE id = $4",
+            &[
+                Value::String(existing.content.clone()),
+                encode_metadata_map(&existing.metadata),
+                Value::String(existing.updated_at.clone()),
+                Value::String(doc_id.clone()),
+            ],
+        )
+        .map_err(ApiError::from)?;
+    if affected == 0 {
+        return Err(ApiError::not_found(format!("Document '{doc_id}' not found")));
+    }
+
+    let chunks = if req.rechunk || req.reembed {
+        Some(
+            rechunk_stored_document(&sess, &existing, "sentence", 512, 50, None, req.reembed)
+                .map_err(ApiError::from)?,
+        )
+    } else {
+        None
+    };
+
+    Ok(Json(map_doc(existing, chunks)))
+}
+
+/// Delete document (`DELETE /v1/documents/:doc_id`).
+pub async fn delete_document(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(doc_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let _ = sess
+        .exec(
+            "DELETE FROM hdb_app.document_chunks WHERE doc_id = $1",
+            &[Value::String(doc_id.clone())],
+        )
+        .map_err(ApiError::from)?;
+    let affected = sess
+        .exec(
+            "DELETE FROM hdb_app.documents WHERE id = $1",
+            &[Value::String(doc_id.clone())],
+        )
+        .map_err(ApiError::from)?;
+    if affected == 0 {
+        return Err(ApiError::not_found(format!("Document '{doc_id}' not found")));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Search documents (`POST /v1/documents/search`).
+pub async fn search_documents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SearchDocumentsRequest>,
+) -> Result<Json<SearchResponse>, ApiError> {
+    let start = Instant::now();
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let hits = search_visible_documents(
+        &sess,
+        req.collection.as_deref(),
+        &req.query,
+        &req.search_type,
+        req.limit,
+        req.filter.as_ref(),
+    )
+    .map_err(ApiError::from)?;
+
+    let mut results = Vec::with_capacity(hits.len());
+    for (doc, score) in hits {
+        let highlights = if req.highlight {
+            Some(build_highlights(&doc.content, &req.query))
+        } else {
+            None
+        };
+        let chunks = if req.include_chunks {
+            let stored = load_document_chunks(&sess, &doc.id).map_err(ApiError::from)?;
+            let mapped: Vec<ChunkSearchResult> = stored
+                .into_iter()
+                .map(|c| {
+                    let hl = req
+                        .highlight
+                        .then(|| build_highlights(&c.content, &req.query).into_iter().next())
+                        .flatten();
+                    ChunkSearchResult {
+                        chunk_id: c.chunk_id,
+                        score,
+                        content: c.content,
+                        highlight: hl,
+                        index: c.index,
+                    }
+                })
+                .collect();
+            Some(mapped)
+        } else {
+            None
+        };
+        results.push(DocumentSearchResult {
+            id: doc.id,
+            score,
+            content: req.include_content.then_some(doc.content),
+            highlights,
+            metadata: doc.metadata,
+            chunks,
+        });
+    }
+
+    let total = results.len();
+    Ok(Json(SearchResponse {
+        results,
+        total,
+        query_time_ms: start.elapsed().as_millis() as u64,
+    }))
+}
+
+/// Get document chunks (`GET /v1/documents/:doc_id/chunks`).
 pub async fn get_chunks(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(doc_id): Path<String>,
-) -> Result<Json<ApiResponse<Vec<DocumentChunk>>>, ApiError> {
-    let chunks = state
-        .db
-        .get_document_chunks("default", &doc_id)
-        .map_err(|e| ApiError::internal(format!("Failed to get chunks: {}", e)))?;
-
-    // Convert (String, f32) tuples to DocumentChunk
-    let result: Vec<DocumentChunk> = chunks
+) -> Result<Json<JsonValue>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let _doc = load_document(&sess, None, &doc_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Document '{doc_id}' not found")))?;
+    let chunks: Vec<DocumentChunk> = load_document_chunks(&sess, &doc_id)
+        .map_err(ApiError::from)?
         .into_iter()
-        .enumerate()
-        .map(|(index, (id, _score))| DocumentChunk {
-            id,
-            content: String::new(), // Would need separate fetch for content
-            index,
-            start_offset: 0,
-            end_offset: 0,
-            metadata: None,
-        })
+        .map(map_chunk)
         .collect();
-
-    Ok(Json(ApiResponse::success(result)))
+    Ok(Json(json!({
+        "doc_id": doc_id,
+        "chunks": chunks,
+    })))
 }
 
-/// Re-chunk document
+/// Chunk or re-chunk a document (`POST /v1/documents/:doc_id/chunk`).
 pub async fn chunk_document(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(doc_id): Path<String>,
     Json(req): Json<ChunkDocumentRequest>,
-) -> Result<Json<ApiResponse<Vec<DocumentChunk>>>, ApiError> {
-    let chunk_ids = state
-        .db
-        .rechunk_document("default", &doc_id, 512)
-        .map_err(|e| ApiError::internal(format!("Failed to chunk document: {}", e)))?;
+) -> Result<Json<JsonValue>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let doc = load_document(&sess, None, &doc_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Document '{doc_id}' not found")))?;
+    let chunks: Vec<DocumentChunk> = rechunk_stored_document(
+        &sess,
+        &doc,
+        &req.config.strategy,
+        req.config.chunk_size,
+        req.config.overlap,
+        req.config.min_chunk_size,
+        req.embed,
+    )
+    .map_err(ApiError::from)?
+    .into_iter()
+    .map(map_chunk)
+    .collect();
 
-    // Convert chunk IDs to DocumentChunk structs
-    // Note: This is a placeholder until full chunk metadata is available
-    let result: Vec<DocumentChunk> = chunk_ids
-        .into_iter()
-        .enumerate()
-        .map(|(index, id)| DocumentChunk {
-            id: id.clone(),
-            content: String::new(), // Placeholder - would need to fetch actual content
-            index,
-            start_offset: 0,
-            end_offset: 0,
-            metadata: None,
-        })
-        .collect();
-
-    Ok(Json(ApiResponse::success(result)))
+    Ok(Json(json!({
+        "doc_id": doc_id,
+        "chunks": chunks,
+    })))
 }
 
-/// Find similar documents
+/// Find similar documents (`POST /v1/documents/:doc_id/similar`).
 pub async fn similar_documents(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(doc_id): Path<String>,
     Json(req): Json<SimilarDocumentsRequest>,
-) -> Result<Json<ApiResponse<Vec<DocumentSearchResult>>>, ApiError> {
-    let results = state
-        .db
-        .find_similar_documents("default", &doc_id, req.limit)
-        .map_err(|e| ApiError::internal(format!("Failed to find similar: {}", e)))?;
+) -> Result<Json<JsonValue>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let anchor = load_document(&sess, None, &doc_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Document '{doc_id}' not found")))?;
+    let anchor_chunks = load_document_chunks(&sess, &doc_id).map_err(ApiError::from)?;
+    let anchor_emb = anchor_chunks.into_iter().find_map(|c| c.embedding);
 
-    let search_results: Vec<DocumentSearchResult> = results
-        .into_iter()
-        .map(|(doc, score)| {
-            // Convert metadata
-            let metadata = match doc.metadata {
-                Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
-                _ => HashMap::new(),
-            };
+    let rows = sess
+        .query(
+            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
+             FROM hdb_app.documents WHERE id <> $1",
+            &[Value::String(doc_id.clone())],
+        )
+        .map_err(ApiError::from)?;
+    let candidates: Vec<StoredDocument> = rows.iter().map(parse_doc_row).collect();
 
-            DocumentSearchResult {
-                id: doc.id,
-                score,
-                content: if req.include_content { Some(doc.content) } else { None },
-                highlights: None,
-                metadata,
-                chunks: None,
+    let mut scored: Vec<(StoredDocument, f32)> = Vec::new();
+    if let Some(ref target_vec) = anchor_emb {
+        for cand in &candidates {
+            let c_chunks = load_document_chunks(&sess, &cand.id).map_err(ApiError::from)?;
+            if let Some(sim) = c_chunks
+                .iter()
+                .filter_map(|c| c.embedding.as_ref())
+                .map(|v| cosine_similarity(target_vec, v))
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            {
+                scored.push((cand.clone(), sim));
             }
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    if scored.is_empty() && !candidates.is_empty() {
+        let bm25 = Bm25Index::new();
+        for (slot, cand) in candidates.iter().enumerate() {
+            bm25.add_document(slot as u64, &cand.content);
+        }
+        for hit in bm25.score(&anchor.content, Some(req.limit)) {
+            if let Some(cand) = candidates.get(hit.doc_id as usize) {
+                scored.push((cand.clone(), hit.score as f32));
+            }
+        }
+    }
+
+    let results: Vec<DocumentSearchResult> = scored
+        .into_iter()
+        .take(req.limit)
+        .map(|(d, score)| DocumentSearchResult {
+            id: d.id,
+            score,
+            content: req.include_content.then_some(d.content),
+            highlights: None,
+            metadata: d.metadata,
+            chunks: None,
         })
         .collect();
 
-    Ok(Json(ApiResponse::success(search_results)))
+    Ok(Json(json!({ "results": results })))
 }

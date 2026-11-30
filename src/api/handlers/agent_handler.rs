@@ -1,56 +1,50 @@
-//! Agent memory API handlers
-//!
-//! Provides REST API endpoints for AI agent memory management:
-//! - Session-based conversation memory
-//! - Semantic memory search
-//! - Memory summarization and compression
-//! - Cross-session memory sharing
-
-#![allow(unused_variables)]
+//! Agent memory API handlers backed by `hdb_app.agent_sessions` and `hdb_app.agent_messages`.
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as JsonValue};
 use std::collections::HashMap;
 
-use crate::api::models::{ApiError, ApiResponse};
+use crate::ai::{AiChatMessage, AiChatOptions};
+use crate::api::app_store::{
+    append_session_message, cosine_similarity, encode_metadata_map, estimate_tokens, list_visible_sessions,
+    load_session, load_session_messages_raw, AppSession, StoredSession,
+};
+use crate::api::models::ApiError;
 use crate::api::server::AppState;
+use crate::search::bm25::Bm25Index;
+use crate::types::AgentMessage;
+use crate::Value;
 
-/// Memory message
+/// Conversation message returned by agent memory routes.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct MemoryMessage {
-    /// Message role (user, assistant, system, function)
     pub role: String,
-    /// Message content
     pub content: String,
-    /// Optional function name (for function role)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Optional function call
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_call: Option<FunctionCall>,
-    /// Optional tool calls
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
-    /// Message metadata
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<HashMap<String, serde_json::Value>>,
-    /// Timestamp
+    pub metadata: Option<HashMap<String, JsonValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
 }
 
-/// Function call in message
+/// Function call descriptor.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FunctionCall {
     pub name: String,
     pub arguments: String,
 }
 
-/// Tool call in message
+/// Tool call descriptor.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ToolCall {
     pub id: String,
@@ -59,62 +53,43 @@ pub struct ToolCall {
     pub function: FunctionCall,
 }
 
-/// Add message request
+/// Add message request.
 #[derive(Debug, Deserialize)]
 pub struct AddMessageRequest {
-    /// Message role
     pub role: String,
-    /// Message content
     pub content: String,
-    /// Optional function name
     pub name: Option<String>,
-    /// Optional function call
     pub function_call: Option<FunctionCall>,
-    /// Optional tool calls
     pub tool_calls: Option<Vec<ToolCall>>,
-    /// Optional metadata
-    pub metadata: Option<HashMap<String, serde_json::Value>>,
+    pub metadata: Option<HashMap<String, JsonValue>>,
 }
 
-/// Add messages batch request
+/// Batch add messages request.
 #[derive(Debug, Deserialize)]
 pub struct AddMessagesRequest {
-    /// Messages to add
     pub messages: Vec<AddMessageRequest>,
 }
 
-/// Session info response
+/// Session summary representation.
 #[derive(Debug, Serialize)]
 pub struct SessionInfo {
-    /// Session ID
     pub session_id: String,
-    /// Number of messages
     pub message_count: usize,
-    /// Total tokens (estimated)
     pub token_count: usize,
-    /// Session metadata
-    pub metadata: HashMap<String, serde_json::Value>,
-    /// Created timestamp
+    pub metadata: HashMap<String, JsonValue>,
     pub created_at: String,
-    /// Last updated timestamp
     pub updated_at: String,
 }
 
-/// Memory search request
+/// Memory search request.
 #[derive(Debug, Deserialize)]
 pub struct SearchMemoryRequest {
-    /// Search query
     pub query: String,
-    /// Number of results
     #[serde(default = "default_limit")]
     pub limit: usize,
-    /// Filter by role
     pub role_filter: Option<Vec<String>>,
-    /// Time range start
     pub since: Option<String>,
-    /// Time range end
     pub until: Option<String>,
-    /// Minimum relevance score
     pub min_score: Option<f32>,
 }
 
@@ -122,67 +97,48 @@ fn default_limit() -> usize {
     10
 }
 
-/// Search result
+/// Memory search hit.
 #[derive(Debug, Serialize)]
 pub struct MemorySearchResult {
-    /// Message content
     pub message: MemoryMessage,
-    /// Relevance score
     pub score: f32,
-    /// Message index in session
     pub index: usize,
 }
 
-/// Get messages query parameters
+/// Query parameters for listing messages.
 #[derive(Debug, Deserialize)]
 pub struct GetMessagesQuery {
-    /// Maximum number of messages
     pub limit: Option<usize>,
-    /// Skip first N messages
     pub offset: Option<usize>,
-    /// Filter by role
     pub role: Option<String>,
-    /// Order (asc/desc)
     pub order: Option<String>,
-    /// Since timestamp
     pub since: Option<String>,
 }
 
-/// Create session request
+/// Create session request.
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionRequest {
-    /// Custom session ID (optional, auto-generated if not provided)
     pub session_id: Option<String>,
-    /// Session metadata
-    pub metadata: Option<HashMap<String, serde_json::Value>>,
-    /// Token limit for auto-summarization
+    pub metadata: Option<HashMap<String, JsonValue>>,
     pub token_limit: Option<usize>,
-    /// Summarization strategy (none, rolling, hierarchical)
     pub summarization: Option<String>,
 }
 
-/// Update session request
+/// Update session request.
 #[derive(Debug, Deserialize)]
 pub struct UpdateSessionRequest {
-    /// Session metadata to update
-    pub metadata: Option<HashMap<String, serde_json::Value>>,
-    /// Token limit
+    pub metadata: Option<HashMap<String, JsonValue>>,
     pub token_limit: Option<usize>,
-    /// Summarization strategy
     pub summarization: Option<String>,
 }
 
-/// Summarize memory request
+/// Summarize memory request.
 #[derive(Debug, Deserialize)]
 pub struct SummarizeRequest {
-    /// Summarization strategy
     #[serde(default = "default_strategy")]
     pub strategy: String,
-    /// Keep last N messages
     pub keep_last: Option<usize>,
-    /// Target token count after summarization
     pub target_tokens: Option<usize>,
-    /// Custom summarization prompt
     pub prompt: Option<String>,
 }
 
@@ -190,27 +146,20 @@ fn default_strategy() -> String {
     "rolling".to_string()
 }
 
-/// Summary response
+/// Summarize memory response.
 #[derive(Debug, Serialize)]
 pub struct SummaryResponse {
-    /// Summary text
     pub summary: String,
-    /// Original message count
     pub original_count: usize,
-    /// New message count
     pub new_count: usize,
-    /// Tokens saved
     pub tokens_saved: usize,
 }
 
-/// Fork session request
+/// Fork session request.
 #[derive(Debug, Deserialize)]
 pub struct ForkSessionRequest {
-    /// New session ID
     pub new_session_id: Option<String>,
-    /// Fork from message index (default: all messages)
     pub from_index: Option<usize>,
-    /// Include summary in fork
     #[serde(default = "default_true")]
     pub include_summary: bool,
 }
@@ -219,440 +168,650 @@ fn default_true() -> bool {
     true
 }
 
-/// Clear messages request
+/// Clear messages request.
 #[derive(Debug, Deserialize)]
 pub struct ClearMessagesRequest {
-    /// Keep last N messages
     pub keep_last: Option<usize>,
-    /// Keep system messages
     #[serde(default = "default_true")]
     pub keep_system: bool,
 }
 
-/// Context window request
+/// Context window request.
 #[derive(Debug, Deserialize)]
 pub struct GetContextRequest {
-    /// Maximum tokens
     pub max_tokens: usize,
-    /// Include system prompt
     #[serde(default = "default_true")]
     pub include_system: bool,
-    /// Include summary
     #[serde(default = "default_true")]
     pub include_summary: bool,
-    /// Recency bias (0.0-1.0)
     pub recency_bias: Option<f32>,
 }
 
-/// Context window response
+/// Context window response.
 #[derive(Debug, Serialize)]
 pub struct ContextResponse {
-    /// Messages for context window
     pub messages: Vec<MemoryMessage>,
-    /// Token count
     pub token_count: usize,
-    /// Truncated flag
     pub truncated: bool,
-    /// Summary included
     pub summary_included: bool,
 }
 
-// ============================================================================
-// Handler implementations
-// ============================================================================
-
-/// List all sessions
-pub async fn list_sessions(
-    State(state): State<AppState>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<ApiResponse<Vec<SessionInfo>>>, ApiError> {
-    let limit = params.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100);
-
-    let sessions = state
-        .db
-        .list_agent_sessions()
-        .map_err(|e| ApiError::internal(format!("Failed to list sessions: {}", e)))?;
-
-    let session_infos: Vec<SessionInfo> = sessions
-        .into_iter()
-        .map(|s| {
-            // Convert metadata from serde_json::Value to HashMap
-            let metadata = match s.metadata {
-                serde_json::Value::Object(map) => map.into_iter().collect(),
-                _ => HashMap::new(),
-            };
-
-            SessionInfo {
-                session_id: s.session_id,
-                message_count: s.message_count as usize,
-                token_count: s.token_count as usize,
-                metadata,
-                created_at: s.created_at,
-                updated_at: s.updated_at,
-            }
-        })
-        .collect();
-
-    Ok(Json(ApiResponse::success(session_infos)))
+fn map_session(s: StoredSession) -> SessionInfo {
+    SessionInfo {
+        session_id: s.session_id,
+        message_count: s.message_count,
+        token_count: s.token_count,
+        metadata: s.metadata,
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+    }
 }
 
-/// Create a new session
-pub async fn create_session(
-    State(state): State<AppState>,
-    Json(req): Json<CreateSessionRequest>,
-) -> Result<(StatusCode, Json<ApiResponse<SessionInfo>>), ApiError> {
-    let session_id = req.session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-    let session = state
-        .db
-        .create_agent_session(&session_id)
-        .map_err(|e| ApiError::internal(format!("Failed to create session: {}", e)))?;
-
-    // Convert metadata
-    let metadata = match session.metadata {
-        serde_json::Value::Object(map) => map.into_iter().collect(),
-        _ => HashMap::new(),
-    };
-
-    let info = SessionInfo {
-        session_id: session.session_id,
-        message_count: 0,
-        token_count: 0,
-        metadata,
-        created_at: session.created_at,
-        updated_at: session.updated_at,
-    };
-
-    Ok((StatusCode::CREATED, Json(ApiResponse::success(info))))
-}
-
-/// Get session info
-pub async fn get_session(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-) -> Result<Json<ApiResponse<SessionInfo>>, ApiError> {
-    let session = state
-        .db
-        .get_agent_session(&session_id)
-        .map_err(|e| ApiError::not_found(format!("Session not found: {}", e)))?;
-
-    // Convert metadata
-    let metadata = match session.metadata {
-        serde_json::Value::Object(map) => map.into_iter().collect(),
-        _ => HashMap::new(),
-    };
-
-    let info = SessionInfo {
-        session_id: session.session_id,
-        message_count: session.message_count as usize,
-        token_count: session.token_count as usize,
-        metadata,
-        created_at: session.created_at,
-        updated_at: session.updated_at,
-    };
-
-    Ok(Json(ApiResponse::success(info)))
-}
-
-/// Update session
-pub async fn update_session(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-    Json(_req): Json<UpdateSessionRequest>,
-) -> Result<Json<ApiResponse<SessionInfo>>, ApiError> {
-    // Note: update_agent_session method doesn't exist yet, so we'll just retrieve the session
-    let session = state
-        .db
-        .get_agent_session(&session_id)
-        .map_err(|e| ApiError::not_found(format!("Session not found: {}", e)))?;
-
-    // Convert metadata
-    let metadata = match session.metadata {
-        serde_json::Value::Object(map) => map.into_iter().collect(),
-        _ => HashMap::new(),
-    };
-
-    let info = SessionInfo {
-        session_id: session.session_id,
-        message_count: session.message_count as usize,
-        token_count: session.token_count as usize,
-        metadata,
-        created_at: session.created_at,
-        updated_at: session.updated_at,
-    };
-
-    Ok(Json(ApiResponse::success(info)))
-}
-
-/// Delete session
-pub async fn delete_session(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    state
-        .db
-        .delete_agent_session(&session_id)
-        .map_err(|e| ApiError::internal(format!("Failed to delete session: {}", e)))?;
-
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Add a message to session
-pub async fn add_message(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-    Json(req): Json<AddMessageRequest>,
-) -> Result<(StatusCode, Json<ApiResponse<MemoryMessage>>), ApiError> {
-    let message = state
-        .db
-        .add_agent_message(&session_id, &req.role, &req.content)
-        .map_err(|e| ApiError::internal(format!("Failed to add message: {}", e)))?;
-
-    // Parse function_call JSON string if present
-    let function_call = message
+fn map_message(m: AgentMessage) -> MemoryMessage {
+    let function_call = m
         .function_call
-        .as_ref()
-        .and_then(|fc_str| serde_json::from_str::<FunctionCall>(fc_str).ok());
-
-    // Convert metadata to HashMap
-    let metadata = if let serde_json::Value::Object(map) = message.metadata {
-        Some(map.into_iter().collect())
-    } else {
-        Some(HashMap::new())
-    };
-
-    // Parse tool_calls if present
-    let tool_calls = message
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<FunctionCall>(s).ok());
+    let tool_calls = m
         .tool_calls
-        .as_ref()
-        .and_then(|tc_val| serde_json::from_value::<Vec<ToolCall>>(tc_val.clone()).ok());
-
-    let response = MemoryMessage {
-        role: message.role,
-        content: message.content,
-        name: if message.name.is_empty() {
-            None
-        } else {
-            Some(message.name)
-        },
+        .and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v).ok());
+    let metadata = match m.metadata {
+        JsonValue::Object(map) if !map.is_empty() => Some(map.into_iter().collect()),
+        _ => None,
+    };
+    MemoryMessage {
+        role: m.role,
+        content: m.content,
+        name: (!m.name.is_empty()).then_some(m.name),
         function_call,
         tool_calls,
         metadata,
-        timestamp: Some(message.timestamp),
-    };
-
-    Ok((StatusCode::CREATED, Json(ApiResponse::success(response))))
+        timestamp: Some(m.timestamp),
+    }
 }
 
-/// Add multiple messages
+/// List visible agent sessions (`GET /v1/agents/memory`).
+pub async fn list_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100)
+        .min(1_000);
+    let offset = params.get("offset").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let (sessions, total) = list_visible_sessions(&sess, limit, offset).map_err(ApiError::from)?;
+    let items: Vec<SessionInfo> = sessions.into_iter().map(map_session).collect();
+    Ok(Json(json!({
+        "sessions": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+/// Create a new agent session (`POST /v1/agents/memory`).
+pub async fn create_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<(StatusCode, Json<SessionInfo>), ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let session_id = req
+        .session_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let now = chrono::Utc::now().to_rfc3339();
+    let meta = req.metadata.unwrap_or_default();
+
+    sess.exec(
+        "INSERT INTO hdb_app.agent_sessions \
+         (session_id, owner, token_limit, summarization, summary, metadata, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, NULL, $5, $6, $7)",
+        &[
+            Value::String(session_id.clone()),
+            Value::String(sess.owner().to_string()),
+            req.token_limit.map_or(Value::Null, |n| Value::Int4(n as i32)),
+            req.summarization
+                .as_deref()
+                .map_or(Value::Null, |s| Value::String(s.to_string())),
+            encode_metadata_map(&meta),
+            Value::String(now.clone()),
+            Value::String(now.clone()),
+        ],
+    )
+    .map_err(ApiError::from)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(SessionInfo {
+            session_id,
+            message_count: 0,
+            token_count: 0,
+            metadata: meta,
+            created_at: now.clone(),
+            updated_at: now,
+        }),
+    ))
+}
+
+/// Get session metadata (`GET /v1/agents/memory/:session_id`).
+pub async fn get_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<SessionInfo>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let found = load_session(&sess, &session_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
+    Ok(Json(map_session(found)))
+}
+
+/// Update session settings (`PUT /v1/agents/memory/:session_id`).
+pub async fn update_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(req): Json<UpdateSessionRequest>,
+) -> Result<Json<SessionInfo>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let mut existing = load_session(&sess, &session_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
+
+    if let Some(extra) = req.metadata {
+        for (k, v) in extra {
+            existing.metadata.insert(k, v);
+        }
+    }
+    if req.token_limit.is_some() {
+        existing.token_limit = req.token_limit;
+    }
+    if req.summarization.is_some() {
+        existing.summarization = req.summarization;
+    }
+    existing.updated_at = chrono::Utc::now().to_rfc3339();
+
+    let affected = sess
+        .exec(
+            "UPDATE hdb_app.agent_sessions \
+             SET metadata = $1, token_limit = $2, summarization = $3, updated_at = $4 \
+             WHERE session_id = $5",
+            &[
+                encode_metadata_map(&existing.metadata),
+                existing.token_limit.map_or(Value::Null, |n| Value::Int4(n as i32)),
+                existing
+                    .summarization
+                    .as_deref()
+                    .map_or(Value::Null, |s| Value::String(s.to_string())),
+                Value::String(existing.updated_at.clone()),
+                Value::String(session_id.clone()),
+            ],
+        )
+        .map_err(ApiError::from)?;
+    if affected == 0 {
+        return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
+    }
+
+    Ok(Json(map_session(existing)))
+}
+
+/// Delete a session (`DELETE /v1/agents/memory/:session_id`).
+pub async fn delete_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let _ = sess
+        .exec(
+            "DELETE FROM hdb_app.agent_messages WHERE session_id = $1",
+            &[Value::String(session_id.clone())],
+        )
+        .map_err(ApiError::from)?;
+    let affected = sess
+        .exec(
+            "DELETE FROM hdb_app.agent_sessions WHERE session_id = $1",
+            &[Value::String(session_id.clone())],
+        )
+        .map_err(ApiError::from)?;
+    if affected == 0 {
+        return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Append one message (`POST /v1/agents/memory/:session_id/add`).
+pub async fn add_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(req): Json<AddMessageRequest>,
+) -> Result<(StatusCode, Json<MemoryMessage>), ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
+        return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
+    }
+    let fc_str = req.function_call.as_ref().and_then(|fc| serde_json::to_string(fc).ok());
+    let tc_json = req.tool_calls.as_ref().and_then(|tc| serde_json::to_value(tc).ok());
+    let (_, msg) = append_session_message(
+        &sess,
+        &session_id,
+        &req.role,
+        &req.content,
+        req.name.as_deref(),
+        fc_str.as_deref(),
+        tc_json.as_ref(),
+        req.metadata.as_ref(),
+    )
+    .map_err(ApiError::from)?;
+
+    Ok((StatusCode::CREATED, Json(map_message(msg))))
+}
+
+/// Append batch of messages (`POST /v1/agents/memory/:session_id/messages/batch`).
 pub async fn add_messages(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(session_id): Path<String>,
     Json(req): Json<AddMessagesRequest>,
-) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
-    // Note: add_agent_messages_batch doesn't exist, so we'll add them one by one
-    let mut count = 0;
-    for msg in &req.messages {
-        let _ = state
-            .db
-            .add_agent_message(&session_id, &msg.role, &msg.content)
-            .map_err(|e| ApiError::internal(format!("Failed to add message: {}", e)))?;
+) -> Result<(StatusCode, Json<JsonValue>), ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
+        return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
+    }
+    let mut count = 0usize;
+    for item in &req.messages {
+        let fc_str = item
+            .function_call
+            .as_ref()
+            .and_then(|fc| serde_json::to_string(fc).ok());
+        let tc_json = item.tool_calls.as_ref().and_then(|tc| serde_json::to_value(tc).ok());
+        append_session_message(
+            &sess,
+            &session_id,
+            &item.role,
+            &item.content,
+            item.name.as_deref(),
+            fc_str.as_deref(),
+            tc_json.as_ref(),
+            item.metadata.as_ref(),
+        )
+        .map_err(ApiError::from)?;
         count += 1;
     }
 
     Ok((
         StatusCode::CREATED,
-        Json(ApiResponse::success(serde_json::json!({
+        Json(json!({
             "added_count": count,
-        }))),
+        })),
     ))
 }
 
-/// Get messages from session
+/// List messages in a session (`GET /v1/agents/memory/:session_id/messages`).
 pub async fn get_messages(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(session_id): Path<String>,
     Query(query): Query<GetMessagesQuery>,
-) -> Result<Json<ApiResponse<Vec<MemoryMessage>>>, ApiError> {
-    let messages = state
-        .db
-        .get_agent_messages(&session_id)
-        .map_err(|e| ApiError::internal(format!("Failed to get messages: {}", e)))?;
-
-    let response: Vec<MemoryMessage> = messages
+) -> Result<Json<JsonValue>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
+        return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
+    }
+    let mut all = load_session_messages_raw(&sess, &session_id).map_err(ApiError::from)?;
+    if let Some(ref role) = query.role {
+        all.retain(|(_, m, _)| &m.role == role);
+    }
+    if let Some(ref since) = query.since {
+        all.retain(|(_, m, _)| m.created_at.as_str() >= since.as_str());
+    }
+    if query.order.as_deref().is_some_and(|o| o.eq_ignore_ascii_case("desc")) {
+        all.reverse();
+    }
+    let total = all.len();
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(100).min(1_000);
+    let messages: Vec<MemoryMessage> = all
         .into_iter()
-        .map(|m| {
-            // Parse function_call JSON string if present
-            let function_call = m
-                .function_call
-                .as_ref()
-                .and_then(|fc_str| serde_json::from_str::<FunctionCall>(fc_str).ok());
-
-            // Convert metadata to HashMap
-            let metadata = if let serde_json::Value::Object(map) = m.metadata {
-                Some(map.into_iter().collect())
-            } else {
-                Some(HashMap::new())
-            };
-
-            // Parse tool_calls if present
-            let tool_calls = m
-                .tool_calls
-                .as_ref()
-                .and_then(|tc_val| serde_json::from_value::<Vec<ToolCall>>(tc_val.clone()).ok());
-
-            MemoryMessage {
-                role: m.role,
-                content: m.content,
-                name: if m.name.is_empty() { None } else { Some(m.name) },
-                function_call,
-                tool_calls,
-                metadata,
-                timestamp: Some(m.timestamp),
-            }
-        })
+        .skip(offset)
+        .take(limit)
+        .map(|(_, m, _)| map_message(m))
         .collect();
 
-    Ok(Json(ApiResponse::success(response)))
+    Ok(Json(json!({
+        "messages": messages,
+        "total": total,
+    })))
 }
 
-/// Search memory semantically
+/// Search messages in a session (`POST /v1/agents/memory/:session_id/search`).
 pub async fn search_memory(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(session_id): Path<String>,
     Json(req): Json<SearchMemoryRequest>,
-) -> Result<Json<ApiResponse<Vec<MemorySearchResult>>>, ApiError> {
-    let raw_results = state
-        .db
-        .search_agent_memory(&session_id, &req.query)
-        .map_err(|e| ApiError::internal(format!("Memory search failed: {}", e)))?;
-
-    let response: Vec<MemorySearchResult> = raw_results
+) -> Result<Json<JsonValue>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
+        return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
+    }
+    let items = load_session_messages_raw(&sess, &session_id).map_err(ApiError::from)?;
+    let filtered: Vec<(usize, AgentMessage, Option<Vec<f32>>)> = items
         .into_iter()
-        .enumerate()
-        .map(|(index, (msg, score))| {
-            // Parse function_call JSON string if present
-            let function_call = msg
-                .function_call
-                .as_ref()
-                .and_then(|fc_str| serde_json::from_str::<FunctionCall>(fc_str).ok());
-
-            // Convert metadata to HashMap
-            let metadata = if let serde_json::Value::Object(map) = msg.metadata {
-                map.into_iter().collect()
-            } else {
-                HashMap::new()
-            };
-
-            // Parse tool_calls if present
-            let tool_calls = msg
-                .tool_calls
-                .as_ref()
-                .and_then(|tc_val| serde_json::from_value::<Vec<ToolCall>>(tc_val.clone()).ok());
-
-            MemorySearchResult {
-                message: MemoryMessage {
-                    role: msg.role,
-                    content: msg.content,
-                    name: if msg.name.is_empty() { None } else { Some(msg.name) },
-                    function_call,
-                    tool_calls,
-                    metadata: Some(metadata),
-                    timestamp: Some(msg.timestamp),
-                },
-                score,
-                index,
-            }
+        .filter(|(_, m, _)| {
+            req.role_filter.as_ref().is_none_or(|roles| roles.contains(&m.role))
+                && req.since.as_ref().is_none_or(|s| m.created_at.as_str() >= s.as_str())
+                && req.until.as_ref().is_none_or(|u| m.created_at.as_str() <= u.as_str())
         })
         .collect();
 
-    Ok(Json(ApiResponse::success(response)))
+    let mut scored: Vec<(usize, AgentMessage, f32)> = Vec::new();
+    if sess.db.ai_runtime.has_default_embedding() {
+        let _pin = sess.role_for_ai().map(crate::privileges::request::pin_account);
+        let q_vec = sess.db.ai_runtime.embed_one(&req.query, None).map_err(ApiError::from)?;
+        drop(_pin);
+        for (idx, msg, emb) in &filtered {
+            if let Some(v) = emb {
+                scored.push((*idx, msg.clone(), cosine_similarity(&q_vec, v)));
+            }
+        }
+        scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    if scored.is_empty() && !filtered.is_empty() {
+        let bm25 = Bm25Index::new();
+        for (slot, (_, msg, _)) in filtered.iter().enumerate() {
+            bm25.add_document(slot as u64, &msg.content);
+        }
+        for hit in bm25.score(&req.query, Some(req.limit)) {
+            if let Some((orig_idx, msg, _)) = filtered.get(hit.doc_id as usize) {
+                scored.push((*orig_idx, msg.clone(), hit.score as f32));
+            }
+        }
+    }
+
+    let min_score = req.min_score.unwrap_or(f32::NEG_INFINITY);
+    let results: Vec<MemorySearchResult> = scored
+        .into_iter()
+        .filter(|(_, _, s)| *s >= min_score)
+        .take(req.limit)
+        .map(|(idx, msg, score)| MemorySearchResult {
+            message: map_message(msg),
+            score,
+            index: idx,
+        })
+        .collect();
+
+    Ok(Json(json!({ "results": results })))
 }
 
-/// Summarize memory
+/// Summarize session memory via configured chat provider (`POST /v1/agents/memory/:session_id/summarize`).
 pub async fn summarize_memory(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(session_id): Path<String>,
-    Json(_req): Json<SummarizeRequest>,
-) -> Result<Json<ApiResponse<SummaryResponse>>, ApiError> {
-    let summary = state
-        .db
-        .summarize_agent_memory(&session_id)
-        .map_err(|e| ApiError::internal(format!("Summarization failed: {}", e)))?;
+    Json(req): Json<SummarizeRequest>,
+) -> Result<Json<SummaryResponse>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let existing = load_session(&sess, &session_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
+    let items = load_session_messages_raw(&sess, &session_id).map_err(ApiError::from)?;
+    let original_count = items.len();
+    let before_tokens: usize = items.iter().map(|(_, m, _)| estimate_tokens(&m.content)).sum();
 
-    Ok(Json(ApiResponse::success(SummaryResponse {
-        summary,
-        original_count: 0, // Not available from current implementation
-        new_count: 0,
-        tokens_saved: 0,
-    })))
+    let transcript = items
+        .iter()
+        .map(|(_, m, _)| format!("{}: {}", m.role, m.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let instruction = req.prompt.unwrap_or_else(|| {
+        format!(
+            "Summarize the following conversation concisely using the '{}' strategy:",
+            req.strategy
+        )
+    });
+    let prompt_msg = AiChatMessage {
+        role: "user".to_string(),
+        content: format!("{instruction}\n\n{transcript}"),
+    };
+    let opts = AiChatOptions {
+        max_tokens: req.target_tokens.map(|t| t as u32),
+        ..AiChatOptions::default()
+    };
+
+    let _pin = sess.role_for_ai().map(crate::privileges::request::pin_account);
+    let chat_res = sess.db.ai_runtime.chat(&[prompt_msg], &opts).map_err(ApiError::from)?;
+    drop(_pin);
+
+    let now = chrono::Utc::now().to_rfc3339();
+    sess.exec(
+        "UPDATE hdb_app.agent_sessions SET summary = $1, updated_at = $2 WHERE session_id = $3",
+        &[
+            Value::String(chat_res.content.clone()),
+            Value::String(now),
+            Value::String(existing.session_id),
+        ],
+    )
+    .map_err(ApiError::from)?;
+
+    let mut new_count = original_count;
+    if let Some(keep) = req.keep_last {
+        if items.len() > keep {
+            let cut = items.len().saturating_sub(keep);
+            if let Some((min_keep_idx, _, _)) = items.get(cut) {
+                sess.exec(
+                    "DELETE FROM hdb_app.agent_messages WHERE session_id = $1 AND msg_index < $2",
+                    &[Value::String(session_id), Value::Int4(*min_keep_idx as i32)],
+                )
+                .map_err(ApiError::from)?;
+                new_count = keep;
+            }
+        }
+    }
+    let summary_tokens = estimate_tokens(&chat_res.content);
+    let tokens_saved = before_tokens.saturating_sub(summary_tokens);
+
+    Ok(Json(SummaryResponse {
+        summary: chat_res.content,
+        original_count,
+        new_count,
+        tokens_saved,
+    }))
 }
 
-/// Get context window
+/// Assemble bounded context window (`POST /v1/agents/memory/:session_id/context`).
 pub async fn get_context(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(session_id): Path<String>,
-    Json(_req): Json<GetContextRequest>,
-) -> Result<Json<ApiResponse<ContextResponse>>, ApiError> {
-    let _result = state
-        .db
-        .get_agent_context(&session_id)
-        .map_err(|e| ApiError::internal(format!("Failed to get context: {}", e)))?;
+    Json(req): Json<GetContextRequest>,
+) -> Result<Json<ContextResponse>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let existing = load_session(&sess, &session_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
+    let items = load_session_messages_raw(&sess, &session_id).map_err(ApiError::from)?;
 
-    // Since get_agent_context returns serde_json::Value, we can't reliably parse it
-    // For now, return an empty context
-    Ok(Json(ApiResponse::success(ContextResponse {
-        messages: vec![],
-        token_count: 0,
-        truncated: false,
-        summary_included: false,
-    })))
+    let budget = req.max_tokens.max(1);
+    let mut used = 0usize;
+    let mut prefix: Vec<MemoryMessage> = Vec::new();
+    let mut summary_included = false;
+
+    if req.include_summary {
+        if let Some(ref sum_txt) = existing.summary.filter(|s| !s.is_empty()) {
+            let cost = estimate_tokens(sum_txt);
+            if used + cost <= budget {
+                used += cost;
+                summary_included = true;
+                prefix.push(MemoryMessage {
+                    role: "system".to_string(),
+                    content: format!("Conversation summary: {sum_txt}"),
+                    name: None,
+                    function_call: None,
+                    tool_calls: None,
+                    metadata: None,
+                    timestamp: Some(existing.updated_at.clone()),
+                });
+            }
+        }
+    }
+
+    if req.include_system {
+        for (_, m, _) in items.iter().filter(|(_, m, _)| m.role == "system") {
+            let cost = estimate_tokens(&m.content);
+            if used + cost <= budget {
+                used += cost;
+                prefix.push(map_message(m.clone()));
+            }
+        }
+    }
+
+    let non_system: Vec<&AgentMessage> = items
+        .iter()
+        .filter_map(|(_, m, _)| (m.role != "system").then_some(m))
+        .collect();
+    let mut tail_rev: Vec<MemoryMessage> = Vec::new();
+    let mut truncated = false;
+    for m in non_system.iter().rev() {
+        let cost = estimate_tokens(&m.content);
+        if used + cost <= budget || (prefix.is_empty() && tail_rev.is_empty()) {
+            used += cost;
+            tail_rev.push(map_message((*m).clone()));
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+    tail_rev.reverse();
+    prefix.extend(tail_rev);
+
+    Ok(Json(ContextResponse {
+        messages: prefix,
+        token_count: used,
+        truncated,
+        summary_included,
+    }))
 }
 
-/// Fork session
+/// Fork session history into a new session (`POST /v1/agents/memory/:session_id/fork`).
 pub async fn fork_session(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(session_id): Path<String>,
     Json(req): Json<ForkSessionRequest>,
-) -> Result<(StatusCode, Json<ApiResponse<SessionInfo>>), ApiError> {
-    let new_session_id = req.new_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+) -> Result<(StatusCode, Json<SessionInfo>), ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let source = load_session(&sess, &session_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
+    let items = load_session_messages_raw(&sess, &session_id).map_err(ApiError::from)?;
 
-    let session = state
-        .db
-        .fork_agent_session(&session_id, &new_session_id)
-        .map_err(|e| ApiError::internal(format!("Failed to fork session: {}", e)))?;
-
-    // Convert metadata
-    let metadata = match session.metadata {
-        serde_json::Value::Object(map) => map.into_iter().collect(),
-        _ => HashMap::new(),
+    let new_id = req
+        .new_session_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let now = chrono::Utc::now().to_rfc3339();
+    let summary_val = if req.include_summary {
+        source
+            .summary
+            .as_deref()
+            .map_or(Value::Null, |s| Value::String(s.to_string()))
+    } else {
+        Value::Null
     };
 
-    let info = SessionInfo {
-        session_id: session.session_id,
-        message_count: session.message_count as usize,
-        token_count: session.token_count as usize,
-        metadata,
-        created_at: session.created_at,
-        updated_at: session.updated_at,
-    };
+    sess.exec(
+        "INSERT INTO hdb_app.agent_sessions \
+         (session_id, owner, token_limit, summarization, summary, metadata, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        &[
+            Value::String(new_id.clone()),
+            Value::String(sess.owner().to_string()),
+            source.token_limit.map_or(Value::Null, |n| Value::Int4(n as i32)),
+            source
+                .summarization
+                .as_deref()
+                .map_or(Value::Null, |s| Value::String(s.to_string())),
+            summary_val,
+            encode_metadata_map(&source.metadata),
+            Value::String(now.clone()),
+            Value::String(now.clone()),
+        ],
+    )
+    .map_err(ApiError::from)?;
 
-    Ok((StatusCode::CREATED, Json(ApiResponse::success(info))))
+    let max_idx = req.from_index.unwrap_or(usize::MAX);
+    let mut copied = 0usize;
+    let mut tokens = 0usize;
+    for (idx, msg, _) in items {
+        if idx > max_idx {
+            break;
+        }
+        tokens += estimate_tokens(&msg.content);
+        let meta_map = match msg.metadata {
+            JsonValue::Object(m) => Some(m.into_iter().collect::<HashMap<String, JsonValue>>()),
+            _ => None,
+        };
+        append_session_message(
+            &sess,
+            &new_id,
+            &msg.role,
+            &msg.content,
+            (!msg.name.is_empty()).then_some(msg.name.as_str()),
+            msg.function_call.as_deref(),
+            msg.tool_calls.as_ref(),
+            meta_map.as_ref(),
+        )
+        .map_err(ApiError::from)?;
+        copied += 1;
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(SessionInfo {
+            session_id: new_id,
+            message_count: copied,
+            token_count: tokens,
+            metadata: source.metadata,
+            created_at: now.clone(),
+            updated_at: now,
+        }),
+    ))
 }
 
-/// Clear messages
+/// Clear session messages (`POST /v1/agents/memory/:session_id/clear`).
 pub async fn clear_messages(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(session_id): Path<String>,
     Json(req): Json<ClearMessagesRequest>,
-) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
-    state
-        .db
-        .clear_agent_messages(&session_id)
-        .map_err(|e| ApiError::internal(format!("Failed to clear messages: {}", e)))?;
-    let deleted = 0;
+) -> Result<Json<JsonValue>, ApiError> {
+    let sess = AppSession::open_http(&state, Some(&headers))?;
+    if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
+        return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
+    }
+    let items = load_session_messages_raw(&sess, &session_id).map_err(ApiError::from)?;
+    let keep_n = req.keep_last.unwrap_or(0);
+    let non_sys_indices: Vec<usize> = items
+        .iter()
+        .filter_map(|(idx, m, _)| (!req.keep_system || m.role != "system").then_some(*idx))
+        .collect();
+    let delete_count = non_sys_indices.len().saturating_sub(keep_n);
+    let mut deleted = 0u64;
+    for idx in non_sys_indices.into_iter().take(delete_count) {
+        deleted += sess
+            .exec(
+                "DELETE FROM hdb_app.agent_messages WHERE session_id = $1 AND msg_index = $2",
+                &[Value::String(session_id.clone()), Value::Int4(idx as i32)],
+            )
+            .map_err(ApiError::from)?;
+    }
 
-    Ok(Json(ApiResponse::success(serde_json::json!({
-        "deleted_count": deleted,
-    }))))
+    Ok(Json(json!({ "deleted_count": deleted })))
 }

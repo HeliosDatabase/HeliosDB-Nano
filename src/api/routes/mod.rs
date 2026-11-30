@@ -35,6 +35,11 @@ pub fn v1_routes() -> Router<AppState> {
         // AI-native routes
         .nest("/vectors", vectors::routes())
         .nest("/agents", agents::routes())
+        .route(
+            "/documents/",
+            axum::routing::get(crate::api::handlers::document_handler::list_documents)
+                .post(crate::api::handlers::document_handler::create_document),
+        )
         .nest("/documents", documents::routes())
         .nest("/chat", chat::routes())
         .nest("/schema", schema::routes())

@@ -1736,6 +1736,8 @@ pub struct EmbeddedDatabase {
     /// The configuration layers (`ALTER SYSTEM`, reload): the reloadable
     /// settings are read from its live configuration, not from `config`.
     runtime_config: std::sync::Arc<runtime_config::RuntimeConfig>,
+    /// Configured `[ai]` model provider runtime (none configured by default).
+    ai_runtime: std::sync::Arc<crate::ai::AiRuntime>,
     /// Current active transaction (if any). parking_lot: non-poisonable — a
     /// panic mid-statement (e.g. from a COPY row routed through the global
     /// execute() path) must not wedge every later statement on this handle
@@ -13582,10 +13584,17 @@ impl EmbeddedDatabase {
         let session_settings = Self::new_server_settings(&config, &storage);
         // `config` is the default one: the data directory is `path`.
         let runtime_config = runtime_config::RuntimeConfig::shared_at(&config, Some(path.as_ref()));
+        let ai_runtime = crate::ai::AiRuntime::new(
+            std::sync::Arc::clone(&runtime_config),
+            Some(std::sync::Arc::downgrade(&storage)),
+        );
+        storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
+        storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
         Self {
             storage,
             config,
             runtime_config,
+            ai_runtime,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -13752,10 +13761,17 @@ impl EmbeddedDatabase {
         // handle (it captures a `clone_for_trigger()` of it).
         let session_settings = Self::new_server_settings(&config, &storage);
         let runtime_config = runtime_config::RuntimeConfig::shared(&config);
+        let ai_runtime = crate::ai::AiRuntime::new(
+            std::sync::Arc::clone(&runtime_config),
+            Some(std::sync::Arc::downgrade(&storage)),
+        );
+        storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
+        storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
         Self {
             storage,
             config,
             runtime_config,
+            ai_runtime,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -14088,10 +14104,17 @@ impl EmbeddedDatabase {
         // handle (it captures a `clone_for_trigger()` of it).
         let session_settings = Self::new_server_settings(&config, &storage);
         let runtime_config = runtime_config::RuntimeConfig::shared(&config);
+        let ai_runtime = crate::ai::AiRuntime::new(
+            std::sync::Arc::clone(&runtime_config),
+            Some(std::sync::Arc::downgrade(&storage)),
+        );
+        storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
+        storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
         Self {
             storage,
             config,
             runtime_config,
+            ai_runtime,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -14658,6 +14681,8 @@ impl EmbeddedDatabase {
     /// point can keep the borrow stable across early returns.
     #[cfg(feature = "code-graph")]
     fn rewrite_and_scope(&self, sql: &str, in_txn: bool) -> Result<(String, BranchStatementScope)> {
+        #[cfg(feature = "graph-rag")]
+        graph_rag::with_context::check_rerank_by_unsupported(sql)?;
         let rewrite = code_graph::rewrite_lsp_calls_full(sql);
         let guard = match rewrite.branch_override {
             Some(target) => self.statement_branch_override(&target, in_txn)?,
@@ -22372,6 +22397,11 @@ impl EmbeddedDatabase {
         if let Some((rows, _schema)) = self.try_handle_params_family_setting_statement(sql)? {
             return Ok(rows.len() as u64);
         }
+        if params.is_empty() {
+            if let Some(count) = self.try_handle_config_statement(sql)? {
+                return Ok(count);
+            }
+        }
         // These param fast paths resolve the target table from the SQL text
         // (bare) or from SQL-keyed spec caches that are shared across sessions,
         // so under a non-`public` `search_path` they would touch the wrong
@@ -25599,7 +25629,7 @@ impl EmbeddedDatabase {
         // both features compose (the inner SELECT can still reference
         // `lsp_*`).
         #[cfg(feature = "graph-rag")]
-        if let Some((inner, opts)) = graph_rag::detect_with_context(sql) {
+        if let Some((inner, opts)) = graph_rag::detect_with_context(sql)? {
             return self.run_with_context(&inner, &opts);
         }
         // Code-graph pre-parser: expands `lsp_*(…)` table-function
@@ -31239,6 +31269,11 @@ impl EmbeddedDatabase {
         if let Some((rows, _schema)) = self.try_handle_params_family_setting_statement(sql)? {
             return Ok(rows);
         }
+        if params.is_empty() {
+            if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
+                return Ok(rows);
+            }
+        }
         let start = std::time::Instant::now();
 
         if let Some(result) = self.try_fast_select_params(sql, params) {
@@ -32451,25 +32486,123 @@ impl EmbeddedDatabase {
         })
     }
 
-    /// Text search (requires text embedding - stub for now)
-    pub fn text_search(&self, _query: &str) -> Result<Vec<String>> {
-        Err(Error::Generic(
-            "Text search requires embedding model - not yet implemented".to_string(),
-        ))
+    /// Semantic text search across vector stores using the configured `[ai] default_embedding` provider.
+    pub fn text_search(&self, query: &str) -> Result<Vec<String>> {
+        offload_statement(|| -> Result<Vec<String>> {
+            let query_vec = self.ai_runtime.embed_one(query, None)?;
+            let vector_mgr = self.storage.vector_indexes();
+            let mut scored: Vec<(String, f32)> = Vec::new();
+            for meta in vector_mgr.list_all_metadata() {
+                if let Ok(stats) = vector_mgr.get_index_stats(&meta.name) {
+                    if stats.dimensions as usize != query_vec.len() {
+                        continue;
+                    }
+                }
+                if let Ok(hits) = vector_mgr.search_with_filters(&meta.name, &query_vec, 10, None, None) {
+                    for h in hits {
+                        scored.push((h.id, h.score));
+                    }
+                }
+            }
+            scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            scored.truncate(10);
+            Ok(scored.into_iter().map(|(id, _)| id).collect())
+        })
     }
 
-    /// Store texts for embedding (requires embedding model - stub for now)
-    pub fn store_texts(&self, _store: &str, _texts: Vec<String>) -> Result<Vec<String>> {
-        Err(Error::Generic(
-            "Text storage requires embedding model - not yet implemented".to_string(),
-        ))
+    /// Semantic text search within a single vector store.
+    pub fn text_search_in_store(
+        &self,
+        store: &str,
+        query: &str,
+        k: usize,
+        filter: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        namespace: Option<&str>,
+    ) -> Result<Vec<storage::StoredVectorSearchResult>> {
+        offload_statement(|| -> Result<Vec<storage::StoredVectorSearchResult>> {
+            let query_vec = self.ai_runtime.embed_one(query, None)?;
+            let vector_mgr = self.storage.vector_indexes();
+            let _ = vector_mgr.get_metadata(store)?;
+            vector_mgr.search_with_filters(store, &query_vec, k, filter, namespace)
+        })
     }
 
-    /// Hybrid search (vector + text) - requires embedding model
-    pub fn hybrid_search(&self, _store: &str, _query: &str, _k: usize) -> Result<Vec<(String, f32)>> {
-        Err(Error::Generic(
-            "Hybrid search requires embedding model - not yet implemented".to_string(),
-        ))
+    /// Embed and store texts in `store` using the configured `[ai] default_embedding` provider.
+    pub fn store_texts(&self, store: &str, texts: Vec<String>) -> Result<Vec<String>> {
+        self.store_texts_with_options(store, None, texts, None, None)
+    }
+
+    /// Embed and store texts in `store` with explicit IDs, metadata, and namespace.
+    pub fn store_texts_with_options(
+        &self,
+        store: &str,
+        ids: Option<Vec<String>>,
+        texts: Vec<String>,
+        metadata: Option<Vec<std::collections::HashMap<String, serde_json::Value>>>,
+        namespace: Option<String>,
+    ) -> Result<Vec<String>> {
+        offload_statement(|| -> Result<Vec<String>> {
+            self.refuse_write_on_physical_standby("store_texts")?;
+            let vectors = self.ai_runtime.embed_texts(&texts, None)?;
+            let mut merged_meta = Vec::with_capacity(texts.len());
+            for (idx, text) in texts.into_iter().enumerate() {
+                let mut m = metadata
+                    .as_ref()
+                    .and_then(|items| items.get(idx))
+                    .cloned()
+                    .unwrap_or_default();
+                m.entry("text".to_string())
+                    .or_insert_with(|| serde_json::Value::String(text));
+                merged_meta.push(m);
+            }
+            self.insert_vectors_with_options_body(store, ids, vectors, Some(merged_meta), namespace)
+        })
+    }
+
+    /// Hybrid search (BM25 + vector kNN fused with Reciprocal Rank Fusion `k=60`) on `store`.
+    pub fn hybrid_search(&self, store: &str, query: &str, k: usize) -> Result<Vec<(String, f32)>> {
+        offload_statement(|| -> Result<Vec<(String, f32)>> {
+            let query_vec = self.ai_runtime.embed_one(query, None)?;
+            if k == 0 {
+                return Ok(Vec::new());
+            }
+            let vector_mgr = self.storage.vector_indexes();
+            let _ = vector_mgr.get_metadata(store)?;
+            let pool = k.saturating_mul(4).max(32);
+
+            let records = vector_mgr.list_records(store)?;
+            let mut id_to_slot: std::collections::HashMap<String, u64> =
+                std::collections::HashMap::with_capacity(records.len());
+            let bm25 = crate::search::bm25::Bm25Index::new();
+            for (idx, rec) in records.iter().enumerate() {
+                let slot = idx as u64;
+                id_to_slot.insert(rec.id.clone(), slot);
+                if let Some(txt) = rec
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    bm25.add_document(slot, txt);
+                }
+            }
+            let vec_hits = vector_mgr.search_with_filters(store, &query_vec, pool, None, None)?;
+            let vec_ranked: Vec<u64> = vec_hits
+                .into_iter()
+                .filter_map(|h| id_to_slot.get(&h.id).copied())
+                .collect();
+            let bm25_ranked: Vec<u64> = bm25.score(query, Some(pool)).into_iter().map(|h| h.doc_id).collect();
+
+            let fused = crate::search::reranker::rrf_fuse(
+                &[bm25_ranked, vec_ranked],
+                crate::search::reranker::RrfParams { k: 60.0 },
+            );
+            Ok(fused
+                .into_iter()
+                .take(k)
+                .filter_map(|(slot, score)| records.get(slot as usize).map(|r| (r.id.clone(), score as f32)))
+                .collect())
+        })
     }
 
     /// Delete vectors by ID
@@ -32516,257 +32649,629 @@ impl EmbeddedDatabase {
         })
     }
 
-    // Agent session operations
+    // Agent session & document operations (SQL-backed via `hdb_app.*`)
 
-    /// List agent sessions
+    /// List agent sessions visible to the caller.
     pub fn list_agent_sessions(&self) -> Result<Vec<AgentSession>> {
-        Ok(vec![])
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let (items, _) = crate::api::app_store::list_visible_sessions(&sess, 1_000, 0)?;
+            Ok(items
+                .into_iter()
+                .map(crate::api::app_store::to_agent_session_type)
+                .collect())
+        })
     }
 
-    /// Create agent session
-    pub fn create_agent_session(&self, _name: &str) -> Result<AgentSession> {
-        Err(Error::Generic("Agent sessions not yet implemented".to_string()))
+    /// Create an agent session in `hdb_app.agent_sessions`.
+    pub fn create_agent_session(&self, name: &str) -> Result<AgentSession> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let now = chrono::Utc::now().to_rfc3339();
+            sess.exec(
+                "INSERT INTO hdb_app.agent_sessions \
+                 (session_id, owner, token_limit, summarization, summary, metadata, created_at, updated_at) \
+                 VALUES ($1, $2, NULL, NULL, NULL, NULL, $3, $4)",
+                &[
+                    Value::String(name.to_string()),
+                    Value::String(sess.owner().to_string()),
+                    Value::String(now.clone()),
+                    Value::String(now.clone()),
+                ],
+            )?;
+            Ok(AgentSession {
+                id: name.to_string(),
+                name: name.to_string(),
+                created_at: now.clone(),
+                updated_at: now,
+                session_id: name.to_string(),
+                message_count: 0,
+                token_count: 0,
+                metadata: serde_json::json!({}),
+            })
+        })
     }
 
-    /// Get agent session
-    pub fn get_agent_session(&self, _id: &str) -> Result<AgentSession> {
-        Err(Error::Generic("Agent sessions not yet implemented".to_string()))
+    /// Get an agent session from `hdb_app.agent_sessions`.
+    pub fn get_agent_session(&self, id: &str) -> Result<AgentSession> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let found = crate::api::app_store::load_session(&sess, id)?
+                .ok_or_else(|| Error::query_execution(format!("Session '{id}' not found")))?;
+            Ok(crate::api::app_store::to_agent_session_type(found))
+        })
     }
 
-    /// Delete agent session
-    pub fn delete_agent_session(&self, _id: &str) -> Result<()> {
-        Err(Error::Generic("Agent sessions not yet implemented".to_string()))
+    /// Delete an agent session and its messages from `hdb_app.*`.
+    pub fn delete_agent_session(&self, id: &str) -> Result<()> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let _ = sess.exec(
+                "DELETE FROM hdb_app.agent_messages WHERE session_id = $1",
+                &[Value::String(id.to_string())],
+            )?;
+            let affected = sess.exec(
+                "DELETE FROM hdb_app.agent_sessions WHERE session_id = $1",
+                &[Value::String(id.to_string())],
+            )?;
+            if affected == 0 {
+                return Err(Error::query_execution(format!("Session '{id}' not found")));
+            }
+            Ok(())
+        })
     }
 
-    /// Add message to agent session
-    pub fn add_agent_message(&self, _session_id: &str, _role: &str, _content: &str) -> Result<AgentMessage> {
-        Err(Error::Generic("Agent messages not yet implemented".to_string()))
+    /// Append a message to an agent session.
+    pub fn add_agent_message(&self, session_id: &str, role: &str, content: &str) -> Result<AgentMessage> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let (_, msg) = crate::api::app_store::append_session_message(
+                &sess, session_id, role, content, None, None, None, None,
+            )?;
+            Ok(msg)
+        })
     }
 
-    /// Get messages from agent session
-    pub fn get_agent_messages(&self, _session_id: &str) -> Result<Vec<AgentMessage>> {
-        Ok(vec![])
+    /// Get messages in an agent session ordered by message index.
+    pub fn get_agent_messages(&self, session_id: &str) -> Result<Vec<AgentMessage>> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            if crate::api::app_store::load_session(&sess, session_id)?.is_none() {
+                return Err(Error::query_execution(format!("Session '{session_id}' not found")));
+            }
+            let items = crate::api::app_store::load_session_messages_raw(&sess, session_id)?;
+            Ok(items.into_iter().map(|(_, m, _)| m).collect())
+        })
     }
 
-    /// Clear agent session messages
-    pub fn clear_agent_messages(&self, _session_id: &str) -> Result<()> {
-        Err(Error::Generic("Agent messages not yet implemented".to_string()))
+    /// Clear messages from an agent session.
+    pub fn clear_agent_messages(&self, session_id: &str) -> Result<()> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            if crate::api::app_store::load_session(&sess, session_id)?.is_none() {
+                return Err(Error::query_execution(format!("Session '{session_id}' not found")));
+            }
+            sess.exec(
+                "DELETE FROM hdb_app.agent_messages WHERE session_id = $1",
+                &[Value::String(session_id.to_string())],
+            )?;
+            Ok(())
+        })
     }
 
-    /// Generate schema from data
-    pub fn generate_schema(&self, _table_name: &str) -> Result<String> {
-        Err(Error::Generic("Schema generation not yet implemented".to_string()))
+    /// Fork an agent session and its message history into `new_name`.
+    pub fn fork_agent_session(&self, session_id: &str, new_name: &str) -> Result<AgentSession> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let source = crate::api::app_store::load_session(&sess, session_id)?
+                .ok_or_else(|| Error::query_execution(format!("Session '{session_id}' not found")))?;
+            let history = crate::api::app_store::load_session_messages_raw(&sess, session_id)?;
+            let now = chrono::Utc::now().to_rfc3339();
+            sess.exec(
+                "INSERT INTO hdb_app.agent_sessions \
+                 (session_id, owner, token_limit, summarization, summary, metadata, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    Value::String(new_name.to_string()),
+                    Value::String(sess.owner().to_string()),
+                    source.token_limit.map_or(Value::Null, |n| Value::Int4(n as i32)),
+                    source
+                        .summarization
+                        .as_deref()
+                        .map_or(Value::Null, |s| Value::String(s.to_string())),
+                    source
+                        .summary
+                        .as_deref()
+                        .map_or(Value::Null, |s| Value::String(s.to_string())),
+                    crate::api::app_store::encode_metadata_map(&source.metadata),
+                    Value::String(now.clone()),
+                    Value::String(now),
+                ],
+            )?;
+            for (_, msg, _) in history {
+                let _ = crate::api::app_store::append_session_message(
+                    &sess,
+                    new_name,
+                    &msg.role,
+                    &msg.content,
+                    (!msg.name.is_empty()).then_some(msg.name.as_str()),
+                    msg.function_call.as_deref(),
+                    msg.tool_calls.as_ref(),
+                    None,
+                )?;
+            }
+            let forked = crate::api::app_store::load_session(&sess, new_name)?
+                .ok_or_else(|| Error::internal("Forked session disappeared immediately after insert"))?;
+            Ok(crate::api::app_store::to_agent_session_type(forked))
+        })
     }
 
-    /// Get AI chat completion
-    pub fn chat_completion(&self, _messages: Vec<(String, String)>) -> Result<String> {
-        Err(Error::Generic("Chat completions not yet implemented".to_string()))
+    /// Retrieve structured context state for an agent session.
+    pub fn get_agent_context(&self, session_id: &str) -> Result<serde_json::Value> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let found = crate::api::app_store::load_session(&sess, session_id)?
+                .ok_or_else(|| Error::query_execution(format!("Session '{session_id}' not found")))?;
+            let msgs: Vec<AgentMessage> = crate::api::app_store::load_session_messages_raw(&sess, session_id)?
+                .into_iter()
+                .map(|(_, m, _)| m)
+                .collect();
+            Ok(serde_json::json!({
+                "session_id": found.session_id,
+                "message_count": found.message_count,
+                "token_count": found.token_count,
+                "summary": found.summary,
+                "messages": msgs,
+            }))
+        })
     }
 
-    /// Get NL to SQL conversion
-    pub fn nl_to_sql(&self, _query: &str) -> Result<String> {
-        Err(Error::Generic(
-            "Natural language to SQL not yet implemented".to_string(),
-        ))
+    /// Search messages inside an agent session via vector similarity or BM25.
+    pub fn search_agent_memory(&self, session_id: &str, query: &str) -> Result<Vec<(AgentMessage, f32)>> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            if crate::api::app_store::load_session(&sess, session_id)?.is_none() {
+                return Err(Error::query_execution(format!("Session '{session_id}' not found")));
+            }
+            let items = crate::api::app_store::load_session_messages_raw(&sess, session_id)?;
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            if self.ai_runtime.has_default_embedding() {
+                let q_vec = self.ai_runtime.embed_one(query, None)?;
+                let mut scored: Vec<(AgentMessage, f32)> = items
+                    .iter()
+                    .filter_map(|(_, m, emb)| {
+                        emb.as_ref()
+                            .map(|v| (m.clone(), crate::api::app_store::cosine_similarity(&q_vec, v)))
+                    })
+                    .collect();
+                if !scored.is_empty() {
+                    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    return Ok(scored);
+                }
+            }
+            let bm25 = crate::search::bm25::Bm25Index::new();
+            for (slot, (_, msg, _)) in items.iter().enumerate() {
+                bm25.add_document(slot as u64, &msg.content);
+            }
+            Ok(bm25
+                .score(query, Some(20))
+                .into_iter()
+                .filter_map(|h| {
+                    items
+                        .get(h.doc_id as usize)
+                        .map(|(_, m, _)| (m.clone(), h.score as f32))
+                })
+                .collect())
+        })
     }
 
-    /// Store document
+    /// Summarize an agent session via the configured `[ai] default_chat` provider.
+    pub fn summarize_agent_memory(&self, session_id: &str) -> Result<String> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let transcript = if let Some(_existing) = crate::api::app_store::load_session(&sess, session_id)? {
+                let items = crate::api::app_store::load_session_messages_raw(&sess, session_id)?;
+                items
+                    .iter()
+                    .map(|(_, m, _)| format!("{}: {}", m.role, m.content))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                // Ensure unconfigured `[ai] default_chat` still surfaces cleanly before 404 when empty.
+                if !self.ai_runtime.has_default_chat() {
+                    let _ = self.ai_runtime.chat(&[], &crate::ai::AiChatOptions::default())?;
+                }
+                return Err(Error::query_execution(format!("Session '{session_id}' not found")));
+            };
+            let msg = crate::ai::AiChatMessage {
+                role: "user".to_string(),
+                content: format!("Summarize this conversation concisely:\n\n{transcript}"),
+            };
+            let res = self.ai_runtime.chat(&[msg], &crate::ai::AiChatOptions::default())?;
+            let now = chrono::Utc::now().to_rfc3339();
+            sess.exec(
+                "UPDATE hdb_app.agent_sessions SET summary = $1, updated_at = $2 WHERE session_id = $3",
+                &[
+                    Value::String(res.content.clone()),
+                    Value::String(now),
+                    Value::String(session_id.to_string()),
+                ],
+            )?;
+            Ok(res.content)
+        })
+    }
+
+    /// Generate a chat completion via `[ai] default_chat`.
+    pub fn chat_completion(&self, messages: Vec<(String, String)>) -> Result<String> {
+        offload_statement(|| {
+            let wire: Vec<crate::ai::AiChatMessage> = messages
+                .into_iter()
+                .map(|(role, content)| crate::ai::AiChatMessage { role, content })
+                .collect();
+            let res = self.ai_runtime.chat(&wire, &crate::ai::AiChatOptions::default())?;
+            Ok(res.content)
+        })
+    }
+
+    /// Generate embeddings via `[ai] default_embedding`.
+    pub fn create_embeddings(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+        offload_statement(|| self.ai_runtime.embed_texts(&texts, None))
+    }
+
+    /// List configured AI models.
+    pub fn list_chat_models(&self) -> Result<Vec<serde_json::Value>> {
+        Ok(self
+            .ai_runtime
+            .list_configured_models()
+            .into_iter()
+            .map(|m| {
+                serde_json::json!({
+                    "id": m.id,
+                    "name": m.id,
+                    "owned_by": m.provider,
+                    "provider": m.provider,
+                    "kind": m.kind,
+                    "created": 0,
+                })
+            })
+            .collect())
+    }
+
+    /// Get a configured AI model by ID or provider name.
+    pub fn get_chat_model(&self, model_id: &str) -> Result<serde_json::Value> {
+        let found = self
+            .ai_runtime
+            .list_configured_models()
+            .into_iter()
+            .find(|m| m.id == model_id || m.provider == model_id)
+            .ok_or_else(|| Error::query_execution(format!("Model '{model_id}' not found")))?;
+        Ok(serde_json::json!({
+            "id": found.id,
+            "name": found.id,
+            "owned_by": found.provider,
+            "provider": found.provider,
+            "kind": found.kind,
+            "created": 0,
+        }))
+    }
+
+    /// Store a document in `hdb_app.documents`.
     pub fn store_document(
         &self,
-        _collection: &str,
-        _id: &str,
-        _content: &str,
-        _metadata: Option<serde_json::Value>,
+        collection: &str,
+        id: &str,
+        content: &str,
+        metadata: Option<serde_json::Value>,
     ) -> Result<()> {
-        Err(Error::Generic("Document storage not yet implemented".to_string()))
+        let _ = self.create_document(collection, id, content, metadata)?;
+        Ok(())
     }
 
-    /// Get document
-    pub fn get_document(&self, _collection: &str, _id: &str) -> Result<DocumentData> {
-        Err(Error::Generic("Document storage not yet implemented".to_string()))
-    }
-
-    /// Delete document
-    pub fn delete_document(&self, _collection: &str, _id: &str) -> Result<()> {
-        Err(Error::Generic("Document storage not yet implemented".to_string()))
-    }
-
-    /// Update document
-    pub fn update_document(
-        &self,
-        _collection: &str,
-        _id: &str,
-        _content: &str,
-        _metadata: Option<serde_json::Value>,
-    ) -> Result<()> {
-        Err(Error::Generic("Document storage not yet implemented".to_string()))
-    }
-
-    /// List documents in collection
-    pub fn list_documents(&self, _collection: &str) -> Result<Vec<DocumentMetadata>> {
-        Ok(vec![])
-    }
-
-    /// Search documents
-    pub fn search_documents(&self, _collection: &str, _query: &str) -> Result<Vec<DocumentData>> {
-        Ok(vec![])
-    }
-
-    /// Create collection
-    pub fn create_collection(&self, _name: &str) -> Result<()> {
-        Err(Error::Generic("Collections not yet implemented".to_string()))
-    }
-
-    /// Delete collection
-    pub fn delete_collection(&self, _name: &str) -> Result<()> {
-        Err(Error::Generic("Collections not yet implemented".to_string()))
-    }
-
-    /// List collections
-    pub fn list_collections(&self) -> Result<Vec<String>> {
-        Ok(vec![])
-    }
-
-    /// Batch create documents
-    pub fn batch_create_documents(&self, _collection: &str, _docs: Vec<DocumentData>) -> Result<Vec<String>> {
-        Err(Error::Generic(
-            "Batch document creation not yet implemented".to_string(),
-        ))
-    }
-
-    /// Batch infer schema
-    pub fn batch_infer_schema(&self, _data: Vec<Vec<Value>>) -> Result<Schema> {
-        Err(Error::Generic("Batch schema inference not yet implemented".to_string()))
-    }
-
-    /// Chat completion stream
-    pub fn chat_completion_stream(&self, _messages: Vec<(String, String)>) -> Result<String> {
-        Err(Error::Generic(
-            "Chat completion streaming not yet implemented".to_string(),
-        ))
-    }
-
-    /// Compare schemas
-    pub fn compare_schemas(&self, _schema1: &Schema, _schema2: &Schema) -> Result<serde_json::Value> {
-        Err(Error::Generic("Schema comparison not yet implemented".to_string()))
-    }
-
-    /// Create embeddings
-    pub fn create_embeddings(&self, _texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-        Err(Error::Generic("Embeddings not yet implemented".to_string()))
-    }
-
-    /// Create document (alias for store_document)
+    /// Create a document in `hdb_app.documents` and return its ID.
     pub fn create_document(
         &self,
-        _collection: &str,
-        _id: &str,
-        _content: &str,
-        _metadata: Option<serde_json::Value>,
+        collection: &str,
+        id: &str,
+        content: &str,
+        metadata: Option<serde_json::Value>,
     ) -> Result<String> {
-        Ok("document_id".to_string())
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let meta_map = match metadata {
+                Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
+                _ => std::collections::HashMap::new(),
+            };
+            let (doc, _) = crate::api::app_store::insert_document_and_chunks(
+                &sess, collection, id, content, &meta_map, None, false,
+            )?;
+            Ok(doc.id)
+        })
     }
 
-    /// Find similar documents
+    /// Batch create documents in `hdb_app.documents`.
+    pub fn batch_create_documents(&self, collection: &str, docs: Vec<DocumentData>) -> Result<Vec<String>> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let mut ids = Vec::with_capacity(docs.len());
+            for d in docs {
+                let meta_map = match d.metadata {
+                    Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
+                    _ => std::collections::HashMap::new(),
+                };
+                let (stored, _) = crate::api::app_store::insert_document_and_chunks(
+                    &sess, collection, &d.id, &d.content, &meta_map, None, false,
+                )?;
+                ids.push(stored.id);
+            }
+            Ok(ids)
+        })
+    }
+
+    /// Get a document by collection and ID.
+    pub fn get_document(&self, collection: &str, id: &str) -> Result<DocumentData> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let doc = crate::api::app_store::load_document(&sess, Some(collection), id)?
+                .ok_or_else(|| Error::query_execution(format!("Document '{id}' not found in '{collection}'")))?;
+            let chunks = crate::api::app_store::load_document_chunks(&sess, id)?;
+            Ok(crate::api::app_store::to_document_data(doc, &chunks))
+        })
+    }
+
+    /// Delete a document from `hdb_app.documents`.
+    pub fn delete_document(&self, collection: &str, id: &str) -> Result<()> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let _ = sess.exec(
+                "DELETE FROM hdb_app.document_chunks WHERE doc_id = $1 AND collection = $2",
+                &[Value::String(id.to_string()), Value::String(collection.to_string())],
+            )?;
+            let affected = sess.exec(
+                "DELETE FROM hdb_app.documents WHERE id = $1 AND collection = $2",
+                &[Value::String(id.to_string()), Value::String(collection.to_string())],
+            )?;
+            if affected == 0 {
+                return Err(Error::query_execution(format!(
+                    "Document '{id}' not found in '{collection}'"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    /// Update a document in `hdb_app.documents`.
+    pub fn update_document(
+        &self,
+        collection: &str,
+        id: &str,
+        content: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let meta_map = match metadata {
+                Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
+                _ => std::collections::HashMap::new(),
+            };
+            let now = chrono::Utc::now().to_rfc3339();
+            let affected = sess.exec(
+                "UPDATE hdb_app.documents SET content = $1, metadata = $2, updated_at = $3 \
+                 WHERE id = $4 AND collection = $5",
+                &[
+                    Value::String(content.to_string()),
+                    crate::api::app_store::encode_metadata_map(&meta_map),
+                    Value::String(now),
+                    Value::String(id.to_string()),
+                    Value::String(collection.to_string()),
+                ],
+            )?;
+            if affected == 0 {
+                return Err(Error::query_execution(format!(
+                    "Document '{id}' not found in '{collection}'"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    /// List documents in a collection.
+    pub fn list_documents(&self, collection: &str) -> Result<Vec<DocumentMetadata>> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let rows = sess.query(
+                "SELECT id, collection, owner, content, metadata, created_at, updated_at \
+                 FROM hdb_app.documents WHERE collection = $1 ORDER BY created_at ASC, id ASC",
+                &[Value::String(collection.to_string())],
+            )?;
+            Ok(rows
+                .iter()
+                .map(|r| crate::api::app_store::to_document_metadata(crate::api::app_store::parse_doc_row(r)))
+                .collect())
+        })
+    }
+
+    /// Search documents in a collection.
+    pub fn search_documents(&self, collection: &str, query: &str) -> Result<Vec<DocumentData>> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let hits =
+                crate::api::app_store::search_visible_documents(&sess, Some(collection), query, "hybrid", 20, None)?;
+            let mut out = Vec::with_capacity(hits.len());
+            for (doc, _) in hits {
+                let chunks = crate::api::app_store::load_document_chunks(&sess, &doc.id)?;
+                out.push(crate::api::app_store::to_document_data(doc, &chunks));
+            }
+            Ok(out)
+        })
+    }
+
+    /// List distinct document collections in `hdb_app.documents`.
+    pub fn list_collections(&self) -> Result<Vec<String>> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let rows = sess.query(
+                "SELECT DISTINCT collection FROM hdb_app.documents ORDER BY collection ASC",
+                &[],
+            )?;
+            Ok(rows
+                .iter()
+                .filter_map(|r| match r.values.first() {
+                    Some(Value::String(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect())
+        })
+    }
+
+    /// Delete all documents in `collection`.
+    pub fn delete_collection(&self, name: &str) -> Result<()> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            sess.exec(
+                "DELETE FROM hdb_app.document_chunks WHERE collection = $1",
+                &[Value::String(name.to_string())],
+            )?;
+            sess.exec(
+                "DELETE FROM hdb_app.documents WHERE collection = $1",
+                &[Value::String(name.to_string())],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Get chunks of a document (`(content, score)`).
+    pub fn get_document_chunks(&self, collection: &str, id: &str) -> Result<Vec<(String, f32)>> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            if crate::api::app_store::load_document(&sess, Some(collection), id)?.is_none() {
+                return Err(Error::query_execution(format!(
+                    "Document '{id}' not found in '{collection}'"
+                )));
+            }
+            let chunks = crate::api::app_store::load_document_chunks(&sess, id)?;
+            Ok(chunks.into_iter().map(|c| (c.content, 1.0)).collect())
+        })
+    }
+
+    /// Re-chunk a document into `chunk_size`-character segments.
+    pub fn rechunk_document(&self, collection: &str, id: &str, chunk_size: usize) -> Result<Vec<String>> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let doc = crate::api::app_store::load_document(&sess, Some(collection), id)?
+                .ok_or_else(|| Error::query_execution(format!("Document '{id}' not found in '{collection}'")))?;
+            let chunks = crate::api::app_store::rechunk_stored_document(
+                &sess,
+                &doc,
+                "sentence",
+                chunk_size,
+                chunk_size.min(50),
+                None,
+                self.ai_runtime.has_default_embedding(),
+            )?;
+            Ok(chunks.into_iter().map(|c| c.content).collect())
+        })
+    }
+
+    /// Find documents similar to `doc_id` in `collection`.
     pub fn find_similar_documents(
         &self,
-        _collection: &str,
-        _query: &str,
-        _limit: usize,
+        collection: &str,
+        doc_id: &str,
+        limit: usize,
     ) -> Result<Vec<(DocumentData, f32)>> {
-        Err(Error::Generic(
-            "Similar document search not yet implemented".to_string(),
-        ))
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let anchor = crate::api::app_store::load_document(&sess, Some(collection), doc_id)?
+                .ok_or_else(|| Error::query_execution(format!("Document '{doc_id}' not found in '{collection}'")))?;
+            let hits = crate::api::app_store::search_visible_documents(
+                &sess,
+                Some(collection),
+                &anchor.content,
+                "hybrid",
+                limit.saturating_add(1),
+                None,
+            )?;
+            let mut out = Vec::new();
+            for (d, score) in hits {
+                if d.id == doc_id {
+                    continue;
+                }
+                let chunks = crate::api::app_store::load_document_chunks(&sess, &d.id)?;
+                out.push((crate::api::app_store::to_document_data(d, &chunks), score));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            Ok(out)
+        })
     }
 
-    /// Fork agent session
-    pub fn fork_agent_session(&self, _session_id: &str, _new_name: &str) -> Result<AgentSession> {
-        Err(Error::Generic("Agent session forking not yet implemented".to_string()))
+    /// RAG search over `collection` returning `(document, score, context_excerpt)`.
+    pub fn rag_search(&self, collection: &str, query: &str, k: usize) -> Result<Vec<(DocumentData, f32, String)>> {
+        offload_statement(|| {
+            let sess = crate::api::app_store::AppSession::open_embedded(self)?;
+            let hits =
+                crate::api::app_store::search_visible_documents(&sess, Some(collection), query, "hybrid", k, None)?;
+            let mut out = Vec::with_capacity(hits.len());
+            for (doc, score) in hits {
+                let snippet: String = crate::api::app_store::build_highlights(&doc.content, query)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| doc.content.chars().take(240).collect());
+                let chunks = crate::api::app_store::load_document_chunks(&sess, &doc.id)?;
+                out.push((crate::api::app_store::to_document_data(doc, &chunks), score, snippet));
+            }
+            Ok(out)
+        })
     }
 
-    /// Generate schema from description
-    pub fn generate_schema_from_description(&self, _description: &str) -> Result<Schema> {
-        Err(Error::Generic(
-            "Schema generation from description not yet implemented".to_string(),
-        ))
-    }
+    /// Compare two table [`Schema`] definitions structurally.
+    pub fn compare_schemas(&self, schema1: &Schema, schema2: &Schema) -> Result<serde_json::Value> {
+        let map1: std::collections::BTreeMap<&str, &Column> =
+            schema1.columns.iter().map(|c| (c.name.as_str(), c)).collect();
+        let map2: std::collections::BTreeMap<&str, &Column> =
+            schema2.columns.iter().map(|c| (c.name.as_str(), c)).collect();
 
-    /// Get agent context
-    pub fn get_agent_context(&self, _session_id: &str) -> Result<serde_json::Value> {
-        Err(Error::Generic(
-            "Agent context retrieval not yet implemented".to_string(),
-        ))
-    }
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut modified = Vec::new();
 
-    /// Get chat model
-    pub fn get_chat_model(&self, _model_id: &str) -> Result<serde_json::Value> {
-        Err(Error::Generic("Chat model retrieval not yet implemented".to_string()))
-    }
+        for (name, c1) in &map1 {
+            match map2.get(name) {
+                None => removed.push(serde_json::json!({
+                    "column": name,
+                    "source_type": format!("{:?}", c1.data_type),
+                })),
+                Some(c2) if c1.data_type != c2.data_type || c1.nullable != c2.nullable => {
+                    modified.push(serde_json::json!({
+                        "column": name,
+                        "source_type": format!("{:?}", c1.data_type),
+                        "target_type": format!("{:?}", c2.data_type),
+                        "source_nullable": c1.nullable,
+                        "target_nullable": c2.nullable,
+                    }));
+                }
+                Some(_) => {}
+            }
+        }
+        for (name, c2) in &map2 {
+            if !map1.contains_key(name) {
+                added.push(serde_json::json!({
+                    "column": name,
+                    "target_type": format!("{:?}", c2.data_type),
+                }));
+            }
+        }
 
-    /// Get document chunks
-    pub fn get_document_chunks(&self, _collection: &str, _id: &str) -> Result<Vec<(String, f32)>> {
-        Err(Error::Generic("Document chunking not yet implemented".to_string()))
-    }
-
-    /// Infer schema
-    pub fn infer_schema(&self, _data: Vec<Vec<Value>>) -> Result<Schema> {
-        Err(Error::Generic("Schema inference not yet implemented".to_string()))
-    }
-
-    /// Infer schema from file
-    pub fn infer_schema_from_file(&self, _path: &str) -> Result<Schema> {
-        Err(Error::Generic(
-            "Schema inference from file not yet implemented".to_string(),
-        ))
-    }
-
-    /// Instantiate schema template
-    pub fn instantiate_schema_template(&self, _template_name: &str, _params: serde_json::Value) -> Result<Schema> {
-        Err(Error::Generic(
-            "Schema template instantiation not yet implemented".to_string(),
-        ))
-    }
-
-    /// List chat models
-    pub fn list_chat_models(&self) -> Result<Vec<serde_json::Value>> {
-        Ok(vec![])
-    }
-
-    /// List schema templates
-    pub fn list_schema_templates(&self) -> Result<Vec<serde_json::Value>> {
-        Ok(vec![])
-    }
-
-    /// Optimize schema
-    pub fn optimize_schema(&self, _schema: &Schema) -> Result<Schema> {
-        Err(Error::Generic("Schema optimization not yet implemented".to_string()))
-    }
-
-    /// Validate schema
-    pub fn validate_schema(&self, _schema: &Schema) -> Result<bool> {
-        Err(Error::Generic("Schema validation not yet implemented".to_string()))
-    }
-
-    /// RAG search (Retrieval Augmented Generation)
-    pub fn rag_search(&self, _collection: &str, _query: &str, _k: usize) -> Result<Vec<(DocumentData, f32, String)>> {
-        Err(Error::Generic("RAG search not yet implemented".to_string()))
-    }
-
-    /// Rechunk document
-    pub fn rechunk_document(&self, _collection: &str, _id: &str, _chunk_size: usize) -> Result<Vec<String>> {
-        Err(Error::Generic("Document rechunking not yet implemented".to_string()))
-    }
-
-    /// Search agent memory
-    pub fn search_agent_memory(&self, _session_id: &str, _query: &str) -> Result<Vec<(AgentMessage, f32)>> {
-        Err(Error::Generic("Agent memory search not yet implemented".to_string()))
-    }
-
-    /// Summarize agent memory
-    pub fn summarize_agent_memory(&self, _session_id: &str) -> Result<String> {
-        Err(Error::Generic(
-            "Agent memory summarization not yet implemented".to_string(),
-        ))
+        let is_compatible = removed.is_empty() && modified.is_empty();
+        Ok(serde_json::json!({
+            "added": added,
+            "removed": removed,
+            "modified": modified,
+            "is_compatible": is_compatible,
+        }))
     }
 
     // --- Convenience API ---
@@ -33102,6 +33607,7 @@ impl EmbeddedDatabase {
             config: self.config.clone(),
             // Shared: a reload reaches the trigger's handle too.
             runtime_config: std::sync::Arc::clone(&self.runtime_config),
+            ai_runtime: std::sync::Arc::clone(&self.ai_runtime),
             current_transaction: self.current_transaction.clone(),
             global_txn_active: self.global_txn_active.clone(),
             // Shared, not reset: a trigger / `CALL` / UDF body re-enters the

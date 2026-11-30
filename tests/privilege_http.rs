@@ -254,8 +254,7 @@ async fn a_role_reaches_the_sql_endpoints_only() {
         ("DELETE", "/v1/branches/b1", None),
         ("GET", "/v1/branches/main/tables", None),
         ("GET", "/v1/vectors/stores", None),
-        ("GET", "/v1/documents/", None),
-        ("GET", "/v1/agents/memory", None),
+        // `/v1/documents/*` and `/v1/agents/memory*` now run as SQL endpoints over `hdb_app.*` (tested below).
         ("GET", "/v1/queries/", None),
         (
             "POST",
@@ -280,6 +279,11 @@ async fn a_role_reaches_the_sql_endpoints_only() {
     )
     .await;
     assert_eq!(rpc_denied.0, StatusCode::FORBIDDEN, "{rpc_denied:?}");
+    // `/v1/documents/` and `/v1/agents/memory` enforce SQL grants on `hdb_app.*` (`403` for ungranted `reader`).
+    for app_path in ["/v1/documents/", "/v1/agents/memory"] {
+        let app_denied = call(&router, Some("reader"), "GET", app_path, None).await;
+        assert_eq!(app_denied.0, StatusCode::FORBIDDEN, "{app_path}: {app_denied:?}");
+    }
     // The pages that describe the server stay readable.
     let (status, _) = call(&router, Some("reader"), "GET", "/version", None).await;
     assert_eq!(status, StatusCode::OK);

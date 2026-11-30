@@ -2,6 +2,7 @@
 //!
 //! Provides HTTP REST API endpoints for database operations.
 
+pub mod app_store;
 pub mod auth_bridge;
 pub mod change_notifier;
 pub mod handlers;
