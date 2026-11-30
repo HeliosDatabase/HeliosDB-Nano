@@ -4341,6 +4341,27 @@ impl Evaluator {
                 let b_i = i64::from(*b);
                 a.cmp(&b_i)
             }
+            (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
+            (Value::Bytes(a), Value::String(b)) => {
+                let b_bytes = b
+                    .strip_prefix("\\x")
+                    .or_else(|| b.strip_prefix("\\X"))
+                    .and_then(|h| hex::decode(h).ok());
+                match b_bytes {
+                    Some(decoded) => a.as_slice().cmp(decoded.as_slice()),
+                    None => a.as_slice().cmp(b.as_bytes()),
+                }
+            }
+            (Value::String(a), Value::Bytes(b)) => {
+                let a_bytes = a
+                    .strip_prefix("\\x")
+                    .or_else(|| a.strip_prefix("\\X"))
+                    .and_then(|h| hex::decode(h).ok());
+                match a_bytes {
+                    Some(decoded) => decoded.as_slice().cmp(b.as_slice()),
+                    None => a.as_bytes().cmp(b.as_slice()),
+                }
+            }
 
             _ => {
                 return Err(Error::query_execution(format!(

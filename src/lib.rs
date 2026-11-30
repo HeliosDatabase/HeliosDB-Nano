@@ -5479,8 +5479,44 @@ impl EmbeddedDatabase {
     /// context-active reader can reach it. Entries cached *before* a context
     /// was ever set (the poisoned-pre-existing-entry case) need no migration or
     /// epoch bump for the same reason: the read gate makes them inert.
+    /// Estimate byte footprint of `rows` up to `limit` (stopping early once `> limit`).
+    pub(crate) fn approx_rows_bytes(rows: &[Tuple], limit: usize) -> usize {
+        let mut total = 32usize;
+        for row in rows {
+            total = total.saturating_add(24 + row.values.len().saturating_mul(16));
+            if total > limit {
+                return total;
+            }
+            for val in &row.values {
+                let payload = match val {
+                    Value::Null | Value::ColumnarRef => 0,
+                    Value::Boolean(_) => 1,
+                    Value::Int2(_) => 2,
+                    Value::Int4(_) | Value::Float4(_) | Value::Date(_) => 4,
+                    Value::Int8(_) | Value::Float8(_) | Value::Timestamp(_) | Value::Time(_) | Value::Interval(_) => 8,
+                    Value::Uuid(_) => 16,
+                    Value::String(s) | Value::Json(s) | Value::Numeric(s) => s.len(),
+                    Value::Bytes(b) => b.len(),
+                    Value::Vector(v) => v.len().saturating_mul(4),
+                    Value::Array(items) => items.len().saturating_mul(24),
+                    Value::DictRef { .. } => 8,
+                    Value::CasRef { .. } => 32,
+                };
+                total = total.saturating_add(payload);
+                if total > limit {
+                    return total;
+                }
+            }
+        }
+        total
+    }
+
     fn cache_query_result(&self, sql: &str, results: &[Tuple], cache_epoch: ResultCacheEpoch) {
         if self.result_cache_bypassed() {
+            return;
+        }
+        let max_entry = self.storage.config().performance.result_cache_max_entry_bytes;
+        if max_entry == 0 || Self::approx_rows_bytes(results, max_entry) > max_entry {
             return;
         }
         // Row-locking queries (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`)
@@ -5609,6 +5645,33 @@ impl EmbeddedDatabase {
             || self.storage.is_branch_active()
             || crate::privileges::access::role_override_active()
             || !sql::params::null_ordering_is_postgres()
+            || !sql::params::row_security_enabled()
+            || !crate::session_search_path_tls().is_empty()
+            || self.storage.config().performance.result_cache_max_bytes == 0
+            || self.storage.config().performance.result_cache_max_entry_bytes == 0
+    }
+
+    /// True if `sql` is non-deterministic, row-locking, or inspects live session/lock/audit state
+    /// and therefore must never be served from or stored in the wire result cache.
+    pub(crate) fn is_wire_cache_unfit_sql(sql: &str) -> bool {
+        if Self::query_is_non_deterministic(sql) {
+            return true;
+        }
+        let trimmed = sql.trim_start();
+        if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"EXPLAIN") {
+            return true;
+        }
+        sql.as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"for ") || w.eq_ignore_ascii_case(b"lock"))
+            && {
+                let upper = sql.to_ascii_uppercase();
+                upper.contains("FOR UPDATE")
+                    || upper.contains("FOR SHARE")
+                    || upper.contains("FOR NO KEY UPDATE")
+                    || upper.contains("FOR KEY SHARE")
+                    || upper.contains("LOCK IN SHARE MODE")
+            }
     }
 
     /// Drop cached query results if the storage catalog changed since the last cache
@@ -5675,7 +5738,7 @@ impl EmbeddedDatabase {
 
     /// What makes a statement's result unfit for the result cache
     /// ([`Self::query_is_non_deterministic`]): text it contains in any ASCII case.
-    const NON_DETERMINISTIC_MARKERS: [&[u8]; 34] = [
+    const NON_DETERMINISTIC_MARKERS: [&[u8]; 43] = [
         // GH#40: `pg_notify` sends a notification on every call.
         b"PG_NOTIFY".as_slice(),
         // GH#47: a setting is written, and read, on every call.
@@ -5762,6 +5825,15 @@ impl EmbeddedDatabase {
         // covers `hdb_branch_diff_summary`.)
         b"HDB_BRANCH_DIFF".as_slice(),
         b"PG_COMPARE_BRANCHES".as_slice(),
+        b"PG_CANCEL_BACKEND".as_slice(),
+        b"PG_TERMINATE_BACKEND".as_slice(),
+        b"PG_BLOCKING_PIDS".as_slice(),
+        b"PG_LOCKS".as_slice(),
+        b"HDB_SESSIONS".as_slice(),
+        b"HDB_LOCKS".as_slice(),
+        b"HDB_AUDIT".as_slice(),
+        b"PG_SLEEP".as_slice(),
+        b"PROCESSLIST".as_slice(),
     ];
 
     /// Check if a SQL statement is a transaction control statement.
@@ -29411,7 +29483,11 @@ impl EmbeddedDatabase {
         })
     }
 
-    fn enforce_session_result_limits(&self, session_id: crate::session::SessionId, rows: &[Tuple]) -> Result<()> {
+    pub(crate) fn enforce_session_result_limits(
+        &self,
+        session_id: crate::session::SessionId,
+        rows: &[Tuple],
+    ) -> Result<()> {
         let Ok(session_lock) = self.session_manager.get_session(session_id) else {
             return Ok(());
         };

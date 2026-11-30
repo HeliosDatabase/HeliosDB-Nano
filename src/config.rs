@@ -2494,6 +2494,12 @@ pub struct PerformanceConfig {
     /// `0` = use the built-in default. Default 1024 (1 GB).
     #[serde(default = "default_join_memory_limit_mb")]
     pub join_memory_limit_mb: usize,
+    /// Maximum total bytes held by the PostgreSQL wire query result cache (`0` disables caching).
+    #[serde(default = "default_result_cache_max_bytes")]
+    pub result_cache_max_bytes: usize,
+    /// Maximum approximate bytes of a single cached query result entry (`0` disables caching).
+    #[serde(default = "default_result_cache_max_entry_bytes")]
+    pub result_cache_max_entry_bytes: usize,
 }
 
 fn default_insert_select_txn_batch_rows() -> usize {
@@ -2502,6 +2508,14 @@ fn default_insert_select_txn_batch_rows() -> usize {
 
 fn default_join_memory_limit_mb() -> usize {
     1024
+}
+
+fn default_result_cache_max_bytes() -> usize {
+    16 * 1024 * 1024
+}
+
+fn default_result_cache_max_entry_bytes() -> usize {
+    1024 * 1024
 }
 
 impl Default for PerformanceConfig {
@@ -2516,6 +2530,8 @@ impl Default for PerformanceConfig {
             copy_phase_stats: false,
             insert_select_txn_batch_rows: default_insert_select_txn_batch_rows(),
             join_memory_limit_mb: default_join_memory_limit_mb(),
+            result_cache_max_bytes: default_result_cache_max_bytes(),
+            result_cache_max_entry_bytes: default_result_cache_max_entry_bytes(),
         }
     }
 }

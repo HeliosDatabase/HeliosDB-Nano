@@ -63,6 +63,7 @@ pub(super) fn utility_tag(stmt: &str) -> Option<String> {
         "LOCK" => return Some("LOCK TABLE".into()),
         "CHECKPOINT" => return Some("CHECKPOINT".into()),
         "LOAD" => return Some("LOAD".into()),
+        "EXPLAIN" => return Some("EXPLAIN".into()),
         "DISCARD" => {
             // PostgreSQL: DISCARD ALL / PLANS / SEQUENCES / TEMP are tagged by the target.
             return Some(

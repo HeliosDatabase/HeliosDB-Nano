@@ -417,6 +417,46 @@ impl BranchBinding {
 /// Session-scoped state shared between the session and the statement currently
 /// running on its behalf. See the module docs for why it is an `Arc` and not a
 /// set of plain `Session` fields.
+/// Per-session PostgreSQL wire output formatting settings (`DateStyle`, `TimeZone`,
+/// `IntervalStyle`, `bytea_output`, `extra_float_digits`, `client_encoding`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WireFormatSettings {
+    pub datestyle: String,
+    pub timezone: String,
+    pub timezone_offset_secs: i32,
+    pub intervalstyle: String,
+    pub bytea_output: String,
+    pub extra_float_digits: i32,
+    pub client_encoding: String,
+}
+
+impl Default for WireFormatSettings {
+    fn default() -> Self {
+        Self {
+            datestyle: "ISO, MDY".to_string(),
+            timezone: "UTC".to_string(),
+            timezone_offset_secs: 0,
+            intervalstyle: "postgres".to_string(),
+            bytea_output: "hex".to_string(),
+            extra_float_digits: 1,
+            client_encoding: "UTF8".to_string(),
+        }
+    }
+}
+
+impl WireFormatSettings {
+    /// True when every wire output formatting knob matches the default fast path.
+    pub fn is_default(&self) -> bool {
+        self.datestyle == "ISO, MDY"
+            && self.timezone == "UTC"
+            && self.timezone_offset_secs == 0
+            && self.intervalstyle == "postgres"
+            && self.bytea_output == "hex"
+            && self.extra_float_digits >= 1
+            && self.client_encoding == "UTF8"
+    }
+}
+
 #[derive(Debug)]
 pub struct SessionScopedState {
     /// Who this session's statements are checked as (the network mark,
@@ -631,6 +671,10 @@ pub struct SessionScopedState {
     terminate_tx: tokio::sync::watch::Sender<bool>,
     /// Optional teardown hook for non-wire sessions (`EmbeddedDatabase::create_session`, HTTP, MCP).
     on_terminate: TerminateHook,
+    /// Fast-path mirror (`true` when `wire_format` differs from defaults).
+    wire_format_nondefault: AtomicBool,
+    /// Per-session PostgreSQL wire output formatting settings.
+    wire_format: parking_lot::RwLock<WireFormatSettings>,
 }
 
 #[derive(Default)]
@@ -727,6 +771,8 @@ impl SessionScopedState {
             terminated: AtomicBool::new(false),
             terminate_tx,
             on_terminate: TerminateHook::default(),
+            wire_format_nondefault: AtomicBool::new(false),
+            wire_format: parking_lot::RwLock::new(WireFormatSettings::default()),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
         state
@@ -798,6 +844,8 @@ impl SessionScopedState {
             terminated: AtomicBool::new(false),
             terminate_tx,
             on_terminate: TerminateHook::default(),
+            wire_format_nondefault: AtomicBool::new(false),
+            wire_format: parking_lot::RwLock::new(WireFormatSettings::default()),
         })
     }
 
@@ -1028,6 +1076,40 @@ impl SessionScopedState {
         let init = self.initial_isolation_code.load(Ordering::Relaxed);
         self.default_isolation_code.store(init, Ordering::Relaxed);
         self.default_read_only.store(false, Ordering::Relaxed);
+        self.reset_wire_format();
+    }
+
+    /// Return the session's PostgreSQL wire formatting settings (`O(1)` lock-free when default).
+    #[inline]
+    pub fn wire_format(&self) -> WireFormatSettings {
+        if !self.wire_format_nondefault.load(Ordering::Relaxed) {
+            return WireFormatSettings::default();
+        }
+        self.wire_format.read().clone()
+    }
+
+    /// Return `Some(settings)` only when at least one wire formatting setting differs from defaults.
+    #[inline]
+    pub fn wire_format_if_nondefault(&self) -> Option<WireFormatSettings> {
+        if !self.wire_format_nondefault.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = self.wire_format.read();
+        (!guard.is_default()).then(|| guard.clone())
+    }
+
+    /// Update the session's PostgreSQL wire formatting settings.
+    pub fn set_wire_format(&self, next: WireFormatSettings) {
+        let nondefault = !next.is_default();
+        *self.wire_format.write() = next;
+        self.wire_format_nondefault.store(nondefault, Ordering::Relaxed);
+    }
+
+    /// Reset PostgreSQL wire formatting settings back to stock defaults.
+    pub fn reset_wire_format(&self) {
+        if self.wire_format_nondefault.swap(false, Ordering::Relaxed) {
+            *self.wire_format.write() = WireFormatSettings::default();
+        }
     }
 
     /// This session's override for `name`, if it has one.

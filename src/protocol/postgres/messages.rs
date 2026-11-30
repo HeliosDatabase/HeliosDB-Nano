@@ -50,6 +50,7 @@ pub enum BackendMessageType {
     ParameterDescription = b't',
     ParameterStatus = b'S',
     ParseComplete = b'1',
+    PortalSuspended = b's',
     ReadyForQuery = b'Z',
     RowDescription = b'T',
     CopyInResponse = b'G',
@@ -164,9 +165,11 @@ pub enum BackendMessage {
         detail: Option<String>,
         hint: Option<String>,
         position: Option<i32>,
-        /// `s` and `t`: optional PostgreSQL schema and table names (e.g. on 40001).
+        /// `s`, `t`, `c`, `n`: optional PostgreSQL schema, table, column, and constraint names.
         schema_name: Option<String>,
         table_name: Option<String>,
+        column_name: Option<String>,
+        constraint_name: Option<String>,
         /// `F` and `R`: the PostgreSQL source file and routine that raises the
         /// same error, where a driver keys its recovery on them (decision 2(h):
         /// asyncpg and pgjdbc re-prepare on `R = RevalidateCachedQuery`).
@@ -201,6 +204,9 @@ pub enum BackendMessage {
 
     /// Parse complete
     ParseComplete,
+
+    /// Portal suspended (`Execute` hit `max_rows > 0` before exhausting the portal)
+    PortalSuspended,
 
     /// Ready for query
     ReadyForQuery { status: TransactionStatus },
@@ -715,6 +721,8 @@ impl BackendMessage {
                 position,
                 schema_name,
                 table_name,
+                column_name,
+                constraint_name,
                 source,
             } => {
                 buf.put_u8(BackendMessageType::ErrorResponse as u8);
@@ -742,6 +750,12 @@ impl BackendMessage {
                 }
                 if let Some(t) = table_name {
                     len += 1 + t.len() + 1; // t field
+                }
+                if let Some(c) = column_name {
+                    len += 1 + c.len() + 1; // c field
+                }
+                if let Some(n) = constraint_name {
+                    len += 1 + n.len() + 1; // n field
                 }
                 if let Some((file, routine)) = source {
                     len += 1 + file.len() + 1; // F field
@@ -782,6 +796,14 @@ impl BackendMessage {
                     buf.put_u8(b't');
                     write_cstring(buf, t);
                 }
+                if let Some(c) = column_name {
+                    buf.put_u8(b'c');
+                    write_cstring(buf, c);
+                }
+                if let Some(n) = constraint_name {
+                    buf.put_u8(b'n');
+                    write_cstring(buf, n);
+                }
                 if let Some((file, routine)) = source {
                     buf.put_u8(b'F');
                     write_cstring(buf, file);
@@ -790,6 +812,10 @@ impl BackendMessage {
                 }
 
                 buf.put_u8(0); // Terminator
+            }
+            BackendMessage::PortalSuspended => {
+                buf.put_u8(BackendMessageType::PortalSuspended as u8);
+                buf.put_i32(4);
             }
             BackendMessage::CopyInResponse {
                 overall_format,
@@ -971,6 +997,8 @@ mod tests {
                     position,
                     schema_name: Some("public".to_string()),
                     table_name: Some("accounts".to_string()),
+                    column_name: Some("email".to_string()),
+                    constraint_name: Some("accounts_email_key".to_string()),
                     source,
                 }
                 .encode(&mut buf);
