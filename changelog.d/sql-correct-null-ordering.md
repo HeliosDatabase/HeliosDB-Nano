@@ -1,0 +1,3 @@
+- Add `null_ordering` session setting (`'postgres'` default, `'legacy'` option) with `SET` / `SHOW` / `RESET` support.
+- Apply `null_ordering` across `ORDER BY`, Top-K, ordered index scans, window `ORDER BY` (including `RANGE`/`GROUPS` and `CUME_DIST`), `DISTINCT ON`, and aggregate `ORDER BY` (`array_agg` / `json_agg` / `string_agg`).
+- Keep MySQL wire sessions on MySQL NULL-ordering rules (`NULLS FIRST` ascending, `NULLS LAST` descending) unless explicit `NULLS FIRST` / `NULLS LAST` is specified.

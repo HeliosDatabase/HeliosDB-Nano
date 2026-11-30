@@ -244,10 +244,12 @@ fn order_by_limit_nulls_beyond_first_batch_still_sort_first() {
     }
     db.execute("CREATE INDEX idx_nb_name ON nb_indexed(name)").unwrap();
 
+    // Updated for null_ordering='postgres' default: use explicit NULLS FIRST to
+    // keep testing the empty-string-before-NULL-key batching edge case.
     for sql in [
-        "SELECT id, name FROM {T} ORDER BY name LIMIT 10",
-        "SELECT id, name FROM {T} ORDER BY name LIMIT 20",
-        "SELECT id, name FROM {T} ORDER BY name LIMIT 10 OFFSET 8",
+        "SELECT id, name FROM {T} ORDER BY name NULLS FIRST LIMIT 10",
+        "SELECT id, name FROM {T} ORDER BY name NULLS FIRST LIMIT 20",
+        "SELECT id, name FROM {T} ORDER BY name NULLS FIRST LIMIT 10 OFFSET 8",
     ] {
         let indexed = db.query(&sql.replace("{T}", "nb_indexed"), &[]).unwrap();
         let twin = db.query(&sql.replace("{T}", "nb_twin"), &[]).unwrap();
@@ -257,7 +259,7 @@ fn order_by_limit_nulls_beyond_first_batch_still_sort_first() {
     }
     // With 12 NULLs present, LIMIT 10 must be entirely NULL-keyed rows.
     let rows = db
-        .query("SELECT name FROM nb_indexed ORDER BY name LIMIT 10", &[])
+        .query("SELECT name FROM nb_indexed ORDER BY name NULLS FIRST LIMIT 10", &[])
         .unwrap();
     assert!(
         rows.iter().all(|t| matches!(t.values.first(), Some(Value::Null))),

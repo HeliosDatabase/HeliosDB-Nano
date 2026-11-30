@@ -212,8 +212,30 @@ impl AggregateOperator {
 
         match expr {
             LogicalExpr::AggregateFunction { fun, args, distinct } => {
-                // For now, only support single-argument aggregates
-                if args.len() != 1 {
+                let order_specs = if args.len() == 2 {
+                    if let Some(LogicalExpr::ScalarFunction { fun: mf, args: margs }) = args.get(1) {
+                        if mf == "__hdb_agg_order" && margs.len().is_multiple_of(2) {
+                            let mut specs = Vec::with_capacity(margs.len() / 2);
+                            for pair in margs.chunks_exact(2) {
+                                let (Some(LogicalExpr::Literal(Value::Boolean(asc))), Some(key_expr)) =
+                                    (pair.first(), pair.get(1))
+                                else {
+                                    return Err(Error::query_execution("Malformed aggregate ORDER BY specification"));
+                                };
+                                specs.push((*asc, key_expr));
+                            }
+                            Some(specs)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if args.len() != 1 && order_specs.is_none() {
                     return Err(Error::query_execution(
                         "Aggregate functions must have exactly one argument",
                     ));
@@ -224,20 +246,56 @@ impl AggregateOperator {
                     .ok_or_else(|| Error::query_execution("Aggregate function has no arguments"))?;
 
                 // Special case: COUNT(*)
-                if matches!(fun, AggregateFunction::Count) && matches!(arg_expr, LogicalExpr::Wildcard) {
+                if matches!(fun, AggregateFunction::Count)
+                    && matches!(arg_expr, LogicalExpr::Wildcard)
+                    && order_specs.is_none()
+                {
                     return Ok(Value::Int8(tuples.len() as i64));
                 }
 
-                // Evaluate argument for each tuple
-                let values: Result<Vec<Value>> =
-                    tuples.iter().map(|tuple| evaluator.evaluate(arg_expr, tuple)).collect();
-                let mut values = values?;
-
-                // Handle DISTINCT
-                if *distinct {
-                    values.sort_by(|a, b| compare_values(a, b));
-                    values.dedup();
-                }
+                // Evaluate argument (and sort keys when ORDER BY is present)
+                let mut values: Vec<Value> = if let Some(specs) = order_specs {
+                    let mut keyed: Vec<(Value, Vec<Value>)> = Vec::with_capacity(tuples.len());
+                    for tuple in tuples {
+                        let val = evaluator.evaluate(arg_expr, tuple)?;
+                        let mut keys = Vec::with_capacity(specs.len());
+                        for (_, key_expr) in &specs {
+                            keys.push(evaluator.evaluate(key_expr, tuple)?);
+                        }
+                        keyed.push((val, keys));
+                    }
+                    keyed.sort_by(|(_, ka), (_, kb)| {
+                        for ((asc, _), (a, b)) in specs.iter().zip(ka.iter().zip(kb.iter())) {
+                            let cmp = compare_values(a, b);
+                            if cmp != std::cmp::Ordering::Equal {
+                                return if *asc { cmp } else { cmp.reverse() };
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    });
+                    let vals: Vec<Value> = keyed.into_iter().map(|(v, _)| v).collect();
+                    if *distinct {
+                        let mut deduped = Vec::with_capacity(vals.len());
+                        let mut seen = std::collections::HashSet::with_capacity(vals.len());
+                        for v in vals {
+                            if seen.insert(v.clone()) {
+                                deduped.push(v);
+                            }
+                        }
+                        deduped
+                    } else {
+                        vals
+                    }
+                } else {
+                    let evaluated: Result<Vec<Value>> =
+                        tuples.iter().map(|tuple| evaluator.evaluate(arg_expr, tuple)).collect();
+                    let mut vals = evaluated?;
+                    if *distinct {
+                        vals.sort_by(|a, b| compare_values(a, b));
+                        vals.dedup();
+                    }
+                    vals
+                };
 
                 // Filter out NULLs (except for COUNT)
                 if !matches!(fun, AggregateFunction::Count) {

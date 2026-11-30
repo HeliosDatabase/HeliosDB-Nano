@@ -753,6 +753,8 @@ pub(super) struct OrderedTopkSpec<'p> {
     pub(super) index_name: String,
     /// Total index entries (== table row count, per the completeness gate).
     entry_count: u64,
+    /// True when `NULLS LAST` was requested (`[IsNull(col), col]` ASC).
+    nulls_last: bool,
     /// Encoded iteration bounds from a range predicate on the sort column.
     lower: Option<(Vec<u8>, bool)>,
     upper: Option<(Vec<u8>, bool)>,
@@ -1018,7 +1020,54 @@ impl<'a> Executor<'a> {
         }
 
         let spec_input = if project_wrap.is_some() { input } else { sort_input };
-        if let Some(spec) = self.direct_topk_project_spec(spec_input, &sort_exprs)? {
+        let (effective_sort_exprs, effective_asc) = if sort_exprs
+            .iter()
+            .any(|e| matches!(e, crate::sql::LogicalExpr::IsNull { is_null: true, .. }))
+        {
+            let base_scan = match spec_input {
+                LogicalPlan::Project { input, .. } => match input.as_ref() {
+                    LogicalPlan::Sort { input, .. } => input.as_ref(),
+                    other => other,
+                },
+                other => other,
+            };
+            if let Some((_, scan_schema)) = self.direct_topk_scan_schema(base_scan)? {
+                let mut stripped_exprs = Vec::with_capacity(sort_exprs.len());
+                let mut stripped_asc = Vec::with_capacity(asc.len());
+                let mut idx = 0usize;
+                while let (Some(expr), Some(&dir)) = (sort_exprs.get(idx), asc.get(idx)) {
+                    if let crate::sql::LogicalExpr::IsNull {
+                        expr: inner,
+                        is_null: true,
+                    } = expr
+                    {
+                        if sort_exprs.get(idx + 1) == Some(inner.as_ref()) {
+                            if let crate::sql::LogicalExpr::Column { table, name } = inner.as_ref() {
+                                if let Some(col_idx) = scan_schema.get_qualified_column_index(table.as_deref(), name) {
+                                    if scan_schema
+                                        .columns
+                                        .get(col_idx)
+                                        .is_some_and(|c| !c.nullable || c.primary_key)
+                                    {
+                                        idx += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    stripped_exprs.push(expr.clone());
+                    stripped_asc.push(dir);
+                    idx += 1;
+                }
+                (stripped_exprs, stripped_asc)
+            } else {
+                (sort_exprs, asc)
+            }
+        } else {
+            (sort_exprs, asc)
+        };
+        if let Some(spec) = self.direct_topk_project_spec(spec_input, &effective_sort_exprs)? {
             if self.txn_forces_slow_reads_for_table(&spec.table_name) {
                 return Ok(None);
             }
@@ -1027,7 +1076,7 @@ impl<'a> Executor<'a> {
                 &spec.scan_schema,
                 &spec.output_columns,
                 &spec.sort_columns,
-                &asc,
+                &effective_asc,
                 limit.saturating_add(offset),
             )? {
                 tuples
@@ -1036,7 +1085,7 @@ impl<'a> Executor<'a> {
                 &spec.scan_schema,
                 &spec.output_columns,
                 &spec.sort_columns,
-                &asc,
+                &effective_asc,
                 limit.saturating_add(offset),
             )? {
                 tuples
@@ -1079,16 +1128,24 @@ impl<'a> Executor<'a> {
         let Some((sort_exprs, sort_asc, sort_input, project_wrap)) = Self::extract_sort_for_topk(input) else {
             return Ok(None);
         };
-        // Single ascending key only; DESC needs reverse iteration (future work).
-        if sort_exprs.len() != 1 || sort_asc.len() != 1 || !sort_asc[0] {
-            return Ok(None);
-        }
+        // Single ascending key: either `[col]` (NULLS FIRST) or `[IsNull(col), col]` (NULLS LAST).
+        let (sort_expr_col, nulls_last) = match (sort_exprs.as_slice(), sort_asc.as_slice()) {
+            ([col_expr], [true]) => (col_expr, false),
+            (
+                [LogicalExpr::IsNull {
+                    expr: inner,
+                    is_null: true,
+                }, col_expr],
+                [true, true],
+            ) if inner.as_ref() == col_expr => (col_expr, true),
+            _ => return Ok(None),
+        };
         if let Some((_, _, distinct, distinct_on)) = &project_wrap {
             if *distinct || distinct_on.is_some() {
                 return Ok(None);
             }
         }
-        let LogicalExpr::Column { name: sort_column, .. } = &sort_exprs[0] else {
+        let LogicalExpr::Column { name: sort_column, .. } = sort_expr_col else {
             return Ok(None);
         };
 
@@ -1199,6 +1256,7 @@ impl<'a> Executor<'a> {
             column_name: column.name.clone(),
             index_name,
             entry_count,
+            nulls_last,
             lower,
             upper,
         }))
@@ -1236,6 +1294,7 @@ impl<'a> Executor<'a> {
             column_name,
             index_name,
             entry_count,
+            nulls_last,
             lower,
             upper,
         } = spec;
@@ -1337,26 +1396,36 @@ impl<'a> Executor<'a> {
                     continue;
                 }
                 non_null.push(tuple);
-                if nulls_complete && null_head.len() + non_null.len() >= k_target {
+                if nulls_last {
+                    if non_null.len() >= k_target {
+                        break;
+                    }
+                } else if nulls_complete && null_head.len() + non_null.len() >= k_target {
                     break;
                 }
             }
-            // Enough rows only counts as done once every NULL row is in hand
-            // (`nulls_complete`), or when NULLs alone already fill the top-k:
-            // empty-string keys sort BEFORE the NULL key, so a batch can hit
-            // `k_target` on ""-rows while NULL rows (which precede them in
-            // the output) are still unfetched beyond `fetch_k`.
             if exhausted
                 || fetch_k >= total
-                || (null_head.len() + non_null.len() >= k_target && (nulls_complete || null_head.len() >= k_target))
+                || (nulls_last && non_null.len() >= k_target)
+                || (!nulls_last
+                    && null_head.len() + non_null.len() >= k_target
+                    && (nulls_complete || null_head.len() >= k_target))
             {
                 break;
             }
             fetch_k = fetch_k.saturating_mul(4).min(total);
         }
-        // NULLS FIRST (engine ASC semantics), then values in index order.
-        let mut ordered = null_head;
-        ordered.append(&mut non_null);
+        let mut ordered = if nulls_last {
+            let mut out = non_null;
+            if out.len() < k_target {
+                out.append(&mut null_head);
+            }
+            out
+        } else {
+            let mut out = null_head;
+            out.append(&mut non_null);
+            out
+        };
         ordered.truncate(k_target);
 
         tracing::debug!(
@@ -3211,6 +3280,9 @@ impl<'a> Executor<'a> {
         else {
             return Ok(None);
         };
+        if args.len() != 1 {
+            return Ok(None);
+        }
         let Some(arg) = args.first() else {
             return Ok(None);
         };
@@ -3870,6 +3942,9 @@ impl<'a> Executor<'a> {
         let LogicalExpr::AggregateFunction { fun, args, distinct } = expr else {
             return None;
         };
+        if args.len() != 1 {
+            return None;
+        }
         let arg = args.first()?;
         match fun {
             AggregateFunction::Count if !distinct && matches!(arg, LogicalExpr::Wildcard) => {

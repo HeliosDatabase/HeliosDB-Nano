@@ -827,7 +827,33 @@ pub(super) fn ordered_detect<'p>(executor: &Executor<'_>, input: &'p LogicalPlan
         return Ok(None);
     }
     let parameters = executor.parameters();
-    let sort_keys: Vec<LogicalExpr> = sort_exprs.iter().map(|e| normalize_expr(e, parameters)).collect();
+    let mut stripped_sort = Vec::with_capacity(sort_exprs.len());
+    let mut s_idx = 0usize;
+    while let Some(expr) = sort_exprs.get(s_idx) {
+        if let LogicalExpr::IsNull {
+            expr: inner,
+            is_null: true,
+        } = expr
+        {
+            if sort_exprs.get(s_idx + 1) == Some(inner.as_ref()) {
+                if let LogicalExpr::Column { table, name } = inner.as_ref() {
+                    if let Some(col_idx) = schema.get_qualified_column_index(table.as_deref(), name) {
+                        if schema
+                            .columns
+                            .get(col_idx)
+                            .is_some_and(|c| !c.nullable || c.primary_key)
+                        {
+                            s_idx += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        stripped_sort.push(expr);
+        s_idx += 1;
+    }
+    let sort_keys: Vec<LogicalExpr> = stripped_sort.iter().map(|e| normalize_expr(e, parameters)).collect();
     let conjuncts = predicate
         .map(|p| normalized_conjuncts(p, parameters))
         .unwrap_or_default();

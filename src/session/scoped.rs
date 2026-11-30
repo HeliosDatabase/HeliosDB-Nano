@@ -439,6 +439,12 @@ pub struct SessionScopedState {
     /// `StorageEngine::is_bulk_load_mode` on per-row insert paths, so it has to
     /// be exactly this cheap.
     bulk_load_mode: AtomicI8,
+    /// Lock-free mirror of `null_ordering` (`GUC_TRISTATE_UNSET` = default,
+    /// `0` = legacy, `1` = postgres).
+    null_ordering_postgres: AtomicI8,
+    /// True when this session arrived over the MySQL wire protocol, which
+    /// always defaults NULLs as `NULLS FIRST` ASC / `NULLS LAST` DESC.
+    mysql_wire: AtomicBool,
     /// sprinter d03de7fc3b22 (the KEYSTONE): the tenant THIS connection is
     /// bound to, resolved once from the database name the client asked for (see
     /// `EmbeddedDatabase::bind_session_tenant`).
@@ -570,6 +576,8 @@ impl SessionScopedState {
             guc_overrides_present: AtomicBool::new(false),
             statement_timeout_ms: AtomicI64::new(GUC_TIMEOUT_UNSET),
             bulk_load_mode: AtomicI8::new(GUC_TRISTATE_UNSET),
+            null_ordering_postgres: AtomicI8::new(GUC_TRISTATE_UNSET),
+            mysql_wire: AtomicBool::new(false),
             gucs_saved: parking_lot::Mutex::new(None),
             tenant: parking_lot::RwLock::new(None),
             tenant_bound: AtomicBool::new(false),
@@ -620,6 +628,8 @@ impl SessionScopedState {
             guc_overrides_present: AtomicBool::new(false),
             statement_timeout_ms: AtomicI64::new(GUC_TIMEOUT_UNSET),
             bulk_load_mode: AtomicI8::new(GUC_TRISTATE_UNSET),
+            null_ordering_postgres: AtomicI8::new(GUC_TRISTATE_UNSET),
+            mysql_wire: AtomicBool::new(false),
             gucs_saved: parking_lot::Mutex::new(None),
             tenant: parking_lot::RwLock::new(None),
             tenant_bound: AtomicBool::new(false),
@@ -891,11 +901,22 @@ impl SessionScopedState {
         }
     }
 
-    /// Keep the two lock-free mirrors in step with the map. `value == None` is a
+    /// True if this session is a MySQL wire connection.
+    pub fn is_mysql_wire(&self) -> bool {
+        self.mysql_wire.load(Ordering::Relaxed)
+    }
+
+    /// This session's `null_ordering` override (`Some(true)` = postgres,
+    /// `Some(false)` = legacy, `None` = unset/default).
+    pub fn null_ordering_is_postgres(&self) -> Option<bool> {
+        match self.null_ordering_postgres.load(Ordering::Relaxed) {
+            GUC_TRISTATE_UNSET => None,
+            v => Some(v != 0),
+        }
+    }
+
+    /// Keep the lock-free GUC mirrors in step with the map. `value == None` is a
     /// reset (back to the sentinel).
-    ///
-    /// Only the two hot-path names have a mirror; every other GUC is read
-    /// through [`Self::guc`], which is gated on `guc_overrides_present`.
     fn refresh_guc_mirror(&self, name: &str, value: Option<&SettingValue>) {
         match name {
             "statement_timeout" => {
@@ -909,6 +930,14 @@ impl SessionScopedState {
                     .and_then(|v| v.as_bool())
                     .map_or(GUC_TRISTATE_UNSET, |on| i8::from(on));
                 self.bulk_load_mode.store(flag, Ordering::Relaxed);
+            }
+            "null_ordering" => {
+                let flag = match value.map(SettingValue::as_string) {
+                    Some(s) if s.eq_ignore_ascii_case("legacy") => 0,
+                    Some(_) => 1,
+                    None => GUC_TRISTATE_UNSET,
+                };
+                self.null_ordering_postgres.store(flag, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -987,6 +1016,9 @@ impl SessionScopedState {
 
     /// Publish the listener this session arrived on and how it logged in.
     pub fn set_origin(&self, origin: crate::admin::SessionOrigin) {
+        if origin.listener == crate::admin::Listener::Mysql {
+            self.mysql_wire.store(true, Ordering::Relaxed);
+        }
         *self.origin.write() = Some(origin);
     }
 

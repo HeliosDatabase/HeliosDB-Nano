@@ -215,6 +215,7 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "max_connections",
     "mv_auto_refresh",
     "mv_max_cpu_percent",
+    "null_ordering",
     "optimizer",
     "query_timeout",
     "row_security",
@@ -395,6 +396,10 @@ impl SessionSettings {
         // default on. Off skips the body check of CREATE FUNCTION / PROCEDURE.
         settings.insert("check_function_bodies".to_string(), SettingValue::Boolean(true));
         settings.insert("server_encoding".to_string(), SettingValue::String("UTF8".to_string()));
+        settings.insert(
+            "null_ordering".to_string(),
+            SettingValue::String("postgres".to_string()),
+        );
 
         Self {
             settings: Arc::new(RwLock::new(settings)),
@@ -503,6 +508,22 @@ impl SessionSettings {
                     return Err(Error::query_execution(format!(
                         "parameter \"row_security\" requires a Boolean value, not \"{}\"",
                         value.as_string()
+                    )));
+                }
+            }
+            "null_ordering" => {
+                let raw = match value {
+                    SettingValue::String(s) => s.as_str(),
+                    other => {
+                        return Err(Error::query_execution(format!(
+                            "invalid value for parameter \"null_ordering\": \"{}\" (expected 'postgres' or 'legacy')",
+                            other.as_string()
+                        )));
+                    }
+                };
+                if !raw.eq_ignore_ascii_case("postgres") && !raw.eq_ignore_ascii_case("legacy") {
+                    return Err(Error::query_execution(format!(
+                        "invalid value for parameter \"null_ordering\": \"{raw}\" (expected 'postgres' or 'legacy')"
                     )));
                 }
             }

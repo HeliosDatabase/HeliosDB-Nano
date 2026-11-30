@@ -5084,10 +5084,12 @@ impl<'a> Planner<'a> {
         let exprs = match &plan {
             LogicalPlan::Project {
                 input,
-                distinct: false,
-                distinct_on: None,
+                distinct,
+                distinct_on,
                 ..
-            } if Self::order_by_resolves_against_schema(&qualified_keys, &Self::runtime_stamped_schema(input)) => {
+            } if (!*distinct || distinct_on.is_some())
+                && Self::order_by_resolves_against_schema(&qualified_keys, &Self::runtime_stamped_schema(input)) =>
+            {
                 qualified_keys
             }
             _ => exprs,
@@ -5100,7 +5102,7 @@ impl<'a> Planner<'a> {
                 distinct,
                 distinct_on,
                 source_alias,
-            } if !distinct && distinct_on.is_none() => {
+            } if !distinct || distinct_on.is_some() => {
                 let input_schema = Self::runtime_stamped_schema(&input);
                 if Self::order_by_resolves_against_schema(&exprs, &input_schema) {
                     return LogicalPlan::Project {
@@ -5206,8 +5208,41 @@ impl<'a> Planner<'a> {
     /// returned the NULLs first. `false` sorts before `true`: ascending puts
     /// the rows that have a value first.
     fn null_placement_key(ascending: bool, nulls_first: Option<bool>) -> Option<bool> {
-        let nulls_first = nulls_first?;
-        (nulls_first != ascending).then_some(!nulls_first)
+        let default_postgres = super::params::null_ordering_is_postgres();
+        let desired_nulls_first = nulls_first.unwrap_or(if default_postgres { !ascending } else { ascending });
+        (desired_nulls_first != ascending).then_some(!desired_nulls_first)
+    }
+
+    fn aggregate_order_by_marker(
+        &self,
+        arg_list: &sqlparser::ast::FunctionArgumentList,
+    ) -> Result<Option<LogicalExpr>> {
+        let mut order_args = Vec::new();
+        for clause in &arg_list.clauses {
+            if let sqlparser::ast::FunctionArgumentClause::OrderBy(order_exprs) = clause {
+                for order_expr in order_exprs {
+                    let expr = self.expr_to_logical(&order_expr.expr)?;
+                    let ascending = order_expr.asc.unwrap_or(true);
+                    if let Some(nulls_asc) = Self::null_placement_key(ascending, order_expr.nulls_first) {
+                        order_args.push(LogicalExpr::Literal(Value::Boolean(nulls_asc)));
+                        order_args.push(LogicalExpr::IsNull {
+                            expr: Box::new(expr.clone()),
+                            is_null: true,
+                        });
+                    }
+                    order_args.push(LogicalExpr::Literal(Value::Boolean(ascending)));
+                    order_args.push(expr);
+                }
+            }
+        }
+        if order_args.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(LogicalExpr::ScalarFunction {
+                fun: "__hdb_agg_order".to_string(),
+                args: order_args,
+            }))
+        }
     }
 
     fn order_by_resolves_against_schema(exprs: &[LogicalExpr], schema: &Schema) -> bool {
@@ -5574,7 +5609,7 @@ impl<'a> Planner<'a> {
 
                 if let Some(fun) = aggr_fun {
                     // Extract args and distinct from FunctionArguments enum
-                    let (args, distinct) = match &func.args {
+                    let (args, distinct, order_marker) = match &func.args {
                         sqlparser::ast::FunctionArguments::List(arg_list) => {
                             let args: Result<Vec<_>> = arg_list
                                 .args
@@ -5601,11 +5636,15 @@ impl<'a> Planner<'a> {
                                 arg_list.duplicate_treatment,
                                 Some(sqlparser::ast::DuplicateTreatment::Distinct)
                             );
-                            (args?, distinct)
+                            let order_marker = self.aggregate_order_by_marker(arg_list)?;
+                            (args?, distinct, order_marker)
                         }
-                        _ => (vec![], false),
+                        _ => (vec![], false, None),
                     };
-                    let args = Self::filter_aggregate_args(args, self.aggregate_filter(func)?.as_ref());
+                    let mut args = Self::filter_aggregate_args(args, self.aggregate_filter(func)?.as_ref());
+                    if let Some(marker) = order_marker {
+                        args.push(marker);
+                    }
 
                     Ok(Some(LogicalExpr::AggregateFunction { fun, args, distinct }))
                 } else {
@@ -5753,21 +5792,26 @@ impl<'a> Planner<'a> {
             }
         };
 
-        let distinct = match &func.args {
-            sqlparser::ast::FunctionArguments::List(arg_list) => {
+        let (distinct, order_marker) = match &func.args {
+            sqlparser::ast::FunctionArguments::List(arg_list) => (
                 matches!(
                     arg_list.duplicate_treatment,
                     Some(sqlparser::ast::DuplicateTreatment::Distinct)
-                )
-            }
-            _ => false,
+                ),
+                self.aggregate_order_by_marker(arg_list)?,
+            ),
+            _ => (false, None),
         };
 
         let value_expr = args
             .first()
             .ok_or_else(|| Error::query_execution("STRING_AGG requires a value argument"))?;
         // Only the value expression; a FILTER folds into it like any aggregate's.
-        let value_args = Self::filter_aggregate_args(vec![value_expr.clone()], self.aggregate_filter(func)?.as_ref());
+        let mut value_args =
+            Self::filter_aggregate_args(vec![value_expr.clone()], self.aggregate_filter(func)?.as_ref());
+        if let Some(marker) = order_marker {
+            value_args.push(marker);
+        }
         Ok(Some(LogicalExpr::AggregateFunction {
             fun: AggregateFunction::StringAgg { delimiter },
             args: value_args,
@@ -5868,29 +5912,21 @@ impl<'a> Planner<'a> {
             .filter_map(|expr| self.expr_to_logical(expr).ok())
             .collect();
 
-        // A RANGE or GROUPS frame measures along its one ordering key: no
-        // NULL-placement key is added beside it (GH#43).
-        let frame_by_rows = spec_ref
-            .window_frame
-            .as_ref()
-            .is_none_or(|frame| matches!(frame.units, sqlparser::ast::WindowFrameUnits::Rows));
         let order_by: Vec<(LogicalExpr, bool)> = spec_ref
             .order_by
             .iter()
             .filter_map(|order_expr| {
                 self.expr_to_logical(&order_expr.expr).ok().map(|expr| {
                     let ascending = order_expr.asc.unwrap_or(true);
-                    let nulls = Self::null_placement_key(ascending, order_expr.nulls_first)
-                        .filter(|_| frame_by_rows)
-                        .map(|nulls_ascending| {
-                            (
-                                LogicalExpr::IsNull {
-                                    expr: Box::new(expr.clone()),
-                                    is_null: true,
-                                },
-                                nulls_ascending,
-                            )
-                        });
+                    let nulls = Self::null_placement_key(ascending, order_expr.nulls_first).map(|nulls_ascending| {
+                        (
+                            LogicalExpr::IsNull {
+                                expr: Box::new(expr.clone()),
+                                is_null: true,
+                            },
+                            nulls_ascending,
+                        )
+                    });
                     nulls.into_iter().chain(std::iter::once((expr, ascending)))
                 })
             })

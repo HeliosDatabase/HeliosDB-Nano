@@ -3104,6 +3104,11 @@ impl EmbeddedDatabase {
             || sql::dict::alias::catalog_dialect() != sql::dict::alias::CatalogDialect::PostgreSql
     }
 
+    #[inline]
+    fn shared_sql_cache_bypassed(&self) -> bool {
+        self.current_schema_is_set() || !sql::params::null_ordering_is_postgres()
+    }
+
     /// Update the embedded session's current schema and the hot-path atomic
     /// together. Also resets the ordered `search_path` to the single-entry form
     /// (or empty) so the two representations never disagree — used by the RESET
@@ -5547,6 +5552,7 @@ impl EmbeddedDatabase {
         self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || crate::privileges::access::role_override_active()
+            || !sql::params::null_ordering_is_postgres()
     }
 
     /// Drop cached query results if the storage catalog changed since the last cache
@@ -10538,7 +10544,7 @@ impl EmbeddedDatabase {
         // so under a non-`public` schema they would write to the wrong table.
         // Yield to the full planner path (which resolves via `current_schema()`)
         // whenever a schema is active. The default public path is unaffected.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
         // INSERT fast paths write MVCC version keys, so versioned session-txn
         // snapshot reads stay correct while they run; they only need to yield
         // when versioning is off. UPDATE/DELETE fast paths write no version
@@ -15872,7 +15878,7 @@ impl EmbeddedDatabase {
         // is shared across sessions; under a non-`public` `search_path` the same
         // SQL maps to different schemas per session, so bypass the cache (build
         // fresh from the already-schema-resolved `plan`). Public path unchanged.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
         let cache_key = format!("\0fast_param_insert\0{sql}");
         if !schema_active {
             if let Some(spec) = self.fast_param_insert_cache.get(&cache_key) {
@@ -21496,7 +21502,7 @@ impl EmbeddedDatabase {
         // never be read by, or written for, another. Bypass it entirely (plan
         // fresh) so the shared cache stays public-schema-only — the invariant
         // that lets the default public path keep using it unchanged.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
         let cache_key = format!("\0params\0{sql}");
         if !schema_active {
             if let Some(stamped) = self.plan_cache.get_stamped(&cache_key) {
@@ -21569,7 +21575,7 @@ impl EmbeddedDatabase {
         // (`Planner::resolve_create_target`). Admitting on the stale sample
         // would publish one connection's private target to every other
         // connection that sends the same statement text.
-        if !schema_active && !self.current_schema_is_set() {
+        if !schema_active && !self.shared_sql_cache_bypassed() {
             self.plan_cache_put_if_current(cache_key, std::sync::Arc::clone(&plan), plan_generation, layout.clone());
         }
         Ok(StampedPlan { plan, layout })
@@ -21626,7 +21632,7 @@ impl EmbeddedDatabase {
     /// The plan [`Self::parameterized_plan_cached`] would answer from its
     /// cache, without planning on a miss (sprinter ccebc95977f1).
     fn cached_parameterized_plan(&self, sql: &str) -> Option<std::sync::Arc<sql::LogicalPlan>> {
-        if self.current_schema_is_set() {
+        if self.shared_sql_cache_bypassed() {
             return None;
         }
         self.plan_cache.get(&format!("\0params\0{sql}"))
@@ -21650,7 +21656,7 @@ impl EmbeddedDatabase {
             return self.try_fast_prepared_select_with_schema(&name, &params);
         }
         if !starts_with_icase(trimmed, "SELECT")
-            || self.current_schema_is_set()
+            || self.shared_sql_cache_bypassed()
             || Self::query_is_non_deterministic(sql)
             || !Self::query_normalization_enabled()
             || self.in_transaction()
@@ -21691,7 +21697,11 @@ impl EmbeddedDatabase {
     /// index entry another transaction removes between this check and the
     /// probe turns a miss into that scan fallback, on the worker.
     fn plan_is_bounded_point_read(&self, plan: &sql::LogicalPlan, params: &[Value]) -> bool {
-        if self.in_transaction() || self.has_effective_tenant_context() || self.storage.is_branch_active() {
+        if self.in_transaction()
+            || self.has_effective_tenant_context()
+            || self.storage.is_branch_active()
+            || !sql::params::null_ordering_is_postgres()
+        {
             return false;
         }
         let plan = match plan {
@@ -22012,7 +22022,7 @@ impl EmbeddedDatabase {
         // so under a non-`public` `search_path` they would touch the wrong
         // table. Yield to `execute_plan_with_params`, which runs the
         // schema-resolved plan. The default public path is unchanged.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
         if !schema_active {
             if let Some(result) = self.try_autocommit_fast_update_delete_params_cached(sql, params) {
                 let count = result?;
@@ -25358,7 +25368,7 @@ impl EmbeddedDatabase {
         // public-schema-only. The literal fast paths already yield under this
         // same condition (`fast_select_lookup` / `try_fast_count_pk_query`), so
         // the default public path (`schema_active == false`) is unchanged.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
 
         // Preserve the v3.37 hot-result-cache behavior for repeated embedded
         // COUNT(*) probes. The COUNT fast path below is still the cold path,
@@ -25794,7 +25804,11 @@ impl EmbeddedDatabase {
         //   * Nothing is cached here that could go stale: the normalized path
         //     deliberately does not populate the result cache (see below), and
         //     the plan cache is invalidated on DDL for every path alike.
-        if self.in_transaction() || self.has_effective_tenant_context() || self.storage.is_branch_active() {
+        if self.in_transaction()
+            || self.has_effective_tenant_context()
+            || self.storage.is_branch_active()
+            || !sql::params::null_ordering_is_postgres()
+        {
             return None;
         }
 
@@ -25999,7 +26013,7 @@ impl EmbeddedDatabase {
         // of them (plan fresh below) — the shared caches stay public-only so no
         // session ever serves another's schema-resolved plan. The default
         // public path (`schema_active == false`) is untouched.
-        let schema_active = self.current_schema_is_set();
+        let schema_active = self.shared_sql_cache_bypassed();
 
         // A2: literal normalization → shared parameterized plan. A repeated
         // point read that differs only in its WHERE literals reuses one cached
@@ -28110,6 +28124,13 @@ impl EmbeddedDatabase {
                 .session_manager
                 .get_session(session_id)
                 .is_ok_and(|session| session.read().scoped.holds_temp_tables())
+    }
+
+    pub(crate) fn session_null_ordering_is_legacy(&self, session_id: crate::session::SessionId) -> bool {
+        self.session_manager.get_session(session_id).is_ok_and(|session| {
+            let scoped = &session.read().scoped;
+            scoped.is_mysql_wire() || scoped.null_ordering_is_postgres() == Some(false)
+        })
     }
 
     /// sprinter 6bc4a4040eb7 (phase B3): publish session `session_id`'s
@@ -46705,8 +46726,8 @@ mod tests {
 
     #[test]
     fn test_order_by_with_nulls() {
-        // NULL ordering: NULLs sort first in ASC (before non-null values).
-        // This matches the engine behavior: (Null, _) => Ordering::Less.
+        // Default `null_ordering` is `'postgres'`: NULLs sort last in ASC and first in DESC;
+        // `'legacy'` preserves NULLs first in ASC and last in DESC.
         let db = EmbeddedDatabase::new_in_memory().unwrap();
         db.execute("CREATE TABLE pg_nullsort (id INT, score INT)").unwrap();
         db.execute("INSERT INTO pg_nullsort VALUES (1, 50)").unwrap();
@@ -46715,30 +46736,33 @@ mod tests {
         db.execute("INSERT INTO pg_nullsort VALUES (4, NULL)").unwrap();
         db.execute("INSERT INTO pg_nullsort VALUES (5, 70)").unwrap();
 
-        // ASC: NULLs come first, then 30, 50, 70
         let rows = db
             .query("SELECT id, score FROM pg_nullsort ORDER BY score ASC, id ASC", &[])
             .unwrap();
         assert_eq!(rows.len(), 5);
-        // First two rows should be NULLs (ids 2 and 4, ordered by id)
-        assert_eq!(rows[0].get(1).unwrap(), &Value::Null);
-        assert_eq!(rows[1].get(1).unwrap(), &Value::Null);
-        // Then non-nulls in ascending order
-        assert_eq!(rows[2].get(1).unwrap(), &Value::Int4(30));
-        assert_eq!(rows[3].get(1).unwrap(), &Value::Int4(50));
-        assert_eq!(rows[4].get(1).unwrap(), &Value::Int4(70));
+        assert_eq!(rows[0].get(1).unwrap(), &Value::Int4(30));
+        assert_eq!(rows[1].get(1).unwrap(), &Value::Int4(50));
+        assert_eq!(rows[2].get(1).unwrap(), &Value::Int4(70));
+        assert_eq!(rows[3].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows[4].get(1).unwrap(), &Value::Null);
 
-        // DESC: non-nulls descending, then NULLs last
         let rows_desc = db
             .query("SELECT id, score FROM pg_nullsort ORDER BY score DESC, id ASC", &[])
             .unwrap();
         assert_eq!(rows_desc.len(), 5);
-        assert_eq!(rows_desc[0].get(1).unwrap(), &Value::Int4(70));
-        assert_eq!(rows_desc[1].get(1).unwrap(), &Value::Int4(50));
-        assert_eq!(rows_desc[2].get(1).unwrap(), &Value::Int4(30));
-        // Last two should be NULLs
-        assert_eq!(rows_desc[3].get(1).unwrap(), &Value::Null);
-        assert_eq!(rows_desc[4].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_desc[0].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_desc[1].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_desc[2].get(1).unwrap(), &Value::Int4(70));
+        assert_eq!(rows_desc[3].get(1).unwrap(), &Value::Int4(50));
+        assert_eq!(rows_desc[4].get(1).unwrap(), &Value::Int4(30));
+
+        db.execute("SET null_ordering = 'legacy'").unwrap();
+        let rows_leg = db
+            .query("SELECT id, score FROM pg_nullsort ORDER BY score ASC, id ASC", &[])
+            .unwrap();
+        assert_eq!(rows_leg[0].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_leg[1].get(1).unwrap(), &Value::Null);
+        assert_eq!(rows_leg[2].get(1).unwrap(), &Value::Int4(30));
     }
 
     // --- Combined pagination tests ---
