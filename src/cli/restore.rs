@@ -82,6 +82,12 @@ impl RestoreCommand {
             .clone()
             .unwrap_or_else(|| PathBuf::from("./heliosdb-data-restored"));
 
+        if self.input.is_dir() {
+            crate::storage::backup::restore_physical_backup_to_dir(&self.input, &target_dir)?;
+            println!("Physical checkpoint backup restored to: {}", target_dir.display());
+            return Ok(());
+        }
+
         if self.verbose {
             println!("{} {}", "Input file:".dimmed(), self.input.display());
             println!("{} {}", "Target directory:".dimmed(), target_dir.display());

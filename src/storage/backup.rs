@@ -758,12 +758,29 @@ pub fn execute_online_restore(
     Ok((branch_name.to_string(), restored_rows))
 }
 
+/// Offline restore of a verified physical checkpoint backup directory into `target_dir`.
+/// Preserves any existing `NANO-NODE.json` in `target_dir` (never copies `NANO-NODE.json`
+/// from `source_dir`) and marks any restored `shard:map` unconfirmed per Section 7.5.
+pub fn restore_physical_backup_to_dir(source_dir: &Path, target_dir: &Path) -> Result<()> {
+    verify_physical_backup(source_dir)?;
+    copy_dir_recursive(source_dir, target_dir)?;
+    let opts = rocksdb::Options::default();
+    let raw_db = rocksdb::DB::open(&opts, target_dir)
+        .map_err(|e| Error::storage(format!("open restored checkpoint {}: {e}", target_dir.display())))?;
+    crate::shard::map::mark_unconfirmed_db(&raw_db)?;
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst).map_err(|e| Error::storage(format!("mkdir {} failed: {e}", dst.display())))?;
     for entry in fs::read_dir(src).map_err(|e| Error::storage(format!("readdir {} failed: {e}", src.display())))? {
         let entry = entry.map_err(|e| Error::storage(format!("dirent error: {e}")))?;
         let p = entry.path();
-        if p.file_name().is_some_and(|n| n == "backup_manifest.json") {
+        if p.file_name().is_some_and(|n| {
+            n == "backup_manifest.json"
+                || n.to_string_lossy()
+                    .eq_ignore_ascii_case(crate::shard::identity::NODE_IDENTITY_FILE)
+        }) {
             continue;
         }
         let target = dst.join(entry.file_name());

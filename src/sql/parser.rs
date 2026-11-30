@@ -487,6 +487,9 @@ impl Parser {
         let mut statements = match SqlParser::parse_sql(&self.dialect, &processed_sql) {
             Ok(statements) => statements,
             Err(orig_err) => {
+                if let (_, Some(Err(shard_err))) = crate::shard::ddl::extract_create_shard_clause(&processed_sql) {
+                    return Err(shard_err);
+                }
                 let orig_msg = format!("Failed to parse SQL: {}", orig_err);
                 let rewritten = Self::rewrite_partition_syntax(&processed_sql)
                     .or_else(|| Self::rewrite_delete_returning(&processed_sql))
@@ -3073,14 +3076,24 @@ impl Parser {
         // VALUES LESS THAN (10), …)`, `PARTITIONS n`): parse the table without
         // the clause, so the statement reaches the executor, which refuses it
         // with a message that says what to write instead (it was a syntax error).
-        if let Some(Ok(clause)) = super::partition::extract_partition_by(sql) {
+        let (after_shard, shard_clause) = crate::shard::ddl::extract_create_shard_clause(sql);
+        if let Some(Err(_)) = shard_clause {
+            // Keep invalid SHARD syntax stripped only when the rest parses, or let extract_create_shard_clause
+            // report its specific syntax error inside execute_create_table_plan!
+        }
+        let base_sql = if shard_clause.is_some() {
+            after_shard.as_str()
+        } else {
+            sql
+        };
+        if let Some(Ok(clause)) = super::partition::extract_partition_by(base_sql) {
             if clause.mysql_style {
-                if let Some(head) = super::partition::partition_by_offset(sql).and_then(|at| sql.get(..at)) {
+                if let Some(head) = super::partition::partition_by_offset(base_sql).and_then(|at| base_sql.get(..at)) {
                     return Some(head.trim_end().to_string());
                 }
             }
         }
-        let after_of = Self::preprocess_partition_of(sql);
+        let after_of = Self::preprocess_partition_of(base_sql);
         let rewritten = Self::preprocess_strip_partition_by(&after_of);
         if rewritten != sql {
             Some(rewritten)

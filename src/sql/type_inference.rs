@@ -185,6 +185,7 @@ impl TypeInference for LogicalExpr {
                     | "pg_catalog.hdb_shard_key_bytes"
                     | "hdb_shard_key_bytes_for"
                     | "pg_catalog.hdb_shard_key_bytes_for" => Ok(DataType::Bytea),
+                    "hdb_wait_for_position" | "pg_catalog.hdb_wait_for_position" => Ok(DataType::Boolean),
                     // Spec P1.3: the standby probes. PostgreSQL types the LSN
                     // functions `pg_lsn`; this server answers their `HI/LO`
                     // text, so `text` is the honest declaration.

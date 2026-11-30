@@ -348,6 +348,30 @@ impl DatabaseInterface for EmbeddedDatabase {
         Ok(out)
     }
 
+    fn get_shard_tables(&self) -> Result<Vec<crate::storage::dump::ShardTableDump>> {
+        use crate::storage::shard_catalog;
+        let mut out = Vec::new();
+        for table in self.storage.catalog().list_tables()? {
+            if let Some(rec) = shard_catalog::key_record(&self.storage, &table)? {
+                out.push(crate::storage::dump::ShardTableDump {
+                    table,
+                    key_columns: rec.columns,
+                    is_local: false,
+                });
+            } else if matches!(
+                shard_catalog::class_record(&self.storage, &table)?,
+                Some(shard_catalog::StoredShardClass::Local)
+            ) {
+                out.push(crate::storage::dump::ShardTableDump {
+                    table,
+                    key_columns: Vec::new(),
+                    is_local: true,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// v10.12: everything a restore needs beyond tables, rows and constraints.
     fn get_schema_objects(&self) -> Result<SchemaObjects> {
         let catalog = self.storage.catalog();
@@ -1164,6 +1188,29 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
             ddl.commit()?.wait_replicated();
         }
         records::forget(&self.storage);
+        self.invalidate_plan_cache();
+        Ok(())
+    }
+
+    fn restore_shard_tables(&mut self, shard_tables: &[crate::storage::dump::ShardTableDump]) -> Result<()> {
+        use crate::storage::shard_catalog::{self, ShardKeyRecord, StoredShardClass};
+        if shard_tables.is_empty() {
+            return Ok(());
+        }
+        let mut ddl = crate::storage::DdlBatch::new(&self.storage);
+        for st in shard_tables {
+            if !self.storage.catalog().table_exists(&st.table).unwrap_or(false) {
+                continue;
+            }
+            if !st.key_columns.is_empty() {
+                let rec = ShardKeyRecord::new(st.key_columns.clone());
+                shard_catalog::stage_key_record(&st.table, &rec, &mut ddl)?;
+            } else if st.is_local {
+                shard_catalog::stage_class_record(&st.table, StoredShardClass::Local, &mut ddl)?;
+            }
+        }
+        ddl.commit()?.wait_replicated();
+        shard_catalog::forget(&self.storage);
         self.invalidate_plan_cache();
         Ok(())
     }

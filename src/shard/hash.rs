@@ -338,10 +338,13 @@ fn resolve_target_key_types(target: &str) -> Result<Vec<DataType>> {
     if let Some(engine) = crate::sql::sequences::current_engine() {
         let clean = normalize_table_ident(target);
         if engine.catalog().table_exists(&clean).unwrap_or(false) {
-            return Err(Error::sql_state(
-                "42809",
-                format!("table \"{clean}\" does not declare a SHARD KEY"),
-            ));
+            let Some(info) = crate::storage::shard_catalog::shard_key_info(&engine, &clean)? else {
+                return Err(Error::sql_state(
+                    "42809",
+                    format!("table \"{clean}\" does not declare a SHARD KEY"),
+                ));
+            };
+            return Ok(info.key_types.clone());
         }
     }
     // 2. Support comma-separated SQL type signature (e.g. 'bigint,text') when no table matches.

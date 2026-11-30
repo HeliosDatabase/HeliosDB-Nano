@@ -19,6 +19,6 @@ pub use manager::{
     DumpManager, DumpMetadata, DumpMode, DumpOptions, DumpOutputFormat, DumpReport, DumpSnapshot, DumpType,
     ExtendedDumpObjects, IndexDump, IndexMetadata, MaterializedViewDump, PartitionDump, RestoreExisting,
     RestoreOptions, RestoreReport, RestoreSelection, RestoreValidation, RowSecurityDump, SchemaObjects, SequenceDump,
-    SqlDialect, SqlDumpOptions, TriggerDump, ViewDump,
+    ShardTableDump, SqlDialect, SqlDumpOptions, TriggerDump, ViewDump,
 };
 pub use verify::{verify_dump_file, verify_dump_file_with_secret, DumpLayout};

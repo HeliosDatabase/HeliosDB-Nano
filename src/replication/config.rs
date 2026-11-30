@@ -24,12 +24,6 @@ pub enum ReplicationRole {
     Primary,
     /// Standby node - read-only, receives WAL from primary
     Standby,
-    /// Multi-primary node - accepts writes, syncs with peers
-    MultiPrimary,
-    /// Shard coordinator - routes queries to shards
-    Coordinator,
-    /// Shard node - holds partition of data
-    Shard,
 }
 
 /// Synchronization mode for replication
@@ -367,129 +361,6 @@ impl Default for BranchSyncConfig {
 }
 
 // =============================================================================
-// TIER 3: SHARDING CONFIGURATION
-// =============================================================================
-
-/// Configuration for Tier 3 Sharding
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShardingConfig {
-    /// This node's role in the cluster
-    pub role: ReplicationRole,
-
-    /// This node's unique identifier
-    pub node_id: Uuid,
-
-    /// This node's bind address
-    pub bind_addr: SocketAddr,
-
-    /// Shard ID (for shard nodes)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shard_id: Option<u32>,
-
-    /// Hash ring configuration
-    #[serde(default)]
-    pub hash_ring: HashRingConfig,
-
-    /// Shard nodes (for coordinators)
-    #[serde(default)]
-    pub shards: Vec<ShardNodeConfig>,
-
-    /// Cross-shard query settings
-    #[serde(default)]
-    pub cross_shard: CrossShardConfig,
-}
-
-/// Hash ring configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HashRingConfig {
-    /// Number of virtual nodes per physical node
-    #[serde(default = "default_virtual_nodes")]
-    pub virtual_nodes: u32,
-
-    /// Hash function to use
-    #[serde(default)]
-    pub hash_function: HashFunction,
-
-    /// Replication factor (copies per key)
-    #[serde(default = "default_replication_factor")]
-    pub replication_factor: u32,
-}
-
-impl Default for HashRingConfig {
-    fn default() -> Self {
-        Self {
-            virtual_nodes: default_virtual_nodes(),
-            hash_function: HashFunction::default(),
-            replication_factor: default_replication_factor(),
-        }
-    }
-}
-
-/// Hash function for consistent hashing
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HashFunction {
-    /// xxHash (fast, good distribution)
-    XxHash,
-    /// MurmurHash3
-    Murmur3,
-    /// Blake3 (cryptographic, slower)
-    Blake3,
-}
-
-impl Default for HashFunction {
-    fn default() -> Self {
-        Self::XxHash
-    }
-}
-
-/// Configuration for a shard node
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShardNodeConfig {
-    /// Shard ID
-    pub shard_id: u32,
-    /// Node ID
-    pub node_id: Uuid,
-    /// Host address
-    pub host: String,
-    /// Port
-    pub port: u16,
-    /// Key range start (inclusive)
-    pub key_range_start: u64,
-    /// Key range end (exclusive)
-    pub key_range_end: u64,
-}
-
-/// Cross-shard query configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CrossShardConfig {
-    /// Enable cross-shard queries
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-
-    /// Query timeout for cross-shard queries
-    #[serde(default = "default_query_timeout")]
-    pub query_timeout: Duration,
-
-    /// Maximum parallel shard queries
-    #[serde(default = "default_max_parallel")]
-    pub max_parallel_queries: u32,
-
-    /// Enable 2PC for cross-shard transactions
-    #[serde(default)]
-    pub enable_2pc: bool,
-}
-
-impl Default for CrossShardConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            query_timeout: default_query_timeout(),
-            max_parallel_queries: default_max_parallel(),
-            enable_2pc: false,
-        }
-    }
-}
-
 // =============================================================================
 // BRANCH-TO-SERVER REPLICATION
 // =============================================================================
@@ -944,22 +815,6 @@ fn default_sync_interval() -> Duration {
 
 fn default_convergence_timeout() -> Duration {
     Duration::from_secs(60)
-}
-
-fn default_virtual_nodes() -> u32 {
-    150
-}
-
-fn default_replication_factor() -> u32 {
-    3
-}
-
-fn default_query_timeout() -> Duration {
-    Duration::from_secs(30)
-}
-
-fn default_max_parallel() -> u32 {
-    10
 }
 
 fn default_max_lag_ms() -> u64 {

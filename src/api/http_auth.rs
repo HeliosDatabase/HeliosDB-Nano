@@ -577,6 +577,17 @@ pub struct ReplicationReport {
 /// side-effect free, like the fixed health body it extends.
 pub type ReplicationStatus = Arc<dyn Fn() -> Option<ReplicationReport> + Send + Sync>;
 
+/// Node/shard/cluster identity payload surfaced on `/ready` and `/health` (Section 6.5).
+#[derive(Clone, Debug)]
+pub struct NodeIdentityReport {
+    pub identity: serde_json::Value,
+    pub sync_state: String,
+    pub min_acks: u32,
+}
+
+/// Callback supplying [`NodeIdentityReport`] for `/ready` and `/health`.
+pub type IdentityStatus = Arc<dyn Fn() -> Option<NodeIdentityReport> + Send + Sync>;
+
 /// [`attach_http_auth`] for a replication node: `/health` (and `/`) answer
 /// `{"status":"ok","replication":{…}}` (plus `"standbys":[…]` on a primary),
 /// and `GET /ready` answers the replication block itself with 200 when the
@@ -592,16 +603,32 @@ pub fn attach_http_auth_with_replication<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
+    attach_http_auth_with_node_status(router, policy, replication, None)
+}
+
+/// [`attach_http_auth_with_replication`] plus shard/cluster `identity` on `/health` and `/ready`
+/// (serving `/ready` 200 with `{"ready":true,"identity":{...}}` on standalone nodes as well).
+pub fn attach_http_auth_with_node_status<S>(
+    router: Router<S>,
+    policy: Arc<HttpAuthPolicy>,
+    replication: Option<ReplicationStatus>,
+    identity: Option<IdentityStatus>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     router.layer(axum::middleware::from_fn(move |req: Request, next: Next| {
         let policy = Arc::clone(&policy);
         let replication = replication.clone();
-        async move { guard(policy, replication, req, next).await }
+        let identity = identity.clone();
+        async move { guard(policy, replication, identity, req, next).await }
     }))
 }
 
 async fn guard(
     policy: Arc<HttpAuthPolicy>,
     replication: Option<ReplicationStatus>,
+    identity: Option<IdentityStatus>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -615,8 +642,9 @@ async fn guard(
     // Requirement P0-2: health is answered here, not by `ApiServer::health_check`.
     // `/` is the daemon's health alias.
     if req.method() == Method::GET && (path == "/health" || path == "/") {
-        return match replication.as_ref().and_then(|status| status()) {
-            Some(report) => {
+        let id_rep = identity.as_ref().and_then(|f| f());
+        return match (replication.as_ref().and_then(|status| status()), id_rep) {
+            (Some(report), maybe_id) => {
                 let mut body = serde_json::json!({ "status": "ok", "replication": report.block });
                 if let Some(object) = body.as_object_mut() {
                     if let Some(standbys) = report.standbys {
@@ -628,21 +656,45 @@ async fn guard(
                     if let Some(cascade) = report.cascade {
                         object.insert("cascade".to_string(), serde_json::Value::Bool(cascade));
                     }
+                    if let Some(id_r) = maybe_id {
+                        object.insert("identity".to_string(), id_r.identity);
+                    }
                 }
                 (StatusCode::OK, axum::Json(body)).into_response()
             }
-            None => fixed_health_response(),
+            (None, Some(id_r)) => {
+                let body = serde_json::json!({ "status": "ok", "identity": id_r.identity });
+                (StatusCode::OK, axum::Json(body)).into_response()
+            }
+            (None, None) => fixed_health_response(),
         };
     }
-    // Spec P1.3: readiness of a replication node, same public contract.
+    // Spec P1.3 & Shard Section 6.5: readiness on replication and standalone nodes.
     if req.method() == Method::GET && path == "/ready" {
+        let id_rep = identity.as_ref().and_then(|f| f());
         if let Some(report) = replication.as_ref().and_then(|status| status()) {
             let code = if report.ready {
                 StatusCode::OK
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
             };
-            return (code, axum::Json(report.block)).into_response();
+            let mut body = report.block;
+            if let (Some(obj), Some(id_r)) = (body.as_object_mut(), id_rep) {
+                obj.insert("identity".to_string(), id_r.identity);
+                obj.insert("sync_state".to_string(), serde_json::Value::String(id_r.sync_state));
+                obj.insert("min_acks".to_string(), serde_json::json!(id_r.min_acks));
+                if let Some(standbys) = report.standbys {
+                    obj.insert("standbys".to_string(), standbys);
+                }
+            }
+            return (code, axum::Json(body)).into_response();
+        }
+        if let Some(id_r) = id_rep {
+            let body = serde_json::json!({
+                "ready": true,
+                "identity": id_r.identity,
+            });
+            return (StatusCode::OK, axum::Json(body)).into_response();
         }
     }
 

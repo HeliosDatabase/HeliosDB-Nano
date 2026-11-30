@@ -426,6 +426,11 @@ fn walk_sections_raw(
                 w.hash_blob("partitions section")?;
                 digests.push(w.finish_section("PART", "partitions section".to_string(), section_start));
             }
+            b"SHRD" => {
+                w.begin_section(&marker);
+                w.hash_blob("shard declarations section")?;
+                digests.push(w.finish_section("SHRD", "shard declarations section".to_string(), section_start));
+            }
             b"OBJS" => {
                 w.begin_section(&marker);
                 w.hash_blob("extended objects section")?;

@@ -802,6 +802,9 @@ impl Evaluator {
                 fun
             };
             let bare = bare.strip_prefix("pg_catalog.").unwrap_or(bare);
+            if bare == "hdb_wait_for_position" {
+                return crate::shard::identity::eval_wait_for_position(self, args, tuple);
+            }
             if let Some(res) = crate::shard::hash::evaluate_function(self, bare, args, tuple) {
                 return res;
             }

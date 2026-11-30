@@ -635,6 +635,7 @@ pub fn is_catalog_key_class(class: KeyClass) -> bool {
             | KeyClass::MetaColumnOptions
             | KeyClass::MetaComment
             | KeyClass::MetaPartition
+            | KeyClass::MetaShardKey
             | KeyClass::MetaSequence
             | KeyClass::MetaSeqState
             | KeyClass::MetaMv
@@ -673,6 +674,8 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         "meta:history_purge:",
         "meta:identity:",
         "meta:attoptions:",
+        "meta:shardkey:",
+        "meta:shardclass:",
         "table_constraints:",
         "statistics:table:",
         "counter:",

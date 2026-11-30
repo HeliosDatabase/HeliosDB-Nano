@@ -88,6 +88,16 @@ pub struct PartitionCreate<'a> {
     _parent_lock: Option<ParentLock<'a>>,
 }
 
+impl PartitionCreate<'_> {
+    pub(crate) fn is_partition_child(&self) -> bool {
+        self.partition_of.is_some()
+    }
+
+    pub(crate) fn parent_table(&self) -> Option<&str> {
+        self.partition_of.as_ref().map(|(p, _)| p.as_str())
+    }
+}
+
 /// A table's catalog lock, held by a statement that changes its partitions.
 struct ParentLock<'a> {
     // In this order: the lock is let go before the scope that owns it ends.
@@ -772,6 +782,19 @@ impl EmbeddedDatabase {
                 "\"{}\" is already a partition",
                 display_name(child)
             )));
+        }
+        if crate::storage::shard_catalog::key_record(&self.storage, child)?.is_some() {
+            return Err(Error::sql_state(
+                "42809",
+                format!(
+                    "cannot attach \"{}\" because it declares its own SHARD KEY; drop its SHARD KEY first",
+                    display_name(child)
+                ),
+            ));
+        }
+        if let Some(root_sk) = crate::storage::shard_catalog::shard_key_info(&self.storage, parent)? {
+            crate::shard::ddl::check_no_active_move_for_ddl(&self.storage, "ATTACH PARTITION on a sharded table")?;
+            crate::shard::ddl::validate_existing_rows_served(&self.storage, child, &root_sk.columns)?;
         }
         // A table cannot become a partition of itself, at any distance.
         let mut above = parent.to_string();

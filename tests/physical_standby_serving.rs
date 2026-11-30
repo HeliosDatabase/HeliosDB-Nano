@@ -416,6 +416,9 @@ const FROZEN_FIELDS: [&str; 11] = [
 /// Spec P2.2 added these after the frozen eleven (additive only).
 const ADDED_FIELDS: [&str; 3] = ["tls", "reason", "progress"];
 
+/// 5.0 shard-node Section 6.5 added these top-level `/ready` members beside `ReplicationBlock`.
+const READY_IDENTITY_FIELDS: [&str; 3] = ["identity", "sync_state", "min_acks"];
+
 fn assert_frozen_block(block: &serde_json::Value) {
     let keys: BTreeSet<&str> = block
         .as_object()
@@ -433,6 +436,30 @@ fn assert_frozen_block(block: &serde_json::Value) {
     lsn(block["primary_cursor"].as_str().unwrap());
     assert!(block["lag_bytes"].is_u64(), "{block}");
     assert_eq!(block["epoch"], 1, "{block}");
+}
+
+fn assert_ready_block(block: &serde_json::Value) {
+    let keys: BTreeSet<&str> = block
+        .as_object()
+        .unwrap_or_else(|| panic!("not a ready block: {block}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        FROZEN_FIELDS
+            .into_iter()
+            .chain(ADDED_FIELDS)
+            .chain(READY_IDENTITY_FIELDS)
+            .collect::<BTreeSet<_>>(),
+        "frozen field set, plus P2.2 and 5.0 identity fields: {block}"
+    );
+    assert!(block["tls"].is_boolean(), "{block}");
+    lsn(block["cursor"].as_str().unwrap());
+    lsn(block["primary_cursor"].as_str().unwrap());
+    assert!(block["lag_bytes"].is_u64(), "{block}");
+    assert_eq!(block["epoch"], 1, "{block}");
+    assert!(block["identity"].is_object(), "{block}");
 }
 
 // ---------------------------------------------------------------------------
@@ -473,7 +500,7 @@ async fn physical_standby_serves_the_proxy_contract_and_survives_its_primary() {
         Some(standby_config),
     );
     let ready = wait_http(p.http_s, "/ready", 200, Duration::from_secs(60), &standby).await;
-    assert_frozen_block(&ready);
+    assert_ready_block(&ready);
     assert_eq!(ready["role"], "standby");
     assert_eq!(ready["state"], "streaming");
     assert_eq!(ready["ready"], true);

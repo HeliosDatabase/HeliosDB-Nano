@@ -278,6 +278,9 @@ pub trait DerivedStateListener: Send + Sync {
             self.on_layout_change(&names.into_iter().collect::<Vec<_>>());
         }
     }
+
+    /// Replicated `shard:identity`, `shard:map`, or `meta:shardrefver:` changed on a physical standby.
+    fn on_shard_state_change(&self) {}
 }
 
 /// A listener for an engine nobody serves SQL from (tests, tools).
@@ -1207,6 +1210,7 @@ impl PhysicalApplier {
         self.vector.on_batch_published(&self.engine);
         self.publish_listener(touched);
         self.publish_epoch(touched);
+        self.publish_shard_state(touched);
         self.publish_unknown(touched, state);
     }
 
@@ -1305,6 +1309,16 @@ impl PhysicalApplier {
                 self.engine.replication_epoch()
             ),
         }
+    }
+
+    fn publish_shard_state(&self, touched: &Touched) {
+        if !touched.shard_state {
+            return;
+        }
+        if let Err(e) = crate::shard::identity::reload_engine_shard_state(&self.engine) {
+            warn!("physical applier: shard state reload failed ({e})");
+        }
+        self.listener.on_shard_state_change();
     }
 
     fn publish_meta_tables(&self, touched: &Touched, work: &mut BatchWork) {
@@ -2281,6 +2295,8 @@ struct Touched {
     vgc_watermark: bool,
     /// Spec P5.1: the run wrote (or deleted) `repl:epoch`.
     epoch: bool,
+    /// Replicated shard identity, 16,384-slot map, or reference-table version counter changed.
+    shard_state: bool,
     /// Envelope keyring manifest (`meta:tde:envelope`) updated on primary (`ROTATE DATA KEY`).
     tde_envelope: bool,
     /// Catalog keys for the listener.
@@ -2401,6 +2417,7 @@ impl Touched {
             | KeyClass::MetaColumnOptions
             | KeyClass::MetaComment
             | KeyClass::MetaPartition
+            | KeyClass::MetaShardKey
             | KeyClass::MetaSequence
             | KeyClass::MetaSeqState
             | KeyClass::MetaMv
@@ -2481,6 +2498,7 @@ impl Touched {
             // Spec P5.1: the dataset's epoch; no derived state, only the
             // engine's cache of it (what this standby reports and announces).
             KeyClass::ReplEpoch => self.epoch = true,
+            KeyClass::ShardState => self.shard_state = true,
             KeyClass::Vidx => {
                 self.vidx.insert(key.to_vec());
             }

@@ -152,6 +152,218 @@ pub struct Config {
     /// Interactive REPL / developer shell preferences (`[repl]`)
     #[serde(default)]
     pub repl: ReplSectionConfig,
+    /// Shard-node identity, `NSHRD001` range moves, and automatic rebalancer (`[shard]`)
+    #[serde(default)]
+    pub shard: ShardConfig,
+}
+
+/// Known peer primary endpoint for automatic shard rebalancing (`[[shard.peers]]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShardPeerConfig {
+    /// Peer shard identifier (`1..=63` of `[A-Za-z0-9_.-]`).
+    pub shard_id: String,
+    /// PostgreSQL wire endpoint (`host:port`) or HTTP endpoint for coordinator status/SQL.
+    pub sql_addr: String,
+    /// `NSHRD001` move listener endpoint (`host:port`).
+    pub move_addr: String,
+    /// Optional HTTP `/ready` endpoint (`host:port`) when HTTP runs on a separate port.
+    pub http_addr: Option<String>,
+}
+
+fn default_shard_max_concurrent_moves() -> usize {
+    1
+}
+
+fn default_shard_drop_retention_secs() -> u64 {
+    86_400
+}
+
+fn default_shard_move_batch_rows() -> usize {
+    1_000
+}
+
+fn default_shard_rebalance_interval_secs() -> u64 {
+    60
+}
+
+fn default_shard_rebalance_imbalance_percent() -> u8 {
+    15
+}
+
+fn default_shard_rebalance_metric() -> String {
+    "bytes".to_string()
+}
+
+fn default_shard_rebalance_max_batch_slots() -> u16 {
+    512
+}
+
+/// `[shard]`: cluster/shard identity assertions, online slot-range move listener,
+/// and automatic rebalancer settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShardConfig {
+    /// Expected cluster UUID (validated against `shard:identity` at open).
+    pub cluster_id: Option<String>,
+    /// Expected shard identifier (validated against `shard:identity` at open).
+    pub shard_id: Option<String>,
+    /// Optional explicit node UUID (validated against `NANO-NODE.json`).
+    pub node_id: Option<String>,
+    /// Dedicated `NSHRD001` listener bind address (`host:port`).
+    pub move_listen: Option<String>,
+    /// Path to 32-byte owner-only cluster move token file.
+    pub move_token_file: Option<PathBuf>,
+    /// Require TLS on the `NSHRD001` move listener and client dialer.
+    pub move_tls_enabled: bool,
+    /// PEM server/client certificate path for `NSHRD001` TLS.
+    pub move_tls_cert_path: Option<PathBuf>,
+    /// PEM private key path for `NSHRD001` TLS.
+    pub move_tls_key_path: Option<PathBuf>,
+    /// PEM CA bundle path for `NSHRD001` mutual TLS.
+    pub move_tls_ca_path: Option<PathBuf>,
+    /// Allow plaintext `NSHRD001` connections to non-loopback peers (testing only).
+    pub allow_insecure_remote: bool,
+    /// Maximum concurrent range moves per node (default `1`).
+    #[serde(default = "default_shard_max_concurrent_moves")]
+    pub max_concurrent_moves: usize,
+    /// Seconds a retained range must age after handover before unforced `DROP SHARD RANGE`.
+    #[serde(default = "default_shard_drop_retention_secs", alias = "drop_retention")]
+    pub drop_retention_secs: u64,
+    /// Snapshot rows streamed per `NSHRD001` `Rows` frame.
+    #[serde(default = "default_shard_move_batch_rows")]
+    pub move_batch_rows: usize,
+    /// Copy throttle in bytes per second (`0` = unlimited). Reloadable.
+    #[serde(alias = "move_copy_rate_bytes_per_sec")]
+    pub move_copy_rate: u64,
+    /// Decode and verify every sharded-table write group in `WriteGate`. Reloadable.
+    pub verify_write_groups: bool,
+    /// Enable automatic slot-range rebalancing on the elected primary coordinator. Reloadable.
+    pub rebalancer_enabled: bool,
+    /// Seconds between automatic rebalancer checks (minimum `1`, default `60`). Reloadable.
+    #[serde(default = "default_shard_rebalance_interval_secs")]
+    pub rebalance_interval_secs: u64,
+    /// Relative skew threshold `((max - min) * 100 / avg)` that triggers a move. Reloadable.
+    #[serde(default = "default_shard_rebalance_imbalance_percent")]
+    pub rebalance_imbalance_percent: u8,
+    /// Load metric: `"bytes"`, `"rows"`, or `"slots"`. Reloadable.
+    #[serde(default = "default_shard_rebalance_metric")]
+    pub rebalance_metric: String,
+    /// Maximum contiguous slots moved in a single rebalancer step. Reloadable.
+    #[serde(default = "default_shard_rebalance_max_batch_slots")]
+    pub rebalance_max_batch_slots: u16,
+    /// Peer primary endpoints known to the rebalancer coordinator.
+    pub peers: Vec<ShardPeerConfig>,
+}
+
+impl Default for ShardConfig {
+    fn default() -> Self {
+        Self {
+            cluster_id: None,
+            shard_id: None,
+            node_id: None,
+            move_listen: None,
+            move_token_file: None,
+            move_tls_enabled: false,
+            move_tls_cert_path: None,
+            move_tls_key_path: None,
+            move_tls_ca_path: None,
+            allow_insecure_remote: false,
+            max_concurrent_moves: default_shard_max_concurrent_moves(),
+            drop_retention_secs: default_shard_drop_retention_secs(),
+            move_batch_rows: default_shard_move_batch_rows(),
+            move_copy_rate: 0,
+            verify_write_groups: false,
+            rebalancer_enabled: false,
+            rebalance_interval_secs: default_shard_rebalance_interval_secs(),
+            rebalance_imbalance_percent: default_shard_rebalance_imbalance_percent(),
+            rebalance_metric: default_shard_rebalance_metric(),
+            rebalance_max_batch_slots: default_shard_rebalance_max_batch_slots(),
+            peers: Vec::new(),
+        }
+    }
+}
+
+impl ShardConfig {
+    /// Validate `[shard]` configuration values at load/reload time.
+    pub fn validate(&self) -> crate::Result<()> {
+        if let Some(ref cid) = self.cluster_id {
+            if uuid::Uuid::parse_str(cid.trim()).is_err() {
+                return Err(crate::Error::config(format!(
+                    "shard.cluster_id {:?} is not a valid UUID",
+                    cid
+                )));
+            }
+        }
+        if let Some(ref nid) = self.node_id {
+            if uuid::Uuid::parse_str(nid.trim()).is_err() {
+                return Err(crate::Error::config(format!(
+                    "shard.node_id {:?} is not a valid UUID",
+                    nid
+                )));
+            }
+        }
+        if let Some(ref sid) = self.shard_id {
+            if !sid.is_empty()
+                && (sid.len() > 63
+                    || !sid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')))
+            {
+                return Err(crate::Error::config(format!(
+                    "shard.shard_id {:?} must be 1..=63 ASCII bytes of [A-Za-z0-9_.-]",
+                    sid
+                )));
+            }
+        }
+        if let Some(ref addr) = self.move_listen {
+            if addr.parse::<std::net::SocketAddr>().is_err() {
+                return Err(crate::Error::config(format!(
+                    "shard.move_listen {:?} is not a valid socket address (host:port)",
+                    addr
+                )));
+            }
+        }
+        if self.max_concurrent_moves == 0 || self.max_concurrent_moves > 16 {
+            return Err(crate::Error::config(format!(
+                "shard.max_concurrent_moves must be in 1..=16, got {}",
+                self.max_concurrent_moves
+            )));
+        }
+        if self.move_batch_rows == 0 || self.move_batch_rows > 1_000_000 {
+            return Err(crate::Error::config(format!(
+                "shard.move_batch_rows must be in 1..=1000000, got {}",
+                self.move_batch_rows
+            )));
+        }
+        if self.rebalance_interval_secs == 0 {
+            return Err(crate::Error::config(
+                "shard.rebalance_interval_secs must be at least 1",
+            ));
+        }
+        if self.rebalance_imbalance_percent == 0 || self.rebalance_imbalance_percent > 100 {
+            return Err(crate::Error::config(format!(
+                "shard.rebalance_imbalance_percent must be in 1..=100, got {}",
+                self.rebalance_imbalance_percent
+            )));
+        }
+        if !matches!(
+            self.rebalance_metric.to_ascii_lowercase().as_str(),
+            "bytes" | "rows" | "slots"
+        ) {
+            return Err(crate::Error::config(format!(
+                "shard.rebalance_metric must be 'bytes', 'rows', or 'slots', got {:?}",
+                self.rebalance_metric
+            )));
+        }
+        if self.rebalance_max_batch_slots == 0 || self.rebalance_max_batch_slots > 16_384 {
+            return Err(crate::Error::config(format!(
+                "shard.rebalance_max_batch_slots must be in 1..=16384, got {}",
+                self.rebalance_max_batch_slots
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// `[repl]`: interactive shell defaults loaded alongside server/client config.
@@ -233,6 +445,7 @@ impl Default for Config {
             observability: ObservabilityConfig::default(),
             mcp: McpConfig::default(),
             repl: ReplSectionConfig::default(),
+            shard: ShardConfig::default(),
         }
     }
 }
@@ -283,6 +496,7 @@ const KNOWN_SECTIONS: &[&str] = &[
     "observability",
     "mcp",
     "repl",
+    "shard",
 ];
 
 /// Keys that the configuration file accepts and that no code acts on, with
@@ -468,6 +682,7 @@ impl Config {
         config.session.validate_lock_timeout()?;
         // Spec R5.2: and this one at load, not at the first volatile ADD COLUMN.
         config.storage.validate()?;
+        config.shard.validate()?;
         Ok((config, warnings))
     }
 
@@ -602,6 +817,7 @@ impl Config {
         self.resource_quotas.validate()?;
         self.vector.validate()?;
         self.mcp.validate()?;
+        self.shard.validate()?;
         Ok(())
     }
 }

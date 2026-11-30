@@ -2286,6 +2286,11 @@ impl crate::replication::physical_applier::DerivedStateListener for EmbeddedData
     fn on_layout_change(&self, _tables: &[String]) {
         self.invalidate_plan_cache();
     }
+
+    fn on_shard_state_change(&self) {
+        crate::storage::shard_catalog::forget(&self.storage);
+        self.invalidate_plan_cache();
+    }
 }
 
 #[cfg(feature = "ha-tier1")]
@@ -5868,6 +5873,13 @@ impl EmbeddedDatabase {
         b"HELIOSDB_ARCHIVED_WAL".as_slice(),
         b"HELIOSDB_ARCHIVE_GAPS".as_slice(),
         b"HELIOSDB_RECOVERY_WINDOW".as_slice(),
+        // Shard-node state, causal waits, reference digests, and hdb.* session GUCs:
+        b"HDB_WAIT_FOR_POSITION".as_slice(),
+        b"HDB_SHARD_".as_slice(),
+        b"HDB_SHARDS".as_slice(),
+        b"HDB_TABLE_DIGEST".as_slice(),
+        b"HDB_REFERENCE_EXPECT".as_slice(),
+        b"HDB.".as_slice(),
         // The branch diff functions read a branch's own rows and the fork
         // point: a write on the branch moves neither the result cache's
         // epoch on main nor the storage generation, so a cached diff would
@@ -6453,6 +6465,12 @@ impl EmbeddedDatabase {
         if self.in_transaction() || storage::ddl_journal::current().is_some() {
             crate::ddl_txn::check_sql_allowed_in_transaction_block(sql)?;
         }
+        if let Some(count) = self.try_handle_shard_statement(sql)? {
+            return Ok(Some(count));
+        }
+        if let Some(count) = self.try_handle_shard_alter_table(sql)? {
+            return Ok(Some(count));
+        }
         if let Some(count) = self.try_handle_config_statement(sql)? {
             return Ok(Some(count));
         }
@@ -6534,6 +6552,9 @@ impl EmbeddedDatabase {
     /// DML, which inside a session transaction must go through the transaction,
     /// not around it).
     fn try_handle_utility_query(&self, sql: &str) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        if let Some(answer) = self.try_handle_shard_query(sql)? {
+            return Ok(Some(answer));
+        }
         if let Some(answer) = self.try_handle_config_query(sql)? {
             return Ok(Some(answer));
         }
@@ -10415,9 +10436,21 @@ impl EmbeddedDatabase {
     }
 
     fn execute_create_table_plan(&self, plan: &sql::LogicalPlan, original_sql: Option<&str>) -> Result<u64> {
+        let (cleaned_sql_owned, create_shard_clause) = match original_sql {
+            Some(raw) => {
+                let (cleaned, clause) = crate::shard::ddl::extract_create_shard_clause(raw);
+                let parsed = match clause {
+                    Some(res) => Some(res?),
+                    None => None,
+                };
+                (Some(cleaned), parsed)
+            }
+            None => (None, None),
+        };
+        let partition_sql = cleaned_sql_owned.as_deref().or(original_sql);
         // A partitioned table or a partition: the plan with what the partition
         // inherits, and the partition records to stage with the table.
-        let partition_create = self.partition_prepare_create(plan, original_sql)?;
+        let partition_create = self.partition_prepare_create(plan, partition_sql)?;
         let plan = partition_create.as_ref().map_or(plan, |create| &create.plan);
         let (name, columns, constraints, if_not_exists) = match plan {
             sql::LogicalPlan::CreateTable {
@@ -10452,6 +10485,63 @@ impl EmbeddedDatabase {
         // here, since the table does not exist yet at this point.
         Self::validate_create_table_fk_targets(&catalog, name, columns, constraints)?;
 
+        let is_partition_child = partition_create
+            .as_ref()
+            .is_some_and(|p| p.is_partition_child());
+        let plan_constraints = crate::shard::ddl::constraints_from_plan_list(name, constraints);
+        match &create_shard_clause {
+            Some(crate::shard::ddl::CreateShardClause::ShardKey(key_cols)) => {
+                crate::shard::ddl::check_no_active_move_for_ddl(&self.storage, "CREATE TABLE ... SHARD KEY")?;
+                crate::shard::ddl::validate_shard_key_rules(
+                    &self.storage,
+                    name,
+                    &schema,
+                    &plan_constraints,
+                    key_cols,
+                    is_partition_child,
+                )?;
+            }
+            Some(
+                crate::shard::ddl::CreateShardClause::ShardLocal
+                | crate::shard::ddl::CreateShardClause::ShardReference,
+            ) => {
+                if is_partition_child {
+                    return Err(Error::sql_state(
+                        "42809",
+                        format!("cannot declare shard class on partition \"{name}\"; declare it on the root table"),
+                    ));
+                }
+                if crate::sql::temp_tables::is_temp_key(name) {
+                    return Err(Error::sql_state(
+                        "0A000",
+                        format!("temporary table \"{name}\" cannot declare a shard class"),
+                    ));
+                }
+                if self.storage.is_branch_active() {
+                    return Err(Error::sql_state(
+                        "0A000",
+                        "SHARD declarations are permitted on the main branch only",
+                    ));
+                }
+                crate::shard::ddl::validate_non_sharded_table_fks(
+                    &self.storage,
+                    name,
+                    &schema,
+                    &plan_constraints,
+                )?;
+            }
+            None => {
+                if !is_partition_child {
+                    crate::shard::ddl::validate_non_sharded_table_fks(
+                        &self.storage,
+                        name,
+                        &schema,
+                        &plan_constraints,
+                    )?;
+                }
+            }
+        }
+
         // Spec R5.3: the whole statement is ONE write group — the schema, the counter,
         // the incarnation, the identity and partition records, every constraint record
         // and every logical-WAL entry — so no reader, standby, branch fork or crash
@@ -10478,6 +10568,30 @@ impl EmbeddedDatabase {
         // The partition key and bound records, in the statement's one write group.
         if let Some(create) = &partition_create {
             self.partition_stage_create(create, name, &mut ddl)?;
+        }
+        match &create_shard_clause {
+            Some(crate::shard::ddl::CreateShardClause::ShardKey(cols)) => {
+                crate::storage::shard_catalog::stage_key_record(
+                    name,
+                    &crate::storage::shard_catalog::ShardKeyRecord::new(cols.clone()),
+                    &mut ddl,
+                )?;
+            }
+            Some(crate::shard::ddl::CreateShardClause::ShardLocal) => {
+                crate::storage::shard_catalog::stage_class_record(
+                    name,
+                    crate::storage::shard_catalog::StoredShardClass::Local,
+                    &mut ddl,
+                )?;
+            }
+            Some(crate::shard::ddl::CreateShardClause::ShardReference) => {
+                crate::storage::shard_catalog::stage_class_record(
+                    name,
+                    crate::storage::shard_catalog::StoredShardClass::Reference,
+                    &mut ddl,
+                )?;
+            }
+            None => {}
         }
 
         // A list-less self-`REFERENCES` binds to the PRIMARY KEY this statement
@@ -10527,6 +10641,9 @@ impl EmbeddedDatabase {
 
         // Spec R1 §4: the standbys' acknowledgement last, after the publication.
         ddl.commit()?.wait_replicated();
+        if create_shard_clause.is_some() {
+            crate::storage::shard_catalog::forget(&self.storage);
+        }
         Ok(1)
     }
 
@@ -25654,6 +25771,10 @@ impl EmbeddedDatabase {
             return Ok(rows);
         }
 
+        if let Some((rows, _schema)) = self.try_handle_shard_query(sql)? {
+            return Ok(rows);
+        }
+
         if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
             return Ok(rows);
         }
@@ -30120,8 +30241,12 @@ impl EmbeddedDatabase {
         // Every handler this funnel can reach is either idempotent or already
         // returned early above (`SET CONSTRAINTS`, `search_path`).
         Self::refuse_alter_system_in_session_transaction(sql)?;
-        if let Some(count) = self.try_handle_utility_statement(sql)? {
-            return Ok(count);
+        Self::refuse_shard_statement_in_session_transaction(sql)?;
+        let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
+        if !is_alter_shard {
+            if let Some(count) = self.try_handle_utility_statement(sql)? {
+                return Ok(count);
+            }
         }
 
         let start = std::time::Instant::now();
@@ -30138,8 +30263,16 @@ impl EmbeddedDatabase {
         // Result-cache invalidation is deferred to COMMIT, mirroring the
         // global-slot in-transaction arm of `execute()`.
         // HDB-008: inside the failed-transaction boundary.
-        let result =
-            self.run_statement_in_transaction(&txn, sql, || self.execute_in_transaction_no_fast_path(sql, &txn));
+        let result = self.run_statement_in_transaction(&txn, sql, || {
+            if is_alter_shard {
+                let _j = (!txn.is_statement_scoped() && storage::ddl_journal::current().is_none())
+                    .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                if let Some(count) = self.try_handle_shard_alter_table(sql)? {
+                    return Ok(count);
+                }
+            }
+            self.execute_in_transaction_no_fast_path(sql, &txn)
+        });
         let rows = result.as_ref().copied().unwrap_or(0);
         self.log_slow_query(sql, start.elapsed(), rows);
         result
@@ -30236,8 +30369,12 @@ impl EmbeddedDatabase {
         // routed through the result-set surface inside a session transaction
         // would otherwise reach the sqlparser-first planner and fail.
         Self::refuse_alter_system_in_session_transaction(sql)?;
-        if let Some(result) = self.try_handle_utility_query(sql)? {
-            return Ok(result);
+        Self::refuse_shard_statement_in_session_transaction(sql)?;
+        let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
+        if !is_alter_shard {
+            if let Some(result) = self.try_handle_utility_query(sql)? {
+                return Ok(result);
+            }
         }
 
         let start = std::time::Instant::now();
@@ -30254,6 +30391,13 @@ impl EmbeddedDatabase {
         // HDB-008: parse + plan + execute inside the failed-transaction
         // boundary.
         let result = self.run_statement_in_transaction(&txn, sql, || {
+            if is_alter_shard {
+                let _j = (!txn.is_statement_scoped() && storage::ddl_journal::current().is_none())
+                    .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                if let Some(_count) = self.try_handle_shard_alter_table(sql)? {
+                    return Ok((Vec::new(), Self::empty_result_schema()));
+                }
+            }
             let (statement, _) = self.parse_cached(sql)?;
             let catalog = self.storage.catalog();
             let planner = sql::Planner::with_catalog(&catalog)
@@ -30375,8 +30519,12 @@ impl EmbeddedDatabase {
         // Pre-parse utility statements inside an open session transaction (see
         // `execute_for_session`). A utility statement never returns rows.
         Self::refuse_alter_system_in_session_transaction(sql)?;
-        if let Some(count) = self.try_handle_utility_statement(sql)? {
-            return Ok((count, Vec::new()));
+        Self::refuse_shard_statement_in_session_transaction(sql)?;
+        let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
+        if !is_alter_shard {
+            if let Some(count) = self.try_handle_utility_statement(sql)? {
+                return Ok((count, Vec::new()));
+            }
         }
 
         let slot = self
@@ -30390,6 +30538,13 @@ impl EmbeddedDatabase {
             .map_err(|_| Error::transaction("Session transaction disappeared during execute"))?;
         // HDB-008: plan + execute inside the failed-transaction boundary.
         let out = self.run_statement_in_transaction(&txn, sql, || {
+            if is_alter_shard {
+                let _j = (!txn.is_statement_scoped() && storage::ddl_journal::current().is_none())
+                    .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                if let Some(count) = self.try_handle_shard_alter_table(sql)? {
+                    return Ok((count, Vec::new()));
+                }
+            }
             let plan = self.parameterized_plan_cached(sql)?;
             self.execute_plan_with_params(&plan, &[], Some(&txn))
         });

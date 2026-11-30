@@ -2770,6 +2770,8 @@ pub struct StorageEngine {
     /// no replication port serves it. What key rotation reads, besides the
     /// open mode.
     replication_census: RwLock<Option<ReplicationCensus>>,
+    /// Per-engine shard identity, 16,384-slot map view, and reloadable `[shard]` settings.
+    shard_state: Arc<crate::shard::identity::ShardEngineState>,
     self_weak: std::sync::OnceLock<std::sync::Weak<StorageEngine>>,
     /// RocksDB `LOG` redirect for a READ-ONLY handle (including physical
     /// snapshots): an owned directory OUTSIDE the database, kept alive through
@@ -3466,6 +3468,13 @@ impl StorageEngine {
             .store(super::replication_epoch::previous_of(record), Ordering::Release);
         self.replication_epoch
             .store(super::replication_epoch::epoch_of(record), Ordering::Release);
+        self.shard_state.refresh_posture(self);
+    }
+
+    /// Access the engine's lock-free-style shard identity & 16,384-slot map state.
+    #[inline]
+    pub fn shard_state(&self) -> &Arc<crate::shard::identity::ShardEngineState> {
+        &self.shard_state
     }
 
     /// Hydrate a physical engine's in-memory derived state from its store,
@@ -4695,6 +4704,7 @@ impl StorageEngine {
             replication_epoch: AtomicU64::new(super::replication_epoch::epoch_of(epoch_record.as_ref())),
             replication_previous_epoch: AtomicU64::new(super::replication_epoch::previous_of(epoch_record.as_ref())),
             replication_census: RwLock::new(None),
+            shard_state: Arc::new(crate::shard::identity::ShardEngineState::new_in_memory(&config.shard)),
             self_weak: std::sync::OnceLock::new(),
             _read_only_log_dir: read_only_log_dir,
         };
@@ -4776,6 +4786,8 @@ impl StorageEngine {
             }
         }
 
+        crate::shard::identity::init_engine_shard_state(&engine, writes)?;
+
         Ok(engine)
     }
 
@@ -4798,6 +4810,7 @@ impl StorageEngine {
 
     /// Open in-memory storage engine
     pub fn open_in_memory(config: &Config) -> Result<Self> {
+        config.shard.validate()?;
         // Load the key material BEFORE creating the temporary store (or opening
         // RocksDB): a missing or malformed key must fail without leaving a
         // `heliosdb-nano-*` temp directory behind. The store is always fresh, so
@@ -5091,6 +5104,7 @@ impl StorageEngine {
             replication_epoch: AtomicU64::new(super::replication_epoch::INITIAL_EPOCH),
             replication_previous_epoch: AtomicU64::new(super::replication_epoch::INITIAL_EPOCH),
             replication_census: RwLock::new(None),
+            shard_state: Arc::new(crate::shard::identity::ShardEngineState::new_in_memory(&config.shard)),
             self_weak: std::sync::OnceLock::new(),
             _read_only_log_dir: None,
         };
