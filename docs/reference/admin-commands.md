@@ -22,6 +22,27 @@ Every administrative operation is one SQL statement with three spellings: the st
 | `heliosdb-nano ha switchover-check <node>` | `\admin ha switchover-check <node>` | `SWITCHOVER CHECK '{node}'` | Check that a switchover could proceed |
 | `heliosdb-nano ha switchover <node>` | `\admin ha switchover <node>` | `SWITCHOVER TO '{node}'` | Switch the primary role to a node *confirm* |
 | `heliosdb-nano ha promote` | `\admin ha promote` | `SELECT pg_promote()` | Promote this standby to primary *confirm* |
+| `heliosdb-nano ha standbys` | `\admin ha standbys` | `SELECT * FROM pg_replication_standbys` | List attached replication standbys and lag |
+| `heliosdb-nano ha settings-check <key> <value>` | `\admin ha settings-check <key> <value>` | `ALTER REPLICATION CHECK SET {key} = '{value}'` | Preflight an online replication setting change |
+| `heliosdb-nano ha settings-set <key> <value>` | `\admin ha settings-set <key> <value>` | `ALTER REPLICATION SET {key} = '{value}'` | Apply and persist an online replication setting change *confirm* |
+| `heliosdb-nano ha enable-check` | `\admin ha enable-check` | `ALTER REPLICATION CHECK SET ROLE PRIMARY` | Check that this standalone node can open a replication listener |
+| `heliosdb-nano ha enable` | `\admin ha enable` | `ALTER REPLICATION SET ROLE PRIMARY` | Transition this standalone node to a replication primary online *confirm* |
+| `heliosdb-nano ha disable-check` | `\admin ha disable-check` | `ALTER REPLICATION CHECK SET ROLE STANDALONE` | Check that this primary can transition to standalone mode |
+| `heliosdb-nano ha disable` | `\admin ha disable` | `ALTER REPLICATION SET ROLE STANDALONE` | Stop accepting standbys and transition this primary to standalone *confirm* |
+| `heliosdb-nano ha remove-standby-check <node>` | `\admin ha remove-standby-check <node>` | `ALTER REPLICATION CHECK REMOVE STANDBY '{node}'` | Check quorum impact of removing a standby |
+| `heliosdb-nano ha remove-standby <node>` | `\admin ha remove-standby <node>` | `ALTER REPLICATION REMOVE STANDBY '{node}'` | Disconnect and forget a standby from the registry *confirm* |
+| `heliosdb-nano ha refuse-standby-check <node>` | `\admin ha refuse-standby-check <node>` | `ALTER REPLICATION CHECK REFUSE STANDBY '{node}'` | Check adding a standby to the handshake deny-list |
+| `heliosdb-nano ha refuse-standby <node>` | `\admin ha refuse-standby <node>` | `ALTER REPLICATION REFUSE STANDBY '{node}'` | Refuse future replication handshakes from a standby *confirm* |
+| `heliosdb-nano ha admit-standby-check <node>` | `\admin ha admit-standby-check <node>` | `ALTER REPLICATION CHECK ADMIT STANDBY '{node}'` | Check removing a standby from the handshake deny-list |
+| `heliosdb-nano ha admit-standby <node>` | `\admin ha admit-standby <node>` | `ALTER REPLICATION ADMIT STANDBY '{node}'` | Re-admit a previously refused standby |
+| `heliosdb-nano ha repoint-check <endpoint>` | `\admin ha repoint-check <endpoint>` | `ALTER REPLICATION CHECK SET PRIMARY '{endpoint}'` | Check re-pointing this standby to another primary |
+| `heliosdb-nano ha repoint <endpoint>` | `\admin ha repoint <endpoint>` | `ALTER REPLICATION SET PRIMARY '{endpoint}'` | Re-point this standby to another primary online *confirm* |
+| `heliosdb-nano ha fence-check` | `\admin ha fence-check` | `FENCE CHECK` | Preflight an operator write fence on this node |
+| `heliosdb-nano ha fence` | `\admin ha fence` | `FENCE` | Close writes and seal WAL archive on this node (read-only) *confirm* |
+| `heliosdb-nano ha unfence-check` | `\admin ha unfence-check` | `UNFENCE CHECK` | Check whether an operator fence can be safely lifted |
+| `heliosdb-nano ha unfence` | `\admin ha unfence` | `UNFENCE` | Lift an operator write fence and resume writes *confirm* |
+| `heliosdb-nano ha demote-check <endpoint>` | `\admin ha demote-check <endpoint>` | `DEMOTE CHECK TO '{endpoint}'` | Check demoting this node into a standby of a newer primary |
+| `heliosdb-nano ha demote <endpoint>` | `\admin ha demote <endpoint>` | `DEMOTE TO '{endpoint}'` | Demote this node in-process into a standby of a newer primary *confirm* |
 
 ## maintenance
 

@@ -3699,7 +3699,11 @@ where
             self.send_command_complete("RESET").await?;
             self.send_ready_for_query().await?;
             return Ok(());
-        } else if starts_with_icase(trimmed, "SHOW ") && !crate::sql::Parser::is_show_branches(trimmed) {
+        } else if starts_with_icase(trimmed, "SHOW ")
+            && !crate::sql::Parser::is_show_branches(trimmed)
+            && !crate::sql::Parser::is_cluster_status(trimmed)
+            && !crate::sql::Parser::is_show_topology(trimmed)
+        {
             // Handle SHOW commands for client compatibility
             let param = trimmed[5..].trim().trim_end_matches(';').trim();
             if param.eq_ignore_ascii_case("all") {

@@ -11,7 +11,7 @@ use crate::{Column, DataType, Result, Schema, Tuple, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub(crate) fn statement_result_schema(stmt: &OnlineHaStatement) -> Schema {
+pub fn statement_result_schema(stmt: &OnlineHaStatement) -> Schema {
     match stmt {
         OnlineHaStatement::SetSetting { check: true, .. }
         | OnlineHaStatement::SetRole { check: true, .. }

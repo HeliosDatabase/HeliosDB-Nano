@@ -714,6 +714,14 @@ impl MetaCommand {
             }
             Some("snapshots") => Some(MetaCommand::ListSnapshots),
             Some("admin") => Some(MetaCommand::Admin(quoted()?.into_iter().skip(1).collect())),
+            Some("ha") => {
+                let mut args: Vec<String> = quoted()?.into_iter().skip(1).collect();
+                if args.is_empty() {
+                    args.push("status".to_string());
+                }
+                args.insert(0, "ha".to_string());
+                Some(MetaCommand::Admin(args))
+            }
 
             Some("pipe") => {
                 let tail = rest

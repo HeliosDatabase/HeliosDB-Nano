@@ -22285,6 +22285,11 @@ impl EmbeddedDatabase {
     /// This method prevents SQL injection by treating parameters as data, not code.
     /// Even malicious input like `"'; DROP TABLE users; --"` is safely handled.
     pub fn execute_params(&self, sql: &str, params: &[Value]) -> Result<u64> {
+        if params.is_empty() {
+            if let Some(count) = self.try_handle_online_ha_statement(sql)? {
+                return Ok(count);
+            }
+        }
         if let Some(cursor) = self.try_cursor_statement(sql, params)? {
             return Ok(cursor.count);
         }
@@ -31165,6 +31170,11 @@ impl EmbeddedDatabase {
     /// This method prevents SQL injection by treating parameters as data, not code.
     /// Even malicious input is safely handled as a literal value.
     pub fn query_params(&self, sql: &str, params: &[Value]) -> Result<Vec<Tuple>> {
+        if params.is_empty() {
+            if let Some((rows, _)) = self.try_handle_online_ha_query(sql)? {
+                return Ok(rows);
+            }
+        }
         if let Some(cursor) = self.try_cursor_statement(sql, params)? {
             return Ok(cursor.into_rows());
         }

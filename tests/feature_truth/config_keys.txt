@@ -69,7 +69,6 @@ server.copy_max_buffered_rows | pgwire-rest
 server.copy_max_record_bytes | pgwire-rest
 replication.startup_timeout_secs | ha-online
 replication.standby_hosts | ha-online
-replication.sync_timeout_ms | ha-online
 replication.archive.segment_max_bytes | ha-online
 replication.archive.segment_max_secs | ha-online
 replication.archive.poll_ms | ha-online
@@ -89,7 +88,6 @@ performance.copy_phase_stats | runtime-config
 performance.insert_select_txn_batch_rows | runtime-config
 materialized_views.enable_incremental | ai-baas
 vector.default_index_type | ai-baas
-session.timeout_secs | sessions-audit
 session.max_sessions_per_user | sessions-audit
 api.http_auth_max_failures | pgwire-rest
 api.http_auth_failure_window_secs | pgwire-rest

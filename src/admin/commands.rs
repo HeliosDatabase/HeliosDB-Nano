@@ -15,6 +15,12 @@ pub enum ArgKind {
     Ident,
     /// A node id or alias: letters, digits, `_`, `-`; sent quoted.
     Node,
+    /// A `host:port` replication endpoint: letters, digits, `.`, `:`, `-`, `[`, `]`; sent quoted.
+    Endpoint,
+    /// A replication setting key: letters, digits, `.`, `_`, `-`.
+    ConfigKey,
+    /// A replication setting value: letters, digits, `.`, `_`, `-`, `:`, `/`; sent quoted.
+    ConfigValue,
 }
 
 /// One argument of a command.
@@ -58,6 +64,27 @@ const NODE: ArgSpec = ArgSpec {
     kind: ArgKind::Node,
     default: None,
     help: "node id or alias",
+};
+
+const ENDPOINT: ArgSpec = ArgSpec {
+    name: "endpoint",
+    kind: ArgKind::Endpoint,
+    default: None,
+    help: "primary replication endpoint (host:port)",
+};
+
+const CONFIG_KEY: ArgSpec = ArgSpec {
+    name: "key",
+    kind: ArgKind::ConfigKey,
+    default: None,
+    help: "replication setting name",
+};
+
+const CONFIG_VAL: ArgSpec = ArgSpec {
+    name: "value",
+    kind: ArgKind::ConfigValue,
+    default: None,
+    help: "setting value",
 };
 
 /// Every administrative command.
@@ -209,6 +236,216 @@ pub const COMMANDS: &[AdminCommand] = &[
         offline: false,
     },
     AdminCommand {
+        group: "ha",
+        verb: "standbys",
+        summary: "List attached replication standbys and lag",
+        shell: "\\admin ha standbys",
+        sql: "SELECT * FROM pg_replication_standbys",
+        args: &[],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "settings-check",
+        summary: "Preflight an online replication setting change",
+        shell: "\\admin ha settings-check",
+        sql: "ALTER REPLICATION CHECK SET {key} = '{value}'",
+        args: &[CONFIG_KEY, CONFIG_VAL],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "settings-set",
+        summary: "Apply and persist an online replication setting change",
+        shell: "\\admin ha settings-set",
+        sql: "ALTER REPLICATION SET {key} = '{value}'",
+        args: &[CONFIG_KEY, CONFIG_VAL],
+        destructive: true,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "enable-check",
+        summary: "Check that this standalone node can open a replication listener",
+        shell: "\\admin ha enable-check",
+        sql: "ALTER REPLICATION CHECK SET ROLE PRIMARY",
+        args: &[],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "enable",
+        summary: "Transition this standalone node to a replication primary online",
+        shell: "\\admin ha enable",
+        sql: "ALTER REPLICATION SET ROLE PRIMARY",
+        args: &[],
+        destructive: true,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "disable-check",
+        summary: "Check that this primary can transition to standalone mode",
+        shell: "\\admin ha disable-check",
+        sql: "ALTER REPLICATION CHECK SET ROLE STANDALONE",
+        args: &[],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "disable",
+        summary: "Stop accepting standbys and transition this primary to standalone",
+        shell: "\\admin ha disable",
+        sql: "ALTER REPLICATION SET ROLE STANDALONE",
+        args: &[],
+        destructive: true,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "remove-standby-check",
+        summary: "Check quorum impact of removing a standby",
+        shell: "\\admin ha remove-standby-check",
+        sql: "ALTER REPLICATION CHECK REMOVE STANDBY '{node}'",
+        args: &[NODE],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "remove-standby",
+        summary: "Disconnect and forget a standby from the registry",
+        shell: "\\admin ha remove-standby",
+        sql: "ALTER REPLICATION REMOVE STANDBY '{node}'",
+        args: &[NODE],
+        destructive: true,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "refuse-standby-check",
+        summary: "Check adding a standby to the handshake deny-list",
+        shell: "\\admin ha refuse-standby-check",
+        sql: "ALTER REPLICATION CHECK REFUSE STANDBY '{node}'",
+        args: &[NODE],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "refuse-standby",
+        summary: "Refuse future replication handshakes from a standby",
+        shell: "\\admin ha refuse-standby",
+        sql: "ALTER REPLICATION REFUSE STANDBY '{node}'",
+        args: &[NODE],
+        destructive: true,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "admit-standby-check",
+        summary: "Check removing a standby from the handshake deny-list",
+        shell: "\\admin ha admit-standby-check",
+        sql: "ALTER REPLICATION CHECK ADMIT STANDBY '{node}'",
+        args: &[NODE],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "admit-standby",
+        summary: "Re-admit a previously refused standby",
+        shell: "\\admin ha admit-standby",
+        sql: "ALTER REPLICATION ADMIT STANDBY '{node}'",
+        args: &[NODE],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "repoint-check",
+        summary: "Check re-pointing this standby to another primary",
+        shell: "\\admin ha repoint-check",
+        sql: "ALTER REPLICATION CHECK SET PRIMARY '{endpoint}'",
+        args: &[ENDPOINT],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "repoint",
+        summary: "Re-point this standby to another primary online",
+        shell: "\\admin ha repoint",
+        sql: "ALTER REPLICATION SET PRIMARY '{endpoint}'",
+        args: &[ENDPOINT],
+        destructive: true,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "fence-check",
+        summary: "Preflight an operator write fence on this node",
+        shell: "\\admin ha fence-check",
+        sql: "FENCE CHECK",
+        args: &[],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "fence",
+        summary: "Close writes and seal WAL archive on this node (read-only)",
+        shell: "\\admin ha fence",
+        sql: "FENCE",
+        args: &[],
+        destructive: true,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "unfence-check",
+        summary: "Check whether an operator fence can be safely lifted",
+        shell: "\\admin ha unfence-check",
+        sql: "UNFENCE CHECK",
+        args: &[],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "unfence",
+        summary: "Lift an operator write fence and resume writes",
+        shell: "\\admin ha unfence",
+        sql: "UNFENCE",
+        args: &[],
+        destructive: true,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "demote-check",
+        summary: "Check demoting this node into a standby of a newer primary",
+        shell: "\\admin ha demote-check",
+        sql: "DEMOTE CHECK TO '{endpoint}'",
+        args: &[ENDPOINT],
+        destructive: false,
+        offline: false,
+    },
+    AdminCommand {
+        group: "ha",
+        verb: "demote",
+        summary: "Demote this node in-process into a standby of a newer primary",
+        shell: "\\admin ha demote",
+        sql: "DEMOTE TO '{endpoint}'",
+        args: &[ENDPOINT],
+        destructive: true,
+        offline: false,
+    },
+    AdminCommand {
         group: "maintenance",
         verb: "checkpoint",
         summary: "Flush everything written to disk",
@@ -303,9 +540,21 @@ impl AdminCommand {
                 .or(spec.default)
                 .ok_or_else(|| format!("missing argument <{}>", spec.name))?;
             let ok = !value.is_empty()
-                && value
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || (spec.kind == ArgKind::Node && c == '-'));
+                && match spec.kind {
+                    ArgKind::Ident => value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                    ArgKind::Node => value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')),
+                    ArgKind::Endpoint => value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '[' | ']')),
+                    ArgKind::ConfigKey => value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+                    ArgKind::ConfigValue => value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/')),
+                };
             if !ok {
                 return Err(format!(
                     "argument <{}> has characters that are not allowed: {value:?}",

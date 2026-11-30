@@ -502,7 +502,87 @@ pub fn try_execute_attached_dictionary_meta(
             }
             Ok(DevCommandOutcome::Handled)
         }
+        M::ReplicationStatus => {
+            print_session_query(
+                session,
+                "Replication Status:",
+                "SELECT role, state, ready, cursor, primary_cursor, lag_bytes, epoch, sync_mode, reason FROM heliosdb_standby_status",
+                "No replication status available.",
+                out,
+            )?;
+            Ok(DevCommandOutcome::Handled)
+        }
+        M::Admin(words) => {
+            execute_attached_admin(session, words, out)?;
+            Ok(DevCommandOutcome::Handled)
+        }
         _ => Ok(DevCommandOutcome::NotHandled),
+    }
+}
+
+fn execute_attached_admin(session: &dyn ShellSession, words: &[String], out: &mut dyn std::io::Write) -> Result<()> {
+    use crate::admin::commands;
+    use std::io::IsTerminal;
+    let yes = words.iter().any(|w| w == "--yes" || w == "-y");
+    let filtered: Vec<&String> = words.iter().filter(|w| *w != "--yes" && *w != "-y").collect();
+    let found = match (filtered.first(), filtered.get(1)) {
+        (Some(group), Some(verb)) => commands::find(group, verb),
+        _ => None,
+    };
+    let Some(cmd) = found else {
+        if !filtered.is_empty() {
+            let joined = filtered.iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" ");
+            let _ = writeln!(out, "\\admin: no command {joined}");
+        }
+        let _ = writeln!(out, "Administrative commands (\\admin <group> <verb> [args] [--yes]):");
+        for c in commands::COMMANDS {
+            let args: String = c
+                .args
+                .iter()
+                .map(|a| {
+                    if a.default.is_some() {
+                        format!(" [<{}>]", a.name)
+                    } else {
+                        format!(" <{}>", a.name)
+                    }
+                })
+                .collect();
+            let _ = writeln!(out, "  {:<44} {}", format!("{} {}{args}", c.group, c.verb), c.summary);
+        }
+        return Ok(());
+    };
+    let values: Vec<Option<String>> = (0..cmd.args.len())
+        .map(|i| filtered.get(i + 2).map(|w| (*w).clone()))
+        .collect();
+    let sql = cmd
+        .render(&values)
+        .map_err(|why| Error::sql_parse(format!("\\admin {} {}: {why}", cmd.group, cmd.verb)))?;
+    if cmd.destructive && !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(Error::config(format!("{sql}: add --yes to confirm")));
+        }
+        let _ = write!(out, "{sql} -- continue? [y/N] ");
+        let _ = out.flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() || !matches!(answer.trim(), "y" | "Y" | "yes") {
+            let _ = writeln!(out, "Cancelled.");
+            return Ok(());
+        }
+    }
+    match session.run_statement(&sql)? {
+        StatementOutcome::Rows { columns, rows } => {
+            if rows.is_empty() {
+                let _ = writeln!(out, "(no rows)");
+            } else {
+                let schema = Schema::new(columns.into_iter().map(|c| Column::new(c, DataType::Text)).collect());
+                let _ = writeln!(out, "{}", formatter::format_results(&rows, &schema));
+            }
+            Ok(())
+        }
+        StatementOutcome::Affected(n) => {
+            let _ = writeln!(out, "OK ({n})");
+            Ok(())
+        }
     }
 }
 

@@ -16,7 +16,6 @@
 archive gaps --config | ha-online
 archive prune --config | ha-online
 archive prune --disk-reserve | ha-online
-archive prune --recovery-window | ha-online
 promote --allow-insecure-replication-remote | ha-online
 promote --physical-frame-timeout-secs | ha-online
 promote --physical-max-chunk-bytes | ha-online
