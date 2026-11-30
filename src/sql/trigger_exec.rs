@@ -215,6 +215,9 @@ pub(crate) fn prepare_block(body: &str) -> Result<ProceduralBlock> {
     for handler in &mut block.exception_handlers {
         rewrite_raise(&mut handler.body);
     }
+    for handler in &mut block.continue_handlers {
+        rewrite_raise(&mut handler.body);
+    }
     Ok(block)
 }
 
@@ -296,11 +299,17 @@ fn rewrite_raise(statements: &mut [ProceduralStatement]) {
             }
             ProceduralStatement::Loop { body, .. }
             | ProceduralStatement::While { body, .. }
+            | ProceduralStatement::Repeat { body, .. }
             | ProceduralStatement::ForNumeric { body, .. }
-            | ProceduralStatement::ForQuery { body, .. } => rewrite_raise(body),
+            | ProceduralStatement::ForQuery { body, .. }
+            | ProceduralStatement::ForExecute { body, .. }
+            | ProceduralStatement::ForEachArray { body, .. } => rewrite_raise(body),
             ProceduralStatement::Block(block) => {
                 rewrite_raise(&mut block.statements);
                 for handler in &mut block.exception_handlers {
+                    rewrite_raise(&mut handler.body);
+                }
+                for handler in &mut block.continue_handlers {
                     rewrite_raise(&mut handler.body);
                 }
             }

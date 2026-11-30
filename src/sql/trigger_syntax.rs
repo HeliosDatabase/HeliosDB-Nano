@@ -314,11 +314,38 @@ fn skip_leading_comments(text: &str) -> &str {
 /// How a split inline body ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Closer {
-    /// `BEGIN …; END`: the piece that is `END` alone.
-    End,
+    /// `BEGIN …; END` (trigger, procedure, or function): open `BEGIN`/`CASE` depth after first piece.
+    CompoundBegin(i32),
     /// A MySQL `IF … THEN …; END IF` body: the `END IF` of the outermost `IF`,
     /// which is this many levels open after the first piece.
     EndIf(i32),
+}
+
+/// Net `BEGIN` / `CASE` blocks opened minus matching `END` / `END CASE` closed in `toks[from..]`.
+fn compound_begin_depth(toks: &[Tok<'_>], from: usize) -> i32 {
+    let mut depth = 0i32;
+    for (k, tok) in toks.iter().enumerate().skip(from) {
+        if tok.is_word("BEGIN") {
+            let prev = k.checked_sub(1).and_then(|p| toks.get(p)).filter(|_| k > from);
+            // Ignore transaction `START TRANSACTION` etc.; every `BEGIN` here opens a block.
+            if !prev.is_some_and(|p| p.is_word("END")) {
+                depth += 1;
+            }
+        } else if tok.is_word("CASE") {
+            let prev = k.checked_sub(1).and_then(|p| toks.get(p)).filter(|_| k > from);
+            if !prev.is_some_and(|p| p.is_word("END")) {
+                depth += 1;
+            }
+        } else if tok.is_word("END") {
+            let next = toks.get(k + 1);
+            let closes_loop_or_if =
+                next.is_some_and(|n| n.is_word("IF") || n.is_word("WHILE") || n.is_word("LOOP") || n.is_word("REPEAT"));
+            if !closes_loop_or_if {
+                depth -= 1;
+            }
+        }
+    }
+    depth
 }
 
 /// Statement-level `IF`s opened minus `END IF`s closed in `toks` from `from`:
@@ -341,37 +368,44 @@ fn if_depth(toks: &[Tok<'_>], from: usize) -> i32 {
     depth
 }
 
-/// Is `piece` the start of a `CREATE TRIGGER` with an inline body that a
-/// statement splitter cut at the first `;` of that body? Then: how it ends.
+/// Is `piece` the start of a `CREATE TRIGGER` or MySQL `CREATE PROCEDURE/FUNCTION`
+/// with an inline compound body that a statement splitter cut at the first `;`?
 fn opens_inline_block(piece: &str) -> Option<Closer> {
     let head = skip_leading_comments(piece);
-    if !head.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("CREATE"))
-        || !head.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"TRIGGER"))
-    {
+    if !head.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("CREATE")) {
         return None;
     }
     let toks = tokenize(head);
-    let Ok(Some(shape)) = create_trigger_shape(&toks) else {
-        return None;
-    };
-    let body = shape.body?;
-    let first = toks.get(body)?;
-    if first.is_word("BEGIN") {
-        // `BEGIN END`, an empty body, is complete as it stands.
-        let empty = toks.len() == body + 2 && toks.last().is_some_and(|t| t.is_word("END"));
-        return (!empty).then_some(Closer::End);
+    if head.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"TRIGGER")) {
+        if let Ok(Some(shape)) = create_trigger_shape(&toks) {
+            if let Some(body) = shape.body {
+                let first = toks.get(body)?;
+                if first.is_word("BEGIN") {
+                    let depth = compound_begin_depth(&toks, body);
+                    return (depth > 0).then_some(Closer::CompoundBegin(depth));
+                }
+                if first.is_word("IF") {
+                    let depth = if_depth(&toks, body);
+                    return (depth > 0).then_some(Closer::EndIf(depth));
+                }
+            }
+        }
     }
-    if first.is_word("IF") {
-        let depth = if_depth(&toks, body);
-        return (depth > 0).then_some(Closer::EndIf(depth));
+    // MySQL `CREATE [OR REPLACE] [DEFINER = ...] PROCEDURE | FUNCTION ... BEGIN ...` (no `AS`).
+    if (head.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"PROCEDURE"))
+        || head.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"FUNCTION")))
+        && !toks.iter().any(|t| t.is_word("AS"))
+    {
+        if let Some(begin_idx) = toks.iter().position(|t| t.is_word("BEGIN")) {
+            let depth = compound_begin_depth(&toks, begin_idx);
+            return (depth > 0).then_some(Closer::CompoundBegin(depth));
+        }
     }
     None
 }
 
-/// Put back together the `CREATE TRIGGER` statements a statement splitter cut
-/// at the `;` inside their inline bodies: a `BEGIN …; …; END` body runs up to
-/// the piece that is `END` alone, a MySQL `IF … END IF` body up to the `END
-/// IF` that closes it. Every other statement is returned as it came.
+/// Put back together the `CREATE TRIGGER` / MySQL `CREATE PROCEDURE|FUNCTION`
+/// statements a statement splitter cut at the `;` inside their inline bodies.
 pub fn rejoin_inline_triggers(statements: Vec<String>) -> Vec<String> {
     if statements.len() < 2 || !statements.iter().any(|s| opens_inline_block(s).is_some()) {
         return statements;
@@ -384,16 +418,19 @@ pub fn rejoin_inline_triggers(statements: Vec<String>) -> Vec<String> {
             continue;
         };
         let mut joined = statement;
-        let mut open_ifs = match closer {
-            Closer::End => 0,
-            Closer::EndIf(depth) => depth,
+        let mut depth = match closer {
+            Closer::CompoundBegin(d) | Closer::EndIf(d) => d,
         };
         for piece in pieces.by_ref() {
+            let piece_toks = tokenize(&piece);
             let closes = match closer {
-                Closer::End => piece.trim().eq_ignore_ascii_case("END"),
+                Closer::CompoundBegin(_) => {
+                    depth += compound_begin_depth(&piece_toks, 0);
+                    depth <= 0
+                }
                 Closer::EndIf(_) => {
-                    open_ifs += if_depth(&tokenize(&piece), 0);
-                    open_ifs <= 0
+                    depth += if_depth(&piece_toks, 0);
+                    depth <= 0
                 }
             };
             joined.push_str(";\n");
@@ -409,6 +446,7 @@ pub fn rejoin_inline_triggers(statements: Vec<String>) -> Vec<String> {
 
 struct Shape {
     or_replace: bool,
+    definer_span: Option<(usize, usize)>,
     if_not_exists: Option<(usize, usize)>,
     /// Index one past the table name.
     after_table: usize,
@@ -418,6 +456,31 @@ struct Shape {
     body: Option<usize>,
     /// Token index of `EXECUTE`.
     execute: Option<usize>,
+}
+
+fn skip_trigger_definer_clause(toks: &[Tok<'_>], idx: usize) -> Option<(usize, (usize, usize))> {
+    let def_tok = toks.get(idx).filter(|t| t.is_word("DEFINER"))?;
+    if !toks.get(idx + 1).is_some_and(|t| t.is_punct('=')) {
+        return None;
+    }
+    let user_tok = toks.get(idx + 2)?;
+    let mut next = idx + 3;
+    let mut end_byte = user_tok.end;
+    if toks.get(next).is_some_and(|t| t.is_punct('(')) && toks.get(next + 1).is_some_and(|t| t.is_punct(')')) {
+        end_byte = toks.get(next + 1).map_or(end_byte, |t| t.end);
+        next += 2;
+    } else if let Some(at_tok) = toks.get(next) {
+        if at_tok.text == "@" {
+            if let Some(host_tok) = toks.get(next + 1) {
+                end_byte = host_tok.end;
+                next += 2;
+            }
+        } else if at_tok.kind == Kind::Word && at_tok.text.starts_with('@') {
+            end_byte = at_tok.end;
+            next += 1;
+        }
+    }
+    Some((next, (def_tok.start, end_byte)))
 }
 
 fn create_trigger_shape(toks: &[Tok<'_>]) -> Result<Option<Shape>> {
@@ -430,6 +493,13 @@ fn create_trigger_shape(toks: &[Tok<'_>]) -> Result<Option<Shape>> {
     if toks.get(i).is_some_and(|t| t.is_word("OR")) && toks.get(i + 1).is_some_and(|t| t.is_word("REPLACE")) {
         or_replace = true;
         i += 2;
+    }
+    let mut definer_span = None;
+    if toks.get(i).is_some_and(|t| t.is_word("DEFINER")) {
+        if let Some((next_i, span)) = skip_trigger_definer_clause(toks, i) {
+            definer_span = Some(span);
+            i = next_i;
+        }
     }
     if toks.get(i).is_some_and(|t| t.is_word("TEMP") || t.is_word("TEMPORARY"))
         && toks.get(i + 1).is_some_and(|t| t.is_word("TRIGGER"))
@@ -474,6 +544,7 @@ fn create_trigger_shape(toks: &[Tok<'_>]) -> Result<Option<Shape>> {
     let after_table = k;
     let mut shape = Shape {
         or_replace,
+        definer_span,
         if_not_exists,
         after_table,
         level: None,
@@ -481,8 +552,9 @@ fn create_trigger_shape(toks: &[Tok<'_>]) -> Result<Option<Shape>> {
         body: None,
         execute: None,
     };
-    const BODY_START: [&str; 11] = [
-        "BEGIN", "SET", "INSERT", "UPDATE", "DELETE", "REPLACE", "SIGNAL", "IF", "CALL", "SELECT", "WITH",
+    const BODY_START: [&str; 16] = [
+        "BEGIN", "SET", "INSERT", "UPDATE", "DELETE", "REPLACE", "SIGNAL", "RESIGNAL", "IF", "CASE", "WHILE", "REPEAT",
+        "LOOP", "CALL", "SELECT", "WITH",
     ];
     while let Some(tok) = toks.get(k) {
         if tok.is_word("EXECUTE") {
@@ -601,17 +673,26 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
         let end = toks.get(to).map_or(sql.len(), |t| t.start);
         sql.get(start..end).unwrap_or("")
     };
-    // The statement up to a byte offset, without IF NOT EXISTS and with
-    // backtick names as standard quoted names.
+    // The statement up to a byte offset, without DEFINER / IF NOT EXISTS and
+    // with backtick names as standard quoted names.
     let head_until = |end: usize| -> String {
-        let mut head = String::new();
-        match shape.if_not_exists {
-            Some((a, b)) => {
-                head.push_str(sql.get(..a).unwrap_or(""));
-                head.push_str(sql.get(b..end).unwrap_or(""));
-            }
-            None => head.push_str(sql.get(..end).unwrap_or("")),
+        let mut spans = Vec::new();
+        if let Some((a, b)) = shape.definer_span {
+            spans.push((a, b));
         }
+        if let Some((a, b)) = shape.if_not_exists {
+            spans.push((a, b));
+        }
+        spans.sort_by_key(|&(a, _)| a);
+        let mut head = String::new();
+        let mut cursor = 0usize;
+        for (a, b) in spans {
+            if a <= end && a >= cursor {
+                head.push_str(sql.get(cursor..a).unwrap_or(""));
+                cursor = b.min(end);
+            }
+        }
+        head.push_str(sql.get(cursor..end).unwrap_or(""));
         head
     };
     let when_source = shape.when.map(|(from, to)| text(from, to).trim().to_string());
@@ -879,8 +960,65 @@ fn leading_word(text: &str) -> String {
 /// `WHERE` or `FROM … WHERE` that decides whether it applies. Everything else
 /// is refused here, at CREATE TRIGGER, by name.
 pub(crate) fn translate_inline_body(source: &str) -> Result<String> {
-    let mut body = source.trim().trim_end_matches(';').trim();
-    let toks = tokenize(body);
+    let body_trimmed = source.trim().trim_end_matches(';').trim();
+    let toks = tokenize(body_trimmed);
+
+    // Check for `@user_var` references first so the existing refusal diagnostics
+    // stay intact (`SET @n = 1` vs general `@var`).
+    for (idx, tok) in toks.iter().enumerate() {
+        if tok.kind == Kind::Word && tok.text.starts_with('@') {
+            let prev = idx.checked_sub(1).and_then(|p| toks.get(p));
+            if prev.is_some_and(|p| p.is_word("SET") || p.is_punct(',')) {
+                return Err(unsupported(&format!(
+                    "SET of anything but NEW.<column> in a trigger body (\"{}\")",
+                    tok.text
+                )));
+            }
+            return Err(unsupported(&format!(
+                "the user variable {} in a trigger body",
+                tok.text
+            )));
+        }
+    }
+
+    let uses_compound_mysql = toks.iter().enumerate().any(|(i, t)| {
+        if t.is_word("DECLARE")
+            || t.is_word("WHILE")
+            || t.is_word("REPEAT")
+            || t.is_word("LOOP")
+            || t.is_word("LEAVE")
+            || t.is_word("ITERATE")
+            || t.is_word("RESIGNAL")
+            || t.is_word("OPEN")
+            || t.is_word("FETCH")
+            || t.is_word("CLOSE")
+            || t.is_word("CALL")
+        {
+            return true;
+        }
+        // Statement-level `CASE` (preceded by BEGIN or `;`) or labeled block `<ident>: BEGIN|LOOP|WHILE|REPEAT`.
+        if t.is_word("CASE") {
+            let prev = i.checked_sub(1).and_then(|p| toks.get(p));
+            if prev.is_none_or(|p| p.is_word("BEGIN") || p.is_punct(';')) {
+                return true;
+            }
+        }
+        t.is_punct(':')
+            && i > 0
+            && toks
+                .get(i + 1)
+                .is_some_and(|n| n.is_word("BEGIN") || n.is_word("LOOP") || n.is_word("WHILE") || n.is_word("REPEAT"))
+    });
+
+    if uses_compound_mysql {
+        return super::procedural::mysql::translate_mysql_body(
+            body_trimmed,
+            super::procedural::mysql::MysqlBodyContext::Trigger,
+            &[],
+        );
+    }
+
+    let mut body = body_trimmed;
     if toks.first().is_some_and(|t| t.is_word("BEGIN")) {
         let Some(end) = toks.last().filter(|t| t.is_word("END")) else {
             return Err(unsupported(
@@ -1169,20 +1307,12 @@ mod tests {
     fn unsupported_body_constructs_are_named() {
         for (sql, what) in [
             (
-                "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE x INT; END",
-                "DECLARE",
-            ),
-            (
                 "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN SET @n = 1; END",
                 "SET of anything but",
             ),
             (
                 "CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(ROLLBACK, 'x'); END",
                 "RAISE(ROLLBACK",
-            ),
-            (
-                "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHILE 1 DO SET NEW.a = 1; END WHILE",
-                "WHILE",
             ),
             (
                 "CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW FOLLOWS h SET NEW.a = 1",
@@ -1199,6 +1329,15 @@ mod tests {
                 "{sql}: {err}"
             );
         }
+
+        // Compound MySQL trigger constructs (DECLARE, WHILE, DEFINER) now translate cleanly.
+        let (_, target) = target_of(
+            "CREATE DEFINER = 'root'@'localhost' TRIGGER g BEFORE INSERT ON t FOR EACH ROW \
+             BEGIN DECLARE x INT DEFAULT 0; WHILE x < 2 DO SET x = x + 1; END WHILE; SET NEW.a = x; END",
+        );
+        assert_eq!(target.function, INLINE_TRIGGER_FUNCTION);
+        assert!(target.args[2].contains("DECLARE"));
+        assert!(target.args[2].contains("WHILE"));
     }
 
     #[test]

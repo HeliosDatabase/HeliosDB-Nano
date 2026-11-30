@@ -183,10 +183,6 @@ fn body_constructs_that_are_not_taken_are_refused_at_create_by_name() {
         let db = db_with_tables();
         for (sql, what) in [
             (
-                "CREATE TRIGGER g BEFORE INSERT ON items FOR EACH ROW BEGIN DECLARE n INT; SET NEW.qty = 1; END",
-                "DECLARE",
-            ),
-            (
                 "CREATE TRIGGER g BEFORE INSERT ON items FOR EACH ROW SET @last = NEW.id",
                 "SET of anything but NEW.<column>",
             ),

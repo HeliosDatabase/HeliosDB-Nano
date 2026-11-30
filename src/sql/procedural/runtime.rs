@@ -15,6 +15,10 @@ pub(crate) use pg_ext::BLOCK_SAVEPOINT_PREFIX;
 /// Maximum recursion depth for procedure calls
 pub const MAX_CALL_DEPTH: usize = 100;
 
+/// Safety bounds on materialized `RETURN NEXT` / `RETURN QUERY` sets.
+pub const MAX_SRF_RESULT_ROWS: usize = 1_000_000;
+pub const MAX_SRF_RESULT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Variable scope for procedural execution
 #[derive(Debug, Clone)]
 pub struct VariableScope {
@@ -144,6 +148,17 @@ pub struct ExecutionContext<'a> {
     /// The configured statement timeout (`[storage] statement_timeout_ms`),
     /// used when the session has not `SET statement_timeout`.
     pub default_statement_timeout_ms: Option<u64>,
+    /// Declared output columns `(name, data_type)` when running a set-returning function.
+    /// `None` outside a set-returning function; `Some(vec![])` for `RETURNS SETOF RECORD` with no OUT params.
+    pub srf_columns: Option<Vec<(String, DataType)>>,
+    /// Rows emitted by `RETURN NEXT` and `RETURN QUERY` during set-returning execution.
+    pub result_rows: Vec<Vec<Value>>,
+    /// Approximate memory accumulated in `result_rows`, bounded by [`MAX_SRF_RESULT_BYTES`].
+    pub result_bytes: usize,
+    /// True for `RETURNS refcursor`, keeping the returned portal open when the function exits.
+    pub keep_returned_cursor: bool,
+    /// True inside functions, triggers, and exception sub-blocks where `COMMIT`/`ROLLBACK` are illegal (`2D000`).
+    pub disallow_txn_control: bool,
     /// Labels in scope, the row count, records and the error being handled.
     pub(crate) pg: pg_ext::PgState,
 }
@@ -173,6 +188,11 @@ impl<'a> ExecutionContext<'a> {
             positional_params: Vec::new(),
             max_loop_iterations: 0,
             default_statement_timeout_ms: None,
+            srf_columns: None,
+            result_rows: Vec::new(),
+            result_bytes: 0,
+            keep_returned_cursor: false,
+            disallow_txn_control: false,
             pg: pg_ext::PgState::default(),
         }
     }
@@ -282,10 +302,15 @@ impl ProceduralExecutor {
     fn execute_block_in_scope(block: &ProceduralBlock, ctx: &mut ExecutionContext<'_>) -> Result<()> {
         // Declare variables
         for decl in &block.declarations {
+            let resolved_type = match (&decl.data_type, &decl.copied_type) {
+                (Some(dt), _) => Some(dt.clone()),
+                (None, Some((tbl, col))) => pg_ext::resolve_copied_type(ctx, tbl, col),
+                (None, None) => None,
+            };
             let default_value = match decl.default {
                 Some(ref expr) => {
                     let value = Self::eval_expr(expr, ctx, "DECLARE default")?;
-                    Self::cast_to_declared(ctx, value, decl.data_type.as_ref(), &decl.name)?
+                    Self::cast_to_declared(ctx, value, resolved_type.as_ref(), &decl.name)?
                 }
                 None => Value::Null,
             };
@@ -300,42 +325,78 @@ impl ProceduralExecutor {
                 decl.name.clone(),
                 Variable {
                     value: default_value,
-                    data_type: decl.data_type.clone(),
+                    data_type: resolved_type,
                     is_constant: decl.is_constant,
                     not_null: decl.not_null,
                 },
             )?;
-            pg_ext::forget_record(ctx, &decl.name);
+            if let Some(ref table) = decl.rowtype_table {
+                pg_ext::init_rowtype(ctx, &decl.name, table);
+            } else {
+                pg_ext::forget_record(ctx, &decl.name);
+            }
             if let Some(cursor) = &decl.cursor {
                 cursor_vars::declare(ctx, &decl.name, cursor);
             }
         }
 
-        if block.exception_handlers.is_empty() {
-            return Self::execute_statements(&block.statements, ctx);
-        }
-        // A block with an EXCEPTION clause is undone to its start when one of
-        // its handlers takes an error.
-        let mark = pg_ext::mark_block(ctx);
-        match Self::execute_statements(&block.statements, ctx) {
-            Ok(()) => {
-                pg_ext::release_block(ctx, mark);
-                Ok(())
-            }
-            Err(err) => match pg_ext::matching_handler(&block.exception_handlers, &err) {
-                Some(handler) => pg_ext::run_handler(ctx, mark, handler, &err),
-                None => {
+        let cont_entered = pg_ext::enter_continue_frame(ctx, &block.continue_handlers, block.not_found_watched);
+        let run_result = if block.exception_handlers.is_empty() {
+            Self::execute_statements(&block.statements, ctx)
+        } else {
+            // A block with an EXCEPTION clause is undone to its start when one of
+            // its handlers takes an error, and disallows COMMIT/ROLLBACK inside it.
+            let prev_disallow = ctx.disallow_txn_control;
+            ctx.disallow_txn_control = true;
+            let mark = pg_ext::mark_block(ctx);
+            let res = match Self::execute_statements(&block.statements, ctx) {
+                Ok(()) => {
                     pg_ext::release_block(ctx, mark);
-                    Err(err)
+                    Ok(())
                 }
-            },
-        }
+                Err(err) => {
+                    ctx.disallow_txn_control = prev_disallow;
+                    match pg_ext::matching_handler(&block.exception_handlers, &err) {
+                        Some(handler) => pg_ext::run_handler(ctx, mark, handler, &err),
+                        None => {
+                            pg_ext::release_block(ctx, mark);
+                            Err(err)
+                        }
+                    }
+                }
+            };
+            ctx.disallow_txn_control = prev_disallow;
+            res
+        };
+        pg_ext::leave_continue_frame(ctx, cont_entered);
+        run_result
     }
 
     /// Run a statement list, stopping when RETURN, EXIT or CONTINUE is in flight.
     fn execute_statements(statements: &[ProceduralStatement], ctx: &mut ExecutionContext<'_>) -> Result<()> {
+        let watch_errors = pg_ext::has_error_continue_handlers(ctx);
         for stmt in statements {
-            Self::execute_statement(stmt, ctx)?;
+            if watch_errors {
+                let mark = pg_ext::mark_block(ctx);
+                match Self::execute_statement(stmt, ctx) {
+                    Ok(()) => pg_ext::release_block(ctx, mark),
+                    Err(err) => match pg_ext::find_continue_handler_body(ctx, &err) {
+                        Some(body) => {
+                            let synth = ExceptionHandler {
+                                conditions: Vec::new(),
+                                body,
+                            };
+                            pg_ext::run_handler(ctx, mark, &synth, &err)?;
+                        }
+                        None => {
+                            pg_ext::release_block(ctx, mark);
+                            return Err(err);
+                        }
+                    },
+                }
+            } else {
+                Self::execute_statement(stmt, ctx)?;
+            }
             if ctx.interrupted() {
                 break;
             }
@@ -467,16 +528,25 @@ impl ProceduralExecutor {
         Ok(LoopFlow::Next)
     }
 
-    /// Count one loop iteration against `[procedural] max_loop_iterations`
-    /// and the statement timeout, so a runaway loop fails instead of hanging.
+    /// Count one loop iteration against `[procedural] max_loop_iterations`,
+    /// session cancel requests, and the statement timeout, so a runaway loop
+    /// fails with SQLSTATE `57014` instead of hanging.
     fn loop_tick(ctx: &ExecutionContext<'_>, iterations: &mut u64) -> Result<()> {
         *iterations += 1;
+        if crate::session_take_cancel_request() {
+            return Err(Error::QueryCancelled(
+                "canceling statement due to user request".to_string(),
+            ));
+        }
         if ctx.max_loop_iterations > 0 && *iterations > ctx.max_loop_iterations {
-            return Err(Error::query_execution(format!(
-                "loop exceeded {} iterations ([procedural] max_loop_iterations); \
-                 raise the setting or set it to 0 for no limit",
-                ctx.max_loop_iterations
-            )));
+            return Err(Error::sql_state(
+                "57014",
+                format!(
+                    "loop exceeded {} iterations ([procedural] max_loop_iterations); \
+                     raise the setting or set it to 0 for no limit",
+                    ctx.max_loop_iterations
+                ),
+            ));
         }
         let timeout_ms = match crate::session_statement_timeout_tls() {
             Some(ms) => (ms > 0).then_some(ms),
@@ -493,24 +563,83 @@ impl ProceduralExecutor {
         Ok(())
     }
 
+    /// Append one output row to `ctx.result_rows`, enforcing row and memory safety bounds.
+    fn push_srf_row(ctx: &mut ExecutionContext<'_>, raw_row: Vec<Value>) -> Result<()> {
+        let Some(cols) = ctx.srf_columns.clone() else {
+            return Err(Error::sql_state(
+                "42804",
+                "RETURN NEXT / RETURN QUERY requires set-returning function context",
+            ));
+        };
+        let row = if cols.is_empty() {
+            raw_row
+        } else {
+            if raw_row.len() != cols.len() {
+                return Err(Error::sql_state(
+                    "42804",
+                    format!(
+                        "structure of query does not match function result type: expected {} column(s), got {}",
+                        cols.len(),
+                        raw_row.len()
+                    ),
+                ));
+            }
+            let mut casted = Vec::with_capacity(cols.len());
+            for (val, (col_name, dt)) in raw_row.into_iter().zip(cols.iter()) {
+                casted.push(Self::cast_to_declared(ctx, val, Some(dt), col_name)?);
+            }
+            casted
+        };
+        let row_bytes: usize = 32 + row.iter().map(approx_value_bytes).sum::<usize>();
+        if ctx.result_rows.len() >= MAX_SRF_RESULT_ROWS
+            || ctx.result_bytes.saturating_add(row_bytes) > MAX_SRF_RESULT_BYTES
+        {
+            return Err(Error::sql_state(
+                "54000",
+                "set-returning function result exceeded memory limit",
+            ));
+        }
+        ctx.result_bytes = ctx.result_bytes.saturating_add(row_bytes);
+        ctx.result_rows.push(row);
+        Ok(())
+    }
+
     /// Execute a single statement
     #[allow(clippy::indexing_slicing)]
     // SAFETY: All indexing is guarded by `.is_empty()` and `.len()` checks within each match arm
     pub fn execute_statement(stmt: &ProceduralStatement, ctx: &mut ExecutionContext<'_>) -> Result<()> {
         match stmt {
             ProceduralStatement::Assignment { target, value } => {
-                let val = Self::eval_expr(value, ctx, "assignment")?;
-                // The name as declared: an unquoted name matches in any case.
-                let target = &pg_ext::declared_name(ctx, target).unwrap_or_else(|| target.clone());
-                let declared = ctx
-                    .scope
-                    .get(target)
-                    .ok_or_else(|| Error::query_execution(format!("Variable '{}' not declared", target)))?
-                    .data_type
-                    .clone();
-                let val = Self::cast_to_declared(ctx, val, declared.as_ref(), target)?;
-                pg_ext::forget_record(ctx, target);
-                ctx.scope.set(target, val)?;
+                if let Some((rec_name, field_name)) = target.split_once('.') {
+                    let clean_rec = rec_name.trim().trim_matches('"');
+                    if pg_ext::declared_name(ctx, clean_rec).is_none()
+                        && (clean_rec.eq_ignore_ascii_case("NEW") || clean_rec.eq_ignore_ascii_case("OLD"))
+                    {
+                        if clean_rec.eq_ignore_ascii_case("OLD") {
+                            (ctx.sql_executor)(&format!("{target} := NULL"))?;
+                        } else {
+                            let val = Self::eval_expr(value, ctx, "assignment")?;
+                            let lit = crate::sql::interpolate::value_to_sql_literal(&val);
+                            (ctx.sql_executor)(&format!("{target} := {lit}"))?;
+                        }
+                    } else {
+                        let val = Self::eval_expr(value, ctx, "assignment")?;
+                        pg_ext::set_record_field(ctx, rec_name, field_name, val)?;
+                    }
+                } else {
+                    let val = Self::eval_expr(value, ctx, "assignment")?;
+                    // The name as declared: an unquoted name matches in any case.
+                    let target = &pg_ext::declared_name(ctx, target).unwrap_or_else(|| target.clone());
+                    let declared = ctx
+                        .scope
+                        .get(target)
+                        .ok_or_else(|| Error::query_execution(format!("Variable '{}' not declared", target)))?
+                        .data_type
+                        .clone();
+                    let val = Self::cast_to_declared(ctx, val, declared.as_ref(), target)?;
+                    pg_ext::forget_record(ctx, target);
+                    ctx.scope.set(target, val)?;
+                }
             }
 
             ProceduralStatement::If {
@@ -543,6 +672,23 @@ impl ProceduralExecutor {
                 while Self::eval_condition(condition, ctx, "WHILE")? {
                     Self::loop_tick(ctx, &mut iterations)?;
                     if matches!(Self::run_loop_body(body, label.as_deref(), ctx)?, LoopFlow::Leave) {
+                        break;
+                    }
+                }
+            }
+
+            ProceduralStatement::Repeat {
+                label,
+                body,
+                until_condition,
+            } => {
+                let mut iterations = 0u64;
+                loop {
+                    Self::loop_tick(ctx, &mut iterations)?;
+                    if matches!(Self::run_loop_body(body, label.as_deref(), ctx)?, LoopFlow::Leave) {
+                        break;
+                    }
+                    if Self::eval_condition(until_condition, ctx, "REPEAT UNTIL")? {
                         break;
                     }
                 }
@@ -663,6 +809,14 @@ impl ProceduralExecutor {
             }
 
             ProceduralStatement::Execute { sql, into_variables } => {
+                let head = sql.trim_start();
+                if ctx.disallow_txn_control
+                    && (crate::starts_with_icase(head, "COMMIT")
+                        || (crate::starts_with_icase(head, "ROLLBACK")
+                            && !crate::starts_with_icase(head, "ROLLBACK TO")))
+                {
+                    return Err(Error::sql_state("2D000", "invalid transaction termination"));
+                }
                 // A statement of the routine, or a DML statement with
                 // `RETURNING … INTO`. It sets the row count and FOUND.
                 let outcome = pg_ext::run_sql(ctx, sql)?;
@@ -750,6 +904,9 @@ impl ProceduralExecutor {
                 let found = pg_ext::assign_into(ctx, variables, outcome, *strict)?;
                 pg_ext::set_row_count(ctx, u64::from(found));
                 pg_ext::set_found(ctx, found);
+                if !found && !*strict {
+                    pg_ext::notify_not_found(ctx)?;
+                }
             }
 
             ProceduralStatement::ExecuteDynamic {
@@ -778,16 +935,44 @@ impl ProceduralExecutor {
                 let outcome = pg_ext::run_dynamic(ctx, &command, params)?;
                 pg_ext::set_row_count(ctx, outcome.row_count);
                 if !into_variables.is_empty() {
-                    pg_ext::assign_into(ctx, into_variables, outcome, *strict)?;
+                    let found = pg_ext::assign_into(ctx, into_variables, outcome, *strict)?;
+                    pg_ext::set_found(ctx, found);
                 }
+            }
+
+            ProceduralStatement::Assert { condition, message } => {
+                if !Self::eval_condition(condition, ctx, "ASSERT")? {
+                    let msg = match message {
+                        Some(expr) => {
+                            let val = Self::eval_expr(expr, ctx, "ASSERT message")?;
+                            match val {
+                                Value::String(s) => s,
+                                Value::Null => "assertion failed".to_string(),
+                                other => other.to_string(),
+                            }
+                        }
+                        None => "assertion failed".to_string(),
+                    };
+                    return Err(Error::Raised {
+                        sqlstate: "P0004".to_string(),
+                        message: msg,
+                        detail: None,
+                        hint: None,
+                    });
+                }
+            }
+
+            ProceduralStatement::GetDiagnostics { stacked, items } => {
+                pg_ext::exec_get_diagnostics(ctx, *stacked, items)?;
             }
 
             // Cursor variables: cursors of the session running the routine.
             ProceduralStatement::OpenCursor {
                 cursor_name,
                 query,
+                dynamic_query,
                 arguments,
-            } => cursor_vars::open(ctx, cursor_name, query.as_deref(), arguments)?,
+            } => cursor_vars::open(ctx, cursor_name, query.as_deref(), dynamic_query.as_ref(), arguments)?,
             ProceduralStatement::FetchCursor {
                 cursor_name,
                 into_variables,
@@ -796,16 +981,172 @@ impl ProceduralExecutor {
             } => cursor_vars::fetch(ctx, cursor_name, *direction, into_variables, *move_only)?,
             ProceduralStatement::CloseCursor { cursor_name } => cursor_vars::close(ctx, cursor_name)?,
 
-            // Set-returning function features require special result handling
-            ProceduralStatement::ReturnNext { .. } => {
-                return Err(Error::query_execution(
-                    "RETURN NEXT requires set-returning function context",
-                ));
+            ProceduralStatement::ReturnNext { value } => {
+                let Some(cols) = ctx.srf_columns.clone() else {
+                    return Err(Error::sql_state(
+                        "42804",
+                        "RETURN NEXT requires set-returning function context",
+                    ));
+                };
+                match value {
+                    None => {
+                        if cols.is_empty() {
+                            return Err(Error::sql_state(
+                                "42601",
+                                "RETURN NEXT must have a parameter unless function has OUT or TABLE parameters",
+                            ));
+                        }
+                        let mut row = Vec::with_capacity(cols.len());
+                        for (col_name, _) in &cols {
+                            let val = ctx
+                                .scope
+                                .find(col_name, false)
+                                .map(|(_, v)| v.value.clone())
+                                .unwrap_or(Value::Null);
+                            row.push(val);
+                        }
+                        Self::push_srf_row(ctx, row)?;
+                    }
+                    Some(expr) => {
+                        let trimmed = expr.text.trim();
+                        if let Some(rec_vals) = pg_ext::record_values(ctx, trimmed) {
+                            Self::push_srf_row(ctx, rec_vals)?;
+                        } else if cols.len() <= 1 {
+                            let val = Self::eval_expr(expr, ctx, "RETURN NEXT")?;
+                            Self::push_srf_row(ctx, vec![val])?;
+                        } else {
+                            // Composite / multi-column expression such as `ROW(a, b)` -> `(a, b)`.
+                            let inner = trimmed
+                                .strip_prefix("ROW(")
+                                .or_else(|| trimmed.strip_prefix("row("))
+                                .or_else(|| trimmed.strip_prefix('('))
+                                .and_then(|s| s.strip_suffix(')'))
+                                .unwrap_or(trimmed);
+                            let sql = format!("SELECT {inner}");
+                            let outcome = pg_ext::run_sql(ctx, &sql)?;
+                            let row = outcome.rows.into_iter().next().unwrap_or_default();
+                            Self::push_srf_row(ctx, row)?;
+                        }
+                    }
+                }
             }
-            ProceduralStatement::ReturnQuery { .. } => {
-                return Err(Error::query_execution(
-                    "RETURN QUERY requires set-returning function context",
-                ));
+
+            ProceduralStatement::ReturnQuery { query } => {
+                if ctx.srf_columns.is_none() {
+                    return Err(Error::sql_state(
+                        "42804",
+                        "RETURN QUERY requires set-returning function context",
+                    ));
+                }
+                let outcome = pg_ext::run_sql(ctx, query)?;
+                for row in outcome.rows {
+                    Self::push_srf_row(ctx, row)?;
+                }
+            }
+
+            ProceduralStatement::ReturnQueryExecute {
+                sql_expression,
+                using_parameters,
+            } => {
+                if ctx.srf_columns.is_none() {
+                    return Err(Error::sql_state(
+                        "42804",
+                        "RETURN QUERY EXECUTE requires set-returning function context",
+                    ));
+                }
+                let command = match Self::eval_expr(sql_expression, ctx, "RETURN QUERY EXECUTE")? {
+                    Value::String(s) => s,
+                    Value::Null => {
+                        return Err(Error::sql_state(
+                            "22004",
+                            "query string argument of RETURN QUERY EXECUTE is null",
+                        ))
+                    }
+                    other => {
+                        return Err(Error::sql_state(
+                            "42804",
+                            format!("RETURN QUERY EXECUTE command must be text, got {}", other.data_type()),
+                        ))
+                    }
+                };
+                let mut params = Vec::with_capacity(using_parameters.len());
+                for arg in using_parameters {
+                    params.push(Self::eval_expr(arg, ctx, "RETURN QUERY EXECUTE USING")?);
+                }
+                let outcome = pg_ext::run_dynamic(ctx, &command, params)?;
+                for row in outcome.rows {
+                    Self::push_srf_row(ctx, row)?;
+                }
+            }
+
+            ProceduralStatement::ForExecute {
+                label,
+                record_variable,
+                sql_expression,
+                using_parameters,
+                body,
+            } => {
+                let command = match Self::eval_expr(sql_expression, ctx, "FOR … IN EXECUTE")? {
+                    Value::String(s) => s,
+                    Value::Null => {
+                        return Err(Error::sql_state(
+                            "22004",
+                            "query string argument of FOR … IN EXECUTE is null",
+                        ))
+                    }
+                    other => {
+                        return Err(Error::sql_state(
+                            "42804",
+                            format!("FOR … IN EXECUTE command must be text, got {}", other.data_type()),
+                        ))
+                    }
+                };
+                let mut params = Vec::with_capacity(using_parameters.len());
+                for arg in using_parameters {
+                    params.push(Self::eval_expr(arg, ctx, "FOR … IN EXECUTE USING")?);
+                }
+                let outcome = pg_ext::run_dynamic(ctx, &command, params)?;
+                Self::run_for_rows(ctx, label.as_deref(), record_variable, outcome, body)?;
+            }
+
+            ProceduralStatement::ForEachArray {
+                label,
+                variable,
+                slice,
+                array_expr,
+                body,
+            } => {
+                let arr_val = Self::eval_expr(array_expr, ctx, "FOREACH")?;
+                let items = match arr_val {
+                    Value::Null => Vec::new(),
+                    Value::Array(arr) => slice_array_items(arr, *slice),
+                    other => {
+                        return Err(Error::sql_state(
+                            "42804",
+                            format!("FOREACH expression must yield an array, not {}", other.data_type()),
+                        ))
+                    }
+                };
+                let target_name = pg_ext::declared_name(ctx, variable).ok_or_else(|| {
+                    Error::sql_state("42601", format!("FOREACH variable \"{variable}\" is not declared"))
+                })?;
+                let declared_dt = ctx
+                    .scope
+                    .find(&target_name, true)
+                    .and_then(|(_, v)| v.data_type.clone());
+                let mut looped = false;
+                let mut iterations = 0u64;
+                for item in items {
+                    Self::loop_tick(ctx, &mut iterations)?;
+                    looped = true;
+                    let casted = Self::cast_to_declared(ctx, item, declared_dt.as_ref(), &target_name)?;
+                    pg_ext::forget_record(ctx, &target_name);
+                    ctx.scope.set(&target_name, casted)?;
+                    if matches!(Self::run_loop_body(body, label.as_deref(), ctx)?, LoopFlow::Leave) {
+                        break;
+                    }
+                }
+                pg_ext::set_found(ctx, looped);
             }
 
             ProceduralStatement::ForQuery {
@@ -814,54 +1155,11 @@ impl ProceduralExecutor {
                 query,
                 body,
             } => {
-                // The query runs once; the body runs once per row. A loop
-                // variable with a scalar type receives the row's first column;
-                // any other holds the row. A variable declared outside the loop keeps the last
-                // row's value afterwards (PostgreSQL); an undeclared one is
-                // local to the loop.
                 let outcome = match cursor_vars::loop_rows(ctx, query)? {
                     Some(rows_of_cursor) => rows_of_cursor,
                     None => pg_ext::run_sql(ctx, query)?,
                 };
-                let columns = outcome.columns;
-                let rows = outcome.rows;
-                let mut looped = false;
-                let declared = ctx.scope.get(record_variable).map(|v| v.data_type.clone());
-                ctx.push_scope();
-                let result = (|| -> Result<()> {
-                    if declared.is_none() {
-                        ctx.scope.declare(
-                            record_variable.clone(),
-                            Variable {
-                                value: Value::Null,
-                                data_type: None,
-                                is_constant: false,
-                                not_null: false,
-                            },
-                        )?;
-                    }
-                    let mut iterations = 0u64;
-                    for row in rows {
-                        Self::loop_tick(ctx, &mut iterations)?;
-                        looped = true;
-                        // A loop variable without a scalar type holds the row:
-                        // `r.column` reads its fields.
-                        pg_ext::set_loop_row(
-                            ctx,
-                            record_variable,
-                            &columns,
-                            row,
-                            declared.as_ref().and_then(|d| d.as_ref()),
-                        )?;
-                        if matches!(Self::run_loop_body(body, label.as_deref(), ctx)?, LoopFlow::Leave) {
-                            break;
-                        }
-                    }
-                    Ok(())
-                })();
-                ctx.pop_scope();
-                result?;
-                pg_ext::set_found(ctx, looped);
+                Self::run_for_rows(ctx, label.as_deref(), record_variable, outcome, body)?;
             }
 
             ProceduralStatement::Call {
@@ -883,9 +1181,92 @@ impl ProceduralExecutor {
     fn run_case_else(else_block: Option<&[ProceduralStatement]>, ctx: &mut ExecutionContext<'_>) -> Result<()> {
         match else_block {
             Some(stmts) => Self::execute_statements(stmts, ctx),
-            None => Err(Error::query_execution(
+            None => Err(Error::sql_state(
+                "20000",
                 "case not found: no WHEN branch of the CASE statement matched and it has no ELSE",
             )),
+        }
+    }
+
+    /// Shared row-iteration helper for `ForQuery` and `ForExecute`.
+    fn run_for_rows(
+        ctx: &mut ExecutionContext<'_>,
+        label: Option<&str>,
+        record_variable: &str,
+        outcome: pg_ext::SqlOutcome,
+        body: &[ProceduralStatement],
+    ) -> Result<()> {
+        let columns = outcome.columns;
+        let rows = outcome.rows;
+        let mut looped = false;
+        let declared_var = pg_ext::declared_name(ctx, record_variable);
+        let declared = declared_var
+            .as_deref()
+            .and_then(|n| ctx.scope.get(n).map(|v| v.data_type.clone()));
+        let var_name = declared_var.unwrap_or_else(|| record_variable.to_string());
+        ctx.push_scope();
+        let result = (|| -> Result<()> {
+            if declared.is_none() {
+                ctx.scope.declare(
+                    var_name.clone(),
+                    Variable {
+                        value: Value::Null,
+                        data_type: None,
+                        is_constant: false,
+                        not_null: false,
+                    },
+                )?;
+            }
+            let mut iterations = 0u64;
+            for row in rows {
+                Self::loop_tick(ctx, &mut iterations)?;
+                looped = true;
+                pg_ext::set_loop_row(
+                    ctx,
+                    &var_name,
+                    &columns,
+                    row,
+                    declared.as_ref().and_then(|d| d.as_ref()),
+                )?;
+                if matches!(Self::run_loop_body(body, label, ctx)?, LoopFlow::Leave) {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        ctx.pop_scope();
+        result?;
+        pg_ext::set_found(ctx, looped);
+        Ok(())
+    }
+}
+
+/// Approximate heap footprint of a [`Value`] for bounding set-returning accumulation.
+fn approx_value_bytes(val: &Value) -> usize {
+    match val {
+        Value::String(s) | Value::Json(s) | Value::Numeric(s) => 24 + s.len(),
+        Value::Bytes(b) => 24 + b.len(),
+        Value::Array(items) => 24 + items.iter().map(approx_value_bytes).sum::<usize>(),
+        _ => 16,
+    }
+}
+
+/// Flatten or slice an array value for `FOREACH var [SLICE n] IN ARRAY`.
+fn slice_array_items(items: Vec<Value>, slice: u32) -> Vec<Value> {
+    if slice == 0 {
+        let mut flat = Vec::with_capacity(items.len());
+        flatten_scalars(items, &mut flat);
+        flat
+    } else {
+        items
+    }
+}
+
+fn flatten_scalars(items: Vec<Value>, out: &mut Vec<Value>) {
+    for item in items {
+        match item {
+            Value::Array(nested) => flatten_scalars(nested, out),
+            scalar => out.push(scalar),
         }
     }
 }
@@ -909,8 +1290,6 @@ fn value_to_i64(value: &Value) -> Result<i64> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::Schema;
-    use std::sync::Arc;
 
     #[test]
     fn test_variable_scope() {

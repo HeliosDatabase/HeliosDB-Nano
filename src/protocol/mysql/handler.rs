@@ -2130,7 +2130,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // SERVER_MORE_RESULTS_EXISTS, and the first error ends the batch
         // (`super::batch`). A client that did not negotiate
         // CLIENT_MULTI_STATEMENTS may send one statement only, as in MySQL.
-        let statements = super::batch::split_statements(&raw_sql);
+        let raw_pieces = super::batch::split_statements(&raw_sql);
+        let statements: Vec<std::borrow::Cow<'_, str>> = if raw_pieces.len() >= 2
+            && raw_pieces.iter().any(|s| {
+                super::translator::skip_leading_comments(s)
+                    .trim_start()
+                    .get(..6)
+                    .is_some_and(|kw| kw.eq_ignore_ascii_case("CREATE"))
+            }) {
+            crate::sql::trigger_syntax::rejoin_inline_triggers(
+                raw_pieces.into_iter().map(str::to_owned).collect(),
+            )
+            .into_iter()
+            .map(std::borrow::Cow::Owned)
+            .collect()
+        } else {
+            raw_pieces.into_iter().map(std::borrow::Cow::Borrowed).collect()
+        };
         let Some(last) = statements.len().checked_sub(1) else {
             return self.send_ok(0, 0).await;
         };
@@ -2147,7 +2163,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         for (index, statement) in statements.iter().enumerate() {
             self.more_results = index < last;
             self.last_was_error = false;
-            let outcome = self.run_statement(statement).await;
+            let outcome = self.run_statement(statement.as_ref()).await;
             if outcome.is_err() || self.last_was_error {
                 self.more_results = false;
                 return outcome;

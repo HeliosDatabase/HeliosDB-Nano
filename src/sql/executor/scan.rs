@@ -3613,10 +3613,21 @@ fn eval_table_function_arg(expr: &crate::sql::LogicalExpr, params: &[crate::Valu
                 ))),
             }
         }
-        other => Err(Error::query_execution(format!(
-            "Table function argument must be a literal integer, got {:?}",
-            other
-        ))),
+        other => {
+            let empty_schema = Arc::new(crate::Schema { columns: vec![] });
+            let eval = crate::sql::Evaluator::with_parameters(empty_schema, params.to_vec());
+            match eval.evaluate(other, &Tuple::new(vec![]))? {
+                crate::Value::Int2(v) => Ok(i64::from(v)),
+                crate::Value::Int4(v) => Ok(i64::from(v)),
+                crate::Value::Int8(v) => Ok(v),
+                crate::Value::Float4(v) => Ok(v as i64),
+                crate::Value::Float8(v) => Ok(v as i64),
+                v => Err(Error::query_execution(format!(
+                    "Table function argument must evaluate to an integer, got {:?}",
+                    v
+                ))),
+            }
+        }
     }
 }
 
@@ -3636,7 +3647,11 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
         column_alias,
     } = plan
     {
-        match function_name.as_str() {
+        let decoded = crate::sql::procedural::srf::decode_column_alias(column_alias);
+        let single_col_alias = decoded.single_alias.clone();
+        let src_name = alias.clone().unwrap_or_else(|| function_name.clone());
+
+        let base_op: Box<dyn PhysicalOperator> = match function_name.as_str() {
             "generate_series" => {
                 if args.len() < 2 || args.len() > 3 {
                     return Err(Error::query_execution(
@@ -3664,33 +3679,31 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                     1
                 };
 
-                let schema = build_table_function_schema("generate_series", alias, column_alias);
-                Ok(Box::new(GenerateSeriesOperator::new(start, stop, step, schema)))
+                let schema = build_table_function_schema("generate_series", alias, &single_col_alias);
+                Box::new(GenerateSeriesOperator::new(start, stop, step, schema))
             }
             "unnest" => {
                 if args.is_empty() {
                     return Err(Error::query_execution("unnest requires at least one argument"));
                 }
-                // For unnest, we expect array literal expressions
-                // Arrays are parsed as Literal(Value::Array(...)) by the planner
+                let empty_schema = Arc::new(crate::Schema { columns: vec![] });
+                let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());
+                let empty_tuple = Tuple::new(vec![]);
                 let mut values = Vec::new();
                 for arg in args {
-                    match arg {
-                        crate::sql::LogicalExpr::Literal(crate::Value::Array(arr)) => {
-                            values.extend(arr.iter().cloned());
+                    match evaluator.evaluate(arg, &empty_tuple)? {
+                        crate::Value::Array(arr) => {
+                            values.extend(arr.into_iter());
                         }
-                        crate::sql::LogicalExpr::Literal(v) => {
-                            // Single literal value treated as single-element array
-                            values.push(v.clone());
-                        }
-                        _ => {
-                            return Err(Error::query_execution("UNNEST argument must be an array expression"));
+                        crate::Value::Null => {}
+                        v => {
+                            values.push(v);
                         }
                     }
                 }
 
-                let schema = build_table_function_schema("unnest", alias, column_alias);
-                Ok(Box::new(UnnestOperator::new(values, schema)))
+                let schema = build_table_function_schema("unnest", alias, &single_col_alias);
+                Box::new(UnnestOperator::new(values, schema))
             }
             // GH#40: the channels this session LISTENs on (committed ones:
             // a LISTEN inside an open block shows after its COMMIT), sorted.
@@ -3704,11 +3717,12 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                     .into_iter()
                     .map(crate::Value::String)
                     .collect();
-                let mut schema = (*build_table_function_schema("pg_listening_channels", alias, column_alias)).clone();
+                let mut schema =
+                    (*build_table_function_schema("pg_listening_channels", alias, &single_col_alias)).clone();
                 for column in &mut schema.columns {
                     column.data_type = crate::DataType::Text;
                 }
-                Ok(Box::new(UnnestOperator::new(values, Arc::new(schema))))
+                Box::new(UnnestOperator::new(values, Arc::new(schema)))
             }
             "json_each" | "json_each_text" | "jsonb_each" | "jsonb_each_text" => {
                 let [arg] = args.as_slice() else {
@@ -3754,14 +3768,23 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                     "jsonb_each" => crate::DataType::Jsonb,
                     _ => crate::DataType::Text,
                 };
-                let src = alias.clone().unwrap_or_else(|| function_name.clone());
                 let schema = crate::Schema {
                     columns: vec![
-                        crate::Column::new("key", crate::DataType::Text).with_source_table(&src),
-                        crate::Column::new("value", val_type).with_source_table(&src),
+                        crate::Column::new("key", crate::DataType::Text).with_source_table(&src_name),
+                        crate::Column::new("value", val_type).with_source_table(&src_name),
                     ],
                 };
-                Ok(Box::new(MaterializedOperator::new(rows, Arc::new(schema))))
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
+            }
+            name if crate::sql::procedural::srf::is_show_routine_table_function(name) => {
+                let storage = executor
+                    .storage()
+                    .ok_or_else(|| Error::execution("No storage engine available"))?;
+                let rows =
+                    crate::sql::procedural::srf::execute_show_routine(storage, name, args, executor.parameters())?;
+                let schema = crate::sql::procedural::srf::show_routine_schema(name, alias.as_deref())
+                    .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
             }
             name if crate::sql::branch_diff_functions::is_branch_diff_function(name) => {
                 let storage = executor
@@ -3770,13 +3793,33 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                 let rows = crate::sql::branch_diff_functions::rows(storage, name, args, executor.parameters())?;
                 let schema = crate::sql::branch_diff_functions::schema(name, alias.as_deref())
                     .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
-                Ok(Box::new(MaterializedOperator::new(rows, Arc::new(schema))))
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
             }
-            _ => Err(Error::query_execution(format!(
-                "Unknown table function: {}",
-                function_name
-            ))),
+            _ => {
+                let (rows, schema) = crate::sql::procedural::srf::execute_user_table_function(
+                    executor,
+                    function_name,
+                    args,
+                    alias.as_deref(),
+                    &decoded,
+                )?;
+                return Ok(Box::new(MaterializedOperator::new(rows, Arc::new(schema))));
+            }
+        };
+
+        if decoded.with_ordinality {
+            let mut op = base_op;
+            let mut schema = (*op.schema()).clone();
+            crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src_name);
+            let mut rows = Vec::new();
+            while let Some(tuple) = op.next()? {
+                rows.push(tuple);
+            }
+            let ord_rows = crate::sql::procedural::srf::append_ordinality_values(rows);
+            return Ok(Box::new(MaterializedOperator::new(ord_rows, Arc::new(schema))));
         }
+
+        Ok(base_op)
     } else {
         Err(Error::query_execution("Expected TableFunction plan node"))
     }

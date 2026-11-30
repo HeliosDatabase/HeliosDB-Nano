@@ -2985,15 +2985,53 @@ impl<'a> Executor<'a> {
                 }
                 Self::bind_plan_mut(input, outer, row);
             }
-            // Qualified outer references in the select list (see
-            // `plan_has_free_outer_ref`).
+            // Qualified and outer-only references in the select list (see
+            // `plan_has_free_outer_ref`), plus LATERAL derived projections.
             LogicalPlan::Project { input, exprs, .. } => {
+                let inner_schema = input.schema();
+                for e in exprs.iter_mut() {
+                    Self::bind_expr_to_outer(e, Some((&inner_schema, "")), outer, row);
+                }
                 if let Some(mut names) = Self::level_visible_names(input) {
                     for e in exprs.iter_mut() {
                         Self::bind_nested_expr_mut(e, &mut names, outer, row);
                     }
                 }
                 Self::bind_plan_mut(input, outer, row);
+            }
+            LogicalPlan::TableFunction { args, .. } => {
+                let mut empty_names = Vec::new();
+                for arg in args.iter_mut() {
+                    Self::bind_expr_to_outer(arg, None, outer, row);
+                    Self::bind_nested_expr_mut(arg, &mut empty_names, outer, row);
+                }
+            }
+            LogicalPlan::Join { left, right, on, .. } => {
+                if let Some(on_expr) = on {
+                    let combined_cols: Vec<crate::Column> = left
+                        .schema()
+                        .columns
+                        .iter()
+                        .chain(right.schema().columns.iter())
+                        .cloned()
+                        .collect();
+                    let inner_schema = Schema { columns: combined_cols };
+                    Self::bind_expr_to_outer(on_expr, Some((&inner_schema, "")), outer, row);
+                }
+                Self::bind_plan_mut(left, outer, row);
+                Self::bind_plan_mut(right, outer, row);
+            }
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                Self::bind_plan_mut(left, outer, row);
+                Self::bind_plan_mut(right, outer, row);
+            }
+            LogicalPlan::With { ctes, query, .. } => {
+                for (_, cte, _) in ctes.iter_mut() {
+                    Self::bind_plan_mut(cte, outer, row);
+                }
+                Self::bind_plan_mut(query, outer, row);
             }
             LogicalPlan::Aggregate {
                 input,
@@ -3023,6 +3061,21 @@ impl<'a> Executor<'a> {
             | LogicalPlan::LockRows { input, .. } => Self::bind_plan_mut(input, outer, row),
             _ => {}
         }
+    }
+
+    /// Execute the right-hand plan of a `LATERAL` join for one outer `row`.
+    pub(super) fn execute_lateral_right(&self, right: &LogicalPlan, outer: &Schema, row: &Tuple) -> Result<Vec<Tuple>> {
+        let bound = Self::bind_plan_to_outer(right, outer, row);
+        let mut ex = if let Some(s) = self.storage {
+            Executor::with_storage(s)
+        } else {
+            Executor::new()
+        }
+        .with_parameters(self.parameters.clone());
+        ex.cte_context = self.cte_context.clone();
+        ex.transaction = self.transaction;
+        ex.timeout_ctx = self.timeout_ctx.clone();
+        ex.execute(&bound)
     }
 
     /// Like `materialize_subqueries`, but evaluates each subquery for a specific

@@ -312,6 +312,24 @@ impl ProceduralParser {
             block.exception_handlers = self.parse_exception_handlers()?;
         }
 
+        // Optional CONTINUE_HANDLERS section (translated from MySQL DECLARE CONTINUE HANDLER)
+        self.skip_whitespace();
+        if self.try_keyword("CONTINUE_HANDLERS") {
+            block.continue_handlers = self.parse_exception_handlers()?;
+        }
+
+        block.not_found_watched = block
+            .exception_handlers
+            .iter()
+            .chain(block.continue_handlers.iter())
+            .any(|h| {
+                h.conditions.iter().any(|c| match c {
+                    ExceptionCondition::Named(n) => n.eq_ignore_ascii_case("not_found"),
+                    ExceptionCondition::SqlState(s) => s.eq_ignore_ascii_case("02000"),
+                    ExceptionCondition::Others => false,
+                })
+            });
+
         // END
         self.skip_whitespace();
         self.expect_keyword("END")?;
@@ -384,14 +402,15 @@ impl ProceduralParser {
                 is_constant,
                 not_null: false,
                 cursor: Some(cursor),
+                rowtype_table: None,
+                copied_type: None,
             }));
         }
 
-        // Parse data type (RECORD, %ROWTYPE and %TYPE name no scalar type)
-        let data_type = if self.skip_untyped_declaration_type() {
-            None
-        } else {
-            self.try_parse_data_type()
+        // Parse data type (RECORD, %ROWTYPE and %TYPE name no fixed scalar type)
+        let (data_type, rowtype_table, copied_type) = match self.parse_special_declaration_type() {
+            Some((rowtype, copied)) => (None, rowtype, copied),
+            None => (self.try_parse_data_type(), None, None),
         };
 
         // Check for NOT NULL
@@ -419,12 +438,14 @@ impl ProceduralParser {
             is_constant,
             not_null,
             cursor: None,
+            rowtype_table,
+            copied_type,
         }))
     }
 
     /// Parse statements until END keyword
     fn parse_statements_until_end(&mut self) -> Result<Vec<ProceduralStatement>> {
-        self.parse_statements_until(&["END", "EXCEPTION"])
+        self.parse_statements_until(&["END", "EXCEPTION", "CONTINUE_HANDLERS"])
     }
 
     /// Try to parse a single statement
@@ -446,6 +467,12 @@ impl ProceduralParser {
             if self.try_keyword("FOR") {
                 return Ok(Some(self.parse_for_statement(Some(label))?));
             }
+            if self.try_keyword("FOREACH") {
+                return Ok(Some(self.parse_foreach_statement(Some(label))?));
+            }
+            if self.try_keyword("REPEAT") {
+                return Ok(Some(self.parse_repeat_statement(Some(label))?));
+            }
             (self.pos, self.line, self.col) = save;
             return Ok(Some(self.parse_nested_block()?));
         }
@@ -460,6 +487,11 @@ impl ProceduralParser {
             return Ok(Some(self.parse_while_statement(None)?));
         }
 
+        // REPEAT loop (MySQL)
+        if self.try_keyword("REPEAT") {
+            return Ok(Some(self.parse_repeat_statement(None)?));
+        }
+
         // LOOP
         if self.try_keyword("LOOP") {
             return Ok(Some(self.parse_loop_statement(None)?));
@@ -468,6 +500,11 @@ impl ProceduralParser {
         // FOR loop
         if self.try_keyword("FOR") {
             return Ok(Some(self.parse_for_statement(None)?));
+        }
+
+        // FOREACH loop
+        if self.try_keyword("FOREACH") {
+            return Ok(Some(self.parse_foreach_statement(None)?));
         }
 
         // EXIT
@@ -617,6 +654,57 @@ impl ProceduralParser {
         Ok(ProceduralStatement::Loop { label, body })
     }
 
+    /// Parse `REPEAT <statements> UNTIL <condition> END REPEAT [label];`
+    fn parse_repeat_statement(&mut self, label: Option<String>) -> Result<ProceduralStatement> {
+        let body = self.parse_statements_until(&["UNTIL"])?;
+        self.skip_whitespace();
+        self.expect_keyword("UNTIL")?;
+        self.skip_whitespace();
+        let until_condition = self.parse_expression(Stops::keywords(&["END"]))?;
+        self.skip_whitespace();
+        self.finish_end("REPEAT", label.as_deref())?;
+        Ok(ProceduralStatement::Repeat {
+            label,
+            body,
+            until_condition,
+        })
+    }
+
+    /// Parse `FOREACH <var> [SLICE <n>] IN ARRAY <expr> LOOP <body...> END LOOP [label];`
+    fn parse_foreach_statement(&mut self, label: Option<String>) -> Result<ProceduralStatement> {
+        self.skip_whitespace();
+        let variable = self.parse_identifier()?;
+        self.skip_whitespace();
+        let slice = if self.try_keyword("SLICE") {
+            let n = self.parse_number().ok_or_else(|| {
+                Error::sql_parse(format!(
+                    "FOREACH SLICE expects an integer dimension at line {}, column {}",
+                    self.line, self.col
+                ))
+            })?;
+            u32::try_from(n).map_err(|_| Error::sql_parse("FOREACH SLICE must be non-negative"))?
+        } else {
+            0
+        };
+        self.skip_whitespace();
+        self.expect_keyword("IN")?;
+        self.skip_whitespace();
+        self.expect_keyword("ARRAY")?;
+        self.skip_whitespace();
+        let array_expr = self.parse_expression(Stops::keywords(&["LOOP"]))?;
+        self.skip_whitespace();
+        self.expect_keyword("LOOP")?;
+        let body = self.parse_statements_until(&["END"])?;
+        self.finish_end("LOOP", label.as_deref())?;
+        Ok(ProceduralStatement::ForEachArray {
+            label,
+            variable,
+            slice,
+            array_expr,
+            body,
+        })
+    }
+
     /// Parse FOR statement (numeric or query)
     fn parse_for_statement(&mut self, label: Option<String>) -> Result<ProceduralStatement> {
         self.skip_whitespace();
@@ -625,6 +713,41 @@ impl ProceduralParser {
         self.skip_whitespace();
         self.expect_keyword("IN")?;
         self.skip_whitespace();
+
+        if self.try_keyword("EXECUTE") {
+            self.skip_whitespace();
+            let sql_expression = self.parse_expression(Stops::keywords(&["USING", "LOOP"]))?;
+            self.skip_whitespace();
+            let mut using_parameters = Vec::new();
+            if self.try_keyword("USING") {
+                loop {
+                    self.skip_whitespace();
+                    let arg = self.parse_expression(Stops {
+                        comma: true,
+                        dotdot: false,
+                        keywords: &["LOOP"],
+                    })?;
+                    using_parameters.push(arg);
+                    self.skip_whitespace();
+                    if self.peek_char() == Some(',') {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.skip_whitespace();
+            self.expect_keyword("LOOP")?;
+            let body = self.parse_statements_until(&["END"])?;
+            self.finish_end("LOOP", label.as_deref())?;
+            return Ok(ProceduralStatement::ForExecute {
+                label,
+                record_variable: variable,
+                sql_expression,
+                using_parameters,
+                body,
+            });
+        }
 
         let reverse = self.try_keyword("REVERSE");
         self.skip_whitespace();
@@ -786,17 +909,48 @@ impl ProceduralParser {
             return Ok(ProceduralStatement::Return { value: None });
         }
 
-        // Check for NEXT (RETURN NEXT)
+        // Check for NEXT (RETURN NEXT [expr])
         if self.try_keyword("NEXT") {
             self.skip_whitespace();
-            let value = self.parse_text_literal(Stops::default());
+            if self.peek_char() == Some(';') || self.at_eof() || self.check_keyword("END") {
+                self.eat_semicolon();
+                return Ok(ProceduralStatement::ReturnNext { value: None });
+            }
+            let value = self.parse_expression(Stops::default())?;
             self.eat_semicolon();
-            return Ok(ProceduralStatement::ReturnNext { value });
+            return Ok(ProceduralStatement::ReturnNext { value: Some(value) });
         }
 
-        // Check for QUERY (RETURN QUERY)
+        // Check for QUERY (RETURN QUERY [EXECUTE ...])
         if self.try_keyword("QUERY") {
             self.skip_whitespace();
+            if self.try_keyword("EXECUTE") {
+                self.skip_whitespace();
+                let sql_expression = self.parse_expression(Stops::keywords(&["USING"]))?;
+                self.skip_whitespace();
+                let mut using_parameters = Vec::new();
+                if self.try_keyword("USING") {
+                    loop {
+                        self.skip_whitespace();
+                        let arg = self.parse_expression(Stops {
+                            comma: true,
+                            ..Stops::default()
+                        })?;
+                        using_parameters.push(arg);
+                        self.skip_whitespace();
+                        if self.peek_char() == Some(',') {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.eat_semicolon();
+                return Ok(ProceduralStatement::ReturnQueryExecute {
+                    sql_expression,
+                    using_parameters,
+                });
+            }
             let query = self.parse_until_semicolon();
             return Ok(ProceduralStatement::ReturnQuery { query });
         }
@@ -825,8 +979,17 @@ impl ProceduralParser {
     fn try_parse_assignment_or_execute(&mut self) -> Result<Option<ProceduralStatement>> {
         let start = (self.pos, self.line, self.col);
 
-        // Try to parse as assignment
-        if let Some(target) = self.try_parse_identifier() {
+        // Try to parse as assignment (`var := expr`, `var = expr`, or `rec.field := expr`)
+        if let Some(mut target) = self.try_parse_identifier() {
+            if self.peek_char() == Some('.') {
+                let dot_save = (self.pos, self.line, self.col);
+                self.advance();
+                if let Some(field) = self.try_parse_identifier() {
+                    target = format!("{target}.{field}");
+                } else {
+                    (self.pos, self.line, self.col) = dot_save;
+                }
+            }
             self.skip_whitespace();
 
             // `:=`, or a lone `=` (PostgreSQL accepts both for assignment).
@@ -1084,7 +1247,7 @@ impl ProceduralParser {
             self.skip_whitespace();
             self.expect_keyword("THEN")?;
 
-            let body = self.parse_statements_until(&["WHEN", "END"])?;
+            let body = self.parse_statements_until(&["WHEN", "END", "CONTINUE_HANDLERS"])?;
 
             handlers.push(ExceptionHandler { conditions, body });
         }

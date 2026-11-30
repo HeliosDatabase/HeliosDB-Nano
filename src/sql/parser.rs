@@ -397,10 +397,18 @@ impl Parser {
         // TABLE and quote-aware so string literals / multi-row VALUES are safe.
         processed_sql = Self::preprocess_strip_trailing_commas(&processed_sql);
 
-        // SECURITY DEFINER is refused: a routine runs with its caller's rights,
-        // and stripping the clause would silently change what it may do.
-        crate::privileges::statement::refuse_security_definer(&processed_sql)?;
-        // Preprocess to remove SECURITY INVOKER (not supported by sqlparser)
+        // Preprocess SHOW CREATE PROCEDURE/FUNCTION, SHOW PROCEDURE/FUNCTION STATUS,
+        // CREATE/ALTER/DROP EVENT refusal, and LATERAL fn(...) WITH ORDINALITY.
+        if let std::borrow::Cow::Owned(rewritten) = super::procedural::routine_ddl::preprocess_sql(&processed_sql)? {
+            processed_sql = rewritten;
+        }
+
+        // SECURITY DEFINER on ALTER FUNCTION/PROCEDURE remains refused; CREATE
+        // FUNCTION/PROCEDURE handles SECURITY DEFINER via RoutineMeta.
+        if crate::starts_with_icase(processed_sql.trim_start(), "ALTER") {
+            crate::privileges::statement::refuse_security_definer(&processed_sql)?;
+        }
+        // Preprocess to remove SECURITY INVOKER / DEFINER (not supported by sqlparser)
         processed_sql = Self::preprocess_remove_security_clause(&processed_sql);
 
         // Preprocess to remove STORAGE clauses from column definitions (not supported by sqlparser)
@@ -2420,7 +2428,6 @@ impl Parser {
     ///
     /// Returns: (name, or_replace, params, language, body)
     pub fn parse_pg_create_procedure(sql: &str) -> Result<(String, bool, Vec<(String, String)>, String, String)> {
-        crate::privileges::statement::refuse_security_definer(sql)?;
         let cleaned = sql.trim().to_string();
         let upper = cleaned.to_uppercase();
 

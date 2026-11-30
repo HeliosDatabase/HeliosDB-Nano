@@ -920,6 +920,53 @@ impl Drop for SessionSchemaOverrideGuard {
     }
 }
 
+/// Temporarily apply a routine-level `SET search_path = ...` override on the
+/// current thread, restoring any active outer override on return or unwind.
+pub(crate) fn with_routine_search_path<R>(path: &[String], f: impl FnOnce() -> R) -> R {
+    struct RoutineSearchPathRestore {
+        was_active: bool,
+        saved_schema: Option<String>,
+        saved_path: Vec<String>,
+    }
+    impl Drop for RoutineSearchPathRestore {
+        fn drop(&mut self) {
+            if self.was_active {
+                let schema = self.saved_schema.take();
+                let saved = std::mem::take(&mut self.saved_path);
+                SESSION_SCHEMA_OVERRIDE.with(|c| *c.borrow_mut() = schema);
+                SESSION_SEARCH_PATH.with(|c| *c.borrow_mut() = saved);
+                SESSION_SCHEMA_OVERRIDE_ACTIVE.with(|c| c.set(true));
+            } else {
+                SESSION_SCHEMA_OVERRIDE.with(|c| *c.borrow_mut() = None);
+                SESSION_SEARCH_PATH.with(|c| c.borrow_mut().clear());
+                SESSION_SCHEMA_OVERRIDE_ACTIVE.with(|c| c.set(false));
+            }
+        }
+    }
+
+    let was_active = SESSION_SCHEMA_OVERRIDE_ACTIVE.with(|c| c.get());
+    let _restore = RoutineSearchPathRestore {
+        was_active,
+        saved_schema: if was_active { session_current_schema_tls() } else { None },
+        saved_path: if was_active {
+            session_search_path_tls()
+        } else {
+            Vec::new()
+        },
+    };
+
+    let first_non_public = path
+        .iter()
+        .find(|s| !s.eq_ignore_ascii_case("public"))
+        .or_else(|| path.first())
+        .cloned();
+    SESSION_SCHEMA_OVERRIDE.with(|c| *c.borrow_mut() = first_non_public);
+    SESSION_SEARCH_PATH.with(|c| *c.borrow_mut() = path.to_vec());
+    SESSION_SCHEMA_OVERRIDE_ACTIVE.with(|c| c.set(true));
+
+    f()
+}
+
 /// RAII installer for the per-statement SQL session identity
 /// (`SESSION_LOGIN_USER_OVERRIDE`, HDB-009).
 ///
@@ -5660,7 +5707,7 @@ impl EmbeddedDatabase {
 
     /// What makes a statement's result unfit for the result cache
     /// ([`Self::query_is_non_deterministic`]): text it contains in any ASCII case.
-    const NON_DETERMINISTIC_MARKERS: [&[u8]; 34] = [
+    const NON_DETERMINISTIC_MARKERS: [&[u8]; 37] = [
         // GH#40: `pg_notify` sends a notification on every call.
         b"PG_NOTIFY".as_slice(),
         // GH#47: a setting is written, and read, on every call.
@@ -5747,6 +5794,9 @@ impl EmbeddedDatabase {
         // covers `hdb_branch_diff_summary`.)
         b"HDB_BRANCH_DIFF".as_slice(),
         b"PG_COMPARE_BRANCHES".as_slice(),
+        b"HDB_SHOW_".as_slice(),
+        b"HDB_INFO_SCHEMA_".as_slice(),
+        b"HDB_ROUTINES".as_slice(),
     ];
 
     /// Check if a SQL statement is a transaction control statement.
@@ -8108,33 +8158,52 @@ impl EmbeddedDatabase {
         params: &[Value],
         txn: &storage::Transaction,
     ) -> Result<u64> {
+        self.execute_call_plan_returning(name, args, params, txn)
+            .map(|(count, _)| count)
+    }
+
+    fn execute_call_plan_returning(
+        &self,
+        name: &str,
+        args: &[sql::LogicalExpr],
+        params: &[Value],
+        txn: &storage::Transaction,
+    ) -> Result<(u64, Vec<Tuple>)> {
         if name == sql::trigger_exec::TRIGGER_ADMIN_PROCEDURE {
-            return self.execute_trigger_admin(args);
+            return self.execute_trigger_admin(args).map(|c| (c, Vec::new()));
         }
-        // Spec R5.6 (decision 2(f)): a procedure's body may run DDL and other effects a
-        // retry would repeat; a CALL is refused for a concurrent schema change instead.
         storage::layout_epochs::note_side_effect("a procedure body ran");
         let schema = std::sync::Arc::new(Schema { columns: vec![] });
         let evaluator = sql::Evaluator::with_parameters(schema, params.to_vec());
 
-        // Evaluate arguments
         let arg_values: Vec<Value> = args
             .iter()
             .map(|expr| evaluator.evaluate(expr, &Tuple::new(vec![])))
             .collect::<Result<Vec<_>>>()?;
 
-        // Body statements run on the CALLER's transaction. Neither branch takes
-        // the global `current_transaction` mutex, so this is safe to reach from
-        // `execute()`'s in-transaction branch, which holds it across the call.
-        let sql_executor = |body_sql: &str| self.execute_routine_body_in_transaction(body_sql, txn);
+        let meta = self
+            .function_registry
+            .get_procedure_with_meta(name)
+            .map(|(_, m)| m)
+            .unwrap_or_default();
 
-        // Errors here include `Procedure '<name>' does not exist` — the existence
-        // check both families share.
-        self.function_registry
-            .execute_procedure(name, &arg_values, sql_executor)?;
-        // `CALL` affects no rows of its own. PostgreSQL's command tag is a bare
-        // `CALL` with no count; 0 is what both families return.
-        Ok(0)
+        let max_depth = self.config.session.udf_max_call_depth;
+        let outs = sql::udf_bridge::with_procedure_depth(name, max_depth, || {
+            sql::udf_bridge::run_under_routine_scope(name, &meta, false, || {
+                let sql_executor = |body_sql: &str| self.execute_routine_body_in_transaction(body_sql, txn);
+                self.function_registry
+                    .execute_procedure_with_outs(name, &arg_values, sql_executor)
+            })
+        })?;
+
+        if outs.is_empty() {
+            Ok((0, Vec::new()))
+        } else {
+            let call_out_pairs: Vec<(usize, Value)> = outs.iter().map(|(idx, _, val)| (*idx, val.clone())).collect();
+            sql::procedural::host_channel::report_call_outs(call_out_pairs);
+            let out_values: Vec<Value> = outs.into_iter().map(|(_, _, val)| val).collect();
+            Ok((0, vec![Tuple::new(out_values)]))
+        }
     }
 
     /// `DO [LANGUAGE plpgsql] $$ … $$`, both executor families: the block runs
@@ -8386,6 +8455,12 @@ impl EmbeddedDatabase {
         volatility: &Option<String>,
     ) -> Result<u64> {
         sql::routine_check::validate_routine_body("Function", name, language, body, true)?;
+        if language.eq_ignore_ascii_case("plpgsql") && sql::params::check_function_bodies_enabled() {
+            let (_, meta) = sql::procedural::meta::unpack_body(body);
+            if let Ok(block) = sql::routine_cache::parsed_block(body) {
+                sql::procedural::meta::validate_function_return_shape(name, params, &meta, &block)?;
+            }
+        }
         let stored_func = sql::StoredFunction {
             name: name.to_string(),
             or_replace,
@@ -9657,35 +9732,12 @@ impl EmbeddedDatabase {
     /// builders run the one rule; adding a second copy in the params builder is
     /// exactly the divergence this codebase keeps paying for.
     fn try_plan_pg_create_procedure(sql: &str) -> Result<Option<sql::LogicalPlan>> {
-        // CHEAP GATE FIRST. `is_pg_create_procedure` upper-cases the WHOLE
-        // statement (an allocation per call), and this helper now runs inside
-        // `parameterized_plan_cached`, which is on the extended-protocol hot
-        // path. A byte-wise prefix test rejects every non-CREATE statement
-        // without allocating.
+        // CHEAP GATE FIRST: reject every non-CREATE statement without allocating.
         let trimmed = sql.trim_start();
         if !starts_with_icase(trimmed, "CREATE") {
             return Ok(None);
         }
-        if !(sql::Parser::is_pg_create_procedure(trimmed) || sql::Parser::is_pg_create_or_replace_procedure(trimmed)) {
-            return Ok(None);
-        }
-        let (name, or_replace, params, language, body) = sql::Parser::parse_pg_create_procedure(trimmed)?;
-        let param_list: Vec<sql::logical_plan::FunctionParam> = params
-            .into_iter()
-            .map(|(pname, ptype)| sql::logical_plan::FunctionParam {
-                name: pname,
-                data_type: sql::Planner::parse_data_type_string(&ptype).unwrap_or(DataType::Text),
-                mode: sql::logical_plan::ParamMode::In,
-                default: None,
-            })
-            .collect();
-        Ok(Some(sql::LogicalPlan::CreateProcedure {
-            name,
-            or_replace,
-            params: param_list,
-            body,
-            language,
-        }))
+        sql::procedural::routine_ddl::try_plan_create_routine(trimmed)
     }
 
     /// Rebuild the in-memory `FunctionRegistry` from the durable
@@ -25152,8 +25204,7 @@ impl EmbeddedDatabase {
                         name
                     )));
                 };
-                let count = self.execute_call_plan(name, args, params, caller_txn)?;
-                Ok((count, Vec::new()))
+                self.execute_call_plan_returning(name, args, params, caller_txn)
             }
             sql::LogicalPlan::Do { language, body } => {
                 // Params family: the caller's transaction is found as for `CALL`
@@ -25554,7 +25605,24 @@ impl EmbeddedDatabase {
                     || p.eq_ignore_ascii_case(b"UPDATE")
                     || p.eq_ignore_ascii_case(b"DELETE")
             });
-            if is_dml || merge_into::is_merge_into(sql) {
+            let is_call_with_outs = starts_with_icase(trimmed, "CALL") && {
+                let toks = sql::sql_scan::tokens(trimmed);
+                let proc_name = toks
+                    .get(1)
+                    .map(|t| t.text(trimmed).trim_matches('"').trim_matches('`'))
+                    .unwrap_or("");
+                self.function_registry
+                    .get_procedure_with_meta(proc_name)
+                    .is_some_and(|(p, _)| {
+                        p.params.iter().any(|param| {
+                            matches!(
+                                param.mode,
+                                sql::logical_plan::ParamMode::Out | sql::logical_plan::ParamMode::InOut
+                            )
+                        })
+                    })
+            };
+            if is_dml || merge_into::is_merge_into(sql) || is_call_with_outs {
                 let (_count, tuples) = self.execute_returning(sql)?;
                 self.invalidate_result_cache();
                 self.log_slow_query(sql, start.elapsed(), tuples.len() as u64);
@@ -26274,6 +26342,19 @@ impl EmbeddedDatabase {
 
             if let Some(result) = self.try_handle_utility_query(sql)? {
                 return Ok(result);
+            }
+            if starts_with_icase(cls.body, "CALL") {
+                let toks = sql::sql_scan::tokens(cls.body);
+                let proc_name = toks
+                    .get(1)
+                    .map(|t| t.text(cls.body).trim_matches('"').trim_matches('`'))
+                    .unwrap_or("");
+                let out_schema = sql::procedural::srf::procedure_out_schema(proc_name);
+                if !out_schema.columns.is_empty() {
+                    let (_count, tuples) = self.execute_returning(sql)?;
+                    self.invalidate_result_cache();
+                    return Ok((tuples, std::sync::Arc::new(out_schema)));
+                }
             }
         }
 
@@ -31046,6 +31127,23 @@ impl EmbeddedDatabase {
         if let Some((_, rows, _)) = self.try_handle_prepared_plan_with_params(plan, params, session_txn)? {
             return Ok(rows);
         }
+        if let sql::LogicalPlan::Call { name, .. } = plan {
+            if self
+                .function_registry
+                .get_procedure_with_meta(name)
+                .is_some_and(|(p, _)| {
+                    p.params.iter().any(|param| {
+                        matches!(
+                            param.mode,
+                            sql::logical_plan::ParamMode::Out | sql::logical_plan::ParamMode::InOut
+                        )
+                    })
+                })
+            {
+                let (_, rows) = self.execute_plan_with_params(plan, params, session_txn)?;
+                return Ok(rows);
+            }
+        }
         // R1.2 (Hole 5 closure): filter here, once, so every caller — the
         // in-transaction branches of `query()` / `query_in_session` /
         // `query_*_for_session`, `Transaction::query`, the PREPARE/EXECUTE
@@ -31097,6 +31195,36 @@ impl EmbeddedDatabase {
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
         if let Some((_, rows, columns)) = self.try_handle_prepared_plan_with_params(plan, params, session_txn)? {
             return Ok((rows, columns));
+        }
+        if let sql::LogicalPlan::Call { name, .. } = plan {
+            let out_cols: Vec<Column> = self
+                .function_registry
+                .get_procedure_with_meta(name)
+                .map(|(p, _)| {
+                    p.params
+                        .into_iter()
+                        .filter(|param| {
+                            matches!(
+                                param.mode,
+                                sql::logical_plan::ParamMode::Out | sql::logical_plan::ParamMode::InOut
+                            )
+                        })
+                        .enumerate()
+                        .map(|(i, param)| {
+                            let col_name = if param.name.is_empty() {
+                                format!("column{}", i + 1)
+                            } else {
+                                param.name
+                            };
+                            Column::new(col_name, param.data_type)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !out_cols.is_empty() {
+                let (_, rows) = self.execute_plan_with_params(plan, params, session_txn)?;
+                return Ok((rows, std::sync::Arc::new(Schema { columns: out_cols })));
+            }
         }
         let plan = self.rls_filtered_plan(plan)?;
         let mut _txn_guard = None;
