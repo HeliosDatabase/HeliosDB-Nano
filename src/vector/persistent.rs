@@ -885,7 +885,7 @@ fn read_state_from_db(db: &DB, index_id: u64, key_manager: Option<&crate::crypto
         .get(&meta_key)
         .map_err(map_db)?
         .ok_or_else(|| Error::storage(format!("vector-persist: index {index_id} not found")))?;
-    let meta_bytes = crate::storage::tde::open_ref(effective_km, meta_key.as_bytes(), &meta_raw)?;
+    let meta_bytes = crate::storage::tde::open_ref(effective_km, meta_key.as_slice(), &meta_raw)?;
     let meta: PersistedMeta = de(&meta_bytes)?;
     check_schema_version(&meta)?;
 
@@ -898,7 +898,7 @@ fn read_state_from_db(db: &DB, index_id: u64, key_manager: Option<&crate::crypto
     // Reconstruct the quantizer if a codebook was persisted.
     let pq_key = key_pq(&p);
     let pq_active = if let Some(cb_raw) = db.get(&pq_key).map_err(map_db)? {
-        let cb_bytes = crate::storage::tde::open_ref(effective_km, pq_key.as_bytes(), &cb_raw)?;
+        let cb_bytes = crate::storage::tde::open_ref(effective_km, pq_key.as_slice(), &cb_raw)?;
         st.pq = Some(Arc::new(quantizer_from_codebook(&meta.config, &cb_bytes)?));
         true
     } else {
@@ -1442,7 +1442,7 @@ impl PersistentVectorIndex {
                     Some(element) => {
                         let vk = key_vec(&prefix(self.index_id), *element);
                         match self.db.get(&vk).map_err(map_db)? {
-                            Some(raw) => Some(crate::storage::tde::open_db_owned(&self.db, vk.as_bytes(), raw)?),
+                            Some(raw) => Some(crate::storage::tde::open_db_owned(&self.db, vk.as_slice(), raw)?),
                             None => None,
                         }
                     }
@@ -1486,7 +1486,7 @@ impl PersistentVectorIndex {
                 Some(element) => {
                     let vk = key_vec(&prefix(self.index_id), *element);
                     match self.db.get(&vk).map_err(map_db)? {
-                        Some(raw) => Some(crate::storage::tde::open_db_owned(&self.db, vk.as_bytes(), raw)?),
+                        Some(raw) => Some(crate::storage::tde::open_db_owned(&self.db, vk.as_slice(), raw)?),
                         None => None,
                     }
                 }
@@ -1894,7 +1894,7 @@ impl PersistentVectorIndex {
                     let vk = key_vec(&p, c.id);
                     match self.db.get(&vk).map_err(map_db)? {
                         Some(bytes) => {
-                            let plain = crate::storage::tde::open_db_ref(&self.db, vk.as_bytes(), &bytes)?;
+                            let plain = crate::storage::tde::open_db_ref(&self.db, vk.as_slice(), &bytes)?;
                             metric_dist(metric, query, &decode_vector(&st.config, &plain)?)
                         }
                         None => c.dist,
@@ -2054,7 +2054,7 @@ impl PersistentVectorIndex {
                 let vk = key_vec(&p, elem);
                 match self.db.get(&vk).map_err(map_db)? {
                     Some(bytes) => {
-                        let plain = crate::storage::tde::open_db_ref(&self.db, vk.as_bytes(), &bytes)?;
+                        let plain = crate::storage::tde::open_db_ref(&self.db, vk.as_slice(), &bytes)?;
                         decode_vector(&st.config, &plain)?
                     }
                     None => continue,

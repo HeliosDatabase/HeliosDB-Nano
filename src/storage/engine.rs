@@ -2594,12 +2594,6 @@ pub struct StorageEngine {
     /// also sets: a standby applying the primary's DROP of a populated table is
     /// normal and must not be refused by the destructive-replay policy.
     is_open_recovery: Arc<AtomicBool>,
-    /// Change log for sync protocol (v2.3)
-    #[cfg(feature = "sync-experimental")]
-    change_log: Option<Arc<RwLock<crate::sync::ChangeLogImpl>>>,
-    /// Node ID for sync protocol (v2.3)
-    #[cfg(feature = "sync-experimental")]
-    node_id: uuid::Uuid,
     /// Delta tracker for incremental materialized view refresh
     mv_delta_tracker: Arc<super::MvDeltaTracker>,
     /// True when at least one materialized view exists in `meta:mv:`. Gates
@@ -4546,22 +4540,6 @@ impl StorageEngine {
         let consolidation_worker = None;
         debug!("SMFI components initialized (idle until enabled)");
 
-        // Initialize sync components if enabled
-        #[cfg(feature = "sync-experimental")]
-        let (change_log, node_id) = if !mode.is_physical() && config.sync.enabled && config.sync.change_log_enabled {
-            let node_id = if let Some(ref id_str) = config.sync.node_id {
-                uuid::Uuid::parse_str(id_str).map_err(|e| Error::config(format!("Invalid node_id UUID: {}", e)))?
-            } else {
-                uuid::Uuid::new_v4()
-            };
-
-            let cl = crate::sync::ChangeLogImpl::new(Arc::clone(&db))?;
-            info!("Sync enabled with node_id={}", node_id);
-            (Some(Arc::new(RwLock::new(cl))), node_id)
-        } else {
-            (None, uuid::Uuid::new_v4())
-        };
-
         let row_counters = Arc::new(dashmap::DashMap::new());
         gate.install_counter_values(Arc::clone(&row_counters));
 
@@ -4648,10 +4626,6 @@ impl StorageEngine {
             is_replaying: Arc::new(AtomicBool::new(false)),
             live_replay_lock: parking_lot::Mutex::new(()),
             is_open_recovery: Arc::new(AtomicBool::new(false)),
-            #[cfg(feature = "sync-experimental")]
-            change_log,
-            #[cfg(feature = "sync-experimental")]
-            node_id,
             mv_delta_tracker,
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
             branch_registry_generation,
@@ -4989,22 +4963,6 @@ impl StorageEngine {
         let consolidation_worker = None;
         debug!("SMFI components initialized (in-memory)");
 
-        // Initialize sync components if enabled (in-memory mode)
-        #[cfg(feature = "sync-experimental")]
-        let (change_log, node_id) = if config.sync.enabled && config.sync.change_log_enabled {
-            let node_id = if let Some(ref id_str) = config.sync.node_id {
-                uuid::Uuid::parse_str(id_str).map_err(|e| Error::config(format!("Invalid node_id UUID: {}", e)))?
-            } else {
-                uuid::Uuid::new_v4()
-            };
-
-            let cl = crate::sync::ChangeLogImpl::new(Arc::clone(&db))?;
-            debug!("Sync enabled (in-memory) with node_id={}", node_id);
-            (Some(Arc::new(RwLock::new(cl))), node_id)
-        } else {
-            (None, uuid::Uuid::new_v4())
-        };
-
         // R4.3: MVCC version GC (also active for memory-only databases —
         // version keys accumulate in the tmpfs RocksDB all the same).
         let conflict_registry = Arc::new(super::conflict::WriteConflictRegistry::new());
@@ -5063,10 +5021,6 @@ impl StorageEngine {
             is_replaying: Arc::new(AtomicBool::new(false)),
             live_replay_lock: parking_lot::Mutex::new(()),
             is_open_recovery: Arc::new(AtomicBool::new(false)),
-            #[cfg(feature = "sync-experimental")]
-            change_log,
-            #[cfg(feature = "sync-experimental")]
-            node_id,
             mv_delta_tracker,
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
             branch_registry_generation,
@@ -22108,41 +22062,6 @@ impl StorageEngine {
             catalog.analyze_table(&table_name)?;
         }
 
-        Ok(())
-    }
-
-    // --- Sync Protocol API (v2.3) ---
-
-    /// Check if sync is enabled
-    #[cfg(feature = "sync-experimental")]
-    pub fn is_sync_enabled(&self) -> bool {
-        self.change_log.is_some()
-    }
-
-    /// Get change log (if sync enabled)
-    #[cfg(feature = "sync-experimental")]
-    pub fn change_log(&self) -> Option<Arc<RwLock<crate::sync::ChangeLogImpl>>> {
-        self.change_log.as_ref().map(Arc::clone)
-    }
-
-    /// Get node ID for sync protocol
-    #[cfg(feature = "sync-experimental")]
-    pub fn node_id(&self) -> uuid::Uuid {
-        self.node_id
-    }
-
-    /// Capture a change for sync replication
-    ///
-    /// This method is called during transaction commit to log changes.
-    #[cfg(feature = "sync-experimental")]
-    pub(crate) fn capture_change(&self, transaction_id: u64, change_type: crate::sync::ChangeType) -> Result<()> {
-        if let Some(ref change_log) = self.change_log {
-            let mut vector_clock = crate::sync::VectorClock::new();
-            vector_clock.increment(self.node_id);
-
-            let mut cl = change_log.write();
-            cl.append(transaction_id, change_type, vector_clock)?;
-        }
         Ok(())
     }
 

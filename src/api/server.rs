@@ -372,8 +372,15 @@ impl ApiServer {
         };
 
         // Build PostgREST-compatible REST routes
+        let admitted_rest = Arc::clone(&in_flight);
         let rest_router = routes::rest::routes().layer(axum::middleware::from_fn(move |req, next| {
-            admit_statement(Arc::clone(&in_flight), req, next)
+            admit_statement(Arc::clone(&admitted_rest), req, next)
+        }));
+
+        // Build Hrana / libSQL v2 HTTP SQL pipeline routes
+        let admitted_v2 = Arc::clone(&in_flight);
+        let v2_router = routes::hrana::routes().layer(axum::middleware::from_fn(move |req, next| {
+            admit_statement(Arc::clone(&admitted_v2), req, next)
         }));
 
         // Build auth routes (public - no auth middleware required)
@@ -390,6 +397,7 @@ impl ApiServer {
         // Build router with public and protected routes
         let router = Router::new()
             .nest("/v1", v1_router)
+            .nest("/v2", v2_router)
             .nest("/rest/v1", rest_router)
             .merge(auth_router)
             .route(

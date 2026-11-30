@@ -61,7 +61,6 @@ pub mod udf_bridge;
 pub mod explain;
 pub mod explain_advanced;
 pub mod explain_api;
-pub mod explain_distributed;
 pub mod explain_integrations;
 pub mod explain_interactive;
 pub mod explain_optimizer;

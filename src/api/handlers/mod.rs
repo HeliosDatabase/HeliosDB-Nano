@@ -8,6 +8,7 @@ pub mod chat_handler;
 pub mod data_handler;
 mod data_trigger_route;
 pub mod document_handler;
+pub mod hrana_handler;
 pub mod nl_query_handler;
 pub mod oauth_handler;
 pub mod query_handler;

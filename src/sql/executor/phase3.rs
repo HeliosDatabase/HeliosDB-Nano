@@ -691,9 +691,8 @@ fn handle_create_materialized_view(
     // table, exactly like a direct autocommit query.
     let storage_arc = executor
         .storage()
-        .ok_or_else(|| Error::execution("No storage engine available"))?
-        .clone();
-    let mut mat_exec = Executor::with_storage(&storage_arc);
+        .ok_or_else(|| Error::execution("No storage engine available"))?;
+    let mut mat_exec = Executor::with_storage(storage_arc);
     let mut query_operator = mat_exec.plan_to_operator(&optimized_query)?;
     let schema = query_operator.schema();
 
@@ -993,9 +992,8 @@ fn handle_refresh_materialized_view(
     // (issue #2 / Quirk J; see the CREATE path for the full diagnosis).
     let storage_arc = executor
         .storage()
-        .ok_or_else(|| Error::execution("No storage engine available"))?
-        .clone();
-    let mut mat_exec = Executor::with_storage(&storage_arc);
+        .ok_or_else(|| Error::execution("No storage engine available"))?;
+    let mut mat_exec = Executor::with_storage(storage_arc);
     let mut query_operator = mat_exec.plan_to_operator(&query_plan)?;
     let mut tuples = Vec::new();
     while let Some(tuple) = query_operator.next()? {

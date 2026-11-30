@@ -233,14 +233,6 @@ pub enum KeyClass {
     VgcAnchor,
     /// `w3_2_elide_used` — the W3.2 elision sentinel.
     ElideSentinel,
-    /// `change_log:{lsn:020}` — sync change log (module not compiled today).
-    ChangeLog,
-    /// `change_index:{table}:{ts:020}` — sync change index.
-    ChangeIndex,
-    /// `change_meta:*` — sync change-log counters.
-    ChangeMeta,
-    /// `sync:applied_lsn:{lsn}` — sync delta-applicator progress.
-    SyncAppliedLsn,
     /// No entry matches. Never guessed: the caller decides what an
     /// unattributable key means.
     Unknown,
@@ -452,17 +444,6 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"wal:entries:", KeyClass::WalEntries),
     // storage/version_gc.rs:69 `ANCHOR_PREFIX`
     (b"vgc:anchor:", KeyClass::VgcAnchor),
-    // --- Sync change capture ---
-    // `src/sync` is not compiled today (lib.rs:290); classified anyway so
-    // re-enabling it cannot introduce an unattributed family.
-    // sync/change_log.rs:455 `format!("change_log:{:020}")`
-    (b"change_log:", KeyClass::ChangeLog),
-    // sync/change_log.rs:459 `format!("change_index:{}:{:020}")`
-    (b"change_index:", KeyClass::ChangeIndex),
-    // sync/change_log.rs:463 `change_meta:current_lsn`, 688 `change_meta:compaction_watermark`
-    (b"change_meta:", KeyClass::ChangeMeta),
-    // sync/delta_applicator.rs:196 `format!("sync:applied_lsn:{}")`
-    (b"sync:applied_lsn:", KeyClass::SyncAppliedLsn),
 ];
 
 /// Keys that exist exactly once. Matched by equality, not as prefixes, so a new
@@ -759,10 +740,6 @@ mod tests {
         (b"meta:backup:000001", KeyClass::MetaDatabase, None),
         (b"vgc:anchor:00000000001700000000", KeyClass::VgcAnchor, None),
         (b"w3_2_elide_used", KeyClass::ElideSentinel, None),
-        (b"change_log:00000000000000000001", KeyClass::ChangeLog, None),
-        (b"change_index:users:00000000000000001700", KeyClass::ChangeIndex, None),
-        (b"change_meta:current_lsn", KeyClass::ChangeMeta, None),
-        (b"sync:applied_lsn:9", KeyClass::SyncAppliedLsn, None),
     ];
 
     fn show(key: &[u8]) -> String {

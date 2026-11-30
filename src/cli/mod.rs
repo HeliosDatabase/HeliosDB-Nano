@@ -1,9 +1,8 @@
-//! CLI module for HeliosDB-Lite commands
+//! CLI module for HeliosDB Nano commands
 
 pub mod admin;
 pub mod audit;
 pub mod dump;
-pub mod import_export;
 pub mod restore;
 
 pub use dump::{verify_dump_file, DumpCommand};

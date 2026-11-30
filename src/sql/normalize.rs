@@ -348,7 +348,6 @@ pub(crate) fn normalize_select_literals(sql: &str) -> Option<(String, Vec<Value>
                 return None;
             }
             out.push_str(&sql[i..]);
-            i = n;
             break;
         }
 

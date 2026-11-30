@@ -1469,12 +1469,17 @@ impl FeedState {
     /// The archiver took `batch` off the queue.
     fn received(&self, batch: &PhysicalBatch) {
         let bytes = queued_size(batch);
-        let before = self
-            .queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                Some(queued.saturating_sub(bytes))
-            })
-            .unwrap_or(0);
+        let before = loop {
+            let cur = self.queued_bytes.load(Ordering::Acquire);
+            let next = cur.saturating_sub(bytes);
+            if self
+                .queued_bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break cur;
+            }
+        };
         if before.saturating_sub(bytes) == 0 {
             self.stalled.store(false, Ordering::Release);
         }

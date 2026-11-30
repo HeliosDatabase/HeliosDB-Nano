@@ -1,11 +1,5 @@
-//! v07.6: what this binary really contains — the `hdb_features` view (alias
-//! `heliosdb_features`) and
-//! the REPL's `\version` print the same table.
-//!
-//! `compiled` is `cfg!(feature = …)` for the build; `source` says what the
-//! capability is. The deprecated HA names (ha-tier2, ha-tier3, ha-dedup,
-//! ha-branch-replication) and `simd` select no code and are listed as such,
-//! so nobody builds `--features ha-full` expecting multi-primary or sharding.
+//! Compiled feature inventory surfaced by `hdb_features` (alias `heliosdb_features`)
+//! and the REPL's `\version` command.
 
 /// One capability row.
 #[derive(Debug, Clone, Copy)]
@@ -14,7 +8,7 @@ pub struct Feature {
     pub name: &'static str,
     /// Compiled into this binary.
     pub compiled: bool,
-    /// What it provides (or that it provides nothing).
+    /// What it provides.
     pub source: &'static str,
 }
 
@@ -22,6 +16,11 @@ pub struct Feature {
 pub fn features() -> Vec<Feature> {
     let f = |name, compiled, source| Feature { name, compiled, source };
     vec![
+        f(
+            "code-embed",
+            cfg!(feature = "code-embed"),
+            "in-process local text embedding (fastembed)",
+        ),
         f(
             "code-graph",
             cfg!(feature = "code-graph"),
@@ -32,6 +31,7 @@ pub fn features() -> Vec<Feature> {
             cfg!(feature = "compression"),
             "MySQL wire-protocol packet compression",
         ),
+        f("embedded", cfg!(feature = "embedded"), "lean embedded library profile"),
         f(
             "encryption",
             cfg!(feature = "encryption"),
@@ -44,34 +44,9 @@ pub fn features() -> Vec<Feature> {
             "knowledge-graph RAG on the code graph",
         ),
         f(
-            "ha-ab-testing",
-            cfg!(feature = "ha-ab-testing"),
-            "branch-based A/B experiment routing",
-        ),
-        f(
-            "ha-branch-replication",
-            cfg!(feature = "ha-branch-replication"),
-            "deprecated: selects nothing beyond ha-tier1",
-        ),
-        f(
-            "ha-dedup",
-            cfg!(feature = "ha-dedup"),
-            "deprecated: selects nothing beyond ha-tier1",
-        ),
-        f(
             "ha-tier1",
             cfg!(feature = "ha-tier1"),
             "physical standby replication (primary / standby)",
-        ),
-        f(
-            "ha-tier2",
-            cfg!(feature = "ha-tier2"),
-            "deprecated: selects nothing beyond ha-tier1 (no multi-primary)",
-        ),
-        f(
-            "ha-tier3",
-            cfg!(feature = "ha-tier3"),
-            "deprecated: selects nothing beyond ha-tier1 (no sharding)",
         ),
         f(
             "lock-census",
@@ -79,12 +54,6 @@ pub fn features() -> Vec<Feature> {
             "read-path lock-contention census",
         ),
         f("mcp-endpoint", cfg!(feature = "mcp-endpoint"), "MCP JSON-RPC endpoint"),
-        f("simd", cfg!(feature = "simd"), "deprecated: selects nothing"),
-        f(
-            "sync-experimental",
-            cfg!(feature = "sync-experimental"),
-            "not buildable (module disabled)",
-        ),
         f(
             "vector-persist",
             cfg!(feature = "vector-persist"),

@@ -18,8 +18,16 @@ fn oracle_port_is_an_unknown_key_now() {
 
 #[test]
 fn query_timeout_secs_is_a_live_key() {
-    let (config, warnings) = Config::load_report("[performance]\nquery_timeout_secs = 7\n").unwrap();
+    let (config, warnings) = Config::load_report(
+        r#"[server]
+listen_addr = "127.0.0.1"
+[performance]
+query_timeout_secs = 7
+"#,
+    )
+    .unwrap();
     assert!(warnings.is_empty(), "{warnings:#?}");
+    assert_eq!(config.server.listen_addr, "127.0.0.1");
     assert_eq!(config.performance.query_timeout_secs, Some(7));
     assert_eq!(Config::default().performance.query_timeout_secs, None);
 }

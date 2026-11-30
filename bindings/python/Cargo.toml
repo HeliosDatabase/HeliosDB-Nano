@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 [dependencies]
 # Aliased: the importable Python module (and the `#[pymodule]` fn) is `heliosdb_nano`,
 # which would otherwise collide with the crate name.
-heliosdb_core = { package = "heliosdb-nano", path = "../.." }
+heliosdb_core = { package = "heliosdb-nano", path = "../..", default-features = false, features = ["embedded"] }
 # abi3-py38: one wheel for CPython >= 3.8. extension-module: don't link libpython
 # (symbols are resolved by the interpreter at import), which also lets plain
 # `cargo build` produce the cdylib without Python dev headers.

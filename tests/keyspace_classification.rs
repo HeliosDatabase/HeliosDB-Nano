@@ -110,8 +110,6 @@ const ALLOW: &[(&str, &str)] = &[
     // in progress, a node-local key of the `__nano_local` family, like the
     // receiver cursor — never in the replicated default family.
     ("src/replication/physical.rs", "ff:"),
-    // OfflineQueue's own private RocksDB (and src/sync is not compiled).
-    ("src/sync/offline_queue.rs", "queue:"),
     // --- Unit-test fixtures written to scratch stores, never by the engine ---
     // `test_extract_table_from_key_system_keys`.
     ("src/storage/engine.rs", "system:config"),

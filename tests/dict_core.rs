@@ -592,7 +592,7 @@ fn every_system_view_in_the_dictionary_answers() {
             if let Err(e) = outcome {
                 let message = e.to_string();
                 assert!(
-                    message.contains("pg_compare_branches is not implemented"),
+                    message.contains("pg_compare_branches takes two branch names"),
                     "`{sql}` must answer or refuse by design, got: {message}"
                 );
             }

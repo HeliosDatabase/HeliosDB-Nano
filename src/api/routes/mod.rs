@@ -6,6 +6,7 @@ pub mod cancellation;
 pub mod chat;
 pub mod data;
 pub mod documents;
+pub mod hrana;
 pub mod query;
 pub mod rest;
 pub mod schema;

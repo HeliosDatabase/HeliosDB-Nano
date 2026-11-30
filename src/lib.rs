@@ -254,7 +254,6 @@ mod fk_update;
 pub mod generated_columns; // GENERATED ALWAYS AS (expr) STORED
 pub mod git_integration; // Git workflow integration
 pub mod graph; // Native graph adjacency lists & traversal (RAG-native)
-pub mod multi_tenant; // Multi-tenant support
 pub mod network;
 pub mod notify; // GH#40: LISTEN / UNLISTEN / NOTIFY / pg_notify (process-wide registry)
 pub mod optimizer;
@@ -293,14 +292,7 @@ pub mod graph_rag;
 #[cfg(feature = "mcp-endpoint")]
 pub mod mcp;
 
-// Experimental modules (require feature flags)
-// DISABLED: Sync module has compilation issues and is 85% complete
-// #[cfg(feature = "sync-experimental")]
-// pub mod sync;
-
-// High Availability: physical standby replication (ha-tier1). The deprecated
-// ha-tier2 / ha-tier3 / ha-dedup / ha-branch-replication features imply
-// ha-tier1 and select nothing else (v07.6).
+// High Availability: physical standby replication (ha-tier1).
 #[cfg(feature = "ha-tier1")]
 pub mod replication;
 
@@ -313,10 +305,6 @@ pub mod standby_posture;
 
 // Connection routing, load balancing, and failover proxy live in the
 // standalone HeliosProxy binary: https://github.com/HeliosDatabase/heliosdb-proxy
-
-// Branch-Based A/B Testing
-#[cfg(feature = "ha-ab-testing")]
-pub mod ab_testing;
 
 // Internal modules
 // Spec R5.5: one ALTER TABLE statement, every clause, one write group.

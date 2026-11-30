@@ -20,9 +20,7 @@
 pub(crate) mod accounts;
 pub mod auth;
 pub(crate) mod batch;
-pub mod compatibility;
 pub mod extended;
-pub mod features;
 pub mod handler;
 pub(crate) mod kill;
 pub mod server;

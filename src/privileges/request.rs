@@ -171,7 +171,8 @@ fn is_restricted(db: &EmbeddedDatabase, account: &str) -> bool {
 pub fn is_statement_endpoint(method: &Method, path: &str) -> bool {
     let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
     match segments.as_slice() {
-        ["version"] | ["docs"] | ["openapi.json"] => method == Method::GET,
+        ["version"] | ["docs"] | ["openapi.json"] | ["v2"] => method == Method::GET,
+        ["v2", "pipeline"] => method == Method::POST,
         ["v1", "branches" | "databases", _, "query" | "execute"] => method == Method::POST,
         ["rest", "v1", "rpc", _] => matches!(*method, Method::GET | Method::POST),
         ["rest", "v1", table] => {

@@ -125,9 +125,6 @@ pub struct Config {
     /// Vector index configuration (v2.1)
     #[serde(default)]
     pub vector: VectorConfig,
-    /// Sync configuration (v2.3 - Experimental)
-    #[serde(default)]
-    pub sync: SyncConfig,
     /// Session configuration (v3.1.0)
     #[serde(default)]
     pub session: SessionConfig,
@@ -227,7 +224,6 @@ impl Default for Config {
             compression: CompressionConfig::default(),
             materialized_views: MaterializedViewConfig::default(),
             vector: VectorConfig::default(),
-            sync: SyncConfig::default(),
             session: SessionConfig::default(),
             locks: LockConfig::default(),
             procedural: ProceduralConfig::default(),
@@ -277,10 +273,11 @@ const KNOWN_SECTIONS: &[&str] = &[
     "compression",
     "materialized_views",
     "vector",
-    "sync",
     "session",
     "locks",
+    "procedural",
     "dump",
+    "backup",
     "resource_quotas",
     "api",
     "observability",
@@ -332,12 +329,6 @@ pub const INERT_KEYS: &[(&str, &str)] = &[
         "storage.partition_policy",
         "declarative partitioning is built in from 5.0; this pre-5.0 switch has no effect",
     ),
-    ("sync.enabled", "the sync protocol is built only with the sync-experimental feature"),
-    ("sync.node_id", "the sync protocol is built only with the sync-experimental feature"),
-    ("sync.server_url", "the sync protocol is built only with the sync-experimental feature"),
-    ("sync.client_id", "the sync protocol is built only with the sync-experimental feature"),
-    ("sync.sync_interval_secs", "the sync protocol is built only with the sync-experimental feature"),
-    ("sync.change_log_enabled", "the sync protocol is built only with the sync-experimental feature"),
 ];
 
 /// The known key nearest to `key` (edit distance of at most 2), if any is
@@ -2817,37 +2808,6 @@ pub enum VectorIndexType {
     Hnsw,
     /// IVF (inverted file)
     Ivf,
-}
-
-/// Sync configuration (v2.3 - Experimental)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SyncConfig {
-    /// Enable sync protocol
-    pub enabled: bool,
-    /// Node ID for this instance (generated if None)
-    pub node_id: Option<String>,
-    /// Sync server URL (for clients)
-    pub server_url: Option<String>,
-    /// Client ID (for authentication)
-    pub client_id: Option<String>,
-    /// Sync interval in seconds
-    pub sync_interval_secs: u64,
-    /// Enable change log capture
-    pub change_log_enabled: bool,
-}
-
-impl Default for SyncConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            node_id: None,
-            server_url: None,
-            client_id: None,
-            sync_interval_secs: 30,
-            change_log_enabled: true,
-        }
-    }
 }
 
 /// Session configuration (v3.1.0)

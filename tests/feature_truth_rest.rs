@@ -146,6 +146,7 @@ fn router_of(file: &str) -> axum::Router<AppState> {
         "chat" => routes::chat::routes(),
         "data" => routes::data::routes(),
         "documents" => routes::documents::routes(),
+        "hrana" => routes::hrana::routes(),
         "query" => routes::query::routes(),
         "rest" => routes::rest::routes(),
         "schema" => routes::schema::routes(),
@@ -239,6 +240,9 @@ fn request_for(route: &Route) -> Request<Body> {
 /// body here.
 fn valid_body(route: &Route) -> &'static str {
     match (route.file.as_str(), route.method.as_str(), route.path.as_str()) {
+        ("hrana", "POST", "/pipeline") => {
+            r#"{"requests":[{"type":"execute","stmt":{"sql":"SELECT 1"}},{"type":"close"}]}"#
+        }
         ("query", "POST", _) => r#"{"sql":"SELECT 1"}"#,
         ("data", "DELETE", _) => "{}",
         (_, "GET" | "DELETE", _) => "",

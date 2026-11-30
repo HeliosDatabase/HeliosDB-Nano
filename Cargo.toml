@@ -10,7 +10,6 @@ authors = ["Daniel Moya <daniel.moya@HeliosDatabase.com>"]
 license = "Apache-2.0"
 description = "PostgreSQL-compatible embedded database with TDE + ZKE encryption, HNSW vector search, Product Quantization, git-like branching, time-travel queries, materialized views, row-level security, and 50+ enterprise features"
 repository = "https://github.com/HeliosDatabase/HeliosDB-Nano"
-homepage = "https://github.com/HeliosDatabase/HeliosDB-Nano"
 documentation = "https://docs.rs/heliosdb-nano"
 keywords = ["database", "postgresql", "vector-database", "embedded", "encryption"]
 categories = ["database-implementations", "embedded"]
@@ -256,10 +255,20 @@ unimplemented = "warn"
 todo = "warn"
 
 [features]
-default = ["encryption", "vector-search", "ring-crypto", "ha-tier1"]
+default = [
+    "encryption",
+    "vector-search",
+    "vector-persist",
+    "ring-crypto",
+    "ha-tier1",
+    "mcp-endpoint",
+    "code-graph",
+    "graph-rag",
+]
+# Lean embedded library profile (no server HA, tree-sitter grammars, or MCP endpoint).
+embedded = ["encryption", "vector-search", "vector-persist", "ring-crypto"]
 encryption = []
 vector-search = []
-simd = []  # DEPRECATED (v07.6): selects nothing (no cfg site uses it); kept so existing builds work
 # Read-hot-path lock-contention census (W3.1 plateau attribution). Compiles
 # per-query try-lock-first contention accounting into the plan/parse/result
 # cache shard mutexes and the ART index registry, surfaced by the
@@ -267,7 +276,6 @@ simd = []  # DEPRECATED (v07.6): selects nothing (no cfg site uses it); kept so 
 # runtime by `[performance] lock_census`; when this feature is off the sampling
 # compiles out entirely (the lock helpers inline to a plain `.lock()`/`.read()`).
 lock-census = []
-sync-experimental = []  # Sync/replication module - Core features implemented (conflict detection, vector clocks, field-level merge)
 test-utils = []  # Test utilities for integration tests and benchmarks
 server = []  # Server-mode features requiring async runtime
 internal-tests = []  # Internal API tests (disabled for public builds)
@@ -356,28 +364,12 @@ fips = ["aws-lc-rs/fips"]
 
 # HA Tier 1: Warm Standby (Active-Passive) — ENABLED BY DEFAULT
 # - WAL streaming replication
-# - Automatic failover detection
+# - Fencing, online promotion, and standby status (failover decisions belong to HeliosProxy)
 # - Read replica support
 ha-tier1 = []
 
-# DEPRECATED (v07.6): the next four select NOTHING beyond ha-tier1. There is
-# no multi-primary, sharding, cross-node dedup or branch-to-server replication
-# code in this crate; the names are kept so existing `--features` lines build,
-# and will be removed in a later release. `SELECT * FROM heliosdb_features`
-# lists what a binary really contains.
-ha-tier2 = ["ha-tier1"]
-ha-tier3 = ["ha-tier1"]
-ha-dedup = ["ha-tier1"]
-ha-branch-replication = ["ha-tier1"]
-
-# A/B Testing: Branch-based experiment routing — OPTIONAL (real code: src/ab_testing)
-ha-ab-testing = []
-
-# Convenience bundle: all optional HA features
-ha-full = [
-    "ha-tier1", "ha-tier2", "ha-tier3",
-    "ha-dedup", "ha-ab-testing", "ha-branch-replication"
-]
+# Convenience bundle alias for HA physical standby replication
+ha-full = ["ha-tier1"]
 
 [profile.release]
 lto = true
@@ -401,16 +393,6 @@ name = "time_travel_optimization"
 harness = false
 
 [[bench]]
-name = "conflict_detection_bench"
-harness = false
-required-features = ["sync-experimental"]
-
-[[bench]]
-name = "sync_benchmark"
-harness = false
-required-features = ["sync-experimental"]
-
-[[bench]]
 name = "branch_performance"
 harness = false
 
@@ -425,7 +407,7 @@ harness = false
 [[bench]]
 name = "mv_incremental_bench"
 harness = false
-required-features = ["sync-experimental"]  # gated behind a feature whose lib code is also disabled; see #202 for un-gating
+required-features = ["internal-tests"]
 
 [[bench]]
 name = "phase3_benchmarks"
