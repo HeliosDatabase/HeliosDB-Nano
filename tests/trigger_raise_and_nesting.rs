@@ -266,11 +266,7 @@ fn a_field_the_table_does_not_have_and_a_record_the_event_does_not_have_are_erro
     for family in FAMILIES {
         let db = db_with_tables();
         function(&db, "bad_field", "BEGIN NEW.nope := 1; RETURN NEW; END");
-        function(
-            &db,
-            "bad_record",
-            "BEGIN INSERT INTO log (line) VALUES ('was ' || OLD.qty); RETURN NEW; END",
-        );
+        function(&db, "bad_record", "BEGIN NEW.qty := 99; RETURN OLD; END");
         ok(
             &db,
             family,
@@ -279,14 +275,13 @@ fn a_field_the_table_does_not_have_and_a_record_the_event_does_not_have_are_erro
         ok(
             &db,
             family,
-            "CREATE TRIGGER b_record AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION bad_record()",
+            "CREATE TRIGGER b_record BEFORE DELETE ON items FOR EACH ROW EXECUTE FUNCTION bad_record()",
         );
-        let err = run(&db, family, "INSERT INTO items VALUES (1, 1)")
-            .expect_err("OLD in an INSERT trigger")
-            .to_string();
-        assert!(err.contains("\"old\" is not assigned yet"), "{family:?}: {err}");
-        db.execute("ALTER TABLE items DISABLE TRIGGER b_record").unwrap();
         db.execute("INSERT INTO items VALUES (1, 1)").unwrap();
+        let err = run(&db, family, "DELETE FROM items WHERE id = 1")
+            .expect_err("assigning NEW in a DELETE trigger")
+            .to_string();
+        assert!(err.contains("\"new\" is not assigned yet"), "{family:?}: {err}");
         let err = run(&db, family, "UPDATE items SET qty = 2")
             .expect_err("no such field")
             .to_string();

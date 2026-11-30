@@ -452,12 +452,30 @@ impl ProceduralParser {
                 }
             }
             Some(first) if first.is_word(&text, "SQLSTATE") => match head {
-                [_, code] if code.kind == TokKind::Str => {
+                [_, code, rest @ ..] if code.kind == TokKind::Str => {
                     let code = string_value(code, &text, "the SQLSTATE of RAISE")?;
                     if code.len() != 5 || !code.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) {
                         return Err(syntax(format!("RAISE: invalid SQLSTATE code '{code}'")));
                     }
                     condition = Some(code);
+                    if let Some(fmt) = rest.first() {
+                        if fmt.kind != TokKind::Str {
+                            return Err(syntax("RAISE: SQLSTATE takes one quoted code"));
+                        }
+                        format = Some(string_value(fmt, &text, "the RAISE format")?);
+                        let after_fmt = rest.get(1..).unwrap_or(&[]);
+                        if let Some(comma) = after_fmt.first() {
+                            if !comma.is_punct(&text, ',') {
+                                return Err(syntax("RAISE: a comma is expected after the format string"));
+                            }
+                            for arg in split_commas(&text, after_fmt.get(1..).unwrap_or(&[])) {
+                                if arg.is_empty() {
+                                    return Err(syntax("RAISE: an argument is missing"));
+                                }
+                                args.push(PlExpr::new(arg));
+                            }
+                        }
+                    }
                 }
                 _ => return Err(syntax("RAISE: SQLSTATE takes one quoted code")),
             },

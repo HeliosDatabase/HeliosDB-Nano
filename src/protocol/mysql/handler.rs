@@ -2138,12 +2138,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     .get(..6)
                     .is_some_and(|kw| kw.eq_ignore_ascii_case("CREATE"))
             }) {
-            crate::sql::trigger_syntax::rejoin_inline_triggers(
-                raw_pieces.into_iter().map(str::to_owned).collect(),
-            )
-            .into_iter()
-            .map(std::borrow::Cow::Owned)
-            .collect()
+            crate::sql::trigger_syntax::rejoin_inline_triggers(raw_pieces.into_iter().map(str::to_owned).collect())
+                .into_iter()
+                .map(std::borrow::Cow::Owned)
+                .collect()
         } else {
             raw_pieces.into_iter().map(std::borrow::Cow::Borrowed).collect()
         };

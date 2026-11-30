@@ -19,6 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 const COM_QUERY: u8 = 0x03;
 const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
 const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
+const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
 
 struct Client {
     stream: DuplexStream,
@@ -40,7 +41,7 @@ impl Client {
         let mut this = Self { stream: client };
         let _greeting = this.read_packet().await;
         let mut p = Vec::new();
-        p.extend_from_slice(&(CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION).to_le_bytes());
+        p.extend_from_slice(&(CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_MULTI_STATEMENTS).to_le_bytes());
         p.extend_from_slice(&(1u32 << 24).to_le_bytes());
         p.push(45);
         p.extend_from_slice(&[0u8; 23]);
@@ -187,14 +188,14 @@ async fn an_unsupported_mysql_body_is_refused_at_create_with_its_construct_named
     let mut client = Client::login(Arc::clone(&db)).await;
     client.ok("CREATE TABLE stock (id INT PRIMARY KEY, qty INT)").await;
     match client
-        .run("CREATE TRIGGER stock_loop BEFORE INSERT ON stock FOR EACH ROW BEGIN DECLARE n INT; SET NEW.qty = 1; END")
+        .run("CREATE TRIGGER stock_uservar BEFORE INSERT ON stock FOR EACH ROW SET @last = NEW.id")
         .await
     {
         Reply::Error(code, state, message) => {
             assert_eq!((code, state.as_str()), (1235, "0A000"), "{message}");
-            assert!(message.contains("DECLARE"), "{message}");
+            assert!(message.contains("SET of anything but NEW.<column>"), "{message}");
         }
-        Reply::Ok => panic!("a body with DECLARE was accepted"),
+        Reply::Ok => panic!("a trigger body writing a user variable was accepted"),
     }
     client.ok("INSERT INTO stock VALUES (1, 5)").await;
     assert_eq!(rows(&db, "SELECT qty FROM stock"), vec!["5"]);
