@@ -164,8 +164,10 @@ pub async fn cancel_query(
 ) -> Result<Json<CancelQueryResponse>, ApiError> {
     info!("Cancellation requested for query {}", query_id);
 
-    let cancelled = if let Some(reason) = request.reason {
-        state.query_registry.cancel_query_with_reason(query_id, &reason)
+    let tracked_session = state.query_registry.get_query(query_id).and_then(|q| q.session_id);
+
+    let mut cancelled = if let Some(ref reason) = request.reason {
+        state.query_registry.cancel_query_with_reason(query_id, reason)
     } else {
         state.query_registry.cancel_query(query_id)
     }
@@ -173,6 +175,35 @@ pub async fn cancel_query(
         warn!("Failed to cancel query {}: {}", query_id, e);
         ApiError::bad_request(e.to_string())
     })?;
+
+    let engine_id = state.db.storage.instance_id();
+    if let Some(pid_u64) = tracked_session {
+        if let Some(backend) = i32::try_from(pid_u64)
+            .ok()
+            .and_then(|pid| crate::session::scoped::live_backend(engine_id, pid))
+        {
+            backend.request_cancel_now();
+        }
+    } else if !cancelled {
+        if let Some(backend) = i32::try_from(query_id)
+            .ok()
+            .and_then(|pid| crate::session::scoped::live_backend(engine_id, pid))
+        {
+            if !crate::session::functions::may_signal_backend(
+                &state.db.storage,
+                backend.backend_pid(),
+                &backend.username(),
+            )
+            .map_err(ApiError::from)?
+            {
+                return Err(ApiError::forbidden(
+                    "permission denied to cancel another role's backend",
+                ));
+            }
+            backend.request_cancel_now();
+            cancelled = true;
+        }
+    }
 
     if cancelled {
         info!("Query {} cancellation requested successfully", query_id);
@@ -210,7 +241,23 @@ pub async fn cancel_session_queries(
 ) -> Result<Json<BulkCancelResponse>, ApiError> {
     info!("Cancelling all queries for session {}", request.session_id);
 
-    let cancelled_count = state.query_registry.cancel_session_queries(request.session_id);
+    let mut cancelled_count = state.query_registry.cancel_session_queries(request.session_id);
+    if let Some(backend) = i32::try_from(request.session_id)
+        .ok()
+        .and_then(|pid| crate::session::scoped::live_backend(state.db.storage.instance_id(), pid))
+    {
+        if !crate::session::functions::may_signal_backend(&state.db.storage, backend.backend_pid(), &backend.username())
+            .map_err(ApiError::from)?
+        {
+            return Err(ApiError::forbidden(
+                "permission denied to cancel another role's backend",
+            ));
+        }
+        backend.request_cancel_now();
+        if cancelled_count == 0 {
+            cancelled_count = 1;
+        }
+    }
 
     info!(
         "Cancelled {} queries for session {}",

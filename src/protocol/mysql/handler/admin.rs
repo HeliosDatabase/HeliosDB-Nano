@@ -31,7 +31,9 @@ pub(super) enum ShowKind {
     Collation,
     CharacterSet,
     Engines,
-    Processlist,
+    Processlist {
+        full: bool,
+    },
     Plugins,
     Privileges,
     Grants,
@@ -48,11 +50,15 @@ pub(super) fn classify_show(sql: &str) -> ShowKind {
     let text = view.trim().trim_end_matches(';').trim();
     let mut rest = vars::strip_keyword(text, "SHOW").unwrap_or(text);
     let mut global = false;
+    let mut full = false;
     loop {
         if let Some(after) = vars::strip_keyword(rest, "GLOBAL") {
             global = true;
             rest = after;
-        } else if let Some(after) = ["FULL", "EXTENDED", "SESSION", "LOCAL"]
+        } else if let Some(after) = vars::strip_keyword(rest, "FULL") {
+            full = true;
+            rest = after;
+        } else if let Some(after) = ["EXTENDED", "SESSION", "LOCAL"]
             .iter()
             .find_map(|word| vars::strip_keyword(rest, word))
         {
@@ -88,7 +94,7 @@ pub(super) fn classify_show(sql: &str) -> ShowKind {
         ("COLLATION", _) => ShowKind::Collation,
         ("CHARACTER", "SET") | ("CHARSET", _) => ShowKind::CharacterSet,
         ("ENGINES", _) => ShowKind::Engines,
-        ("PROCESSLIST", _) => ShowKind::Processlist,
+        ("PROCESSLIST", _) => ShowKind::Processlist { full },
         ("PLUGINS", _) => ShowKind::Plugins,
         ("PRIVILEGES", _) => ShowKind::Privileges,
         ("GRANTS", _) => ShowKind::Grants,
@@ -118,9 +124,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         self.show_single_column("Database", &refs).await
     }
 
-    /// `SHOW [FULL] PROCESSLIST`: the live sessions of this server, both
-    /// wires, as `pg_stat_activity` lists them. `Id` is the number `KILL` takes.
-    pub(super) async fn show_processlist(&mut self) -> Result<()> {
+    /// `SHOW [FULL] PROCESSLIST`: the live sessions of this server, across all
+    /// surfaces, as `pg_stat_activity` lists them. `Id` is the number `KILL` takes.
+    pub(super) async fn show_processlist(&mut self, full: bool) -> Result<()> {
         let cols: Vec<String> = ["Id", "User", "Host", "db", "Command", "Time", "State", "Info"]
             .iter()
             .map(|c| (*c).to_string())
@@ -133,7 +139,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             Err(e) => return self.send_statement_error(&e.to_string()).await,
         };
         let column = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));
-        let (pid_at, user_at, addr_at, port_at, db_at, state_at, query_at) = (
+        let (pid_at, user_at, addr_at, port_at, db_at, state_at, query_at, state_change_at) = (
             column("pid"),
             column("usename"),
             column("client_addr"),
@@ -141,10 +147,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             column("datname"),
             column("state"),
             column("query"),
+            column("state_change"),
         );
         let cell = |row: &Tuple, at: Option<usize>| -> Value {
             at.and_then(|i| row.values.get(i)).cloned().unwrap_or(Value::Null)
         };
+        let now = chrono::Utc::now();
         let own = i64::from(self.backend_pid);
         let mut rows = Vec::with_capacity(activity.len());
         for row in &activity {
@@ -164,23 +172,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             } else {
                 cell(row, db_at)
             };
+            let state_val = cell(row, state_at);
+            let is_active = matches!(&state_val, Value::String(s) if s == "active");
+            let command = if mine || is_active { "Query" } else { "Sleep" };
+            let time_secs = if mine {
+                0
+            } else if let Value::Timestamp(ts) = cell(row, state_change_at) {
+                (now - ts).num_seconds().max(0)
+            } else {
+                0
+            };
+            let info = if mine {
+                Value::String("SHOW PROCESSLIST".to_string())
+            } else {
+                match cell(row, query_at) {
+                    Value::String(s) if !full && s.chars().count() > 100 => {
+                        Value::String(s.chars().take(100).collect())
+                    }
+                    other => other,
+                }
+            };
             rows.push(Tuple::new(vec![
                 Value::Int8(pid),
                 cell(row, user_at),
                 host,
                 database,
-                Value::String(if mine { "Query" } else { "" }.to_string()),
-                Value::Int8(0),
+                Value::String(command.to_string()),
+                Value::Int8(time_secs),
                 if mine {
                     Value::String("executing".to_string())
                 } else {
-                    cell(row, state_at)
+                    state_val
                 },
-                if mine {
-                    Value::String("SHOW PROCESSLIST".to_string())
-                } else {
-                    cell(row, query_at)
-                },
+                info,
             ]));
         }
         self.send_result_set(&cols, &rows).await
@@ -208,6 +232,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
     /// `KILL [CONNECTION | QUERY] id`.
     pub(super) async fn handle_kill(&mut self, target: KillTarget, id: i64) -> Result<()> {
+        let action = match target {
+            KillTarget::Query => format!("KILL QUERY {id}"),
+            KillTarget::Connection => format!("KILL CONNECTION {id}"),
+        };
+        if let Err(e) = crate::audit::sink::preflight(Some(crate::audit::chain::EventClass::Admin)) {
+            return self.send_error(1105, "58030", &e.to_string()).await;
+        }
         let engine = self.database.storage.instance_id();
         let unknown = |id: i64| VarError {
             code: 1094,
@@ -221,6 +252,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             return self.send_var_error(&unknown(id)).await;
         };
         if !self.may_kill(&state.username()) {
+            let _ = crate::audit::sink::record_admin(&self.audit_context(), &action, true);
             let denied = VarError {
                 code: 1095,
                 state: "HY000",
@@ -232,21 +264,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         match target {
             KillTarget::Query => state.request_cancel_now(),
             KillTarget::Connection => {
-                let Some(switch) = kill::find(pid, engine) else {
-                    let refused = VarError::not_supported(
-                        "KILL CONNECTION for a session that is not on the MySQL wire (KILL QUERY interrupts its statement)",
-                    );
-                    return self.send_var_error(&refused).await;
-                };
-                switch.kill();
-                state.request_cancel_now();
+                if let Some(switch) = kill::find(pid, engine) {
+                    switch.kill();
+                }
+                state.request_terminate_now();
                 if pid == self.backend_pid {
+                    let _ = crate::audit::sink::record_admin(&self.audit_context(), &action, false);
                     // MySQL: killing your own connection ends it with this error.
                     self.send_error(1317, "70100", "Query execution was interrupted")
                         .await?;
                     return Err(MySqlError::ConnectionClosed);
                 }
             }
+        }
+        if let Err(e) = crate::audit::sink::record_admin(&self.audit_context(), &action, false) {
+            return self.send_error(1105, "58030", &e.to_string()).await;
         }
         self.send_ok(0, 0).await
     }
@@ -377,7 +409,11 @@ mod tests {
                 filter: "LIKE 'Ssl%'".into()
             }
         );
-        assert_eq!(classify_show("SHOW FULL PROCESSLIST"), ShowKind::Processlist);
+        assert_eq!(
+            classify_show("SHOW FULL PROCESSLIST"),
+            ShowKind::Processlist { full: true }
+        );
+        assert_eq!(classify_show("SHOW PROCESSLIST"), ShowKind::Processlist { full: false });
         assert_eq!(classify_show("SHOW MASTER STATUS"), ShowKind::Replication);
         assert_eq!(classify_show("SHOW BRANCHES"), ShowKind::Engine);
         assert_eq!(classify_show("SHOW TOPOLOGY"), ShowKind::Engine);

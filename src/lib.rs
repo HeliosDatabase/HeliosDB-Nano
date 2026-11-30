@@ -1109,7 +1109,22 @@ impl ProtocolCatalogGuard {
 /// the same `Session` behind the same read lock — the per-statement cost stays
 /// exactly what it was before this item (one DashMap probe + one read lock),
 /// plus two `Arc` refcount increments.
-struct SessionStatementGuard {
+struct SessionTxnSyncGuard<'a> {
+    db: &'a EmbeddedDatabase,
+    session_id: crate::session::SessionId,
+    scoped: std::sync::Arc<crate::session::scoped::SessionScopedState>,
+}
+
+impl Drop for SessionTxnSyncGuard<'_> {
+    fn drop(&mut self) {
+        self.db.sync_session_txn_state(self.session_id, &self.scoped);
+    }
+}
+
+struct SessionStatementGuard<'a> {
+    _txn_sync: Option<SessionTxnSyncGuard<'a>>,
+    _activity: Option<crate::session::scoped::StatementActivityGuard>,
+    _role_guard: Option<crate::session::role_limits::RoleQueryGuard>,
     _identity: Option<SessionLoginUserOverrideGuard>,
     _scoped: SessionScopedStateGuard,
     _seq_ns: sql::sequences::EngineScope,
@@ -5511,8 +5526,44 @@ impl EmbeddedDatabase {
     /// context-active reader can reach it. Entries cached *before* a context
     /// was ever set (the poisoned-pre-existing-entry case) need no migration or
     /// epoch bump for the same reason: the read gate makes them inert.
+    /// Estimate byte footprint of `rows` up to `limit` (stopping early once `> limit`).
+    pub(crate) fn approx_rows_bytes(rows: &[Tuple], limit: usize) -> usize {
+        let mut total = 32usize;
+        for row in rows {
+            total = total.saturating_add(24 + row.values.len().saturating_mul(16));
+            if total > limit {
+                return total;
+            }
+            for val in &row.values {
+                let payload = match val {
+                    Value::Null | Value::ColumnarRef => 0,
+                    Value::Boolean(_) => 1,
+                    Value::Int2(_) => 2,
+                    Value::Int4(_) | Value::Float4(_) | Value::Date(_) => 4,
+                    Value::Int8(_) | Value::Float8(_) | Value::Timestamp(_) | Value::Time(_) | Value::Interval(_) => 8,
+                    Value::Uuid(_) => 16,
+                    Value::String(s) | Value::Json(s) | Value::Numeric(s) => s.len(),
+                    Value::Bytes(b) => b.len(),
+                    Value::Vector(v) => v.len().saturating_mul(4),
+                    Value::Array(items) => items.len().saturating_mul(24),
+                    Value::DictRef { .. } => 8,
+                    Value::CasRef { .. } => 32,
+                };
+                total = total.saturating_add(payload);
+                if total > limit {
+                    return total;
+                }
+            }
+        }
+        total
+    }
+
     fn cache_query_result(&self, sql: &str, results: &[Tuple], cache_epoch: ResultCacheEpoch) {
         if self.result_cache_bypassed() {
+            return;
+        }
+        let max_entry = self.storage.config().performance.result_cache_max_entry_bytes;
+        if max_entry == 0 || Self::approx_rows_bytes(results, max_entry) > max_entry {
             return;
         }
         // Row-locking queries (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`)
@@ -5641,6 +5692,33 @@ impl EmbeddedDatabase {
             || self.storage.is_branch_active()
             || crate::privileges::access::role_override_active()
             || !sql::params::null_ordering_is_postgres()
+            || !sql::params::row_security_enabled()
+            || !crate::session_search_path_tls().is_empty()
+            || self.storage.config().performance.result_cache_max_bytes == 0
+            || self.storage.config().performance.result_cache_max_entry_bytes == 0
+    }
+
+    /// True if `sql` is non-deterministic, row-locking, or inspects live session/lock/audit state
+    /// and therefore must never be served from or stored in the wire result cache.
+    pub(crate) fn is_wire_cache_unfit_sql(sql: &str) -> bool {
+        if Self::query_is_non_deterministic(sql) {
+            return true;
+        }
+        let trimmed = sql.trim_start();
+        if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"EXPLAIN") {
+            return true;
+        }
+        sql.as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"for ") || w.eq_ignore_ascii_case(b"lock"))
+            && {
+                let upper = sql.to_ascii_uppercase();
+                upper.contains("FOR UPDATE")
+                    || upper.contains("FOR SHARE")
+                    || upper.contains("FOR NO KEY UPDATE")
+                    || upper.contains("FOR KEY SHARE")
+                    || upper.contains("LOCK IN SHARE MODE")
+            }
     }
 
     /// Drop cached query results if the storage catalog changed since the last cache
@@ -5707,7 +5785,7 @@ impl EmbeddedDatabase {
 
     /// What makes a statement's result unfit for the result cache
     /// ([`Self::query_is_non_deterministic`]): text it contains in any ASCII case.
-    const NON_DETERMINISTIC_MARKERS: [&[u8]; 37] = [
+    const NON_DETERMINISTIC_MARKERS: &[&[u8]] = &[
         // GH#40: `pg_notify` sends a notification on every call.
         b"PG_NOTIFY".as_slice(),
         // GH#47: a setting is written, and read, on every call.
@@ -5797,6 +5875,18 @@ impl EmbeddedDatabase {
         b"HDB_SHOW_".as_slice(),
         b"HDB_INFO_SCHEMA_".as_slice(),
         b"HDB_ROUTINES".as_slice(),
+        b"HDB_BACKUP".as_slice(),
+        b"HDB_ENCRYPTION".as_slice(),
+        b"HDB_TABLE_STATS".as_slice(),
+        b"PG_CANCEL_BACKEND".as_slice(),
+        b"PG_TERMINATE_BACKEND".as_slice(),
+        b"PG_BLOCKING_PIDS".as_slice(),
+        b"PG_LOCKS".as_slice(),
+        b"HDB_SESSIONS".as_slice(),
+        b"HDB_LOCKS".as_slice(),
+        b"HDB_AUDIT".as_slice(),
+        b"PG_SLEEP".as_slice(),
+        b"PROCESSLIST".as_slice(),
     ];
 
     /// Check if a SQL statement is a transaction control statement.
@@ -26066,30 +26156,13 @@ impl EmbeddedDatabase {
         session_id: crate::session::SessionId,
         sql: &str,
     ) -> Option<(std::sync::Arc<Vec<Tuple>>, std::sync::Arc<Schema>)> {
-        let _identity_override = self.session_statement_context_guard(session_id).ok()?;
+        let _identity_override = self.session_statement_guard(session_id, sql).ok()?;
         // Privileges: a refused statement is not served from the cache; the
         // uncached path reports the refusal.
         self.privilege_precheck_on_search_path(session_id, sql).ok()?;
-        // sprinter d03de7fc3b22: this fast path answers the PostgreSQL
-        // simple-query handler WITHOUT entering `query_with_schema_for_session`,
-        // so it is the one read route that reaches no `max_qps` charge site —
-        // and it deliberately stays that way, because it can never serve a
-        // statement there is a tenant to charge.
-        //
-        // R1.1 gates BOTH the result-cache write (`cache_query_result`) and the
-        // result-cache read (`cached_query_result`) on `has_effective_tenant_context()`:
-        // the cache is keyed on SQL + login and carries no tenant component, so
-        // no context-active caller may write to it or read from it. A HIT here
-        // therefore PROVES no tenant context is in force, which makes a charge
-        // provably a no-op. Adding one would put a thread-local read and an
-        // atomic on the hottest wire read path to resolve `None` every time.
-        //
-        // The invariant is load-bearing, so state the consequence: if that gate
-        // is ever narrowed to let a bound session use the cache, a charge must
-        // be added HERE (after the probe, never before — a charge ahead of it
-        // would bill every MISS twice, since a miss falls through to
-        // `query_with_schema_for_session`, which charges there).
-        self.try_cached_query_with_schema(sql)
+        let (rows, schema) = self.try_cached_query_with_schema(sql)?;
+        self.enforce_session_result_limits(session_id, &rows).ok()?;
+        Some((rows, schema))
     }
 
     /// A2: is query normalization enabled? Read once from
@@ -27100,9 +27173,54 @@ impl EmbeddedDatabase {
     ) -> Result<crate::session::SessionId> {
         let user = crate::session::User::new_passwordless(user_name);
         let session_id = self.session_manager.create_session(&user, isolation)?;
-        if let Ok(session_lock) = self.session_manager.get_session(session_id) {
+        let pid = if let Ok(session_lock) = self.session_manager.get_session(session_id) {
             let session = session_lock.read();
             session.scoped.seed_initial_isolation(isolation, false);
+            let pid = session.scoped.backend_pid();
+            let engine_id = self.storage.instance_id();
+            let txns = std::sync::Arc::downgrade(&self.session_transactions);
+            let txn_count = std::sync::Arc::downgrade(&self.session_txn_count);
+            let mgr = std::sync::Arc::downgrade(&self.session_manager);
+            let store = std::sync::Arc::downgrade(&self.storage);
+            session.scoped.set_on_terminate(move || {
+                crate::session::scoped::mark_session_terminated_id(engine_id, session_id.0);
+                let _ = std::thread::Builder::new()
+                    .name("hdb-session-term".to_string())
+                    .spawn(move || {
+                        crate::notify::hub().release(pid);
+                        if let Some(txns) = txns.upgrade() {
+                            if let Some((_, slot)) = txns.remove(&session_id) {
+                                if let Some(txn_count) = txn_count.upgrade() {
+                                    txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                                }
+                                if let Some(txn) = slot.write().take() {
+                                    let _ = txn.rollback();
+                                }
+                            }
+                        }
+                        if advisory_lock::manager().has_locks() {
+                            advisory_lock::manager().release_session(session_id);
+                        }
+                        if let Some(store) = store.upgrade() {
+                            sql::temp_tables::drop_backend_temp_tables(&store, pid);
+                        }
+                        if let Some(mgr) = mgr.upgrade() {
+                            let _ = mgr.destroy_session(session_id);
+                        }
+                    });
+            });
+            pid
+        } else {
+            0
+        };
+        if let Err(limit_err) =
+            crate::session::role_limits::check_existing_session_connection_limit(&self.storage, user_name, pid)
+        {
+            if let Ok(session_lock) = self.session_manager.get_session(session_id) {
+                session_lock.read().scoped.clear_on_terminate();
+            }
+            let _ = self.session_manager.destroy_session(session_id);
+            return Err(limit_err);
         }
         Ok(session_id)
     }
@@ -27450,6 +27568,7 @@ impl EmbeddedDatabase {
         );
 
         let txn_id = txn.snapshot_id();
+        let xid_i32 = i32::try_from(txn.transaction_id()).ok();
         session.isolation_level = effective_isolation;
         session.txn_read_uncommitted = resolved.read_uncommitted;
         session.txn_read_only = effective_read_only;
@@ -27459,6 +27578,7 @@ impl EmbeddedDatabase {
             .scoped
             .set_active_isolation_mirror(effective_isolation, resolved.read_uncommitted);
         session.scoped.set_active_read_only_mirror(effective_read_only);
+        session.scoped.sync_transaction_state(true, false, xid_i32);
         session.active_txn = Some(txn_id);
         session.stats.transactions_started += 1;
 
@@ -27507,7 +27627,24 @@ impl EmbeddedDatabase {
         if let Ok(session_lock) = self.session_manager.get_session(session_id) {
             let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
             scoped.end_transaction();
+            scoped.sync_transaction_state(false, false, None);
         }
+    }
+
+    fn sync_session_txn_state(
+        &self,
+        session_id: crate::session::SessionId,
+        scoped: &crate::session::scoped::SessionScopedState,
+    ) {
+        if let Some(slot) = self.session_txn_slot(session_id) {
+            let guard = slot.read();
+            if let Some(txn) = guard.as_ref() {
+                let xid = i32::try_from(txn.transaction_id()).ok();
+                scoped.sync_transaction_state(true, txn.is_sql_aborted(), xid);
+                return;
+            }
+        }
+        scoped.sync_transaction_state(false, false, None);
     }
 
     /// GH#40: the end of a session's transaction block for its queued
@@ -27822,7 +27959,7 @@ impl EmbeddedDatabase {
         // HDB-009: this session's login identity answers `current_user` and
         // keys the result cache for everything below, including every early
         // return.
-        let _identity_override = self.session_statement_context_guard(session_id)?;
+        let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
@@ -28005,11 +28142,13 @@ impl EmbeddedDatabase {
         _params: &[&dyn std::fmt::Display],
     ) -> Result<Vec<Tuple>> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
-        offload_statement(|| {
+        let rows = offload_statement(|| {
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.query_in_session_body(session_id, sql, _params)
             })
-        })
+        })?;
+        self.enforce_session_result_limits(session_id, &rows)?;
+        Ok(rows)
     }
 
     /// The body of [`Self::query_in_session`], which runs it through
@@ -28033,7 +28172,7 @@ impl EmbeddedDatabase {
         // funnel does not re-attribute the lock to the embedded handle.
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
-        let _identity_override = self.session_statement_context_guard(session_id)?;
+        let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
@@ -29077,7 +29216,36 @@ impl EmbeddedDatabase {
         login_user: Option<String>,
     ) -> Result<()> {
         let session_lock = self.session_manager.get_session(session_id)?;
-        session_lock.write().set_login(login_user);
+        let pid = session_lock.read().scoped.backend_pid();
+        if let Some(ref name) = login_user {
+            crate::session::role_limits::admit_role_connection(&self.storage, name, pid, || {
+                session_lock.write().set_login(Some(name.clone()));
+                Ok(())
+            })?;
+        } else {
+            session_lock.write().set_login(None);
+        }
+        Ok(())
+    }
+
+    /// Set the session's logical database name (`pg_stat_activity.datname`).
+    pub fn set_session_database_name(&self, session_id: crate::session::SessionId, database_name: &str) -> Result<()> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+        scoped.set_database_name(database_name);
+        Ok(())
+    }
+
+    /// Set display listener and authentication method for HTTP / MCP sessions.
+    pub fn set_session_surface_override(
+        &self,
+        session_id: crate::session::SessionId,
+        listener: &'static str,
+        auth: &'static str,
+    ) -> Result<()> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+        scoped.set_surface_override(listener, auth);
         Ok(())
     }
 
@@ -29329,12 +29497,11 @@ impl EmbeddedDatabase {
     /// allocation plus a memcpy on every statement of every wire connection.
     /// Neither value can be cached on the handle: one `EmbeddedDatabase` serves
     /// every connection, and both are per SESSION, not per handle.
-    fn session_statement_context_guard(&self, session_id: crate::session::SessionId) -> Result<SessionStatementGuard> {
+    fn session_statement_context_guard(
+        &self,
+        session_id: crate::session::SessionId,
+    ) -> Result<SessionStatementGuard<'_>> {
         let session_lock = self.session_manager.get_session(session_id)?;
-        // ONE read lock for both halves. sprinter 6dc0cc115db9 / f4f5d450e816
-        // added the second one (`scoped`); taking a separate session lookup for
-        // it would have doubled the per-statement session traffic on the wire
-        // hot path for no reason — both live on the same `Session`.
         let (login_user, scoped) = {
             let session = session_lock.read();
             let login_user = match session.login_identity.as_ref() {
@@ -29345,14 +29512,76 @@ impl EmbeddedDatabase {
         };
         let ddl_guard = self.session_ddl_journal_bind_guard(session_id);
         Ok(SessionStatementGuard {
+            _txn_sync: None,
+            _activity: None,
+            _role_guard: None,
             _identity: login_user.map(SessionLoginUserOverrideGuard::install),
-            // Installed UNCONDITIONALLY, unlike the identity half: a session
-            // with no login name still has its own backend, and `lastval()` on
-            // it must never fall through to the handle-wide embedded one.
             _scoped: SessionScopedStateGuard::install(scoped),
             _seq_ns: sql::sequences::EngineScope::enter(&self.storage),
             _ddl_journal: ddl_guard,
         })
+    }
+
+    fn session_statement_guard<'a>(
+        &'a self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+    ) -> Result<SessionStatementGuard<'a>> {
+        if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0) {
+            return Err(Error::query_execution(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE));
+        }
+        let nested = SESSION_SCOPED_STATE.with(|c| c.borrow().is_some());
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let (login_user, scoped) = {
+            let session = session_lock.read();
+            let login_user = match session.login_identity.as_ref() {
+                Some(name) if !name.is_empty() => Some(std::sync::Arc::clone(name)),
+                _ => None,
+            };
+            (login_user, std::sync::Arc::clone(&session.scoped))
+        };
+        if scoped.is_terminated() {
+            return Err(Error::query_execution(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE));
+        }
+        let login_str = login_user.as_deref();
+        let identity_guard = login_user.clone().map(SessionLoginUserOverrideGuard::install);
+        let scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&scoped));
+        let seq_guard = sql::sequences::EngineScope::enter(&self.storage);
+        let ddl_guard = self.session_ddl_journal_bind_guard(session_id);
+        let effective_role = crate::session::role_limits::effective_role_for_limits(&self.storage, login_str);
+        let role_guard = crate::session::role_limits::admit_role_query(&self.storage, &effective_role, nested)?;
+        let activity = Some(scoped.begin_statement(sql));
+        let txn_sync = (!nested).then(|| SessionTxnSyncGuard {
+            db: self,
+            session_id,
+            scoped,
+        });
+        Ok(SessionStatementGuard {
+            _txn_sync: txn_sync,
+            _activity: activity,
+            _role_guard: role_guard,
+            _identity: identity_guard,
+            _scoped: scoped_guard,
+            _seq_ns: seq_guard,
+            _ddl_journal: ddl_guard,
+        })
+    }
+
+    pub(crate) fn enforce_session_result_limits(
+        &self,
+        session_id: crate::session::SessionId,
+        rows: &[Tuple],
+    ) -> Result<()> {
+        let Ok(session_lock) = self.session_manager.get_session(session_id) else {
+            return Ok(());
+        };
+        let (login_user, scoped) = {
+            let s = session_lock.read();
+            (s.login_identity.clone(), std::sync::Arc::clone(&s.scoped))
+        };
+        let _scoped_guard = SessionScopedStateGuard::install_if_absent(&scoped);
+        let role = crate::session::role_limits::effective_role_for_limits(&self.storage, login_user.as_deref());
+        crate::session::role_limits::enforce_role_result_rows(&self.storage, &role, rows)
     }
 
     /// Install THIS embedded connection's `search_path` schema as the
@@ -29789,7 +30018,7 @@ impl EmbeddedDatabase {
         // Spec 03: this connection owns any advisory lock the statement takes.
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
-        let _identity_override = self.session_statement_context_guard(session_id)?;
+        let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
@@ -29930,7 +30159,7 @@ impl EmbeddedDatabase {
         // does not re-attribute the lock to the embedded handle.
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
-        let _identity_override = self.session_statement_context_guard(session_id)?;
+        let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
@@ -29962,13 +30191,15 @@ impl EmbeddedDatabase {
         // Resolve bare names against THIS session's schema for both the
         // autocommit delegate and the in-transaction planner below.
         let _schema_override = self.session_schema_override_guard(session_id);
-        if !self.session_transactions.contains_key(&session_id) {
-            return self.query_with_schema(sql);
-        }
-        // sprinter ccebc95977f1: inside a session transaction a read takes the
-        // general path (planning + the executor), off the async worker in one
-        // handoff (`runtime_offload`); the guards above stay on this thread.
-        offload_statement(|| self.run_layout_statement(true, || self.query_with_schema_in_session_txn(session_id, sql)))
+        let out = if !self.session_transactions.contains_key(&session_id) {
+            self.query_with_schema(sql)?
+        } else {
+            offload_statement(|| {
+                self.run_layout_statement(true, || self.query_with_schema_in_session_txn(session_id, sql))
+            })?
+        };
+        self.enforce_session_result_limits(session_id, &out.0)?;
+        Ok(out)
     }
 
     /// The in-transaction half of [`Self::query_with_schema_for_session`], run
@@ -30042,11 +30273,13 @@ impl EmbeddedDatabase {
             return Ok((cursor.count, cursor.into_rows()));
         }
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
-        offload_statement(|| {
+        let out = offload_statement(|| {
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.execute_returning_for_session_body(session_id, sql)
             })
-        })
+        })?;
+        self.enforce_session_result_limits(session_id, &out.1)?;
+        Ok(out)
     }
 
     /// The body of [`Self::execute_returning_for_session`], which runs it through
@@ -30067,7 +30300,7 @@ impl EmbeddedDatabase {
         // Spec 03: this connection owns any advisory lock the statement takes.
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
-        let _identity_override = self.session_statement_context_guard(session_id)?;
+        let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
@@ -30208,11 +30441,13 @@ impl EmbeddedDatabase {
         expected: Option<ExpectedResultShape<'_>>,
     ) -> Result<(u64, Vec<Tuple>)> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
-        offload_statement(|| {
+        let out = offload_statement(|| {
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.execute_params_returning_for_session_body(session_id, sql, params, expected)
             })
-        })
+        })?;
+        self.enforce_session_result_limits(session_id, &out.1)?;
+        Ok(out)
     }
 
     /// The body of [`Self::execute_params_returning_for_session`], which runs it through
@@ -30237,7 +30472,7 @@ impl EmbeddedDatabase {
         // this connection as the owner.
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
-        let _identity_override = self.session_statement_context_guard(session_id)?;
+        let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
@@ -30397,7 +30632,7 @@ impl EmbeddedDatabase {
         // (extended protocol / params family).
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
-        let _identity_override = self.session_statement_context_guard(session_id)?;
+        let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
@@ -30543,7 +30778,7 @@ impl EmbeddedDatabase {
         // clients send).
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
-        let _identity_override = self.session_statement_context_guard(session_id)?;
+        let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS
@@ -30584,15 +30819,17 @@ impl EmbeddedDatabase {
         let _schema_override = self.session_schema_override_guard(session_id);
         // Spec R5.4 (P11): see `execute_params_for_session_inner_body`.
         let plan_override = plan_override.filter(|_| !sql::temp_tables::caller_holds_temp_tables());
-        if !self.session_transactions.contains_key(&session_id) {
-            return self.query_params_inner(sql, params, plan_override);
-        }
-        // sprinter ccebc95977f1: see `query_with_schema_for_session`.
-        offload_statement(|| {
-            self.run_layout_statement(true, || {
-                self.query_params_in_session_txn(session_id, sql, params, plan_override)
-            })
-        })
+        let rows = if !self.session_transactions.contains_key(&session_id) {
+            self.query_params_inner(sql, params, plan_override)?
+        } else {
+            offload_statement(|| {
+                self.run_layout_statement(true, || {
+                    self.query_params_in_session_txn(session_id, sql, params, plan_override)
+                })
+            })?
+        };
+        self.enforce_session_result_limits(session_id, &rows)?;
+        Ok(rows)
     }
 
     /// The in-transaction half of [`Self::query_params_for_session_inner`],
@@ -30668,11 +30905,13 @@ impl EmbeddedDatabase {
         params: &[Value],
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
-        offload_statement(|| {
+        let out = offload_statement(|| {
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.query_params_with_schema_for_session_body(session_id, sql, params)
             })
-        })
+        })?;
+        self.enforce_session_result_limits(session_id, &out.0)?;
+        Ok(out)
     }
 
     /// The body of [`Self::query_params_with_schema_for_session`], which runs it through
@@ -30694,7 +30933,7 @@ impl EmbeddedDatabase {
         // Spec 03: this connection owns any advisory lock the statement takes.
         let _advisory = self.advisory_context_guard(session_id, sql);
         // HDB-009: identity for `current_user` and the result-cache key.
-        let _identity_override = self.session_statement_context_guard(session_id)?;
+        let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck_on_search_path(session_id, sql)?;
         // sprinter 6bc4a4040eb7 (B1): the per-statement branch gate, on THIS

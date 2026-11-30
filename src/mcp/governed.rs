@@ -640,6 +640,30 @@ pub fn refusal(e: &GovError) -> ToolOutcome {
 #[must_use]
 pub fn engine_error(context: &str, err: &dyn std::fmt::Display) -> ToolOutcome {
     let detail = err.to_string();
+    if detail.contains(crate::session::role_limits::CONFIGURATION_LIMIT_EXCEEDED_MARKER) {
+        return envelope(
+            "configuration_limit_exceeded",
+            "53400",
+            "role resource or connection limit exceeded",
+            &format!("{context}: {detail}"),
+        );
+    }
+    if detail.contains(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE) {
+        return envelope(
+            "admin_shutdown",
+            "57P01",
+            "session terminated by administrator",
+            &format!("{context}: {detail}"),
+        );
+    }
+    if detail.contains("audit log is not writable") {
+        return envelope(
+            "audit_unavailable",
+            "58030",
+            "audit log unavailable; statement refused",
+            &format!("{context}: {detail}"),
+        );
+    }
     let lower = detail.to_ascii_lowercase();
     if lower.contains("permission denied")
         || lower.contains("must be owner")

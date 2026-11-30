@@ -27,7 +27,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         // v01.1: store the text from its first keyword on, so every
         // first-word classification at Execute (transaction control, SET,
         // row-returning) sees the statement and not a leading comment.
-        let query = super::handler::pg_skip_leading_comments(&query).to_string();
+        let query = super::handler::pg_rewrite_table_shorthand(super::handler::pg_skip_leading_comments(&query));
 
         // A statement that is only comments (or empty) is an empty query:
         // ParseComplete now, NoData at Describe, EmptyQueryResponse at Execute.
@@ -378,6 +378,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     pub async fn handle_execute_extended(&mut self, portal_name: String, max_rows: i32) -> Result<()> {
         tracing::debug!("Execute portal '{}' (max_rows: {})", portal_name, max_rows);
 
+        if self.take_cancel_flag() {
+            let _ = self.prepared_statements.remove_portal(&portal_name);
+            return Err(Error::query_cancelled("canceling statement due to user request"));
+        }
+
         // Get portal
         let portal = self
             .prepared_statements
@@ -397,6 +402,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             .prepared_statements
             .get_statement(&portal.statement_name)?
             .ok_or_else(|| Error::prepared_statement_missing(&portal.statement_name))?;
+
+        if let PortalState::Suspended {
+            rows_returned,
+            cached_results: Some(remaining),
+        } = portal.state.clone()
+        {
+            let (to_send, suspended_again) = if max_rows > 0 && remaining.len() > max_rows as usize {
+                let max = max_rows as usize;
+                let (head, tail) = remaining.split_at(max);
+                self.prepared_statements.update_portal_state(
+                    &portal_name,
+                    PortalState::Suspended {
+                        rows_returned: rows_returned.saturating_add(head.len()),
+                        cached_results: Some(tail.to_vec()),
+                    },
+                )?;
+                (head.to_vec(), true)
+            } else {
+                self.prepared_statements
+                    .update_portal_state(&portal_name, PortalState::Complete)?;
+                (remaining, false)
+            };
+            let plan = super::codec::wire_plan(
+                &Self::execute_result_schema(&statement, &to_send),
+                &portal.result_formats,
+            );
+            self.send_data_rows_with_formats(&to_send, &plan).await?;
+            if suspended_again {
+                self.send_message(BackendMessage::PortalSuspended).await?;
+            } else {
+                let tag = if super::handler::is_plain_explain(&statement.query) {
+                    "EXPLAIN".to_string()
+                } else {
+                    format!("SELECT {}", to_send.len())
+                };
+                self.send_command_complete(&tag).await?;
+            }
+            return Ok(());
+        }
 
         if statement.query.trim().is_empty() {
             self.prepared_statements
@@ -502,6 +546,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         // v01.4: `DEALLOCATE` reaches this connection's protocol-level
         // statements too; one implementation, in the simple-query handler.
         let is_deallocate = Self::parse_deallocate_target(trimmed_query).is_some();
+        let is_wire_format_guc = super::wire_format::is_wire_format_guc_statement(trimmed_query)
+            || trimmed_query
+                .trim_end_matches(';')
+                .trim()
+                .eq_ignore_ascii_case("RESET ALL");
         if is_transaction_control
             || is_deallocate
             || is_set_role
@@ -509,13 +558,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             || is_application_name_set
             || is_session_guc_set
             || is_branch_set
+            || is_wire_format_guc
             || is_failed_savepoint_recovery
         {
             let previous_suppress_ready = self.suppress_ready_for_query;
+            let reported_before = self.statement_error_reported;
             self.suppress_ready_for_query = true;
+            self.statement_error_reported = false;
             let result = self.handle_single_query(&statement.query).await;
+            let inline_error = self.statement_error_reported;
+            self.statement_error_reported |= reported_before;
             self.suppress_ready_for_query = previous_suppress_ready;
             result?;
+            if inline_error {
+                self.awaiting_sync_after_error = true;
+                self.flush().await?;
+                return Ok(());
+            }
             self.prepared_statements
                 .update_portal_state(&portal_name, PortalState::Complete)?;
             return Ok(());
@@ -525,12 +584,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             return self.send_extended_failed_transaction_error().await;
         }
 
-        // GH#28: `SHOW idle_session_timeout` / `idle_in_transaction_session_timeout`
-        // / `authentication_timeout` / `max_connections` over the extended
-        // protocol. Describe already sent the one-column TEXT RowDescription
-        // (`derive_result_schema`), so Execute emits DataRow + CommandComplete
-        // directly under the portal's wire plan — the catalog fast-path shape,
-        // never `send_query_result` (which would repeat the RowDescription).
         if Self::is_show_all(trimmed_query) {
             let (schema, rows) = self.show_all_result();
             self.prepared_statements
@@ -540,12 +593,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             self.send_command_complete("SHOW").await?;
             return Ok(());
         }
-        if let Some(param) = Self::session_show_parameter_name(trimmed_query) {
-            // `?` cannot fire here — `session_show_parameter_name` already
-            // narrowed `param` to the six names this function answers itself —
-            // but it keeps the two paths on ONE definition of "unknown GUC"
-            // (42704, sprinter 59b989cf7d7e) rather than a second copy.
-            let (col, val) = self.resolve_session_show_parameter(&param)?;
+        if super::handler::starts_with_icase(trimmed_query, "SHOW ")
+            && !crate::sql::Parser::is_show_branches(trimmed_query)
+        {
+            let param = trimmed_query.get(5..).unwrap_or("").trim().trim_end_matches(';').trim();
+            let (col, val) = self.resolve_any_show_parameter(param)?;
             let schema = crate::Schema::new(vec![crate::Column::new(col, crate::DataType::Text)]);
             let rows = vec![crate::Tuple::new(vec![Value::String(val)])];
             self.prepared_statements
@@ -614,12 +666,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         // not start with SELECT; route it through the params-aware query path
         // too, otherwise it falls to execute_params and silently returns a
         // command tag with zero rows over the wire (Token Dashboard #3).
-        let is_row_returning_query = {
-            let t = statement.query.trim();
-            (t.len() >= 6 && t.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT"))
-                || super::handler::starts_with_cte(t)
-                || crate::sql::Parser::is_show_branches(t)
-        };
+        let is_row_returning_query = super::handler::is_row_returning_sql(statement.query.trim());
 
         if is_row_returning_query {
             // Catalog fast path — `pg_catalog.pg_type` and friends must
@@ -671,19 +718,62 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             // Guard the synchronous planner/executor call so a panic (e.g. an
             // arithmetic-overflow panic under overflow-checks) becomes a
             // recoverable XX000 error instead of dropping the connection.
-            let results = super::handler::run_guarded(|| match self.pinned_plan_for(&statement) {
-                Some(pinned) => self.database.query_params_for_session_with_plan(
+            let can_wire_cache = param_values.is_empty()
+                && !super::handler::starts_with_cte(statement.query.trim())
+                && !super::handler::is_plain_explain(&statement.query)
+                && !crate::sql::Parser::is_show_branches(statement.query.trim());
+            let results = if can_wire_cache {
+                if let Some((cached_rows, _)) = super::result_cache::probe(
+                    &self.database,
                     self.session_id,
+                    self.transaction_status,
+                    self.implicit_transaction,
                     &statement.query,
-                    &param_values,
-                    &pinned,
-                ),
-                None => self
-                    .database
-                    .query_params_for_session(self.session_id, &statement.query, &param_values),
-            })?;
+                ) {
+                    (*cached_rows).clone()
+                } else {
+                    let cache_epoch = self.database.result_cache_epoch();
+                    let fresh = super::handler::run_guarded(|| match self.pinned_plan_for(&statement) {
+                        Some(pinned) => self.database.query_params_for_session_with_plan(
+                            self.session_id,
+                            &statement.query,
+                            &param_values,
+                            &pinned,
+                        ),
+                        None => {
+                            self.database
+                                .query_params_for_session(self.session_id, &statement.query, &param_values)
+                        }
+                    })?;
+                    let schema_arc = std::sync::Arc::new(Self::execute_result_schema(&statement, &fresh));
+                    super::result_cache::store(
+                        &self.database,
+                        self.session_id,
+                        self.transaction_status,
+                        self.implicit_transaction,
+                        &statement.query,
+                        &fresh,
+                        &schema_arc,
+                        cache_epoch,
+                    );
+                    fresh
+                }
+            } else {
+                super::handler::run_guarded(|| match self.pinned_plan_for(&statement) {
+                    Some(pinned) => self.database.query_params_for_session_with_plan(
+                        self.session_id,
+                        &statement.query,
+                        &param_values,
+                        &pinned,
+                    ),
+                    None => self
+                        .database
+                        .query_params_for_session(self.session_id, &statement.query, &param_values),
+                })?
+            };
 
             // Handle max_rows limit
+            let mut portal_suspended = false;
             let results_to_send = if max_rows > 0 {
                 let max = max_rows as usize;
                 if results.len() > max {
@@ -696,6 +786,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                             cached_results: Some(remaining.to_vec()),
                         },
                     )?;
+                    portal_suspended = true;
                     to_send.to_vec()
                 } else {
                     self.prepared_statements
@@ -709,35 +800,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             };
 
             // In extended protocol, RowDescription was already sent during Describe.
-            // Execute only sends DataRows and CommandComplete.
-
-            // Send DataRows — direct encoder for text formats (R5.W1),
-            // legacy per-row conversion when binary formats are requested.
-            // GH#23: the plan is the SAME `wire_plan(result_schema,
-            // result_formats)` Describe(Portal) rendered, on the same inputs.
+            // Execute only sends DataRows and CommandComplete (or PortalSuspended).
             let plan = super::codec::wire_plan(
                 &Self::execute_result_schema(&statement, &results_to_send),
                 &portal.result_formats,
             );
             self.send_data_rows_with_formats(&results_to_send, &plan).await?;
 
-            // Send CommandComplete
-            let tag = format!("SELECT {}", results_to_send.len());
-            self.send_command_complete(&tag).await?;
+            if portal_suspended {
+                self.send_message(BackendMessage::PortalSuspended).await?;
+            } else {
+                let tag = if super::handler::is_plain_explain(&statement.query) {
+                    "EXPLAIN".to_string()
+                } else {
+                    format!("SELECT {}", results_to_send.len())
+                };
+                self.send_command_complete(&tag).await?;
+            }
         } else {
             // INSERT / UPDATE / DELETE with RETURNING must route through
             // the params-aware path so the executor evaluates `$N`
             // against `param_values` rather than relying on textual
-            // substitution. Detection mirrors `handle_query`'s
-            // `is_dml_returning` check, but uses the original (not
-            // substituted) query.
-            let upper = statement.query.to_uppercase();
+            // substitution.
             let trimmed = statement.query.trim();
             let is_insert = super::handler::starts_with_icase(trimmed, "INSERT")
                 || super::handler::starts_with_icase(trimmed, "REPLACE");
             let is_update = super::handler::starts_with_icase(trimmed, "UPDATE");
             let is_delete = super::handler::starts_with_icase(trimmed, "DELETE");
-            let is_dml_returning = upper.contains("RETURNING") && (is_insert || is_update || is_delete);
+            let is_dml_returning =
+                (is_insert || is_update || is_delete) && super::handler::has_top_level_returning_clause(trimmed);
             if is_dml_returning {
                 // Guard the synchronous DML-RETURNING execution too (the third
                 // execution entry on the extended path, alongside the SELECT
@@ -1359,18 +1450,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     Ok(None)
                 }
             }
-            // GH#28: `SHOW <connection-lifetime GUC | max_connections>` is a
-            // one-column TEXT result so Describe sends a RowDescription (not
-            // NoData) and `Client::query` gets its row. Other SHOW names keep
-            // today's path.
+            Statement::Explain { analyze: false, .. } => Ok(Some(crate::Schema::new(vec![crate::Column::new(
+                "QUERY PLAN",
+                crate::DataType::Text,
+            )]))),
             Statement::ShowVariable { variable } => {
                 let name = variable
                     .iter()
                     .map(|ident| ident.value.to_ascii_lowercase())
                     .collect::<Vec<_>>()
                     .join(" ");
-                // sqlparser splits a dotted name (`heliosdb.branch`) into its
-                // parts, so try the dotted spelling too (sprinter 6bc4a4040eb7).
                 let dotted = variable
                     .iter()
                     .map(|ident| ident.value.to_ascii_lowercase())
@@ -1379,14 +1468,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 if name == "all" {
                     return Ok(Some(Self::show_all_schema()));
                 }
-                match Self::session_show_parameter_name(&format!("SHOW {name}"))
-                    .or_else(|| Self::session_show_parameter_name(&format!("SHOW {dotted}")))
+                if name == "branches" {
+                    let catalog = self.database.storage.catalog();
+                    let planner = crate::sql::planner::Planner::with_catalog(&catalog);
+                    if let Ok(plan) = planner.statement_to_plan(statement.clone()) {
+                        let s = (*plan.schema()).clone();
+                        if !s.columns.is_empty() {
+                            return Ok(Some(s));
+                        }
+                    }
+                }
+                match self
+                    .resolve_any_show_parameter(&name)
+                    .or_else(|_| self.resolve_any_show_parameter(&dotted))
                 {
-                    Some(param) => Ok(Some(crate::Schema::new(vec![crate::Column::new(
-                        param,
+                    Ok((col, _)) => Ok(Some(crate::Schema::new(vec![crate::Column::new(
+                        col,
                         crate::DataType::Text,
                     )]))),
-                    None => Ok(None),
+                    Err(_) => Ok(None),
                 }
             }
             // DDL statements (CREATE, DROP, ALTER) don't return results

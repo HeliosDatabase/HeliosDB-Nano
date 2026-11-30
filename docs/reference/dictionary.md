@@ -15,6 +15,30 @@ One row per archived WAL segment
 
 Columns: `history`, `epoch`, `first_sequence`, `last_sequence`, `batches`, `bytes`, `first_observed_at`, `last_observed_at`, `sealed_at`, `state`, `path`, `sha256`
 
+## `hdb_audit_log`
+
+Tamper-evident audit log records in hash-chain sequence order (superuser only)
+
+Columns: `seq`, `recorded_at`, `node_id`, `session_id`, `role_name`, `client_address`, `database_name`, `branch_name`, `event_class`, `statement`, `objects`, `outcome`, `rows_affected`, `prev_hash`, `hash`
+
+## `hdb_audit_verify`
+
+Verification report of the tamper-evident audit hash chain (superuser only)
+
+Columns: `is_valid`, `records_verified`, `broken_segment`, `broken_line`, `reason`
+
+## `hdb_backup_progress`
+
+In-flight online BACKUP DATABASE operations with phase and byte progress
+
+Columns: `backup_id`, `format`, `path`, `phase`, `bytes_written`, `tables_done`, `tables_total`, `started_at`
+
+## `hdb_backups`
+
+Completed, cancelled, and failed online and scheduled backups
+
+Columns: `backup_id`, `started_at`, `finished_at`, `format`, `path`, `status`, `bytes`, `wal_lsn`, `encrypted`, `scheduled`, `error`
+
 ## `hdb_branches`
 
 One row per branch, with its parent, state and statistics
@@ -51,6 +75,12 @@ Every system view and alias: its kind, the canonical view an alias reads, and it
 
 Columns: `name`, `kind`, `canonical`, `family`, `description`
 
+## `hdb_encryption_status`
+
+Envelope encryption hierarchy, active and retiring data keys, invocation counters, and re-encryption progress
+
+Columns: `enabled`, `envelope_enabled`, `active_key_id`, `kek_fingerprint`, `key_id`, `state`, `fingerprint`, `invocations`, `invocation_warn_threshold`, `rotation_due`, `rotation_due_reason`, `reencrypt_percent`
+
 ## `hdb_features`
 
 The Cargo features compiled into this binary, and what each provides
@@ -77,9 +107,9 @@ Columns: `oid`, `schema_name`, `table_name`, `index_name`, `method`, `is_unique`
 
 ## `hdb_locks`
 
-One row per held or awaited lock
+One row per held or awaited relation, row, or advisory lock
 
-Columns: `lock_kind`, `class_id`, `object_id`, `sub_id`, `session_id`, `session_locks`, `transaction_locks`, `lock_mode`
+Columns: `lock_kind`, `class_id`, `object_id`, `sub_id`, `session_id`, `session_locks`, `transaction_locks`, `lock_mode`, `pid`, `table_name`, `table_oid`, `row_id`, `is_granted`, `wait_started_at`, `blocking_pids`
 
 ## `hdb_materialized_views`
 
@@ -157,7 +187,7 @@ Columns: `schema_name`, `sequence_name`, `owner`, `data_type`, `start_value`, `m
 
 One row per live session
 
-Columns: `pid`, `database_name`, `role_name`, `application_name`, `client_address`, `client_port`, `listener`, `authentication_method`, `state`, `current_statement`, `started_at`, `state_changed_at`
+Columns: `pid`, `database_name`, `role_name`, `application_name`, `client_address`, `client_port`, `listener`, `authentication_method`, `state`, `current_statement`, `started_at`, `state_changed_at`, `branch_name`, `transaction_started_at`, `statement_started_at`, `wait_event_type`, `wait_event`
 
 ## `hdb_settings`
 
@@ -170,6 +200,12 @@ Columns: `name`, `value`, `unit`, `category`, `description`, `context`, `value_t
 Engine-level counters: one row per component and metric
 
 Columns: `component`, `metric`, `value`
+
+## `hdb_table_stats`
+
+Per-table row count, MVCC history byte footprint, oldest readable snapshot, and retention setting
+
+Columns: `table_name`, `row_count`, `history_version_keys`, `history_bytes`, `history_horizon`, `oldest_readable_scn`, `history_retention_secs`
 
 ## `hdb_tables`
 

@@ -11058,6 +11058,9 @@ enum AuditAction {
     /// the record before it is broken (a record deleted, replaced or a segment
     /// truncated in the middle), or whose sequence number skips.
     Verify {
+        /// Optional audit directory, server data directory, or segment file path.
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
         /// The log's directory (default: <data dir>/audit, or [audit]
         /// log_path of --config).
         #[arg(long, value_name = "DIR")]
@@ -11082,8 +11085,8 @@ enum AuditAction {
 }
 
 fn run_audit_command(args: AuditArgs) -> Result<()> {
-    use heliosdb_nano::audit::chain::{verify, VerifyReport};
     let AuditAction::Verify {
+        path,
         dir,
         data_dir,
         config,
@@ -11091,48 +11094,8 @@ fn run_audit_command(args: AuditArgs) -> Result<()> {
         to,
         json,
     } = args.action;
-    let config = config.as_ref().map(Config::from_file).transpose()?;
-    let dir = dir
-        .or_else(|| config.as_ref().and_then(|c| c.audit.log_path.clone()))
-        .or_else(|| data_dir.map(|d| d.join("audit")))
-        .or_else(|| {
-            config
-                .as_ref()
-                .and_then(|c| c.storage.path.clone())
-                .map(|d| d.join("audit"))
-        })
-        .ok_or_else(|| Error::config("audit verify: give --dir, --data-dir or --config"))?;
-    let report = verify(&dir, from, to).map_err(|e| Error::io(format!("{}: {e}", dir.display())))?;
-    let code = match &report {
-        VerifyReport::Ok { records } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "ok": true, "dir": dir.display().to_string(), "records": records })
-                );
-            } else {
-                println!("audit log {}: chain verifies ({records} records)", dir.display());
-            }
-            0
-        }
-        VerifyReport::Broken { segment, line, reason } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "ok": false,
-                        "dir": dir.display().to_string(),
-                        "segment": segment,
-                        "line": line,
-                        "reason": reason,
-                    })
-                );
-            } else {
-                println!("audit log {}: BROKEN at {segment} line {line}: {reason}", dir.display());
-            }
-            2
-        }
-    };
+    let resolved = heliosdb_nano::cli::audit::resolve_audit_log_dir(path, dir, data_dir, config.as_deref())?;
+    let code = heliosdb_nano::cli::audit::run_audit_verify(&resolved, from, to, json)?;
     exit_with(code);
     Ok(())
 }

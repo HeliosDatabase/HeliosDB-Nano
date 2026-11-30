@@ -468,7 +468,11 @@ pub fn verify(dir: &Path, from: Option<u64>, to: Option<u64>) -> io::Result<Veri
     let mut expected_prev: Option<String> = None;
     let mut expected_seq: Option<u64> = None;
     let mut count = 0;
-    for (_, path) in list_segments(dir)? {
+    for (seg_no, path) in list_segments(dir)? {
+        if expected_prev.is_none() && seg_no == 1 {
+            expected_prev = Some(GENESIS_HASH.to_string());
+            expected_seq = Some(1);
+        }
         let name = path
             .file_name()
             .and_then(|n| n.to_str())

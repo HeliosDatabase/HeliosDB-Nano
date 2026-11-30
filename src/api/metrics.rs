@@ -135,6 +135,49 @@ pub fn render() -> String {
         "1 when any active data key is due for manual rotation.",
         u8::from(enc_due),
     );
+    let backends: Vec<crate::session::scoped::BackendSnapshot> = crate::session::scoped::live_backends()
+        .iter()
+        .filter_map(|e| e.value().upgrade().map(|s| s.snapshot()))
+        .collect();
+    family(
+        &mut out,
+        "heliosdb_sessions_active",
+        "gauge",
+        "Currently registered live sessions across all surfaces.",
+        backends.len(),
+    );
+    let mut by_surface_state: std::collections::BTreeMap<(&'static str, &'static str), usize> =
+        std::collections::BTreeMap::new();
+    for b in &backends {
+        let surface = match b.listener {
+            Some("tcp" | "tls" | "unix") => "pg",
+            Some("mysql") => "mysql",
+            Some("http") => "http",
+            Some("mcp") => "mcp",
+            Some("admin") => "admin",
+            _ => "embedded",
+        };
+        let state = match b.state {
+            "active" => "active",
+            "idle in transaction" => "idle_in_transaction",
+            "idle in transaction (aborted)" => "idle_in_transaction_aborted",
+            _ => "idle",
+        };
+        *by_surface_state.entry((surface, state)).or_insert(0) += 1;
+    }
+    if !by_surface_state.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP heliosdb_sessions_by_state Live sessions grouped by surface and state."
+        );
+        let _ = writeln!(out, "# TYPE heliosdb_sessions_by_state gauge");
+        for ((surface, state), count) in by_surface_state {
+            let _ = writeln!(
+                out,
+                "heliosdb_sessions_by_state{{surface=\"{surface}\",state=\"{state}\"}} {count}"
+            );
+        }
+    }
     if let Ok(sources) = SOURCES.read() {
         for source in sources.iter() {
             source(&mut out);

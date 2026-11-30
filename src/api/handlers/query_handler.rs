@@ -55,74 +55,81 @@ fn extract_header_role(headers: Option<&HeaderMap>, state: &AppState) -> Result<
     Ok(None)
 }
 
-fn record_http_audit(role: Option<&str>, branch: &str, sql: &str, outcome: &str, rows: u64) {
+fn record_http_audit(
+    session: u64,
+    role: Option<&str>,
+    branch: &str,
+    sql: &str,
+    outcome: &str,
+    rows: u64,
+) -> std::io::Result<()> {
     if crate::audit::sink::active().is_none() {
-        return;
+        return Ok(());
     }
     let ctx = crate::audit::sink::Context {
-        session: 0,
+        session,
         role: role.unwrap_or("heliosdb").to_string(),
         client: "http".to_string(),
         database: "heliosdb".to_string(),
         branch: branch.to_string(),
     };
-    let _ = crate::audit::sink::record_statement(&ctx, sql, outcome, rows);
+    crate::audit::sink::record_statement(&ctx, sql, outcome, rows)
 }
 
-fn run_query_with_schema_for_role(
-    db: &crate::EmbeddedDatabase,
+struct HttpSessionGuard<'a> {
+    db: &'a crate::EmbeddedDatabase,
+    sid: SessionId,
+    pid: i32,
+    catalog_role: Option<String>,
+}
+
+impl Drop for HttpSessionGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.db.destroy_session(self.sid);
+    }
+}
+
+fn open_http_session<'a>(
+    db: &'a crate::EmbeddedDatabase,
     branch_name: &str,
     role: Option<&str>,
-    sql: &str,
-    params: &[Value],
     timeout_ms: Option<u64>,
-) -> crate::Result<(Vec<Tuple>, Arc<Schema>)> {
+) -> crate::Result<HttpSessionGuard<'a>> {
     let catalog_role = match role {
         Some("service_role") | None => None,
         Some(candidate) => {
             let snap = crate::privileges::catalog::snapshot(&db.storage)?;
-            snap.role(candidate).map(|_| candidate)
+            snap.role(candidate).map(|_| candidate.to_string())
         }
     };
-
-    if catalog_role.is_some() || timeout_ms.is_some() {
-        let user = catalog_role.unwrap_or("heliosdb");
-        let sid = db.create_session(user, IsolationLevel::ReadCommitted)?;
-        struct SessionCleanup<'a> {
-            db: &'a crate::EmbeddedDatabase,
-            sid: SessionId,
-        }
-        impl Drop for SessionCleanup<'_> {
-            fn drop(&mut self) {
-                let _ = self.db.destroy_session(self.sid);
-            }
-        }
-        let _cleanup = SessionCleanup { db, sid };
-        if let Some(r) = catalog_role {
-            db.set_session_login_user(sid, Some(r.to_string()))?;
-        }
-        if let Ok(lock) = db.session_manager.get_session(sid) {
-            let scoped = Arc::clone(&lock.read().scoped);
-            db.storage.bind_session_branch(&scoped, branch_name)?;
-            if let Some(ms) = timeout_ms {
-                scoped.set_guc("statement_timeout", crate::sql::SettingValue::Duration(ms));
-            }
-        }
-        let _pin = catalog_role.map(crate::privileges::request::pin_account);
-        if params.is_empty() {
-            db.query_with_schema_for_session(sid, sql)
-        } else {
-            db.query_params_with_schema_for_session(sid, sql, params)
-        }
+    let sid = if let Some(ref r) = catalog_role {
+        let created = db.create_session(r, IsolationLevel::ReadCommitted)?;
+        db.set_session_login_user(created, Some(r.clone()))?;
+        created
     } else {
-        db.with_request_branch_scope(branch_name, || {
-            if params.is_empty() {
-                db.query_with_schema(sql)
-            } else {
-                db.query_params_with_schema(sql, params)
-            }
-        })
+        db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)?
+    };
+    let _ = db.set_session_surface_override(sid, "http", "token");
+    let _ = db.set_session_database_name(sid, "heliosdb");
+    let pid = db.session_backend_pid(sid).unwrap_or(0);
+    if let Ok(lock) = db.session_manager.get_session(sid) {
+        let scoped = Arc::clone(&lock.read().scoped);
+        let _ = scoped.arm_cancel(rand::random());
+        db.storage.bind_session_branch(&scoped, branch_name)?;
+        if let Some(ms) = timeout_ms {
+            scoped.set_guc("statement_timeout", crate::sql::SettingValue::Duration(ms));
+        }
     }
+    Ok(HttpSessionGuard {
+        db,
+        sid,
+        pid,
+        catalog_role,
+    })
+}
+
+fn sqlstate_for_http_error(err: &Error) -> &'static str {
+    crate::protocol::postgres::handler::sqlstate_for_error(err)
 }
 
 /// Execute a SQL query on a database or branch (`POST /v1/databases/:name/query`).
@@ -149,8 +156,8 @@ pub async fn execute_database_statement(
     let Some(branch_name) = resolve_database_or_branch(&state.db, &target_name) else {
         return Err(ApiError::from(Error::branch_not_active(&target_name)));
     };
-    let _role = extract_header_role(Some(&headers), &state)?;
-    execute_statement(State(state), Path(branch_name), Json(request)).await
+    let role = extract_header_role(Some(&headers), &state)?;
+    execute_statement_inner(state, branch_name, role, request).await
 }
 
 /// Execute a read-only SQL query on a branch (`POST /v1/branches/:name/query`).
@@ -171,18 +178,25 @@ async fn execute_query_inner(
 ) -> Result<Json<QueryResponse>, ApiError> {
     info!("Executing query on branch '{}': {}", branch_name, request.sql);
 
-    let actor = role.as_deref().unwrap_or("api_user");
-    let (query_id, cancel_token) = state
-        .query_registry
-        .register_query(&request.sql, actor, &branch_name, None);
-
-    state.query_registry.update_state(query_id, QueryState::Executing);
+    if let Err(e) = crate::audit::sink::preflight(crate::audit::sink::recorded_class(&request.sql)) {
+        return Err(ApiError::from(Error::query_execution(e.to_string())));
+    }
 
     if !state.db.storage.active_branch_exists(&branch_name) {
         warn!("Branch '{}' is not an active branch", branch_name);
-        state.query_registry.fail_query(query_id);
         return Err(ApiError::from(Error::branch_not_active(&branch_name)));
     }
+
+    let http_session = open_http_session(&state.db, &branch_name, role.as_deref(), request.timeout_ms)?;
+    let session_u64 = u64::try_from(http_session.pid).unwrap_or(0);
+
+    let actor = role.as_deref().unwrap_or("api_user");
+    let (query_id, cancel_token) =
+        state
+            .query_registry
+            .register_query(&request.sql, actor, &branch_name, Some(session_u64));
+
+    state.query_registry.update_state(query_id, QueryState::Executing);
 
     let start = Instant::now();
 
@@ -195,19 +209,23 @@ async fn execute_query_inner(
         )));
     }
 
-    let (tuples, schema) = run_query_with_schema_for_role(
-        &state.db,
-        &branch_name,
-        role.as_deref(),
-        &request.sql,
-        &params,
-        request.timeout_ms,
-    )
+    let sid = http_session.sid;
+    let catalog_role = http_session.catalog_role.clone();
+    let sql_ref = &request.sql;
+    let db_ref = &state.db;
+    let (tuples, schema) = crate::runtime_offload::offload_statement(|| {
+        let _pin = catalog_role.as_deref().map(crate::privileges::request::pin_account);
+        if params.is_empty() {
+            db_ref.query_with_schema_for_session(sid, sql_ref)
+        } else {
+            db_ref.query_params_with_schema_for_session(sid, sql_ref, &params)
+        }
+    })
     .map_err(|e| {
         error!("Query execution failed: {}", e);
-        let sqlstate = e.raised_sqlstate().unwrap_or("XX000");
-        record_http_audit(role.as_deref(), &branch_name, &request.sql, sqlstate, 0);
-        if cancel_token.is_cancelled() {
+        let sqlstate = sqlstate_for_http_error(&e);
+        let _ = record_http_audit(session_u64, role.as_deref(), &branch_name, &request.sql, sqlstate, 0);
+        if cancel_token.is_cancelled() || matches!(e, Error::QueryCancelled(_)) {
             state.query_registry.update_state(query_id, QueryState::Cancelled);
         } else {
             state.query_registry.fail_query(query_id);
@@ -225,7 +243,16 @@ async fn execute_query_inner(
     state.query_registry.complete_query(query_id);
     let execution_time_ms = start.elapsed().as_millis() as u64;
 
-    record_http_audit(role.as_deref(), &branch_name, &request.sql, "ok", tuples.len() as u64);
+    if let Err(e) = record_http_audit(
+        session_u64,
+        role.as_deref(),
+        &branch_name,
+        &request.sql,
+        "ok",
+        tuples.len() as u64,
+    ) {
+        return Err(ApiError::from(Error::query_execution(e.to_string())));
+    }
 
     let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
     let column_types: Vec<String> = schema
@@ -257,29 +284,29 @@ pub async fn execute_statement(
     Path(branch_name): Path<String>,
     Json(request): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, ApiError> {
+    let role = crate::privileges::request::account().map(|a| a.to_string());
+    execute_statement_inner(state, branch_name, role, request).await
+}
+
+async fn execute_statement_inner(
+    state: AppState,
+    branch_name: String,
+    role: Option<String>,
+    request: ExecuteRequest,
+) -> Result<Json<ExecuteResponse>, ApiError> {
     info!("Executing statement on branch '{}': {}", branch_name, request.sql);
 
-    // Register statement with cancellation support
-    let (query_id, cancel_token) = state.query_registry.register_query(
-        &request.sql,
-        "api_user", // In production, get from auth context
-        &branch_name,
-        None,
-    );
-
-    state.query_registry.update_state(query_id, QueryState::Executing);
+    if let Err(e) = crate::audit::sink::preflight(crate::audit::sink::recorded_class(&request.sql)) {
+        return Err(ApiError::from(Error::query_execution(e.to_string())));
+    }
 
     if !state.db.storage.active_branch_exists(&branch_name) {
         warn!("Branch '{}' is not an active branch", branch_name);
-        state.query_registry.fail_query(query_id);
         return Err(ApiError::from(Error::branch_not_active(&branch_name)));
     }
 
-    let start = Instant::now();
     let statement_type = determine_statement_type(&request.sql);
-
     if matches!(statement_type.as_str(), "BEGIN" | "COMMIT" | "ROLLBACK") {
-        state.query_registry.fail_query(query_id);
         return Err(ApiError::from(Error::query_execution(
             "Transaction control (BEGIN / COMMIT / ROLLBACK) is not supported on the REST \
              execute endpoint: an HTTP request carries no connection identity, so the \
@@ -288,6 +315,19 @@ pub async fn execute_statement(
         )));
     }
 
+    let http_session = open_http_session(&state.db, &branch_name, role.as_deref(), None)?;
+    let session_u64 = u64::try_from(http_session.pid).unwrap_or(0);
+    let actor = role.as_deref().unwrap_or("api_user");
+
+    // Register statement with cancellation support
+    let (query_id, cancel_token) =
+        state
+            .query_registry
+            .register_query(&request.sql, actor, &branch_name, Some(session_u64));
+
+    state.query_registry.update_state(query_id, QueryState::Executing);
+
+    let start = Instant::now();
     let params: Vec<Value> = request.params.unwrap_or_default().into_iter().map(Into::into).collect();
 
     if cancel_token.is_cancelled() {
@@ -297,27 +337,29 @@ pub async fn execute_statement(
         )));
     }
 
-    let role = crate::privileges::request::account().map(|a| a.to_string());
-    let affected_rows = state
-        .db
-        .with_request_branch_scope(&branch_name, || {
-            if params.is_empty() {
-                state.db.execute(&request.sql)
-            } else {
-                state.db.execute_params(&request.sql, &params)
-            }
-        })
-        .map_err(|e| {
-            error!("Statement execution failed: {}", e);
-            let sqlstate = e.raised_sqlstate().unwrap_or("XX000");
-            record_http_audit(role.as_deref(), &branch_name, &request.sql, sqlstate, 0);
-            if cancel_token.is_cancelled() {
-                state.query_registry.update_state(query_id, QueryState::Cancelled);
-            } else {
-                state.query_registry.fail_query(query_id);
-            }
-            ApiError::from(e)
-        })?;
+    let sid = http_session.sid;
+    let catalog_role = http_session.catalog_role.clone();
+    let sql_ref = &request.sql;
+    let db_ref = &state.db;
+    let affected_rows = crate::runtime_offload::offload_statement(|| {
+        let _pin = catalog_role.as_deref().map(crate::privileges::request::pin_account);
+        if params.is_empty() {
+            db_ref.execute_for_session(sid, sql_ref)
+        } else {
+            db_ref.execute_params_for_session(sid, sql_ref, &params)
+        }
+    })
+    .map_err(|e| {
+        error!("Statement execution failed: {}", e);
+        let sqlstate = sqlstate_for_http_error(&e);
+        let _ = record_http_audit(session_u64, role.as_deref(), &branch_name, &request.sql, sqlstate, 0);
+        if cancel_token.is_cancelled() || matches!(e, Error::QueryCancelled(_)) {
+            state.query_registry.update_state(query_id, QueryState::Cancelled);
+        } else {
+            state.query_registry.fail_query(query_id);
+        }
+        ApiError::from(e)
+    })?;
 
     if cancel_token.is_cancelled() {
         state.query_registry.update_state(query_id, QueryState::Cancelled);
@@ -329,7 +371,16 @@ pub async fn execute_statement(
     state.query_registry.complete_query(query_id);
     let execution_time_ms = start.elapsed().as_millis() as u64;
 
-    record_http_audit(role.as_deref(), &branch_name, &request.sql, "ok", affected_rows);
+    if let Err(e) = record_http_audit(
+        session_u64,
+        role.as_deref(),
+        &branch_name,
+        &request.sql,
+        "ok",
+        affected_rows,
+    ) {
+        return Err(ApiError::from(Error::query_execution(e.to_string())));
+    }
 
     let message = format!(
         "{} statement executed successfully on branch '{}'",

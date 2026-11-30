@@ -817,6 +817,9 @@ impl Evaluator {
         if crate::privileges::functions::is_access_function(fun_dispatch) {
             return crate::privileges::functions::evaluate(fun_dispatch, &arg_values);
         }
+        if crate::session::functions::is_session_function(fun_dispatch) {
+            return crate::session::functions::evaluate(fun_dispatch, &arg_values);
+        }
         match fun_dispatch {
             // JSONB extraction functions
             "jsonb_extract_path" | "json_extract_path" => self.jsonb_extract_path(&arg_values),
@@ -4337,6 +4340,27 @@ impl Evaluator {
             (Value::Int8(a), Value::Boolean(b)) => {
                 let b_i = i64::from(*b);
                 a.cmp(&b_i)
+            }
+            (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
+            (Value::Bytes(a), Value::String(b)) => {
+                let b_bytes = b
+                    .strip_prefix("\\x")
+                    .or_else(|| b.strip_prefix("\\X"))
+                    .and_then(|h| hex::decode(h).ok());
+                match b_bytes {
+                    Some(decoded) => a.as_slice().cmp(decoded.as_slice()),
+                    None => a.as_slice().cmp(b.as_bytes()),
+                }
+            }
+            (Value::String(a), Value::Bytes(b)) => {
+                let a_bytes = a
+                    .strip_prefix("\\x")
+                    .or_else(|| a.strip_prefix("\\X"))
+                    .and_then(|h| hex::decode(h).ok());
+                match a_bytes {
+                    Some(decoded) => decoded.as_slice().cmp(b.as_slice()),
+                    None => a.as_bytes().cmp(b.as_slice()),
+                }
             }
 
             _ => {

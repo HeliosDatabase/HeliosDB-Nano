@@ -112,16 +112,20 @@ pub fn mcp_router(state: McpState) -> Router {
         .with_state(state)
 }
 
-/// Merge the three MCP routes onto an existing router that's already
-/// stateful with `S`. Useful when the host process keeps a richer
-/// `AppState` and just wants to expose `/mcp*` alongside its own
-/// routes.
+/// Merge the four MCP routes onto an existing router that's already
+/// stateful with `S`, honouring `[mcp] mount_path` (default `"/mcp"`).
 pub fn attach<S: Clone + Send + Sync + 'static>(router: Router<S>, state: McpState) -> Router<S> {
+    let configured = super::principal::process_config().mount_path;
+    let raw = configured.as_deref().unwrap_or("/mcp").trim_end_matches('/');
+    let base = if raw.is_empty() { "/mcp" } else { raw };
+    let ws_path = format!("{base}/ws");
+    let sse_path = format!("{base}/sse");
+    let info_path = format!("{base}/info");
     let mcp = Router::new()
-        .route("/mcp", post(handle_post))
-        .route("/mcp/ws", get(handle_ws_upgrade))
-        .route("/mcp/sse", get(handle_sse))
-        .route("/mcp/info", get(handle_info))
+        .route(base, post(handle_post))
+        .route(&ws_path, get(handle_ws_upgrade))
+        .route(&sse_path, get(handle_sse))
+        .route(&info_path, get(handle_info))
         .with_state(state);
     router.merge(mcp)
 }

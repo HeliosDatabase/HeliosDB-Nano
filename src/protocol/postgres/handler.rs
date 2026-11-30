@@ -492,6 +492,12 @@ enum StartupError {
     /// The authenticated role does not hold `CONNECT` on the database it asked
     /// for (42501). Raised after authentication, like the two above.
     InsufficientPrivilege(String),
+    /// Per-role connection limit exceeded (`SQLSTATE 53400`).
+    ConfigurationLimitExceeded(String),
+    /// Invalid or unsupported startup parameter value (`SQLSTATE 22023`, e.g. non-UTF8 `client_encoding`).
+    InvalidParameterValue(String),
+    /// Audit log write refusal (`SQLSTATE 58030`).
+    AuditRefused(String),
 }
 
 impl StartupError {
@@ -537,12 +543,37 @@ impl StartupError {
                 crate::network::protocol::sqlstate::INSUFFICIENT_PRIVILEGE,
                 wire_message,
             ),
+            Self::ConfigurationLimitExceeded(wire_message) => (
+                Error::query_execution(wire_message.clone()),
+                crate::network::protocol::sqlstate::CONFIGURATION_LIMIT_EXCEEDED,
+                wire_message,
+            ),
+            Self::InvalidParameterValue(wire_message) => (
+                Error::query_execution(wire_message.clone()),
+                crate::network::protocol::sqlstate::INVALID_PARAMETER_VALUE,
+                wire_message,
+            ),
+            Self::AuditRefused(wire_message) => (
+                Error::query_execution(wire_message.clone()),
+                crate::network::protocol::sqlstate::IO_ERROR,
+                wire_message,
+            ),
         }
     }
 }
 
 impl From<Error> for StartupError {
     fn from(error: Error) -> Self {
+        let text = error.to_string();
+        if text.contains(crate::session::role_limits::CONFIGURATION_LIMIT_EXCEEDED_MARKER) {
+            let clean = text
+                .strip_prefix("Query execution error: ")
+                .unwrap_or(&text)
+                .strip_prefix("configuration_limit_exceeded: ")
+                .unwrap_or(&text)
+                .to_string();
+            return Self::ConfigurationLimitExceeded(clean);
+        }
         Self::Protocol(error)
     }
 }
@@ -566,7 +597,7 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     pub(super) catalog: PgCatalog,
     pub(super) prepared_statements: PreparedStatementManager,
     authenticated: bool,
-    transaction_status: TransactionStatus,
+    pub(super) transaction_status: TransactionStatus,
     buffer: BytesMut,
     username: Option<String>,
     scram_state: Option<ScramAuthState>,
@@ -583,7 +614,7 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     /// the loop would keep executing the rest of the message; PostgreSQL
     /// abandons every remaining statement after the first error. Cleared at the
     /// start of each batch.
-    statement_error_reported: bool,
+    pub(super) statement_error_reported: bool,
     /// The SQLSTATE of the last `ErrorResponse` this connection sent: the
     /// outcome the audit log records for a statement that answered its own
     /// error (`crate::audit::sink`).
@@ -593,11 +624,11 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     /// transaction block* — is live. The wire-visible `transaction_status`
     /// deliberately stays `Idle` for it: PostgreSQL also reports `I` in
     /// ReadyForQuery throughout an implicit block.
-    implicit_transaction: bool,
+    pub(super) implicit_transaction: bool,
     /// Extended-query protocol requires ErrorResponse, then discarding input
     /// until Sync, then ReadyForQuery. Sending ReadyForQuery early can make
     /// drivers close or wedge the connection after an Execute-time error.
-    awaiting_sync_after_error: bool,
+    pub(super) awaiting_sync_after_error: bool,
     /// GH#40: this connection's LISTEN mailbox (`crate::notify`), drained
     /// before each ReadyForQuery outside a transaction block and while idle.
     notify_mailbox: Option<Arc<crate::notify::Mailbox>>,
@@ -646,6 +677,10 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     /// The listener this connection arrived on and how it logged in
     /// (`crate::admin`): what decides whether it may administer the server.
     admin: crate::admin::SessionOrigin,
+    /// Client socket address captured at accept time (`None` on Unix/embedded streams).
+    peer_addr: Option<std::net::SocketAddr>,
+    /// Resolved database name for this connection (`pg_stat_activity.datname` / audit log).
+    database_name: String,
 }
 
 /// Spec P5.2 §1: a termination this session sends once its message cycle is
@@ -723,6 +758,26 @@ async fn wait_for_notification(mailbox: Option<&crate::notify::Mailbox>) {
     }
 }
 
+/// Resolves when `pg_terminate_backend` or `KILL CONNECTION` signals this session's
+/// `SessionScopedState::subscribe_terminate()` watch channel.
+async fn next_backend_terminate(watch: &mut Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    match watch {
+        Some(rx) => {
+            if *rx.borrow_and_update() {
+                return true;
+            }
+            match rx.changed().await {
+                Ok(()) => *rx.borrow_and_update(),
+                Err(_) => {
+                    *watch = None;
+                    std::future::pending().await
+                }
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn sleep_until_owed(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -768,12 +823,19 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
             buffer.extend_from_slice(data);
         }
 
+        let peer_addr = stream.peer_addr().ok();
         let session_id = database
             .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
+        if let Some(addr) = peer_addr {
+            let ip = addr.ip().to_string();
+            let _ = database.set_session_client_address(session_id, Some(&ip), i32::from(addr.port()));
+        }
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
             admin: crate::admin::SessionOrigin::tcp(false),
+            peer_addr,
+            database_name: "heliosdb".to_string(),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -810,9 +872,12 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
         let session_id = database
             .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
+        let _ = database.set_session_client_address(session_id, None, -1);
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
             admin: crate::admin::SessionOrigin::new(crate::admin::Listener::Unix),
+            peer_addr: None,
+            database_name: "heliosdb".to_string(),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -916,6 +981,8 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
             admin: crate::admin::SessionOrigin::tcp(matches!(stream, SecureConnection::Tls(_))),
+            peer_addr: None,
+            database_name: "heliosdb".to_string(),
             stream: BufWriter::new(stream),
             database: database.clone(),
             auth_manager,
@@ -956,6 +1023,8 @@ where
     pub(super) fn new_for_tests(database: Arc<EmbeddedDatabase>, stream: S) -> Self {
         let mut handler = Self {
             admin: crate::admin::SessionOrigin::tcp(false),
+            peer_addr: None,
+            database_name: "heliosdb".to_string(),
             stream,
             policy: ConnectionPolicy::embedded_default(&database),
             idle_guc_overridden: false,
@@ -1037,6 +1106,19 @@ where
     /// connection). Queryable via `SHOW ssl_key_exchange`.
     pub(super) fn with_tls_kx_group(mut self, group: Option<String>) -> Self {
         self.tls_kx_group = group;
+        self
+    }
+
+    /// Record the peer socket address captured at `accept` time and publish it
+    /// to `pg_stat_activity` / `hdb_sessions` and the audit log.
+    pub(super) fn with_peer_address(mut self, addr: Option<std::net::SocketAddr>) -> Self {
+        self.peer_addr = addr;
+        if let Some(a) = addr {
+            let ip = a.ip().to_string();
+            let _ = self
+                .database
+                .set_session_client_address(self.session_id, Some(&ip), i32::from(a.port()));
+        }
         self
     }
 
@@ -1146,10 +1228,21 @@ where
             .ok()
             .and_then(|pid| u64::try_from(pid).ok())
             .unwrap_or(self.session_id.0);
+        let branch = self
+            .database
+            .session_manager
+            .get_session(self.session_id)
+            .ok()
+            .map_or_else(|| "main".to_string(), |s| s.read().scoped.branch_name());
+        let client = self
+            .peer_addr
+            .map_or_else(|| self.admin.listener.as_str().to_string(), |a| a.to_string());
         crate::audit::sink::Context {
             session,
             role: self.username.clone().unwrap_or_default(),
-            ..Default::default()
+            client,
+            database: self.database_name.clone(),
+            branch,
         }
     }
 
@@ -1225,6 +1318,12 @@ where
         // it was authenticating shows as changed at once). A session that is
         // part-way through a message cycle finishes it first.
         let mut terminations = self.session_ticket.as_ref().map(super::sessions::SessionTicket::watch);
+        let mut backend_terminated = self
+            .database
+            .session_manager
+            .get_session(self.session_id)
+            .ok()
+            .map(|s| s.read().scoped.subscribe_terminate());
         if let Some(ticket) = &self.session_ticket {
             ticket.established(self.database.session_backend_pid(self.session_id).ok());
         }
@@ -1237,6 +1336,10 @@ where
                     let terminate = watch.borrow_and_update().clone();
                     self.note_termination(&terminate);
                 }
+            }
+            if backend_terminated.as_mut().is_some_and(|rx| *rx.borrow_and_update()) {
+                backend_terminated = None;
+                self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
             }
             if let Some(pending) = &self.terminating {
                 if at_ready_for_query || tokio::time::Instant::now() >= pending.deadline {
@@ -1267,6 +1370,13 @@ where
             // of that function): a dropped read consumed nothing.
             let outcome = tokio::select! {
                 biased;
+                terminated = next_backend_terminate(&mut backend_terminated) => {
+                    if terminated {
+                        backend_terminated = None;
+                        self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+                    }
+                    continue;
+                }
                 terminate = next_termination(&mut terminations) => {
                     match terminate {
                         Some(terminate) => self.note_termination(&terminate),
@@ -1283,8 +1393,12 @@ where
             match outcome {
                 Ok(ReadOutcome::Message(msg)) => {
                     tracing::debug!("Received message: {:?}", msg);
-                    if let Some(cancel) = &self.cancel_requested {
-                        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let keep_cancel_for_suspended_portal = matches!(msg, FrontendMessage::Execute { .. })
+                        && self.prepared_statements.has_suspended_portal();
+                    if !keep_cancel_for_suspended_portal {
+                        if let Some(cancel) = &self.cancel_requested {
+                            cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     // Only the six messages that legitimately precede a `Sync`
                     // leave the session mid-pipeline. Everything else — `Query`,
@@ -1309,6 +1423,13 @@ where
                     }
 
                     self.dispatch_message(msg).await?;
+                    if backend_terminated.as_mut().is_some_and(|rx| *rx.borrow_and_update()) {
+                        self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+                    }
+                    if self.terminating.is_some() && at_ready_for_query {
+                        self.send_owed_termination().await;
+                        break;
+                    }
                 }
                 Ok(ReadOutcome::Eof) => {
                     // Connection closed gracefully
@@ -1444,6 +1565,11 @@ where
     /// PostgreSQL client ever talks to.
     pub(super) async fn dispatch_message(&mut self, msg: FrontendMessage) -> Result<()> {
         let wait_for_sync = Self::message_requires_sync_after_error(&msg);
+        let stmt_sql: Option<String> = match &msg {
+            FrontendMessage::Query { query } | FrontendMessage::Parse { query, .. } => Some(query.clone()),
+            FrontendMessage::Execute { portal_name, .. } => self.prepared_statements.portal_query(portal_name),
+            _ => None,
+        };
         // Spec P2.1: each message is one client request with its own slot
         // for a commit its standbys did not confirm (`sync_timeout_action =
         // "fail"`), turned into this request's error where it would have
@@ -1451,7 +1577,8 @@ where
         let handled = crate::storage::replication_wait::report_scope(self.handle_message(msg)).await;
         if let Err(e) = handled {
             tracing::error!("Error handling message: {}", e);
-            self.send_error_for_query(&e, wait_for_sync).await?;
+            self.send_error_for_query_with_sql(&e, wait_for_sync, stmt_sql.as_deref())
+                .await?;
             if wait_for_sync {
                 self.awaiting_sync_after_error = true;
             }
@@ -1488,65 +1615,85 @@ where
     // SAFETY: Buffer indices [0..3] are guarded by self.buffer.len() >= 4 check.
     #[allow(clippy::indexing_slicing)]
     async fn handle_startup(&mut self) -> StartupResult<()> {
-        // Check if we have initial data in the buffer (passed from server after reading 8 bytes)
-        // This happens when client sends StartupMessage directly without SSLRequest
-        let len_buf: [u8; 4];
-        if self.buffer.len() >= 4 {
-            // Length was already read by server and passed to us
-            len_buf = [self.buffer[0], self.buffer[1], self.buffer[2], self.buffer[3]];
-        } else {
-            // Read startup message length from stream
-            let mut buf = [0u8; 4];
-            self.stream
-                .read_exact(&mut buf)
-                .await
-                .map_err(|e| Error::network(format!("Failed to read startup length: {}", e)))?;
-            len_buf = buf;
-            self.buffer.extend_from_slice(&len_buf);
-        }
-
-        let len = i32::from_be_bytes(len_buf) as usize;
-
-        // Validate before allocating: this runs pre-authentication, so an
-        // unchecked length here is a remote 2 GiB allocation (or, negative
-        // reinterpreted, effectively unbounded). Mirrors parse_startup().
-        if !(8..=super::messages::MAX_STARTUP_MESSAGE_LEN).contains(&len) {
-            return Err(Error::protocol(format!(
-                "Invalid startup message length {} (max {})",
-                len as i64,
-                super::messages::MAX_STARTUP_MESSAGE_LEN
-            ))
-            .into());
-        }
-
-        // Calculate how many bytes we still need to read
-        let bytes_in_buffer = self.buffer.len();
-        let bytes_needed = len.saturating_sub(bytes_in_buffer);
-
-        if bytes_needed > 0 {
-            let mut remaining_buf = vec![0u8; bytes_needed];
-            self.stream
-                .read_exact(&mut remaining_buf)
-                .await
-                .map_err(|e| Error::network(format!("Failed to read startup message: {}", e)))?;
-            self.buffer.extend_from_slice(&remaining_buf);
-        }
-
-        // Spec R5.1: a CancelRequest that came through TLS (the clear one is served in
-        // `PgServer::negotiate`). Nothing more is asked of this connection.
-        if len == 16 && self.buffer.len() >= 16 {
-            let word = |at: usize| {
-                i32::from_be_bytes([
-                    self.buffer[at],
-                    self.buffer[at + 1],
-                    self.buffer[at + 2],
-                    self.buffer[at + 3],
-                ])
-            };
-            if word(4) == super::ssl::CANCEL_REQUEST_CODE {
-                crate::session::scoped::request_cancel(word(8), word(12));
-                return Err(Error::network("a cancel request: nothing more to do").into());
+        for _probe_attempt in 0..3 {
+            // Check if we have initial data in the buffer (passed from server after reading 8 bytes)
+            // This happens when client sends StartupMessage directly without SSLRequest
+            let len_buf: [u8; 4];
+            if self.buffer.len() >= 4 {
+                // Length was already read by server and passed to us
+                len_buf = [self.buffer[0], self.buffer[1], self.buffer[2], self.buffer[3]];
+            } else {
+                // Read startup message length from stream
+                let mut buf = [0u8; 4];
+                self.stream
+                    .read_exact(&mut buf)
+                    .await
+                    .map_err(|e| Error::network(format!("Failed to read startup length: {}", e)))?;
+                len_buf = buf;
+                self.buffer.extend_from_slice(&len_buf);
             }
+
+            let len = i32::from_be_bytes(len_buf) as usize;
+
+            // Validate before allocating: this runs pre-authentication, so an
+            // unchecked length here is a remote 2 GiB allocation (or, negative
+            // reinterpreted, effectively unbounded). Mirrors parse_startup().
+            if !(8..=super::messages::MAX_STARTUP_MESSAGE_LEN).contains(&len) {
+                return Err(Error::protocol(format!(
+                    "Invalid startup message length {} (max {})",
+                    len as i64,
+                    super::messages::MAX_STARTUP_MESSAGE_LEN
+                ))
+                .into());
+            }
+
+            // Calculate how many bytes we still need to read
+            let bytes_in_buffer = self.buffer.len();
+            let bytes_needed = len.saturating_sub(bytes_in_buffer);
+
+            if bytes_needed > 0 {
+                let mut remaining_buf = vec![0u8; bytes_needed];
+                self.stream
+                    .read_exact(&mut remaining_buf)
+                    .await
+                    .map_err(|e| Error::network(format!("Failed to read startup message: {}", e)))?;
+                self.buffer.extend_from_slice(&remaining_buf);
+            }
+
+            // Direct-stream SSLRequest / GSSENCRequest fallback (when constructed
+            // without PgServer::negotiate, e.g. Unix domain socket or duplex tests):
+            // decline with 'N' so the client proceeds with plaintext StartupMessage.
+            if len == 8 && self.buffer.len() >= 8 {
+                let code = i32::from_be_bytes([self.buffer[4], self.buffer[5], self.buffer[6], self.buffer[7]]);
+                if code == super::ssl::SSL_REQUEST_CODE || code == super::ssl::GSSENC_REQUEST_CODE {
+                    let tail = self.buffer.split_off(8);
+                    self.buffer = tail;
+                    self.stream
+                        .write_all(b"N")
+                        .await
+                        .map_err(|e| Error::network(format!("Failed to send encryption rejection: {}", e)))?;
+                    self.flush().await?;
+                    continue;
+                }
+            }
+
+            // Spec R5.1: a CancelRequest that came through TLS (the clear one is served in
+            // `PgServer::negotiate`). Nothing more is asked of this connection.
+            if len == 16 && self.buffer.len() >= 16 {
+                let word = |at: usize| {
+                    i32::from_be_bytes([
+                        self.buffer[at],
+                        self.buffer[at + 1],
+                        self.buffer[at + 2],
+                        self.buffer[at + 3],
+                    ])
+                };
+                if word(4) == super::ssl::CANCEL_REQUEST_CODE {
+                    crate::session::scoped::request_cancel(word(8), word(12));
+                    return Err(Error::network("a cancel request: nothing more to do").into());
+                }
+            }
+            break;
         }
 
         // Parse startup message
@@ -1845,7 +1992,14 @@ where
                 if let Err(refusal) = self.database.check_connect_privilege(&login, &requested) {
                     return Err(StartupError::InsufficientPrivilege(refusal));
                 }
+                self.database_name = requested;
             }
+            if let Err(e) = crate::audit::sink::preflight(Some(crate::audit::chain::EventClass::Connection)) {
+                return Err(StartupError::AuditRefused(e.to_string()));
+            }
+            let _ = self
+                .database
+                .set_session_database_name(self.session_id, &self.database_name);
 
             // sprinter 6bc4a4040eb7 (B1): bind the startup branch, if any, on
             // THIS session. The `database` form was resolved ACTIVE above; the
@@ -1881,14 +2035,68 @@ where
                     .set_session_default_read_only_by_name(self.session_id, &ro);
             }
 
+            let lookup_startup_guc = |target: &str| -> Option<String> {
+                params
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| {
+                        params
+                            .get("options")
+                            .and_then(|opts| startup_options_param(opts, target))
+                    })
+            };
+            let mut startup_wf = self.session_wire_format();
+            if let Some(raw_enc) = lookup_startup_guc("client_encoding") {
+                startup_wf.client_encoding = super::wire_format::validate_client_encoding(&raw_enc)
+                    .map_err(|e| StartupError::InvalidParameterValue(e.message))?;
+            }
+            if let Some(raw_ds) = lookup_startup_guc("DateStyle") {
+                startup_wf.datestyle = super::wire_format::parse_datestyle(&raw_ds, &startup_wf.datestyle)
+                    .map_err(|e| StartupError::InvalidParameterValue(e.message))?;
+            }
+            if let Some(raw_tz) = lookup_startup_guc("TimeZone") {
+                let (tz, off) = super::wire_format::parse_timezone(&raw_tz)
+                    .map_err(|e| StartupError::InvalidParameterValue(e.message))?;
+                startup_wf.timezone = tz;
+                startup_wf.timezone_offset_secs = off;
+            }
+            if let Some(raw_is) = lookup_startup_guc("IntervalStyle") {
+                startup_wf.intervalstyle = super::wire_format::parse_intervalstyle(&raw_is)
+                    .map_err(|e| StartupError::InvalidParameterValue(e.message))?;
+            }
+            if let Some(raw_bo) = lookup_startup_guc("bytea_output") {
+                startup_wf.bytea_output = super::wire_format::parse_bytea_output(&raw_bo)
+                    .map_err(|e| StartupError::InvalidParameterValue(e.message))?;
+            }
+            if let Some(raw_efd) = lookup_startup_guc("extra_float_digits") {
+                startup_wf.extra_float_digits = super::wire_format::parse_extra_float_digits(&raw_efd)
+                    .map_err(|e| StartupError::InvalidParameterValue(e.message))?;
+            }
+            self.set_session_wire_format(startup_wf.clone());
+
             // Send parameter status messages
             self.send_parameter_status("server_version", &crate::sql::params::pg_server_version_string())
                 .await?;
             self.send_parameter_status("server_encoding", "UTF8").await?;
-            self.send_parameter_status("client_encoding", "UTF8").await?;
-            self.send_parameter_status("DateStyle", "ISO, MDY").await?;
-            self.send_parameter_status("TimeZone", "UTC").await?;
+            self.send_parameter_status("client_encoding", &startup_wf.client_encoding)
+                .await?;
+            self.send_parameter_status("DateStyle", &startup_wf.datestyle).await?;
+            self.send_parameter_status("TimeZone", &startup_wf.timezone).await?;
+            self.send_parameter_status("IntervalStyle", &startup_wf.intervalstyle)
+                .await?;
             self.send_parameter_status("integer_datetimes", "on").await?;
+            let startup_app_name = self
+                .database
+                .session_application_name(self.session_id)
+                .unwrap_or_default();
+            self.send_parameter_status("application_name", &startup_app_name)
+                .await?;
+            let startup_auth = self.username.clone().unwrap_or_default();
+            if !startup_auth.is_empty() {
+                self.send_parameter_status("session_authorization", &startup_auth)
+                    .await?;
+            }
             // Advertise standard_conforming_strings=on (the PostgreSQL default
             // since 9.1, and what Nano's lexer actually implements: backslashes
             // in regular '...' literals are ordinary characters). Drivers such
@@ -2975,7 +3183,7 @@ where
         // rewrite into a single helper so every wire-protocol path
         // (simple-query here, extended-query in handler_extended.rs)
         // benefits.
-        let rewritten = pg_rewrite_empty_projection(query);
+        let rewritten = pg_rewrite_table_shorthand(&pg_rewrite_empty_projection(query));
         let query = rewritten.as_str();
 
         // Check for empty query
@@ -3309,8 +3517,48 @@ where
                 self.send_ready_for_query().await?;
                 return Ok(());
             }
-            // Handle generic SET commands for client compatibility (e.g., SET client_encoding = 'UTF8').
+            {
+                let mut wf = self.session_wire_format();
+                if let Some(outcome) = super::wire_format::try_apply_set_wire_guc(trimmed, &mut wf) {
+                    match outcome {
+                        Ok(update) => {
+                            self.set_session_wire_format(wf);
+                            if let Some((name, val)) = update.parameter_status {
+                                self.send_parameter_status(name, &val).await?;
+                            }
+                            self.send_command_complete("SET").await?;
+                            self.send_ready_for_query().await?;
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            self.send_error("ERROR", err.code, &err.message, err.detail, None)
+                                .await?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            // Handle generic SET commands for client compatibility.
             self.send_command_complete("SET").await?;
+            self.send_ready_for_query().await?;
+            return Ok(());
+        } else if trimmed.trim_end_matches(';').trim().eq_ignore_ascii_case("RESET ALL") {
+            let _ = self.database.execute_for_session(self.session_id, "RESET ROLE");
+            self.database.reset_session_branch(self.session_id);
+            self.database.reset_session_gucs(self.session_id);
+            let _ = self.database.set_session_synchronous_commit(self.session_id, None);
+            let _ = self.database.set_session_fast_autocommit(self.session_id, false);
+            let _ = self.database.set_session_current_schema(self.session_id, None);
+            let _ = self
+                .database
+                .set_session_isolation(self.session_id, crate::session::IsolationLevel::ReadCommitted);
+            self.send_parameter_status("client_encoding", "UTF8").await?;
+            self.send_parameter_status("DateStyle", "ISO, MDY").await?;
+            self.send_parameter_status("TimeZone", "UTC").await?;
+            self.send_parameter_status("IntervalStyle", "postgres").await?;
+            self.send_parameter_status("application_name", "").await?;
+            self.send_parameter_status("helios.fast_autocommit", "off").await?;
+            self.send_command_complete("RESET").await?;
             self.send_ready_for_query().await?;
             return Ok(());
         } else if starts_with_icase(trimmed, "RESET ")
@@ -3409,6 +3657,18 @@ where
             self.send_command_complete("RESET").await?;
             self.send_ready_for_query().await?;
             return Ok(());
+        } else if starts_with_icase(trimmed, "RESET ") && super::wire_format::is_wire_format_guc_statement(trimmed) {
+            let _ = self.database.try_handle_session_guc(self.session_id, trimmed);
+            let mut wf = self.session_wire_format();
+            if let Some(update) = super::wire_format::try_apply_reset_wire_guc(trimmed, &mut wf) {
+                self.set_session_wire_format(wf);
+                if let Some((name, val)) = update.parameter_status {
+                    self.send_parameter_status(name, &val).await?;
+                }
+            }
+            self.send_command_complete("RESET").await?;
+            self.send_ready_for_query().await?;
+            return Ok(());
         } else if starts_with_icase(trimmed, "RESET ") && EmbeddedDatabase::is_session_guc_statement(trimmed) {
             // sprinter a3077a3f68d8: `RESET statement_timeout` (and every other
             // user-settable GUC) drops THIS session's override. Without this arm
@@ -3444,50 +3704,7 @@ where
                 self.send_ready_for_query().await?;
                 return Ok(());
             }
-            let (col_name, value) = if param.eq_ignore_ascii_case("synchronous_commit") {
-                // R1.3-p2: effective per-session value.
-                let effective = self
-                    .database
-                    .session_synchronous_commit_effective(self.session_id)
-                    .unwrap_or(false);
-                (
-                    "synchronous_commit".to_string(),
-                    if effective { "on".to_string() } else { "off".to_string() },
-                )
-            } else if param.eq_ignore_ascii_case("helios.fast_autocommit") {
-                // Item 9: SHOW helios.fast_autocommit.
-                let on = self.database.session_fast_autocommit(self.session_id).unwrap_or(false);
-                (
-                    "helios.fast_autocommit".to_string(),
-                    if on { "on".to_string() } else { "off".to_string() },
-                )
-            } else if param.eq_ignore_ascii_case("search_path") {
-                // Reflect THIS session's real current schema (per-connection,
-                // not the shared embedded field or another connection's value).
-                let mut path = self.database.session_search_path(self.session_id).unwrap_or_default();
-                let val = if path.is_empty() {
-                    "\"$user\", public".to_string()
-                } else {
-                    // Preserve v4.5.0's SHOW convention: the displayed path
-                    // always ends with `public`. I-SP resolution uses the raw
-                    // ordered path verbatim; only the SHOW *display* appends the
-                    // implicit `public` (when it isn't already listed).
-                    if !path.iter().any(|s| s == "public") {
-                        path.push("public".to_string());
-                    }
-                    path.join(", ")
-                };
-                ("search_path".to_string(), val)
-            } else {
-                // `?`: an unknown parameter name is PostgreSQL's `42704
-                // unrecognized configuration parameter "x"` (sprinter
-                // 59b989cf7d7e), not a DataRow holding an empty string. The
-                // error propagates to `dispatch_message`, which renders it as
-                // the ErrorResponse + ReadyForQuery the client expects — and,
-                // inside a multi-statement simple query, stops the batch at the
-                // first failure like every other failing statement.
-                self.resolve_session_show_parameter(param)?
-            };
+            let (col_name, value) = self.resolve_any_show_parameter(param)?;
             let schema = Schema::new(vec![crate::Column::new(&col_name, crate::DataType::Text)]);
             let row = Tuple::new(vec![Value::String(value)]);
             let rows = vec![row];
@@ -3680,7 +3897,12 @@ where
                     let _ = self
                         .database
                         .set_session_isolation(self.session_id, crate::session::IsolationLevel::ReadCommitted);
-                    // Item 10: GUC_REPORT the reset helios.* GUC.
+                    // Item 10: GUC_REPORT the reset helios.* GUC and PG session GUCs.
+                    self.send_parameter_status("client_encoding", "UTF8").await?;
+                    self.send_parameter_status("DateStyle", "ISO, MDY").await?;
+                    self.send_parameter_status("TimeZone", "UTC").await?;
+                    self.send_parameter_status("IntervalStyle", "postgres").await?;
+                    self.send_parameter_status("application_name", "").await?;
                     self.send_parameter_status("helios.fast_autocommit", "off").await?;
                 }
                 "PLANS" => {
@@ -3824,46 +4046,33 @@ where
             return answer.await;
         }
 
-        // Execute query through database
-        let is_select = starts_with_icase(trimmed, "SELECT");
+        // Execute query through database — unified row-returning classifier shared
+        // with Extended Describe and Execute (`is_row_returning_sql`).
         let is_show_branches = crate::sql::Parser::is_show_branches(trimmed);
-        // A CTE (`WITH … SELECT …`) is row-returning but doesn't start with
-        // SELECT; route it through query_with_columns so it returns rows
-        // rather than a command tag (Token Dashboard #3). Skip the read cache
-        // so a data-modifying CTE still executes on every call.
-        // A plain `EXPLAIN` returns its plan as rows the same way, whatever
-        // follows the keyword (a space, a line break, an option list); an
-        // `EXPLAIN ANALYZE` runs its statement and stays on the command path.
-        let is_cte = !is_select
-            && (starts_with_cte(trimmed)
-                || (starts_with_icase(trimmed, "EXPLAIN")
-                    && trimmed
-                        .as_bytes()
-                        .get(7)
-                        .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')
-                    && !pg_contains_keyword(&trimmed.to_ascii_uppercase(), "ANALYZE")));
-        let is_dml_returning = !is_select && !is_cte && {
-            let upper = trimmed.to_uppercase();
-            (starts_with_icase(trimmed, "INSERT")
+        let plain_explain = is_plain_explain(trimmed);
+        let cte = starts_with_cte(trimmed);
+        let row_returning = is_row_returning_sql(trimmed);
+        let is_dml_returning = !row_returning
+            && (starts_with_icase(trimmed, "INSERT")
                 || starts_with_icase(trimmed, "REPLACE")
                 || starts_with_icase(trimmed, "UPDATE")
                 || starts_with_icase(trimmed, "DELETE"))
-                && upper.contains("RETURNING")
-        };
+            && has_top_level_returning_clause(trimmed);
 
-        if is_select || is_show_branches {
-            // The shared result/plan caches hold public-schema resolutions
-            // only; a session with a non-`public` search_path must resolve
-            // through `query_with_columns_for_session` (which installs its
-            // per-session schema), never this shared read.
-            //
-            // HDB-009: the result cache is keyed by SQL text AND tagged with
-            // the principal that computed the entry, so the probe has to run
-            // with THIS session's identity installed — hence the `_for_session`
-            // wrapper, which installs and drops the (`!Send`) guard inside one
-            // synchronous call. Probing untagged both served a session-less
-            // answer to an authenticated client and could never hit on a
-            // wire-only server.
+        if row_returning && !cte && !plain_explain {
+            if !is_show_branches {
+                if let Some((cached_rows, cached_schema)) = super::result_cache::probe(
+                    &self.database,
+                    self.session_id,
+                    self.transaction_status,
+                    self.implicit_transaction,
+                    query,
+                ) {
+                    self.send_query_result(&cached_schema, cached_rows.as_slice()).await?;
+                    self.send_ready_for_query().await?;
+                    return Ok(());
+                }
+            }
             let cached_query = if is_show_branches
                 || self.database.session_in_transaction(self.session_id)
                 || self.database.session_schema_active(self.session_id)
@@ -3877,60 +4086,62 @@ where
                 let schema = Self::result_schema_for_rows(&plan_schema, cached_results.as_slice());
                 self.send_query_result(&schema, cached_results.as_slice()).await?;
             } else {
+                let cache_epoch = self.database.result_cache_epoch();
                 match run_guarded(|| self.database.query_with_schema_for_session(self.session_id, query)) {
                     Ok((results, plan_schema)) => {
-                        let schema = Self::result_schema_for_rows(&plan_schema, &results);
+                        let schema = Self::result_schema_for_rows(&plan_schema, &results).into_owned();
+                        if !is_show_branches {
+                            let schema_arc = std::sync::Arc::new(schema.clone());
+                            super::result_cache::store(
+                                &self.database,
+                                self.session_id,
+                                self.transaction_status,
+                                self.implicit_transaction,
+                                query,
+                                &results,
+                                &schema_arc,
+                                cache_epoch,
+                            );
+                        }
                         self.send_query_result(&schema, &results).await?;
                     }
-                    // A STANDALONE row-returning statement surfaces its own error
-                    // as a wire ErrorResponse and completes with Ok — the same
-                    // self-contained contract the `SET` arms above already use,
-                    // and wire-equivalent to the run-loop's `send_error_for_query`
-                    // (which then sees Ok and does nothing). A bare name under
-                    // `public` that resolves to no table (search_path correctly
-                    // scoped) lands here: the query rightly errors, and the client
-                    // must observe an 'E', not a dropped connection. Inside a
-                    // multi-statement simple query (`suppress_ready_for_query`),
-                    // the error is PROPAGATED instead so the batch aborts on the
-                    // first failure (PostgreSQL implicit-transaction semantics).
                     Err(e) => {
                         if self.suppress_ready_for_query {
                             return Err(e);
                         }
-                        self.send_error_for_query(&e, false).await?;
+                        self.send_error_for_query_with_sql(&e, false, Some(query)).await?;
                         return Ok(());
                     }
                 }
             }
-        } else if is_cte {
+        } else if row_returning {
             let (results, plan_schema) =
                 run_guarded(|| self.database.query_with_schema_for_session(self.session_id, query))?;
             let schema = Self::result_schema_for_rows(&plan_schema, &results);
-            self.send_query_result(&schema, &results).await?;
+            if plain_explain {
+                self.send_query_result_tagged(&schema, &results, "EXPLAIN").await?;
+            } else {
+                self.send_query_result(&schema, &results).await?;
+            }
         } else if is_dml_returning {
-            // DML with RETURNING clause - returns rows like a query. W3.3:
-            // same autocommit write-conflict retry as the plain-DML arm below.
+            // DML with RETURNING clause: PostgreSQL ALWAYS emits RowDescription
+            // (even when 0 rows match) followed by DataRows and the DML command tag
+            // (`INSERT 0 n`, `UPDATE n`, `DELETE n`).
             let policy = self.database.statement_retry_policy();
             let retriable = policy.is_enabled() && !self.database.session_in_transaction(self.session_id);
             let db = &self.database;
             let sid = self.session_id;
             let (affected, tuples) =
                 run_with_retry(policy, retriable, || db.execute_returning_for_session(sid, query)).await?;
-            if tuples.is_empty() {
-                // No rows returned - send command complete with count
-                let tag = self.get_command_tag(query, affected);
-                self.send_command_complete(&tag).await?;
-            } else {
-                // Derive schema from plan for proper column names
-                let schema = self.derive_returning_schema(query).unwrap_or_else(|_| {
-                    if let Some(first) = tuples.first() {
-                        first.schema()
-                    } else {
-                        Schema::new(vec![])
-                    }
-                });
-                self.send_query_result(&schema, &tuples).await?;
-            }
+            let schema = self.derive_returning_schema(query).unwrap_or_else(|_| {
+                if let Some(first) = tuples.first() {
+                    first.schema()
+                } else {
+                    Schema::new(vec![])
+                }
+            });
+            let tag = self.get_command_tag(query, affected);
+            self.send_query_result_tagged(&schema, &tuples, &tag).await?;
         } else {
             // W3.3: autocommit same-row write-conflict retry (default OFF). The
             // gate is autocommit-only — an open explicit txn surfaces 40001
@@ -4256,11 +4467,29 @@ where
         if super::codec::all_text(plan) {
             return self.send_data_rows_direct(rows, plan).await;
         }
+        const MAX_WIRE_ROW_BYTES: usize = (1usize << 30) - 1;
+        let nondefault_wf = self.session_wire_format_if_nondefault();
         for row in rows {
+            if estimate_raw_tuple_bytes(row) > MAX_WIRE_ROW_BYTES {
+                return Err(Error::sql_state(
+                    "54000",
+                    "row is too big: exceeds PostgreSQL wire row size limit (1 GiB)",
+                ));
+            }
             // A cell the declared type cannot represent in binary refuses the
             // whole row (22P03) — rows already sent stand, exactly as a
             // runtime error mid-query does in PostgreSQL.
-            let values = tuple_to_pg_values_with_formats(row, plan)?;
+            let values = tuple_to_pg_values_with_formats_and_settings(row, plan, nondefault_wf.as_ref())?;
+            let encoded_bytes: usize = values
+                .iter()
+                .map(|v| 4usize.saturating_add(v.as_ref().map_or(0, Vec::len)))
+                .fold(6usize, usize::saturating_add);
+            if encoded_bytes > MAX_WIRE_ROW_BYTES {
+                return Err(Error::sql_state(
+                    "54000",
+                    format!("row is too big ({encoded_bytes} bytes, maximum {MAX_WIRE_ROW_BYTES})"),
+                ));
+            }
             self.send_message(BackendMessage::DataRow { values }).await?;
         }
         Ok(())
@@ -4280,6 +4509,41 @@ where
         plan: &[super::codec::ColumnCodec],
     ) -> Result<()> {
         const DATA_ROW_FLUSH_AT: usize = 64 * 1024;
+        const MAX_WIRE_ROW_BYTES: usize = (1usize << 30) - 1;
+        if let Some(wf) = self.session_wire_format_if_nondefault() {
+            for row in rows {
+                if row.values.len() != plan.len() {
+                    return Err(crate::storage::row_shape::refuse_mismatched_row(
+                        row.values.len(),
+                        plan.len(),
+                    ));
+                }
+                if estimate_raw_tuple_bytes(row) > MAX_WIRE_ROW_BYTES {
+                    return Err(Error::sql_state(
+                        "54000",
+                        "row is too big: exceeds PostgreSQL wire row size limit (1 GiB)",
+                    ));
+                }
+                let values: Vec<Option<Vec<u8>>> = row
+                    .values
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, val)| super::wire_format::format_value_text_with_settings(val, plan.get(idx), &wf))
+                    .collect();
+                let encoded_bytes: usize = values
+                    .iter()
+                    .map(|v| 4usize.saturating_add(v.as_ref().map_or(0, Vec::len)))
+                    .fold(6usize, usize::saturating_add);
+                if encoded_bytes > MAX_WIRE_ROW_BYTES {
+                    return Err(Error::sql_state(
+                        "54000",
+                        format!("row is too big ({encoded_bytes} bytes, maximum {MAX_WIRE_ROW_BYTES})"),
+                    ));
+                }
+                self.send_message(BackendMessage::DataRow { values }).await?;
+            }
+            return Ok(());
+        }
         self.write_buf.clear();
         for row in rows {
             // Spec R5.2: a row of another width than its RowDescription ends the
@@ -4296,7 +4560,36 @@ where
                 }
                 return Err(refused);
             }
+            if estimate_raw_tuple_bytes(row) > MAX_WIRE_ROW_BYTES {
+                if !self.write_buf.is_empty() {
+                    self.stream
+                        .write_all(&self.write_buf)
+                        .await
+                        .map_err(|e| Error::network(format!("Failed to send query rows: {}", e)))?;
+                    self.write_buf.clear();
+                }
+                return Err(Error::sql_state(
+                    "54000",
+                    "row is too big: exceeds PostgreSQL wire row size limit (1 GiB)",
+                ));
+            }
+            let row_start = self.write_buf.len();
             self.encode_data_row_direct(row, plan);
+            let row_bytes = self.write_buf.len().saturating_sub(row_start);
+            if row_bytes > MAX_WIRE_ROW_BYTES {
+                self.write_buf.truncate(row_start);
+                if !self.write_buf.is_empty() {
+                    self.stream
+                        .write_all(&self.write_buf)
+                        .await
+                        .map_err(|e| Error::network(format!("Failed to send query rows: {}", e)))?;
+                    self.write_buf.clear();
+                }
+                return Err(Error::sql_state(
+                    "54000",
+                    format!("row is too big ({row_bytes} bytes, maximum {MAX_WIRE_ROW_BYTES})"),
+                ));
+            }
             if self.write_buf.len() >= DATA_ROW_FLUSH_AT {
                 self.stream
                     .write_all(&self.write_buf)
@@ -4337,58 +4630,64 @@ where
             })
             .await?;
         }
-        if copy.format == CopyFormat::Binary {
-            return self
-                .send_error("ERROR", "0A000", "COPY binary format is not yet supported", None, None)
-                .await;
-        }
         if copy.to_stdout {
             return self.handle_copy_to_stdout(&copy).await;
         }
+        if copy.format == CopyFormat::Binary {
+            return self.handle_copy_binary_from_stdin(copy).await;
+        }
 
+        let rel_name = copy.relation_name();
         // Privileges: INSERT is asked before the client is told to send rows
         // (the same check the load makes; with no rows it changes nothing).
-        if let Some(Err(e)) =
-            self.database
-                .copy_bulk_insert_for_session(self.session_id, &copy.table, &copy.columns, &[])
+        if let Some(Err(e)) = self
+            .database
+            .copy_bulk_insert_for_session(self.session_id, &rel_name, &copy.columns, &[])
         {
             if crate::privileges::gate::is_permission_error(&e) {
                 return self.send_error("ERROR", "42501", &e.to_string(), None, None).await;
             }
         }
 
-        // Ready to receive: text format (overall_format = 0).
+        // Ready to receive: text/CSV format (overall_format = 0).
         let ncols = copy.columns.len();
         self.send_message(BackendMessage::CopyInResponse {
             overall_format: 0,
             column_formats: vec![0i16; ncols],
         })
         .await?;
-        // The client must SEE CopyInResponse before it will send any CopyData,
-        // but send_message only writes into the BufWriter. Flush now — exactly
-        // like the auth-challenge path ("Client must read challenge before
-        // responding") — or both sides deadlock: client waits for 'G', server
-        // waits for CopyData. (Found by Proxy live validation of 2c.)
         self.flush().await?;
 
-        // Drain CopyData frames until CopyDone / CopyFail, decoding each frame
-        // into typed rows as it arrives and dropping the raw bytes — so peak
-        // memory tracks the parsed batch, not (~4–6×) the whole stream buffered
-        // as one Vec<u8> (the pre-W2.4 OOM vector). The decoder carries the
-        // partial trailing line, the CSV quote state, and any incomplete-UTF8
-        // tail across frames, which split at arbitrary byte offsets.
         let max_buffered_rows = self.database.copy_max_buffered_rows();
         let max_record_bytes = self.database.copy_max_record_bytes();
         let mut decoder = super::copy::CopyStreamDecoder::new(copy.format, max_buffered_rows, max_record_bytes);
         let mut client_fail: Option<String> = None;
+        let mut cancelled = false;
         loop {
-            match self.read_message().await? {
+            let next_msg = if self.buffer.is_empty() {
+                match tokio::time::timeout(std::time::Duration::from_millis(25), self.read_message()).await {
+                    Ok(res) => res?,
+                    Err(_elapsed) => {
+                        if cancelled || self.take_cancel_flag() {
+                            return self
+                                .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
+                                .await;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                self.read_message().await?
+            };
+            match next_msg {
                 Some(FrontendMessage::CopyData(chunk)) => {
-                    // W3.4: time the synchronous per-frame decode only (never the
-                    // `read_message().await` network wait). Inert unless
-                    // `copy_phase_stats` is on.
-                    let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
-                    decoder.push(&chunk);
+                    if !cancelled && self.take_cancel_flag() {
+                        cancelled = true;
+                    }
+                    if !cancelled {
+                        let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
+                        decoder.push(&chunk);
+                    }
                 }
                 Some(FrontendMessage::CopyDone) => break,
                 Some(FrontendMessage::CopyFail(msg)) => {
@@ -4415,12 +4714,12 @@ where
                 .send_error("ERROR", "57014", &format!("COPY from stdin failed: {msg}"), None, None)
                 .await;
         }
+        if cancelled || self.take_cancel_flag() {
+            return self
+                .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
+                .await;
+        }
 
-        // Bounded-memory guard: either cap exceeded ⇒ abort the COPY with a clean
-        // PG-style error (program_limit_exceeded, 54000) and zero rows applied —
-        // the decoder has already released what it buffered. We still drained
-        // every frame to CopyDone above, so the wire stays in sync. Name whichever
-        // cap tripped so the operator knows which knob to raise.
         if let Some(reason) = decoder.overflow_reason() {
             let detail = match reason {
                 super::copy::CopyOverflow::Rows => {
@@ -4441,10 +4740,6 @@ where
                 .await;
         }
 
-        // sprinter ccebc95977f1: decoding the last rows, applying them and
-        // closing the transaction the generic fallback opens all run in ONE
-        // offload (`runtime_offload`) — the fast path, every fallback chunk and
-        // its COMMIT nest inside it, so a COPY pays one handoff.
         let applied = crate::runtime_offload::offload_statement(|| self.apply_copy_from_rows(&copy, decoder))?;
         match applied {
             Ok(total) => {
@@ -4452,13 +4747,236 @@ where
                 self.send_ready_for_query().await
             }
             Err(e) => {
-                // Spec R5.1: the same SQLSTATE as anywhere else: a client retrying on 55P03
-                // or 40001 has to recognise it here too.
                 let code = sqlstate_for_error(&e);
                 self.send_error("ERROR", code, &format!("COPY insert failed: {e}"), None, None)
                     .await
             }
         }
+    }
+
+    /// Resolve the target table key and ordered `(column_name, DataType)` list for
+    /// `COPY <rel> [(cols)] FROM STDIN`.
+    fn resolve_copy_target_columns(
+        &self,
+        copy: &super::copy::CopyStatement,
+    ) -> std::result::Result<(String, Vec<String>, Vec<crate::DataType>), (&'static str, String)> {
+        let catalog = self.database.storage.catalog();
+        let mut candidates = Vec::new();
+        if let Some(explicit_schema) = &copy.schema {
+            if explicit_schema.eq_ignore_ascii_case("public") {
+                candidates.push(copy.table.clone());
+            }
+            candidates.push(format!("{explicit_schema}.{}", copy.table));
+        } else {
+            for sp in self.database.session_search_path(self.session_id).unwrap_or_default() {
+                if sp.eq_ignore_ascii_case("public") {
+                    candidates.push(copy.table.clone());
+                } else {
+                    candidates.push(format!("{sp}.{}", copy.table));
+                }
+            }
+            candidates.push(copy.table.clone());
+        }
+        let mut found = None;
+        for cand in candidates {
+            if let Ok(schema) = catalog.get_table_schema(&cand) {
+                found = Some((cand, schema));
+                break;
+            }
+        }
+        let Some((resolved_key, table_schema)) = found else {
+            return Err(("42P01", format!("relation \"{}\" does not exist", copy.relation_name())));
+        };
+
+        if copy.columns.is_empty() {
+            let names = table_schema.columns.iter().map(|c| c.name.clone()).collect();
+            let types = table_schema.columns.iter().map(|c| c.data_type.clone()).collect();
+            return Ok((resolved_key, names, types));
+        }
+
+        let mut names = Vec::with_capacity(copy.columns.len());
+        let mut types = Vec::with_capacity(copy.columns.len());
+        for wanted in &copy.columns {
+            let Some(col) = table_schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(wanted))
+            else {
+                return Err((
+                    "42703",
+                    format!(
+                        "column \"{wanted}\" of relation \"{}\" does not exist",
+                        copy.relation_name()
+                    ),
+                ));
+            };
+            names.push(col.name.clone());
+            types.push(col.data_type.clone());
+        }
+        Ok((resolved_key, names, types))
+    }
+
+    /// `COPY ... FROM STDIN WITH (FORMAT binary)` wire state machine.
+    async fn handle_copy_binary_from_stdin(&mut self, copy: super::copy::CopyStatement) -> Result<()> {
+        let (resolved_rel, col_names, col_types) = match self.resolve_copy_target_columns(&copy) {
+            Ok(v) => v,
+            Err((code, msg)) => return self.send_error("ERROR", code, &msg, None, None).await,
+        };
+
+        if let Some(Err(e)) =
+            self.database
+                .copy_bulk_insert_for_session(self.session_id, &resolved_rel, &col_names, &[])
+        {
+            if crate::privileges::gate::is_permission_error(&e) {
+                return self.send_error("ERROR", "42501", &e.to_string(), None, None).await;
+            }
+        }
+
+        let ncols = col_types.len();
+        self.send_message(BackendMessage::CopyInResponse {
+            overall_format: 1,
+            column_formats: vec![1i16; ncols],
+        })
+        .await?;
+        self.flush().await?;
+
+        let max_buffered_rows = self.database.copy_max_buffered_rows();
+        let max_record_bytes = self.database.copy_max_record_bytes();
+        let mut decoder = super::copy_binary::BinaryCopyDecoder::new(col_types, max_buffered_rows, max_record_bytes);
+        let mut client_fail: Option<String> = None;
+        let mut cancelled = false;
+
+        loop {
+            let next_msg = if self.buffer.is_empty() {
+                match tokio::time::timeout(std::time::Duration::from_millis(25), self.read_message()).await {
+                    Ok(res) => res?,
+                    Err(_elapsed) => {
+                        if cancelled || self.take_cancel_flag() {
+                            return self
+                                .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
+                                .await;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                self.read_message().await?
+            };
+            match next_msg {
+                Some(FrontendMessage::CopyData(chunk)) => {
+                    if !cancelled && self.take_cancel_flag() {
+                        cancelled = true;
+                    }
+                    if !cancelled {
+                        let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
+                        decoder.push(&chunk);
+                    }
+                }
+                Some(FrontendMessage::CopyDone) => break,
+                Some(FrontendMessage::CopyFail(msg)) => {
+                    client_fail = Some(msg);
+                    break;
+                }
+                None | Some(FrontendMessage::Terminate) => return Ok(()),
+                Some(_) => {
+                    return self
+                        .send_error(
+                            "ERROR",
+                            "08P01",
+                            "unexpected message during COPY FROM STDIN",
+                            None,
+                            None,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        if let Some(msg) = client_fail {
+            return self
+                .send_error("ERROR", "57014", &format!("COPY from stdin failed: {msg}"), None, None)
+                .await;
+        }
+        if cancelled || self.take_cancel_flag() {
+            return self
+                .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
+                .await;
+        }
+
+        let decoded_rows = match decoder.finish() {
+            Ok(rows) => rows,
+            Err(cb_err) => {
+                return self.send_error("ERROR", cb_err.code, &cb_err.message, None, None).await;
+            }
+        };
+
+        let quoted_rel = copy.quoted_relation();
+        let applied = crate::runtime_offload::offload_statement(|| {
+            self.apply_copy_binary_rows(&quoted_rel, &col_names, &decoded_rows)
+        })?;
+        match applied {
+            Ok(total) => {
+                self.send_command_complete(&format!("COPY {total}")).await?;
+                self.send_ready_for_query().await
+            }
+            Err(e) => {
+                let code = sqlstate_for_error(&e);
+                self.send_error_for_query_with_sql(
+                    &Error::sql_state(code, format!("COPY insert failed: {e}")),
+                    false,
+                    Some(&format!("INSERT INTO {quoted_rel}")),
+                )
+                .await
+            }
+        }
+    }
+
+    fn apply_copy_binary_rows(
+        &self,
+        quoted_rel: &str,
+        col_names: &[String],
+        rows: &[Vec<Value>],
+    ) -> Result<std::result::Result<usize, Error>> {
+        let total = rows.len();
+        if total == 0 {
+            return Ok(Ok(0));
+        }
+        const BIN_BATCH: usize = 200;
+        let copy_owns_txn = !self.database.session_in_transaction(self.session_id);
+        if copy_owns_txn {
+            self.database.begin_transaction_for_session(self.session_id)?;
+        }
+        let mut copy_err = {
+            let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Copy);
+            let mut err = None;
+            for chunk in rows.chunks(BIN_BATCH) {
+                if let Some((sql, params)) =
+                    super::copy_binary::build_parameterized_insert_batch(quoted_rel, col_names, chunk)
+                {
+                    if let Err(e) = self.database.execute_params_for_session(self.session_id, &sql, &params) {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            err
+        };
+        if copy_owns_txn {
+            if copy_err.is_none() {
+                if let Err(e) = self.database.commit_transaction_for_session(self.session_id) {
+                    copy_err = Some(e);
+                }
+            }
+            if copy_err.is_some() && self.database.session_in_transaction(self.session_id) {
+                if let Err(e) = self.database.rollback_transaction_for_session(self.session_id) {
+                    tracing::warn!("rolling back a failed binary COPY transaction failed: {e}");
+                }
+            }
+        }
+        Ok(match copy_err {
+            Some(e) => Err(e),
+            None => Ok(total),
+        })
     }
 
     /// The synchronous half of `COPY … FROM STDIN`, run in one offload by
@@ -4576,31 +5094,32 @@ where
         })
     }
 
-    /// COPY ... TO STDOUT (text format) — SELECT the rows and stream each as a
-    /// CopyData frame. The server only sends here (never waits on the client
-    /// mid-stream), so no intermediate flush is needed; the trailing
-    /// ReadyForQuery flushes the whole sequence.
+    /// COPY ... TO STDOUT (text, CSV, or binary format) — runs either
+    /// `SELECT <cols> FROM <rel>` or `COPY (<query>) TO STDOUT` and streams
+    /// each row as a `CopyData` frame.
     async fn handle_copy_to_stdout(&mut self, copy: &super::copy::CopyStatement) -> Result<()> {
-        let cols_sql = if copy.columns.is_empty() {
-            "*".to_string()
+        if self.take_cancel_flag() {
+            return self
+                .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
+                .await;
+        }
+        let sql = if let Some(q) = &copy.query {
+            pg_rewrite_table_shorthand(&pg_rewrite_empty_projection(q))
         } else {
-            copy.columns
-                .iter()
-                .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
-                .collect::<Vec<_>>()
-                .join(", ")
+            let cols_sql = if copy.columns.is_empty() {
+                "*".to_string()
+            } else {
+                copy.columns
+                    .iter()
+                    .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!("SELECT {} FROM {}", cols_sql, copy.quoted_relation())
         };
-        let sql = format!("SELECT {} FROM \"{}\"", cols_sql, copy.table.replace('"', "\"\""));
-        // HDB-002: the result SCHEMA, not just the column names — a column's
-        // DECLARED type decides its text form, and COPY TO STDOUT is a text
-        // rendering exactly like DataRow. `COPY … TO STDOUT` only ever names a
-        // table (`copy::parse_copy` rejects the `COPY (query)` form), so this
-        // schema is the projected table schema in every case.
-        let (rows, schema) = match self.database.query_with_schema_for_session(self.session_id, &sql) {
+        let (rows, plan_schema) = match self.database.query_with_schema_for_session(self.session_id, &sql) {
             Ok(r) => r,
             Err(e) => {
-                // Privileges: a refusal keeps its own SQLSTATE (42501, mapped
-                // by `sqlstate_for_error`).
                 return self
                     .send_error(
                         "ERROR",
@@ -4612,21 +5131,54 @@ where
                     .await;
             }
         };
+        let schema = if copy.query.is_some() {
+            Self::result_schema_for_rows(&plan_schema, &rows).into_owned()
+        } else {
+            plan_schema.as_ref().clone()
+        };
         let ncols = schema.columns.len();
-        // HDB-002: a column declared tsvector/tsquery prints its stored token
-        // array as PostgreSQL's quoted-lexeme form (`'New York' 'Hello'`), the
-        // same rule `encode_data_row_direct` / `single_value_to_pg_text` apply
-        // to a DataRow. Without it COPY emitted the raw JSON array while
-        // SELECT emitted lexemes, and re-importing the COPY output through
-        // `COPY … FROM STDIN` re-tokenised it (`["New York","Hello"]` came
-        // back as `new`, `york`, `hello`) — a lossy round trip through the two
-        // halves of the same statement pair.
+        let total = rows.len();
+
+        if copy.format == super::copy::CopyFormat::Binary {
+            let codecs = super::copy_binary::binary_output_codecs(&schema);
+            self.send_message(BackendMessage::CopyOutResponse {
+                overall_format: 1,
+                column_formats: vec![1i16; ncols],
+            })
+            .await?;
+            self.send_message(BackendMessage::CopyData(super::copy_binary::encode_binary_header()))
+                .await?;
+            for row in &rows {
+                if self.take_cancel_flag() {
+                    return self
+                        .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
+                        .await;
+                }
+                let tuple_bytes = match super::copy_binary::encode_binary_tuple(row, &codecs) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return self
+                            .send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                            .await;
+                    }
+                };
+                self.send_message(BackendMessage::CopyData(tuple_bytes)).await?;
+            }
+            self.send_message(BackendMessage::CopyData(super::copy_binary::encode_binary_trailer()))
+                .await?;
+            self.send_message(BackendMessage::CopyDone).await?;
+            self.send_command_complete(&format!("COPY {total}")).await?;
+            return self.send_ready_for_query().await;
+        }
+
         let ts_columns: Vec<bool> = schema
             .columns
             .iter()
             .map(|c| matches!(c.data_type, crate::DataType::TsVector | crate::DataType::TsQuery))
             .collect();
         let any_ts_column = ts_columns.iter().any(|is_ts| *is_ts);
+        let text_plan = super::codec::wire_plan(&schema, &[]);
+        let nondefault_wf = self.session_wire_format_if_nondefault();
         self.send_message(BackendMessage::CopyOutResponse {
             overall_format: 0,
             column_formats: vec![0i16; ncols],
@@ -4645,8 +5197,12 @@ where
             };
             self.send_message(BackendMessage::CopyData(line)).await?;
         }
-        let total = rows.len();
         for row in &rows {
+            if self.take_cancel_flag() {
+                return self
+                    .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
+                    .await;
+            }
             // Spec R5.2: the same rule as a DataRow.
             if row.values.len() != ncols {
                 return Err(crate::storage::row_shape::refuse_mismatched_row(
@@ -4654,7 +5210,15 @@ where
                     ncols,
                 ));
             }
-            let mut fields = tuple_to_pg_values(row);
+            let mut fields = if let Some(ref wf) = nondefault_wf {
+                row.values
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, val)| super::wire_format::format_value_text_with_settings(val, text_plan.get(idx), wf))
+                    .collect()
+            } else {
+                tuple_to_pg_values(row)
+            };
             if any_ts_column {
                 for (index, value) in row.values.iter().enumerate() {
                     if !matches!(ts_columns.get(index), Some(true)) || !matches!(value, Value::Json(_)) {
@@ -4863,7 +5427,7 @@ where
     }
 
     /// Flush all buffered writes to the client.
-    async fn flush(&mut self) -> Result<()> {
+    pub(super) async fn flush(&mut self) -> Result<()> {
         self.stream
             .flush()
             .await
@@ -5068,8 +5632,10 @@ where
         hint: Option<String>,
         source: Option<(&'static str, &'static str)>,
     ) -> Result<()> {
-        self.send_error_message_full(severity, code, message, detail, hint, None, None, source)
-            .await
+        self.send_error_message_full(
+            severity, code, message, detail, hint, None, None, None, None, None, source,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5080,8 +5646,11 @@ where
         message: &str,
         detail: Option<String>,
         hint: Option<String>,
+        position: Option<i32>,
         schema_name: Option<String>,
         table_name: Option<String>,
+        column_name: Option<String>,
+        constraint_name: Option<String>,
         source: Option<(&'static str, &'static str)>,
     ) -> Result<()> {
         self.statement_error_reported = true;
@@ -5092,9 +5661,11 @@ where
             message: message.to_string(),
             detail,
             hint,
-            position: None,
+            position,
             schema_name,
             table_name,
+            column_name,
+            constraint_name,
             source,
         })
         .await
@@ -5129,11 +5700,24 @@ where
     }
 
     async fn send_error_for_query(&mut self, error: &Error, wait_for_sync: bool) -> Result<()> {
+        self.send_error_for_query_with_sql(error, wait_for_sync, None).await
+    }
+
+    async fn send_error_for_query_with_sql(
+        &mut self,
+        error: &Error,
+        wait_for_sync: bool,
+        stmt_sql: Option<&str>,
+    ) -> Result<()> {
+        let code = sqlstate_for_error(error);
+        if code == crate::network::protocol::sqlstate::ADMIN_SHUTDOWN {
+            self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+            return Ok(());
+        }
         self.mark_transaction_failed_after_error();
         self.suppress_ready_for_query = false;
-        let code = sqlstate_for_error(error);
         let (detail, hint) = detail_hint_for_error(code, error);
-        let (schema_name, table_name) = match error.serialization_table() {
+        let (mut schema_name, mut table_name) = match error.serialization_table() {
             Some(qualified) => match qualified.split_once('.') {
                 Some((s, t)) => (Some(s.to_string()), Some(t.to_string())),
                 None => (Some("public".to_string()), Some(qualified.to_string())),
@@ -5141,19 +5725,139 @@ where
             None => (None, None),
         };
         let message = error.to_string();
-        let (message, detail, source) = match cached_plan_error_fields(&message) {
+        let (message, mut detail, source) = match cached_plan_error_fields(&message) {
             Some(cached_plan) => (cached_plan.message, cached_plan.detail, cached_plan.source),
             None => (message, detail, None),
         };
+        let default_schema = self
+            .database
+            .session_search_path(self.session_id)
+            .ok()
+            .and_then(|sp| sp.into_iter().next())
+            .unwrap_or_else(|| "public".to_string());
+        let extra = extract_structured_error_fields(code, &message, stmt_sql, &default_schema);
+        if schema_name.is_none() {
+            schema_name = extra.schema_name;
+        }
+        if table_name.is_none() {
+            table_name = extra.table_name;
+        }
+        if detail.is_none() {
+            detail = extra.detail;
+        }
         if wait_for_sync {
-            self.send_error_message_full("ERROR", code, &message, detail, hint, schema_name, table_name, source)
-                .await?;
+            self.send_error_message_full(
+                "ERROR",
+                code,
+                &message,
+                detail,
+                hint,
+                extra.position,
+                schema_name,
+                table_name,
+                extra.column_name,
+                extra.constraint_name,
+                source,
+            )
+            .await?;
             self.flush().await
         } else {
-            self.send_error_message_full("ERROR", code, &message, detail, hint, schema_name, table_name, source)
-                .await?;
+            self.send_error_message_full(
+                "ERROR",
+                code,
+                &message,
+                detail,
+                hint,
+                extra.position,
+                schema_name,
+                table_name,
+                extra.column_name,
+                extra.constraint_name,
+                source,
+            )
+            .await?;
             self.send_ready_for_query().await
         }
+    }
+
+    /// Atomically consume any pending cancellation signal (`CancelRequest` or
+    /// `SELECT pg_cancel_backend(pid)`) for this connection.
+    pub(super) fn take_cancel_flag(&self) -> bool {
+        let local_cancelled = self
+            .cancel_requested
+            .as_ref()
+            .is_some_and(|f| f.swap(false, std::sync::atomic::Ordering::AcqRel));
+        let session_cancelled = self
+            .database
+            .session_manager
+            .get_session(self.session_id)
+            .ok()
+            .is_some_and(|s| s.read().scoped.take_cancel_request());
+        local_cancelled || session_cancelled
+    }
+
+    pub(super) fn session_wire_format(&self) -> crate::session::scoped::WireFormatSettings {
+        self.database
+            .session_manager
+            .get_session(self.session_id)
+            .ok()
+            .map(|s| s.read().scoped.wire_format())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn session_wire_format_if_nondefault(&self) -> Option<crate::session::scoped::WireFormatSettings> {
+        self.database
+            .session_manager
+            .get_session(self.session_id)
+            .ok()
+            .and_then(|s| s.read().scoped.wire_format_if_nondefault())
+    }
+
+    fn set_session_wire_format(&self, settings: crate::session::scoped::WireFormatSettings) {
+        if let Ok(session_lock) = self.database.session_manager.get_session(self.session_id) {
+            session_lock.read().scoped.set_wire_format(settings);
+        }
+    }
+
+    /// Unified `SHOW <param>` resolver shared by Simple `SHOW`, Extended `Describe`,
+    /// and Extended `Execute`.
+    pub(super) fn resolve_any_show_parameter(&self, param: &str) -> Result<(String, String)> {
+        let param_clean = param.trim().trim_end_matches(';').trim().trim_matches('"');
+        let param_lower = param_clean.to_ascii_lowercase();
+        if param_lower == "synchronous_commit" {
+            let effective = self
+                .database
+                .session_synchronous_commit_effective(self.session_id)
+                .unwrap_or(false);
+            return Ok((
+                "synchronous_commit".to_string(),
+                if effective { "on".to_string() } else { "off".to_string() },
+            ));
+        }
+        if param_lower == "helios.fast_autocommit" {
+            let on = self.database.session_fast_autocommit(self.session_id).unwrap_or(false);
+            return Ok((
+                "helios.fast_autocommit".to_string(),
+                if on { "on".to_string() } else { "off".to_string() },
+            ));
+        }
+        if param_lower == "search_path" {
+            let mut path = self.database.session_search_path(self.session_id).unwrap_or_default();
+            let val = if path.is_empty() {
+                "\"$user\", public".to_string()
+            } else {
+                if !path.iter().any(|s| s == "public") {
+                    path.push("public".to_string());
+                }
+                path.join(", ")
+            };
+            return Ok(("search_path".to_string(), val));
+        }
+        let wf = self.session_wire_format();
+        if let Some(ans) = super::wire_format::show_wire_format_guc(&param_lower, &wf) {
+            return Ok(ans);
+        }
+        self.resolve_session_show_parameter(param_clean)
     }
 
     fn mark_transaction_failed_after_error(&mut self) {
@@ -6077,9 +6781,26 @@ pub(super) fn tuple_to_pg_values(tuple: &Tuple) -> Vec<Option<Vec<u8>>> {
 /// value is widened to the advertised width, and a value the declared type
 /// cannot represent is an error (22P03 on the wire) — never bytes of another
 /// width, never a one-cell downgrade to text.
+fn estimate_raw_tuple_bytes(tuple: &Tuple) -> usize {
+    tuple.values.iter().fold(6usize, |acc, v| match v {
+        Value::String(s) => acc.saturating_add(4).saturating_add(s.len()),
+        Value::Bytes(b) => acc.saturating_add(4).saturating_add(b.len()),
+        Value::Numeric(n) => acc.saturating_add(4).saturating_add(n.len()),
+        _ => acc.saturating_add(16),
+    })
+}
+
 pub(super) fn tuple_to_pg_values_with_formats(
     tuple: &Tuple,
     plan: &[super::codec::ColumnCodec],
+) -> Result<Vec<Option<Vec<u8>>>> {
+    tuple_to_pg_values_with_formats_and_settings(tuple, plan, None)
+}
+
+pub(super) fn tuple_to_pg_values_with_formats_and_settings(
+    tuple: &Tuple,
+    plan: &[super::codec::ColumnCodec],
+    settings: Option<&crate::session::scoped::WireFormatSettings>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
     // Spec R5.2: a row of another width than its RowDescription is an error to
     // the client, never a malformed message.
@@ -6098,7 +6819,10 @@ pub(super) fn tuple_to_pg_values_with_formats(
             match (val, codec) {
                 (Value::Null, _) => Ok(None),
                 (_, Some(c)) if c.format == 1 => super::codec::encode_binary(val, c).map(Some),
-                _ => Ok(single_value_to_pg_text(val, codec)),
+                _ => match settings {
+                    Some(wf) => Ok(super::wire_format::format_value_text_with_settings(val, codec, wf)),
+                    None => Ok(single_value_to_pg_text(val, codec)),
+                },
             }
         })
         .collect()
@@ -6106,7 +6830,7 @@ pub(super) fn tuple_to_pg_values_with_formats(
 
 /// Text form of one value under its column codec: the natural rendering
 /// (`tuple_to_pg_values`), plus the UTC offset for a `timestamptz` column.
-fn single_value_to_pg_text(value: &Value, codec: Option<&super::codec::ColumnCodec>) -> Option<Vec<u8>> {
+pub(super) fn single_value_to_pg_text(value: &Value, codec: Option<&super::codec::ColumnCodec>) -> Option<Vec<u8>> {
     if let (Value::Timestamp(ts), Some(super::codec::TextForm::TimestamptzUtc)) = (value, codec.map(|c| c.text)) {
         let mut s = ts.naive_utc().format("%Y-%m-%d %H:%M:%S%.6f").to_string();
         s.push_str(super::codec::TIMESTAMPTZ_UTC_SUFFIX);
@@ -6119,6 +6843,154 @@ fn single_value_to_pg_text(value: &Value, codec: Option<&super::codec::ColumnCod
     }
     let tuple = Tuple::new(vec![value.clone()]);
     tuple_to_pg_values(&tuple).into_iter().next().flatten()
+}
+
+/// Rewrite PostgreSQL's `TABLE [ONLY] <relation> [ORDER BY ... | LIMIT ...]`
+/// query shorthand into `SELECT * FROM <relation> ...` so Simple and Extended
+/// protocol paths plan and describe it identically.
+pub(crate) fn pg_rewrite_table_shorthand(sql: &str) -> String {
+    let body = pg_skip_leading_comments(sql).trim_start();
+    if !starts_with_icase(body, "TABLE") {
+        return sql.to_string();
+    }
+    let Some(after_table) = body.get(5..) else {
+        return sql.to_string();
+    };
+    if !after_table.starts_with(char::is_whitespace) {
+        return sql.to_string();
+    }
+    let mut target = after_table.trim_start();
+    if starts_with_icase(target, "ONLY") && target.get(4..).is_some_and(|r| r.starts_with(char::is_whitespace)) {
+        target = target.get(4..).unwrap_or("").trim_start();
+    }
+    if target.is_empty() {
+        return sql.to_string();
+    }
+    format!("SELECT * FROM {target}")
+}
+
+/// True if `sql` is a plain `EXPLAIN` (not `EXPLAIN ANALYZE`) that returns its
+/// plan rows with the PostgreSQL `"EXPLAIN"` command tag.
+pub(super) fn is_plain_explain(sql: &str) -> bool {
+    let trimmed = pg_skip_leading_comments(sql).trim();
+    starts_with_icase(trimmed, "EXPLAIN")
+        && trimmed
+            .as_bytes()
+            .get(7)
+            .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')
+        && !pg_contains_keyword(&trimmed.to_ascii_uppercase(), "ANALYZE")
+}
+
+/// Single unified row-returning statement classifier shared across Simple Query,
+/// Extended `Describe`, and Extended `Execute` (`SELECT`, `TABLE`, `VALUES`,
+/// parenthesized `(SELECT ...)` / `(VALUES ...)`, `WITH ...`, plain `EXPLAIN`,
+/// and `SHOW BRANCHES`).
+pub(super) fn is_row_returning_sql(sql: &str) -> bool {
+    let trimmed = pg_skip_leading_comments(sql).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if starts_with_icase(trimmed, "SELECT") && trimmed.as_bytes().get(6).is_none_or(|b| !pg_is_identifier_byte(*b)) {
+        return true;
+    }
+    if starts_with_icase(trimmed, "TABLE") && trimmed.as_bytes().get(5).is_some_and(|b| b.is_ascii_whitespace()) {
+        return true;
+    }
+    if starts_with_icase(trimmed, "VALUES")
+        && trimmed
+            .as_bytes()
+            .get(6)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+    {
+        return true;
+    }
+    if trimmed.starts_with('(') {
+        return true;
+    }
+    if starts_with_cte(trimmed) {
+        return true;
+    }
+    if is_plain_explain(trimmed) {
+        return true;
+    }
+    crate::sql::Parser::is_show_branches(trimmed)
+}
+
+/// Quote-, comment-, and parenthesis-aware check for a top-level `RETURNING`
+/// clause on an `INSERT` / `UPDATE` / `DELETE` statement.
+pub(super) fn has_top_level_returning_clause(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < len {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < len && bytes.get(i) != Some(&b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let skip = sql.get(i..).map_or(2, pg_block_comment_len);
+            i = i.saturating_add(skip.max(2));
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if depth == 0 && (b == b'r' || b == b'R') => {
+                let before_ok = i == 0 || bytes.get(i - 1).is_none_or(|p| !pg_is_identifier_byte(*p));
+                let after_ok = bytes.get(i + 9).is_none_or(|n| !pg_is_identifier_byte(*n));
+                if before_ok && after_ok && sql.get(i..i + 9).is_some_and(|w| w.eq_ignore_ascii_case("RETURNING")) {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 /// Split a SQL string on `;` while respecting single-quoted strings,
@@ -7290,7 +8162,11 @@ pub fn sqlstate_for_error(error: &Error) -> &'static str {
             // "some integrity rule, unknown which". PostgreSQL reports a NULL
             // in a NOT NULL / PRIMARY KEY column as 23502, and an ORM branches
             // on 23502 to blame a missing field rather than a conflict.
-            if message.contains(crate::error::NOT_NULL_VIOLATION_MARKER) {
+            if message.contains(crate::error::NOT_NULL_VIOLATION_MARKER)
+                || lower.contains("not null constraint violated")
+                || lower.contains("cannot insert null into column")
+                || (lower.contains("cannot set") && lower.contains("to null"))
+            {
                 sqlstate::NOT_NULL_VIOLATION // 23502
             } else if lower.contains("row-level security") {
                 sqlstate::INSUFFICIENT_PRIVILEGE // 42501
@@ -7694,6 +8570,15 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     //
     // Checked BEFORE the wording arms below: the limiter's message names the
     // tenant, and a tenant id is free text.
+    if message.contains(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE) {
+        return sqlstate::ADMIN_SHUTDOWN; // 57P01
+    }
+    if message.contains(crate::session::role_limits::CONFIGURATION_LIMIT_EXCEEDED_MARKER) {
+        return sqlstate::CONFIGURATION_LIMIT_EXCEEDED; // 53400
+    }
+    if message.contains("audit log is not writable") {
+        return sqlstate::IO_ERROR; // 58030
+    }
     if lower.contains(crate::TENANT_QUOTA_EXCEEDED_MARKER) {
         return sqlstate::CONFIGURATION_LIMIT_EXCEEDED; // 53400
     }
@@ -8092,6 +8977,218 @@ pub(crate) fn detail_hint_for_error(code: &str, error: &Error) -> (Option<String
     }
 }
 
+#[derive(Default)]
+struct StructuredErrorFields {
+    position: Option<i32>,
+    schema_name: Option<String>,
+    table_name: Option<String>,
+    column_name: Option<String>,
+    constraint_name: Option<String>,
+    detail: Option<String>,
+}
+
+fn extract_quoted_after_ci(haystack: &str, needle: &str) -> Option<String> {
+    let lower = haystack.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    let idx = lower.find(&needle_lower)?;
+    let rest = haystack.get(idx + needle.len()..)?.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let inner = rest.get(quote.len_utf8()..)?;
+    let end = inner.find(quote)?;
+    inner.get(..end).map(str::to_string)
+}
+
+fn extract_dml_target_relation(stmt_sql: Option<&str>) -> Option<String> {
+    let sql = pg_skip_leading_comments(stmt_sql?).trim();
+    let rest = if starts_with_icase(sql, "INSERT") {
+        let after_ins = sql.get(6..)?.trim_start();
+        if starts_with_icase(after_ins, "INTO") {
+            after_ins.get(4..)?.trim_start()
+        } else {
+            return None;
+        }
+    } else if starts_with_icase(sql, "UPDATE") {
+        let after_upd = sql.get(6..)?.trim_start();
+        if starts_with_icase(after_upd, "ONLY")
+            && after_upd.get(4..).is_some_and(|r| r.starts_with(char::is_whitespace))
+        {
+            after_upd.get(4..)?.trim_start()
+        } else {
+            after_upd
+        }
+    } else if starts_with_icase(sql, "DELETE") {
+        let after_del = sql.get(6..)?.trim_start();
+        if starts_with_icase(after_del, "FROM") {
+            let after_from = after_del.get(4..)?.trim_start();
+            if starts_with_icase(after_from, "ONLY")
+                && after_from.get(4..).is_some_and(|r| r.starts_with(char::is_whitespace))
+            {
+                after_from.get(4..)?.trim_start()
+            } else {
+                after_from
+            }
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let mut out = String::new();
+    let mut rem = rest;
+    for part_idx in 0..2 {
+        rem = rem.trim_start();
+        if part_idx > 0 {
+            if let Some(after_dot) = rem.strip_prefix('.') {
+                out.push('.');
+                rem = after_dot.trim_start();
+            } else {
+                break;
+            }
+        }
+        if let Some(after_q) = rem.strip_prefix('"') {
+            let end = after_q.find('"')?;
+            out.push_str(after_q.get(..end)?);
+            rem = after_q.get(end + 1..)?;
+        } else {
+            let end = rem
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rem.len());
+            if end == 0 {
+                break;
+            }
+            out.push_str(&rem.get(..end)?.to_ascii_lowercase());
+            rem = rem.get(end..)?;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn compute_syntax_error_position(message: &str, stmt_sql: Option<&str>) -> Option<i32> {
+    let marker_at = message.find("at Line")?;
+    let tail = message.get(marker_at + 7..)?.trim_start_matches([':', ' ']);
+    let (line_part, after_comma) = tail.split_once(',')?;
+    let line_num: usize = line_part.trim().parse().ok()?;
+    let col_tail = after_comma.trim_start();
+    let col_str = col_tail
+        .strip_prefix("Column")?
+        .trim_start_matches([':', ' '])
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?;
+    let col_num: usize = col_str.parse().ok()?;
+    if line_num == 0 || col_num == 0 {
+        return None;
+    }
+    if let Some(sql) = stmt_sql {
+        let mut cur_line = 1usize;
+        let mut char_pos = 1usize;
+        for ch in sql.chars() {
+            if cur_line == line_num {
+                return i32::try_from(char_pos.saturating_add(col_num.saturating_sub(1))).ok();
+            }
+            if ch == '\n' {
+                cur_line += 1;
+            }
+            char_pos += 1;
+        }
+    }
+    if line_num == 1 {
+        return i32::try_from(col_num).ok();
+    }
+    None
+}
+
+fn extract_structured_error_fields(
+    code: &str,
+    message: &str,
+    stmt_sql: Option<&str>,
+    default_schema: &str,
+) -> StructuredErrorFields {
+    let mut fields = StructuredErrorFields::default();
+    if code == "42601" {
+        fields.position = compute_syntax_error_position(message, stmt_sql);
+        return fields;
+    }
+    if !matches!(code, "23502" | "23503" | "23505" | "23514") {
+        return fields;
+    }
+
+    let raw_rel = extract_quoted_after_ci(message, "of relation")
+        .or_else(|| extract_quoted_after_ci(message, "on table"))
+        .or_else(|| extract_quoted_after_ci(message, "referenced by"))
+        .or_else(|| extract_dml_target_relation(stmt_sql));
+
+    if let Some(rel) = raw_rel {
+        match rel.split_once('.') {
+            Some((s, t)) => {
+                fields.schema_name = Some(s.to_string());
+                fields.table_name = Some(t.to_string());
+            }
+            None => {
+                fields.schema_name = Some(default_schema.to_string());
+                fields.table_name = Some(rel);
+            }
+        }
+    }
+
+    fields.column_name = extract_quoted_after_ci(message, "null value in column")
+        .or_else(|| extract_quoted_after_ci(message, "into column"))
+        .or_else(|| {
+            if code == "23502" {
+                extract_quoted_after_ci(message, "column")
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if code == "23505" {
+                let idx = message.find("for columns (")?;
+                let inner = message.get(idx + "for columns (".len()..)?;
+                let cols = inner.get(..inner.find(')')?)?;
+                if !cols.contains(',') {
+                    return Some(cols.trim().trim_matches('"').to_string());
+                }
+                None
+            } else {
+                None
+            }
+        });
+
+    fields.constraint_name = extract_quoted_after_ci(message, "constraint")
+        .or_else(|| extract_quoted_after_ci(message, "on index"))
+        .or_else(|| match code {
+            "23505" => fields.table_name.as_ref().map(|t| format!("{t}_pkey")),
+            "23503" => fields.table_name.as_ref().map(|t| format!("{t}_fkey")),
+            "23514" => fields.table_name.as_ref().map(|t| format!("{t}_check")),
+            _ => None,
+        });
+
+    fields.detail = match code {
+        "23502" => fields
+            .column_name
+            .as_ref()
+            .map(|c| format!("Failing row contains null in column \"{c}\".")),
+        "23505" => fields
+            .constraint_name
+            .as_ref()
+            .map(|n| format!("Key already exists (violates unique constraint \"{n}\").")),
+        "23503" => fields
+            .constraint_name
+            .as_ref()
+            .map(|n| format!("Referential integrity violated on constraint \"{n}\".")),
+        "23514" => fields
+            .constraint_name
+            .as_ref()
+            .map(|n| format!("Failing row violates check constraint \"{n}\".")),
+        _ => None,
+    };
+
+    fields
+}
+
 /// First single-quoted token in an engine error message
 /// (`Table 'users' does not exist` → `users`).
 fn first_single_quoted(message: &str) -> Option<&str> {
@@ -8278,6 +9375,8 @@ mod failed_transaction_state_tests {
         (
             PgConnectionHandler {
                 admin: crate::admin::SessionOrigin::tcp(false),
+                peer_addr: None,
+                database_name: "heliosdb".to_string(),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,
@@ -8428,6 +9527,8 @@ mod show_branches_wire_tests {
         (
             PgConnectionHandler {
                 admin: crate::admin::SessionOrigin::tcp(false),
+                peer_addr: None,
+                database_name: "heliosdb".to_string(),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,
@@ -9091,6 +10192,8 @@ mod md5_auth_wire_tests {
         (
             PgConnectionHandler {
                 admin: crate::admin::SessionOrigin::tcp(false),
+                peer_addr: None,
+                database_name: "heliosdb".to_string(),
                 stream,
                 policy: ConnectionPolicy::embedded_default(&db),
                 idle_guc_overridden: false,

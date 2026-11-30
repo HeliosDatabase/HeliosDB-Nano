@@ -23,9 +23,13 @@ pub enum CopyFormat {
 /// A parsed `COPY` statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CopyStatement {
+    /// Optional schema qualifier (`COPY schema.table ...`).
+    pub schema: Option<String>,
     pub table: String,
     /// Explicit column list, or empty for "all columns in table order".
     pub columns: Vec<String>,
+    /// Query source for `COPY (<query>) TO STDOUT`.
+    pub query: Option<String>,
     /// `true` = `COPY … TO STDOUT`, `false` = `COPY … FROM STDIN`.
     pub to_stdout: bool,
     pub format: CopyFormat,
@@ -37,6 +41,24 @@ pub(crate) struct CopyStatement {
     pub option_error: Option<super::copy_options::CopyOptionError>,
 }
 
+impl CopyStatement {
+    /// SQL-quoted relation reference (`"table"` or `"schema"."table"`).
+    pub(crate) fn quoted_relation(&self) -> String {
+        match &self.schema {
+            Some(s) => format!("{}.{}", quote_ident(s), quote_ident(&self.table)),
+            None => quote_ident(&self.table),
+        }
+    }
+
+    /// Catalog lookup key (`table` or `schema.table`).
+    pub(crate) fn relation_name(&self) -> String {
+        match &self.schema {
+            Some(s) => format!("{s}.{}", self.table),
+            None => self.table.clone(),
+        }
+    }
+}
+
 /// Parse a `COPY` statement that targets STDIN/STDOUT. Returns `None` for any
 /// SQL that is not such a COPY (so the caller falls through to the normal
 /// parse/plan path). Only the STDIN/STDOUT forms are handled here; `COPY …
@@ -44,15 +66,66 @@ pub(crate) struct CopyStatement {
 ///
 /// Grammar accepted:
 ///   COPY <table> [ ( <col> [, <col>]* ) ] (FROM STDIN | TO STDOUT)
+///   COPY ( <query> ) TO STDOUT
 ///        [ [WITH] ( <opt> [, <opt>]* ) ]   -- modern: FORMAT text|csv|binary, …
 ///        [ [WITH] (CSV|BINARY|TEXT) ]       -- legacy bare keyword
 pub(crate) fn parse_copy(sql: &str) -> Option<CopyStatement> {
     let s = sql.trim().trim_end_matches(';').trim();
     let mut rest = strip_kw(s, "COPY")?;
-
-    // table name (up to '(' or whitespace)
     rest = rest.trim_start();
-    let (table, mut rest) = take_ident(rest)?;
+
+    if rest.starts_with('(') {
+        let (inner, after_query) = take_balanced_parens(rest)?;
+        let query_sql = inner.trim().trim_end_matches(';').trim().to_string();
+        if query_sql.is_empty() {
+            return None;
+        }
+        rest = after_query.trim_start();
+        if let Some(r) = strip_kw(rest, "FROM") {
+            let _ = strip_kw(r.trim_start(), "STDIN")?;
+            return Some(CopyStatement {
+                schema: None,
+                table: String::new(),
+                columns: Vec::new(),
+                query: Some(query_sql),
+                to_stdout: false,
+                format: CopyFormat::Text,
+                header: false,
+                freeze: false,
+                option_error: Some(super::copy_options::CopyOptionError {
+                    code: "42601",
+                    message: "COPY (query) FROM STDIN is not supported".to_string(),
+                }),
+            });
+        }
+        let after_to = strip_kw(rest, "TO")?;
+        rest = strip_kw(after_to.trim_start(), "STDOUT")?;
+        let (format, header, freeze, option_error) = match super::copy_options::parse(rest.trim_start(), true) {
+            Ok(o) => (o.format, o.header, o.freeze, None),
+            Err(e) => (CopyFormat::Text, false, false, Some(e)),
+        };
+        return Some(CopyStatement {
+            schema: None,
+            table: String::new(),
+            columns: Vec::new(),
+            query: Some(query_sql),
+            to_stdout: true,
+            format,
+            header,
+            freeze,
+            option_error,
+        });
+    }
+
+    // table name (optionally schema-qualified)
+    let (first_ident, mut rest) = take_ident(rest)?;
+    let (schema, table) = if let Some(after_dot) = rest.strip_prefix('.') {
+        let (second_ident, after_second) = take_ident(after_dot)?;
+        rest = after_second;
+        (Some(first_ident), second_ident)
+    } else {
+        (None, first_ident)
+    };
     rest = rest.trim_start();
 
     // optional column list
@@ -87,14 +160,122 @@ pub(crate) fn parse_copy(sql: &str) -> Option<CopyStatement> {
         Err(e) => (CopyFormat::Text, false, false, Some(e)),
     };
     Some(CopyStatement {
+        schema,
         table,
         columns,
+        query: None,
         to_stdout,
         format,
         header,
         freeze,
         option_error,
     })
+}
+
+/// Extract `(inner, rest_after_close_paren)` from `s` starting with `'('`,
+/// respecting single-quoted strings (`'...'`, `E'...'`), double-quoted identifiers,
+/// dollar-quoted strings, `--` line comments, and nested `/* ... */` block comments.
+fn take_balanced_parens(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(b'(') {
+        return None;
+    }
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let mut depth = 1usize;
+    let mut i = 1usize;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((s.get(1..i)?, s.get(i + 1..)?));
+                }
+                i += 1;
+            }
+            b'\'' => {
+                let escape = i > 0
+                    && bytes.get(i - 1).is_some_and(|c| matches!(*c, b'e' | b'E'))
+                    && (i < 2 || !bytes.get(i - 2).is_some_and(|c| is_ident(*c)));
+                i += 1;
+                while let Some(&inner_b) = bytes.get(i) {
+                    if escape && inner_b == b'\\' {
+                        i += 2;
+                    } else if inner_b == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                while let Some(&inner_b) = bytes.get(i) {
+                    if inner_b == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while bytes.get(i).is_some_and(|c| *c != b'\n') {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let mut cdepth = 1usize;
+                i += 2;
+                while cdepth > 0 {
+                    let Some(&cb) = bytes.get(i) else {
+                        return None;
+                    };
+                    if cb == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        cdepth += 1;
+                        i += 2;
+                    } else if cb == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        cdepth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'$' if i == 0 || !bytes.get(i - 1).is_some_and(|c| is_ident(*c)) => {
+                let start = i + 1;
+                let mut t = start;
+                while bytes.get(t).is_some_and(|c| {
+                    c.is_ascii_alphabetic() || *c == b'_' || *c >= 0x80 || (t > start && c.is_ascii_digit())
+                }) {
+                    t += 1;
+                }
+                if bytes.get(t) == Some(&b'$') {
+                    let tag = s.get(i..=t)?;
+                    let after_open = s.get(t + 1..)?;
+                    let off = after_open.find(tag)?;
+                    i = t + 1 + off + tag.len();
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Strip a leading keyword (case-insensitive) if present at a word boundary.
@@ -113,10 +294,27 @@ fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
 fn take_ident(s: &str) -> Option<(String, &str)> {
     let s = s.trim_start();
     if let Some(after_q) = s.strip_prefix('"') {
-        let end = after_q.find('"')?;
-        return Some((after_q[..end].to_string(), &after_q[end + 1..]));
+        let mut out = String::new();
+        let bytes = after_q.as_bytes();
+        let mut i = 0usize;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                return Some((out, after_q.get(i + 1..)?));
+            }
+            let ch = after_q.get(i..)?.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return None;
     }
-    let end = s.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(s.len());
+    let end = s
+        .find(|c: char| c.is_whitespace() || c == '(' || c == '.')
+        .unwrap_or(s.len());
     if end == 0 {
         return None;
     }

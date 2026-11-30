@@ -185,7 +185,15 @@ impl TypeInference for LogicalExpr {
                     }
                     // Spec P5.2 §2: PostgreSQL's `boolean`; the extended
                     // protocol's Describe advertises it, the session answers it.
-                    "pg_promote" | "pg_catalog.pg_promote" => Ok(DataType::Boolean),
+                    "pg_promote"
+                    | "pg_catalog.pg_promote"
+                    | "pg_cancel_backend"
+                    | "pg_catalog.pg_cancel_backend"
+                    | "pg_terminate_backend"
+                    | "pg_catalog.pg_terminate_backend"
+                    | "hdb_audit_verify" => Ok(DataType::Boolean),
+                    "pg_blocking_pids" | "pg_catalog.pg_blocking_pids" => Ok(DataType::Array(Box::new(DataType::Int4))),
+                    "pg_sleep" | "pg_catalog.pg_sleep" => Ok(DataType::Text),
                     // v01.10: `x op ANY / ALL (array)`.
                     "__hdb_quantified" => Ok(DataType::Boolean),
                     // v01.7: `LIKE … ESCAPE`.

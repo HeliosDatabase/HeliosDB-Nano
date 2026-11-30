@@ -86,12 +86,24 @@
 //! let a new engine inherit a dead one's backends).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicI8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicI8, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
 use dashmap::DashMap;
 
 use crate::sql::SettingValue;
+
+/// PostgreSQL's message for `57P01 admin_shutdown` (`pg_terminate_backend`).
+pub const ADMIN_SHUTDOWN_MESSAGE: &str = "terminating connection due to administrator command";
+
+/// Maximum statement text length stored in [`SessionScopedState::current_query`].
+const ACTIVITY_QUERY_MAX_BYTES: usize = 1024;
+
+fn now_unix_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
 
 /// Sentinel stored in [`SessionScopedState::lastval`] for "no `nextval` has run
 /// in this session". `i64::MIN` is not a value any sequence can serve (a
@@ -183,6 +195,21 @@ pub fn live_backends() -> &'static DashMap<i32, Weak<SessionScopedState>> {
     BACKENDS.get_or_init(DashMap::new)
 }
 
+fn terminated_session_ids() -> &'static dashmap::DashSet<(u64, u64)> {
+    static TERMINATED: std::sync::OnceLock<dashmap::DashSet<(u64, u64)>> = std::sync::OnceLock::new();
+    TERMINATED.get_or_init(dashmap::DashSet::new)
+}
+
+/// Record that `(engine_instance, session_id)` was administratively terminated (`57P01`).
+pub fn mark_session_terminated_id(engine_instance: u64, session_id: u64) {
+    terminated_session_ids().insert((engine_instance, session_id));
+}
+
+/// True if `(engine_instance, session_id)` was administratively terminated (`57P01`).
+pub fn is_session_terminated_id(engine_instance: u64, session_id: u64) -> bool {
+    terminated_session_ids().contains(&(engine_instance, session_id))
+}
+
 /// [`SessionScopedState::cancel_secret`] before the connection armed it.
 const CANCEL_NOT_ARMED: i64 = i64::MIN;
 
@@ -211,20 +238,62 @@ pub(crate) fn live_backend(engine_instance: u64, backend_pid: i32) -> Option<Arc
         .filter(|state| state.engine_instance() == engine_instance)
 }
 
-/// A snapshot of one live backend, in `pg_stat_activity` column order.
+/// A snapshot of one live backend, as `pg_stat_activity` and `hdb_sessions` read it.
 #[derive(Debug, Clone)]
 pub struct BackendSnapshot {
     pub pid: i32,
+    pub database_name: String,
+    pub branch_name: String,
     pub username: String,
     pub application_name: String,
     pub client_addr: Option<String>,
     pub client_port: Option<i32>,
     pub backend_start: i64,
+    pub xact_start_us: Option<i64>,
+    pub query_start_us: Option<i64>,
+    pub state_change_us: i64,
+    pub state: &'static str,
+    pub query: Option<String>,
+    pub wait_event_type: Option<&'static str>,
+    pub wait_event: Option<&'static str>,
+    pub wait_start_us: Option<i64>,
+    pub backend_xid: Option<i32>,
     /// The listener the session arrived on (`admin`, `unix`, `tcp`, `tls`,
-    /// `mysql`), `None` for a backend no listener accepted.
+    /// `mysql`, `http`, `mcp`), `None` for a backend no listener accepted.
     pub listener: Option<&'static str>,
-    /// How it logged in (`peer`, `scram`, `password`, `md5`, `trust`).
+    /// How it logged in (`peer`, `scram`, `password`, `md5`, `trust`, `token`, `stdio`).
     pub auth_method: Option<&'static str>,
+}
+
+/// RAII guard marking a statement as active on a [`SessionScopedState`].
+pub struct StatementActivityGuard {
+    state: Arc<SessionScopedState>,
+    outermost: bool,
+}
+
+impl Drop for StatementActivityGuard {
+    fn drop(&mut self) {
+        if self.outermost {
+            let prev = self.state.active_depth.fetch_sub(1, Ordering::AcqRel);
+            if prev <= 1 {
+                self.state.state_change_us.store(now_unix_micros(), Ordering::Relaxed);
+            }
+        } else {
+            self.state.active_depth.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// RAII guard recording what a backend is waiting on (`Lock` / `relation` / `tuple` / `advisory`).
+pub struct WaitEventGuard {
+    state: Arc<SessionScopedState>,
+}
+
+impl Drop for WaitEventGuard {
+    fn drop(&mut self) {
+        *self.state.wait_event.write() = None;
+        self.state.wait_start_us.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Snapshot the live backends of ONE open database, ordered by pid so the view
@@ -348,6 +417,46 @@ impl BranchBinding {
 /// Session-scoped state shared between the session and the statement currently
 /// running on its behalf. See the module docs for why it is an `Arc` and not a
 /// set of plain `Session` fields.
+/// Per-session PostgreSQL wire output formatting settings (`DateStyle`, `TimeZone`,
+/// `IntervalStyle`, `bytea_output`, `extra_float_digits`, `client_encoding`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WireFormatSettings {
+    pub datestyle: String,
+    pub timezone: String,
+    pub timezone_offset_secs: i32,
+    pub intervalstyle: String,
+    pub bytea_output: String,
+    pub extra_float_digits: i32,
+    pub client_encoding: String,
+}
+
+impl Default for WireFormatSettings {
+    fn default() -> Self {
+        Self {
+            datestyle: "ISO, MDY".to_string(),
+            timezone: "UTC".to_string(),
+            timezone_offset_secs: 0,
+            intervalstyle: "postgres".to_string(),
+            bytea_output: "hex".to_string(),
+            extra_float_digits: 1,
+            client_encoding: "UTF8".to_string(),
+        }
+    }
+}
+
+impl WireFormatSettings {
+    /// True when every wire output formatting knob matches the default fast path.
+    pub fn is_default(&self) -> bool {
+        self.datestyle == "ISO, MDY"
+            && self.timezone == "UTC"
+            && self.timezone_offset_secs == 0
+            && self.intervalstyle == "postgres"
+            && self.bytea_output == "hex"
+            && self.extra_float_digits >= 1
+            && self.client_encoding == "UTF8"
+    }
+}
+
 #[derive(Debug)]
 pub struct SessionScopedState {
     /// Who this session's statements are checked as (the network mark,
@@ -534,6 +643,47 @@ pub struct SessionScopedState {
     cursors: crate::cursor::SessionCursors,
     /// What `pg_prepared_statements` lists for this session.
     prepared: crate::sql_prepared::SessionPrepared,
+    /// Database name reported in `pg_stat_activity.datname` / `hdb_sessions.database_name`.
+    database_name: parking_lot::RwLock<String>,
+    /// Optional listener / auth display override for HTTP and MCP sessions.
+    surface_override: parking_lot::RwLock<Option<(&'static str, &'static str)>>,
+    /// Nesting depth of active statements running on this backend.
+    active_depth: AtomicU32,
+    /// Open transaction state (`0` = none, `1` = open, `2` = aborted).
+    in_txn_state: AtomicU8,
+    /// Active transaction id if open (`0` = none).
+    backend_xid: AtomicI32,
+    /// Unix microseconds when the current transaction started (`0` = none).
+    xact_start_us: AtomicI64,
+    /// Unix microseconds when the current/most recent statement started (`0` = none).
+    query_start_us: AtomicI64,
+    /// Unix microseconds of the last backend state transition.
+    state_change_us: AtomicI64,
+    /// Current or most recent SQL statement text (truncated to `ACTIVITY_QUERY_MAX_BYTES`).
+    current_query: parking_lot::RwLock<String>,
+    /// Active wait event `(wait_event_type, wait_event)`.
+    wait_event: parking_lot::RwLock<Option<(&'static str, &'static str)>>,
+    /// Unix microseconds when the current wait began (`0` = not waiting).
+    wait_start_us: AtomicI64,
+    /// True once `pg_terminate_backend` or `KILL CONNECTION` has signaled this backend.
+    terminated: AtomicBool,
+    /// Per-backend watch notifying async wire loops of administrative termination.
+    terminate_tx: tokio::sync::watch::Sender<bool>,
+    /// Optional teardown hook for non-wire sessions (`EmbeddedDatabase::create_session`, HTTP, MCP).
+    on_terminate: TerminateHook,
+    /// Fast-path mirror (`true` when `wire_format` differs from defaults).
+    wire_format_nondefault: AtomicBool,
+    /// Per-session PostgreSQL wire output formatting settings.
+    wire_format: parking_lot::RwLock<WireFormatSettings>,
+}
+
+#[derive(Default)]
+struct TerminateHook(parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for TerminateHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TerminateHook").field(&self.0.lock().is_some()).finish()
+    }
 }
 
 /// v07.3: a process-wide count of queued statement notices, so the listener's
@@ -566,14 +716,14 @@ impl SessionScopedState {
     /// connection (or, for the handle's own session-less funnel backend, this
     /// `EmbeddedDatabase`) is served by.
     pub fn new_for_engine(engine_instance: u64) -> Arc<Self> {
+        let now_us = now_unix_micros();
+        let backend_start = now_us / 1_000_000;
+        let (terminate_tx, _) = tokio::sync::watch::channel(false);
         let state = Arc::new(Self {
             access: crate::privileges::SessionAccess::default(),
             backend_pid: next_backend_pid(),
             engine_instance,
-            backend_start: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64,
+            backend_start,
             lastval: AtomicI64::new(LASTVAL_UNDEFINED),
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
@@ -607,6 +757,22 @@ impl SessionScopedState {
             notices: parking_lot::Mutex::new(Vec::new()),
             cursors: crate::cursor::SessionCursors::new(engine_instance),
             prepared: crate::sql_prepared::SessionPrepared::default(),
+            database_name: parking_lot::RwLock::new("heliosdb".to_string()),
+            surface_override: parking_lot::RwLock::new(None),
+            active_depth: AtomicU32::new(0),
+            in_txn_state: AtomicU8::new(0),
+            backend_xid: AtomicI32::new(0),
+            xact_start_us: AtomicI64::new(0),
+            query_start_us: AtomicI64::new(0),
+            state_change_us: AtomicI64::new(now_us),
+            current_query: parking_lot::RwLock::new(String::new()),
+            wait_event: parking_lot::RwLock::new(None),
+            wait_start_us: AtomicI64::new(0),
+            terminated: AtomicBool::new(false),
+            terminate_tx,
+            on_terminate: TerminateHook::default(),
+            wire_format_nondefault: AtomicBool::new(false),
+            wire_format: parking_lot::RwLock::new(WireFormatSettings::default()),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
         state
@@ -622,14 +788,14 @@ impl SessionScopedState {
     /// nameless backend that is gone before they can act on it. Its `Drop`
     /// still runs the registry removal, which is a no-op for an unlisted pid.
     pub fn new_request_scoped(engine_instance: u64) -> Arc<Self> {
+        let now_us = now_unix_micros();
+        let backend_start = now_us / 1_000_000;
+        let (terminate_tx, _) = tokio::sync::watch::channel(false);
         Arc::new(Self {
             access: crate::privileges::SessionAccess::default(),
             backend_pid: next_backend_pid(),
             engine_instance,
-            backend_start: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64,
+            backend_start,
             lastval: AtomicI64::new(LASTVAL_UNDEFINED),
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
@@ -664,6 +830,22 @@ impl SessionScopedState {
             notices: parking_lot::Mutex::new(Vec::new()),
             cursors: crate::cursor::SessionCursors::new(engine_instance),
             prepared: crate::sql_prepared::SessionPrepared::default(),
+            database_name: parking_lot::RwLock::new("heliosdb".to_string()),
+            surface_override: parking_lot::RwLock::new(None),
+            active_depth: AtomicU32::new(0),
+            in_txn_state: AtomicU8::new(0),
+            backend_xid: AtomicI32::new(0),
+            xact_start_us: AtomicI64::new(0),
+            query_start_us: AtomicI64::new(0),
+            state_change_us: AtomicI64::new(now_us),
+            current_query: parking_lot::RwLock::new(String::new()),
+            wait_event: parking_lot::RwLock::new(None),
+            wait_start_us: AtomicI64::new(0),
+            terminated: AtomicBool::new(false),
+            terminate_tx,
+            on_terminate: TerminateHook::default(),
+            wire_format_nondefault: AtomicBool::new(false),
+            wire_format: parking_lot::RwLock::new(WireFormatSettings::default()),
         })
     }
 
@@ -894,6 +1076,40 @@ impl SessionScopedState {
         let init = self.initial_isolation_code.load(Ordering::Relaxed);
         self.default_isolation_code.store(init, Ordering::Relaxed);
         self.default_read_only.store(false, Ordering::Relaxed);
+        self.reset_wire_format();
+    }
+
+    /// Return the session's PostgreSQL wire formatting settings (`O(1)` lock-free when default).
+    #[inline]
+    pub fn wire_format(&self) -> WireFormatSettings {
+        if !self.wire_format_nondefault.load(Ordering::Relaxed) {
+            return WireFormatSettings::default();
+        }
+        self.wire_format.read().clone()
+    }
+
+    /// Return `Some(settings)` only when at least one wire formatting setting differs from defaults.
+    #[inline]
+    pub fn wire_format_if_nondefault(&self) -> Option<WireFormatSettings> {
+        if !self.wire_format_nondefault.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = self.wire_format.read();
+        (!guard.is_default()).then(|| guard.clone())
+    }
+
+    /// Update the session's PostgreSQL wire formatting settings.
+    pub fn set_wire_format(&self, next: WireFormatSettings) {
+        let nondefault = !next.is_default();
+        *self.wire_format.write() = next;
+        self.wire_format_nondefault.store(nondefault, Ordering::Relaxed);
+    }
+
+    /// Reset PostgreSQL wire formatting settings back to stock defaults.
+    pub fn reset_wire_format(&self) {
+        if self.wire_format_nondefault.swap(false, Ordering::Relaxed) {
+            *self.wire_format.write() = WireFormatSettings::default();
+        }
     }
 
     /// This session's override for `name`, if it has one.
@@ -1322,21 +1538,190 @@ impl SessionScopedState {
         self.on_branch.load(Ordering::Acquire) && self.branch_engine.load(Ordering::Acquire) == engine_instance
     }
 
+    /// Set the session's logical database name (`pg_stat_activity.datname`).
+    pub fn set_database_name(&self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut slot = self.database_name.write();
+        slot.clear();
+        slot.push_str(trimmed);
+    }
+
+    /// Read the session's logical database name.
+    pub fn database_name(&self) -> String {
+        self.database_name.read().clone()
+    }
+
+    /// Override the display listener and authentication method for HTTP / MCP sessions.
+    pub fn set_surface_override(&self, listener: &'static str, auth: &'static str) {
+        *self.surface_override.write() = Some((listener, auth));
+    }
+
+    /// Read the session's active branch name (`"main"` when on no branch).
+    pub fn branch_name(&self) -> String {
+        if !self.on_branch.load(Ordering::Relaxed) {
+            return "main".to_string();
+        }
+        self.branch
+            .read()
+            .as_ref()
+            .map_or_else(|| "main".to_string(), |binding| binding.name.clone())
+    }
+
+    /// Mark a statement as actively executing on this backend.
+    pub fn begin_statement(self: &Arc<Self>, sql: &str) -> StatementActivityGuard {
+        let prev = self.active_depth.fetch_add(1, Ordering::AcqRel);
+        let outermost = prev == 0;
+        if outermost {
+            let trimmed = sql.trim();
+            if !trimmed.is_empty() {
+                let truncated = truncate_on_char_boundary(trimmed, ACTIVITY_QUERY_MAX_BYTES);
+                let mut q = self.current_query.write();
+                q.clear();
+                q.push_str(truncated);
+            }
+            let now_us = now_unix_micros();
+            self.query_start_us.store(now_us, Ordering::Relaxed);
+            self.state_change_us.store(now_us, Ordering::Relaxed);
+        }
+        StatementActivityGuard {
+            state: Arc::clone(self),
+            outermost,
+        }
+    }
+
+    /// Synchronize the backend's open/aborted transaction state for `pg_stat_activity`.
+    pub fn sync_transaction_state(&self, in_txn: bool, failed: bool, xid: Option<i32>) {
+        let next_state: u8 = if !in_txn {
+            0
+        } else if failed {
+            2
+        } else {
+            1
+        };
+        let prev = self.in_txn_state.swap(next_state, Ordering::AcqRel);
+        if next_state == 0 {
+            self.xact_start_us.store(0, Ordering::Relaxed);
+            self.backend_xid.store(0, Ordering::Relaxed);
+        } else {
+            if prev == 0 {
+                let now_us = now_unix_micros();
+                let _ = self
+                    .xact_start_us
+                    .compare_exchange(0, now_us, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            if let Some(id) = xid {
+                self.backend_xid.store(id, Ordering::Relaxed);
+            }
+        }
+        if prev != next_state {
+            self.state_change_us.store(now_unix_micros(), Ordering::Relaxed);
+        }
+    }
+
+    /// Record that this backend is waiting on an event (`("Lock", "relation" | "tuple" | "advisory")`).
+    pub fn begin_wait(self: &Arc<Self>, event_type: &'static str, event: &'static str) -> WaitEventGuard {
+        let now_us = now_unix_micros();
+        *self.wait_event.write() = Some((event_type, event));
+        self.wait_start_us.store(now_us, Ordering::Relaxed);
+        WaitEventGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    /// Record a wait event on the thread-local backend, if one is installed.
+    pub fn enter_current_wait(event_type: &'static str, event: &'static str) -> Option<WaitEventGuard> {
+        crate::session_scoped_state_tls().map(|s| s.begin_wait(event_type, event))
+    }
+
+    /// Subscribe to administrative termination (`pg_terminate_backend` / `KILL CONNECTION`).
+    pub fn subscribe_terminate(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.terminate_tx.subscribe()
+    }
+
+    /// Register a one-shot teardown hook for non-wire sessions.
+    pub fn set_on_terminate(&self, f: impl FnOnce() + Send + 'static) {
+        *self.on_terminate.0.lock() = Some(Box::new(f));
+    }
+
+    /// Clear any teardown hook (wire sessions manage their own `Drop`).
+    pub fn clear_on_terminate(&self) {
+        *self.on_terminate.0.lock() = None;
+    }
+
+    /// True if administrative termination has been requested on this backend.
+    #[inline]
+    pub fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
+
+    /// Signal administrative termination (`57P01` / `KILL CONNECTION`) on this backend.
+    pub fn request_terminate_now(&self) {
+        self.terminated.store(true, Ordering::Release);
+        self.cancel_requested.store(true, Ordering::Release);
+        let _ = self.terminate_tx.send(true);
+        if let Some(switch) = crate::protocol::mysql::kill::find(self.backend_pid, self.engine_instance) {
+            switch.kill();
+        }
+        if let Some(hook) = self.on_terminate.0.lock().take() {
+            hook();
+        }
+    }
+
     /// One row of `pg_stat_activity`.
     pub fn snapshot(&self) -> BackendSnapshot {
         let port = self.client_port.load(Ordering::Relaxed);
         let origin = self.origin();
+        let override_surface = *self.surface_override.read();
+        let (listener, auth_method) = match override_surface {
+            Some((l, a)) => (Some(l), Some(a)),
+            None => (
+                origin.map(|o| o.listener.as_str()),
+                origin.and_then(|o| o.auth).map(crate::admin::AuthKind::as_str),
+            ),
+        };
+        let active = self.active_depth.load(Ordering::Acquire) > 0;
+        let txn_state = self.in_txn_state.load(Ordering::Acquire);
+        let state = if active {
+            "active"
+        } else {
+            match txn_state {
+                2 => "idle in transaction (aborted)",
+                1 => "idle in transaction",
+                _ => "idle",
+            }
+        };
+        let xact_us = self.xact_start_us.load(Ordering::Relaxed);
+        let query_us = self.query_start_us.load(Ordering::Relaxed);
+        let wait_us = self.wait_start_us.load(Ordering::Relaxed);
+        let wait_pair = *self.wait_event.read();
+        let xid = self.backend_xid.load(Ordering::Relaxed);
+        let query_text = {
+            let q = self.current_query.read();
+            (!q.is_empty()).then(|| q.clone())
+        };
         BackendSnapshot {
             pid: self.backend_pid,
+            database_name: self.database_name.read().clone(),
+            branch_name: self.branch_name(),
             username: self.username.read().clone(),
             application_name: self.application_name.read().clone(),
             client_addr: self.client_addr.read().clone(),
             client_port: (port != 0).then_some(port),
             backend_start: self.backend_start,
-            listener: origin.map(|origin| origin.listener.as_str()),
-            auth_method: origin
-                .and_then(|origin| origin.auth)
-                .map(crate::admin::AuthKind::as_str),
+            xact_start_us: (xact_us > 0).then_some(xact_us),
+            query_start_us: (query_us > 0).then_some(query_us),
+            state_change_us: self.state_change_us.load(Ordering::Relaxed),
+            state,
+            query: query_text,
+            wait_event_type: wait_pair.map(|(t, _)| t),
+            wait_event: wait_pair.map(|(_, e)| e),
+            wait_start_us: (wait_us > 0).then_some(wait_us),
+            backend_xid: (xid > 0).then_some(xid),
+            listener,
+            auth_method,
         }
     }
 }

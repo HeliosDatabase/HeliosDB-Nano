@@ -42,12 +42,15 @@
 //! # }
 //! ```
 
+pub mod functions;
 pub mod isolation;
 mod manager;
+pub mod role_limits;
 pub mod scoped;
 mod types;
 
 pub use isolation::{parse_transaction_modes, TransactionModes};
 pub use manager::{ResourceQuota, SessionManager};
+pub use role_limits::{RoleLimits, RoleLimitsPatch};
 pub use scoped::{BackendSnapshot, BranchBinding, SessionScopedState};
 pub use types::{IsolationLevel, Session, SessionId, SessionStats, User, UserId};

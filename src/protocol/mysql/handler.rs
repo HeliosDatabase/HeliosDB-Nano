@@ -1324,6 +1324,10 @@ pub struct MySqlHandler<S: AsyncRead + AsyncWrite + Unpin + Send> {
     /// The session's cancel request flag (`KILL QUERY`), cleared when a new
     /// command arrives: a request that found nothing running does nothing.
     cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Client socket address captured at accept time.
+    peer_addr: Option<std::net::SocketAddr>,
+    /// SQLSTATE of the last ERR packet sent for audit outcome recording.
+    last_error_state: String,
 }
 
 /// A wire session opened before the connection's handler exists, so that the
@@ -1514,7 +1518,89 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             backend_pid,
             kill_switch,
             cancel_flag,
+            peer_addr: None,
+            last_error_state: String::new(),
         }
+    }
+
+    /// Record the peer socket address captured at `accept` time and publish it
+    /// to `pg_stat_activity` / `hdb_sessions` and the audit log.
+    pub(crate) fn set_peer_address(&mut self, addr: Option<std::net::SocketAddr>) {
+        self.peer_addr = addr;
+        if let Some(a) = addr {
+            let ip = a.ip().to_string();
+            let _ = self
+                .database
+                .set_session_client_address(self.session_id, Some(&ip), i32::from(a.port()));
+        }
+    }
+
+    /// Audit log context for this MySQL connection.
+    pub(super) fn audit_context(&self) -> crate::audit::sink::Context {
+        let session = u64::try_from(self.backend_pid).unwrap_or(self.session_id.0);
+        let branch = self
+            .database
+            .session_manager
+            .get_session(self.session_id)
+            .ok()
+            .map_or_else(|| "main".to_string(), |s| s.read().scoped.branch_name());
+        let client = self.peer_addr.map_or_else(|| "mysql".to_string(), |a| a.to_string());
+        let database = self
+            .current_database
+            .clone()
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "heliosdb".to_string());
+        crate::audit::sink::Context {
+            session,
+            role: self.username.clone().unwrap_or_default(),
+            client,
+            database,
+            branch,
+        }
+    }
+
+    /// Admit the authenticated MySQL login against per-role connection limits and
+    /// the audit log (`[audit] on_error = "refuse"`), publishing database name and
+    /// emitting the `"connect"` audit record.
+    pub(super) async fn admit_mysql_login(&mut self) -> Result<()> {
+        if let Err(e) = crate::audit::sink::preflight(Some(crate::audit::chain::EventClass::Connection)) {
+            let msg = e.to_string();
+            let _ = crate::audit::sink::record_connection(&self.audit_context(), "login failed", &msg, "58030");
+            let _ = self.send_error(1105, "58030", &msg).await;
+            return Err(MySqlError::ConnectionClosed);
+        }
+        if let Err(e) = self
+            .database
+            .set_session_login_user(self.session_id, self.username.clone())
+        {
+            let text = e.to_string();
+            if text.contains(crate::session::role_limits::CONFIGURATION_LIMIT_EXCEEDED_MARKER) {
+                let clean = text
+                    .strip_prefix("Query execution error: ")
+                    .unwrap_or(&text)
+                    .strip_prefix("configuration_limit_exceeded: ")
+                    .unwrap_or(&text)
+                    .to_string();
+                let _ = crate::audit::sink::record_connection(&self.audit_context(), "login failed", &clean, "53400");
+                let _ = self.send_error(1203, "53400", &clean).await;
+                return Err(MySqlError::ConnectionClosed);
+            }
+            return Err(MySqlError::Db(e));
+        }
+        if let Some(ref db_name) = self.current_database {
+            if !db_name.is_empty() {
+                let _ = self.database.set_session_database_name(self.session_id, db_name);
+            }
+        }
+        let detail = if self.auth.is_some() {
+            "listener mysql, authentication password"
+        } else {
+            "listener mysql, authentication trust"
+        };
+        if let Err(e) = crate::audit::sink::record_connection(&self.audit_context(), "connect", detail, "ok") {
+            tracing::error!("audit log: MySQL connection not recorded: {e}");
+        }
+        Ok(())
     }
 
     /// Install the listener's authenticator and say whether this connection's
@@ -1638,8 +1724,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     /// [`Self::handshake_and_authenticate`] after `receive_handshake_response`.
     pub(crate) async fn finish_handshake(&mut self, hs: HandshakeResponse) -> Result<()> {
         self.authenticate(&hs).await?;
-        self.database
-            .set_session_login_user(self.session_id, self.username.clone())?;
+        self.admit_mysql_login().await?;
         // sprinter d03de7fc3b22: the MySQL listener's equivalent of the
         // PostgreSQL startup binding. `CLIENT_CONNECT_WITH_DB` carries the
         // database name in the handshake response, and `authenticate` above has
@@ -1897,13 +1982,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                             }
                             _ => {
                                 error!("Command error: {}", e);
-                                // HDB-008: the catch-all for a statement that
-                                // propagated its error instead of sending its
-                                // own ERR packet. Same MySQL statement-level
-                                // semantics — see `send_statement_error`.
                                 let _ = self.send_statement_error(&e.to_string()).await;
                             }
                         }
+                    }
+                    if self.kill_switch.is_killed() {
+                        info!("MySQL connection {} closed: killed while statement ran", connection_id);
+                        break;
                     }
                 }
                 Err(MySqlError::ConnectionClosed) => {
@@ -1915,6 +2000,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     break;
                 }
             }
+        }
+        if let Err(e) = crate::audit::sink::record_connection(&self.audit_context(), "disconnect", "", "ok") {
+            tracing::error!("audit log: MySQL disconnect not recorded: {e}");
         }
         Ok(())
     }
@@ -1931,15 +2019,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // Trust without an authenticator, the password exchange with one
         // (`handler/login.rs`).
         self.authenticate(&hs).await?;
-        // HDB-009: publish the login user as this session's SQL identity, so
-        // `current_user` / `session_user` / `current_role` answer the name the
-        // client logged in with, this connection's result-cache entries are
-        // keyed to it, and privileges and row-level security see it as the
-        // principal — the same call the PostgreSQL handler makes after its
-        // own authentication. Under `trust` the name is asserted by the
-        // client, not proved.
-        self.database
-            .set_session_login_user(self.session_id, self.username.clone())?;
+        self.admit_mysql_login().await?;
         self.send_ok(0, 0).await?;
         Ok(())
     }
@@ -2064,6 +2144,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     async fn handle_init_db(&mut self, payload: Bytes) -> Result<()> {
         let db_name = String::from_utf8_lossy(&payload).to_string();
         debug!("COM_INIT_DB: {}", db_name);
+        let _ = self.database.set_session_database_name(self.session_id, &db_name);
         self.current_database = Some(db_name);
         // sprinter d03de7fc3b22: `COM_INIT_DB` is the MySQL wire's "switch
         // database", so it re-resolves this connection's tenant. `bind_tenant`
@@ -2171,8 +2252,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         Ok(())
     }
 
-    /// Run one statement of a `COM_QUERY` and answer it.
+    /// Run one statement of a `COM_QUERY`, auditing synchronous & selected classes.
     async fn run_statement(&mut self, raw_statement: &str) -> Result<()> {
+        let raw_sql = super::batch::versioned_set(raw_statement).unwrap_or(raw_statement);
+        let raw_trimmed = super::translator::skip_leading_comments(raw_sql).trim();
+        let is_kill = super::kill::parse_kill(raw_trimmed).is_some();
+        let translated = super::translator::translate(raw_sql);
+        let audit_sql = if super::accounts::parse_account_statement(raw_trimmed).is_some() {
+            raw_trimmed.to_string()
+        } else {
+            super::translator::skip_leading_comments(&translated).trim().to_string()
+        };
+        let class = if is_kill {
+            None
+        } else {
+            crate::audit::sink::recorded_class(&audit_sql)
+        };
+        if let Err(e) = crate::audit::sink::preflight(class) {
+            return self.send_error(1105, "58030", &e.to_string()).await;
+        }
+        self.last_error_state.clear();
+        self.last_row_count = 0;
+        let result = self.run_statement_unaudited(raw_statement).await;
+        if class.is_some() {
+            let outcome = match &result {
+                Err(_) => "error".to_string(),
+                Ok(()) if self.last_was_error && !self.last_error_state.is_empty() => self.last_error_state.clone(),
+                Ok(()) if self.last_was_error => "error".to_string(),
+                Ok(()) => "ok".to_string(),
+            };
+            if let Err(e) =
+                crate::audit::sink::record_statement(&self.audit_context(), &audit_sql, &outcome, self.last_row_count)
+            {
+                tracing::error!("audit log: MySQL statement not recorded: {e}");
+            }
+        }
+        result
+    }
+
+    async fn run_statement_unaudited(&mut self, raw_statement: &str) -> Result<()> {
         self.questions = self.questions.wrapping_add(1);
         // The statement log of a conformance run: `RUST_LOG=mysql_statements=debug`.
         if tracing::enabled!(target: "mysql_statements", tracing::Level::DEBUG) {
@@ -2939,7 +3057,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             ShowKind::Collation => return self.handle_show_collation().await,
             ShowKind::CharacterSet => return self.handle_show_character_set().await,
             ShowKind::Engines => return self.handle_show_engines().await,
-            ShowKind::Processlist => return self.show_processlist().await,
+            ShowKind::Processlist { full } => return self.show_processlist(*full).await,
             ShowKind::Plugins => return self.handle_show_plugins().await,
             ShowKind::Privileges => return self.handle_show_privileges().await,
             ShowKind::Replication => {
@@ -4185,6 +4303,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     async fn send_error(&mut self, code: u16, state: &str, msg: &str) -> Result<()> {
         // An error is the last answer of its query, whatever was to follow.
         self.last_was_error = true;
+        self.last_error_state = state.to_string();
         if tracing::enabled!(target: "mysql_statements", tracing::Level::DEBUG) {
             tracing::debug!(
                 target: "mysql_statements",
@@ -4384,6 +4503,15 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
     // the trigger forms and write routes that are refused.
     if let Some(state) = crate::sql::trigger_exec::sqlstate_for_message(err_msg) {
         return (if state == "0A000" { 1235 } else { 1644 }, state);
+    }
+    if err_msg.contains(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE) {
+        return (1053, "57P01"); // ER_SERVER_SHUTDOWN / admin_shutdown
+    }
+    if err_msg.contains(crate::session::role_limits::CONFIGURATION_LIMIT_EXCEEDED_MARKER) {
+        return (1203, "53400"); // ER_TOO_MANY_USER_CONNECTIONS / configuration_limit_exceeded
+    }
+    if err_msg.contains("audit log is not writable") {
+        return (1105, "58030");
     }
     if err_msg.contains(crate::error::APPLIED_PUBLICATION_FAILURE_MARKER) {
         return (1105, "HY000"); // applied rows: system error, before nested causes

@@ -284,6 +284,7 @@ impl MysqlServer {
         auth: Option<Arc<super::auth::MysqlAuth>>,
         connection_id: u32,
     ) -> super::handler::Result<MySqlHandler<SecureConnection<TcpStream>>> {
+        let peer_addr = stream.peer_addr().ok();
         // The session is opened before the greeting so that the greeting can
         // announce the session's id as the connection id: the number `KILL`
         // and `SHOW PROCESSLIST` use. It ends with the connection, also when
@@ -406,6 +407,7 @@ impl MysqlServer {
             has_tls,
             kx_group,
         );
+        handler.set_peer_address(peer_addr);
         handler.set_auth(auth, transport_secure);
         handler.finish_handshake(hs).await?;
         Ok(handler)

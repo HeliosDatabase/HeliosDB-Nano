@@ -287,6 +287,41 @@ impl ParamScope {
                     }
                 }
             }
+            Expr::Function(func) => {
+                if let sqlparser::ast::FunctionArguments::List(ref list) = func.args {
+                    let raw_name = func
+                        .name
+                        .0
+                        .last()
+                        .map(normalize_ident)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let arg_oids: &[i32] = match raw_name.as_str() {
+                        "pg_cancel_backend" | "pg_blocking_pids" => &[23],
+                        "pg_terminate_backend" => &[23, 20],
+                        "pg_sleep" => &[701],
+                        "pg_advisory_lock"
+                        | "pg_advisory_xact_lock"
+                        | "pg_try_advisory_lock"
+                        | "pg_try_advisory_xact_lock"
+                        | "pg_advisory_unlock" => {
+                            if list.args.len() == 1 {
+                                &[20]
+                            } else {
+                                &[23, 23]
+                            }
+                        }
+                        _ => &[],
+                    };
+                    for (pos, arg) in list.args.iter().enumerate() {
+                        if let sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(e)) = arg {
+                            if let (Some(index), Some(&oid)) = (placeholder_index(e), arg_oids.get(pos)) {
+                                set_oid(oids, index, oid);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }

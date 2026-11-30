@@ -459,6 +459,18 @@ impl PreparedStatementManager {
             .map_lock_err("Failed to acquire read lock on portals")?;
         Ok(portals.len())
     }
+
+    /// True if any bound portal is currently in [`PortalState::Suspended`].
+    pub fn has_suspended_portal(&self) -> bool {
+        self.portals
+            .read()
+            .map(|portals| {
+                portals
+                    .values()
+                    .any(|p| matches!(p.state, PortalState::Suspended { .. }))
+            })
+            .unwrap_or(false)
+    }
 }
 
 impl Default for PreparedStatementManager {
@@ -736,6 +748,10 @@ fn decode_binary_parameter(data: &[u8], type_oid: i32) -> Result<Value> {
             }
             let bytes: [u8; 16] = data.try_into().map_err(|_| Error::protocol("Invalid UUID parameter"))?;
             Ok(Value::Uuid(uuid::Uuid::from_bytes(bytes)))
+        }
+        17 => {
+            // Bytea (raw binary bytes)
+            Ok(Value::Bytes(data.to_vec()))
         }
         25 | 1043 => {
             // Text, Varchar (variable length, UTF-8)

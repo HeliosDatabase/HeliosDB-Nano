@@ -78,14 +78,14 @@ impl McpServerConfig {
                 max_calls: cfg.max_calls,
                 max_concurrent: cfg.max_concurrent,
             },
-            statement_timeout_ms: None,
-            rate_limit_per_minute: None,
+            statement_timeout_ms: cfg.statement_timeout_ms,
+            rate_limit_per_minute: cfg.rate_limit_per_minute,
             branch_quotas: BranchQuotas {
-                max_branches_per_role: Some(16),
-                max_branch_bytes: None,
-                session_branch_ttl_ms: None,
+                max_branches_per_role: cfg.max_branches_per_role.or(Some(16)),
+                max_branch_bytes: cfg.max_branch_bytes,
+                session_branch_ttl_ms: cfg.session_branch_ttl_ms,
             },
-            auto_session_branch: false,
+            auto_session_branch: cfg.auto_session_branch,
             tokens: cfg.tokens.clone(),
             roles: cfg.roles.clone(),
         }
@@ -362,13 +362,20 @@ impl McpSession {
             map.get(&db_id).copied()
         };
         let sid = match existing {
-            Some(sid) if db.session_manager.get_session(sid).is_ok() => sid,
+            Some(sid)
+                if db.session_manager.get_session(sid).is_ok()
+                    && !crate::session::scoped::is_session_terminated_id(db_id, sid.0) =>
+            {
+                sid
+            }
             _ => {
                 let user = self.role.as_deref().unwrap_or("heliosdb");
                 let created = db.create_session(user, IsolationLevel::ReadCommitted)?;
                 if let Some(role) = self.role.as_deref() {
                     db.set_session_login_user(created, Some(role.to_string()))?;
                 }
+                let _ = db.set_session_surface_override(created, "mcp", "token");
+                let _ = db.set_session_database_name(created, "heliosdb");
                 let app = match self.active_branch_info() {
                     Some(info) => format!("mcp:{}:branch={}", self.id, info.branch),
                     None => format!("mcp:{}", self.id),
@@ -1140,10 +1147,16 @@ pub fn auth_from_config(
     db: &EmbeddedDatabase,
     config: &crate::config::McpConfig,
 ) -> Result<Option<super::auth::McpAuth>, GovError> {
-    if config.tokens.is_empty() {
+    if config.enabled == Some(false) {
+        return Err(role_refusal("[mcp] enabled = false".into()));
+    }
+    if let Err(e) = config.validate() {
+        return Err(role_refusal(e.to_string()));
+    }
+    if config.tokens.is_empty() && config.role_tokens.is_empty() {
         return Ok(None);
     }
-    let mut entries: Vec<super::auth::RoleToken> = Vec::with_capacity(config.tokens.len());
+    let mut entries: Vec<super::auth::RoleToken> = Vec::with_capacity(config.tokens.len() + config.role_tokens.len());
     for entry in &config.tokens {
         let text = std::fs::read_to_string(&entry.token_file).map_err(|e| {
             role_refusal(format!(
@@ -1164,6 +1177,24 @@ pub fn auth_from_config(
             ));
         }
         let session = session_from_config(db, config, &entry.role)?;
+        entries.push(super::auth::RoleToken {
+            token: Arc::from(token),
+            session: Arc::new(session),
+        });
+    }
+    for (role, raw_token) in &config.role_tokens {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            return Err(role_refusal(format!(
+                "[mcp.role_tokens] token for role \"{role}\" is empty"
+            )));
+        }
+        if entries.iter().any(|e| e.token.as_ref() == token) {
+            return Err(role_refusal(
+                "[mcp] two tokens are the same: a token maps to exactly one role".into(),
+            ));
+        }
+        let session = session_from_config(db, config, role)?;
         entries.push(super::auth::RoleToken {
             token: Arc::from(token),
             session: Arc::new(session),
