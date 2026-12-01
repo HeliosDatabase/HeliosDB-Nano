@@ -6319,6 +6319,17 @@ impl<'a> Executor<'a> {
         self.transaction
             .is_some_and(|txn| !Self::txn_snapshot_is_statement_fresh(txn) || txn.has_writes_for_table(table))
     }
+
+    /// True when `txn_forces_slow_reads_for_table` can be satisfied by an exact
+    /// index candidate probe + write-set merge instead of a full-table scan:
+    /// - `REPEATABLE READ` / `SERIALIZABLE` (`txn.serializable_txn().is_some()`)
+    /// - Statement-fresh `READ COMMITTED` (`Self::txn_snapshot_is_statement_fresh(txn)`),
+    ///   preserving the R2.3 exclusion of non-refreshing global-slot transactions
+    ///   (`session_id() == None && !is_statement_scoped()`).
+    pub(crate) fn txn_supports_index_probe(&self) -> bool {
+        self.transaction
+            .is_some_and(|txn| txn.serializable_txn().is_some() || Self::txn_snapshot_is_statement_fresh(txn))
+    }
 }
 
 impl Default for Executor<'_> {

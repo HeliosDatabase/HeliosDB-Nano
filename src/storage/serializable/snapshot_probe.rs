@@ -1,10 +1,11 @@
-//! `H1` (Stage B): exact snapshot-validated index probes for `REPEATABLE READ` and `SERIALIZABLE`.
+//! `H1` (Stage B): exact snapshot-validated and statement-fresh index probes for
+//! `REPEATABLE READ`, `SERIALIZABLE`, and `READ COMMITTED` own-write reads.
 //!
 //! Combines ART candidate row IDs with row IDs recorded in `WriteLog` strictly after
-//! `snapshot_ts`, resolves each candidate at `snapshot_ts` via `read_row_version`, and
-//! merges the transaction's own staged writes (honouring `StatementView`). Falls back to
-//! `None` (caller runs the full snapshot scan) whenever the write log carries a `Coarse`,
-//! `Schema`, or overflow entry, or when uncommitted index removals exist on the table.
+//! `snapshot_ts` (for pinned snapshots) or reads committed storage directly (for
+//! statement-fresh `READ COMMITTED`), and merges the transaction's own staged writes
+//! (honouring `StatementView`). Falls back to `None` (caller runs the full scan)
+//! whenever exact reconstruction is unavailable or uncommitted index removals exist.
 
 use std::collections::HashSet;
 
@@ -72,18 +73,73 @@ pub fn probe_rows_at_snapshot(
         }
     }
 
-    if txn.has_writes_for_table(table_name) {
-        let shape = engine
+    merge_txn_writes_for_table(engine, txn, table_name, None, base_tuples)
+}
+
+/// Reconstruct the exact candidate tuples for a statement-fresh `READ COMMITTED`
+/// transaction that has staged writes on `table_name`, combining current ART
+/// candidate `art_row_ids` with `txn`'s staged write set and insert log.
+///
+/// Unlike `probe_rows_at_snapshot`, committed rows are fetched directly from
+/// current row storage (`get_row_by_id`), so this works regardless of whether
+/// `time_travel_enabled` is true or false. Returns `Ok(None)` when exact
+/// reconstruction is unavailable (active branch, uncommitted DDL in `txn`,
+/// uncommitted index removals on `table_name`, or candidate count above
+/// `MAX_SNAPSHOT_PROBE_CANDIDATES`), letting the caller fall back to `txn_base_tuples`.
+pub fn probe_rows_statement_fresh(
+    engine: &StorageEngine,
+    txn: &Transaction,
+    table_name: &str,
+    schema: &crate::Schema,
+    art_row_ids: &[u64],
+) -> Result<Option<Vec<Tuple>>> {
+    if engine.is_branch_active() || txn.is_on_branch() {
+        return Ok(None);
+    }
+    if txn.existing_ddl_journal().is_some_and(|j| !j.is_empty()) {
+        return Ok(None);
+    }
+    if art_row_ids.len() > MAX_SNAPSHOT_PROBE_CANDIDATES {
+        return Ok(None);
+    }
+    if engine.has_uncommitted_index_removals_for_table(table_name) {
+        return Ok(None);
+    }
+
+    let mut base_tuples = Vec::with_capacity(art_row_ids.len());
+    for &row_id in art_row_ids {
+        if txn.is_row_masked_by_ddl(table_name, row_id) {
+            continue;
+        }
+        if let Some(tuple) = engine.get_row_by_id(table_name, row_id, schema)? {
+            base_tuples.push(tuple);
+        }
+    }
+
+    merge_txn_writes_for_table(engine, txn, table_name, Some(schema.columns.len()), base_tuples)
+}
+
+fn merge_txn_writes_for_table(
+    engine: &StorageEngine,
+    txn: &Transaction,
+    table_name: &str,
+    col_count: Option<usize>,
+    base_tuples: Vec<Tuple>,
+) -> Result<Option<Vec<Tuple>>> {
+    if !txn.has_writes_for_table(table_name) {
+        return Ok(Some(base_tuples));
+    }
+    let resolved_cols = col_count.or_else(|| {
+        engine
             .catalog()
             .get_table_schema(table_name)
             .ok()
-            .and_then(|s| engine.row_shape(table_name, s.columns.len()).ok());
-        let merged = match &shape {
-            Some(sh) => txn.merge_with_write_set_shaped(table_name, base_tuples, sh)?,
-            None => txn.merge_with_write_set(table_name, base_tuples)?,
-        };
-        Ok(Some(merged))
-    } else {
-        Ok(Some(base_tuples))
-    }
+            .map(|s| s.columns.len())
+    });
+    let shape = resolved_cols.and_then(|cols| engine.row_shape(table_name, cols).ok());
+    let merged = match &shape {
+        Some(sh) => txn.merge_with_write_set_shaped(table_name, base_tuples, sh)?,
+        None => txn.merge_with_write_set(table_name, base_tuples)?,
+    };
+    Ok(Some(merged))
 }

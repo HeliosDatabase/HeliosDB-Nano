@@ -1479,25 +1479,20 @@ pub struct StorageConfig {
     /// Controls the visibility of concurrent transaction changes.
     /// Default: ReadCommitted (standard PostgreSQL default)
     ///
-    /// NOTE: `SERIALIZABLE` is served as SNAPSHOT ISOLATION — see
+    /// `SERIALIZABLE` uses commit-time read-set and predicate validation
+    /// when `storage.serializable_policy = "enforce"` (the 5.0 default) — see
     /// [`TransactionIsolation::Serializable`] and
     /// [`StorageConfig::serializable_policy`].
     pub transaction_isolation: TransactionIsolation,
-    /// Task #103: what to do when a client asks for `SERIALIZABLE`.
+    /// How a request for `SERIALIZABLE` is served (`storage.serializable_policy`).
     ///
-    /// HeliosDB-Nano implements SNAPSHOT ISOLATION with first-committer-wins
-    /// write-write conflict detection. It does NOT implement SSI: there is no
-    /// read-set tracking anywhere in the engine, so `SERIALIZABLE` and
-    /// `REPEATABLE READ` are the same level and **write skew is not
-    /// prevented**. This knob decides how loudly that is said:
+    /// * `"enforce"` (default) — full commit-time read-set and predicate validation
+    ///   (aborts read-write / write-skew and write-write conflicts with `40001`).
+    /// * `"warn"` — deprecated legacy policy: run as snapshot isolation and emit
+    ///   a wire `WARNING` plus server-log `WARN`.
+    /// * `"error"` — deprecated legacy policy: refuse `BEGIN … ISOLATION LEVEL SERIALIZABLE`.
     ///
-    /// * `"warn"` (default) — run the transaction as snapshot isolation and
-    ///   tell the client: a `WARNING` on the PostgreSQL wire plus a server-log
-    ///   `WARN` line naming write skew.
-    /// * `"error"` — refuse `BEGIN … ISOLATION LEVEL SERIALIZABLE` outright,
-    ///   for deployments that need the real guarantee or nothing.
-    ///
-    /// Default: `Warn`.
+    /// Default: `Enforce`.
     pub serializable_policy: SerializablePolicy,
     /// Deprecated, without effect. Partitioning DDL used to be accepted as
     /// schema only, and this setting chose between a warning and a refusal.

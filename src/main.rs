@@ -2151,7 +2151,8 @@ fn configured_runtime_worker_threads(cli: &Cli) -> Option<usize> {
         }),
         _ => None,
     }?;
-    let loaded = Config::from_file(&config_path).ok()?;
+    let content = std::fs::read_to_string(&config_path).ok()?;
+    let (loaded, _) = Config::load_report(&content).ok()?;
     let n = loaded.performance.worker_threads;
     (n > 0).then_some(n.min(4096))
 }

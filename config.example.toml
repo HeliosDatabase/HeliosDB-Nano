@@ -8,7 +8,7 @@
 # key that parses but that no code acts on are each logged as a WARNING that
 # names them; the server still starts. Set `strict_config = true` (top-level,
 # before any [section]) or pass `start --strict-config` to make any such
-# warning refuse the start. `heliosdb-nano config check --config FILE` runs the
+# warning refuse the start. `heliosdb-nano config check --strict --config FILE` runs the
 # same check without starting a server. This example loads with no warnings.
 #
 # strict_config = false
@@ -122,27 +122,25 @@ query_timeout_ms = 0
 # Currently not implemented, reserved for future use
 statement_timeout_ms = 0
 
-# Transaction isolation level. HeliosDB-Nano implements SNAPSHOT ISOLATION:
-# - "READ_UNCOMMITTED": Not fully supported, maps to READ_COMMITTED
-# - "READ_COMMITTED": Standard PostgreSQL default; fresh snapshot per statement
-# - "REPEATABLE_READ": One snapshot per transaction, first-committer-wins on
-#                      write-write conflicts (loser gets 40001)
-# - "SERIALIZABLE":    ACCEPTED AS A NAME, SERVED AS SNAPSHOT ISOLATION. There
-#                      is no read-set tracking (no SSI), so this is identical to
-#                      REPEATABLE_READ and it does NOT prevent WRITE SKEW: two
-#                      transactions can each read the rows the other is about to
-#                      change and both commit. See serializable_policy below.
+# Transaction isolation level:
+# - "READ_UNCOMMITTED": Maps to READ_COMMITTED (PostgreSQL semantics)
+# - "READ_COMMITTED":   Standard PostgreSQL default; fresh snapshot per statement
+# - "REPEATABLE_READ":  One snapshot per transaction, first-committer-wins on
+#                       write-write conflicts (loser gets SQLSTATE 40001)
+# - "SERIALIZABLE":     Full serializable isolation via commit-time read-set and
+#                       predicate validation when serializable_policy = "enforce"
+#                       (aborts read-write / write-skew and write-write cycles
+#                       with SQLSTATE 40001)
 transaction_isolation = "READ_COMMITTED"
 
-# What to do when a client asks for SERIALIZABLE (task #103):
-# - "warn"  (default) run it as snapshot isolation and say so — a PostgreSQL
-#                     WARNING on the wire naming write skew, plus a server-log
-#                     WARN line.
-# - "error"           refuse `BEGIN ... ISOLATION LEVEL SERIALIZABLE`, for
-#                     deployments that need the real guarantee or nothing.
-# There is no silent-accept value: a client asking for serializability is never
-# left believing it got it. Real SSI is a separate, unshipped milestone.
-serializable_policy = "warn"
+# How `SERIALIZABLE` transactions are served:
+# - "enforce" (default) full commit-time serializable validation (40001 on
+#                       read-write / write-skew and write-write conflicts)
+# - "warn"              deprecated: run as snapshot isolation and emit a
+#                       PostgreSQL WARNING notice + server WARN log
+# - "error"             deprecated: refuse `BEGIN ... ISOLATION LEVEL SERIALIZABLE`
+# There is no silent downgrade value.
+serializable_policy = "enforce"
 # partition_policy is deprecated and has no effect: partitioned tables route
 # rows, are read through their partitions and enforce their bounds
 # (docs/compatibility/partitioning.md). The key ("warn" or "error") is still

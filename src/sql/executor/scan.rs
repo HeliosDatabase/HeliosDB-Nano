@@ -530,6 +530,27 @@ pub(super) fn index_miss_is_authoritative(storage: &crate::storage::StorageEngin
     !storage.has_uncommitted_index_removals_for_table(table_name)
 }
 
+fn probe_slow_txn_rows(
+    storage: &crate::storage::StorageEngine,
+    executor: &Executor,
+    table_name: &str,
+    schema: &Schema,
+    row_ids: &[u64],
+) -> Result<Option<Vec<Tuple>>> {
+    let Some(txn) = executor.transaction() else {
+        return Ok(None);
+    };
+    if txn.serializable_txn().is_some() {
+        crate::storage::serializable::snapshot_probe::probe_rows_at_snapshot(storage, txn, table_name, row_ids)
+    } else if executor.txn_supports_index_probe() {
+        crate::storage::serializable::snapshot_probe::probe_rows_statement_fresh(
+            storage, txn, table_name, schema, row_ids,
+        )
+    } else {
+        Ok(None)
+    }
+}
+
 pub(super) fn try_index_point_lookup_for_scan(
     executor: &Executor,
     input: &LogicalPlan,
@@ -600,7 +621,7 @@ pub(super) fn try_index_point_lookup_for_scan(
         )));
     }
     let slow_txn = executor.txn_forces_slow_reads_for_table(table_name);
-    if slow_txn && executor.transaction().and_then(|t| t.serializable_txn()).is_none() {
+    if slow_txn && !executor.txn_supports_index_probe() {
         return Ok(None);
     }
     if as_of.is_some()
@@ -633,12 +654,7 @@ pub(super) fn try_index_point_lookup_for_scan(
     #[cfg(test)]
     after_scan_layout_check(table_name)?;
     let tuples = if slow_txn {
-        let Some(txn) = executor.transaction() else {
-            return Ok(None);
-        };
-        let Some(probed) =
-            crate::storage::serializable::snapshot_probe::probe_rows_at_snapshot(storage, txn, table_name, &row_ids)?
-        else {
+        let Some(probed) = probe_slow_txn_rows(storage, executor, table_name, schema.as_ref(), &row_ids)? else {
             return Ok(None);
         };
         probed
@@ -821,7 +837,7 @@ pub(super) fn try_index_in_list_for_scan(
         )));
     }
     let slow_txn = executor.txn_forces_slow_reads_for_table(table_name);
-    if slow_txn && executor.transaction().and_then(|t| t.serializable_txn()).is_none() {
+    if slow_txn && !executor.txn_supports_index_probe() {
         return Ok(None);
     }
     if as_of.is_some()
@@ -862,12 +878,7 @@ pub(super) fn try_index_in_list_for_scan(
     }
 
     let tuples = if slow_txn {
-        let Some(txn) = executor.transaction() else {
-            return Ok(None);
-        };
-        let Some(probed) =
-            crate::storage::serializable::snapshot_probe::probe_rows_at_snapshot(storage, txn, table_name, &row_ids)?
-        else {
+        let Some(probed) = probe_slow_txn_rows(storage, executor, table_name, schema.as_ref(), &row_ids)? else {
             return Ok(None);
         };
         probed
@@ -1220,7 +1231,7 @@ pub(super) fn try_index_range_scan_for_scan(
         return Ok(None);
     }
     let slow_txn = executor.txn_forces_slow_reads_for_table(table_name);
-    if slow_txn && executor.transaction().and_then(|t| t.serializable_txn()).is_none() {
+    if slow_txn && !executor.txn_supports_index_probe() {
         return Ok(None);
     }
     if executor.get_cte(table_name).is_some()
@@ -1259,12 +1270,7 @@ pub(super) fn try_index_range_scan_for_scan(
     let fetch_started = std::time::Instant::now();
 
     let tuples = if slow_txn {
-        let Some(txn) = executor.transaction() else {
-            return Ok(None);
-        };
-        let Some(probed) =
-            crate::storage::serializable::snapshot_probe::probe_rows_at_snapshot(storage, txn, table_name, &row_ids)?
-        else {
+        let Some(probed) = probe_slow_txn_rows(storage, executor, table_name, schema.as_ref(), &row_ids)? else {
             return Ok(None);
         };
         probed
