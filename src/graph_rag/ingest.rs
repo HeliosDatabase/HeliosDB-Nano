@@ -10,17 +10,14 @@
 //! The four adapters are:
 //!
 //! * [`ingest_docs`]    — text column → DocSection + DocChunk nodes.
-//!                        Splits on Markdown-style heading boundaries
-//!                        (`# heading`, `## heading`) when `chunk_by =
-//!                        Headings`; otherwise one DocChunk per row.
-//!                        `PART_OF` edges connect chunks to their
-//!                        section.
-//! * [`ingest_email`]   — Email + Person nodes.  AUTHORED_BY /
-//!                        REPLIES_TO / SENT_TO edges.
+//!   Splits on Markdown-style heading boundaries (`# heading`, `## heading`)
+//!   when `chunk_by = Headings`; otherwise one DocChunk per row.
+//!   `PART_OF` edges connect chunks to their section.
+//! * [`ingest_email`]   — Email + Person nodes. AUTHORED_BY / REPLIES_TO / SENT_TO edges.
 //! * [`ingest_issues`]  — Issue + Comment + Person nodes.
-//!                        REPORTED_BY / REPLIES_TO / FIXED_BY edges.
+//!   REPORTED_BY / REPLIES_TO / FIXED_BY edges.
 //! * [`ingest_qa`]      — InvestorQuestion + Answer + Person nodes.
-//!                        ASKS_ABOUT / ANSWERED_BY edges.
+//!   ASKS_ABOUT / ANSWERED_BY edges.
 //!
 //! Idempotent via `source_ref` keys (`doc:<id>`, `email:<mid>`, …).
 
@@ -606,6 +603,7 @@ fn upsert_external_ref(db: &EmbeddedDatabase, target: &str, kind: &str) -> Resul
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

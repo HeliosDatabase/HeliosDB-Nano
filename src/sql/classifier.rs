@@ -41,7 +41,7 @@ pub struct SqlClassification<'a> {
     pub kind: SqlHeadKind,
 }
 
-impl<'a> SqlClassification<'a> {
+impl SqlClassification<'_> {
     /// True for `INSERT`, `UPDATE`, `DELETE`, or `MERGE` (never a utility/tx-control/pragma statement).
     #[inline]
     pub fn is_pure_dml(self) -> bool {

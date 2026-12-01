@@ -628,7 +628,7 @@ fn collect_dir_digests(root: &Path, cur: &Path, out: &mut Vec<PhysicalBackupFile
 fn sha256_file(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path).map_err(|e| Error::storage(format!("cannot open {}: {e}", path.display())))?;
     let mut h = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = f
             .read(&mut buf)

@@ -693,7 +693,7 @@ fn node_text<'a>(n: Node<'_>, src: &'a str) -> Option<&'a str> {
 }
 
 fn first_line(s: &str) -> &str {
-    s.split(|c| c == '\n' || c == '\r')
+    s.split(['\n', '\r'])
         .next()
         .unwrap_or(s)
         .trim_end_matches('{')
@@ -829,6 +829,7 @@ fn go_import(n: Node<'_>, source: &str, refs: &mut Vec<SymbolRef>) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::super::parse;
     use super::*;

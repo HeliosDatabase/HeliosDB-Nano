@@ -472,6 +472,11 @@ impl DdlJournal {
             (stmts, guards)
         };
 
+        if statements.is_empty() {
+            drop(guards);
+            return;
+        }
+
         let _pub_scope = super::layout_epochs::PublicationScope::enter();
         if written_ok {
             for stmt in statements {

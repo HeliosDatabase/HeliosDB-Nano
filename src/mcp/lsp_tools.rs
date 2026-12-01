@@ -265,7 +265,7 @@ fn lsp_hover_schema() -> JsonValue {
 struct DocSymArgs {
     /// File path as it appears in `_hdb_code_files.path`.
     path: String,
-    /// Optional kind filter (e.g. ["function", "struct"]).
+    /// Optional kind filter (e.g. `["function", "struct"]`).
     #[serde(default)]
     kinds: Vec<String>,
 }
@@ -293,8 +293,9 @@ fn lsp_document_symbols_handler(db: Option<&EmbeddedDatabase>, args: JsonValue) 
         .iter()
         .filter_map(|r| value_to_i64(r.values.first()))
         .collect();
-    let mut rows = Vec::new();
-    if !file_ids.is_empty() {
+    let rows = if file_ids.is_empty() {
+        Vec::new()
+    } else {
         let ids_csv = file_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
         let mut sql = format!(
             "SELECT s.node_id, s.qualified, s.name, s.kind, s.signature, s.line_start, s.line_end \
@@ -312,11 +313,11 @@ fn lsp_document_symbols_handler(db: Option<&EmbeddedDatabase>, args: JsonValue) 
         }
         sql.push_str(" ORDER BY s.line_start, s.node_id");
         let params: Vec<Value> = input.kinds.iter().map(|k| Value::String(k.clone())).collect();
-        rows = match db.query_params(&sql, &params) {
+        match db.query_params(&sql, &params) {
             Ok(r) => r,
             Err(e) => return ToolOutcome::err(format!("document_symbols query failed: {e}")),
-        };
-    }
+        }
+    };
     let symbols: Vec<JsonValue> = rows
         .iter()
         .map(|r| {

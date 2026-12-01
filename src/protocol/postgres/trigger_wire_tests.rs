@@ -229,7 +229,7 @@ async fn trigger_errors_carry_their_sqlstate_body() {
         ("DROP FUNCTION audit", "2BP01"),
         // An inline body with a construct that is not taken.
         (
-            "CREATE TRIGGER t BEFORE INSERT ON items FOR EACH ROW BEGIN DECLARE n INT; END",
+            "CREATE TRIGGER t BEFORE INSERT ON items FOR EACH ROW BEGIN SET @x = 1; END",
             "0A000",
         ),
     ] {

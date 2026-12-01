@@ -11,7 +11,7 @@ use super::prepared::decode_parameter;
 use crate::{DataType, Result, Schema, Tuple, Value};
 
 /// PostgreSQL binary COPY file signature (`PGCOPY\n\377\r\n\0`, 11 bytes).
-pub(crate) const PGCOPY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
+pub(super) const PGCOPY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
 
 /// Total fixed header size: 11-byte signature + 4-byte flags + 4-byte extension length.
 const HEADER_FIXED_LEN: usize = 19;
@@ -24,7 +24,7 @@ const CRITICAL_FLAGS_MASK: u32 = 0xFFFF_0000;
 
 /// Structured wire error returned by the binary COPY codec.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CopyBinaryError {
+pub(super) struct CopyBinaryError {
     pub code: &'static str,
     pub message: String,
 }
@@ -79,7 +79,7 @@ pub(super) fn binary_output_codecs(schema: &Schema) -> Vec<ColumnCodec> {
 }
 
 /// Encode the 19-byte binary COPY header (`PGCOPY` signature + flags=0 + ext_len=0).
-pub(crate) fn encode_binary_header() -> Vec<u8> {
+pub(super) fn encode_binary_header() -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_FIXED_LEN);
     out.extend_from_slice(PGCOPY_SIGNATURE);
     out.extend_from_slice(&0i32.to_be_bytes());
@@ -88,7 +88,7 @@ pub(crate) fn encode_binary_header() -> Vec<u8> {
 }
 
 /// Encode the 2-byte binary COPY trailer (`-1i16` = `0xFFFF`).
-pub(crate) fn encode_binary_trailer() -> Vec<u8> {
+pub(super) fn encode_binary_trailer() -> Vec<u8> {
     (-1i16).to_be_bytes().to_vec()
 }
 
@@ -151,7 +151,7 @@ enum DecoderStage {
 }
 
 /// Incremental streaming decoder for `COPY ... FROM STDIN WITH (FORMAT binary)`.
-pub(crate) struct BinaryCopyDecoder {
+pub(super) struct BinaryCopyDecoder {
     col_types: Vec<DataType>,
     col_oids: Vec<i32>,
     max_rows: usize,
@@ -167,7 +167,7 @@ pub(crate) struct BinaryCopyDecoder {
 }
 
 impl BinaryCopyDecoder {
-    pub(crate) fn new(col_types: Vec<DataType>, max_rows: usize, max_record_bytes: usize) -> Self {
+    pub(super) fn new(col_types: Vec<DataType>, max_rows: usize, max_record_bytes: usize) -> Self {
         let col_oids = col_types.iter().map(datatype_to_oid).collect();
         let cap = col_types.len();
         Self {
@@ -221,7 +221,7 @@ impl BinaryCopyDecoder {
     }
 
     /// Push one `CopyData` payload chunk into the decoder.
-    pub(crate) fn push(&mut self, chunk: &[u8]) {
+    pub(super) fn push(&mut self, chunk: &[u8]) {
         if self.error.is_some() || chunk.is_empty() {
             return;
         }
@@ -423,7 +423,7 @@ impl BinaryCopyDecoder {
     }
 
     /// Finish decoding at `CopyDone` and return the decoded rows or the first error.
-    pub(crate) fn finish(self) -> std::result::Result<Vec<Vec<Value>>, CopyBinaryError> {
+    pub(super) fn finish(self) -> std::result::Result<Vec<Vec<Value>>, CopyBinaryError> {
         if let Some(err) = self.error {
             return Err(err);
         }
@@ -495,7 +495,7 @@ fn decode_binary_copy_cell(
 
 /// Build a parameterized `INSERT INTO <rel> (<cols>) VALUES ($1, $2), ...` batch
 /// and flat parameter vector for a slice of binary-decoded rows.
-pub(crate) fn build_parameterized_insert_batch(
+pub(super) fn build_parameterized_insert_batch(
     quoted_rel: &str,
     col_names: &[String],
     rows: &[Vec<Value>],

@@ -143,6 +143,7 @@ fn score(hit: &GraphRagHit, centrality: &Centrality, weight: f32) -> f32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

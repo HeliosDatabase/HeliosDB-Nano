@@ -646,7 +646,7 @@ impl DatabaseInterface for EmbeddedDatabase {
 /// them again: what a dump writes, and the `sql` text the SQLite catalog
 /// names show. Indexes on tables outside `listed` are skipped; what cannot be
 /// written as SQL goes to `not_carried`.
-pub(crate) fn user_index_and_view_dumps(
+pub fn user_index_and_view_dumps(
     storage: &crate::storage::StorageEngine,
     listed: &std::collections::HashSet<&str>,
     not_carried: &mut Vec<String>,

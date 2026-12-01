@@ -651,10 +651,12 @@ impl KeyManager {
         let max_age_secs = guard.rotation_interval_days.saturating_mul(86_400);
         let pct = if guard.reencrypt_cursor.is_none() {
             100u8
-        } else if guard.reencrypt_values_total == 0 {
-            0u8
         } else {
-            ((guard.reencrypt_values_done.saturating_mul(100)) / guard.reencrypt_values_total).min(99) as u8
+            guard
+                .reencrypt_values_done
+                .saturating_mul(100)
+                .checked_div(guard.reencrypt_values_total)
+                .map_or(0u8, |v| v.min(99) as u8)
         };
 
         guard

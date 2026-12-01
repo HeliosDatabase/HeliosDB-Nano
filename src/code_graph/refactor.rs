@@ -227,10 +227,10 @@ fn replace_word(text: &str, old: &str, new: &str) -> (String, usize) {
     let mut i = 0usize;
     let bytes = text.as_bytes();
     while i < bytes.len() {
-        if i + old.len() <= bytes.len() && &bytes[i..i + old.len()] == old.as_bytes() {
-            let before_ok = i == 0 || !is_ident_char(bytes[i - 1]);
-            let after_idx = i + old.len();
-            let after_ok = after_idx == bytes.len() || !is_ident_char(bytes[after_idx]);
+        let after_idx = i + old.len();
+        if bytes.get(i..after_idx) == Some(old.as_bytes()) {
+            let before_ok = i == 0 || !bytes.get(i - 1).copied().is_some_and(is_ident_char);
+            let after_ok = !bytes.get(after_idx).copied().is_some_and(is_ident_char);
             if before_ok && after_ok {
                 out.push_str(new);
                 count += 1;
@@ -238,7 +238,9 @@ fn replace_word(text: &str, old: &str, new: &str) -> (String, usize) {
                 continue;
             }
         }
-        out.push(bytes[i] as char);
+        if let Some(&b) = bytes.get(i) {
+            out.push(b as char);
+        }
         i += 1;
     }
     (out, count)

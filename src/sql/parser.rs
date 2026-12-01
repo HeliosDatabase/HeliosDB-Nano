@@ -114,16 +114,15 @@ impl Parser {
         let mut out = String::with_capacity(len);
         let mut i = 0usize;
 
-        while i < len {
-            let b = bytes[i];
+        while let Some(&b) = bytes.get(i) {
             if b == b'\'' || b == b'"' {
                 let quote = b;
                 let start = i;
                 i += 1;
-                while i < len {
-                    if bytes[i] == quote {
+                while let Some(&cb) = bytes.get(i) {
+                    if cb == quote {
                         i += 1;
-                        if i < len && bytes[i] == quote {
+                        if bytes.get(i) == Some(&quote) {
                             i += 1;
                             continue;
                         }
@@ -138,30 +137,37 @@ impl Parser {
             }
             if b == b'$' {
                 let mut tag_end = i + 1;
-                while tag_end < len && (bytes[tag_end].is_ascii_alphanumeric() || bytes[tag_end] == b'_') {
+                while bytes
+                    .get(tag_end)
+                    .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+                {
                     tag_end += 1;
                 }
-                if tag_end < len && bytes[tag_end] == b'$' {
-                    let tag = &bytes[i..=tag_end];
-                    let start = i;
-                    i = tag_end + 1;
-                    while i + tag.len() <= len {
-                        if &bytes[i..i + tag.len()] == tag {
-                            i += tag.len();
-                            break;
+                if bytes.get(tag_end) == Some(&b'$') {
+                    if let Some(tag) = bytes.get(i..=tag_end) {
+                        let start = i;
+                        i = tag_end + 1;
+                        while let Some(window) = bytes.get(i..i.saturating_add(tag.len())) {
+                            if window == tag {
+                                i += tag.len();
+                                break;
+                            }
+                            i += 1;
                         }
-                        i += 1;
+                        if let Some(seg) = sql.get(start..i.min(len)) {
+                            out.push_str(seg);
+                        }
+                        continue;
                     }
-                    if let Some(seg) = sql.get(start..i.min(len)) {
-                        out.push_str(seg);
-                    }
-                    continue;
                 }
             }
 
-            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_is_ident = i > 0
+                && bytes
+                    .get(i - 1)
+                    .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_');
             if !prev_is_ident {
-                if let Some((consumed, replacement)) = Self::match_row_lock_phrase(&bytes[i..]) {
+                if let Some((consumed, replacement)) = bytes.get(i..).and_then(Self::match_row_lock_phrase) {
                     out.push_str(replacement);
                     i += consumed;
                     continue;
@@ -180,22 +186,22 @@ impl Parser {
 
     fn match_row_lock_phrase(rem: &[u8]) -> Option<(usize, &'static str)> {
         fn next_word(buf: &[u8], mut pos: usize) -> Option<(&[u8], usize)> {
-            while pos < buf.len() && buf[pos].is_ascii_whitespace() {
+            while buf.get(pos).is_some_and(u8::is_ascii_whitespace) {
                 pos += 1;
             }
             let start = pos;
-            while pos < buf.len() && (buf[pos].is_ascii_alphanumeric() || buf[pos] == b'_') {
+            while buf.get(pos).is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_') {
                 pos += 1;
             }
             if pos > start {
-                Some((&buf[start..pos], pos))
+                buf.get(start..pos).map(|s| (s, pos))
             } else {
                 None
             }
         }
 
         let (w1, p1) = next_word(rem, 0)?;
-        if !rem.first().is_some_and(|b| !b.is_ascii_whitespace()) {
+        if rem.first().is_none_or(u8::is_ascii_whitespace) {
             return None;
         }
         if w1.eq_ignore_ascii_case(b"FOR") {
@@ -2998,18 +3004,24 @@ impl Parser {
             // word boundary, immediately followed (after optional whitespace)
             // by '('.
             if (c == b'I' || c == b'i')
-                && i + 8 <= n
-                && bytes[i..i + 8].eq_ignore_ascii_case(b"INHERITS")
-                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+                && bytes
+                    .get(i..i.saturating_add(8))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"INHERITS"))
+                && (i == 0
+                    || !bytes
+                        .get(i - 1)
+                        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_'))
             {
                 let after = i + 8;
-                let right_boundary_ok = after >= n || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                let right_boundary_ok = !bytes
+                    .get(after)
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
                 if right_boundary_ok {
                     let mut j = after;
-                    while j < n && bytes[j].is_ascii_whitespace() {
+                    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                         j += 1;
                     }
-                    if j < n && bytes[j] == b'(' {
+                    if bytes.get(j) == Some(&b'(') {
                         // Balance to the matching ')', skipping quoted spans.
                         // depth is 0 only before the opening paren is counted,
                         // which is the first byte examined here, so the ')'
@@ -3017,15 +3029,14 @@ impl Parser {
                         let mut depth = 0usize;
                         let mut k = j;
                         let mut close = None;
-                        while k < n {
-                            let ck = bytes[k];
+                        while let Some(&ck) = bytes.get(k) {
                             if ck == b'\'' || ck == b'"' {
                                 let q = ck;
                                 k += 1;
-                                while k < n {
-                                    if bytes[k] == q {
+                                while let Some(&qb) = bytes.get(k) {
+                                    if qb == q {
                                         k += 1;
-                                        if k < n && bytes[k] == q {
+                                        if bytes.get(k) == Some(&q) {
                                             k += 1;
                                             continue;
                                         }
@@ -3050,13 +3061,15 @@ impl Parser {
                             // Also drop the whitespace run immediately before
                             // INHERITS so `) INHERITS (p)` collapses to `)`.
                             let mut left = i;
-                            while left > 0 && bytes[left - 1].is_ascii_whitespace() {
+                            while left > 0 && bytes.get(left - 1).is_some_and(u8::is_ascii_whitespace) {
                                 left -= 1;
                             }
-                            let mut out = String::with_capacity(n);
-                            out.push_str(&sql[..left]);
-                            out.push_str(&sql[close + 1..]);
-                            return out;
+                            if let (Some(prefix), Some(suffix)) = (sql.get(..left), sql.get(close + 1..)) {
+                                let mut out = String::with_capacity(n);
+                                out.push_str(prefix);
+                                out.push_str(suffix);
+                                return out;
+                            }
                         }
                     }
                 }
@@ -4013,14 +4026,13 @@ impl Parser {
         let n = bytes.len();
         let mut i = 0;
         // Quote-aware: never rewrite inside '...' (with '' escapes) or "...".
-        while i < n {
-            let b = bytes[i];
+        while let Some(&b) = bytes.get(i) {
             if b == b'\'' {
                 let start = i;
                 i += 1;
-                while i < n {
-                    if bytes[i] == b'\'' {
-                        if i + 1 < n && bytes[i + 1] == b'\'' {
+                while let Some(&cb) = bytes.get(i) {
+                    if cb == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
                             i += 2;
                             continue;
                         }
@@ -4029,22 +4041,34 @@ impl Parser {
                     }
                     i += 1;
                 }
-                result.push_str(&sql[start..i]);
+                if let Some(seg) = sql.get(start..i) {
+                    result.push_str(seg);
+                }
                 continue;
             }
             if b == b'"' {
                 let start = i;
                 i += 1;
-                while i < n && bytes[i] != b'"' {
+                while bytes.get(i).is_some_and(|&cb| cb != b'"') {
                     i += 1;
                 }
                 i = (i + 1).min(n);
-                result.push_str(&sql[start..i]);
+                if let Some(seg) = sql.get(start..i) {
+                    result.push_str(seg);
+                }
                 continue;
             }
-            if i + 7 <= n && bytes[i..i + 7].eq_ignore_ascii_case(b"DECIMAL") {
-                let word_start = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                let word_end = i + 7 >= n || !(bytes[i + 7].is_ascii_alphanumeric() || bytes[i + 7] == b'_');
+            if bytes
+                .get(i..i.saturating_add(7))
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"DECIMAL"))
+            {
+                let word_start = i == 0
+                    || !bytes
+                        .get(i - 1)
+                        .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_');
+                let word_end = !bytes
+                    .get(i + 7)
+                    .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_');
                 if word_start && word_end {
                     result.push_str("NUMERIC");
                     i += 7;
@@ -5724,11 +5748,16 @@ mod tests {
                     .unwrap_or_else(|e| panic!("`{sql}` must parse after GH#27: {e}"));
                 let fks = fk_referred_columns(&stmt);
                 assert_eq!(fks.len(), 1, "{sql}: {fks:?}");
-                assert_eq!(fks[0].0.as_deref(), want_name, "{sql}: constraint name must survive");
+                let first_fk = fks.first();
+                assert_eq!(
+                    first_fk.and_then(|f| f.0.as_deref()),
+                    want_name,
+                    "{sql}: constraint name must survive"
+                );
                 assert!(
-                    fks[0].1.is_empty(),
+                    first_fk.is_some_and(|f| f.1.is_empty()),
                     "{sql}: referred_columns must be EMPTY, got {:?}",
-                    fks[0].1
+                    first_fk.map(|f| &f.1)
                 );
                 assert!(
                     !stmt.to_string().to_ascii_lowercase().contains(FK_DEFAULT_PK_SENTINEL),

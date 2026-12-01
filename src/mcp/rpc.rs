@@ -277,6 +277,7 @@ fn resources_read(db: &EmbeddedDatabase, params: &JsonValue) -> Result<JsonValue
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -360,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_call_db_tool_without_db_is_isError() {
+    fn tools_call_db_tool_without_db_is_is_error() {
         let req = RpcRequest {
             jsonrpc: "2.0".into(),
             id: Some(json!(5)),

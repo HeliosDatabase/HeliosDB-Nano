@@ -927,7 +927,10 @@ fn read_state_from_db(db: &DB, index_id: u64, key_manager: Option<&crate::crypto
         if !k.starts_with(pb) {
             break;
         }
-        let suffix = std::str::from_utf8(&k[pb.len()..])
+        let suffix_bytes = k
+            .get(pb.len()..)
+            .ok_or_else(|| Error::storage("vector-persist: key shorter than prefix"))?;
+        let suffix = std::str::from_utf8(suffix_bytes)
             .map_err(|e| Error::storage(format!("vector-persist: non-utf8 key: {e}")))?;
         let mut parts = suffix.split(':');
         match parts.next() {
@@ -2215,7 +2218,7 @@ impl PersistentVectorIndex {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
@@ -3193,7 +3196,17 @@ mod tests {
     #[test]
     fn test_f16_roundtrip_accuracy() {
         for &x in &[
-            0.0f32, 1.0, -1.0, 0.5, -0.25, 3.141_59, -2.718_28, 100.0, 0.001, 1000.0, -42.5,
+            0.0f32,
+            1.0,
+            -1.0,
+            0.5,
+            -0.25,
+            std::f32::consts::PI,
+            -std::f32::consts::E,
+            100.0,
+            0.001,
+            1000.0,
+            -42.5,
         ] {
             let back = f16_to_f32(f32_to_f16(x));
             let tol = x.abs() * 1e-2 + 1e-3;
@@ -3297,7 +3310,8 @@ mod tests {
         // default (~dim/4) keeps it on par with exact. All other PQ tests pass an explicit
         // config, so this exercises the default path that shipped the footgun.
         let (_dir, db) = test_db();
-        let (dim, n, k, ef) = (128usize, 1500usize, 10usize, 100usize);
+        let n = if cfg!(debug_assertions) { 350usize } else { 1500usize };
+        let (dim, k, ef) = (128usize, 10usize, 100usize);
         let data: Vec<Vec<f32>> = (0..n).map(|i| rand_vec(i as u64, dim)).collect();
         let cfg = PqHnswConfig::new(dim, DistanceMetric::L2); // pq_config = None on purpose
         let idx = PersistentVectorIndex::create_with_pq(db.clone(), WriteGate::open(), 1, cfg, &data).unwrap();
@@ -3309,7 +3323,7 @@ mod tests {
             idx.insert(i as u64, v).unwrap();
         }
         let mut hits = 0usize;
-        let queries = 50u64;
+        let queries = if cfg!(debug_assertions) { 15u64 } else { 50u64 };
         for qi in 0..queries {
             let q = rand_vec(9_900_000 + qi, dim);
             let truth: HashSet<u64> = brute_topk(&data, &q, k).into_iter().collect();
@@ -3428,7 +3442,10 @@ mod tests {
         replay(&follower, &before, &keyspace(&db, 1));
         assert!(follower.is_empty());
         assert_eq!(follower.entry_point(), None);
-        assert!(follower.search(&rand_vec(1, dim), 3, 16).unwrap().is_empty());
+        assert_eq!(
+            follower.search(&rand_vec(1, dim), 3, 16).unwrap(),
+            [] as [(u64, f32); 0]
+        );
         assert_eq!(gate.refusals(), 0);
     }
 

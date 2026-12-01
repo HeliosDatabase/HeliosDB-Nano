@@ -3718,11 +3718,16 @@ where
             self.send_command_complete("RESET").await?;
             self.send_ready_for_query().await?;
             return Ok(());
-        } else if starts_with_icase(trimmed, "SHOW ")
-            && !crate::sql::Parser::is_show_branches(trimmed)
-            && !crate::sql::Parser::is_cluster_status(trimmed)
-            && !crate::sql::Parser::is_show_topology(trimmed)
-        {
+        } else if starts_with_icase(trimmed, "SHOW ") && !crate::sql::Parser::is_show_branches(trimmed) && {
+            #[cfg(feature = "ha-tier1")]
+            {
+                !crate::sql::Parser::is_cluster_status(trimmed) && !crate::sql::Parser::is_show_topology(trimmed)
+            }
+            #[cfg(not(feature = "ha-tier1"))]
+            {
+                true
+            }
+        } {
             // Handle SHOW commands for client compatibility
             let param = trimmed[5..].trim().trim_end_matches(';').trim();
             if param.eq_ignore_ascii_case("all") {
@@ -5924,8 +5929,7 @@ where
             .database
             .session_manager
             .get_session(self.session_id)
-            .ok()
-            .is_some_and(|s| s.read().scoped.take_cancel_request());
+            .is_ok_and(|s| s.read().scoped.take_cancel_request());
         local_cancelled || session_cancelled
     }
 
@@ -7464,10 +7468,9 @@ fn pg_contains_keyword(upper: &str, word: &str) -> bool {
 /// do; a false FALSE would silently leave a write outside the block — the bug
 /// this whole item is about.
 ///
-/// DDL (`CREATE` / `ALTER` / `DROP`) answers FALSE because it is NOT
-/// transactional in this engine: it auto-commits even inside a session
-/// transaction (`test_ddl_in_transaction_rollback_is_not_undone`), so the block
-/// could never undo it anyway.
+/// Transactional DDL (`CREATE` / `ALTER` / `DROP` / `COMMENT` / `GRANT` / `REVOKE`)
+/// answers TRUE (`test_ddl_in_transaction_rollback_is_undone`), opening the implicit
+/// block so multi-statement batches stage and roll back atomically.
 /// GH#40: is `word` the statement's first keyword (followed by whitespace,
 /// `;` or the end)?
 fn pg_first_word_is(stmt: &str, word: &str) -> bool {
@@ -7562,8 +7565,14 @@ mod statement_write_classifier_tests {
         for sql in [
             "CREATE TABLE staging AS SELECT * FROM orders",
             "CREATE TABLE t (id INT)",
+            "ALTER TABLE t ADD COLUMN b INT",
+            "DROP TABLE t",
             "CREATE INDEX i ON t (id)",
             "CREATE VIEW v AS TABLE t",
+            "create materialized view mv as select 1",
+            "COMMENT ON TABLE items IS 'x'",
+            "GRANT SELECT ON items TO alice",
+            "REVOKE SELECT ON items FROM alice",
             "SELECT pg_advisory_xact_lock(72707369)",
             "SELECT pg_try_advisory_xact_lock(1)",
             "SELECT * INTO copy_t FROM t",
@@ -7571,8 +7580,9 @@ mod statement_write_classifier_tests {
             assert!(can_write(sql), "{sql:?} must open the implicit block");
         }
         for sql in [
-            "create materialized view mv as select 1",
             "CREATE DATABASE db2",
+            "ALTER SYSTEM SET shared_buffers = '64MB'",
+            "REFRESH MATERIALIZED VIEW mv",
             "VACUUM",
             "SELECT pg_advisory_lock(1)",
         ] {
@@ -7614,14 +7624,7 @@ mod statement_write_classifier_tests {
             "DEALLOCATE p",
             "LISTEN chan",
             "UNLISTEN chan",
-            // GH#40: `NOTIFY chan` moved to the test below — it is delivered
-            // when its transaction commits, so it opens the implicit block.
-            "COMMENT ON TABLE items IS 'x'",
-            "GRANT SELECT ON items TO alice",
-            "REVOKE SELECT ON items FROM alice",
-            "CREATE TABLE t (id INT)",
-            "ALTER TABLE t ADD COLUMN b INT",
-            "DROP TABLE t",
+            "REFRESH MATERIALIZED VIEW mv",
             "SAVEPOINT sp1",
             "RELEASE SAVEPOINT sp1",
             "BEGIN",
@@ -7664,7 +7667,6 @@ mod statement_write_classifier_tests {
             "COPY items FROM STDIN",
             "CALL do_work()",
             "DO $$ BEGIN INSERT INTO items VALUES (1); END $$",
-            "REFRESH MATERIALIZED VIEW mv",
             "LOCK TABLE items",
             "EXECUTE p",
             // SELECT INTO and the data-modifying CTE forms.
@@ -9232,15 +9234,14 @@ fn compute_syntax_error_position(message: &str, stmt_sql: Option<&str>) -> Optio
     }
     if let Some(sql) = stmt_sql {
         let mut cur_line = 1usize;
-        let mut char_pos = 1usize;
-        for ch in sql.chars() {
+        for (idx, ch) in sql.chars().enumerate() {
             if cur_line == line_num {
+                let char_pos = idx.saturating_add(1);
                 return i32::try_from(char_pos.saturating_add(col_num.saturating_sub(1))).ok();
             }
             if ch == '\n' {
                 cur_line += 1;
             }
-            char_pos += 1;
         }
     }
     if line_num == 1 {
@@ -9999,24 +10000,24 @@ mod sqlstate_mapping_unit_tests {
         db.execute_in_session(a, "UPDATE t40001 SET v = 101 WHERE id = 1")
             .unwrap();
         db.commit_transaction_for_session(a).unwrap();
-        db.execute_in_session(b, "UPDATE t40001 SET v = 150 WHERE id = 1")
-            .unwrap();
-        let err = db
-            .commit_transaction_for_session(b)
-            .expect_err("conflicting commit must fail");
+        let err = match db.execute_in_session(b, "UPDATE t40001 SET v = 150 WHERE id = 1") {
+            Err(e) => e,
+            Ok(_) => db
+                .commit_transaction_for_session(b)
+                .expect_err("conflicting commit must fail"),
+        };
 
         let code = sqlstate_for_error(&err);
         assert_eq!(code, "40001", "got error: {err}");
         let (detail, hint) = detail_hint_for_error(code, &err);
         assert!(detail.is_some());
+        let hint_lc = hint.as_deref().unwrap_or_default().to_ascii_lowercase();
         assert!(
-            hint.as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .contains("retry"),
+            hint_lc.contains("retry") || hint_lc.contains("retried"),
             "hint must suggest retrying; got {hint:?}"
         );
 
+        let _ = db.rollback_transaction_for_session(b);
         db.destroy_session(a).unwrap();
         db.destroy_session(b).unwrap();
     }

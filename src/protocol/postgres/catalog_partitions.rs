@@ -10,13 +10,13 @@ use super::catalog::PgCatalog;
 use crate::storage::partition_catalog;
 use crate::{Column, DataType, Result, Schema, Tuple, Value};
 
-/// The quoted number after `marker` in `query`.
-fn oid_after(query: &str, marker: &str) -> Option<usize> {
+/// Resolve the table named by a quoted `pg_class.oid` after `marker` in `query`.
+fn table_for_oid_after(storage: &crate::storage::StorageEngine, query: &str, marker: &str) -> Option<String> {
     let start = query.find(marker)?;
     let after = query.get(start + marker.len()..)?;
     let end = after.find('\'')?;
-    let oid: usize = after.get(..end)?.trim().parse().ok()?;
-    oid.checked_sub(16384)
+    let oid: i64 = after.get(..end)?.trim().parse().ok()?;
+    crate::sql::phase3::system_views::pg_table_name_for_oid(storage, oid)
 }
 
 fn display(name: &str) -> String {
@@ -31,14 +31,13 @@ impl PgCatalog {
             return Ok(None);
         };
         let storage = &db.storage;
-        let tables = storage.catalog().list_tables()?;
         let detach_pending = query_lower.contains("inhdetachpending");
 
         // The partition key of a partitioned table:
         //   SELECT pg_catalog.pg_get_partkeydef('<oid>'::pg_catalog.oid);
         if query_lower.contains("pg_get_partkeydef('") && !query_lower.contains(" from ") {
-            let key = match oid_after(query_lower, "pg_get_partkeydef('").and_then(|i| tables.get(i)) {
-                Some(table) => partition_catalog::partitioned_table(storage, table)?.map(|t| t.key.definition()),
+            let key = match table_for_oid_after(storage, query_lower, "pg_get_partkeydef('") {
+                Some(table) => partition_catalog::partitioned_table(storage, &table)?.map(|t| t.key.definition()),
                 None => None,
             };
             let columns = vec![Column::new("pg_get_partkeydef", DataType::Text)];
@@ -61,8 +60,8 @@ impl PgCatalog {
             }
             columns.push(Column::new("pg_get_expr", DataType::Text));
             let mut rows = Vec::new();
-            let parent = oid_after(query_lower, "i.inhparent = '").and_then(|i| tables.get(i));
-            if let Some(table) = match parent {
+            let parent = table_for_oid_after(storage, query_lower, "i.inhparent = '");
+            if let Some(table) = match parent.as_deref() {
                 Some(parent) => partition_catalog::partitioned_table(storage, parent)?,
                 None => None,
             } {
@@ -106,9 +105,9 @@ impl PgCatalog {
                 columns.push(Column::new("pg_get_partition_constraintdef", DataType::Text));
             }
             let mut rows = Vec::new();
-            if let Some(child) = oid_after(query_lower, "c.oid = '").and_then(|i| tables.get(i)) {
-                if let Some(parent) = partition_catalog::parent_of(storage, child)? {
-                    let bound = partition_catalog::bound_text(storage, child)?.unwrap_or_default();
+            if let Some(child) = table_for_oid_after(storage, query_lower, "c.oid = '") {
+                if let Some(parent) = partition_catalog::parent_of(storage, &child)? {
+                    let bound = partition_catalog::bound_text(storage, &child)?.unwrap_or_default();
                     let mut values = vec![Value::String(display(&parent)), Value::String(bound)];
                     if detach_pending {
                         values.push(Value::Boolean(false));

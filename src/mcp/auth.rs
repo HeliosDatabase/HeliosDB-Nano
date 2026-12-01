@@ -246,6 +246,7 @@ async fn enforce(auth: &McpAuth, scope: Scope, req: Request, next: Next) -> Resu
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;

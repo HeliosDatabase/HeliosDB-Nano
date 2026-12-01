@@ -145,10 +145,9 @@ fn hdb002_explicit_cast_and_quoted_lexemes() {
 // 3. `tsquery` has the same input rule
 // ===========================================================================
 
-/// `'fox & dog'::tsquery` failed identically before the fix. The boolean
-/// operators are term separators in Nano (docs/compatibility/fts.md), which is
-/// what `to_tsquery` already did — the point here is that the LITERAL is
-/// accepted at all.
+/// `'fox & dog'::tsquery` failed identically before the fix. In 5.0 `&` is
+/// evaluated as true PostgreSQL conjunction (`fox` AND `dog`), while the text
+/// literal and `::tsquery` cast remain directly assignable.
 #[test]
 fn hdb002_tsquery_literal_and_cast() {
     let db = mem_db();
@@ -158,8 +157,12 @@ fn hdb002_tsquery_literal_and_cast() {
         .expect("*** a text tsquery literal must be assignable");
 
     assert!(
-        scalar_bool(&db, "SELECT to_tsvector('the quick fox') @@ query FROM q"),
-        "the stored query must match a document containing `fox`"
+        scalar_bool(&db, "SELECT to_tsvector('the quick fox and dog') @@ query FROM q"),
+        "the stored AND query must match a document containing both `fox` and `dog`"
+    );
+    assert!(
+        !scalar_bool(&db, "SELECT to_tsvector('the quick fox') @@ query FROM q"),
+        "the stored AND query must NOT match a document missing `dog`"
     );
     assert!(
         !scalar_bool(&db, "SELECT to_tsvector('x') @@ 'fox'::tsquery"),

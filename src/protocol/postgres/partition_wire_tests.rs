@@ -361,8 +361,20 @@ fn psql_describe_sees_partitioned_tables_and_partitions() {
         let db = partitioned_db();
         db.execute("CREATE TABLE m_d PARTITION OF m DEFAULT").unwrap();
         db.execute("CREATE TABLE plain (id INT)").unwrap();
-        let tables = db.storage.catalog().list_tables().unwrap();
-        let oid = |name: &str| 16384 + tables.iter().position(|t| t == name).unwrap();
+        let oid = |name: &str| -> usize {
+            let res = db
+                .query(
+                    &format!("SELECT oid FROM pg_catalog.pg_class WHERE relname = '{name}'"),
+                    &[],
+                )
+                .unwrap();
+            match &res[0].values[0] {
+                crate::Value::Int4(n) => usize::try_from(*n).unwrap(),
+                crate::Value::Int8(n) => usize::try_from(*n).unwrap(),
+                crate::Value::String(s) => s.parse::<usize>().unwrap(),
+                other => panic!("unexpected oid value for {name}: {other:?}"),
+            }
+        };
         let (mut handler, mut client) = test_handler(Arc::clone(&db));
 
         // psql's `\d <table>` header query

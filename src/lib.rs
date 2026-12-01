@@ -5721,7 +5721,11 @@ impl EmbeddedDatabase {
             return true;
         }
         let trimmed = sql.trim_start();
-        if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"EXPLAIN") {
+        if trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"EXPLAIN"))
+        {
             return true;
         }
         sql.as_bytes()
@@ -18014,7 +18018,7 @@ impl EmbeddedDatabase {
                     self.deferred_fk_checks.lock().clear();
                     return Err(e);
                 }
-                let had_ddl = !txn.ddl_journal().is_empty();
+                let had_ddl = txn.existing_ddl_journal().is_some_and(|j| !j.is_empty());
                 if let Err(e) = self.commit_owned_statement(txn, undo_txn_id) {
                     drop(census_hold);
                     drop(row_hold);
@@ -22540,6 +22544,7 @@ impl EmbeddedDatabase {
     /// This method prevents SQL injection by treating parameters as data, not code.
     /// Even malicious input like `"'; DROP TABLE users; --"` is safely handled.
     pub fn execute_params(&self, sql: &str, params: &[Value]) -> Result<u64> {
+        #[cfg(feature = "ha-tier1")]
         if params.is_empty() {
             if let Some(count) = self.try_handle_online_ha_statement(sql)? {
                 return Ok(count);
@@ -23479,7 +23484,7 @@ impl EmbeddedDatabase {
                     self.deferred_fk_checks.lock().clear();
                     return Err(e);
                 }
-                let had_ddl = !txn.ddl_journal().is_empty();
+                let had_ddl = txn.existing_ddl_journal().is_some_and(|j| !j.is_empty());
                 if let Err(e) = self.commit_owned_statement(txn, undo_txn_id) {
                     drop(census_hold);
                     drop(row_hold);
@@ -29204,7 +29209,7 @@ impl EmbeddedDatabase {
         if self.storage.config().storage.serializable_policy != crate::config::SerializablePolicy::Enforce {
             return false;
         }
-        self.session_manager.get_session(session_id).ok().is_some_and(|lock| {
+        self.session_manager.get_session(session_id).is_ok_and(|lock| {
             let s = lock.read();
             s.default_isolation == crate::session::IsolationLevel::Serializable && !s.default_read_only
         })
@@ -31555,6 +31560,7 @@ impl EmbeddedDatabase {
     /// This method prevents SQL injection by treating parameters as data, not code.
     /// Even malicious input is safely handled as a literal value.
     pub fn query_params(&self, sql: &str, params: &[Value]) -> Result<Vec<Tuple>> {
+        #[cfg(feature = "ha-tier1")]
         if params.is_empty() {
             if let Some((rows, _)) = self.try_handle_online_ha_query(sql)? {
                 return Ok(rows);
@@ -36123,10 +36129,11 @@ impl EmbeddedDatabase {
                     return Ok(false);
                 }
                 let schema = self.storage.catalog().get_table_schema(table_name)?;
+                let first_col = column_names.first().map(String::as_str).unwrap_or("");
                 let col_idx = schema
                     .columns
                     .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(&column_names[0]));
+                    .position(|c| c.name.eq_ignore_ascii_case(first_col));
                 for row_id in row_ids {
                     let row_opt = match active_txn {
                         Some(txn) => match txn.staged_row_state(table_name, row_id)? {
@@ -40062,38 +40069,25 @@ mod tests {
     /// limitation read as "covered".
     ///
     /// Why it behaves this way: the `CreateTable` arm of
-    /// `execute_in_transaction_inner` holds the transaction but calls
-    /// `catalog.create_table(...)` directly, and `Catalog::drop_table` issues
-    /// its own `db.write(batch)` — neither goes through the transaction's write
-    /// set. Making DDL transactional means routing every catalog write in BOTH
-    /// executor families through the write set; that is a milestone, not a
-    /// patch. Until it ships, this test is the contract. If someone makes DDL
-    /// transactional, this test SHOULD fail — invert it then, do not delete it.
+    /// DDL inside an explicit transaction block is staged in `DdlJournal` and
+    /// rolled back atomically by `ROLLBACK` (`CREATE TABLE` vanishes; `DROP TABLE`
+    /// restores both the table definition and its rows).
     #[test]
-    fn test_ddl_in_transaction_rollback_is_not_undone() {
+    fn test_ddl_in_transaction_rollback_is_undone() {
         let db = EmbeddedDatabase::new_in_memory().unwrap();
 
-        // ---- CREATE TABLE auto-commits; the DML in the same block does not.
+        // ---- CREATE TABLE and DML in the same block are both undone by ROLLBACK.
         db.execute("BEGIN").unwrap();
         db.execute("CREATE TABLE ddl_rb (id INT, val TEXT)").unwrap();
         db.execute("INSERT INTO ddl_rb VALUES (1, 'hello')").unwrap();
         db.execute("ROLLBACK").unwrap();
 
-        let after_rollback = db.query("SELECT * FROM ddl_rb", &[]);
-        let rows = after_rollback.expect(
-            "DDL is not transactional: CREATE TABLE auto-commits, so the table must still exist \
-             after ROLLBACK (if this now errors, DDL became transactional — update the docs too)",
-        );
-        assert_eq!(
-            rows.len(),
-            0,
-            "the INSERT is ordinary DML and IS rolled back by ROLLBACK, even though the \
-             CREATE TABLE in the same block is not"
+        assert!(
+            db.query("SELECT * FROM ddl_rb", &[]).is_err(),
+            "CREATE TABLE inside BEGIN ... ROLLBACK must be undone"
         );
 
-        // ---- DROP TABLE inside a transaction is permanent. This is the
-        //      user-facing harm: `BEGIN; DROP TABLE orders; ROLLBACK;` destroys
-        //      the table and its rows with no way back.
+        // ---- DROP TABLE inside BEGIN ... ROLLBACK preserves the table and its rows.
         db.execute("CREATE TABLE ddl_drop (id INT)").unwrap();
         db.execute("INSERT INTO ddl_drop VALUES (1)").unwrap();
         assert_eq!(db.query("SELECT * FROM ddl_drop", &[]).unwrap().len(), 1);
@@ -40102,15 +40096,10 @@ mod tests {
         db.execute("DROP TABLE ddl_drop").unwrap();
         db.execute("ROLLBACK").unwrap();
 
-        match db.query("SELECT * FROM ddl_drop", &[]) {
-            Err(_) => {} // documented behaviour: the table is gone for good
-            Ok(rows) => panic!(
-                "ROLLBACK appears to have undone DROP TABLE ({} rows readable). DDL became \
-                 transactional — invert this assertion and correct README.md, docs/ and the \
-                 heliosdb-nano-transactions skill, which all state that it is not.",
-                rows.len()
-            ),
-        }
+        let rows = db
+            .query("SELECT * FROM ddl_drop", &[])
+            .expect("ROLLBACK must undo DROP TABLE and preserve existing rows");
+        assert_eq!(rows.len(), 1);
     }
 
     #[test]

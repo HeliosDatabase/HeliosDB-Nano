@@ -38,7 +38,7 @@ pub(crate) struct CopyStatement {
     /// `FREEZE`: accepted with a notice; it has no effect here.
     pub freeze: bool,
     /// The option list was refused: the handler answers with this error and runs nothing.
-    pub option_error: Option<super::copy_options::CopyOptionError>,
+    pub(super) option_error: Option<super::copy_options::CopyOptionError>,
 }
 
 impl CopyStatement {
@@ -241,9 +241,7 @@ fn take_balanced_parens(s: &str) -> Option<(&str, &str)> {
                 let mut cdepth = 1usize;
                 i += 2;
                 while cdepth > 0 {
-                    let Some(&cb) = bytes.get(i) else {
-                        return None;
-                    };
+                    let &cb = bytes.get(i)?;
                     if cb == b'/' && bytes.get(i + 1) == Some(&b'*') {
                         cdepth += 1;
                         i += 2;

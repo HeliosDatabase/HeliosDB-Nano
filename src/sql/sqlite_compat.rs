@@ -286,6 +286,229 @@ pub fn parse_pragma(sql: &str) -> Option<(String, Option<String>)> {
     Some((rest.to_string(), None))
 }
 
+const UNIX_EPOCH_JULIAN_DAY: f64 = 2_440_587.5;
+
+fn parse_sqlite_datetime_arg(v: &crate::Value, next_is_unixepoch: bool) -> Option<chrono::NaiveDateTime> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+    match v {
+        crate::Value::Null => None,
+        crate::Value::Timestamp(dt) => Some(dt.naive_utc()),
+        crate::Value::Date(d) => d.and_hms_opt(0, 0, 0),
+        crate::Value::Int2(n) => parse_sqlite_numeric(f64::from(*n), next_is_unixepoch),
+        crate::Value::Int4(n) => parse_sqlite_numeric(f64::from(*n), next_is_unixepoch),
+        crate::Value::Int8(n) => parse_sqlite_numeric(*n as f64, next_is_unixepoch),
+        crate::Value::Float4(f) => parse_sqlite_numeric(f64::from(*f), next_is_unixepoch),
+        crate::Value::Float8(f) => parse_sqlite_numeric(*f, next_is_unixepoch),
+        crate::Value::Numeric(s) => s
+            .parse::<f64>()
+            .ok()
+            .and_then(|f| parse_sqlite_numeric(f, next_is_unixepoch)),
+        crate::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("now") {
+                return Some(Utc::now().naive_utc());
+            }
+            if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+                return Some(dt.naive_utc());
+            }
+            for fmt in [
+                "%Y-%m-%d %H:%M:%S%.f",
+                "%Y-%m-%dT%H:%M:%S%.f",
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d %H:%M",
+            ] {
+                if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+                    return Some(ndt);
+                }
+            }
+            if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+                return d.and_hms_opt(0, 0, 0);
+            }
+            if let Ok(t) =
+                NaiveTime::parse_from_str(trimmed, "%H:%M:%S").or_else(|_| NaiveTime::parse_from_str(trimmed, "%H:%M"))
+            {
+                let base = NaiveDate::from_ymd_opt(2000, 1, 1)?;
+                return Some(NaiveDateTime::new(base, t));
+            }
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .and_then(|f| parse_sqlite_numeric(f, next_is_unixepoch))
+        }
+        _ => None,
+    }
+}
+
+fn parse_sqlite_numeric(val: f64, is_unixepoch: bool) -> Option<chrono::NaiveDateTime> {
+    if !val.is_finite() {
+        return None;
+    }
+    let unix_secs = if is_unixepoch {
+        val
+    } else {
+        (val - UNIX_EPOCH_JULIAN_DAY) * 86_400.0
+    };
+    let whole = unix_secs.floor() as i64;
+    let nanos = ((unix_secs - (whole as f64)) * 1_000_000_000.0).round() as u32;
+    let (whole, nanos) = if nanos >= 1_000_000_000 {
+        (whole.saturating_add(1), nanos - 1_000_000_000)
+    } else {
+        (whole, nanos)
+    };
+    chrono::DateTime::from_timestamp(whole, nanos).map(|dt| dt.naive_utc())
+}
+
+fn apply_sqlite_modifier(dt: chrono::NaiveDateTime, modifier: &str) -> Option<chrono::NaiveDateTime> {
+    use chrono::{Datelike, Duration, NaiveDate, Timelike};
+    let m = modifier.trim().to_ascii_lowercase();
+    match m.as_str() {
+        "utc" | "unixepoch" | "julianday" | "auto" => return Some(dt),
+        "start of day" => return dt.date().and_hms_opt(0, 0, 0),
+        "start of month" => {
+            let d = NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)?;
+            return d.and_hms_opt(0, 0, 0);
+        }
+        "start of year" => {
+            let d = NaiveDate::from_ymd_opt(dt.year(), 1, 1)?;
+            return d.and_hms_opt(0, 0, 0);
+        }
+        _ => {}
+    }
+    let mut parts = m.split_whitespace();
+    let num_str = parts.next()?;
+    let unit = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let amount: f64 = num_str.parse().ok()?;
+    if !amount.is_finite() {
+        return None;
+    }
+    match unit.trim_end_matches('s') {
+        "day" => dt.checked_add_signed(Duration::microseconds((amount * 86_400_000_000.0).round() as i64)),
+        "hour" => dt.checked_add_signed(Duration::microseconds((amount * 3_600_000_000.0).round() as i64)),
+        "minute" => dt.checked_add_signed(Duration::microseconds((amount * 60_000_000.0).round() as i64)),
+        "second" => dt.checked_add_signed(Duration::microseconds((amount * 1_000_000.0).round() as i64)),
+        "month" => {
+            let months = amount.trunc() as i32;
+            let total_months = dt.year().saturating_mul(12).saturating_add(dt.month() as i32 - 1) + months;
+            let new_year = total_months.div_euclid(12);
+            let new_month = u32::try_from(total_months.rem_euclid(12) + 1).ok()?;
+            let d = NaiveDate::from_ymd_opt(new_year, new_month, dt.day())?;
+            d.and_hms_nano_opt(dt.hour(), dt.minute(), dt.second(), dt.nanosecond())
+        }
+        "year" => {
+            let years = amount.trunc() as i32;
+            let d = NaiveDate::from_ymd_opt(dt.year().saturating_add(years), dt.month(), dt.day())?;
+            d.and_hms_nano_opt(dt.hour(), dt.minute(), dt.second(), dt.nanosecond())
+        }
+        _ => None,
+    }
+}
+
+fn resolve_sqlite_datetime(args: &[crate::Value]) -> Result<Option<chrono::NaiveDateTime>> {
+    if args.is_empty() {
+        return Ok(Some(chrono::Utc::now().naive_utc()));
+    }
+    if args.iter().any(|v| matches!(v, crate::Value::Null)) {
+        return Ok(None);
+    }
+    let first = args
+        .first()
+        .ok_or_else(|| Error::query_execution("missing time argument"))?;
+    let next_is_unixepoch = matches!(
+        args.get(1),
+        Some(crate::Value::String(s)) if s.trim().eq_ignore_ascii_case("unixepoch")
+    );
+    let Some(mut dt) = parse_sqlite_datetime_arg(first, next_is_unixepoch) else {
+        return Ok(None);
+    };
+    for modifier in args.iter().skip(1) {
+        let crate::Value::String(mod_str) = modifier else {
+            return Ok(None);
+        };
+        let Some(updated) = apply_sqlite_modifier(dt, mod_str) else {
+            return Ok(None);
+        };
+        dt = updated;
+    }
+    Ok(Some(dt))
+}
+
+fn naive_to_julian_day(dt: chrono::NaiveDateTime) -> f64 {
+    let micros = dt.and_utc().timestamp_micros();
+    (micros as f64) / 86_400_000_000.0 + UNIX_EPOCH_JULIAN_DAY
+}
+
+/// Evaluate SQLite `JULIANDAY([timestring, modifier...]) -> FLOAT8`.
+pub fn eval_julianday(args: &[crate::Value]) -> Result<crate::Value> {
+    let Some(dt) = resolve_sqlite_datetime(args)? else {
+        return Ok(crate::Value::Null);
+    };
+    Ok(crate::Value::Float8(naive_to_julian_day(dt)))
+}
+
+/// Evaluate SQLite `STRFTIME(format [, timestring, modifier...]) -> TEXT`.
+pub fn eval_strftime(args: &[crate::Value]) -> Result<crate::Value> {
+    use chrono::{Datelike, Timelike};
+    let Some(fmt_val) = args.first() else {
+        return Err(Error::query_execution("STRFTIME requires at least 1 argument"));
+    };
+    let fmt = match fmt_val {
+        crate::Value::Null => return Ok(crate::Value::Null),
+        crate::Value::String(s) => s.as_str(),
+        other => {
+            return Err(Error::query_execution(format!(
+                "STRFTIME format must be a string, got {other:?}"
+            )));
+        }
+    };
+    let rest = args.get(1..).unwrap_or(&[]);
+    let Some(dt) = resolve_sqlite_datetime(rest)? else {
+        return Ok(crate::Value::Null);
+    };
+
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        match spec {
+            'd' => out.push_str(&format!("{:02}", dt.day())),
+            'f' => {
+                let millis = dt.nanosecond() / 1_000_000;
+                out.push_str(&format!("{:02}.{:03}", dt.second(), millis));
+            }
+            'H' => out.push_str(&format!("{:02}", dt.hour())),
+            'j' => out.push_str(&format!("{:03}", dt.ordinal())),
+            'J' => out.push_str(&format!("{:.9}", naive_to_julian_day(dt))),
+            'm' => out.push_str(&format!("{:02}", dt.month())),
+            'M' => out.push_str(&format!("{:02}", dt.minute())),
+            's' => out.push_str(&format!("{}", dt.and_utc().timestamp())),
+            'S' => out.push_str(&format!("{:02}", dt.second())),
+            'w' => out.push_str(&format!("{}", dt.weekday().num_days_from_sunday())),
+            'W' => {
+                let week = dt.format("%W").to_string();
+                out.push_str(&week);
+            }
+            'Y' => out.push_str(&format!("{:04}", dt.year())),
+            '%' => out.push('%'),
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    Ok(crate::Value::String(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

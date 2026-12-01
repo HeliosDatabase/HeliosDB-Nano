@@ -2114,7 +2114,15 @@ impl Drop for WriteAheadLog {
     fn drop(&mut self) {
         // No safe caller can still be appending through this final owner. Let
         // the worker finish anything already queued, then relinquish its DB.
-        self.group_commit_stop.store(true, Ordering::Release);
+        // Lock `commit_queue` while publishing `group_commit_stop = true` so
+        // the worker cannot miss `notify_all()` between checking `stop` and
+        // entering `notify.wait(&mut q)`.
+        if let Some(queue) = &self.commit_queue {
+            let _guard = queue.lock();
+            self.group_commit_stop.store(true, Ordering::Release);
+        } else {
+            self.group_commit_stop.store(true, Ordering::Release);
+        }
         self.commit_notify.notify_all();
         if let Some(handle) = self.commit_thread.as_ref().and_then(|slot| slot.lock().take()) {
             // Defensive: never join the current thread, even if ownership of

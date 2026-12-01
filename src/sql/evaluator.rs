@@ -1015,10 +1015,10 @@ impl Evaluator {
             "unix_timestamp" => self.func_unix_timestamp(&arg_values),
             "from_unixtime" => self.func_from_unixtime(&arg_values),
 
-            // PostgreSQL date/time surface — drop-in for any client expecting
-            // PG date semantics (psycopg, Drizzle, Prisma, sqlx, …) and the
-            // canonical home for date formatting now that we no longer carry
-            // SQLite-specific names like STRFTIME / JULIANDAY.
+            // PostgreSQL & SQLite date/time surface — drop-in for PG clients
+            // (psycopg, Drizzle, Prisma, sqlx) plus SQLite STRFTIME / JULIANDAY.
+            "strftime" => crate::sql::sqlite_compat::eval_strftime(&arg_values),
+            "julianday" => crate::sql::sqlite_compat::eval_julianday(&arg_values),
             "to_char" => self.func_to_char(&arg_values),
             "to_number" => self.func_to_number(&arg_values),
             "to_date" => self.func_to_date(&arg_values),
@@ -1413,21 +1413,16 @@ impl Evaluator {
             // compatibility but ignored — we use a single Unicode-word
             // tokenizer regardless.
             "to_tsvector" | "pg_catalog.to_tsvector" => Self::fts_build_from_text(&arg_values, "to_tsvector"),
-            // `to_tsquery(text)` / `plainto_tsquery(text)`: same encoding
-            // as tsvector. `to_tsquery` normally understands `&`, `|`,
-            // `!`, `<->`; we treat those as term separators (no boolean
-            // logic, no phrase queries — documented limitation).
+            "setweight" | "pg_catalog.setweight" => crate::sql::fts_eval::eval_setweight(&arg_values),
             "to_tsquery"
             | "plainto_tsquery"
             | "phraseto_tsquery"
+            | "websearch_to_tsquery"
             | "pg_catalog.to_tsquery"
-            | "pg_catalog.plainto_tsquery" => Self::fts_build_from_text(&arg_values, fun),
-            // `ts_rank_cd(doc, query)` / `ts_rank(doc, query)`: run BM25
-            // against a 1-document index built on the fly. Returns
-            // Float8 in the 0..~10 range, higher = more relevant.
-            // Optional `weights` and `normalization` args are accepted
-            // for signature compatibility but ignored.
-            "ts_rank" | "ts_rank_cd" => Self::fts_score(&arg_values),
+            | "pg_catalog.plainto_tsquery"
+            | "pg_catalog.phraseto_tsquery"
+            | "pg_catalog.websearch_to_tsquery" => crate::sql::fts_eval::eval_tsquery_constructor(&arg_values, fun),
+            "ts_rank" | "ts_rank_cd" | "pg_catalog.ts_rank" | "pg_catalog.ts_rank_cd" => Self::fts_score(&arg_values),
 
             // `current_setting(name [, missing_ok])` — Postgres GUC
             // accessor. Used by observability tooling (DataDog,
@@ -1984,83 +1979,16 @@ impl Evaluator {
     ///   • `Value::Array([String, ...])` — if someone hand-builds one;
     ///     non-string elements are skipped here (the write side rejects them).
     pub(crate) fn fts_decode_tokens(v: &Value) -> Vec<String> {
-        match v {
-            Value::Json(s) => serde_json::from_str::<Vec<String>>(s).unwrap_or_else(|_| {
-                // Fall back: treat as raw text if JSON parse fails.
-                crate::search::tokenizer::tokenize(s)
-            }),
-            // HDB-002: plain tokenisation, deliberately NOT the quoted-lexeme
-            // parser — see the doc comment. Routing this arm through
-            // `fts_input_tokens` silently changed `@@` on plain TEXT columns.
-            // The invariant this whole function keeps: the quoted-lexeme
-            // parser runs on the WRITE side only (`cast_value`), never here.
-            Value::String(s) => crate::search::tokenizer::tokenize(s),
-            Value::Array(items) => items
-                .iter()
-                .filter_map(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
+        crate::sql::fts_eval::decode_doc_tokens_and_weights(v).0
     }
 
     fn fts_score(args: &[Value]) -> Result<Value> {
-        // Signature: ts_rank[_cd]([weights,] doc, query [, normalization])
-        // We only use `doc` and `query` — the rest are accepted for
-        // compatibility and ignored.
-        let (doc, query) = match args.len() {
-            2 => (&args[0], &args[1]),
-            3 => (&args[0], &args[1]), // weights, doc, query  — ignore weights[0]? no, skip
-            4 => (&args[1], &args[2]), // weights, doc, query, norm
-            n => {
-                return Err(Error::query_execution(format!(
-                    "ts_rank expects 2..4 arguments, got {n}"
-                )))
-            }
-        };
-        // Handle the 3-arg form: PG's 3-arg signature is
-        // `ts_rank(doc, query, normalization)`, so check if args[0] is
-        // a tsvector-like value (Json/String with tokens).
-        let (doc, query) = if args.len() == 3 {
-            // Heuristic: if the first arg is a numeric array / weights,
-            // skip it; otherwise args[0]=doc, args[1]=query, args[2]=norm.
-            (doc, query)
-        } else {
-            (doc, query)
-        };
-
-        if matches!(doc, Value::Null) || matches!(query, Value::Null) {
-            return Ok(Value::Null);
-        }
-        let doc_tokens = Self::fts_decode_tokens(doc);
-        let q_tokens = Self::fts_decode_tokens(query);
-        if doc_tokens.is_empty() || q_tokens.is_empty() {
-            return Ok(Value::Float8(0.0));
-        }
-        // Build an ephemeral 1-doc BM25 index and score.
-        let idx = crate::search::Bm25Index::new();
-        idx.add_document(1, &doc_tokens.join(" "));
-        let query_str = q_tokens.join(" ");
-        let hits = idx.score(&query_str, Some(1));
-        let score = hits.first().map(|h| h.score).unwrap_or(0.0);
-        Ok(Value::Float8(score))
+        crate::sql::fts_eval::evaluate_rank(args)
     }
 
-    /// tsvector @@ tsquery: true iff any query term appears in the document.
+    /// tsvector @@ tsquery: boolean (`&`, `|`, `!`), prefix (`:*`), and phrase (`<->`) match.
     pub(crate) fn evaluate_ts_match(left: &Value, right: &Value) -> Result<Value> {
-        if matches!(left, Value::Null) || matches!(right, Value::Null) {
-            return Ok(Value::Null);
-        }
-        let doc_tokens = Self::fts_decode_tokens(left);
-        let q_tokens = Self::fts_decode_tokens(right);
-        if q_tokens.is_empty() {
-            return Ok(Value::Boolean(false));
-        }
-        let doc_set: std::collections::HashSet<&str> = doc_tokens.iter().map(String::as_str).collect();
-        let matched = q_tokens.iter().any(|t| doc_set.contains(t.as_str()));
-        Ok(Value::Boolean(matched))
+        crate::sql::fts_eval::evaluate_match(left, right)
     }
 
     // ---- MySQL date/time helper functions (WordPress compatibility) ----
@@ -6143,6 +6071,9 @@ impl Evaluator {
                     // verbatim — re-tokenising would destroy a hand-stemmed
                     // vector (the documented ingest-time stemming recipe).
                     Value::Json(j) => Ok(Value::Json(j)),
+                    Value::String(s) if matches!(target_type, DataType::TsQuery) => {
+                        crate::sql::fts_eval::cast_text_to_tsquery(&s)
+                    }
                     Value::String(s) => Self::fts_tokens_to_value(&fts_input_tokens(&s)),
                     // An array of lexemes. A non-string element is an ERROR,
                     // not a skipped element: `ARRAY[1,2]` used to store `[]`
@@ -8531,6 +8462,9 @@ fn parse_quoted_lexemes(input: &str) -> Option<Vec<String>> {
 /// `TsVector` / `TsQuery`; every other surface (embedded API, REST, dumps)
 /// still sees the JSON form, which is what it has always seen.
 pub(crate) fn fts_value_to_pg_text(value: &Value) -> String {
+    if let Some(rendered) = crate::sql::fts_eval::render_pg_text(value) {
+        return rendered;
+    }
     Evaluator::fts_decode_tokens(value)
         .iter()
         // PostgreSQL's `tsvectorout` escapes a backslash as `\\` and a quote as

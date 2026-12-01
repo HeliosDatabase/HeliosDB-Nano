@@ -7799,13 +7799,13 @@ impl<'a> Catalog<'a> {
         let key = Self::role_oid_counter_key();
         let next = match self.storage.get(&key)? {
             Some(bytes) => {
-                if bytes.len() != 4 {
-                    return Err(Error::storage(format!(
+                let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
+                    Error::storage(format!(
                         "role OID counter (meta:role_oid_next) is corrupt: {} bytes, expected 4",
                         bytes.len()
-                    )));
-                }
-                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    ))
+                })?;
+                u32::from_le_bytes(arr)
             }
             None => FIRST_ROLE_OID,
         };
@@ -7824,13 +7824,13 @@ impl<'a> Catalog<'a> {
         let oid_key = Self::role_oid_counter_key();
         let next = match self.storage.get(&oid_key)? {
             Some(bytes) => {
-                if bytes.len() != 4 {
-                    return Err(Error::storage(format!(
+                let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
+                    Error::storage(format!(
                         "role OID counter (meta:role_oid_next) is corrupt: {} bytes, expected 4",
                         bytes.len()
-                    )));
-                }
-                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    ))
+                })?;
+                u32::from_le_bytes(arr)
             }
             None => FIRST_ROLE_OID,
         };

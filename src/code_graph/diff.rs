@@ -350,49 +350,65 @@ fn fetch_symbols_for_path(db: &EmbeddedDatabase, file_path: &str, at: &AsOfRef) 
 /// Minimal line-by-line Myers-style diff over two strings split on
 /// newline.  Good enough for `lsp_body_diff` — proper word / char
 /// diff is explicitly out of scope (callers can wrap if they want).
-fn myers_diff(a: &str, b: &str) -> Vec<BodyDiffLine> {
-    let a_lines: Vec<&str> = a.lines().collect();
-    let b_lines: Vec<&str> = b.lines().collect();
+fn myers_diff(left: &str, right: &str) -> Vec<BodyDiffLine> {
+    let a_lines: Vec<&str> = left.lines().collect();
+    let b_lines: Vec<&str> = right.lines().collect();
     // LCS table
-    let (m, n) = (a_lines.len(), b_lines.len());
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for i in 0..m {
-        for j in 0..n {
-            dp[i + 1][j + 1] = if a_lines[i] == b_lines[j] {
-                dp[i][j] + 1
+    let rows = a_lines.len();
+    let cols = b_lines.len();
+    let mut dp = vec![vec![0usize; cols + 1]; rows + 1];
+    for row in 0..rows {
+        for col in 0..cols {
+            let val = if a_lines.get(row) == b_lines.get(col) {
+                dp.get(row).and_then(|r| r.get(col)).copied().unwrap_or(0) + 1
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                let up = dp.get(row + 1).and_then(|r| r.get(col)).copied().unwrap_or(0);
+                let prev = dp.get(row).and_then(|r| r.get(col + 1)).copied().unwrap_or(0);
+                up.max(prev)
             };
+            if let Some(cell) = dp.get_mut(row + 1).and_then(|r| r.get_mut(col + 1)) {
+                *cell = val;
+            }
         }
     }
-    let (mut i, mut j) = (m, n);
-    let mut out: Vec<BodyDiffLine> = Vec::with_capacity(m + n);
-    while i > 0 || j > 0 {
-        if i > 0 && j > 0 && a_lines[i - 1] == b_lines[j - 1] {
-            out.push(BodyDiffLine {
-                line_a: i as i32,
-                line_b: j as i32,
-                op: BodyOp::Equal,
-                text: a_lines[i - 1].to_string(),
-            });
-            i -= 1;
-            j -= 1;
-        } else if j > 0 && (i == 0 || dp[i][j - 1] >= dp[i - 1][j]) {
-            out.push(BodyDiffLine {
-                line_a: 0,
-                line_b: j as i32,
-                op: BodyOp::Added,
-                text: b_lines[j - 1].to_string(),
-            });
-            j -= 1;
+    let (mut row, mut col) = (rows, cols);
+    let mut out: Vec<BodyDiffLine> = Vec::with_capacity(rows + cols);
+    while row > 0 || col > 0 {
+        if row > 0 && col > 0 && a_lines.get(row - 1) == b_lines.get(col - 1) {
+            if let Some(line) = a_lines.get(row - 1) {
+                out.push(BodyDiffLine {
+                    line_a: row as i32,
+                    line_b: col as i32,
+                    op: BodyOp::Equal,
+                    text: (*line).to_string(),
+                });
+            }
+            row -= 1;
+            col -= 1;
+        } else if col > 0
+            && (row == 0
+                || dp.get(row).and_then(|r| r.get(col - 1)).copied().unwrap_or(0)
+                    >= dp.get(row - 1).and_then(|r| r.get(col)).copied().unwrap_or(0))
+        {
+            if let Some(line) = b_lines.get(col - 1) {
+                out.push(BodyDiffLine {
+                    line_a: 0,
+                    line_b: col as i32,
+                    op: BodyOp::Added,
+                    text: (*line).to_string(),
+                });
+            }
+            col -= 1;
         } else {
-            out.push(BodyDiffLine {
-                line_a: i as i32,
-                line_b: 0,
-                op: BodyOp::Removed,
-                text: a_lines[i - 1].to_string(),
-            });
-            i -= 1;
+            if let Some(line) = row.checked_sub(1).and_then(|idx| a_lines.get(idx)) {
+                out.push(BodyDiffLine {
+                    line_a: row as i32,
+                    line_b: 0,
+                    op: BodyOp::Removed,
+                    text: (*line).to_string(),
+                });
+            }
+            row = row.saturating_sub(1);
         }
     }
     out.reverse();

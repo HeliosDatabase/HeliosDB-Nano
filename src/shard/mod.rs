@@ -8,6 +8,12 @@ pub mod hash;
 pub mod identity;
 pub mod map;
 pub mod moves;
+#[cfg(feature = "ha-tier1")]
+pub(crate) use crate::replication::physical_tls;
+#[cfg(not(feature = "ha-tier1"))]
+#[allow(dead_code)]
+#[path = "../replication/physical_tls.rs"]
+pub(crate) mod physical_tls;
 pub mod pins;
 pub mod plan;
 pub mod rebalance;

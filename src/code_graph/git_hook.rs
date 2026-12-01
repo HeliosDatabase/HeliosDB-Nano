@@ -30,7 +30,7 @@ pub fn run_from_stdin(data_dir: &Path, repo_root: &Path, source_table: &str) -> 
     let paths: Vec<String> = io::stdin()
         .lock()
         .lines()
-        .filter_map(|l| l.ok())
+        .map_while(std::result::Result::ok)
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
@@ -140,6 +140,7 @@ fn lang_from_path(p: &Path) -> Option<&'static str> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use tempfile::tempdir;

@@ -55,10 +55,10 @@ pub fn resolve_in_file(symbols: &[Symbol], refs: &[SymbolRef]) -> Vec<ResolvedRe
             .filter(|(_, s)| s.name == bare)
             .map(|(i, _)| i)
             .collect();
-        let (to_idx, resolution) = match matches.len() {
-            0 => (None, Resolution::Unresolved),
-            1 => (Some(matches[0]), Resolution::Exact),
-            _ => (Some(matches[0]), Resolution::Heuristic),
+        let (to_idx, resolution) = match matches.first().copied() {
+            None => (None, Resolution::Unresolved),
+            Some(first) if matches.len() == 1 => (Some(first), Resolution::Exact),
+            Some(first) => (Some(first), Resolution::Heuristic),
         };
         out.push(ResolvedRef {
             from_idx: r.from_idx,
@@ -128,17 +128,17 @@ pub fn rebind_via_imports(refs: &mut [ResolvedRef]) {
                 candidates.push(imp.as_str());
             }
         }
-        match candidates.len() {
-            0 => {}
-            1 => {
-                r.to_name = candidates[0].to_string();
+        match candidates.first().copied() {
+            None => {}
+            Some(first) if candidates.len() == 1 => {
+                r.to_name = first.to_string();
                 r.resolution = Resolution::Exact;
             }
-            _ => {
+            Some(first) => {
                 // Ambiguous: keep heuristic but still rewrite to the
                 // first candidate so the cross-file pass has a
                 // qualified name to chase.
-                r.to_name = candidates[0].to_string();
+                r.to_name = first.to_string();
                 if matches!(r.resolution, Resolution::Unresolved) {
                     r.resolution = Resolution::Heuristic;
                 }
@@ -169,6 +169,7 @@ fn matches_import(import_path: &str, bare: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod imports_tests {
     use super::*;
 
@@ -313,7 +314,7 @@ pub struct FunctionBody<'a> {
     pub body_text: &'a str,
 }
 
-impl<'a> FunctionBody<'a> {
+impl FunctionBody<'_> {
     /// Look up `name`'s declared type via syntactic `let name:
     /// Type = …` / `let name = Type::new(...)` / `let name =
     /// Type { … }` patterns.  None when no declarative shape
@@ -369,8 +370,7 @@ fn scan_let_typed<'a>(body: &'a str, name: &str) -> Option<&'a str> {
                 let after_colon = after_colon.trim_start();
                 let mut end = 0usize;
                 let bytes = after_colon.as_bytes();
-                while end < bytes.len() {
-                    let b = bytes[end];
+                while let Some(&b) = bytes.get(end) {
                     if b == b'=' || b == b';' || b == b',' || b == b'\n' {
                         break;
                     }
@@ -428,6 +428,7 @@ fn scan_let_struct_literal<'a>(body: &'a str, name: &str) -> Option<&'a str> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod local_types_tests {
     use super::*;
 
@@ -521,6 +522,7 @@ pub fn rebind_cross_file(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::super::parse::Language;
     use super::super::symbols::{Symbol, SymbolKind, SymbolRef, SymbolRefKind, Visibility};

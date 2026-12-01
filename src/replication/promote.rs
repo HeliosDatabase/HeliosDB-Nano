@@ -942,7 +942,7 @@ async fn fence_and_tail(
         "promote: the primary at {host} is fenced by epoch {} at its sequence {}",
         fenced.epoch, fenced.final_sequence
     ));
-    match tail_through(options, classified, fenced.final_sequence, progress).await {
+    match Box::pin(tail_through(options, classified, fenced.final_sequence, progress)).await {
         Ok(reached) => Ok(Fencing::Fenced {
             final_sequence: fenced.final_sequence,
             reached,
@@ -986,10 +986,14 @@ fn forced_or_refused(
 /// (module documentation). `progress` receives the `promote: …` lines.
 /// Spec §11.K: a failure names the command that finishes it.
 pub async fn promote(options: &PromoteOptions, progress: &mut dyn FnMut(&str)) -> Result<PromoteReport, PromoteError> {
-    promote_steps(options, progress).await.map_err(|error| match error {
-        PromoteError::Failed(reason) => PromoteError::Failed(format!("{reason}; {}", rerun_hint(&options.data_dir))),
-        other => other,
-    })
+    Box::pin(promote_steps(options, progress))
+        .await
+        .map_err(|error| match error {
+            PromoteError::Failed(reason) => {
+                PromoteError::Failed(format!("{reason}; {}", rerun_hint(&options.data_dir)))
+            }
+            other => other,
+        })
 }
 
 /// The pending promotion of `dir`: its record, `None` when there is none —
@@ -1079,7 +1083,7 @@ async fn promote_steps(
                 classified.cursor,
                 classified.node_id
             ));
-            let fencing = fence_and_tail(options, &classified, progress).await?;
+            let fencing = Box::pin(fence_and_tail(options, &classified, progress)).await?;
             let (fenced, final_sequence, reached) = match fencing {
                 Fencing::Fenced {
                     final_sequence,

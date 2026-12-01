@@ -17,7 +17,7 @@ use crate::admin::client::{AdminClient, AdminRows};
 use crate::admin::socket::default_socket_path;
 use crate::admin::BOOTSTRAP_SUPERUSER;
 use crate::protocol::tls_provider::{load_ca_certs, pq_capable_provider};
-use crate::replication::physical_tls::endpoint_host;
+use crate::shard::physical_tls::endpoint_host;
 use crate::storage::StorageEngine;
 use crate::{Error, Result};
 

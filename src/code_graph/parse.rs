@@ -204,6 +204,7 @@ fn grammar_for(lang: Language) -> tree_sitter::Language {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -211,14 +212,14 @@ mod tests {
     fn rust_parses_smoke() {
         let src = "fn main() { println!(\"hi\"); }";
         let tree = parse(Language::Rust, src).expect("parse");
-        assert!(tree.root_node().kind() == "source_file");
+        assert_eq!(tree.root_node().kind(), "source_file");
     }
 
     #[test]
     fn python_parses_smoke() {
         let src = "def main():\n    print('hi')\n";
         let tree = parse(Language::Python, src).expect("parse");
-        assert!(tree.root_node().kind() == "module");
+        assert_eq!(tree.root_node().kind(), "module");
     }
 
     #[test]

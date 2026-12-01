@@ -1010,9 +1010,8 @@ pq_bits = 8
 # [storage]
 # cache_size = 2147483648 # 2GB cache
 
-# NOTE: The former [ai], [ai.llm], [ai.embedding], [rag], [search], [wasm],
-# and [storage.tuning] sections are reserved for HeliosDB-Full and are
-# not read by HeliosDB Nano.
+# NOTE: Legacy [rag], [search], [wasm], and [storage.tuning] sections are
+# not read by HeliosDB Nano; configure AI model providers under [ai] instead.
 
 # --- MCP server (builds with the mcp-endpoint feature) ---
 # Every MCP session runs as a database role (LOGIN, not a superuser unless

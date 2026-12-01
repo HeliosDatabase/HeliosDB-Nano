@@ -1196,10 +1196,9 @@ fn derive_output_column_names(items: &[String], input_cols: Option<&[String]>) -
         if trimmed == "*" {
             let base = input_cols?;
             out.extend(base.iter().cloned());
-        } else if let Some(name) = output_name_of_select_item(trimmed) {
-            out.push(name);
         } else {
-            return None;
+            let name = output_name_of_select_item(trimmed)?;
+            out.push(name);
         }
     }
     Some(out)

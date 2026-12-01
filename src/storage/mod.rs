@@ -81,7 +81,7 @@ pub mod statistics;
 mod stats;
 // Spec P3.1: archived WAL segments of an encrypted dataset are sealed with
 // the dataset key through the same codec.
-pub(crate) mod tde;
+pub mod tde;
 pub mod time_travel;
 // Spec R5.1: the per-table writer lock.
 pub(crate) mod table_locks;

@@ -87,19 +87,21 @@ ALTER TABLE documents RENAME COLUMN search_vector_new TO search_vector;
 | Function | Signature | Notes |
 |---|---|---|
 | `to_tsvector(text)` | `text → tsvector` | Single-arg form. |
-| `to_tsvector(config, text)` | `text, text → tsvector` | The `config` (e.g. `'english'`) is accepted for compatibility and **ignored** — we use one Unicode-word tokenizer regardless. |
-| `to_tsquery(text)` | `text → tsquery` | Boolean operators (`&`, `|`, `!`, `<->`) in the input are treated as term separators — see "Not supported" below. |
-| `plainto_tsquery(text)` | `text → tsquery` | Alias — same behaviour as `to_tsquery` in Nano. |
-| `phraseto_tsquery(text)` | `text → tsquery` | Alias — we do not do phrase matching; accepted for compatibility. |
-| `ts_rank(doc, query)` | `tsvector, tsquery → float8` | BM25 score against a 1-doc ephemeral index. |
-| `ts_rank_cd(doc, query)` | `tsvector, tsquery → float8` | Alias — same semantics as `ts_rank` in Nano. The `_cd` (cover density) distinction requires position information, which our tsvector doesn't carry. |
-| `ts_rank(weights, doc, query[, norm])` | extra args accepted | Weight array and normalisation flag accepted for signature compatibility and **ignored**. |
+| `to_tsvector(config, text)` | `text, text → tsvector` | The `config` (e.g. `'english'`) is accepted for compatibility and uses Nano's shared Unicode-word tokenizer. |
+| `setweight(doc, weight)` | `tsvector, char → tsvector` | Labels lexemes with `'A'`, `'B'`, `'C'`, or `'D'` for weighted `ts_rank`. |
+| `to_tsquery([config,] text)` | `[text,] text → tsquery` | Supports `&` (AND), `\|` (OR), `!` (NOT), parentheses, `:*` prefix matching, and `<->` / `<N>` phrase distance operators. |
+| `plainto_tsquery([config,] text)` | `[text,] text → tsquery` | Conjunction (`&`) of all normalized words in `text`. |
+| `phraseto_tsquery([config,] text)` | `[text,] text → tsquery` | Adjacent phrase (`<->`) across the normalized words in `text`. |
+| `websearch_to_tsquery([config,] text)` | `[text,] text → tsquery` | Web-search syntax (`"quoted phrases"`, `or`, `-negated`, and default AND). |
+| `ts_rank([weights,] doc, query[, norm])` | `[float4[],] tsvector, tsquery[, int] → float8` | BM25 score gated on `doc @@ query`, scaled by `{D, C, B, A}` weights and normalization bitmask (`1`, `2`, `32`). |
+| `ts_rank_cd([weights,] doc, query[, norm])` | `[float4[],] tsvector, tsquery[, int] → float8` | Alias for `ts_rank` in Nano. |
 
 ### Operators
 
-- **`@@`** (`tsvector @@ tsquery`): returns `true` iff **any** query
-  term appears in the document's token set. Three-valued logic:
-  `NULL @@ _` and `_ @@ NULL` yield `NULL`.
+- **`@@`** (`tsvector @@ tsquery`): evaluates full boolean (`&`, `|`, `!`),
+  prefix (`:*`), and positional phrase (`<->`, `<N>`) matching over the
+  document's ordered token list. Three-valued logic: `NULL @@ _` and
+  `_ @@ NULL` yield `NULL`.
 
 ### DDL
 

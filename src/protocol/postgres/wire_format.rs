@@ -10,7 +10,7 @@ use crate::Value;
 
 /// Error returned when a wire formatting GUC receives an invalid or unsupported value (`22023`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WireGucError {
+pub(super) struct WireGucError {
     pub code: &'static str,
     pub message: String,
     pub detail: Option<String>,
@@ -28,14 +28,14 @@ impl WireGucError {
 
 /// Outcome of handling a `SET` / `RESET` of one of the wire formatting GUCs.
 #[derive(Debug, Clone)]
-pub(crate) struct WireGucUpdate {
+pub(super) struct WireGucUpdate {
     /// Optional `ParameterStatus` `(name, value)` to echo to the client (`GUC_REPORT`).
     pub parameter_status: Option<(&'static str, String)>,
 }
 
 /// Normalize and validate `client_encoding`. Only UTF-8 spellings are accepted;
 /// any non-UTF8 encoding is refused with `22023` and an explicit reason.
-pub(crate) fn validate_client_encoding(raw: &str) -> Result<String, WireGucError> {
+pub(super) fn validate_client_encoding(raw: &str) -> Result<String, WireGucError> {
     let cleaned = unquote_guc_value(raw);
     let compact: String = cleaned
         .chars()
@@ -54,7 +54,7 @@ pub(crate) fn validate_client_encoding(raw: &str) -> Result<String, WireGucError
 }
 
 /// Parse and validate `DateStyle` (`ISO`, `SQL`, `Postgres`, `German` + `MDY`, `DMY`, `YMD`).
-pub(crate) fn parse_datestyle(raw: &str, current: &str) -> Result<String, WireGucError> {
+pub(super) fn parse_datestyle(raw: &str, current: &str) -> Result<String, WireGucError> {
     let cleaned = unquote_guc_value(raw);
     if cleaned.eq_ignore_ascii_case("default") {
         return Ok("ISO, MDY".to_string());
@@ -110,7 +110,7 @@ fn split_datestyle_pair(current: &str) -> (&'static str, &'static str) {
 }
 
 /// Parse and validate `TimeZone` into `(canonical_display, offset_seconds_east_of_utc)`.
-pub(crate) fn parse_timezone(raw: &str) -> Result<(String, i32), WireGucError> {
+pub(super) fn parse_timezone(raw: &str) -> Result<(String, i32), WireGucError> {
     let cleaned = unquote_guc_value(raw);
     if cleaned.eq_ignore_ascii_case("default")
         || cleaned.eq_ignore_ascii_case("utc")
@@ -205,7 +205,7 @@ fn format_pg_tz_name(raw: &str, offset_secs: i32) -> String {
 }
 
 /// Parse and validate `IntervalStyle`.
-pub(crate) fn parse_intervalstyle(raw: &str) -> Result<String, WireGucError> {
+pub(super) fn parse_intervalstyle(raw: &str) -> Result<String, WireGucError> {
     let cleaned = unquote_guc_value(raw);
     if cleaned.eq_ignore_ascii_case("default") {
         return Ok("postgres".to_string());
@@ -224,7 +224,7 @@ pub(crate) fn parse_intervalstyle(raw: &str) -> Result<String, WireGucError> {
 }
 
 /// Parse and validate `bytea_output`.
-pub(crate) fn parse_bytea_output(raw: &str) -> Result<String, WireGucError> {
+pub(super) fn parse_bytea_output(raw: &str) -> Result<String, WireGucError> {
     let cleaned = unquote_guc_value(raw);
     if cleaned.eq_ignore_ascii_case("default") {
         return Ok("hex".to_string());
@@ -241,7 +241,7 @@ pub(crate) fn parse_bytea_output(raw: &str) -> Result<String, WireGucError> {
 }
 
 /// Parse and validate `extra_float_digits` (`-15..=3`).
-pub(crate) fn parse_extra_float_digits(raw: &str) -> Result<i32, WireGucError> {
+pub(super) fn parse_extra_float_digits(raw: &str) -> Result<i32, WireGucError> {
     let cleaned = unquote_guc_value(raw);
     if cleaned.eq_ignore_ascii_case("default") {
         return Ok(1);
@@ -280,7 +280,7 @@ fn unquote_guc_value(raw: &str) -> String {
 /// - `SET [SESSION | LOCAL] IntervalStyle [= | TO] <val>`
 /// - `SET [SESSION | LOCAL] bytea_output [= | TO] <val>`
 /// - `SET [SESSION | LOCAL] extra_float_digits [= | TO] <val>`
-pub(crate) fn try_apply_set_wire_guc(
+pub(super) fn try_apply_set_wire_guc(
     trimmed: &str,
     settings: &mut WireFormatSettings,
 ) -> Option<Result<WireGucUpdate, WireGucError>> {
@@ -330,10 +330,9 @@ pub(crate) fn try_apply_set_wire_guc(
     let mut rhs = rest.get(sep_pos..)?.trim_start();
     if let Some(after_eq) = rhs.strip_prefix('=') {
         rhs = after_eq.trim_start();
-    } else if let Some(after_to) = strip_kw_ws(rhs, "TO") {
-        rhs = after_to.trim_start();
     } else {
-        return None;
+        let after_to = strip_kw_ws(rhs, "TO")?;
+        rhs = after_to.trim_start();
     }
 
     Some(match raw_name.as_str() {
@@ -379,7 +378,7 @@ pub(crate) fn try_apply_set_wire_guc(
 }
 
 /// Try to parse a `RESET <name>` statement targeting one of the wire formatting GUCs.
-pub(crate) fn try_apply_reset_wire_guc(trimmed: &str, settings: &mut WireFormatSettings) -> Option<WireGucUpdate> {
+pub(super) fn try_apply_reset_wire_guc(trimmed: &str, settings: &mut WireFormatSettings) -> Option<WireGucUpdate> {
     let s = trimmed.trim().trim_end_matches(';').trim();
     let rest = strip_kw_ws(s, "RESET")?.trim();
     if rest.eq_ignore_ascii_case("time zone") {
@@ -430,13 +429,13 @@ pub(crate) fn try_apply_reset_wire_guc(trimmed: &str, settings: &mut WireFormatS
 
 /// True if `trimmed` is a `SET` or `RESET` of one of the wire formatting GUCs
 /// (so Extended `Execute` delegates it to `handle_single_query` for `ParameterStatus`).
-pub(crate) fn is_wire_format_guc_statement(trimmed: &str) -> bool {
+pub(super) fn is_wire_format_guc_statement(trimmed: &str) -> bool {
     let mut scratch = WireFormatSettings::default();
     try_apply_set_wire_guc(trimmed, &mut scratch).is_some() || try_apply_reset_wire_guc(trimmed, &mut scratch).is_some()
 }
 
 /// Resolve `SHOW <param>` for one of the per-session wire formatting GUCs.
-pub(crate) fn show_wire_format_guc(param_lower: &str, settings: &WireFormatSettings) -> Option<(String, String)> {
+pub(super) fn show_wire_format_guc(param_lower: &str, settings: &WireFormatSettings) -> Option<(String, String)> {
     match param_lower {
         "client_encoding" => Some(("client_encoding".to_string(), settings.client_encoding.clone())),
         "datestyle" => Some(("DateStyle".to_string(), settings.datestyle.clone())),
@@ -467,7 +466,7 @@ fn strip_kw_ws<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
 
 /// Render one `Value` in PostgreSQL text format under non-default [`WireFormatSettings`].
 /// Returns `None` for `Value::Null`.
-pub(crate) fn format_value_text_with_settings(
+pub(super) fn format_value_text_with_settings(
     value: &Value,
     codec: Option<&ColumnCodec>,
     settings: &WireFormatSettings,

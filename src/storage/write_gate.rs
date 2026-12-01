@@ -270,7 +270,7 @@ pub struct WriteGate {
 
 /// Engine handles allowing `WriteGate` to publish Layer-3 coarse row writes and
 /// layout `Schema { owner }` entries into the serializable write log.
-pub(crate) struct SerializableGateWiring {
+pub(super) struct SerializableGateWiring {
     pub registry: Arc<super::serializable::SerializableRegistry>,
     pub conflict_registry: Arc<super::conflict::WriteConflictRegistry>,
     pub clock: Arc<parking_lot::RwLock<u64>>,
@@ -1171,7 +1171,7 @@ impl WriteGate {
         let _ = self.layout.set(LayoutWiring { epochs, hook });
     }
 
-    pub(crate) fn install_serializable(&self, wiring: SerializableGateWiring) {
+    pub(super) fn install_serializable(&self, wiring: SerializableGateWiring) {
         let _ = self.serializable.set(wiring);
     }
 

@@ -19,6 +19,7 @@ pub mod do_block; // `DO $$ … $$` pre-parse (both executor families)
 pub mod evaluator;
 pub mod executor;
 pub mod features;
+pub mod fts_eval;
 pub mod functions;
 pub mod graph_functions;
 pub mod hybrid_search_fn;

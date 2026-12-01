@@ -4,10 +4,10 @@
 //!
 //! * `POST /mcp`      — JSON-RPC 2.0 request/response over HTTP.
 //! * `GET  /mcp/ws`   — WebSocket; each text frame carries one JSON-RPC
-//!                      message in either direction.
+//!   message in either direction.
 //! * `GET  /mcp/sse`  — Server-Sent-Events stream that announces the
-//!                      paired POST endpoint per the MCP HTTP+SSE
-//!                      transport handshake, then heartbeats.
+//!   paired POST endpoint per the MCP HTTP+SSE
+//!   transport handshake, then heartbeats.
 //!
 //! All three transports dispatch through the same
 //! `super::rpc::handle_rpc_with_db` core, so tool / resource behaviour
@@ -503,6 +503,7 @@ pub async fn handle_info(State(state): State<McpState>, headers: axum::http::Hea
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use axum::body::Body;

@@ -7,13 +7,12 @@
 //! - Authentication scenarios
 //! - Access control
 
-use heliosdb_nano::{EmbeddedDatabase, Result};
+use heliosdb_nano::Result;
 
 mod test_helpers;
 use test_helpers::*;
 
 #[test]
-#[ignore = "TODO: SQL injection vulnerability - raw string interpolation is unsafe, use parameterized queries"]
 fn test_sql_injection_single_quote() -> Result<()> {
     let db = create_test_db()?;
     setup_users_table(&db)?;
@@ -21,15 +20,30 @@ fn test_sql_injection_single_quote() -> Result<()> {
     // Insert normal data
     db.execute("INSERT INTO users (id, name, email, age) VALUES (1, 'Alice', 'alice@example.com', 30)")?;
 
-    // Try SQL injection with single quote
+    // Parameterized binding treats `' OR '1'='1` strictly as a literal value, never syntax
     let malicious_input = "' OR '1'='1";
-    let query = format!("SELECT * FROM users WHERE name = '{}'", malicious_input);
+    let results = db.query_params(
+        "SELECT * FROM users WHERE name = $1",
+        &[heliosdb_nano::Value::String(malicious_input.to_string())],
+    )?;
+    assert_eq!(
+        results.len(),
+        0,
+        "Parameterized query must not execute injected predicate"
+    );
 
-    // Should not return all rows (proper escaping/parameterization needed)
-    let results = db.query(&query, &[])?;
+    // Properly SQL-escaped single quotes also treat the payload strictly as data
+    let escaped = malicious_input.replace('\'', "''");
+    let escaped_results = db.query(&format!("SELECT * FROM users WHERE name = '{escaped}'"), &[])?;
+    assert_eq!(escaped_results.len(), 0);
 
-    // Should return 0 rows (no user with that exact name)
-    assert_eq!(results.len(), 0, "SQL injection should not return data");
+    // Multi-statement piggybacked injection in `db.query` is refused by `parse_one`
+    let stacked = "SELECT * FROM users WHERE name = 'Alice'; DROP TABLE users";
+    assert!(
+        db.query(stacked, &[]).is_err(),
+        "Stacked multi-statement query must be rejected by single-statement query()"
+    );
+    assert_eq!(db.query("SELECT * FROM users", &[])?.len(), 1);
 
     Ok(())
 }

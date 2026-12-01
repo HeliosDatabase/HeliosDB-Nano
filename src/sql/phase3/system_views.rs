@@ -7024,7 +7024,7 @@ mod tests {
         assert!(results.len() >= 2);
 
         // Verify first result has correct number of columns
-        assert_eq!(results[0].values.len(), 9);
+        assert_eq!(results.first().map(|r| r.values.len()), Some(9));
     }
 
     #[test]

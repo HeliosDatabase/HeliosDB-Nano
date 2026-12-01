@@ -682,7 +682,7 @@ struct Applied {
 
 /// Check privileges for a `MERGE INTO` statement from its SQL text (used by
 /// `Gate::statement` during `EXPLAIN` / `PREPARE` / `privilege_precheck`).
-pub(crate) fn check_sql_privileges(gate: &crate::privileges::gate::Gate<'_>, sql: &str) -> Result<()> {
+pub fn check_sql_privileges(gate: &crate::privileges::gate::Gate<'_>, sql: &str) -> Result<()> {
     let syntax = parse(sql)?;
     let current_schema = crate::SESSION_SCHEMA_OVERRIDE.with(|c| c.borrow().clone());
     let search_path = if crate::SESSION_SCHEMA_OVERRIDE_ACTIVE.with(|c| c.get()) {

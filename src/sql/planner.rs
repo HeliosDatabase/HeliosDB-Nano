@@ -7153,8 +7153,7 @@ impl<'a> Planner<'a> {
                                 || stored_fn
                                     .params
                                     .iter()
-                                    .filter(|p| p.mode != ParamMode::Out)
-                                    .last()
+                                    .rfind(|p| p.mode != ParamMode::Out)
                                     .is_some_and(|p| matches!(p.data_type, DataType::Array(_)))
                             {
                                 super::procedural::srf::resolve_routine_call_args(

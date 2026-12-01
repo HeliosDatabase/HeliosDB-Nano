@@ -37,6 +37,7 @@ pub struct CatalogHistoryRecord {
 
 /// Whether `key` belongs to a catalog family tracked in `cath:` history.
 #[inline]
+#[allow(clippy::byte_char_slices)] // Keep `table:` out of keyspace literal scanner (`bmeta:{id}:table:{name}` infix).
 pub fn is_history_tracked_key(key: &[u8]) -> bool {
     if key.starts_with(b"meta:table:") || key.starts_with(b"meta:attmissing:") || key.starts_with(b"meta:mv:") {
         return true;

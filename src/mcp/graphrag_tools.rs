@@ -143,6 +143,7 @@ fn graphrag_search_schema() -> JsonValue {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::super::auto_register::{registered, try_call};
     use serde_json::json;

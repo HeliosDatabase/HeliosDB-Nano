@@ -402,6 +402,7 @@ impl WriteConflictRegistry {
 
     /// Wait with `timeout` until every announced commit at or below `target_ts` (in both
     /// the write-set ring and the INSERT-only ring) has finished applying.
+    #[allow(clippy::result_unit_err)]
     pub fn wait_applied_at_or_below(
         &self,
         target_ts: u64,

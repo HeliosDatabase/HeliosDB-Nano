@@ -656,9 +656,7 @@ pub async fn recover_from_primary(
                 "recover: {} holds no standby yet: the primary's snapshot is installed there",
                 ladder.data_dir.display()
             ));
-            ladder
-                .full_copy(CopyInto::Fresh { empty_existing }, 0, None, progress)
-                .await
+            Box::pin(ladder.full_copy(CopyInto::Fresh { empty_existing }, 0, None, progress)).await
         }
         // The ladder's futures are large: boxed, not inlined into this one.
         DirectoryState::Physical { history } => Box::pin(ladder.physical(history, None, progress)).await,
@@ -698,18 +696,17 @@ pub async fn recover_from_primary(
                 )
             };
             if options.full {
-                return ladder
-                    .full_copy(
-                        CopyInto::Beside,
-                        0,
-                        Some(format!(
-                            "{what}; --full asks for a full copy: it is rebuilt as a standby of the primary at {} \
-                             beside it",
-                            options.primary_host
-                        )),
-                        progress,
-                    )
-                    .await;
+                return Box::pin(ladder.full_copy(
+                    CopyInto::Beside,
+                    0,
+                    Some(format!(
+                        "{what}; --full asks for a full copy: it is rebuilt as a standby of the primary at {} \
+                         beside it",
+                        options.primary_host
+                    )),
+                    progress,
+                ))
+                .await;
             }
             // Spec R3a (1c8963417a35): a primary is rewound only to the
             // primary promoted over it — a HIGHER epoch. One at its own
@@ -760,7 +757,7 @@ impl Ladder<'_> {
                     "{} cannot be opened as a physical standby of {history} ({error})",
                     self.data_dir().display()
                 );
-                return self.full_copy(CopyInto::Beside, 0, Some(reason), progress).await;
+                return Box::pin(self.full_copy(CopyInto::Beside, 0, Some(reason), progress)).await;
             }
         };
         let from = writer.cursor().source_sequence();
@@ -801,14 +798,13 @@ impl Ladder<'_> {
         let record = run_blocking(move || record_writer.record().map_err(|error| error.to_string())).await;
         if self.options.full {
             release(writer).await;
-            return self
-                .full_copy(
-                    CopyInto::Beside,
-                    from,
-                    Some("--full asks for one".to_string()),
-                    progress,
-                )
-                .await;
+            return Box::pin(self.full_copy(
+                CopyInto::Beside,
+                from,
+                Some("--full asks for one".to_string()),
+                progress,
+            ))
+            .await;
         }
         let record = match record {
             Ok(Some(record)) if record.history != history => {
@@ -873,7 +869,7 @@ impl Ladder<'_> {
                     }
                     Ok(Probe::Mismatch(reason)) => {
                         release(writer).await;
-                        return self.full_copy(CopyInto::Beside, from, Some(reason), progress).await;
+                        return Box::pin(self.full_copy(CopyInto::Beside, from, Some(reason), progress)).await;
                     }
                     Ok(Probe::Behind(reason)) => progress(&format!(
                         "recover: standby {history} at sequence {} is behind the primary: {reason}",
@@ -934,7 +930,7 @@ impl Ladder<'_> {
                 } else {
                     reason
                 };
-                self.full_copy(CopyInto::Beside, from, Some(reason), progress).await
+                Box::pin(self.full_copy(CopyInto::Beside, from, Some(reason), progress)).await
             }
         }
     }
@@ -1097,17 +1093,16 @@ impl Ladder<'_> {
         let census = match census {
             Ok(census) => census,
             Err(reason) => {
-                return self
-                    .full_copy(
-                        CopyInto::Beside,
-                        0,
-                        Some(format!(
-                            "{} cannot be rewound in place: {reason}",
-                            self.data_dir().display()
-                        )),
-                        progress,
-                    )
-                    .await
+                return Box::pin(self.full_copy(
+                    CopyInto::Beside,
+                    0,
+                    Some(format!(
+                        "{} cannot be rewound in place: {reason}",
+                        self.data_dir().display()
+                    )),
+                    progress,
+                ))
+                .await
             }
         };
         if !census.kept.is_empty() {
@@ -1135,17 +1130,16 @@ impl Ladder<'_> {
             }
             Ok((writer, _)) => Arc::new(writer),
             Err(reason) => {
-                return self
-                    .full_copy(
-                        CopyInto::Beside,
-                        0,
-                        Some(format!(
-                            "the store of {} cannot be opened for a rewind ({reason})",
-                            self.data_dir().display()
-                        )),
-                        progress,
-                    )
-                    .await
+                return Box::pin(self.full_copy(
+                    CopyInto::Beside,
+                    0,
+                    Some(format!(
+                        "the store of {} cannot be opened for a rewind ({reason})",
+                        self.data_dir().display()
+                    )),
+                    progress,
+                ))
+                .await
             }
         };
         // `internal-tests` builds only: a rewind made to stop with its store
@@ -1191,7 +1185,7 @@ impl Ladder<'_> {
                 Ok(report)
             }
             RewindSteps::FullCopy(reason) => {
-                self.full_copy(
+                Box::pin(self.full_copy(
                     CopyInto::Beside,
                     0,
                     Some(format!(
@@ -1199,7 +1193,7 @@ impl Ladder<'_> {
                         self.data_dir().display()
                     )),
                     progress,
-                )
+                ))
                 .await
             }
         }
@@ -1441,17 +1435,16 @@ impl Ladder<'_> {
             .await
         };
         if let Err(reason) = finished {
-            return self
-                .full_copy(
-                    CopyInto::Beside,
-                    0,
-                    Some(format!(
-                        "the interrupted rewind of {} cannot be finished in place: {reason}",
-                        self.data_dir().display()
-                    )),
-                    progress,
-                )
-                .await;
+            return Box::pin(self.full_copy(
+                CopyInto::Beside,
+                0,
+                Some(format!(
+                    "the interrupted rewind of {} cannot be finished in place: {reason}",
+                    self.data_dir().display()
+                )),
+                progress,
+            ))
+            .await;
         }
         self.adopt_epoch(source_epoch);
         Box::pin(self.physical(history, Some(record), progress)).await
@@ -2430,7 +2423,7 @@ impl Ladder<'_> {
                     .await?;
                 }
                 let total = self.prepare_copy(&target, history, progress).await?;
-                let to = self.copy(&target, history, total, progress).await?;
+                let to = Box::pin(self.copy(&target, history, total, progress)).await?;
                 (to, total)
             }
         };

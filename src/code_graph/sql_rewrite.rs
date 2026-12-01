@@ -25,8 +25,6 @@
 //! users need full-SQL composition they can still call the Rust API
 //! or write the subquery directly.
 
-use std::fmt::Write;
-
 /// Structured result of a `lsp_*` rewrite — the rewritten SQL plus any
 /// session-scoped directives (currently just an `ON BRANCH '…'`
 /// override) the rewriter peeled off the input.
@@ -97,6 +95,7 @@ fn contains_lsp_ignore_case(s: &str) -> bool {
 /// comment (and every non-ASCII byte) replaced by a space. Byte offsets are
 /// unchanged, so a match in the result is a match in `s` that is real SQL —
 /// text that merely MENTIONS `lsp_hover(` or `hdb_code.pause(` is never one.
+#[allow(clippy::many_single_char_names)]
 pub(crate) fn mask_non_code(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -144,15 +143,18 @@ pub(crate) fn mask_non_code(s: &str) -> Vec<u8> {
                     j += 1;
                 }
                 if bytes.get(j) == Some(&b'$') && !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                    let tag = &s.as_bytes()[i..=j];
-                    let body = j + 1;
-                    match s
-                        .as_bytes()
-                        .get(body..)
-                        .and_then(|rest| rest.windows(tag.len()).position(|w| w == tag))
-                    {
-                        Some(at) => body + at + tag.len(),
-                        None => n,
+                    if let Some(tag) = s.as_bytes().get(i..=j) {
+                        let body = j + 1;
+                        match s
+                            .as_bytes()
+                            .get(body..)
+                            .and_then(|rest| rest.windows(tag.len()).position(|w| w == tag))
+                        {
+                            Some(at) => body + at + tag.len(),
+                            None => n,
+                        }
+                    } else {
+                        i + 1
                     }
                 } else {
                     i + 1
@@ -233,7 +235,7 @@ fn scan_trailing_clause(s: &str) -> TrailingClause {
     loop {
         let mut i = cursor;
         let bytes = s.as_bytes();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
         let rest = &s[i..];
@@ -322,9 +324,9 @@ fn parse_on_branch(rest: &str) -> Option<(String, usize)> {
         return None;
     }
     let mut i = 1usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
                 i += 2;
                 continue;
             }
@@ -363,10 +365,10 @@ fn find_lsp_call(s: &str) -> Option<Hit> {
             // (so `my_lsp_definition` is not matched).
             let before_ok = match idx {
                 0 => true,
-                _ => {
-                    let prev_byte = s.as_bytes()[idx - 1];
-                    !prev_byte.is_ascii_alphanumeric() && prev_byte != b'_'
-                }
+                _ => match s.as_bytes().get(idx - 1) {
+                    Some(&prev_byte) => !prev_byte.is_ascii_alphanumeric() && prev_byte != b'_',
+                    None => true,
+                },
             };
             if !before_ok {
                 continue;
@@ -388,12 +390,11 @@ fn find_lsp_call(s: &str) -> Option<Hit> {
     let mut in_str = false;
     let mut i = paren_start;
     let bytes = s.as_bytes();
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if in_str {
             if b == b'\'' {
                 // Doubled quote '' is an escaped quote.
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
                     i += 2;
                     continue;
                 }
@@ -442,12 +443,11 @@ fn split_args(s: &str) -> Vec<String> {
     let mut in_str = false;
     let bytes = s.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if in_str {
             cur.push(b as char);
             if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
                     cur.push('\'');
                     i += 2;
                     continue;
@@ -490,20 +490,18 @@ fn expand_definition(args: &[String], as_of: Option<&str>) -> String {
     let name = args.first().cloned().unwrap_or_else(|| "NULL".into());
     let path = args.get(1).cloned();
     let ao = as_of.map(|a| format!(" {a}")).unwrap_or_default();
-    let mut s = String::new();
-    write!(
-        s,
+    let mut s = format!(
         "SELECT s.node_id AS symbol_id, f.path, s.line_start AS line, \
                 s.signature, s.qualified, s.kind \
          FROM _hdb_code_symbols s{ao} \
          JOIN _hdb_code_files f{ao} ON f.node_id = s.file_id \
          WHERE s.name = {name}"
-    )
-    .expect("fmt");
+    );
     if let Some(p) = path {
-        write!(s, " AND f.path = {p}").expect("fmt");
+        s.push_str(" AND f.path = ");
+        s.push_str(&p);
     }
-    write!(s, " ORDER BY s.node_id").expect("fmt");
+    s.push_str(" ORDER BY s.node_id");
     s
 }
 
@@ -785,13 +783,14 @@ pub fn detect_create_ast_index(sql: &str) -> Option<AstIndexDdl> {
     t.expect_word("ast")?;
     t.expect_word("index")?;
 
-    let mut if_not_exists = false;
-    if t.peek_word_eq("if") {
+    let if_not_exists = if t.peek_word_eq("if") {
         t.expect_word("if")?;
         t.expect_word("not")?;
         t.expect_word("exists")?;
-        if_not_exists = true;
-    }
+        true
+    } else {
+        false
+    };
 
     let index_name = t.take_ident()?;
     t.expect_word("on")?;
@@ -906,13 +905,14 @@ pub fn detect_create_semantic_hash_index(sql: &str) -> Option<SemanticHashIndexD
     t.expect_word("hash")?;
     t.expect_word("index")?;
 
-    let mut if_not_exists = false;
-    if t.peek_word_eq("if") {
+    let if_not_exists = if t.peek_word_eq("if") {
         t.expect_word("if")?;
         t.expect_word("not")?;
         t.expect_word("exists")?;
-        if_not_exists = true;
-    }
+        true
+    } else {
+        false
+    };
     let index_name = t.take_ident()?;
     // Optional ON <table> — phase 3 has only one merkle target so we
     // accept and ignore the table name for forward compatibility.
@@ -993,8 +993,7 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.src.len() {
-            let c = self.src.as_bytes()[self.pos];
+        while let Some(&c) = self.src.as_bytes().get(self.pos) {
             if c.is_ascii_whitespace() {
                 self.pos += 1;
             } else {
@@ -1055,18 +1054,17 @@ impl<'a> Tokenizer<'a> {
         if bytes.get(self.pos).copied() == Some(b'"') {
             self.pos += 1;
             let start = self.pos;
-            while self.pos < bytes.len() && bytes[self.pos] != b'"' {
+            while bytes.get(self.pos).is_some_and(|&b| b != b'"') {
                 self.pos += 1;
             }
             let name = self.src.get(start..self.pos)?.to_string();
-            if self.pos < bytes.len() && bytes[self.pos] == b'"' {
+            if bytes.get(self.pos).copied() == Some(b'"') {
                 self.pos += 1;
             }
             return Some(name);
         }
         let start = self.pos;
-        while self.pos < bytes.len() {
-            let b = bytes[self.pos];
+        while let Some(&b) = bytes.get(self.pos) {
             if b.is_ascii_alphanumeric() || b == b'_' {
                 self.pos += 1;
             } else {
@@ -1085,19 +1083,18 @@ impl<'a> Tokenizer<'a> {
         if bytes.get(self.pos).copied() == Some(b'\'') {
             self.pos += 1;
             let start = self.pos;
-            while self.pos < bytes.len() && bytes[self.pos] != b'\'' {
+            while bytes.get(self.pos).is_some_and(|&b| b != b'\'') {
                 self.pos += 1;
             }
             let v = self.src.get(start..self.pos)?.to_string();
-            if self.pos < bytes.len() && bytes[self.pos] == b'\'' {
+            if bytes.get(self.pos).copied() == Some(b'\'') {
                 self.pos += 1;
             }
             return Some(v);
         }
         // Unquoted: take until whitespace, comma, or paren.
         let start = self.pos;
-        while self.pos < bytes.len() {
-            let b = bytes[self.pos];
+        while let Some(&b) = bytes.get(self.pos) {
             if b.is_ascii_whitespace() || b == b',' || b == b')' {
                 break;
             }
@@ -1108,6 +1105,7 @@ impl<'a> Tokenizer<'a> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod ast_index_tests {
     use super::*;
 

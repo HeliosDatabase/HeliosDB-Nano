@@ -1611,13 +1611,21 @@ impl<'a> Executor<'a> {
             return Ok(None);
         };
 
-        // Single ascending sort key only. (kNN is always nearest-first; a
-        // DESC distance sort wants the *farthest* rows, which the HNSW index
-        // can't answer cheaply — let it fall through to the brute-force path.)
-        if sort_exprs.len() != 1 || asc.len() != 1 || !asc[0] {
-            return Ok(None);
-        }
-        let LogicalExpr::BinaryExpr { left, op, right } = &sort_exprs[0] else {
+        // Single ascending distance sort key: either `[dist]` (`asc = [true]`) or
+        // PostgreSQL `ASC NULLS LAST` synthesized as `[IsNull(dist), dist]` with
+        // `asc = [true, true]`. (`NULLS FIRST` has `asc[0] == false` and falls back.)
+        let (dist_expr, has_nulls_last_guard): (&LogicalExpr, bool) = match (sort_exprs.as_slice(), asc.as_slice()) {
+            ([e], [true]) => (e, false),
+            (
+                [LogicalExpr::IsNull {
+                    expr: inner,
+                    is_null: true,
+                }, e],
+                [true, true],
+            ) if inner.as_ref() == e => (e, true),
+            _ => return Ok(None),
+        };
+        let LogicalExpr::BinaryExpr { left, op, right } = dist_expr else {
             return Ok(None);
         };
         let metric = match op {
@@ -1859,13 +1867,13 @@ impl<'a> Executor<'a> {
                     if fetch_k >= physical_size {
                         // The full-size round still came up short. A short
                         // result is correct when the index genuinely holds
-                        // fewer live rows than the LIMIT — but when more
-                        // live rows exist the graph search saturated, and
-                        // returning the truncated set would silently drop
-                        // rows the brute-force path finds. Fall back.
-                        if vector_indexes
-                            .index_live_size(&index_name)
-                            .is_some_and(|live| live > results.len())
+                        // fewer live rows than the LIMIT — unless `NULLS LAST`
+                        // could pad remaining slots with NULL-vector rows, or
+                        // more live rows exist in the index (saturated beam).
+                        if has_nulls_last_guard
+                            || vector_indexes
+                                .index_live_size(&index_name)
+                                .is_some_and(|live| live > results.len())
                         {
                             return Ok(None);
                         }

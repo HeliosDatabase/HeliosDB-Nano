@@ -644,7 +644,7 @@ pub(super) fn array_oid_of(element: i32) -> Option<i32> {
 }
 
 /// The element type of an array OID, the inverse of [`array_oid_of`].
-pub(crate) fn element_oid_of(array: i32) -> Option<i32> {
+pub(super) fn element_oid_of(array: i32) -> Option<i32> {
     // A direct table: this runs for every bound parameter.
     Some(match array {
         1000 => 16,
@@ -865,8 +865,13 @@ mod tests {
         assert_eq!(infer("SELECT $1", 1), vec![UNKNOWN_OID]);
         assert_eq!(
             infer("SELECT pg_try_advisory_lock($1)", 1),
+            vec![20],
+            "single-arg pg_try_advisory_lock resolves to bigint (OID 20)"
+        );
+        assert_eq!(
+            infer("SELECT coalesce($1)", 1),
             vec![UNKNOWN_OID],
-            "a function argument carries no resolved signature here"
+            "a polymorphic function argument with no peer type stays unknown"
         );
         assert_eq!(
             infer("SELECT x FROM nosuchtable WHERE x = $1", 1),

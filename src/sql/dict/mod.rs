@@ -21,7 +21,7 @@ pub mod dictionary;
 pub mod oid;
 pub mod reserved;
 pub mod routines;
-pub(crate) mod sessions_locks_audit;
+pub mod sessions_locks_audit;
 pub mod tables;
 pub mod views;
 

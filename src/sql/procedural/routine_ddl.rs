@@ -1558,7 +1558,7 @@ fn parse_pg_routine_set_clause(src: &str, toks: &[MixedTok], idx: usize) -> Resu
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::sql::procedural::meta::unpack_body;

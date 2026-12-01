@@ -37,21 +37,21 @@ If Nano saves you a Postgres container, a ⭐ helps others find it.
 
 ## What you get
 
-- **Wire compatibility:** PostgreSQL (`psql`, `psycopg2`, `node-postgres`, JDBC, Prisma, Drizzle, SQLAlchemy…) and MySQL (`--mysql`) clients work unchanged; one-shot SQLite file import. A MySQL client logs in with the same accounts, roles and passwords as a PostgreSQL client (`caching_sha2_password`; see [authentication](docs/guides/authentication.md) and [MySQL wire compatibility](docs/compatibility/mysql.md)).
-- **Vector search:** HNSW indexes with `<->`, `<#>`, `<=>`; hybrid with full-text.
-- **Full-text search:** `tsvector` / `tsquery` / `@@` / `ts_rank_cd`, BM25-backed (see [limits](docs/compatibility/fts.md)).
-- **Branching and time travel:** git-like database branches, `AS OF TIMESTAMP` queries.
-- **Security:** AES-256-GCM encryption at rest (opt-in), SCRAM auth, TLS.
-- **Built-in BaaS layer:** Auth (`/auth/v1`), PostgREST & SQL-backed application API (`/rest/v1`, `/v1/documents`, `/v1/agents/memory`, `/v1/chat`, `/v1/schema`), Realtime WebSockets (`/realtime/v1/websocket`).
-- **Replication:** read-only physical standbys over one replication connection, with promotion and planned switchover (see [High Availability](#high-availability) for what is and is not automatic).
-- **Opt-in at build time:** code-graph indexing, graph-RAG (`hdb_graph_neighbors`, `hdb_graph_traverse`, `hdb_graph_path`), MCP server (`--features code-graph,graph-rag,mcp-endpoint`).
+- **Wire & HTTP compatibility:** PostgreSQL (`psql`, `psycopg2`, `node-postgres`, JDBC, Prisma, Drizzle, SQLAlchemy…), MySQL (`--mysql`), and Hrana/libSQL HTTP SQL (`/v2/pipeline`) clients work unchanged; one-shot SQLite file import and SQLite compatibility helpers (`PRAGMA`, `sqlite_master`/`sqlite_schema`, `STRFTIME`, `JULIANDAY`, `INSERT OR REPLACE`). A MySQL client logs in with the same accounts, roles and passwords as a PostgreSQL client (`caching_sha2_password`; see [authentication](docs/guides/authentication.md) and [MySQL wire compatibility](docs/compatibility/mysql.md)).
+- **Vector search:** HNSW indexes with `<->`, `<#>`, `<=>`, configured `[ai]` model providers (`embed()`, `generate()`), and RRF hybrid search (`hdb_hybrid_search`).
+- **Full-text search:** `tsvector` / `tsquery` (`&`, `|`, `!`, `<->`, `phraseto_tsquery`, `plainto_tsquery`, `websearch_to_tsquery`) / `@@` / `setweight` / `ts_rank` / `ts_rank_cd`, BM25-backed (see [limits](docs/compatibility/fts.md)).
+- **Branching and time travel:** git-like database branches with 3-way `MERGE BRANCH`, `AS OF TIMESTAMP` queries (including on branches), and disk-budgeted history GC.
+- **Security & governance:** AES-256-GCM encryption at rest with online envelope key rotation, enforced `GRANT`/`REVOKE` and `CREATE POLICY` row-level security, SCRAM/MySQL/HTTP auth, TLS, and hash-chained tamper-evident audit logs (`audit verify`).
+- **Built-in BaaS layer:** Auth (`/auth/v1`), PostgREST & SQL-backed application API (`/rest/v1`, `/rest/v1/rpc/:fn`, `/v1/documents`, `/v1/agents/memory`, `/v1/chat`, `/v1/schema`), and post-commit Realtime WebSockets (`/realtime/v1/websocket`) across all write paths.
+- **Replication & Shard Node:** read-only physical standbys with online HA operations (`ALTER REPLICATION`, `FENCE`/`UNFENCE`, `DEMOTE`, `SWITCHOVER`), plus 16,384-slot shard-node ownership (`SHARD KEY`, `NSHRD001` online slot moves, and automatic rebalancing; see [High Availability](#high-availability) and [Shard Node](docs/guides/shard-node.md)).
+- **Code graph, Graph-RAG & governed MCP (enabled by default):** code-graph indexing, SQL graph traversal (`hdb_graph_neighbors`, `hdb_graph_traverse`, `hdb_graph_path`), and role-governed MCP server (`heliosdb-nano mcp serve` and HTTP `/mcp`; use `--no-default-features --features embedded` for a minimal embedded Rust library build).
 
 ## Who it's for
 
-- **Local-first apps** that want real Postgres/MySQL clients against a single file-backed process.
-- **AI agent memory:** vectors, full-text and branches in one store, with an MCP server available as an opt-in feature.
+- **Local-first apps** that want real Postgres/MySQL/libSQL-HTTP clients against a single file-backed process.
+- **AI agent memory:** vectors, full-text, SQL graph traversal, and per-agent branches in one store, with a role-governed MCP server built in.
 - **Edge and IoT:** one self-contained binary, no external services.
-- **Hosting providers** offering per-tenant databases (multi-tenant support is built in).
+- **Hosting providers** offering per-tenant databases (multi-tenant RLS and resource limits are built in).
 
 ## How it compares
 
@@ -59,9 +59,9 @@ Rows where others win are deliberate. Competitor columns reflect their documente
 
 | | HeliosDB Nano | SQLite | DuckDB | PGlite | Postgres + pgvector |
 |---|---|---|---|---|---|
-| Wire protocol | PostgreSQL + MySQL | none (library) | none (library/CLI) | PostgreSQL via an add-on socket server | PostgreSQL |
+| Wire protocol | PostgreSQL + MySQL + libSQL HTTP | none (library) | none (library/CLI) | PostgreSQL via an add-on socket server | PostgreSQL |
 | Vector search | built-in HNSW | extension (sqlite-vec) | extension (vss) | pgvector bundled | extension |
-| Graph | Rust / MCP API only | no | extension | no | extensions (e.g. Apache AGE) |
+| Graph | SQL (`hdb_graph_*`) + Rust / MCP | no | extension | no | extensions (e.g. Apache AGE) |
 | Full-text search | built-in | FTS5 | extension | Postgres FTS | Postgres FTS |
 | WASM / browser | **not shipped** | yes | yes | yes (it is WASM) | no |
 | Embedded | yes | yes | yes | yes | no (server) |

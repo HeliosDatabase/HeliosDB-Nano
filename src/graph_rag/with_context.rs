@@ -179,10 +179,12 @@ fn find_toplevel(lower: &str, original: &str, needle: &str) -> Option<usize> {
     let mut i = 0;
     let mut last_hit: Option<usize> = None;
     while i + needle_bytes.len() <= bytes.len() {
-        let b = bytes[i];
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
         if in_str {
             if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
                     i += 2;
                     continue;
                 }
@@ -196,15 +198,15 @@ fn find_toplevel(lower: &str, original: &str, needle: &str) -> Option<usize> {
                 _ => {
                     if depth == 0 {
                         if lower_bytes.get(i..i + needle_bytes.len()) == Some(needle_bytes) {
-                            let before_ok = i == 0 || {
-                                let c = bytes[i - 1];
-                                !c.is_ascii_alphanumeric() && c != b'_'
-                            };
+                            let before_ok = i == 0
+                                || bytes
+                                    .get(i - 1)
+                                    .is_none_or(|&c| !c.is_ascii_alphanumeric() && c != b'_');
                             let after_idx = i + needle_bytes.len();
-                            let after_ok = after_idx == bytes.len() || {
-                                let c = bytes[after_idx];
-                                !c.is_ascii_alphanumeric() && c != b'_'
-                            };
+                            let after_ok = after_idx == bytes.len()
+                                || bytes
+                                    .get(after_idx)
+                                    .is_none_or(|&c| !c.is_ascii_alphanumeric() && c != b'_');
                             if before_ok && after_ok {
                                 last_hit = Some(i);
                             }
@@ -278,7 +280,7 @@ fn split_top_commas(s: &str) -> Vec<&str> {
     for (i, b) in bytes.iter().enumerate() {
         if in_str {
             if *b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
                     continue;
                 }
                 in_str = false;

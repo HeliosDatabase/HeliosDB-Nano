@@ -8,7 +8,7 @@ mod manager;
 /// HDB-005: the one schema-aware SQL text serializer behind `dump_sql` and the
 /// REPL's `\dump`. Everything else in this module writes the BINARY format.
 pub(crate) mod sql_text;
-mod verify;
+pub mod verify;
 
 pub use format::{
     CompressionType, DumpFormat, DumpManifest, DumpMetadata as FormatMetadata, DumpSectionDigest, DUMP_MAGIC_NUMBER,

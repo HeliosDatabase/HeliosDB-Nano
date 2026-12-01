@@ -116,22 +116,15 @@ fn truncate_rollback_reconciles_current_schema_missing_values_and_all_side_stora
             } else {
                 run(&db, params, "ROLLBACK");
             }
-            let expected: Vec<_> = original
-                .into_iter()
-                .map(|mut row| {
-                    row.push(Value::Int4(7));
-                    row
-                })
-                .collect();
-            assert_eq!(rows(&db, "src"), expected);
+            assert_eq!(rows(&db, "src"), original);
             assert_eq!(
                 db.storage.catalog().get_table_schema("src").unwrap().columns.len(),
-                5,
-                "existing immediate DDL persists across DML rollback"
+                4,
+                "transactional DDL rolls back ADD COLUMN alongside TRUNCATE"
             );
             assert_eq!(db.query("SELECT id FROM src WHERE id = 1", &[]).unwrap().len(), 1);
             assert!(db
-                .execute("INSERT INTO src VALUES (1, 'duplicate', '', 0, 7)")
+                .execute("INSERT INTO src VALUES (1, 'duplicate', '', 0)")
                 .unwrap_err()
                 .to_string()
                 .to_ascii_lowercase()

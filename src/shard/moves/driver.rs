@@ -26,12 +26,12 @@ use super::records::{
 use super::wire::{
     read_move_token, read_request, read_response, verify_move_token, write_frame, MoveRequest, MoveResponse,
 };
-use crate::replication::physical_tls::{
-    endpoint_host, remote_transport_allowed, ReplicationClientTls, ReplicationServerTls, ReplicationStream,
-};
 use crate::shard::guard::slot_for_tuple;
 use crate::shard::identity::{now_unix_micros, snapshot_identity};
 use crate::shard::map::{install_map_with_extra, ShardMap, SlotRange, SlotState};
+use crate::shard::physical_tls::{
+    endpoint_host, remote_transport_allowed, ReplicationClientTls, ReplicationServerTls, ReplicationStream,
+};
 use crate::standby_posture::{current_sequence, format_lsn};
 use crate::storage::shard_catalog::{self, TableShardClass};
 use crate::storage::StorageEngine;

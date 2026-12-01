@@ -443,6 +443,7 @@ pub struct Transaction {
     /// Command-id statement snapshot flag (`StatementView`).
     stmt_view_active: AtomicBool,
     stmt_insert_log_mark: AtomicUsize,
+    #[allow(clippy::option_option)]
     stmt_shadow: parking_lot::Mutex<std::collections::HashMap<Key, Option<Option<Vec<u8>>>>>,
     /// Per-table high-water row-id masks for `DROP TABLE t; CREATE TABLE t` in one transaction.
     ddl_row_masks: parking_lot::Mutex<std::collections::HashMap<String, u64>>,
@@ -4958,6 +4959,7 @@ impl Transaction {
         !self.write_set.is_empty() || !self.insert_log.read().is_empty()
     }
 
+    #[allow(clippy::option_option)]
     pub fn staged_row_state(&self, table_name: &str, row_id: u64) -> Result<Option<Option<crate::Tuple>>> {
         let key = format!("data:{table_name}:{row_id}").into_bytes();
         if let Some(entry) = self.write_set.get(&key) {
@@ -5334,13 +5336,17 @@ impl Transaction {
             if let Ok(key_str) = std::str::from_utf8(key) {
                 if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
                     if let Ok(row_id) = row_id_str.parse::<u64>() {
-                        if !handled_row_ids.contains(&row_id) {
-                            let mut new_tuple: Tuple = bincode::deserialize(data)
-                                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                        if handled_row_ids.insert(row_id) {
+                            let mut new_tuple: Tuple = match bincode::deserialize(data) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    handled_row_ids.remove(&row_id);
+                                    return Err(Error::storage(format!("Failed to deserialize tuple: {}", e)));
+                                }
+                            };
                             new_tuple.row_id = Some(row_id);
                             pad(&mut new_tuple);
                             tuples.push(new_tuple);
-                            handled_row_ids.insert(row_id);
                         }
                     }
                 }

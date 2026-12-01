@@ -10,7 +10,7 @@ use super::copy::CopyFormat;
 
 /// The options of one COPY statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CopyOptions {
+pub(super) struct CopyOptions {
     pub format: CopyFormat,
     /// `HEADER`: the first line holds column names (skipped on input, written on output).
     pub header: bool,
@@ -20,7 +20,7 @@ pub(crate) struct CopyOptions {
 
 /// A refused option list: the SQLSTATE and the message for the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CopyOptionError {
+pub(super) struct CopyOptionError {
     pub code: &'static str,
     pub message: String,
 }
@@ -162,7 +162,7 @@ enum OptValue {
 }
 
 /// Parse the text after `FROM STDIN` / `TO STDOUT`.
-pub(crate) fn parse(rest: &str, to_stdout: bool) -> Result<CopyOptions, CopyOptionError> {
+pub(super) fn parse(rest: &str, to_stdout: bool) -> Result<CopyOptions, CopyOptionError> {
     let mut toks = tokenize(rest)?;
     if matches!(toks.first(), Some(Tok::Word(w)) if w == "with") {
         toks.remove(0);

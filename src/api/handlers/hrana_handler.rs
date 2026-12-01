@@ -357,7 +357,7 @@ fn decltype_for(dt: &DataType) -> &'static str {
         DataType::Int8 => "BIGINT",
         DataType::Float4 => "REAL",
         DataType::Float8 => "DOUBLE PRECISION",
-        DataType::Numeric { .. } => "NUMERIC",
+        DataType::Numeric => "NUMERIC",
         DataType::Text | DataType::Varchar(_) | DataType::Char(_) => "TEXT",
         DataType::Bytea => "BLOB",
         DataType::Date => "DATE",
@@ -733,9 +733,9 @@ fn describe_hrana_sql(db: &crate::EmbeddedDatabase, raw_sql: &str) -> Result<Hra
     }
 
     let params = (0..max_param).map(|_| HranaDescribeParam { name: None }).collect();
-    let cols = match crate::sql::Parser::new().parse(raw_sql).and_then(|mut stmts| {
+    let cols = match crate::sql::Parser::new().parse(raw_sql).and_then(|stmts| {
         let stmt = stmts
-            .drain(..)
+            .into_iter()
             .next()
             .ok_or_else(|| Error::sql_parse("empty SQL statement"))?;
         let catalog = db.storage.catalog();

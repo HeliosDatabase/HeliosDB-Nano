@@ -120,8 +120,7 @@ fn verify_unsealed_dump_file(path: &Path) -> Result<DumpLayout> {
         .map_err(|e| refused(format!("cannot read {}: {}", path.display(), e)))?
         .len();
     let header = read_header(path);
-    let mut checksum_verified = false;
-    if let Some(meta) = header
+    let checksum_verified = if let Some(meta) = header
         .as_ref()
         .filter(|m| m.dump_type == DumpType::Full && !m.checksum.is_empty() && m.compressed_size > 0)
     {
@@ -147,8 +146,10 @@ fn verify_unsealed_dump_file(path: &Path) -> Result<DumpLayout> {
                 meta.checksum, actual, at
             )));
         }
-        checksum_verified = true;
-    }
+        true
+    } else {
+        false
+    };
     let (version, tables, manifest_verified) = walk_and_verify_manifest(path, file_len)?;
     Ok(DumpLayout {
         version,

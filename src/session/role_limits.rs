@@ -85,6 +85,7 @@ impl RoleLimits {
 
 /// Partial update parsed from `ALTER ROLE <name> SET LIMITS (...)`.
 /// Outer `Some(None)` clears an individual limit (`-1` / `0` / `DEFAULT`).
+#[allow(clippy::option_option)] // Tri-state ALTER ROLE patch semantics: None = UNSET, Some(None) = RESET TO NULL, Some(Some(v)) = SET v.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoleLimitsPatch {
     pub max_connections: Option<Option<i64>>,
@@ -324,12 +325,13 @@ pub fn admit_role_query(storage: &StorageEngine, role: &str, nested: bool) -> Re
     }
 
     let mut previous_deadline = None;
-    let mut installed_deadline = false;
-    if let Some(timeout_ms) = limits.statement_timeout_ms.filter(|&ms| ms > 0) {
+    let installed_deadline = if let Some(timeout_ms) = limits.statement_timeout_ms.filter(|&ms| ms > 0) {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         previous_deadline = ROLE_TIMEOUT_DEADLINE.with(|cell| cell.replace(Some((deadline, timeout_ms))));
-        installed_deadline = true;
-    }
+        true
+    } else {
+        false
+    };
 
     Ok(Some(RoleQueryGuard {
         role_name: record.name,

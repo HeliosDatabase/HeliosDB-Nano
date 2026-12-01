@@ -3350,12 +3350,27 @@ impl SnapshotManager {
         };
 
         // Deferred index keys are written when snapshots leave memory
-        // (`evict_beyond_limit`), so the durable index covers up to
-        // `evicted.through_ts` (not un-evicted in-memory tail snapshots).
-        let evicted_through = self.evicted.through_ts.load(Ordering::Acquire);
-        let write_markers = self.persist_metadata && evicted_through > 0;
+        // (`evict_beyond_limit`); during explicit/periodic GC we also flush any
+        // un-indexed in-memory tail snapshots so the durable markers cover every
+        // retained snapshot on disk (including for physical standby checkpoints).
+        let mut marker_ts = self.evicted.through_ts.load(Ordering::Acquire);
+        if self.persist_metadata {
+            let tail: Vec<SnapshotMetadata> = self
+                .registry
+                .read()
+                .snapshots
+                .values()
+                .filter(|m| m.timestamp > marker_ts)
+                .cloned()
+                .collect();
+            for metadata in &tail {
+                Self::put_snapshot_indexes_only(&mut delete_batch, metadata);
+                marker_ts = marker_ts.max(metadata.timestamp);
+            }
+        }
+        let write_markers = self.persist_metadata && marker_ts > 0;
         if write_markers {
-            let through = evicted_through.to_be_bytes();
+            let through = marker_ts.to_be_bytes();
             delete_batch.put(SNAPSHOT_INDEX_MARKER, through);
             if self.id_index_trusted() {
                 delete_batch.put(SNAPSHOT_ID_INDEX_MARKER, through);
@@ -3716,10 +3731,29 @@ impl SnapshotManager {
                                     reindexed += 1;
                                 }
                                 None => {
-                                    // Entries above a valid marker were created by
-                                    // a writer which stages its index keys atomically.
-                                    unindexed |= marker.is_none();
-                                    ids_unindexed |= id_marker.is_none();
+                                    // Read-only physical image: verify whether a tail
+                                    // snapshot above `marker` / `id_marker` already had
+                                    // its deferred index keys flushed before checkpoint.
+                                    if needs_wall {
+                                        let has_wall = self
+                                            .db
+                                            .get(snapshot_index_key_of(&metadata).as_bytes())
+                                            .map_err(|e| Error::storage(format!("Snapshot index check error: {e}")))?
+                                            .is_some();
+                                        if !has_wall {
+                                            unindexed = true;
+                                        }
+                                    }
+                                    if needs_ids {
+                                        let has_scn = self
+                                            .db
+                                            .get(SnapshotId::Scn(metadata.scn).key(metadata.timestamp).as_bytes())
+                                            .map_err(|e| Error::storage(format!("Snapshot ID index check error: {e}")))?
+                                            .is_some();
+                                        if !has_scn {
+                                            ids_unindexed = true;
+                                        }
+                                    }
                                 }
                             }
                             if reindexed >= 4096 {
@@ -4032,7 +4066,6 @@ impl SnapshotManager {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::Config;
     use tempfile::tempdir;
 
     fn create_test_db() -> (Arc<DB>, tempfile::TempDir) {

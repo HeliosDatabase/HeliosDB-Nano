@@ -434,9 +434,11 @@ pub(crate) fn pg_locks_rows(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
             Value::String("ExclusiveLock".to_string()),
             Value::Boolean(false),
             Value::Boolean(false),
-            (aw.wait_start_us > 0)
-                .then(|| ts_from_micros(aw.wait_start_us))
-                .unwrap_or(Value::Null),
+            if aw.wait_start_us > 0 {
+                ts_from_micros(aw.wait_start_us)
+            } else {
+                Value::Null
+            },
         ]));
     }
 
@@ -564,9 +566,11 @@ pub(crate) fn hdb_locks_rows(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
             Value::Null,
             Value::Null,
             Value::Boolean(false),
-            (aw.wait_start_us > 0)
-                .then(|| ts_from_micros(aw.wait_start_us))
-                .unwrap_or(Value::Null),
+            if aw.wait_start_us > 0 {
+                ts_from_micros(aw.wait_start_us)
+            } else {
+                Value::Null
+            },
             blocking_array(ctx, aw.pid, false),
         ]));
     }

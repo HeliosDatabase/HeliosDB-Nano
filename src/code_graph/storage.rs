@@ -815,7 +815,9 @@ fn drain_chunk(
                             Value::Int8(sf.id),
                         ],
                     )?;
-                    slots[i] = Some(sf.id);
+                    if let Some(slot) = slots.get_mut(i) {
+                        *slot = Some(sf.id);
+                    }
                 }
                 None => new_idx.push(i),
             }
@@ -827,7 +829,9 @@ fn drain_chunk(
                 .collect();
             let ids = insert_new_files(db, &opts.source_table, &list)?;
             for (k, &i) in new_idx.iter().enumerate() {
-                slots[i] = ids.get(k).copied();
+                if let Some(slot) = slots.get_mut(i) {
+                    *slot = ids.get(k).copied();
+                }
             }
         }
         timers.files_upsert += started.elapsed();
@@ -841,7 +845,9 @@ fn drain_chunk(
                 let started = std::time::Instant::now();
                 delete_stale_symbols_and_refs(db, id)?;
                 timers.cleanup += started.elapsed();
-                slots[i] = Some(id);
+                if let Some(slot) = slots.get_mut(i) {
+                    *slot = Some(id);
+                }
             }
         }
         for (p, slot) in parsed.into_iter().zip(slots) {
@@ -876,7 +882,7 @@ fn drain_chunk(
         let start = all_symbols.len();
         all_symbols.extend(p.symbols.iter());
         sym_ranges.push((start, p.symbols.len()));
-        sym_owner_file_ids.extend(std::iter::repeat(*file_id).take(p.symbols.len()));
+        sym_owner_file_ids.extend(std::iter::repeat_n(*file_id, p.symbols.len()));
     }
 
     let started = std::time::Instant::now();
@@ -1077,7 +1083,9 @@ fn bulk_insert_symbols_batched(
             if v.is_some() {
                 stats.embed_calls += 1;
             }
-            vectors[*slot] = v;
+            if let Some(cell) = vectors.get_mut(*slot) {
+                *cell = v;
+            }
         }
     }
 
@@ -1112,7 +1120,10 @@ fn bulk_insert_symbols_batched(
 
     let mut tuples: Vec<Tuple> = Vec::with_capacity(symbols.len());
     for (idx, sym) in symbols.iter().enumerate() {
-        let file_id = file_id_per_symbol[idx];
+        let file_id = file_id_per_symbol
+            .get(idx)
+            .copied()
+            .ok_or_else(|| Error::query_execution(format!("missing file_id for symbol index {idx}")))?;
         let mut values: Vec<Value> = Vec::with_capacity(n_cols);
         values.push(Value::Null); // node_id — auto-fill
         values.push(Value::Int8(file_id));
@@ -1166,8 +1177,12 @@ fn bulk_insert_refs_batched(
     let mut tuples: Vec<Tuple> = Vec::with_capacity(total);
     let mut tails: Vec<RefTail> = Vec::new();
     for (i, (file_id, p)) in prepared.iter().enumerate() {
-        let (start, count) = sym_ranges[i];
-        let file_symbol_ids = &symbol_ids[start..start + count];
+        let &(start, count) = sym_ranges
+            .get(i)
+            .ok_or_else(|| Error::query_execution(format!("missing sym_range for file index {i}")))?;
+        let file_symbol_ids = symbol_ids
+            .get(start..start + count)
+            .ok_or_else(|| Error::query_execution(format!("invalid symbol range {start}..{}", start + count)))?;
         for r in &p.resolved {
             let from_id = file_symbol_ids.get(r.from_idx).copied().ok_or_else(|| {
                 Error::query_execution(format!(
@@ -1483,7 +1498,7 @@ pub fn acquire_code_graph_dir_lock(data_dir: &std::path::Path) -> Result<CodeGra
         let entry: &&'static parking_lot::Mutex<()> = map
             .entry(canonical.clone())
             .or_insert_with(|| Box::leak(Box::new(parking_lot::Mutex::new(()))));
-        *entry
+        entry
     };
     let in_proc_guard = dir_mutex.lock();
 
@@ -2192,7 +2207,7 @@ pub(super) fn file_path_by_id(db: &EmbeddedDatabase, file_id: i64) -> Result<Opt
 // Utility kept for phase 2: turn a per-file rebinding map back into a
 // stable closure used by cross-file resolution.
 #[allow(dead_code)]
-pub(super) fn qualified_index<'a>(symbols: &'a [Symbol]) -> HashMap<&'a str, usize> {
+pub(super) fn qualified_index(symbols: &[Symbol]) -> HashMap<&str, usize> {
     let mut m = HashMap::new();
     for (i, s) in symbols.iter().enumerate() {
         m.insert(s.qualified.as_str(), i);

@@ -386,6 +386,13 @@ pub fn _set_disabled_for_tests(disabled: bool) {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::used_underscore_items
+)]
 mod tests {
     use super::*;
     use serde_json::json;

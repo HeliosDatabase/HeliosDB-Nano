@@ -256,12 +256,21 @@ impl TypeInference for LogicalExpr {
                     // advertised on the wire as OID 25 even though the value
                     // is a token array. `@@` still infers Boolean (see
                     // `BinaryOperator::TsMatch`).
-                    "to_tsvector" | "pg_catalog.to_tsvector" => Ok(DataType::TsVector),
+                    "to_tsvector" | "pg_catalog.to_tsvector" | "setweight" | "pg_catalog.setweight" => {
+                        Ok(DataType::TsVector)
+                    }
                     "to_tsquery"
                     | "plainto_tsquery"
                     | "phraseto_tsquery"
+                    | "websearch_to_tsquery"
                     | "pg_catalog.to_tsquery"
-                    | "pg_catalog.plainto_tsquery" => Ok(DataType::TsQuery),
+                    | "pg_catalog.plainto_tsquery"
+                    | "pg_catalog.phraseto_tsquery"
+                    | "pg_catalog.websearch_to_tsquery" => Ok(DataType::TsQuery),
+                    "ts_rank" | "ts_rank_cd" | "pg_catalog.ts_rank" | "pg_catalog.ts_rank_cd" | "julianday" => {
+                        Ok(DataType::Float8)
+                    }
+                    "strftime" => Ok(DataType::Text),
 
                     _ => Ok(DataType::Text), // Conservative fallback
                 }
