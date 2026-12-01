@@ -60,6 +60,11 @@ const BUILTIN_DICTIONARY_VIEWS: &[&str] = &[
     "pg_policies",
     "pg_trigger",
     "pg_stat_activity",
+    "pg_stat_bgwriter",
+    "pg_stat_database",
+    "pg_stat_statements",
+    "pg_stat_user_tables",
+    "pg_stat_all_tables",
     "information_schema.tables",
     "information_schema.columns",
     "sqlite_master",
@@ -75,6 +80,18 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "STRING_AGG",
     "JSON_AGG",
     "JSONB_BUILD_OBJECT",
+    "JSON_TABLE",
+    "JSON_OBJECT",
+    "JSON_ARRAY",
+    "JSON_VALUE",
+    "JSON_QUERY",
+    "JSON_EXISTS",
+    "REGEXP_COUNT",
+    "REGEXP_INSTR",
+    "REGEXP_SUBSTR",
+    "ARRAY_POSITIONS",
+    "FORMAT",
+    "PIPE_SQL",
     "COALESCE",
     "NULLIF",
     "GREATEST",
@@ -242,14 +259,68 @@ impl CompletionCatalog {
                     format!("{schema}.{table}")
                 };
                 rel_set.insert(display.clone());
+                let entry = ColumnEntry {
+                    name: col,
+                    data_type: dtype,
+                };
                 cols_map
                     .entry(display.to_ascii_lowercase())
                     .or_default()
-                    .push(ColumnEntry {
-                        name: col,
-                        data_type: dtype,
-                    });
+                    .push(entry.clone());
+                if !schema.is_empty() {
+                    cols_map
+                        .entry(format!(
+                            "{}.{}",
+                            schema.to_ascii_lowercase(),
+                            table.to_ascii_lowercase()
+                        ))
+                        .or_default()
+                        .push(entry);
+                }
             }
+        }
+
+        if let Ok(StatementOutcome::Rows { rows, .. }) = session.run_statement(
+            "SELECT table_schema, table_name \
+             FROM information_schema.views \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema')",
+        ) {
+            for row in rows {
+                let schema = str_col(&row.values, 0);
+                let view = str_col(&row.values, 1);
+                if view.is_empty() || view.starts_with("__") {
+                    continue;
+                }
+                let display = if schema.is_empty() || schema == "public" {
+                    view
+                } else {
+                    format!("{schema}.{view}")
+                };
+                rel_set.insert(display);
+            }
+        }
+
+        let mut fn_set: BTreeSet<String> = BUILTIN_FUNCTIONS.iter().map(|s| (*s).to_string()).collect();
+        if let Ok(StatementOutcome::Rows { rows, .. }) = session.run_statement("SELECT routine_name FROM hdb_routines")
+        {
+            for row in rows {
+                let name = str_col(&row.values, 0);
+                if !name.is_empty() {
+                    fn_set.insert(name);
+                }
+            }
+        }
+        self.functions = fn_set.into_iter().collect();
+
+        if let Ok(StatementOutcome::Rows { rows, .. }) = session.run_statement("SELECT name FROM hdb_settings") {
+            let mut sset: BTreeSet<String> = self.settings.iter().cloned().collect();
+            for row in rows {
+                let name = str_col(&row.values, 0);
+                if !name.is_empty() {
+                    sset.insert(name);
+                }
+            }
+            self.settings = sset.into_iter().collect();
         }
 
         if let Ok(StatementOutcome::Rows { rows, .. }) = session.run_statement("SELECT branch_name FROM hdb_branches") {

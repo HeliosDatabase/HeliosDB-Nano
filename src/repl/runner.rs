@@ -174,7 +174,13 @@ fn statement_open(buffer: &str) -> bool {
 ///
 /// In an attached session only `\q` and `\conninfo` run; every other command
 /// reads the process's own database and is refused with one line.
-fn run_meta(session: &dyn ShellSession, line: &str, pipe_mode: &mut bool, out: &mut dyn Write) -> Result<bool, String> {
+fn run_meta(
+    session: &dyn ShellSession,
+    line: &str,
+    pipe_mode: &mut bool,
+    pipe_echo: &mut bool,
+    out: &mut dyn Write,
+) -> Result<bool, String> {
     let Some(command) = super::MetaCommand::parse(line) else {
         return Err(format!("Unknown meta command: {line}. Type \\h for help."));
     };
@@ -193,11 +199,22 @@ fn run_meta(session: &dyn ShellSession, line: &str, pipe_mode: &mut bool, out: &
 
     match &command {
         super::MetaCommand::Pipe(arg) => {
-            match super::dev_commands::execute_pipe_meta(arg.as_deref(), *pipe_mode, Some(&col_lookup), out)
-                .map_err(|e| e.to_string())?
+            match super::dev_commands::execute_pipe_meta_with_session(
+                Some(session),
+                arg.as_deref(),
+                *pipe_mode,
+                *pipe_echo,
+                Some(&col_lookup),
+                out,
+            )
+            .map_err(|e| e.to_string())?
             {
                 super::dev_commands::DevCommandOutcome::SetPipeMode(next) => {
                     *pipe_mode = next;
+                    return Ok(false);
+                }
+                super::dev_commands::DevCommandOutcome::SetPipeEcho(next) => {
+                    *pipe_echo = next;
                     return Ok(false);
                 }
                 _ => return Ok(false),
@@ -272,6 +289,7 @@ fn run_meta(session: &dyn ShellSession, line: &str, pipe_mode: &mut bool, out: &
     };
     let mut cfg = super::ReplConfig {
         pipe_syntax: *pipe_mode,
+        pipe_echo: *pipe_echo,
         ..super::ReplConfig::default()
     };
     match command.execute(db, false, Some(&cfg)) {
@@ -279,6 +297,11 @@ fn run_meta(session: &dyn ShellSession, line: &str, pipe_mode: &mut bool, out: &
         Ok(super::commands::MetaCommandResult::SetPipeMode(next)) => {
             *pipe_mode = next;
             cfg.pipe_syntax = next;
+            Ok(false)
+        }
+        Ok(super::commands::MetaCommandResult::SetPipeEcho(next)) => {
+            *pipe_echo = next;
+            cfg.pipe_echo = next;
             Ok(false)
         }
         Ok(_) => Ok(false),
@@ -329,49 +352,60 @@ pub fn run_batch(
     );
     let mut failed = false;
     let mut pipe_mode = options.pipe_syntax;
+    let mut pipe_echo = false;
 
-    let mut run =
-        |sql: &str, pipe_on: bool, number: usize, out: &mut dyn Write, err: &mut dyn Write| -> io::Result<bool> {
-            let mut catalog = super::completion::CompletionCatalog::new();
-            if pipe_on && super::pipe_syntax::looks_like_pipe_query(sql) {
-                catalog.refresh_from_session(db, true);
+    let mut run = |sql: &str,
+                   pipe_on: bool,
+                   pipe_echo_on: bool,
+                   number: usize,
+                   out: &mut dyn Write,
+                   err: &mut dyn Write|
+     -> io::Result<bool> {
+        let mut catalog = super::completion::CompletionCatalog::new();
+        if pipe_on && super::pipe_syntax::looks_like_pipe_query(sql) {
+            catalog.refresh_from_session(db, true);
+        }
+        let col_lookup = |rel: &str| catalog.column_names_of(rel);
+        let effective = match super::pipe_syntax::desugar_if_pipe(sql, pipe_on, Some(&col_lookup)) {
+            Ok(s) => {
+                if pipe_echo_on && matches!(&s, std::borrow::Cow::Owned(_)) {
+                    let _ = writeln!(out, "-- SQL: {s};");
+                }
+                s
             }
-            let col_lookup = |rel: &str| catalog.column_names_of(rel);
-            let effective = match super::pipe_syntax::desugar_if_pipe(sql, pipe_on, Some(&col_lookup)) {
-                Ok(s) => s,
-                Err(msg) => {
-                    report_error(err, options.format, number, sql, &msg, false)?;
-                    return Ok(false);
-                }
-            };
-            match db.run_statement(&effective) {
-                Ok(StatementOutcome::Rows { columns, rows }) => {
-                    writer.write_rows(out, &columns, &rows)?;
-                    Ok(true)
-                }
-                Ok(StatementOutcome::Affected(affected)) => {
-                    if options.format == OutputFormat::Table {
-                        writeln!(out, "{}", affected_message(&effective, affected))?;
-                    }
-                    Ok(true)
-                }
-                Err(error) => {
-                    report_error(
-                        err,
-                        options.format,
-                        number,
-                        sql,
-                        &error.to_string(),
-                        error.is_retryable(),
-                    )?;
-                    Ok(false)
-                }
+            Err(msg) => {
+                report_error(err, options.format, number, sql, &msg, false)?;
+                return Ok(false);
             }
         };
+        match db.run_statement(&effective) {
+            Ok(StatementOutcome::Rows { columns, rows }) => {
+                writer.write_rows(out, &columns, &rows)?;
+                Ok(true)
+            }
+            Ok(StatementOutcome::Affected(affected)) => {
+                if options.format == OutputFormat::Table {
+                    writeln!(out, "{}", affected_message(&effective, affected))?;
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                report_error(
+                    err,
+                    options.format,
+                    number,
+                    sql,
+                    &error.to_string(),
+                    error.is_retryable(),
+                )?;
+                Ok(false)
+            }
+        }
+    };
 
     let outcome = (|| -> io::Result<()> {
         if options.single_transaction {
-            if !run("BEGIN", false, 0, out, err)? {
+            if !run("BEGIN", false, false, 0, out, err)? {
                 failed = true;
                 return Ok(());
             }
@@ -381,14 +415,14 @@ pub fn run_batch(
                 ScriptItem::Sql(statement) => pg_skip_leading_comments(statement).trim(),
                 ScriptItem::Meta(line) => {
                     out.flush()?;
-                    match run_meta(db, line, &mut pipe_mode, out) {
+                    match run_meta(db, line, &mut pipe_mode, &mut pipe_echo, out) {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(message) => {
                             report_error(err, options.format, index + 1, line, &message, false)?;
                             failed = true;
                             if options.single_transaction {
-                                let _ = run("ROLLBACK", false, 0, out, err)?;
+                                let _ = run("ROLLBACK", false, false, 0, out, err)?;
                                 return Ok(());
                             }
                             if options.on_error_stop {
@@ -402,11 +436,11 @@ pub fn run_batch(
             if sql.is_empty() {
                 continue;
             }
-            if !run(sql, pipe_mode, index + 1, out, err)? {
+            if !run(sql, pipe_mode, pipe_echo, index + 1, out, err)? {
                 failed = true;
                 if options.single_transaction {
                     // Rolled back whatever the on-error setting: a half-applied script is not wanted.
-                    let _ = run("ROLLBACK", false, 0, out, err)?;
+                    let _ = run("ROLLBACK", false, false, 0, out, err)?;
                     return Ok(());
                 }
                 if options.on_error_stop {
@@ -414,7 +448,7 @@ pub fn run_batch(
                 }
             }
         }
-        if options.single_transaction && !failed && !run("COMMIT", false, statements.len() + 1, out, err)? {
+        if options.single_transaction && !failed && !run("COMMIT", false, false, statements.len() + 1, out, err)? {
             failed = true;
         }
         Ok(())

@@ -24,6 +24,8 @@ pub enum DevCommandOutcome {
     Handled,
     /// Updated `pipe_syntax` mode (`\pipe [on|off]`).
     SetPipeMode(bool),
+    /// Updated `pipe_echo` mode (`\pipe echo [on|off]`).
+    SetPipeEcho(bool),
     /// Not a `dev_commands`-handled variant; caller falls back to `EmbeddedDatabase` path.
     NotHandled,
 }
@@ -78,10 +80,23 @@ pub fn render_fast_path_banner(explain_text: &str) -> Option<String> {
     Some(format!("Fast Paths: {}", colored_badges.join(" ")))
 }
 
-/// Execute `\pipe [on|off|sql <query>]`.
+/// Execute `\pipe [on|off|sql <query>|echo [on|off|<query>]|explain [analyze] <query>]`.
 pub fn execute_pipe_meta(
     arg: Option<&str>,
     current_pipe_mode: bool,
+    col_lookup: Option<ColumnLookup<'_>>,
+    out: &mut dyn std::io::Write,
+) -> Result<DevCommandOutcome> {
+    execute_pipe_meta_with_session(None, arg, current_pipe_mode, false, col_lookup, out)
+}
+
+/// Session-aware variant of [`execute_pipe_meta`] supporting `\pipe explain [analyze] <query>`
+/// and `\pipe echo [on|off|<query>]`.
+pub fn execute_pipe_meta_with_session(
+    session: Option<&dyn ShellSession>,
+    arg: Option<&str>,
+    current_pipe_mode: bool,
+    current_pipe_echo: bool,
     col_lookup: Option<ColumnLookup<'_>>,
     out: &mut dyn std::io::Write,
 ) -> Result<DevCommandOutcome> {
@@ -95,26 +110,83 @@ pub fn execute_pipe_meta(
         );
         return Ok(DevCommandOutcome::SetPipeMode(next));
     }
-    match trimmed.to_ascii_lowercase().as_str() {
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
         "on" | "true" | "1" => {
             let _ = writeln!(out, "Pipe SQL syntax (`|>`, FROM-first) is on.");
-            Ok(DevCommandOutcome::SetPipeMode(true))
+            return Ok(DevCommandOutcome::SetPipeMode(true));
         }
         "off" | "false" | "0" => {
             let _ = writeln!(out, "Pipe SQL syntax (`|>`, FROM-first) is off.");
-            Ok(DevCommandOutcome::SetPipeMode(false))
+            return Ok(DevCommandOutcome::SetPipeMode(false));
         }
-        _ => {
-            if let Some(rest) = trimmed.strip_prefix("sql ").or_else(|| trimmed.strip_prefix("SQL ")) {
-                let desugared = desugar_pipe_query(rest.trim(), col_lookup).map_err(Error::sql_parse)?;
-                let _ = writeln!(out, "{desugared};");
+        "echo" => {
+            let next = !current_pipe_echo;
+            let _ = writeln!(out, "Pipe SQL echo is {}.", if next { "on" } else { "off" });
+            return Ok(DevCommandOutcome::SetPipeEcho(next));
+        }
+        _ => {}
+    }
+
+    if let Some(rest_raw) = trimmed.strip_prefix("sql ").or_else(|| trimmed.strip_prefix("SQL ")) {
+        let desugared = desugar_pipe_query(rest_raw.trim(), col_lookup).map_err(Error::sql_parse)?;
+        let _ = writeln!(out, "{desugared};");
+        return Ok(DevCommandOutcome::Handled);
+    }
+
+    if lower.starts_with("echo ") {
+        let rest = trimmed.get(5..).unwrap_or("").trim();
+        match rest.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => {
+                let _ = writeln!(out, "Pipe SQL echo is on.");
+                return Ok(DevCommandOutcome::SetPipeEcho(true));
+            }
+            "off" | "false" | "0" => {
+                let _ = writeln!(out, "Pipe SQL echo is off.");
+                return Ok(DevCommandOutcome::SetPipeEcho(false));
+            }
+            _ => {
+                let desugared = desugar_pipe_query(rest, col_lookup).map_err(Error::sql_parse)?;
+                let _ = writeln!(out, "-- SQL: {desugared};");
                 return Ok(DevCommandOutcome::Handled);
             }
-            Err(Error::query_execution(format!(
-                "expected `\\pipe [on|off|sql <pipe_query>]`, got `{trimmed}`"
-            )))
         }
     }
+
+    if lower.starts_with("explain ") {
+        let mut rest = trimmed.get(8..).unwrap_or("").trim();
+        let mut analyze = false;
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower.starts_with("analyze ") {
+            analyze = true;
+            rest = rest.get(8..).unwrap_or("").trim();
+        }
+        let desugared = desugar_pipe_query(rest, col_lookup).map_err(Error::sql_parse)?;
+        let _ = writeln!(out, "-- SQL: {desugared};");
+        let prefix = if analyze { "EXPLAIN ANALYZE" } else { "EXPLAIN" };
+        let explain_sql = format!("{prefix} {desugared}");
+        if let Some(sess) = session {
+            if let StatementOutcome::Rows { rows, .. } = sess.run_statement(&explain_sql)? {
+                let mut text = String::new();
+                for row in &rows {
+                    if let Some(Value::String(line)) = row.values.first() {
+                        let _ = writeln!(text, "{line}");
+                    }
+                }
+                if let Some(banner) = render_fast_path_banner(&text) {
+                    let _ = writeln!(out, "{banner}");
+                }
+                let _ = write!(out, "{text}");
+            }
+        } else {
+            let _ = writeln!(out, "{explain_sql};");
+        }
+        return Ok(DevCommandOutcome::Handled);
+    }
+
+    Err(Error::query_execution(format!(
+        "expected `\\pipe [on|off|sql <pipe_query>|echo [on|off|<pipe_query>]|explain [analyze] <pipe_query>]`, got `{trimmed}`"
+    )))
 }
 
 /// Import `.csv`, `.tsv`, `.jsonl`/`.ndjson`, `.json`, or `.sql` into `session`
@@ -137,6 +209,10 @@ pub fn execute_import(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+
+    if is_sqlite_import(path, &ext) {
+        return import_sqlite_via_cli(session, path, target_table, out);
+    }
 
     if ext == "sql" {
         let script = std::fs::read_to_string(path)
@@ -177,8 +253,25 @@ pub fn execute_import(
         )));
     }
 
-    let col_types = infer_column_types(&headers, &rows);
-    let quoted_table = quote_ident(&table);
+    let inserted = load_inferred_table(session, &table, &headers, &rows)?;
+    let _ = writeln!(
+        out,
+        "Imported {} row(s) into {} ({} column(s)).",
+        inserted,
+        table,
+        headers.len()
+    );
+    Ok(())
+}
+
+fn load_inferred_table(
+    session: &dyn ShellSession,
+    table: &str,
+    headers: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Result<usize> {
+    let col_types = infer_column_types(headers, rows);
+    let quoted_table = quote_ident(table);
     let col_defs: Vec<String> = headers
         .iter()
         .zip(col_types.iter())
@@ -208,15 +301,159 @@ pub fn execute_import(
         session.run_statement(&insert_sql)?;
         inserted += batch.len();
     }
+    Ok(inserted)
+}
+
+fn is_sqlite_import(path: &Path, ext: &str) -> bool {
+    use std::io::Read;
+    if matches!(ext, "sqlite" | "sqlite3" | "db") {
+        return true;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0_u8; 16];
+    file.read_exact(&mut header).is_ok() && header == *b"SQLite format 3\0"
+}
+
+fn sqlite_type_to_sql(declared: &str) -> &'static str {
+    let upper = declared.trim().to_ascii_uppercase();
+    if upper.contains("INT") {
+        "BIGINT"
+    } else if upper.contains("BOOL") {
+        "BOOLEAN"
+    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+        "DOUBLE PRECISION"
+    } else if upper.contains("JSON") {
+        "JSONB"
+    } else {
+        "TEXT"
+    }
+}
+
+fn import_sqlite_via_cli(
+    session: &dyn ShellSession,
+    path: &Path,
+    target_table: Option<&str>,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
+    let list_out = std::process::Command::new("sqlite3")
+        .arg(path)
+        .arg("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;")
+        .output()
+        .map_err(|e| Error::config(format!("cannot run `sqlite3` to inspect {}: {e}", path.display())))?;
+    if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr);
+        return Err(Error::storage(format!(
+            "sqlite3 failed inspecting {}: {}",
+            path.display(),
+            stderr.trim()
+        )));
+    }
+    let tables: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tables.is_empty() {
+        return Err(Error::query_execution(format!(
+            "no user tables found in SQLite database {}",
+            path.display()
+        )));
+    }
+
+    let targets: Vec<(String, String)> = match target_table.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dst) if tables.len() == 1 => {
+            let Some(src) = tables.first().cloned() else {
+                return Err(Error::query_execution("SQLite table list unexpectedly empty"));
+            };
+            vec![(src, dst.to_string())]
+        }
+        Some(want) => {
+            let Some(matched) = tables.iter().find(|t| t.eq_ignore_ascii_case(want)).cloned() else {
+                return Err(Error::query_execution(format!(
+                    "table `{want}` not found in SQLite database {}",
+                    path.display()
+                )));
+            };
+            vec![(matched, want.to_string())]
+        }
+        None => tables.into_iter().map(|t| (t.clone(), t)).collect(),
+    };
+
+    let mut total_rows = 0usize;
+    let table_count = targets.len();
+    for (src, dst) in targets {
+        let escaped_src = src.replace('"', "\"\"");
+        let dump_out = std::process::Command::new("sqlite3")
+            .arg("-header")
+            .arg("-csv")
+            .arg(path)
+            .arg(format!("SELECT * FROM \"{escaped_src}\";"))
+            .output()
+            .map_err(|e| Error::storage(format!("sqlite3 dump failed for `{src}`: {e}")))?;
+        if !dump_out.status.success() {
+            let stderr = String::from_utf8_lossy(&dump_out.stderr);
+            return Err(Error::storage(format!(
+                "sqlite3 failed reading `{src}`: {}",
+                stderr.trim()
+            )));
+        }
+        let csv_text = String::from_utf8_lossy(&dump_out.stdout);
+        if csv_text.trim().is_empty() {
+            let pragma_out = std::process::Command::new("sqlite3")
+                .arg("-csv")
+                .arg(path)
+                .arg(format!("PRAGMA table_info(\"{escaped_src}\");"))
+                .output()
+                .map_err(|e| Error::storage(format!("sqlite3 schema check failed for `{src}`: {e}")))?;
+            let pragma_text = String::from_utf8_lossy(&pragma_out.stdout);
+            let cols: Vec<String> = split_delimited_records(&pragma_text, b',')
+                .into_iter()
+                .filter_map(|rec| {
+                    let name = rec.get(1)?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let sql_ty = sqlite_type_to_sql(rec.get(2).map(String::as_str).unwrap_or(""));
+                    Some(format!("{} {sql_ty}", quote_ident(name)))
+                })
+                .collect();
+            if !cols.is_empty() {
+                let create_sql = format!("CREATE TABLE IF NOT EXISTS {} ({})", quote_ident(&dst), cols.join(", "));
+                session.run_statement(&create_sql)?;
+            }
+            continue;
+        }
+        let (headers, rows) = parse_delimited(&csv_text, b',')?;
+        if !headers.is_empty() {
+            total_rows += load_inferred_table(session, &dst, &headers, &rows)?;
+        }
+    }
 
     let _ = writeln!(
         out,
-        "Imported {} row(s) into {} ({} column(s)).",
-        inserted,
-        table,
-        headers.len()
+        "Imported {total_rows} row(s) across {table_count} table(s) from {}.",
+        path.display()
     );
     Ok(())
+}
+
+fn resolve_current_branch(session: &dyn ShellSession) -> String {
+    if let Some(db) = session.embedded() {
+        return db.current_branch();
+    }
+    if let Ok(StatementOutcome::Rows { rows, .. }) =
+        session.run_statement("SELECT current_setting('heliosdb.branch', true)")
+    {
+        if let Some(Value::String(branch)) = rows.first().and_then(|r| r.values.first()) {
+            if !branch.trim().is_empty() {
+                return branch.clone();
+            }
+        }
+    }
+    "main".to_string()
 }
 
 /// Export a table or SQL / Pipe-SQL query to `path_str`, inferring format from
@@ -265,6 +502,7 @@ pub fn execute_export(
             Some("json") => OutputFormat::Json,
             Some("jsonl" | "ndjson") => OutputFormat::Jsonl,
             Some("md" | "markdown") => OutputFormat::Markdown,
+            Some("box") => OutputFormat::Box,
             _ => OutputFormat::Csv,
         },
     };
@@ -286,7 +524,7 @@ pub fn execute_export(
     Ok(())
 }
 
-/// Execute `\diff <source> [target] [table]` over `ShellSession` via `hdb_branch_diff`.
+/// Execute `\diff [source] [target] [table]` over `ShellSession` via `hdb_branch_diff`.
 pub fn execute_diff(
     session: &dyn ShellSession,
     source: &str,
@@ -294,8 +532,13 @@ pub fn execute_diff(
     table: Option<&str>,
     out: &mut dyn std::io::Write,
 ) -> Result<()> {
+    let resolved_source = if source.trim().is_empty() {
+        resolve_current_branch(session)
+    } else {
+        source.trim().to_string()
+    };
     let dst = target.unwrap_or("main");
-    let src_lit = sql_lit(source);
+    let src_lit = sql_lit(&resolved_source);
     let dst_lit = sql_lit(dst);
     let sql = match table {
         Some(tbl) => format!(
@@ -308,7 +551,7 @@ pub fn execute_diff(
     };
     print_session_query(
         session,
-        &format!("Branch diff ({source} vs {dst}):"),
+        &format!("Branch diff ({resolved_source} vs {dst}):"),
         &sql,
         "No differences.",
         out,
@@ -347,6 +590,8 @@ pub fn execute_bench(
     let p50 = samples.get(samples.len() / 2).copied().unwrap_or(min);
     let p95_idx = (samples.len().saturating_mul(95) / 100).min(samples.len().saturating_sub(1));
     let p95 = samples.get(p95_idx).copied().unwrap_or(max);
+    let p99_idx = (samples.len().saturating_mul(99) / 100).min(samples.len().saturating_sub(1));
+    let p99 = samples.get(p99_idx).copied().unwrap_or(max);
     let total_secs: f64 = samples.iter().map(Duration::as_secs_f64).sum();
     let qps = if total_secs > 0.0 {
         (runs as f64) / total_secs
@@ -356,10 +601,11 @@ pub fn execute_bench(
 
     let _ = writeln!(
         out,
-        "Benchmark ({runs} runs, {warmup_rows} row(s)): min {:.3} ms | p50 {:.3} ms | p95 {:.3} ms | max {:.3} ms | {:.1} qps",
+        "Benchmark ({runs} runs, {warmup_rows} row(s)): min {:.3} ms | p50 {:.3} ms | p95 {:.3} ms | p99 {:.3} ms | max {:.3} ms | {:.1} qps",
         min.as_secs_f64() * 1000.0,
         p50.as_secs_f64() * 1000.0,
         p95.as_secs_f64() * 1000.0,
+        p99.as_secs_f64() * 1000.0,
         max.as_secs_f64() * 1000.0,
         qps
     );

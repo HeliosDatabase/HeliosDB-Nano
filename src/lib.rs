@@ -247,6 +247,7 @@ pub mod ai; // AI/NL query module
 pub mod api; // REST API module
 pub mod audit;
 pub mod cli; // CLI module
+pub mod cli_dev_doctor; // Developer doctor, microbench, and dev quickstart helpers
 pub mod compute;
 pub mod crypto;
 pub mod ddl_txn;

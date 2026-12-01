@@ -768,8 +768,8 @@ impl MetaCommand {
 
             Some("diff") => {
                 let args = quoted()?;
-                if args.len() < 2 || args.len() > 4 {
-                    eprintln!("Usage: \\diff <source_branch> [target_branch] [table]");
+                if args.len() > 4 {
+                    eprintln!("Usage: \\diff [source_branch] [target_branch] [table]");
                     return None;
                 }
                 let source = args.get(1).cloned().unwrap_or_default();
@@ -2178,6 +2178,7 @@ impl MetaCommand {
 
             MetaCommand::Pipe(arg) => {
                 let cur_pipe = config.is_some_and(|c| c.pipe_syntax);
+                let cur_echo = config.is_some_and(|c| c.pipe_echo);
                 let col_lookup = |rel: &str| -> Option<Vec<String>> {
                     db.storage
                         .catalog()
@@ -2186,10 +2187,19 @@ impl MetaCommand {
                         .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
                 };
                 let mut stdout = std::io::stdout();
-                match super::dev_commands::execute_pipe_meta(arg.as_deref(), cur_pipe, Some(&col_lookup), &mut stdout)?
-                {
+                match super::dev_commands::execute_pipe_meta_with_session(
+                    Some(db),
+                    arg.as_deref(),
+                    cur_pipe,
+                    cur_echo,
+                    Some(&col_lookup),
+                    &mut stdout,
+                )? {
                     super::dev_commands::DevCommandOutcome::SetPipeMode(next) => {
                         Ok(MetaCommandResult::SetPipeMode(next))
+                    }
+                    super::dev_commands::DevCommandOutcome::SetPipeEcho(next) => {
+                        Ok(MetaCommandResult::SetPipeEcho(next))
                     }
                     _ => Ok(MetaCommandResult::Continue),
                 }
@@ -5557,6 +5567,8 @@ pub enum MetaCommandResult {
     ToggleLsn(bool),
     /// Toggle Pipe SQL (`|>`, FROM-first) mode
     SetPipeMode(bool),
+    /// Toggle echoing of desugared Pipe SQL (`-- SQL: ...`)
+    SetPipeEcho(bool),
     /// Configuration was reloaded (new config)
     ConfigReloaded(super::ReplConfig),
 }

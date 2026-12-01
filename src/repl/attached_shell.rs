@@ -36,6 +36,7 @@ extern "C" fn on_sigint(_signal: libc::c_int) {
 /// The interactive shell on `session`. `quiet`: no banner and no farewell.
 pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet: bool) -> Result<()> {
     let mut pipe_mode = config.pipe_syntax;
+    let mut pipe_echo = config.pipe_echo;
     let (helper, editor_state) = ReplEditorHelper::new(pipe_mode);
     if let Ok(mut guard) = editor_state.lock() {
         guard.catalog.refresh_from_session(session, true);
@@ -114,6 +115,7 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                             &mut display,
                             &mut show_timing,
                             &mut pipe_mode,
+                            &mut pipe_echo,
                             &editor_state,
                             interactive,
                         ) {
@@ -132,6 +134,7 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                     &display,
                     show_timing,
                     pipe_mode,
+                    pipe_echo,
                     &editor_state,
                     interactive,
                     &mut editor,
@@ -166,6 +169,7 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                         &display,
                         show_timing,
                         pipe_mode,
+                        pipe_echo,
                         &editor_state,
                         interactive,
                         &mut editor,
@@ -201,6 +205,7 @@ fn handle_attached_meta(
     display: &mut DisplaySettings,
     show_timing: &mut bool,
     pipe_mode: &mut bool,
+    pipe_echo: &mut bool,
     editor_state: &Arc<Mutex<SharedEditorState>>,
     interactive: bool,
 ) -> bool {
@@ -236,9 +241,14 @@ fn handle_attached_meta(
         |rel: &str| -> Option<Vec<String>> { editor_state.lock().ok().and_then(|g| g.catalog.column_names_of(rel)) };
     let mut stdout = std::io::stdout();
     let res = match &command {
-        MetaCommand::Pipe(arg) => {
-            dev_commands::execute_pipe_meta(arg.as_deref(), *pipe_mode, Some(&col_lookup), &mut stdout)
-        }
+        MetaCommand::Pipe(arg) => dev_commands::execute_pipe_meta_with_session(
+            Some(session),
+            arg.as_deref(),
+            *pipe_mode,
+            *pipe_echo,
+            Some(&col_lookup),
+            &mut stdout,
+        ),
         MetaCommand::Import { path, table } => {
             let r = dev_commands::execute_import(session, path, table.as_deref(), &mut stdout)
                 .map(|()| DevCommandOutcome::Handled);
@@ -292,6 +302,9 @@ fn handle_attached_meta(
         Ok(DevCommandOutcome::SetPipeMode(next)) => {
             *pipe_mode = next;
         }
+        Ok(DevCommandOutcome::SetPipeEcho(next)) => {
+            *pipe_echo = next;
+        }
         Ok(DevCommandOutcome::Handled) => {}
         Ok(DevCommandOutcome::NotHandled) => {
             eprintln!(
@@ -333,6 +346,7 @@ fn run_all(
     display: &DisplaySettings,
     show_timing: bool,
     pipe_mode: bool,
+    pipe_echo: bool,
     editor_state: &Arc<Mutex<SharedEditorState>>,
     interactive: bool,
     editor: &mut Editor<ReplEditorHelper, FileHistory>,
@@ -350,7 +364,12 @@ fn run_all(
             editor_state.lock().ok().and_then(|g| g.catalog.column_names_of(rel))
         };
         let effective = match desugar_if_pipe(sql, pipe_mode, Some(&col_lookup)) {
-            Ok(s) => s,
+            Ok(s) => {
+                if pipe_echo && matches!(&s, std::borrow::Cow::Owned(_)) {
+                    println!("-- SQL: {s};");
+                }
+                s
+            }
             Err(msg) => {
                 eprintln!("{}", formatter::format_error(&msg));
                 continue;

@@ -2030,14 +2030,28 @@ enum Commands {
         #[arg(short, long)]
         memory: bool,
 
-        /// Seed file (.csv, .tsv, .json, .jsonl, or .sql) imported before the prompt opens
+        /// Seed file (.csv, .tsv, .json, .jsonl, .sqlite, or .sql) imported before the prompt opens
         #[arg(long, value_name = "FILE")]
         seed: Option<PathBuf>,
 
         /// Run one SQL or Pipe-SQL statement and exit
         #[arg(short = 'c', long = "command", value_name = "SQL")]
         command: Vec<String>,
+
+        /// Print copy-paste `.env`, `psql`, Prisma, Drizzle, Python, and MCP setup snippets and exit
+        #[arg(long)]
+        print_env: bool,
+
+        /// PostgreSQL port embedded in `--print-env` connection snippets
+        #[arg(long, default_value_t = 5432)]
+        pg_port: u16,
     },
+
+    /// Inspect host limits, data directory, durability config, and listener port readiness.
+    Doctor(heliosdb_nano::cli_dev_doctor::DoctorArgs),
+
+    /// Run built-in embedded OLTP, analytical scan, ordered Top-K, and PL/pgSQL micro-benchmarks.
+    Bench(heliosdb_nano::cli_dev_doctor::CliBenchArgs),
 
     /// Print shell tab-completion script for bash, zsh, fish, or powershell.
     Completions {
@@ -2164,13 +2178,25 @@ fn configured_runtime_worker_threads(cli: &Cli) -> Option<usize> {
 fn logs_to_stderr(cli: &Cli) -> bool {
     matches!(
         cli.command,
-        Commands::Mcp { .. } | Commands::Admin(_) | Commands::Completions { .. }
+        Commands::Mcp { .. }
+            | Commands::Admin(_)
+            | Commands::Completions { .. }
+            | Commands::Doctor(_)
+            | Commands::Bench(_)
+            | Commands::Dev { print_env: true, .. }
     )
 }
 
 #[cfg(not(feature = "mcp-endpoint"))]
 fn logs_to_stderr(cli: &Cli) -> bool {
-    matches!(cli.command, Commands::Admin(_) | Commands::Completions { .. })
+    matches!(
+        cli.command,
+        Commands::Admin(_)
+            | Commands::Completions { .. }
+            | Commands::Doctor(_)
+            | Commands::Bench(_)
+            | Commands::Dev { print_env: true, .. }
+    )
 }
 
 /// The former `#[tokio::main]` body, reached only after the synchronous
@@ -2827,7 +2853,11 @@ async fn run(cli: Cli) -> Result<()> {
             memory,
             seed,
             command,
-        } => run_dev_sandbox(data_dir, memory, seed, command),
+            print_env,
+            pg_port,
+        } => run_dev_sandbox(data_dir, memory, seed, command, print_env, pg_port),
+        Commands::Doctor(args) => heliosdb_nano::cli_dev_doctor::run_doctor(&args),
+        Commands::Bench(args) => heliosdb_nano::cli_dev_doctor::run_cli_bench(&args),
         Commands::Completions { shell } => {
             print_shell_completions(shell);
             Ok(())
@@ -4994,8 +5024,23 @@ fn run_repl(args: ReplArgs) -> Result<()> {
     result
 }
 
-fn run_dev_sandbox(data_dir: PathBuf, memory: bool, seed: Option<PathBuf>, command: Vec<String>) -> Result<()> {
+fn run_dev_sandbox(
+    data_dir: PathBuf,
+    memory: bool,
+    seed: Option<PathBuf>,
+    command: Vec<String>,
+    print_env: bool,
+    pg_port: u16,
+) -> Result<()> {
     use heliosdb_nano::repl::{ReplConfig, ReplShell};
+
+    if print_env {
+        println!(
+            "{}",
+            heliosdb_nano::cli_dev_doctor::render_dev_quickstart(&data_dir, pg_port)
+        );
+        return Ok(());
+    }
 
     let db = if memory {
         EmbeddedDatabase::new_in_memory()?

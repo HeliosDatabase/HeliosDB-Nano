@@ -23,7 +23,7 @@ pub mod runner;
 pub mod session;
 mod shell;
 mod status;
-mod writers;
+pub mod writers;
 
 pub use commands::MetaCommand;
 pub use commands::MetaCommandResult;
@@ -72,6 +72,9 @@ pub struct ReplConfig {
     /// Enable Pipe SQL (`|>`, `FROM` comes first) desugaring in the shell
     #[serde(default)]
     pub pipe_syntax: bool,
+    /// Echo desugared SQL (`-- SQL: ...`) before executing Pipe SQL statements
+    #[serde(default)]
+    pub pipe_echo: bool,
     /// Initial expanded display mode (`off`, `on`, or `auto`)
     #[serde(default)]
     pub expanded: Option<String>,
@@ -120,6 +123,8 @@ pub enum OutputFormat {
     Vertical,
     /// A Markdown table
     Markdown,
+    /// Unicode box-drawing table (`┌─┬─┐`)
+    Box,
 }
 
 impl Default for ReplConfig {
@@ -135,6 +140,7 @@ impl Default for ReplConfig {
             null_display: default_null_display(),
             max_column_width: default_max_column_width(),
             pipe_syntax: false,
+            pipe_echo: false,
             expanded: None,
         }
     }

@@ -221,8 +221,9 @@ pub fn parse_format(name: &str) -> Result<OutputFormat, String> {
         "jsonl" => Ok(OutputFormat::Jsonl),
         "vertical" | "expanded" => Ok(OutputFormat::Vertical),
         "markdown" | "md" => Ok(OutputFormat::Markdown),
+        "box" | "unicode" => Ok(OutputFormat::Box),
         other => Err(format!(
-            "unknown format '{other}': table, csv, tsv, json, jsonl, vertical, markdown"
+            "unknown format '{other}': table, box, csv, tsv, json, jsonl, vertical, markdown"
         )),
     }
 }

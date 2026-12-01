@@ -56,9 +56,8 @@ pub fn infer_pg_compat_return_type(name_lower: &str) -> Option<DataType> {
         "decode" => Some(DataType::Bytea),
         "pg_conf_load_time" | "pg_postmaster_start_time" => Some(DataType::Timestamptz),
         "array_dims" | "regexp_substr" | "format" | "quote_ident" | "quote_literal" | "quote_nullable" | "chr"
-        | "translate" | "overlay" | "md5" | "to_hex" | "encode" | "pg_current_logfile" | "set_config" => {
-            Some(DataType::Text)
-        }
+        | "translate" | "overlay" | "md5" | "to_hex" | "encode" | "pg_current_logfile" | "set_config"
+        | "helios.pipe_sql" | "pipe_sql" => Some(DataType::Text),
         "trim_array" | "array_fill" | "string_to_table" | "regexp_match" | "regexp_matches" | "parse_ident" => {
             Some(DataType::Array(Box::new(DataType::Text)))
         }
@@ -116,6 +115,7 @@ pub fn eval_pg_compat_function(name_lower: &str, args: &[Value]) -> Option<Resul
         "pg_conf_load_time" | "pg_postmaster_start_time" => eval_server_start_time(args),
         "txid_current" | "pg_current_xact_id" => eval_txid_current(args),
         "set_config" => eval_set_config(args),
+        "helios.pipe_sql" | "pipe_sql" => eval_pipe_sql(args),
         _ => return None,
     };
     Some(res)
@@ -2572,6 +2572,19 @@ fn eval_set_config(args: &[Value]) -> Result<Value> {
     }
 
     Ok(Value::String(new_value))
+}
+
+fn eval_pipe_sql(args: &[Value]) -> Result<Value> {
+    let [arg] = args else {
+        return Err(Error::sql_state("42883", "pipe_sql() requires exactly 1 argument"));
+    };
+    if matches!(arg, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let raw = extract_string(arg, "pipe_sql")?;
+    crate::repl::pipe_syntax::desugar_pipe_query(&raw, None)
+        .map(Value::String)
+        .map_err(Error::sql_parse)
 }
 
 #[cfg(test)]

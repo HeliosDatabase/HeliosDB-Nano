@@ -49,6 +49,7 @@ pub fn writer_for(format: OutputFormat, options: WriterOptions) -> Box<dyn Resul
         OutputFormat::Jsonl => Box::new(JsonWriter { lines: true }),
         OutputFormat::Vertical => Box::new(VerticalWriter { options }),
         OutputFormat::Markdown => Box::new(MarkdownWriter { options }),
+        OutputFormat::Box => Box::new(BoxWriter { options }),
     }
 }
 
@@ -316,6 +317,81 @@ impl ResultWriter for MarkdownWriter {
     }
 }
 
+struct BoxWriter {
+    options: WriterOptions,
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn write_box_border(out: &mut dyn Write, widths: &[usize], left: char, mid: char, right: char) -> io::Result<()> {
+    write!(out, "{left}")?;
+    for (idx, w) in widths.iter().enumerate() {
+        if idx > 0 {
+            write!(out, "{mid}")?;
+        }
+        for _ in 0..(w + 2) {
+            write!(out, "─")?;
+        }
+    }
+    writeln!(out, "{right}")
+}
+
+impl ResultWriter for BoxWriter {
+    fn write_rows(&mut self, out: &mut dyn Write, columns: &[String], rows: &[Tuple]) -> io::Result<()> {
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let null = self.options.null.as_deref().unwrap_or("");
+        let mut widths: Vec<usize> = columns.iter().map(|c| display_width(c)).collect();
+        let rendered_rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| {
+                (0..columns.len())
+                    .map(|idx| {
+                        let s = cell(row.values.get(idx).unwrap_or(&Value::Null), null)
+                            .replace("\r\n", " ")
+                            .replace(['\n', '\r'], " ");
+                        let w = display_width(&s);
+                        if let Some(slot) = widths.get_mut(idx) {
+                            if w > *slot {
+                                *slot = w;
+                            }
+                        }
+                        s
+                    })
+                    .collect()
+            })
+            .collect();
+
+        write_box_border(out, &widths, '┌', '┬', '┐')?;
+        if !self.options.tuples_only {
+            write!(out, "│")?;
+            for (idx, name) in columns.iter().enumerate() {
+                let w = widths.get(idx).copied().unwrap_or(0);
+                write!(out, " {name:<w$} │")?;
+            }
+            writeln!(out)?;
+            write_box_border(out, &widths, '├', '┼', '┤')?;
+        }
+        for row_cells in &rendered_rows {
+            write!(out, "│")?;
+            for (idx, val) in row_cells.iter().enumerate() {
+                let w = widths.get(idx).copied().unwrap_or(0);
+                write!(out, " {val:<w$} │")?;
+            }
+            writeln!(out)?;
+        }
+        write_box_border(out, &widths, '└', '┴', '┘')?;
+        if !self.options.tuples_only {
+            let suffix = if rows.len() == 1 { "" } else { "s" };
+            writeln!(out, "({} row{suffix})", rows.len())?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
@@ -450,6 +526,29 @@ mod tests {
             render(OutputFormat::Vertical, WriterOptions::default(), &["a"], vec![]),
             "(0 rows)\n"
         );
+    }
+
+    #[test]
+    fn box_renders_unicode_borders_and_respects_tuples_only() {
+        let text = render(
+            OutputFormat::Box,
+            WriterOptions::default(),
+            &["id", "name"],
+            vec![vec![Value::Int4(1), Value::String("alice".into())]],
+        );
+        assert!(text.contains("┌") && text.contains("┬") && text.contains("└") && text.contains("(1 row)"));
+        assert!(text.contains("│ 1  │ alice │"));
+
+        let compact = render(
+            OutputFormat::Box,
+            WriterOptions {
+                null: None,
+                tuples_only: true,
+            },
+            &["id", "name"],
+            vec![vec![Value::Int4(1), Value::String("alice".into())]],
+        );
+        assert!(!compact.contains("id") && !compact.contains("row"));
     }
 
     #[test]

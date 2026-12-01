@@ -34,6 +34,9 @@ pub const PIPE_STAGE_OPERATORS: &[(&str, &str)] = &[
     ("WINDOW ", "WINDOW <fn OVER (...) AS alias>  (analytic)"),
     ("OFFSET ", "OFFSET <n>  (skip rows)"),
     ("AS ", "AS <alias>  (name intermediate table)"),
+    ("UNION ", "UNION [ALL] <query>  (combine rows)"),
+    ("INTERSECT ", "INTERSECT [ALL] <query>  (intersect rows)"),
+    ("EXCEPT ", "EXCEPT [ALL] <query>  (subtract rows)"),
     ("SEARCH ", "SEARCH <col>, '<query>'  (full-text search)"),
 ];
 

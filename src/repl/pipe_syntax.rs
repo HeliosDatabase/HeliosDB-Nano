@@ -694,6 +694,32 @@ fn apply_stage(
         return Ok(());
     }
 
+    for kw in ["UNION", "INTERSECT", "EXCEPT"] {
+        if let Some(rest) = strip_leading_keyword(raw_stage, kw) {
+            let after_op = rest.trim();
+            let (op_sql, rhs_raw) = if let Some(after_all) = strip_leading_keyword(after_op, "ALL") {
+                (format!("{kw} ALL"), after_all.trim())
+            } else if let Some(after_dist) = strip_leading_keyword(after_op, "DISTINCT") {
+                (format!("{kw} DISTINCT"), after_dist.trim())
+            } else {
+                (kw.to_string(), after_op)
+            };
+            if rhs_raw.is_empty() {
+                return Err(format!("stage {stage_idx}: `{op_sql}` requires a right-hand query"));
+            }
+            let rhs_sql = desugar_set_rhs(rhs_raw, &op_sql, stage_idx, col_lookup)?;
+            let lhs_sql = b.render();
+            let next_n = b.wrap_counter + 1;
+            let carried_cols = b.known_columns.clone();
+            *b = QueryBuilder::from_source(
+                format!("(({lhs_sql}) {op_sql} ({rhs_sql})) AS _pipe_{next_n}"),
+                carried_cols,
+            );
+            b.wrap_counter = next_n;
+            return Ok(());
+        }
+    }
+
     if let Some(rest) = strip_leading_keyword(stage, "SEARCH") {
         let body = rest.trim();
         // Vector kNN form: `SEARCH <vec_col> (<->|<=>|<#>) <query_vec> [AS <alias>] [LIMIT <k>]`
@@ -764,8 +790,90 @@ fn apply_stage(
 
     let head = stage.split_whitespace().next().unwrap_or(stage);
     Err(format!(
-        "stage {stage_idx}: unknown pipe operator `{head}` (supported: WHERE, SELECT, EXTEND, SET, DROP, RENAME, DISTINCT, AGGREGATE, JOIN, WINDOW, ORDER BY, LIMIT, OFFSET, AS, SEARCH)"
+        "stage {stage_idx}: unknown pipe operator `{head}` (supported: WHERE, SELECT, EXTEND, SET, DROP, RENAME, DISTINCT, AGGREGATE, JOIN, WINDOW, ORDER BY, LIMIT, OFFSET, AS, UNION, INTERSECT, EXCEPT, SEARCH)"
     ))
+}
+
+fn desugar_set_rhs(
+    rhs_raw: &str,
+    op_sql: &str,
+    stage_idx: usize,
+    col_lookup: Option<ColumnLookup<'_>>,
+) -> Result<String, String> {
+    let mut rhs = rhs_raw.trim();
+    while has_matching_outer_parens(rhs)? {
+        let inner = rhs.get(1..rhs.len().saturating_sub(1)).unwrap_or("").trim();
+        if inner.is_empty() {
+            return Err(format!(
+                "stage {stage_idx}: `{op_sql}` requires a non-empty right-hand query"
+            ));
+        }
+        rhs = inner;
+    }
+
+    if looks_like_pipe_query(rhs) {
+        return desugar_pipe_query(rhs, col_lookup);
+    }
+
+    let body = pg_skip_leading_comments(rhs).trim();
+    if starts_with_keyword(body, "TABLE") {
+        return desugar_pipe_query(rhs, col_lookup);
+    }
+    if starts_with_keyword(body, "SELECT")
+        || starts_with_keyword(body, "VALUES")
+        || starts_with_keyword(body, "WITH")
+        || body.starts_with('(')
+    {
+        return Ok(rhs.to_string());
+    }
+
+    desugar_pipe_query(rhs, col_lookup)
+}
+
+fn has_matching_outer_parens(sql: &str) -> Result<bool, String> {
+    let bytes = sql.as_bytes();
+    if bytes.len() < 2 || bytes.first() != Some(&b'(') || bytes.last() != Some(&b')') {
+        return Ok(false);
+    }
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        match b {
+            b'\'' => {
+                i = skip_single_quoted(sql, i)?;
+                continue;
+            }
+            b'"' => {
+                i = skip_double_quoted(sql, i)?;
+                continue;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i = skip_line_comment(sql, i);
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_block_comment(sql, i)?;
+                continue;
+            }
+            b'$' => {
+                if let Some(next_i) = try_skip_dollar_quote(sql, i)? {
+                    i = next_i;
+                    continue;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < bytes.len() {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(depth == 0)
 }
 
 fn resolve_known_columns(b: &QueryBuilder, col_lookup: Option<ColumnLookup<'_>>) -> Option<Vec<String>> {
@@ -1633,4 +1741,91 @@ fn extract_join_alias(join_clause: &str) -> Option<String> {
         .unwrap_or(after_join.len());
     let rel_part = after_join.get(..target_end)?.trim();
     extract_relation_alias(rel_part)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn union_and_union_all_with_from_and_select() {
+        assert_eq!(
+            desugar_pipe_query("FROM a |> UNION FROM b", None),
+            Ok("SELECT * FROM ((SELECT * FROM a) UNION (SELECT * FROM b)) AS _pipe_1".to_string())
+        );
+        assert_eq!(
+            desugar_pipe_query("FROM a |> UNION ALL FROM b", None),
+            Ok("SELECT * FROM ((SELECT * FROM a) UNION ALL (SELECT * FROM b)) AS _pipe_1".to_string())
+        );
+        assert_eq!(
+            desugar_pipe_query("FROM a |> UNION DISTINCT FROM b", None),
+            Ok("SELECT * FROM ((SELECT * FROM a) UNION DISTINCT (SELECT * FROM b)) AS _pipe_1".to_string())
+        );
+        assert_eq!(
+            desugar_pipe_query("FROM a |> UNION SELECT x FROM b", None),
+            Ok("SELECT * FROM ((SELECT * FROM a) UNION (SELECT x FROM b)) AS _pipe_1".to_string())
+        );
+        assert_eq!(
+            desugar_pipe_query("FROM a |> UNION VALUES (1, 2)", None),
+            Ok("SELECT * FROM ((SELECT * FROM a) UNION (VALUES (1, 2))) AS _pipe_1".to_string())
+        );
+    }
+
+    #[test]
+    fn intersect_and_except_with_nested_pipe_and_table() {
+        assert_eq!(
+            desugar_pipe_query("FROM a |> INTERSECT (FROM b |> WHERE x > 1)", None),
+            Ok("SELECT * FROM ((SELECT * FROM a) INTERSECT (SELECT * FROM b WHERE x > 1)) AS _pipe_1".to_string())
+        );
+        assert_eq!(
+            desugar_pipe_query("FROM a |> EXCEPT ALL TABLE b", None),
+            Ok("SELECT * FROM ((SELECT * FROM a) EXCEPT ALL (SELECT * FROM b)) AS _pipe_1".to_string())
+        );
+        assert_eq!(
+            desugar_pipe_query("FROM a |> EXCEPT (SELECT x FROM b |> WHERE x > 0)", None),
+            Ok(
+                "SELECT * FROM ((SELECT * FROM a) EXCEPT (SELECT * FROM (SELECT x FROM b) AS _pipe_0 WHERE x > 0)) AS _pipe_1"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            desugar_pipe_query("FROM a |> INTERSECT (SELECT 1) UNION (SELECT 2)", None),
+            Ok("SELECT * FROM ((SELECT * FROM a) INTERSECT ((SELECT 1) UNION (SELECT 2))) AS _pipe_1".to_string())
+        );
+    }
+
+    #[test]
+    fn set_operations_compose_with_downstream_stages_and_chained_sets() {
+        assert_eq!(
+            desugar_pipe_query(
+                "FROM a |> UNION ALL FROM b |> WHERE x > 10 |> ORDER BY x DESC |> LIMIT 5",
+                None
+            ),
+            Ok(
+                "SELECT * FROM ((SELECT * FROM a) UNION ALL (SELECT * FROM b)) AS _pipe_1 WHERE x > 10 ORDER BY x DESC LIMIT 5"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            desugar_pipe_query(
+                "FROM a |> SELECT id |> UNION (FROM b |> SELECT id) |> AGGREGATE COUNT(*) AS cnt",
+                None
+            ),
+            Ok("SELECT COUNT(*) AS cnt FROM ((SELECT id FROM a) UNION (SELECT id FROM b)) AS _pipe_1".to_string())
+        );
+        assert_eq!(
+            desugar_pipe_query("FROM a |> UNION FROM b |> EXCEPT FROM c", None),
+            Ok(
+                "SELECT * FROM ((SELECT * FROM ((SELECT * FROM a) UNION (SELECT * FROM b)) AS _pipe_1) EXCEPT (SELECT * FROM c)) AS _pipe_2"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn set_operations_reject_missing_or_empty_rhs() {
+        assert!(desugar_pipe_query("FROM a |> UNION", None).is_err());
+        assert!(desugar_pipe_query("FROM a |> INTERSECT ALL", None).is_err());
+        assert!(desugar_pipe_query("FROM a |> EXCEPT ()", None).is_err());
+    }
 }

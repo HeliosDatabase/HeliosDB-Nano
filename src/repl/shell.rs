@@ -259,6 +259,9 @@ impl ReplShell {
                     guard.pipe_mode = next;
                 }
             }
+            Ok(MetaCommandResult::SetPipeEcho(next)) => {
+                self.config.pipe_echo = next;
+            }
             Ok(MetaCommandResult::ConfigReloaded(new_config)) => {
                 self.show_timing = new_config.show_timing;
                 self.display = DisplaySettings::from_config(&new_config);
@@ -319,7 +322,12 @@ impl ReplShell {
                 .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
         };
         let effective_sql = match desugar_if_pipe(sql, self.config.pipe_syntax, Some(&col_lookup)) {
-            Ok(s) => s,
+            Ok(s) => {
+                if self.config.pipe_echo && matches!(&s, std::borrow::Cow::Owned(_)) {
+                    println!("-- SQL: {s};");
+                }
+                s
+            }
             Err(msg) => {
                 eprintln!("{}", formatter::format_error(&msg));
                 return;
