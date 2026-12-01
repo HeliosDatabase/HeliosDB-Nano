@@ -244,6 +244,49 @@ impl PgServer {
     /// This method runs the server loop and does not return unless an error occurs.
     /// Use `tokio::spawn()` to run it in the background.
     pub async fn serve(&self) -> Result<()> {
+        #[cfg(unix)]
+        if self.config.address.port() != 0 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4);
+            let mut listeners = Vec::with_capacity(workers);
+            let mut reuse_ok = true;
+            for _ in 0..workers {
+                let domain = socket2::Domain::for_address(self.config.address);
+                let Ok(sock) = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP)) else {
+                    reuse_ok = false;
+                    break;
+                };
+                if sock.set_reuse_address(true).is_err()
+                    || sock.set_reuse_port(true).is_err()
+                    || sock.set_nonblocking(true).is_err()
+                    || sock.bind(&self.config.address.into()).is_err()
+                    || sock.listen(1024).is_err()
+                {
+                    reuse_ok = false;
+                    break;
+                }
+                let std_listener = std::net::TcpListener::from(sock);
+                match TcpListener::from_std(std_listener) {
+                    Ok(l) => listeners.push(l),
+                    Err(_) => {
+                        reuse_ok = false;
+                        break;
+                    }
+                }
+            }
+            if reuse_ok && listeners.len() == workers {
+                tracing::info!(
+                    "PostgreSQL SO_REUSEPORT listener armed on {} ({} accept queues)",
+                    self.config.address,
+                    workers
+                );
+                let futs = listeners.into_iter().map(|listener| self.accept_loop(listener, None));
+                let _ = futures::future::try_join_all(futs).await?;
+                return Ok(());
+            }
+        }
+
         let listener = TcpListener::bind(self.config.address)
             .await
             .map_err(|e| Error::network(format!("Failed to bind to {}: {}", self.config.address, e)))?;

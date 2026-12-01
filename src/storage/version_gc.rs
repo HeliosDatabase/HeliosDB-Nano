@@ -185,7 +185,7 @@ pub struct VersionGc {
     snapshot_manager: Arc<SnapshotManager>,
     conflict_registry: Arc<WriteConflictRegistry>,
     /// Engine logical timestamp counter (read-only here, for anchors).
-    timestamp: Arc<RwLock<u64>>,
+    timestamp: Arc<crate::storage::LogicalClock>,
     config: VersionGcConfig,
     /// Resume key for the next bounded cycle (None = start of `v:`).
     cursor: Mutex<Option<Vec<u8>>>,
@@ -205,7 +205,7 @@ impl VersionGc {
         gate: Arc<WriteGate>,
         snapshot_manager: Arc<SnapshotManager>,
         conflict_registry: Arc<WriteConflictRegistry>,
-        timestamp: Arc<RwLock<u64>>,
+        timestamp: Arc<crate::storage::LogicalClock>,
         config: VersionGcConfig,
     ) -> Self {
         // Recover the persisted low watermark into the snapshot manager so
@@ -215,10 +215,7 @@ impl VersionGc {
             if let Some(bytes) = raw.get(0..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) {
                 let watermark = u64::from_be_bytes(bytes);
                 snapshot_manager.set_gc_low_watermark(watermark);
-                let mut ts = timestamp.write();
-                if *ts < watermark {
-                    *ts = watermark;
-                }
+                timestamp.raise_to(watermark);
             }
         }
 
@@ -276,7 +273,7 @@ impl VersionGc {
     /// Record a wallclock→logical-ts anchor (in memory + persisted).
     pub fn record_time_anchor(&self) {
         let now_secs = chrono::Utc::now().timestamp();
-        let ts = *self.timestamp.read();
+        let ts = self.timestamp.now();
 
         {
             let mut anchors = self.memory_anchors.lock();

@@ -24,13 +24,11 @@ use heliosdb_nano::EmbeddedDatabase;
 /// Every pre-parse utility statement the funnel claims. The ATTACH/DETACH
 /// shapes are the ones pinned by `src/protocol/postgres/wire_tests.rs`.
 const UTILITY_STATEMENTS: &[&str] = &[
-    "VACUUM",
-    "VACUUM ANALYZE",
-    "VACUUM VERSIONS",
     // 5.0: REINDEX rebuilds for real, and refuses a table the transaction has
     // written (its staged rows are not in the rows a rebuild reads), so the
     // statement names a table these transactions do not write. CREATE DOMAIN and
-    // CREATE TABLESPACE are refused (0A000) and left this list.
+    // CREATE TABLESPACE are refused (0A000) and VACUUM variants are refused (25001)
+    // inside a transaction block.
     "REINDEX TABLE c",
     "DROP DOMAIN IF EXISTS d",
     "RESET ALL",
@@ -40,6 +38,8 @@ const UTILITY_STATEMENTS: &[&str] = &[
     "ALTER TABLE p ATTACH PARTITION c2 FOR VALUES FROM (100) TO (200)",
     "ALTER TABLE p DETACH PARTITION c",
 ];
+
+const AUTOCOMMIT_ONLY_UTILITIES: &[&str] = &["VACUUM", "VACUUM ANALYZE", "VACUUM VERSIONS"];
 
 fn setup() -> EmbeddedDatabase {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
@@ -101,6 +101,22 @@ fn utility_statement_inside_transaction_succeeds_and_keeps_the_transaction_open(
 
         db.destroy_session(s).unwrap();
     }
+
+    // Autocommit-only maintenance statements (25001) are refused inside a session txn.
+    for stmt in AUTOCOMMIT_ONLY_UTILITIES {
+        let db = setup();
+        let s = db.create_wire_session("u").unwrap();
+        db.execute_for_session(s, "BEGIN").unwrap();
+        let err = db
+            .execute_for_session(s, stmt)
+            .expect_err(&format!("`{stmt}` must be refused inside a session transaction"));
+        assert!(
+            err.to_string().contains("cannot run inside a transaction block"),
+            "`{stmt}`: expected transaction-block refusal, got: {err}"
+        );
+        let _ = db.execute_for_session(s, "ROLLBACK");
+        db.destroy_session(s).unwrap();
+    }
 }
 
 /// The same statements must not break an explicit `COMMIT` either.
@@ -142,7 +158,8 @@ fn utility_statement_outside_a_transaction_still_succeeds() {
     // table now, so the same statement twice on one database is an error.
     let plain = setup();
     let s = db.create_wire_session("u").unwrap();
-    for stmt in UTILITY_STATEMENTS {
+    for stmt in UTILITY_STATEMENTS.iter().chain(AUTOCOMMIT_ONLY_UTILITIES.iter()) {
+        let stmt = *stmt;
         db.execute_for_session(s, stmt)
             .unwrap_or_else(|e| panic!("`{stmt}` in autocommit must succeed, got: {e}"));
         assert!(

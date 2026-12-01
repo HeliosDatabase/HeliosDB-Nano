@@ -1149,6 +1149,22 @@ fn prefix_shard_bounds(prefix: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
     boundaries.into_iter().zip(ends).collect()
 }
 
+fn prefix_shard_bounds_coalesced(prefix: &str, max_shards: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let raw = prefix_shard_bounds(prefix);
+    let target = max_shards.max(1);
+    if raw.len() <= target {
+        return raw;
+    }
+    let chunk_size = raw.len().div_ceil(target);
+    let mut coalesced = Vec::with_capacity(target);
+    for chunk in raw.chunks(chunk_size) {
+        if let (Some((start, _)), Some((_, end))) = (chunk.first(), chunk.last()) {
+            coalesced.push((start.clone(), end.clone()));
+        }
+    }
+    coalesced
+}
+
 /// R3.2: merge a chunk's per-group count/sum partials into the running map.
 fn merge_count_sum_group_map<K: std::hash::Hash + Eq>(
     into: &mut HashMap<K, CountSumIntState>,
@@ -2541,9 +2557,9 @@ pub struct StorageEngine {
     /// Configuration
     config: Config,
     /// Current timestamp (for MVCC)
-    pub(crate) timestamp: Arc<RwLock<u64>>,
+    pub(crate) timestamp: Arc<super::LogicalClock>,
     /// Encryption key manager (None if encryption disabled)
-    key_manager: Option<Arc<KeyManager>>,
+    pub(super) key_manager: Option<Arc<KeyManager>>,
     /// Vector index manager
     vector_indexes: Arc<VectorIndexManager>,
     /// Snapshot manager for time-travel queries
@@ -2669,10 +2685,10 @@ pub struct StorageEngine {
     dict_manager: Arc<DictionaryManager>,
     /// ART index manager for PK/FK/UNIQUE indexes
     /// Automatically manages adaptive radix tree indexes for constraints
-    art_index_manager: Arc<ArtIndexManager>,
+    pub(super) art_index_manager: Arc<ArtIndexManager>,
     /// Row-level result cache for frequently accessed rows
     /// LRU cache with TTL for single-row lookups
-    row_cache: Arc<super::RowCache>,
+    pub(super) row_cache: Arc<super::RowCache>,
     /// Approximate data bytes written (for memory limit enforcement)
     data_bytes_written: Arc<AtomicU64>,
     /// Memory limit in bytes (0 = unlimited)
@@ -3044,6 +3060,36 @@ impl StorageEngine {
                 let iter = self
                     .db
                     .iterator_opt(IteratorMode::From(start, rocksdb::Direction::Forward), read_opts);
+                per_shard(iter)
+            })
+            .collect()
+    }
+
+    /// Zero-allocation coalesced parallel shard scan using `DBRawIterator` +
+    /// 2 MiB async readahead for cold/warm row-store aggregate pushdown.
+    pub(crate) fn par_prefix_shard_raw_results<T, F>(
+        &self,
+        prefix: &str,
+        max_shards: usize,
+        per_shard: F,
+    ) -> Result<Vec<T>>
+    where
+        T: Send,
+        F: for<'a> Fn(rocksdb::DBRawIteratorWithThreadMode<'a, DB>) -> Result<T> + Sync,
+    {
+        use rayon::prelude::*;
+        let snapshot = self.db.snapshot();
+        prefix_shard_bounds_coalesced(prefix, max_shards)
+            .par_iter()
+            .map(|(start, end)| {
+                let mut read_opts = ReadOptions::default();
+                read_opts.set_total_order_seek(true);
+                read_opts.set_iterate_upper_bound(end.clone());
+                read_opts.set_snapshot(&snapshot);
+                read_opts.set_readahead_size(2 * 1024 * 1024);
+                read_opts.set_async_io(true);
+                let mut iter = self.db.raw_iterator_opt(read_opts);
+                iter.seek(start);
                 per_shard(iter)
             })
             .collect()
@@ -4664,7 +4710,7 @@ impl StorageEngine {
         // already exist in `v:` version keys and snapshot metadata, which
         // breaks AS OF resolution ("AS OF NOW" resolves to the prior run's
         // max) and would make any watermark-based version GC unsound.
-        let timestamp = Arc::new(RwLock::new(
+        let timestamp = Arc::new(super::LogicalClock::new(
             snapshot_manager.max_snapshot_timestamp().unwrap_or(1).max(1),
         ));
 
@@ -4886,7 +4932,7 @@ impl StorageEngine {
             lockfree_engine: Arc::new(RwLock::new(None)),
             dict_manager,
             art_index_manager: Arc::new(ArtIndexManager::new()),
-            row_cache: Arc::new(super::RowCache::new()),
+            row_cache: Arc::new(super::RowCache::for_cache_size(config.storage.cache_size)),
             data_bytes_written: Arc::new(AtomicU64::new(0)),
             memory_limit_bytes: 0, // Unlimited for disk-backed mode
             write_counter: Arc::new(AtomicU64::new(0)),
@@ -5064,7 +5110,9 @@ impl StorageEngine {
         opts.set_enable_pipelined_write(true);
 
         // Bloom filter for point lookups (same config as disk-backed mode)
+        let block_cache = Cache::new_lru_cache(64 * 1024 * 1024);
         let mut block_opts = BlockBasedOptions::default();
+        block_opts.set_block_cache(&block_cache);
         block_opts.set_bloom_filter(14.0, false);
         block_opts.set_whole_key_filtering(true);
         block_opts.set_cache_index_and_filter_blocks(true);
@@ -5117,7 +5165,7 @@ impl StorageEngine {
         // sentinel, but the in-process materialize gate is still armed).
         snapshot_manager.configure_elision(config.storage.elide_latest_version);
 
-        let timestamp = Arc::new(RwLock::new(1));
+        let timestamp = Arc::new(super::LogicalClock::new(1));
 
         // Initialize branch manager
         debug!("Initializing BranchManager for in-memory storage");
@@ -5289,7 +5337,7 @@ impl StorageEngine {
             lockfree_engine: Arc::new(RwLock::new(None)),
             dict_manager,
             art_index_manager: Arc::new(ArtIndexManager::new()),
-            row_cache: Arc::new(super::RowCache::new()),
+            row_cache: Arc::new(super::RowCache::for_cache_size(config.storage.cache_size)),
             data_bytes_written: Arc::new(AtomicU64::new(0)),
             // Default 4GB limit for in-memory mode (configurable via resource_quotas)
             memory_limit_bytes: config.resource_quotas.memory_limit_per_user_mb * 1024 * 1024,
@@ -7270,7 +7318,7 @@ impl StorageEngine {
 
     /// Current engine timestamp without advancing the clock.
     pub fn current_timestamp(&self) -> u64 {
-        *self.timestamp.read()
+        self.timestamp.now()
     }
 
     /// R4.3: build the version GC (recovers the persisted low watermark)
@@ -7282,7 +7330,7 @@ impl StorageEngine {
         gate: Arc<WriteGate>,
         snapshot_manager: Arc<SnapshotManager>,
         conflict_registry: Arc<super::conflict::WriteConflictRegistry>,
-        timestamp: Arc<RwLock<u64>>,
+        timestamp: Arc<super::LogicalClock>,
         read_only: bool,
     ) -> Result<(
         Arc<super::version_gc::VersionGc>,
@@ -7362,9 +7410,7 @@ impl StorageEngine {
 
     /// Get next timestamp (for MVCC)
     pub fn next_timestamp(&self) -> u64 {
-        let mut ts = self.timestamp.write();
-        *ts += 1;
-        *ts
+        self.timestamp.next()
     }
 
     /// Allocate a COMMIT timestamp (R0.2). When `announce_inflight` is set,
@@ -7373,12 +7419,13 @@ impl StorageEngine {
     /// at the snapshot barrier until the commit's write is applied. Pass
     /// `Transaction::has_tracked_writes()`.
     pub fn next_commit_timestamp(&self, announce_inflight: bool) -> u64 {
-        let mut ts = self.timestamp.write();
-        *ts += 1;
-        if announce_inflight {
-            self.conflict_registry.begin_commit(*ts);
-        }
-        *ts
+        self.timestamp
+            .allocate_with(|ts| {
+                if announce_inflight {
+                    self.conflict_registry.begin_commit(ts);
+                }
+            })
+            .0
     }
 
     /// Allocate `txn`'s commit timestamp and announce it in flight inside the
@@ -7386,10 +7433,7 @@ impl StorageEngine {
     /// ledger when it has write-set keys, in the INSERT-only ledger when it stages
     /// only INSERT rows. The commit retires it.
     pub fn next_txn_commit_timestamp(&self, txn: &super::Transaction) -> u64 {
-        let mut ts = self.timestamp.write();
-        *ts += 1;
-        txn.announce_commit(*ts);
-        *ts
+        self.timestamp.allocate_with(|ts| txn.announce_commit(ts)).0
     }
 
     /// Allocate a commit timestamp for a write that stages only INSERT rows outside
@@ -7397,10 +7441,9 @@ impl StorageEngine {
     /// ledger inside the timestamp lock. The caller retires it with
     /// `WriteConflictRegistry::end_insert_commit`.
     fn next_insert_commit_timestamp(&self) -> u64 {
-        let mut ts = self.timestamp.write();
-        *ts += 1;
-        self.conflict_registry.begin_insert_commit(*ts);
-        *ts
+        self.timestamp
+            .allocate_with(|ts| self.conflict_registry.begin_insert_commit(ts))
+            .0
     }
 
     /// THE pre-insert PK/UNIQUE gate. Every `insert_tuple*` arm calls this and
@@ -10161,7 +10204,7 @@ impl StorageEngine {
 
         if let Some((sum_position, avg_position)) = Self::primitive_count_sum_avg_positions(&plan) {
             if let Some(tuple) =
-                self.try_aggregate_primitive_count_sum_avg(table_name, &requested, sum_position, avg_position)?
+                self.try_aggregate_primitive_count_sum_avg(table_name, schema, &requested, sum_position, avg_position)?
             {
                 return Ok(Some(vec![tuple]));
             }
@@ -10262,6 +10305,7 @@ impl StorageEngine {
     fn try_aggregate_primitive_count_sum_avg(
         &self,
         table_name: &str,
+        schema: &crate::Schema,
         requested: &[usize],
         sum_position: usize,
         avg_position: usize,
@@ -10273,89 +10317,180 @@ impl StorageEngine {
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
 
+        let single_same_col = requested.len() == 1 && sum_position == 0 && avg_position == 0;
+        let single_col_idx = single_same_col.then(|| requested.first().copied()).flatten();
+        let is_safe_simd_int = single_col_idx
+            .and_then(|idx| schema.columns.get(idx))
+            .is_some_and(|col| matches!(col.data_type, crate::DataType::Int2 | crate::DataType::Int4));
+        let fast_layout = if self.key_manager.is_none() {
+            single_col_idx.and_then(|idx| super::simd_agg::FixedNumericColumnLayout::for_column(schema, idx))
+        } else {
+            None
+        };
+
         let mut count = 0_i64;
-        let mut sum = 0_i64;
+        let mut sum_i128 = 0_i128;
         let mut sum_seen = false;
         let mut avg_sum = 0.0_f64;
         let mut avg_count = 0_u64;
 
-        // R3.2: parallel partial aggregation for large tables — iterate the
-        // prefix in lexicographic shards on rayon, accumulate per shard, then
-        // merge the partials.
         let row_count_hint = self.art_index_manager.pk_index_len(table_name);
         if row_count_hint.is_some_and(agg_parallel_rows_met) {
-            let partials: Vec<Option<(i64, i64, bool, f64, u64)>> = self.par_prefix_shard_results(&prefix, |iter| {
-                let mut count = 0_i64;
-                let mut sum = 0_i64;
-                let mut sum_seen = false;
-                let mut avg_sum = 0.0_f64;
-                let mut avg_count = 0_u64;
-                let mut values = Vec::with_capacity(requested.len());
-                for item in iter {
-                    let (row_key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-                    let stored = self.decode_stored_ref(&row_key, &raw_value)?;
-                    let decoded = crate::storage::prefix_decode::decode_tuple_numeric_column_values_into(
-                        &stored,
-                        requested,
-                        missing,
-                        &mut values,
-                    );
-                    if decoded.is_none() {
-                        return Ok(None);
-                    }
+            if is_safe_simd_int {
+                // Fast zero-alloc raw-iterator + fixed-offset decode + AVX2 i64 batch sum + 1-division AVG.
+                let partials: Vec<Option<(i64, i128, u64)>> =
+                    self.par_prefix_shard_raw_results(&prefix, 24, |mut iter| {
+                        let mut count = 0_i64;
+                        let mut shard_sum = 0_i128;
+                        let mut non_null = 0_u64;
+                        let mut batch = [0_i64; 1024];
+                        let mut batch_len = 0usize;
+                        let mut values = Vec::with_capacity(1);
+                        while iter.valid() {
+                            let (Some(row_key), Some(raw_value)) = (iter.key(), iter.value()) else {
+                                break;
+                            };
+                            let val_opt = if let Some(layout) = fast_layout.as_ref() {
+                                layout.extract(raw_value)
+                            } else {
+                                None
+                            };
+                            let decoded_val = match val_opt {
+                                Some(v) => v,
+                                None => {
+                                    let stored = self.decode_stored_ref(row_key, raw_value)?;
+                                    if crate::storage::prefix_decode::decode_tuple_numeric_column_values_into(
+                                        &stored,
+                                        requested,
+                                        missing,
+                                        &mut values,
+                                    )
+                                    .is_none()
+                                    {
+                                        return Ok(None);
+                                    }
+                                    match values.first().copied() {
+                                        Some(v) => v,
+                                        None => return Ok(None),
+                                    }
+                                }
+                            };
+                            count += 1;
+                            if let crate::storage::prefix_decode::DecodedNumericValue::Int(v) = decoded_val {
+                                non_null += 1;
+                                if let Some(slot) = batch.get_mut(batch_len) {
+                                    *slot = v;
+                                    batch_len += 1;
+                                }
+                                if batch_len == batch.len() {
+                                    shard_sum += super::simd_agg::sum_safe_i64_batch(&batch);
+                                    batch_len = 0;
+                                }
+                            }
+                            iter.next();
+                        }
+                        if batch_len > 0 {
+                            if let Some(tail) = batch.get(..batch_len) {
+                                shard_sum += super::simd_agg::sum_safe_i64_batch(tail);
+                            }
+                        }
+                        Ok(Some((count, shard_sum, non_null)))
+                    })?;
 
-                    count += 1;
-                    if let Some(crate::storage::prefix_decode::DecodedNumericValue::Int(value)) =
-                        values.get(sum_position)
-                    {
-                        sum = sum
-                            .checked_add(*value)
+                for partial in partials {
+                    let Some((c, s, nn)) = partial else {
+                        return Ok(None);
+                    };
+                    count += c;
+                    if nn > 0 {
+                        sum_i128 += s;
+                        sum_seen = true;
+                        avg_count += nn;
+                    }
+                }
+                avg_sum = sum_i128 as f64;
+            } else {
+                let partials: Vec<Option<(i64, i64, bool, f64, u64)>> =
+                    self.par_prefix_shard_raw_results(&prefix, 24, |mut iter| {
+                        let mut count = 0_i64;
+                        let mut sum = 0_i64;
+                        let mut sum_seen = false;
+                        let mut avg_sum = 0.0_f64;
+                        let mut avg_count = 0_u64;
+                        let mut values = Vec::with_capacity(requested.len());
+                        while iter.valid() {
+                            let (Some(row_key), Some(raw_value)) = (iter.key(), iter.value()) else {
+                                break;
+                            };
+                            let stored = self.decode_stored_ref(row_key, raw_value)?;
+                            let decoded = crate::storage::prefix_decode::decode_tuple_numeric_column_values_into(
+                                &stored,
+                                requested,
+                                missing,
+                                &mut values,
+                            );
+                            if decoded.is_none() {
+                                return Ok(None);
+                            }
+
+                            count += 1;
+                            if let Some(crate::storage::prefix_decode::DecodedNumericValue::Int(value)) =
+                                values.get(sum_position)
+                            {
+                                sum = sum
+                                    .checked_add(*value)
+                                    .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
+                                sum_seen = true;
+                            }
+                            match values.get(avg_position) {
+                                Some(crate::storage::prefix_decode::DecodedNumericValue::Int(value)) => {
+                                    avg_sum += *value as f64;
+                                    avg_count += 1;
+                                }
+                                Some(crate::storage::prefix_decode::DecodedNumericValue::Float(value)) => {
+                                    avg_sum += *value;
+                                    avg_count += 1;
+                                }
+                                _ => {}
+                            }
+                            iter.next();
+                        }
+                        Ok(Some((count, sum, sum_seen, avg_sum, avg_count)))
+                    })?;
+
+                let mut sum_acc = 0_i64;
+                for partial in partials {
+                    let Some((chunk_count, chunk_sum, chunk_sum_seen, chunk_avg_sum, chunk_avg_count)) = partial else {
+                        return Ok(None);
+                    };
+                    count += chunk_count;
+                    if chunk_sum_seen {
+                        sum_acc = sum_acc
+                            .checked_add(chunk_sum)
                             .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
                         sum_seen = true;
                     }
-                    match values.get(avg_position) {
-                        Some(crate::storage::prefix_decode::DecodedNumericValue::Int(value)) => {
-                            avg_sum += *value as f64;
-                            avg_count += 1;
-                        }
-                        Some(crate::storage::prefix_decode::DecodedNumericValue::Float(value)) => {
-                            avg_sum += *value;
-                            avg_count += 1;
-                        }
-                        _ => {}
-                    }
+                    avg_sum += chunk_avg_sum;
+                    avg_count += chunk_avg_count;
                 }
-                Ok(Some((count, sum, sum_seen, avg_sum, avg_count)))
-            })?;
-
-            for partial in partials {
-                let Some((chunk_count, chunk_sum, chunk_sum_seen, chunk_avg_sum, chunk_avg_count)) = partial else {
-                    return Ok(None);
-                };
-                count += chunk_count;
-                if chunk_sum_seen {
-                    sum = sum
-                        .checked_add(chunk_sum)
-                        .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
-                    sum_seen = true;
-                }
-                avg_sum += chunk_avg_sum;
-                avg_count += chunk_avg_count;
+                sum_i128 = i128::from(sum_acc);
             }
         } else {
             let mut read_opts = ReadOptions::default();
             read_opts.set_total_order_seek(true);
-            let iter = self
-                .db
-                .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
+            let mut iter = self.db.raw_iterator_opt(read_opts);
+            iter.seek(prefix_bytes);
             let mut values = Vec::with_capacity(requested.len());
-            for item in iter {
-                let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+            let mut sum_acc = 0_i64;
+            while iter.valid() {
+                let (Some(key), Some(raw_value)) = (iter.key(), iter.value()) else {
+                    break;
+                };
                 if !key.starts_with(prefix_bytes) {
                     break;
                 }
 
-                let stored = self.decode_stored_ref(&key, &raw_value)?;
+                let stored = self.decode_stored_ref(key, raw_value)?;
                 let decoded = crate::storage::prefix_decode::decode_tuple_numeric_column_values_into(
                     &stored,
                     requested,
@@ -10368,7 +10503,7 @@ impl StorageEngine {
 
                 count += 1;
                 if let Some(crate::storage::prefix_decode::DecodedNumericValue::Int(value)) = values.get(sum_position) {
-                    sum = sum
+                    sum_acc = sum_acc
                         .checked_add(*value)
                         .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
                     sum_seen = true;
@@ -10384,12 +10519,21 @@ impl StorageEngine {
                     }
                     _ => {}
                 }
+                iter.next();
             }
+            sum_i128 = i128::from(sum_acc);
         }
+
+        let final_sum = if sum_seen {
+            let s = i64::try_from(sum_i128).map_err(|_| Error::query_execution("integer overflow: BIGINT SUM"))?;
+            Value::Int8(s)
+        } else {
+            Value::Null
+        };
 
         Ok(Some(Tuple::new(vec![
             Value::Int8(count),
-            if sum_seen { Value::Int8(sum) } else { Value::Null },
+            final_sum,
             if avg_count == 0 {
                 Value::Null
             } else {
@@ -10739,7 +10883,7 @@ impl StorageEngine {
         Ok(tuple)
     }
 
-    fn decode_rowstore_column_values(
+    pub(super) fn decode_rowstore_column_values(
         &self,
         raw_value: &[u8],
         columns: &[usize],
@@ -12585,7 +12729,7 @@ impl StorageEngine {
     /// Get the timestamp counter for Git integration
     ///
     /// Used by Git integration for time tracking.
-    pub fn timestamp(&self) -> Arc<RwLock<u64>> {
+    pub fn timestamp(&self) -> Arc<super::LogicalClock> {
         Arc::clone(&self.timestamp)
     }
 
@@ -17314,10 +17458,7 @@ impl StorageEngine {
     /// would get a snapshot older than the commit and miss its rows.
     #[cfg_attr(not(feature = "ha-tier1"), allow(dead_code))]
     pub(crate) fn raise_timestamp(&self, ts: u64) {
-        let mut current = self.timestamp.write();
-        if *current < ts {
-            *current = ts;
-        }
+        self.timestamp.raise_to(ts);
     }
 
     /// Drop every cached dictionary (`DictionaryManager::clear_cache`).
@@ -19944,6 +20085,7 @@ impl StorageEngine {
         }
         if let Some(ts) = timestamp {
             if written.is_ok() || attempt.outcome() != super::write_outcome::WriteOutcome::NotWritten {
+                self.conflict_registry.record_committed_key(key, ts);
                 let stamp = self.serializable_registry.make_stamp(ts);
                 self.serializable_registry.write_log().publish_rows(
                     &stamp,

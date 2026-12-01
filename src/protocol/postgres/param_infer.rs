@@ -215,6 +215,20 @@ impl ParamScope {
             Expr::CompoundIdentifier(parts) => self.column_oid(parts),
             Expr::Nested(inner) => self.operand_oid(inner),
             Expr::Cast { data_type, .. } => cast_target_oid(data_type),
+            Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::Plus | sqlparser::ast::UnaryOperator::Minus,
+                expr: inner,
+            } => self.operand_oid(inner).filter(|oid| is_numeric_oid(*oid)),
+            Expr::BinaryOp { left, op, right } if is_safe_arith(op) => {
+                let l = self.operand_oid(left).filter(|oid| is_numeric_oid(*oid));
+                let r = self.operand_oid(right).filter(|oid| is_numeric_oid(*oid));
+                match (l, r) {
+                    (Some(lo), Some(ro)) if lo == ro => Some(lo),
+                    (Some(lo), None) if is_numeric_literal(right) => Some(lo),
+                    (None, Some(ro)) if is_numeric_literal(left) => Some(ro),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -232,6 +246,18 @@ impl ParamScope {
                 }
                 if let Some(index) = placeholder_index(left) {
                     if let Some(oid) = self.operand_oid(right) {
+                        set_oid(oids, index, oid);
+                    }
+                }
+            }
+            Expr::BinaryOp { left, op, right } if is_safe_arith(op) => {
+                if let Some(index) = placeholder_index(right) {
+                    if let Some(oid) = self.operand_oid(left).filter(|oid| is_numeric_oid(*oid)) {
+                        set_oid(oids, index, oid);
+                    }
+                }
+                if let Some(index) = placeholder_index(left) {
+                    if let Some(oid) = self.operand_oid(right).filter(|oid| is_numeric_oid(*oid)) {
                         set_oid(oids, index, oid);
                     }
                 }
@@ -391,17 +417,31 @@ impl ParamScope {
             return;
         };
         for assignment in assignments {
-            let Some(index) = placeholder_index(&assignment.value) else {
-                continue;
-            };
             let AssignmentTarget::ColumnName(column) = &assignment.target else {
                 continue;
             };
             let Some(ident) = column.0.last() else {
                 continue;
             };
-            if let Some(oid) = target.column_oid(&normalize_ident(ident)) {
-                set_oid(oids, index, oid);
+            let Some(col_oid) = target.column_oid(&normalize_ident(ident)) else {
+                continue;
+            };
+            if let Some(index) = placeholder_index(&assignment.value) {
+                set_oid(oids, index, col_oid);
+            } else if is_numeric_oid(col_oid) {
+                if let Expr::BinaryOp { left, op, right } = &assignment.value {
+                    if is_safe_arith(op) {
+                        if let Some(index) = placeholder_index(right) {
+                            if is_numeric_literal(left) {
+                                set_oid(oids, index, col_oid);
+                            }
+                        } else if let Some(index) = placeholder_index(left) {
+                            if is_numeric_literal(right) {
+                                set_oid(oids, index, col_oid);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -567,6 +607,26 @@ fn placeholder_index(expr: &Expr) -> Option<usize> {
 /// `date + interval` depending on the literal, so an "obvious" `int4` here
 /// would be a WRONG OID — which makes the client bind in the wrong wire
 /// format, strictly worse than `unknown`.
+fn is_numeric_oid(oid: i32) -> bool {
+    matches!(oid, 21 | 23 | 20 | 700 | 701 | 1700)
+}
+
+fn is_safe_arith(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply
+    )
+}
+
+fn is_numeric_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_numeric_literal(inner),
+        Expr::UnaryOp { expr: inner, .. } => is_numeric_literal(inner),
+        Expr::Value(SqlValue::Number(_, _)) => true,
+        _ => false,
+    }
+}
+
 fn is_comparison(op: &BinaryOperator) -> bool {
     matches!(
         op,
@@ -879,10 +939,16 @@ mod tests {
             "an unresolvable relation must not invent a type"
         );
         assert_eq!(
-            infer("SELECT id FROM users WHERE id + $1 > 5", 1),
+            infer("SELECT id FROM users WHERE id / $1 > 5", 1),
             vec![UNKNOWN_OID],
-            "arithmetic is NOT type-preserving in PostgreSQL — 705, not a guess"
+            "division is NOT type-preserving in PostgreSQL (`int4 / unknown` -> `numeric`) — 705"
         );
+        assert_eq!(
+            infer("SELECT id FROM users WHERE id + $1 > 5", 1),
+            vec![23],
+            "numeric +/*/- preserves int4 operand OID"
+        );
+        assert_eq!(infer("UPDATE users SET id = id + $1 WHERE id = $2", 2), vec![23, 23]);
         assert_eq!(
             infer("SELECT id FROM users WHERE id = $1", 3),
             vec![23, UNKNOWN_OID, UNKNOWN_OID],

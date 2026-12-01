@@ -217,7 +217,7 @@ pub struct GitIntegrationManager {
     commit_tracker: CommitTracker,
 
     /// Current timestamp
-    timestamp: Arc<RwLock<u64>>,
+    timestamp: Arc<crate::storage::LogicalClock>,
 }
 
 impl GitIntegrationManager {
@@ -226,7 +226,7 @@ impl GitIntegrationManager {
         db: Arc<DB>,
         gate: Arc<WriteGate>,
         branch_manager: Arc<BranchManager>,
-        timestamp: Arc<RwLock<u64>>,
+        timestamp: Arc<crate::storage::LogicalClock>,
     ) -> Result<Self> {
         // Load existing config if any
         let config = Self::load_config(&db)?;
@@ -269,7 +269,7 @@ impl GitIntegrationManager {
 
     /// Initialize Git integration for a repository
     pub fn init(&self, repo_path: PathBuf, database_path: String) -> Result<()> {
-        let current_ts = *self.timestamp.read();
+        let current_ts = self.timestamp.now();
 
         let config = GitRepoConfig {
             repo_path,
@@ -336,7 +336,7 @@ impl GitIntegrationManager {
         if let Some(db_branch_id) = self.link_manager.get_linked_branch(git_branch)? {
             // Update last sync timestamp
             if let Some(mut config) = self.config.write().take() {
-                config.last_sync = Some(*self.timestamp.read());
+                config.last_sync = Some(self.timestamp.now());
                 self.save_config(&config)?;
                 *self.config.write() = Some(config);
             }

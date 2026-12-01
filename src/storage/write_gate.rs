@@ -273,7 +273,7 @@ pub struct WriteGate {
 pub(super) struct SerializableGateWiring {
     pub registry: Arc<super::serializable::SerializableRegistry>,
     pub conflict_registry: Arc<super::conflict::WriteConflictRegistry>,
-    pub clock: Arc<parking_lot::RwLock<u64>>,
+    pub clock: Arc<super::LogicalClock>,
     pub table_locks: Arc<super::table_locks::TableLocks>,
 }
 
@@ -1176,10 +1176,9 @@ impl WriteGate {
     }
 
     fn allocate_gate_stamp<'a>(&'a self, wiring: &'a SerializableGateWiring) -> PendingGateStamp<'a> {
-        let mut ts = wiring.clock.write();
-        *ts += 1;
-        let commit_ts = *ts;
-        wiring.conflict_registry.begin_commit(commit_ts);
+        let (commit_ts, ()) = wiring
+            .clock
+            .allocate_with(|ts| wiring.conflict_registry.begin_commit(ts));
         let stamp = wiring.registry.make_stamp(commit_ts);
         PendingGateStamp {
             conflict_registry: &wiring.conflict_registry,

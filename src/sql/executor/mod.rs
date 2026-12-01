@@ -767,7 +767,9 @@ pub(super) struct OrderedTopkSpec<'p> {
     pub(super) index_name: String,
     /// Total index entries (== table row count, per the completeness gate).
     entry_count: u64,
-    /// True when `NULLS LAST` was requested (`[IsNull(col), col]` ASC).
+    /// True when `ORDER BY` is ascending (`false` for backward `DESC` scan).
+    pub(super) ascending: bool,
+    /// True when NULLs come last (`[IsNull(col), col]` ASC, or `DESC NULLS LAST`).
     nulls_last: bool,
     /// Encoded iteration bounds from a range predicate on the sort column.
     lower: Option<(Vec<u8>, bool)>,
@@ -1100,7 +1102,19 @@ impl<'a> Executor<'a> {
                 },
                 other => other,
             };
-            if let Some((_, scan_schema)) = self.direct_topk_scan_schema(base_scan)? {
+            let scan_schema_opt = match base_scan {
+                LogicalPlan::Scan { .. } => self.direct_topk_scan_schema(base_scan)?,
+                LogicalPlan::FilteredScan {
+                    table_name,
+                    alias,
+                    schema,
+                    as_of,
+                    ..
+                } if as_of.is_none() => self.direct_topk_filtered_schema(table_name, alias, schema)?,
+                LogicalPlan::Filter { input, .. } => self.direct_topk_scan_schema(input.as_ref())?,
+                _ => None,
+            };
+            if let Some((_, scan_schema)) = scan_schema_opt {
                 let mut stripped_exprs = Vec::with_capacity(sort_exprs.len());
                 let mut stripped_asc = Vec::with_capacity(asc.len());
                 let mut idx = 0usize;
@@ -1136,8 +1150,48 @@ impl<'a> Executor<'a> {
         } else {
             (sort_exprs, asc)
         };
-        if let Some(spec) = self.direct_topk_project_spec(spec_input, &effective_sort_exprs)? {
+        if let Some((spec, range_predicate)) =
+            self.direct_topk_project_spec_with_range(spec_input, &effective_sort_exprs)?
+        {
             if self.txn_forces_slow_reads_for_table(&spec.table_name) {
+                return Ok(None);
+            }
+            if let Some(predicate) = range_predicate {
+                if !scan::index_range_fast_path_disabled()
+                    && !storage.is_branch_active()
+                    && !storage.has_uncommitted_writes_for_table(&spec.table_name)
+                    && effective_asc.len() == 1
+                    && spec.sort_columns.len() == 1
+                {
+                    if let (Some(&sort_col), Some(&sort_asc)) = (spec.sort_columns.first(), effective_asc.first()) {
+                        let mat_pred = self.materialize_subqueries(predicate)?;
+                        if let Some(range_spec) = scan::exact_indexed_range_for_topk(
+                            storage,
+                            &spec.table_name,
+                            &spec.scan_schema,
+                            &mat_pred,
+                            &self.parameters,
+                        )? {
+                            if let Some(tuples) = storage.scan_index_range_topk_int_projected_columns(
+                                &spec.table_name,
+                                &range_spec.index_name,
+                                range_spec.lower.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+                                range_spec.upper.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+                                &spec.scan_schema,
+                                &spec.output_columns,
+                                sort_col,
+                                sort_asc,
+                                limit.saturating_add(offset),
+                            )? {
+                                let input: Box<dyn PhysicalOperator> =
+                                    Box::new(MaterializedOperator::new(tuples, spec.output_schema));
+                                return Ok(Some(Box::new(
+                                    LimitOperator::new(input, limit, offset).with_timeout(self.timeout_ctx.clone()),
+                                )));
+                            }
+                        }
+                    }
+                }
                 return Ok(None);
             }
             let tuples = if let Some(tuples) = storage.scan_table_topk_projected_columns(
@@ -1197,16 +1251,28 @@ impl<'a> Executor<'a> {
         let Some((sort_exprs, sort_asc, sort_input, project_wrap)) = Self::extract_sort_for_topk(input) else {
             return Ok(None);
         };
-        // Single ascending key: either `[col]` (NULLS FIRST) or `[IsNull(col), col]` (NULLS LAST).
-        let (sort_expr_col, nulls_last) = match (sort_exprs.as_slice(), sort_asc.as_slice()) {
-            ([col_expr], [true]) => (col_expr, false),
+        // Single key (ASC or DESC):
+        //   [col] (true)                    -> ASC NULLS FIRST
+        //   [IsNull(col), col] (true, true) -> ASC NULLS LAST
+        //   [col] (false)                   -> DESC NULLS LAST
+        //   [IsNull(col), col] (false,false)-> DESC NULLS FIRST
+        let (sort_expr_col, ascending, nulls_last) = match (sort_exprs.as_slice(), sort_asc.as_slice()) {
+            ([col_expr], [true]) => (col_expr, true, false),
             (
                 [LogicalExpr::IsNull {
                     expr: inner,
                     is_null: true,
                 }, col_expr],
                 [true, true],
-            ) if inner.as_ref() == col_expr => (col_expr, true),
+            ) if inner.as_ref() == col_expr => (col_expr, true, true),
+            ([col_expr], [false]) => (col_expr, false, true),
+            (
+                [LogicalExpr::IsNull {
+                    expr: inner,
+                    is_null: true,
+                }, col_expr],
+                [false, false],
+            ) if inner.as_ref() == col_expr => (col_expr, false, false),
             _ => return Ok(None),
         };
         if let Some((_, _, distinct, distinct_on)) = &project_wrap {
@@ -1273,6 +1339,23 @@ impl<'a> Executor<'a> {
         if !scan::range_scannable_type(&column.data_type) {
             return Ok(None);
         }
+        // On DESC with a nullable Boolean/Text/Bytea column, `""` (`[]`) and `Boolean(false)` (`[0x00]`)
+        // share or invert raw byte order relative to `Value::Null` (`[0x00]`); keep nullable DESC exact
+        // by handling NOT NULL (all types) + numeric/date/time/uuid nullable types here.
+        if !ascending
+            && column.nullable
+            && !column.primary_key
+            && matches!(
+                column.data_type,
+                crate::DataType::Boolean
+                    | crate::DataType::Text
+                    | crate::DataType::Varchar(_)
+                    | crate::DataType::Char(_)
+                    | crate::DataType::Bytea
+            )
+        {
+            return Ok(None);
+        }
         let art = storage.art_indexes();
         let Some(index_name) = art.find_column_index(table_name, &column.name) else {
             return Ok(None);
@@ -1325,6 +1408,7 @@ impl<'a> Executor<'a> {
             column_name: column.name.clone(),
             index_name,
             entry_count,
+            ascending,
             nulls_last,
             lower,
             upper,
@@ -1363,6 +1447,7 @@ impl<'a> Executor<'a> {
             column_name,
             index_name,
             entry_count,
+            ascending,
             nulls_last,
             lower,
             upper,
@@ -1394,42 +1479,121 @@ impl<'a> Executor<'a> {
             let bound = evaluator.bind(pred.clone());
             (evaluator, bound)
         });
+        let decode_hint = if residual.is_none() && project_wrap.is_none() {
+            self.scan_decode_hint_for(table_name)
+        } else {
+            None
+        };
+        let sort_col_nullable = schema.columns.get(col_idx).is_none_or(|c| c.nullable && !c.primary_key);
 
         let k_target = limit.saturating_add(offset);
         let total = entry_count as usize;
         let mut fetch_k = k_target.saturating_mul(2).max(k_target.saturating_add(8)).min(total);
         let mut non_null: Vec<Tuple>;
         let mut null_head: Vec<Tuple>;
-        // Adaptive cold-storage abort (mirrors the range-scan fetch): when a
-        // residual filter rejects heavily, `fetch_k` can grow toward the
-        // whole table, and point gets on cold blocks are ms-scale. Give the
-        // whole iteration a time budget once it has demonstrably done real
-        // work; on blowing it, fall back to the generic sort path, whose
-        // cost is bounded by one sequential scan. EXPLAIN shows the planned
-        // ordered-index path; this abort is a runtime fallback only.
         const ABORT_MIN_FETCHES: usize = 512;
         const ABORT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
         let budget_started = std::time::Instant::now();
         let mut fetched = 0usize;
+
+        let zero_key: &[u8] = &[0u8];
+        let lower_above_zero: Option<(Vec<u8>, bool)> = if ascending || !sort_col_nullable {
+            lower.clone()
+        } else {
+            match &lower {
+                Some((k, inc)) if k.as_slice() > zero_key || (k.as_slice() == zero_key && !*inc) => {
+                    Some((k.clone(), *inc))
+                }
+                _ => Some((vec![0u8], false)),
+            }
+        };
+        let zero_in_bounds = match (
+            lower.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+            upper.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+        ) {
+            (Some((lb, inc)), _) if zero_key < lb || (zero_key == lb && !inc) => false,
+            (_, Some((ub, inc))) if zero_key > ub || (zero_key == ub && !inc) => false,
+            _ => true,
+        };
+
         loop {
             non_null = Vec::with_capacity(k_target.min(fetch_k));
             null_head = Vec::new();
-            // The engine's `compare_values` sorts NULL below every value, so
-            // ASC means NULLS FIRST. NULL keys encode as the 1-byte 0x00 and
-            // cluster at the front of the index; only the empty string (and
-            // a literal "\0") can share that region, so all NULL rows have
-            // been seen once a key > [0x00] goes by. Rows are classified by
-            // the actual tuple value (never by key) to keep "\0"/"" exact.
             let mut nulls_complete = false;
-            let pairs = art.index_range_scan(
-                &index_name,
-                lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                Some(fetch_k),
-            );
-            let exhausted = pairs.len() < fetch_k;
+            let pairs: Vec<(Vec<u8>, crate::storage::RowId)>;
+            let exhausted: bool;
+
+            if ascending {
+                pairs = art.index_range_scan(
+                    &index_name,
+                    lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    Some(fetch_k),
+                );
+                exhausted = pairs.len() < fetch_k;
+            } else if !sort_col_nullable {
+                pairs = art.index_range_scan_rev(
+                    &index_name,
+                    lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    Some(fetch_k),
+                );
+                nulls_complete = true;
+                exhausted = pairs.len() < fetch_k;
+            } else if !nulls_last {
+                // DESC NULLS FIRST on nullable numeric/date/time/uuid: `[0x00]` NULLs first,
+                // then non-NULLs descending strictly above `[0x00]`.
+                let mut combined = if zero_in_bounds {
+                    art.index_range_scan(
+                        &index_name,
+                        Some((zero_key, true)),
+                        Some((zero_key, true)),
+                        Some(fetch_k),
+                    )
+                } else {
+                    Vec::new()
+                };
+                nulls_complete = true;
+                let rev = art.index_range_scan_rev(
+                    &index_name,
+                    lower_above_zero
+                        .as_ref()
+                        .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    Some(fetch_k),
+                );
+                exhausted = rev.len() < fetch_k && combined.len() < fetch_k;
+                combined.extend(rev);
+                pairs = combined;
+            } else {
+                // DESC NULLS LAST: non-NULLs descending first, append `[0x00]` NULLs if short.
+                let mut combined = art.index_range_scan_rev(
+                    &index_name,
+                    lower_above_zero
+                        .as_ref()
+                        .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    Some(fetch_k),
+                );
+                let rev_exhausted = combined.len() < fetch_k;
+                nulls_complete = true;
+                let mut null_exhausted = true;
+                if combined.len() < k_target && zero_in_bounds {
+                    let nulls = art.index_range_scan(
+                        &index_name,
+                        Some((zero_key, true)),
+                        Some((zero_key, true)),
+                        Some(fetch_k),
+                    );
+                    null_exhausted = nulls.len() < fetch_k;
+                    combined.extend(nulls);
+                }
+                exhausted = rev_exhausted && null_exhausted;
+                pairs = combined;
+            }
+
             for (key, row_id) in &pairs {
-                if key.as_slice() > [0u8].as_slice() {
+                if ascending && key.as_slice() > [0u8].as_slice() {
                     nulls_complete = true;
                 }
                 fetched += 1;
@@ -1445,7 +1609,13 @@ impl<'a> Executor<'a> {
                     );
                     return Ok(None);
                 }
-                let Some(tuple) = storage.get_row_by_id(table_name, *row_id, schema.as_ref())? else {
+                let tuple_opt = match decode_hint {
+                    Some(hint) => {
+                        scan::fetch_row_with_decode_hint(storage, table_name, *row_id, schema.as_ref(), Some(hint))?
+                    }
+                    None => storage.get_row_by_id(table_name, *row_id, schema.as_ref())?,
+                };
+                let Some(tuple) = tuple_opt else {
                     continue;
                 };
                 if let Some((evaluator, pred)) = &residual {
@@ -1462,6 +1632,9 @@ impl<'a> Executor<'a> {
                 }
                 if matches!(tuple.values.get(col_idx), Some(crate::Value::Null) | None) {
                     null_head.push(tuple);
+                    if !nulls_last && null_head.len() >= k_target {
+                        break;
+                    }
                     continue;
                 }
                 non_null.push(tuple);
@@ -1955,25 +2128,88 @@ impl<'a> Executor<'a> {
         Ok(value_to_query_vector(&value))
     }
 
-    fn direct_topk_project_spec(
+    fn direct_topk_filtered_schema(
         &self,
-        input: &LogicalPlan,
+        table_name: &String,
+        alias: &Option<String>,
+        schema: &Arc<Schema>,
+    ) -> Result<Option<(String, Arc<Schema>)>> {
+        let Some(storage) = self.storage else {
+            return Ok(None);
+        };
+        if self.get_cte(table_name).is_some()
+            || storage.mv_catalog().view_exists(table_name)?
+            || !storage.catalog().table_exists(table_name)?
+        {
+            return Ok(None);
+        }
+        let current = storage.catalog().get_table_schema(table_name)?;
+        scan::refuse_plan_of_another_layout(storage, table_name, table_name, schema, &current)?;
+        let source_name = alias.as_ref().unwrap_or(table_name);
+        let mut scan_schema = current;
+        for column in &mut scan_schema.columns {
+            column.source_table = Some(source_name.clone());
+            column.source_table_name = Some(table_name.clone());
+        }
+        Ok(Some((table_name.clone(), Arc::new(scan_schema))))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn direct_topk_project_spec_with_range<'p>(
+        &self,
+        input: &'p LogicalPlan,
         sort_exprs: &[crate::sql::LogicalExpr],
-    ) -> Result<Option<DirectTopKProjectSpec>> {
+    ) -> Result<Option<(DirectTopKProjectSpec, Option<&'p crate::sql::LogicalExpr>)>> {
+        let extract_scan_and_pred = |node: &'p LogicalPlan| -> Result<
+            Option<(
+                String,
+                Arc<Schema>,
+                &Option<Vec<usize>>,
+                Option<&'p crate::sql::LogicalExpr>,
+            )>,
+        > {
+            match node {
+                LogicalPlan::Scan { projection, .. } => Ok(self
+                    .direct_topk_scan_schema(node)?
+                    .map(|(t, s)| (t, s, projection, None))),
+                LogicalPlan::FilteredScan {
+                    table_name,
+                    alias,
+                    schema,
+                    projection,
+                    predicate,
+                    as_of,
+                } if as_of.is_none() => Ok(self
+                    .direct_topk_filtered_schema(table_name, alias, schema)?
+                    .map(|(t, s)| (t, s, projection, predicate.as_ref()))),
+                LogicalPlan::Filter {
+                    input: inner,
+                    predicate,
+                } => Ok(self.direct_topk_scan_schema(inner.as_ref())?.map(|(t, s)| {
+                    let projection = match inner.as_ref() {
+                        LogicalPlan::Scan { projection, .. } => projection,
+                        _ => &None,
+                    };
+                    (t, s, projection, Some(predicate))
+                })),
+                _ => Ok(None),
+            }
+        };
+
         match input {
             LogicalPlan::Project {
-                input,
+                input: inner,
                 exprs,
                 aliases,
                 distinct: false,
                 distinct_on: None,
                 source_alias: None,
             } => {
-                let scan_input = match input.as_ref() {
+                let scan_input = match inner.as_ref() {
                     LogicalPlan::Sort { input, .. } => input.as_ref(),
                     other => other,
                 };
-                let Some((table_name, scan_schema)) = self.direct_topk_scan_schema(scan_input)? else {
+                let Some((table_name, scan_schema, _, range_pred)) = extract_scan_and_pred(scan_input)? else {
                     return Ok(None);
                 };
                 let mut output_columns = Vec::with_capacity(exprs.len());
@@ -2009,16 +2245,19 @@ impl<'a> Executor<'a> {
                 else {
                     return Ok(None);
                 };
-                Ok(Some(DirectTopKProjectSpec {
-                    table_name,
-                    scan_schema,
-                    output_schema,
-                    output_columns,
-                    sort_columns,
-                }))
+                Ok(Some((
+                    DirectTopKProjectSpec {
+                        table_name,
+                        scan_schema,
+                        output_schema,
+                        output_columns,
+                        sort_columns,
+                    },
+                    range_pred,
+                )))
             }
-            LogicalPlan::Scan { projection, .. } => {
-                let Some((table_name, scan_schema)) = self.direct_topk_scan_schema(input)? else {
+            other => {
+                let Some((table_name, scan_schema, projection, range_pred)) = extract_scan_and_pred(other)? else {
                     return Ok(None);
                 };
                 let output_columns: Vec<usize> = projection
@@ -2037,15 +2276,17 @@ impl<'a> Executor<'a> {
                 else {
                     return Ok(None);
                 };
-                Ok(Some(DirectTopKProjectSpec {
-                    table_name,
-                    scan_schema,
-                    output_schema,
-                    output_columns,
-                    sort_columns,
-                }))
+                Ok(Some((
+                    DirectTopKProjectSpec {
+                        table_name,
+                        scan_schema,
+                        output_schema,
+                        output_columns,
+                        sort_columns,
+                    },
+                    range_pred,
+                )))
             }
-            _ => Ok(None),
         }
     }
 
@@ -2063,24 +2304,10 @@ impl<'a> Executor<'a> {
         else {
             return Ok(None);
         };
-        if as_of.is_some()
-            || self.get_cte(table_name).is_some()
-            || storage.mv_catalog().view_exists(table_name)?
-            || !storage.catalog().table_exists(table_name)?
-        {
+        if as_of.is_some() {
             return Ok(None);
         }
-        // Direct Executor callers can pin a plan across a completed ALTER.
-        // A fresh publication ticket cannot validate that old decode layout.
-        let current = storage.catalog().get_table_schema(table_name)?;
-        scan::refuse_plan_of_another_layout(storage, table_name, table_name, schema, &current)?;
-        let source_name = alias.as_ref().unwrap_or(table_name);
-        let mut scan_schema = current;
-        for column in &mut scan_schema.columns {
-            column.source_table = Some(source_name.clone());
-            column.source_table_name = Some(table_name.clone());
-        }
-        Ok(Some((table_name.clone(), Arc::new(scan_schema))))
+        self.direct_topk_filtered_schema(table_name, alias, schema)
     }
 
     /// R5.V4: resolve the plan under a kNN Sort to a base-table scan plus an
@@ -4850,17 +5077,6 @@ impl<'a> Executor<'a> {
                 let k = limit.saturating_add(*offset);
                 let real_bound = *limit != usize::MAX;
                 if real_bound {
-                    if let Some((sort_exprs, sort_asc, _, _)) = Self::extract_sort_for_topk(input) {
-                        if sort_exprs.len() == 1
-                            && sort_asc.len() == 1
-                            && !sort_asc[0]
-                            && matches!(sort_exprs[0], crate::sql::LogicalExpr::Column { .. })
-                        {
-                            if let Some(topk) = self.try_storage_direct_topk(input, *limit, *offset)? {
-                                return Ok(topk);
-                            }
-                        }
-                    }
                     // Vector kNN fast path: `ORDER BY col <=>/<->/<#> $const`
                     // backed by an HNSW index. Tried first because it's the
                     // most specific shape; falls through (returns None) for

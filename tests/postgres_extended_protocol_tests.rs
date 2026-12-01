@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 #[test]
 fn test_prepared_statement_manager() {
-    let manager = PreparedStatementManager::new();
+    let mut manager = PreparedStatementManager::new();
 
     // Store a statement
     let stmt = PreparedStatement {
@@ -49,7 +49,7 @@ fn test_prepared_statement_manager() {
 
 #[test]
 fn test_portal_manager() {
-    let manager = PreparedStatementManager::new();
+    let mut manager = PreparedStatementManager::new();
 
     // Store portal
     let portal = Portal {
@@ -80,7 +80,7 @@ fn test_portal_manager() {
 
 #[test]
 fn test_capacity_limits() {
-    let manager = PreparedStatementManager::with_capacity(2, 2);
+    let mut manager = PreparedStatementManager::with_capacity(2, 2);
 
     // Add statements up to limit
     for i in 0..2 {
@@ -286,7 +286,7 @@ fn test_parameter_substitution() {
 
 #[test]
 fn test_clear_all() {
-    let manager = PreparedStatementManager::new();
+    let mut manager = PreparedStatementManager::new();
 
     // Add some statements and portals
     for i in 0..5 {
@@ -326,7 +326,7 @@ fn test_clear_all() {
 
 #[test]
 fn test_portal_state_transitions() {
-    let manager = PreparedStatementManager::new();
+    let mut manager = PreparedStatementManager::new();
 
     let portal = Portal {
         name: "test_portal".to_string(),
@@ -365,7 +365,7 @@ fn test_portal_state_transitions() {
 
 #[test]
 fn test_unnamed_statement_and_portal() {
-    let manager = PreparedStatementManager::new();
+    let mut manager = PreparedStatementManager::new();
 
     // Unnamed statement (empty string name)
     let stmt = PreparedStatement {

@@ -250,6 +250,7 @@ pub mod cli; // CLI module
 pub mod compute;
 pub mod crypto;
 pub mod ddl_txn;
+mod fast_projected_select;
 mod fk_update;
 pub mod generated_columns; // GENERATED ALWAYS AS (expr) STORED
 pub mod git_integration; // Git workflow integration
@@ -4104,6 +4105,41 @@ impl EmbeddedDatabase {
         }
     }
 
+    /// Single-lock reset for PostgreSQL `RESET ALL` and `DISCARD ALL`.
+    /// Resets session branch, GUCs, wire format, search path, isolation defaults,
+    /// `synchronous_commit`, `fast_autocommit`, timeouts, and (when `reset_role_and_auth`)
+    /// active `SET ROLE` / `SET SESSION AUTHORIZATION` overrides without spawning a transaction.
+    pub(crate) fn reset_all_session_settings(&self, session_id: crate::session::SessionId, reset_role_and_auth: bool) {
+        self.reset_session_branch(session_id);
+        if let Ok(session_lock) = self.session_manager.get_session(session_id) {
+            let scoped = {
+                let mut session = session_lock.write();
+                session.synchronous_commit = None;
+                session.fast_autocommit = false;
+                session.current_schema = None;
+                session.search_path.clear();
+                session.default_isolation = crate::session::IsolationLevel::ReadCommitted;
+                session.default_read_uncommitted = false;
+                session.default_read_only = false;
+                session.default_deferrable = false;
+                session.next_txn_modes = crate::session::TransactionModes::default();
+                if session.active_txn.is_none() {
+                    session.isolation_level = crate::session::IsolationLevel::ReadCommitted;
+                    session.txn_read_uncommitted = false;
+                    session.txn_read_only = false;
+                    session.txn_deferrable = false;
+                }
+                session.idle_session_timeout_ms = None;
+                session.idle_in_transaction_session_timeout_ms = None;
+                std::sync::Arc::clone(&session.scoped)
+            };
+            scoped.reset_all_gucs();
+            if reset_role_and_auth {
+                scoped.access().clear_overrides();
+            }
+        }
+    }
+
     /// This session's override for a user-settable GUC, read off its backend.
     fn session_guc_value(&self, session_id: crate::session::SessionId, name: &str) -> Option<sql::SettingValue> {
         let session_lock = self.session_manager.get_session(session_id).ok()?;
@@ -6481,8 +6517,11 @@ impl EmbeddedDatabase {
     /// `Ok(Some(n))` — handled, `n` is the affected-row count to report;
     /// `Ok(None)` — not a utility statement, carry on to the parser.
     fn try_handle_utility_statement(&self, sql: &str) -> Result<Option<u64>> {
-        if self.in_transaction() || storage::ddl_journal::current().is_some() {
+        if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
             crate::ddl_txn::check_sql_allowed_in_transaction_block(sql)?;
+        }
+        if crate::privileges::statement::try_execute_session_role_switch(&self.storage, sql)?.is_some() {
+            return Ok(Some(0));
         }
         if let Some(count) = self.try_handle_shard_statement(sql)? {
             return Ok(Some(count));
@@ -11001,7 +11040,7 @@ impl EmbeddedDatabase {
         // transaction's savepoint was never able to undo a write made here, and
         // the process-wide term was pure over-approximation.
         let has_savepoints = txn.has_savepoints();
-        let has_session_txns = self.any_session_txns();
+        let has_session_txns = self.session_txns_block_fast_inserts();
         // These literal/param fast paths parse the target table name straight
         // out of the SQL text (bare) and never apply the session `search_path`,
         // so under a non-`public` schema they would write to the wrong table.
@@ -16776,7 +16815,7 @@ impl EmbeddedDatabase {
         // (`Transaction::rollback_to_savepoint`, `rollback_art_undo_to`) act
         // only on the transaction that captured it.
         if self.in_transaction()
-            || self.any_session_txns()
+            || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
         {
@@ -16819,7 +16858,7 @@ impl EmbeddedDatabase {
         // (`Transaction::rollback_to_savepoint`, `rollback_art_undo_to`) act
         // only on the transaction that captured it.
         if self.in_transaction()
-            || self.any_session_txns()
+            || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
         {
@@ -16941,7 +16980,7 @@ impl EmbeddedDatabase {
         // (`Transaction::rollback_to_savepoint`, `rollback_art_undo_to`) act
         // only on the transaction that captured it.
         if self.in_transaction()
-            || self.any_session_txns()
+            || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
         {
@@ -17031,7 +17070,7 @@ impl EmbeddedDatabase {
     fn worker_write_candidate(&self, sql: &str) -> bool {
         if !crate::runtime_offload::statement_offload()
             || self.in_transaction()
-            || self.any_session_txns()
+            || self.session_txns_block_fast_inserts()
             || self.storage.is_branch_active()
         {
             return false;
@@ -17869,7 +17908,7 @@ impl EmbeddedDatabase {
     fn text_worker_write_candidate(&self, sql: &str) -> bool {
         if !crate::runtime_offload::statement_offload()
             || self.in_transaction()
-            || self.any_session_txns()
+            || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.current_schema_is_set()
             || self.storage.is_branch_active()
@@ -17918,7 +17957,7 @@ impl EmbeddedDatabase {
         // (`Transaction::rollback_to_savepoint`, `rollback_art_undo_to`) act
         // only on the transaction that captured it.
         if self.in_transaction()
-            || self.any_session_txns()
+            || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             // Non-`public` `search_path`: resolve bare names via the planner.
             || self.current_schema_is_set()
@@ -20251,24 +20290,32 @@ impl EmbeddedDatabase {
     }
 
     /// Fast path for SELECT: `SELECT * FROM table WHERE pk_col = literal`
+    /// (and projected `SELECT col1 [, col2 ...] FROM table WHERE pk_col = literal`).
     /// Bypasses full SQL parsing, planning, and optimization for simple PK lookups.
     fn try_fast_select(&self, sql: &str) -> Option<Result<Vec<Tuple>>> {
-        let (spec, pk_value) = match self.fast_select_lookup(sql)? {
-            Ok(lookup) => lookup,
-            Err(e) => return Some(Err(e)),
-        };
+        if let Some((spec, pk_value)) = match self.fast_select_lookup(sql) {
+            Some(Ok(lookup)) => Some(lookup),
+            Some(Err(e)) => return Some(Err(e)),
+            None => None,
+        } {
+            return self.fast_select_rows(&spec, &pk_value);
+        }
 
-        self.fast_select_rows(&spec, &pk_value)
+        self.try_fast_projected_select_with_schema(sql)
+            .map(|res| res.map(|(rows, _)| rows))
     }
 
     fn try_fast_select_with_schema(&self, sql: &str) -> Option<Result<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
-        let (spec, pk_value) = match self.fast_select_lookup(sql)? {
-            Ok(lookup) => lookup,
-            Err(e) => return Some(Err(e)),
-        };
+        if let Some((spec, pk_value)) = match self.fast_select_lookup(sql) {
+            Some(Ok(lookup)) => Some(lookup),
+            Some(Err(e)) => return Some(Err(e)),
+            None => None,
+        } {
+            let columns = std::sync::Arc::clone(&spec.schema);
+            return Some(self.fast_select_rows(&spec, &pk_value)?.map(|rows| (rows, columns)));
+        }
 
-        let columns = std::sync::Arc::clone(&spec.schema);
-        Some(self.fast_select_rows(&spec, &pk_value)?.map(|rows| (rows, columns)))
+        self.try_fast_projected_select_with_schema(sql)
     }
 
     fn fast_select_lookup(&self, sql: &str) -> Option<Result<(std::sync::Arc<FastSelectSpec>, Value)>> {
@@ -21264,7 +21311,7 @@ impl EmbeddedDatabase {
 
         let after_select = trimmed.get(6..)?.trim_start();
         if !after_select.starts_with('*') {
-            return None;
+            return self.try_fast_projected_select_params(sql, params);
         }
         let after_star = after_select.get(1..)?.trim_start();
         if after_star.len() < 4 || !after_star.as_bytes().get(..4)?.eq_ignore_ascii_case(b"FROM") {
@@ -24514,6 +24561,9 @@ impl EmbeddedDatabase {
                 }
                 if let Some(txn) = active_txn {
                     self.apply_fk_parent_updates(txn, table_name, &schema, &fk_parent_updates)?;
+                } else if count > 0 {
+                    self.storage.durable_autocommit_barrier()?;
+                    let _ = self.storage.increment_lsn();
                 }
                 Ok((count, returned_tuples))
             }
@@ -24754,6 +24804,8 @@ impl EmbeddedDatabase {
                     if let Some(ref sg) = shard_guard {
                         sg.finish_direct_write(&self.storage)?;
                     }
+                    self.storage.durable_autocommit_barrier()?;
+                    let _ = self.storage.increment_lsn();
                 }
                 Ok((count, returned_tuples))
             }

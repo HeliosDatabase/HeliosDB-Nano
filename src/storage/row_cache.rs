@@ -41,6 +41,51 @@ impl RowCacheKey {
     }
 }
 
+trait RowCacheKeyBorrow {
+    fn key_parts(&self) -> (&str, u64);
+}
+
+impl RowCacheKeyBorrow for RowCacheKey {
+    #[inline]
+    fn key_parts(&self) -> (&str, u64) {
+        (&self.table, self.row_id)
+    }
+}
+
+struct RowCacheKeyRef<'a>(&'a str, u64);
+
+impl RowCacheKeyBorrow for RowCacheKeyRef<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&str, u64) {
+        (self.0, self.1)
+    }
+}
+
+impl PartialEq for dyn RowCacheKeyBorrow + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn RowCacheKeyBorrow + '_ {}
+
+impl std::hash::Hash for dyn RowCacheKeyBorrow + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (table, row_id) = self.key_parts();
+        table.hash(state);
+        row_id.hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn RowCacheKeyBorrow + 'a> for RowCacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn RowCacheKeyBorrow + 'a) {
+        self
+    }
+}
+
 /// Cached row entry with metadata
 #[derive(Debug, Clone)]
 struct CachedRow {
@@ -142,12 +187,24 @@ pub struct RowCacheConfig {
 impl Default for RowCacheConfig {
     fn default() -> Self {
         Self {
-            max_entries: 10_000,
+            max_entries: 65_536,
             default_ttl: Duration::from_secs(60),
             min_ttl: Duration::from_secs(5),
             max_ttl: Duration::from_secs(300),
             enabled: true,
         }
+    }
+}
+
+impl RowCache {
+    /// Compute dynamic row cache capacity from configured storage cache size (bytes).
+    pub fn max_entries_for_cache_size(cache_size_bytes: usize) -> usize {
+        (cache_size_bytes / 2048).clamp(65_536, 1_048_576)
+    }
+
+    /// Create a row cache sized from `config.storage.cache_size`.
+    pub fn for_cache_size(cache_size_bytes: usize) -> Self {
+        Self::with_capacity(Self::max_entries_for_cache_size(cache_size_bytes))
     }
 }
 
@@ -327,7 +384,8 @@ impl RowCache {
             return None;
         }
 
-        let key = RowCacheKey::new(table, row_id);
+        let lookup_ref = RowCacheKeyRef(table, row_id);
+        let lookup: &dyn RowCacheKeyBorrow = &lookup_ref;
 
         // P0#4: concurrent-read path. Use a SHARED read lock + `peek` (no LRU
         // recency mutation) so simultaneous point lookups don't serialize on an
@@ -342,8 +400,10 @@ impl RowCache {
         // required). Read once.
         static LEGACY: once_cell::sync::Lazy<bool> =
             once_cell::sync::Lazy::new(|| std::env::var("HELIOS_ROWCACHE_LEGACY").is_ok());
-        let shard = self.shard_for(&key);
+        let shard = self.shard_of(table, row_id);
+        let shard = &shard.cache;
         if *LEGACY {
+            let key = RowCacheKey::new(table, row_id);
             let mut cache = shard.write();
             if let Some(entry) = cache.get_mut(&key) {
                 if entry.is_expired() {
@@ -361,7 +421,7 @@ impl RowCache {
 
         {
             let cache = shard.read();
-            match cache.peek(&key) {
+            match cache.peek(lookup) {
                 Some(entry) if !entry.is_expired() => {
                     let tuple = entry.tuple.clone();
                     self.hot_hits.fetch_add(1, Ordering::Relaxed);
@@ -379,9 +439,9 @@ impl RowCache {
         // reclaimed rather than occupying capacity until the next put). The hot,
         // non-expired path above stays fully shared + lock-free.
         let mut cache = shard.write();
-        if let Some(entry) = cache.peek(&key) {
+        if let Some(entry) = cache.peek(lookup) {
             if entry.is_expired() {
-                cache.pop(&key);
+                cache.pop(lookup);
                 self.hot_expirations.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -553,7 +613,8 @@ impl RowCache {
             return;
         }
 
-        let key = RowCacheKey::new(table, row_id);
+        let lookup_ref = RowCacheKeyRef(table, row_id);
+        let lookup: &dyn RowCacheKeyBorrow = &lookup_ref;
 
         let shard = self.shard_of(table, row_id);
         let removed = {
@@ -564,7 +625,7 @@ impl RowCache {
             // Spec R5.4 (review F1): every invalidation fences the fills of
             // readers that read before it (`CacheShard::invalidations`).
             shard.invalidations.fetch_add(1, Ordering::Release);
-            cache.pop(&key).is_some()
+            cache.pop(lookup).is_some()
         };
         if removed {
             self.stat_invalidations.fetch_add(1, Ordering::Relaxed);

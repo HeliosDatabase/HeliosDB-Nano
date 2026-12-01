@@ -141,6 +141,11 @@ impl<K: Hash + Eq, V: Clone> ShardedLruCache<K, V> {
     pub(crate) fn is_empty(&self) -> bool {
         self.shards.iter().all(|shard| self.lock_shard(shard).is_empty())
     }
+
+    /// Total number of cached entries across all shards.
+    pub(crate) fn len(&self) -> usize {
+        self.shards.iter().map(|shard| self.lock_shard(shard).len()).sum()
+    }
 }
 
 #[cfg(test)]

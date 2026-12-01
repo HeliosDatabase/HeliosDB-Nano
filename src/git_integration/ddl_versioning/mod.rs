@@ -213,7 +213,7 @@ pub struct DdlVersioningManager {
     gate: Arc<WriteGate>,
 
     /// Current timestamp
-    timestamp: Arc<RwLock<u64>>,
+    timestamp: Arc<crate::storage::LogicalClock>,
 
     /// Next DDL ID
     next_ddl_id: Arc<RwLock<u64>>,
@@ -224,7 +224,7 @@ pub struct DdlVersioningManager {
 
 impl DdlVersioningManager {
     /// Create a new DDL versioning manager
-    pub fn new(db: Arc<DB>, gate: Arc<WriteGate>, timestamp: Arc<RwLock<u64>>) -> Result<Self> {
+    pub fn new(db: Arc<DB>, gate: Arc<WriteGate>, timestamp: Arc<crate::storage::LogicalClock>) -> Result<Self> {
         // Load next IDs from storage or start at 1
         let next_ddl_id = Self::load_next_id(&db, b"git:ddl:next_id")?;
         let next_snapshot_id = Self::load_next_id(&db, b"git:schema_snapshot:next_id")?;
@@ -286,7 +286,7 @@ impl DdlVersioningManager {
             object_type,
             object_name: object_name.to_string(),
             ddl_statement: ddl_statement.to_string(),
-            executed_at: *self.timestamp.read(),
+            executed_at: self.timestamp.now(),
             executed_by,
             parent_ddl_id: None, // Can be set for branch tracking
             git_commit: None,
@@ -385,7 +385,7 @@ impl DdlVersioningManager {
             snapshot_id,
             branch_id,
             schema_ddl,
-            created_at: *self.timestamp.read(),
+            created_at: self.timestamp.now(),
             comment,
             git_commit,
             last_ddl_id,

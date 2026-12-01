@@ -47,7 +47,7 @@ pub struct CommitTracker {
     gate: Arc<WriteGate>,
 
     /// Current timestamp
-    timestamp: Arc<RwLock<u64>>,
+    timestamp: Arc<crate::storage::LogicalClock>,
 
     /// State cache (commit_sha -> state)
     cache: RwLock<std::collections::HashMap<String, CommitState>>,
@@ -55,7 +55,7 @@ pub struct CommitTracker {
 
 impl CommitTracker {
     /// Create a new commit tracker
-    pub fn new(db: Arc<DB>, gate: Arc<WriteGate>, timestamp: Arc<RwLock<u64>>) -> Self {
+    pub fn new(db: Arc<DB>, gate: Arc<WriteGate>, timestamp: Arc<crate::storage::LogicalClock>) -> Self {
         Self {
             db,
             gate,
@@ -79,7 +79,7 @@ impl CommitTracker {
         db_branch_id: BranchId,
         snapshot_id: SnapshotId,
     ) -> Result<CommitState> {
-        let current_ts = *self.timestamp.read();
+        let current_ts = self.timestamp.now();
 
         let state = CommitState {
             commit_sha: commit_sha.to_string(),
@@ -125,7 +125,7 @@ impl CommitTracker {
         author: Option<String>,
         applied_ddl_ids: Vec<u64>,
     ) -> Result<CommitState> {
-        let current_ts = *self.timestamp.read();
+        let current_ts = self.timestamp.now();
 
         let state = CommitState {
             commit_sha: commit_sha.to_string(),

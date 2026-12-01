@@ -132,7 +132,11 @@ impl SessionAccess {
         self.refresh_overridden();
     }
 
-    fn clear_overrides(&self) {
+    /// Reset both `SET ROLE` and `SET SESSION AUTHORIZATION` overrides.
+    pub(crate) fn clear_overrides(&self) {
+        if !self.is_overridden() {
+            return;
+        }
         *self.role.write() = None;
         *self.authorization.write() = None;
         self.overridden.store(false, Ordering::Release);

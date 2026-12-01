@@ -6,8 +6,8 @@
 use crate::sql::interpolate::value_to_sql_literal;
 use crate::sql::logical_plan::LogicalPlan;
 use crate::{Error, Result, Schema, Tuple, Value};
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 
 /// Prepared statement with optional cached plan
 #[derive(Debug, Clone)]
@@ -113,38 +113,44 @@ pub enum PortalState {
     Complete,
 }
 
-/// Prepared statement and portal manager
+/// Connection-private prepared statement and portal manager (zero lock overhead).
 pub struct PreparedStatementManager {
-    /// Prepared statements (name → statement)
-    statements: Arc<RwLock<HashMap<String, PreparedStatement>>>,
-    /// Portals (name → portal)
-    portals: Arc<RwLock<HashMap<String, Portal>>>,
+    /// Inline unnamed statement (`""`) — avoids HashMap hashing on 99% of extended queries.
+    unnamed_statement: Option<PreparedStatement>,
+    /// Named prepared statements (name -> statement)
+    statements: HashMap<String, PreparedStatement>,
+    /// Inline unnamed portal (`""`) — avoids HashMap hashing on 99% of extended queries.
+    unnamed_portal: Option<Portal>,
+    /// Named portals (name -> portal)
+    portals: HashMap<String, Portal>,
     /// Maximum number of statements to cache
     max_statements: usize,
     /// Maximum number of portals
     max_portals: usize,
     /// Statement creation order for LRU eviction
-    statement_order: Arc<RwLock<Vec<String>>>,
+    statement_order: VecDeque<String>,
     /// The session whose `pg_prepared_statements` lists the named statements
     /// kept here, once the connection has one.
-    listing: std::sync::OnceLock<Arc<crate::session::scoped::SessionScopedState>>,
+    listing: OnceLock<Arc<crate::session::scoped::SessionScopedState>>,
 }
 
 impl PreparedStatementManager {
     /// Create a new prepared statement manager
     pub fn new() -> Self {
-        Self::with_capacity(1000, 500) // Increased limits
+        Self::with_capacity(1000, 500)
     }
 
     /// Create manager with custom capacity limits
     pub fn with_capacity(max_statements: usize, max_portals: usize) -> Self {
         Self {
-            statements: Arc::new(RwLock::new(HashMap::new())),
-            portals: Arc::new(RwLock::new(HashMap::new())),
+            unnamed_statement: None,
+            statements: HashMap::new(),
+            unnamed_portal: None,
+            portals: HashMap::new(),
             max_statements,
             max_portals,
-            statement_order: Arc::new(RwLock::new(Vec::new())),
-            listing: std::sync::OnceLock::new(),
+            statement_order: VecDeque::new(),
+            listing: OnceLock::new(),
         }
     }
 
@@ -163,55 +169,53 @@ impl PreparedStatementManager {
         self.listing.get().map(|session| session.prepared())
     }
 
+    fn total_statement_count(&self) -> usize {
+        self.statements.len() + usize::from(self.unnamed_statement.is_some())
+    }
+
+    fn total_portal_count(&self) -> usize {
+        self.portals.len() + usize::from(self.unnamed_portal.is_some())
+    }
+
     /// Store a prepared statement with LRU eviction
-    pub fn store_statement(&self, statement: PreparedStatement) -> Result<()> {
-        use crate::error::LockResultExt;
-        let mut statements = self
-            .statements
-            .write()
-            .map_lock_err("Failed to acquire write lock on statements")?;
-        let mut order = self
-            .statement_order
-            .write()
-            .map_lock_err("Failed to acquire write lock on statement order")?;
-
-        let is_new = !statements.contains_key(&statement.name);
-
-        // If at capacity and this is a new statement, evict oldest
-        if is_new && statements.len() >= self.max_statements {
-            // Evict oldest non-unnamed statements first (keep unnamed)
-            let mut evicted = false;
-            for name in order.iter() {
-                if !name.is_empty() && statements.contains_key(name) {
-                    statements.remove(name);
+    pub fn store_statement(&mut self, statement: PreparedStatement) -> Result<()> {
+        if statement.name.is_empty() {
+            if self.unnamed_statement.is_none() && self.total_statement_count() >= self.max_statements {
+                if let Some(evicted_name) = self.statement_order.pop_front() {
+                    self.statements.remove(&evicted_name);
                     if let Some(listed) = self.listed() {
-                        listed.forget(name, false);
+                        listed.forget(&evicted_name, false);
                     }
-                    tracing::debug!("Evicted prepared statement '{}' due to capacity limit", name);
+                }
+            }
+            self.unnamed_statement = Some(statement);
+            return Ok(());
+        }
+
+        let is_new = !self.statements.contains_key(&statement.name);
+        if is_new && self.total_statement_count() >= self.max_statements {
+            let mut evicted = false;
+            while let Some(oldest) = self.statement_order.pop_front() {
+                if self.statements.remove(&oldest).is_some() {
+                    if let Some(listed) = self.listed() {
+                        listed.forget(&oldest, false);
+                    }
+                    tracing::debug!("Evicted prepared statement '{}' due to capacity limit", oldest);
                     evicted = true;
                     break;
                 }
             }
-            // If no named statements to evict, evict unnamed as last resort
-            if !evicted && statements.len() >= self.max_statements {
-                if let Some(first) = order.first().cloned() {
-                    statements.remove(&first);
-                    tracing::debug!("Evicted prepared statement '{}' due to capacity limit", first);
-                }
+            if !evicted && self.total_statement_count() >= self.max_statements {
+                self.unnamed_statement = None;
             }
-            // Clean up order list
-            order.retain(|n| statements.contains_key(n));
         }
 
-        // Remove from order if replacing existing
         if !is_new {
-            order.retain(|n| n != &statement.name);
+            self.statement_order.retain(|n| n != &statement.name);
         }
 
-        // Add to order (most recent at end)
-        order.push(statement.name.clone());
-        // The unnamed statement is not listed, as in PostgreSQL.
-        if let Some(listed) = self.listed().filter(|_| !statement.name.is_empty()) {
+        self.statement_order.push_back(statement.name.clone());
+        if let Some(listed) = self.listed() {
             let types: Vec<String> = statement
                 .param_types
                 .iter()
@@ -224,35 +228,32 @@ impl PreparedStatementManager {
                 false,
             );
         }
-        statements.insert(statement.name.clone(), statement);
+        self.statements.insert(statement.name.clone(), statement);
         Ok(())
+    }
+
+    /// Borrow a prepared statement without cloning it.
+    pub(super) fn get_statement_ref(&self, name: &str) -> Option<&PreparedStatement> {
+        if name.is_empty() {
+            self.unnamed_statement.as_ref()
+        } else {
+            self.statements.get(name)
+        }
     }
 
     /// Get a prepared statement
     pub fn get_statement(&self, name: &str) -> Result<Option<PreparedStatement>> {
-        use crate::error::LockResultExt;
-        let statements = self
-            .statements
-            .read()
-            .map_lock_err("Failed to acquire read lock on statements")?;
-        Ok(statements.get(name).cloned())
+        Ok(self.get_statement_ref(name).cloned())
     }
 
     /// Remove a prepared statement
-    pub fn remove_statement(&self, name: &str) -> Result<bool> {
-        use crate::error::LockResultExt;
-        let mut statements = self
-            .statements
-            .write()
-            .map_lock_err("Failed to acquire write lock on statements")?;
-        let mut order = self
-            .statement_order
-            .write()
-            .map_lock_err("Failed to acquire write lock on statement order")?;
-
-        let removed = statements.remove(name).is_some();
+    pub fn remove_statement(&mut self, name: &str) -> Result<bool> {
+        if name.is_empty() {
+            return Ok(self.unnamed_statement.take().is_some());
+        }
+        let removed = self.statements.remove(name).is_some();
         if removed {
-            order.retain(|n| n != name);
+            self.statement_order.retain(|n| n != name);
             if let Some(listed) = self.listed() {
                 listed.forget(name, false);
             }
@@ -261,52 +262,56 @@ impl PreparedStatementManager {
     }
 
     /// Store a portal
-    pub fn store_portal(&self, portal: Portal) -> Result<()> {
-        use crate::error::LockResultExt;
-        let mut portals = self
-            .portals
-            .write()
-            .map_lock_err("Failed to acquire write lock on portals")?;
-
-        // Check capacity
-        if portals.len() >= self.max_portals && !portals.contains_key(&portal.name) {
+    pub fn store_portal(&mut self, portal: Portal) -> Result<()> {
+        if portal.name.is_empty() {
+            if self.unnamed_portal.is_none() && self.total_portal_count() >= self.max_portals {
+                return Err(Error::resource_limit(format!(
+                    "Maximum number of portals ({}) reached",
+                    self.max_portals
+                )));
+            }
+            self.unnamed_portal = Some(portal);
+            return Ok(());
+        }
+        if self.total_portal_count() >= self.max_portals && !self.portals.contains_key(&portal.name) {
             return Err(Error::resource_limit(format!(
                 "Maximum number of portals ({}) reached",
                 self.max_portals
             )));
         }
-
-        portals.insert(portal.name.clone(), portal);
+        self.portals.insert(portal.name.clone(), portal);
         Ok(())
     }
 
-    /// Get a portal
+    /// Borrow a portal without cloning it.
+    pub(super) fn get_portal_ref(&self, name: &str) -> Option<&Portal> {
+        if name.is_empty() {
+            self.unnamed_portal.as_ref()
+        } else {
+            self.portals.get(name)
+        }
+    }
+
     /// The query text of the statement the portal `name` is bound to, without
     /// copying the portal's parameters (the audit log asks for every Execute).
     pub fn portal_query(&self, name: &str) -> Option<String> {
-        let statement_name = self.portals.read().ok()?.get(name)?.statement_name.clone();
-        let query = self.statements.read().ok()?.get(&statement_name)?.query.clone();
-        Some(query)
+        let statement_name = &self.get_portal_ref(name)?.statement_name;
+        let query = &self.get_statement_ref(statement_name)?.query;
+        Some(query.clone())
     }
 
     pub fn get_portal(&self, name: &str) -> Result<Option<Portal>> {
-        use crate::error::LockResultExt;
-        let portals = self
-            .portals
-            .read()
-            .map_lock_err("Failed to acquire read lock on portals")?;
-        Ok(portals.get(name).cloned())
+        Ok(self.get_portal_ref(name).cloned())
     }
 
     /// Update portal state
-    pub fn update_portal_state(&self, name: &str, state: PortalState) -> Result<()> {
-        use crate::error::LockResultExt;
-        let mut portals = self
-            .portals
-            .write()
-            .map_lock_err("Failed to acquire write lock on portals")?;
-
-        if let Some(portal) = portals.get_mut(name) {
+    pub fn update_portal_state(&mut self, name: &str, state: PortalState) -> Result<()> {
+        let target = if name.is_empty() {
+            self.unnamed_portal.as_mut()
+        } else {
+            self.portals.get_mut(name)
+        };
+        if let Some(portal) = target {
             portal.state = state;
             Ok(())
         } else {
@@ -317,18 +322,18 @@ impl PreparedStatementManager {
     /// Populate (or refresh) a statement's cached plan (R5.W2).
     /// No-op if the statement has been evicted in the meantime.
     pub fn set_cached_plan(
-        &self,
+        &mut self,
         name: &str,
         plan: Arc<LogicalPlan>,
         epoch: u64,
         layout: crate::storage::LayoutStamp,
     ) -> Result<()> {
-        use crate::error::LockResultExt;
-        let mut statements = self
-            .statements
-            .write()
-            .map_lock_err("Failed to acquire write lock on statements")?;
-        if let Some(stmt) = statements.get_mut(name) {
+        let target = if name.is_empty() {
+            self.unnamed_statement.as_mut()
+        } else {
+            self.statements.get_mut(name)
+        };
+        if let Some(stmt) = target {
             stmt.cached_plan = Some(plan);
             stmt.cached_plan_epoch = epoch;
             stmt.cached_plan_layout = layout;
@@ -338,18 +343,18 @@ impl PreparedStatementManager {
 
     /// Change one stored statement's result schema and its freshness.
     pub fn set_result_schema(
-        &self,
+        &mut self,
         name: &str,
         schema: Schema,
         stamp: (u64, u64),
         scope: Option<String>,
     ) -> Result<()> {
-        use crate::error::LockResultExt;
-        let mut statements = self
-            .statements
-            .write()
-            .map_lock_err("Failed to acquire write lock on statements")?;
-        if let Some(stmt) = statements.get_mut(name) {
+        let target = if name.is_empty() {
+            self.unnamed_statement.as_mut()
+        } else {
+            self.statements.get_mut(name)
+        };
+        if let Some(stmt) = target {
             stmt.result_schema = Some(schema);
             stmt.result_shape.stamp = stamp;
             stmt.result_shape.scope = scope;
@@ -359,56 +364,46 @@ impl PreparedStatementManager {
     }
 
     /// Record the row description a Describe of one portal just sent.
-    pub fn set_portal_described(&self, name: &str, described: Option<Schema>) -> Result<()> {
-        use crate::error::LockResultExt;
-        let mut portals = self
-            .portals
-            .write()
-            .map_lock_err("Failed to acquire write lock on portals")?;
-        if let Some(portal) = portals.get_mut(name) {
+    pub fn set_portal_described(&mut self, name: &str, described: Option<Schema>) -> Result<()> {
+        let target = if name.is_empty() {
+            self.unnamed_portal.as_mut()
+        } else {
+            self.portals.get_mut(name)
+        };
+        if let Some(portal) = target {
             portal.shape.described = described;
         }
         Ok(())
     }
 
     /// Record the row description a Describe just sent for one stored statement.
-    pub fn set_described(&self, name: &str, described: Option<Schema>) -> Result<()> {
-        use crate::error::LockResultExt;
-        let mut statements = self
-            .statements
-            .write()
-            .map_lock_err("Failed to acquire write lock on statements")?;
-        if let Some(stmt) = statements.get_mut(name) {
+    pub fn set_described(&mut self, name: &str, described: Option<Schema>) -> Result<()> {
+        let target = if name.is_empty() {
+            self.unnamed_statement.as_mut()
+        } else {
+            self.statements.get_mut(name)
+        };
+        if let Some(stmt) = target {
             stmt.result_shape.described = described;
         }
         Ok(())
     }
 
     /// Remove a portal
-    pub fn remove_portal(&self, name: &str) -> Result<bool> {
-        use crate::error::LockResultExt;
-        let mut portals = self
-            .portals
-            .write()
-            .map_lock_err("Failed to acquire write lock on portals")?;
-        Ok(portals.remove(name).is_some())
+    pub fn remove_portal(&mut self, name: &str) -> Result<bool> {
+        if name.is_empty() {
+            Ok(self.unnamed_portal.take().is_some())
+        } else {
+            Ok(self.portals.remove(name).is_some())
+        }
     }
 
     /// v01.4: `DEALLOCATE ALL`. Drops every NAMED statement and keeps the
     /// unnamed statement and every portal, so a `DEALLOCATE ALL` sent through
     /// Parse/Bind/Execute on the unnamed statement completes its own portal.
-    pub fn clear_named_statements(&self) -> Result<()> {
-        use crate::error::LockResultExt;
-        let mut statements = self
-            .statements
-            .write()
-            .map_lock_err("Failed to acquire write lock on statements")?;
-        let mut order = self
-            .statement_order
-            .write()
-            .map_lock_err("Failed to acquire write lock on statement order")?;
-        statements.retain(|name, _| name.is_empty());
-        order.retain(|name| name.is_empty());
+    pub fn clear_named_statements(&mut self) -> Result<()> {
+        self.statements.clear();
+        self.statement_order.clear();
         if let Some(listed) = self.listed() {
             listed.forget_all(false);
         }
@@ -416,24 +411,12 @@ impl PreparedStatementManager {
     }
 
     /// Clear all statements and portals
-    pub fn clear_all(&self) -> Result<()> {
-        use crate::error::LockResultExt;
-        let mut statements = self
-            .statements
-            .write()
-            .map_lock_err("Failed to acquire write lock on statements")?;
-        let mut portals = self
-            .portals
-            .write()
-            .map_lock_err("Failed to acquire write lock on portals")?;
-        let mut order = self
-            .statement_order
-            .write()
-            .map_lock_err("Failed to acquire write lock on statement order")?;
-
-        statements.clear();
-        portals.clear();
-        order.clear();
+    pub fn clear_all(&mut self) -> Result<()> {
+        self.unnamed_statement = None;
+        self.statements.clear();
+        self.unnamed_portal = None;
+        self.portals.clear();
+        self.statement_order.clear();
         if let Some(listed) = self.listed() {
             listed.forget_all(false);
         }
@@ -442,34 +425,23 @@ impl PreparedStatementManager {
 
     /// Get statement count
     pub fn statement_count(&self) -> Result<usize> {
-        use crate::error::LockResultExt;
-        let statements = self
-            .statements
-            .read()
-            .map_lock_err("Failed to acquire read lock on statements")?;
-        Ok(statements.len())
+        Ok(self.total_statement_count())
     }
 
     /// Get portal count
     pub fn portal_count(&self) -> Result<usize> {
-        use crate::error::LockResultExt;
-        let portals = self
-            .portals
-            .read()
-            .map_lock_err("Failed to acquire read lock on portals")?;
-        Ok(portals.len())
+        Ok(self.total_portal_count())
     }
 
     /// True if any bound portal is currently in [`PortalState::Suspended`].
     pub fn has_suspended_portal(&self) -> bool {
-        self.portals
-            .read()
-            .map(|portals| {
-                portals
-                    .values()
-                    .any(|p| matches!(p.state, PortalState::Suspended { .. }))
-            })
-            .unwrap_or(false)
+        self.unnamed_portal
+            .as_ref()
+            .is_some_and(|p| matches!(p.state, PortalState::Suspended { .. }))
+            || self
+                .portals
+                .values()
+                .any(|p| matches!(p.state, PortalState::Suspended { .. }))
     }
 }
 
@@ -967,7 +939,7 @@ mod tests {
 
     #[test]
     fn test_statement_manager() {
-        let manager = PreparedStatementManager::new();
+        let mut manager = PreparedStatementManager::new();
 
         let stmt = PreparedStatement {
             name: "test_stmt".to_string(),
@@ -994,7 +966,7 @@ mod tests {
 
     #[test]
     fn test_portal_manager() {
-        let manager = PreparedStatementManager::new();
+        let mut manager = PreparedStatementManager::new();
 
         let portal = Portal {
             name: "test_portal".to_string(),
@@ -1070,7 +1042,7 @@ mod tests {
 
     #[test]
     fn test_capacity_limits() {
-        let manager = PreparedStatementManager::with_capacity(2, 2);
+        let mut manager = PreparedStatementManager::with_capacity(2, 2);
 
         // Add statements up to limit
         for i in 0..2 {

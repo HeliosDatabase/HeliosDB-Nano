@@ -68,6 +68,7 @@ mod command_tags;
 pub(crate) mod copy;
 pub(super) mod copy_binary;
 mod copy_options; // COPY option list: honoured or refused, never ignored
+mod direct_row_encode;
 pub mod handler;
 mod handler_extended;
 pub mod messages;

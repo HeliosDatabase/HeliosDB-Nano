@@ -468,11 +468,11 @@ async fn g5_parameter_without_type_context_is_unknown_not_zero() {
 
     for (name, sql) in [
         ("g5_bare", "SELECT $1"),
-        ("g5_fn", "SELECT pg_try_advisory_lock($1)"),
+        ("g5_fn", "SELECT coalesce($1)"),
         ("g5_unknown_rel", "SELECT x FROM g5_nosuchtable WHERE x = $1"),
-        // Arithmetic is NOT type-preserving in PostgreSQL (`int4 / unknown` is
-        // `numeric`), so the inference declines rather than guessing `int4`.
-        ("g5_arith", "SELECT id FROM g5_users WHERE id + $1 > 5"),
+        // Division is NOT type-preserving in PostgreSQL (`int4 / unknown` is
+        // `numeric`), so `/` keeps `705` while `+`/`-`/`*` infer the numeric OID.
+        ("g5_arith", "SELECT id FROM g5_users WHERE id / $1 > 5"),
     ] {
         assert_eq!(
             described_param_oids(&mut stream, name, sql).await,
@@ -480,6 +480,26 @@ async fn g5_parameter_without_type_context_is_unknown_not_zero() {
             "*** `{sql}` has no type context — it must report `unknown`, never 0 and never a guess"
         );
     }
+    assert_eq!(
+        described_param_oids(
+            &mut stream,
+            "g5_plus_arith",
+            "SELECT id FROM g5_users WHERE id + $1 > 5"
+        )
+        .await,
+        vec![23],
+        "`+` on int4 infers int4 (23)"
+    );
+    assert_eq!(
+        described_param_oids(
+            &mut stream,
+            "g5_set_plus_arith",
+            "UPDATE g5_users SET id = id + $1 WHERE id = $2"
+        )
+        .await,
+        vec![23, 23],
+        "SET col = col + $1 infers int4 (23)"
+    );
 }
 
 /// The rule that actually breaks the recursion cycle at its source.

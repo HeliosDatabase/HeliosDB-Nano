@@ -1088,11 +1088,17 @@ impl SessionScopedState {
     /// `DISCARD ALL` / `RESET ALL`: drop every session override, so each name
     /// reads back as the server default again.
     pub fn reset_all_gucs(&self) {
-        let names: Vec<String> = self.gucs.read().keys().cloned().collect();
-        for name in names {
-            self.reset_guc(&name);
+        if self.guc_overrides_present.swap(false, Ordering::Relaxed) {
+            let drained = std::mem::take(&mut *self.gucs.write());
+            for (name, _) in drained {
+                self.refresh_guc_mirror(&name, None);
+            }
         }
         *self.gucs_saved.lock() = None;
+        *self.application_name_saved.lock() = None;
+        if !self.application_name.read().is_empty() {
+            self.application_name.write().clear();
+        }
         let init = self.initial_isolation_code.load(Ordering::Relaxed);
         self.default_isolation_code.store(init, Ordering::Relaxed);
         self.default_read_only.store(false, Ordering::Relaxed);

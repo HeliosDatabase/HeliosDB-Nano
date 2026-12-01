@@ -40,7 +40,7 @@ pub struct LinkManager {
     gate: Arc<WriteGate>,
 
     /// Current timestamp
-    timestamp: Arc<RwLock<u64>>,
+    timestamp: Arc<crate::storage::LogicalClock>,
 
     /// Link cache (git_branch -> link)
     cache: RwLock<std::collections::HashMap<String, GitBranchLink>>,
@@ -48,7 +48,7 @@ pub struct LinkManager {
 
 impl LinkManager {
     /// Create a new link manager
-    pub fn new(db: Arc<DB>, gate: Arc<WriteGate>, timestamp: Arc<RwLock<u64>>) -> Self {
+    pub fn new(db: Arc<DB>, gate: Arc<WriteGate>, timestamp: Arc<crate::storage::LogicalClock>) -> Self {
         Self {
             db,
             gate,
@@ -67,7 +67,7 @@ impl LinkManager {
 
     /// Link a Git branch to a database branch
     pub fn link(&self, git_branch: &str, db_branch_id: BranchId, auto_sync: bool) -> Result<()> {
-        let current_ts = *self.timestamp.read();
+        let current_ts = self.timestamp.now();
 
         let link = GitBranchLink {
             git_branch: git_branch.to_string(),
@@ -167,7 +167,7 @@ impl LinkManager {
     pub fn update_last_commit(&self, git_branch: &str, commit_sha: &str) -> Result<()> {
         if let Some(mut link) = self.get_link(git_branch)? {
             link.last_commit = Some(commit_sha.to_string());
-            link.last_synced_at = Some(*self.timestamp.read());
+            link.last_synced_at = Some(self.timestamp.now());
 
             let key = Self::encode_key(git_branch);
             let value = bincode::serialize(&link)

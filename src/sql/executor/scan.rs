@@ -1185,6 +1185,82 @@ pub(super) fn indexed_range_lookup(
     None
 }
 
+/// Range lookup accepted ONLY when the entire `predicate` consists solely of
+/// comparisons / `BETWEEN` on the single chosen `NOT NULL` indexed column (no
+/// residual conjuncts left un-checked) and the index covers every row in the table.
+pub(super) fn exact_indexed_range_for_topk(
+    storage: &crate::storage::StorageEngine,
+    table_name: &str,
+    schema: &Schema,
+    predicate: &LogicalExpr,
+    parameters: &[Value],
+) -> Result<Option<IndexRangeSpec>> {
+    use crate::sql::BinaryOperator;
+
+    let Some(spec) = indexed_range_lookup(storage, table_name, schema, predicate, parameters) else {
+        return Ok(None);
+    };
+    let Some(col) = schema.get_column(&spec.column_name) else {
+        return Ok(None);
+    };
+    if col.nullable && !col.primary_key {
+        return Ok(None);
+    }
+
+    let mut conjuncts = Vec::new();
+    flatten_and(predicate, &mut conjuncts);
+    if conjuncts.is_empty() {
+        return Ok(None);
+    }
+    for conjunct in conjuncts {
+        match conjunct {
+            LogicalExpr::BinaryExpr { left, op, right } => {
+                if !matches!(
+                    op,
+                    BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq
+                ) {
+                    return Ok(None);
+                }
+                let matched_col = if let Some(c) = range_column_ref(schema, left) {
+                    lookup_bound_value(right, parameters)
+                        .is_some_and(|v| !matches!(v, Value::Null) && c.name == spec.column_name)
+                } else if let Some(c) = range_column_ref(schema, right) {
+                    lookup_bound_value(left, parameters)
+                        .is_some_and(|v| !matches!(v, Value::Null) && c.name == spec.column_name)
+                } else {
+                    false
+                };
+                if !matched_col {
+                    return Ok(None);
+                }
+            }
+            LogicalExpr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => {
+                let matched_col = range_column_ref(schema, expr).is_some_and(|c| c.name == spec.column_name)
+                    && lookup_bound_value(low, parameters).is_some_and(|v| !matches!(v, Value::Null))
+                    && lookup_bound_value(high, parameters).is_some_and(|v| !matches!(v, Value::Null));
+                if !matched_col {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    let Some(entry_count) = storage.art_indexes().index_entry_count(&spec.index_name) else {
+        return Ok(None);
+    };
+    let table_rows = storage.count_table_rows(table_name)? as u64;
+    if entry_count != table_rows {
+        return Ok(None);
+    }
+    Ok(Some(spec))
+}
+
 /// Execute a `Filter`/`FilteredScan` predicate over a base table as an index
 /// range scan when one qualifies. Candidate rows are fetched by row id in
 /// index (== value) order, then the FULL predicate is re-applied — so NULL
@@ -1430,7 +1506,7 @@ fn lookup_bound_value(expr: &LogicalExpr, parameters: &[Value]) -> Option<Value>
     }
 }
 
-fn fetch_row_with_decode_hint(
+pub(super) fn fetch_row_with_decode_hint(
     storage: &crate::storage::StorageEngine,
     table_name: &str,
     row_id: u64,

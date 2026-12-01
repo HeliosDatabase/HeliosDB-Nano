@@ -764,12 +764,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     (*cached_rows).clone()
                 } else {
                     let cache_epoch = self.database.result_cache_epoch();
-                    let fresh = super::handler::run_guarded(|| match self.pinned_plan_for(&statement) {
+                    let pinned = super::handler::run_guarded(|| Ok::<_, Error>(self.pinned_plan_for(&statement)))?;
+                    let fresh = super::handler::run_guarded(|| match &pinned {
                         Some(pinned) => self.database.query_params_for_session_with_plan(
                             self.session_id,
                             &statement.query,
                             &param_values,
-                            &pinned,
+                            pinned,
                         ),
                         None => {
                             self.database
@@ -790,12 +791,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     fresh
                 }
             } else {
-                super::handler::run_guarded(|| match self.pinned_plan_for(&statement) {
+                let pinned = super::handler::run_guarded(|| Ok::<_, Error>(self.pinned_plan_for(&statement)))?;
+                super::handler::run_guarded(|| match &pinned {
                     Some(pinned) => self.database.query_params_for_session_with_plan(
                         self.session_id,
                         &statement.query,
                         &param_values,
-                        &pinned,
+                        pinned,
                     ),
                     None => self
                         .database
@@ -960,7 +962,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     /// caller falls back to the legacy path, which either surfaces the real
     /// error or handles shapes that don't pre-plan (e.g. code-graph
     /// rewrites, SHOW BRANCHES).
-    fn pinned_plan_for(&self, statement: &PreparedStatement) -> Option<crate::PinnedPlan> {
+    fn pinned_plan_for(&mut self, statement: &PreparedStatement) -> Option<crate::PinnedPlan> {
         // A pinned plan is built at Parse time against the SHARED (public) plan
         // cache with no per-session `search_path` installed, so under a
         // non-`public` session it would resolve bare names to the wrong schema.
@@ -1218,7 +1220,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     /// Describe's half of decision 2(h): the row description it is about to send
     /// is the statement's shape now, so a client that Describes again has adopted
     /// the change.
-    fn refresh_result_schema(&self, mut statement: PreparedStatement) -> Result<PreparedStatement> {
+    fn refresh_result_schema(&mut self, mut statement: PreparedStatement) -> Result<PreparedStatement> {
         if let Some((fresh, stamp, scope)) = self.fresh_result_schema(&statement) {
             self.adopt_result_schema(&mut statement, fresh, stamp, scope)?;
         }
@@ -1237,7 +1239,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     ///
     /// A shape guessed from the statement's text is left as Described: nothing
     /// says the plan contradicts it, and the wire writers check the rows' width.
-    fn revalidate_result_shape(&self, mut statement: PreparedStatement, portal: &Portal) -> Result<PreparedStatement> {
+    fn revalidate_result_shape(
+        &mut self,
+        mut statement: PreparedStatement,
+        portal: &Portal,
+    ) -> Result<PreparedStatement> {
         if statement.is_catalog != Some(false) || statement.result_schema.is_none() {
             return Ok(statement);
         }
@@ -1283,7 +1289,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
 
     /// `fresh` becomes `statement`'s result schema, here and in the stored statement.
     fn adopt_result_schema(
-        &self,
+        &mut self,
         statement: &mut PreparedStatement,
         fresh: crate::Schema,
         stamp: (u64, u64),

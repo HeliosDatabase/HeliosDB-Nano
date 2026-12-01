@@ -657,7 +657,7 @@ pub struct BranchManager {
     metadata_cache: Arc<RwLock<HashMap<BranchId, BranchMetadata>>>,
 
     /// Current timestamp generator
-    timestamp: Arc<RwLock<u64>>,
+    timestamp: Arc<crate::storage::LogicalClock>,
 
     /// The storage boundary's key manager, or `None` when encryption is
     /// disabled. Set by the engine right after construction; see
@@ -697,7 +697,7 @@ const LEGACY_PENDING_GC_KEY: &[u8] = b"branch:pending_gc";
 
 impl BranchManager {
     /// Create new branch manager
-    pub fn new(db: Arc<DB>, gate: Arc<WriteGate>, timestamp: Arc<RwLock<u64>>) -> Result<Self> {
+    pub fn new(db: Arc<DB>, gate: Arc<WriteGate>, timestamp: Arc<crate::storage::LogicalClock>) -> Result<Self> {
         let registry = Self::load_or_create_registry(&db, &gate)?;
 
         Ok(Self {
@@ -715,7 +715,11 @@ impl BranchManager {
     }
 
     /// Load a complete existing branch registry without creating metadata.
-    pub(crate) fn open_existing(db: Arc<DB>, gate: Arc<WriteGate>, timestamp: Arc<RwLock<u64>>) -> Result<Self> {
+    pub(crate) fn open_existing(
+        db: Arc<DB>,
+        gate: Arc<WriteGate>,
+        timestamp: Arc<crate::storage::LogicalClock>,
+    ) -> Result<Self> {
         let bytes = db
             .get(BRANCH_REGISTRY_KEY)
             .map_err(|e| Error::storage(format!("branch registry read failed: {e}")))?
@@ -1699,14 +1703,12 @@ impl BranchManager {
 
     /// Get current timestamp
     pub fn current_timestamp(&self) -> u64 {
-        *self.timestamp.read()
+        self.timestamp.now()
     }
 
     /// Get next timestamp (increment)
     fn next_timestamp(&self) -> u64 {
-        let mut ts = self.timestamp.write();
-        *ts += 1;
-        *ts
+        self.timestamp.next()
     }
 
     /// Build parent chain for a branch

@@ -839,21 +839,45 @@ pub(crate) fn parse(sql: &str, resolver: &dyn Resolver) -> Result<Option<AccessS
     }
 }
 
+struct AsWritten;
+impl Resolver for AsWritten {
+    fn relation(&self, raw: &str) -> String {
+        raw.to_string()
+    }
+}
+
 /// True if `sql` is one of the access-control statements (whether or not it
 /// is well formed: a malformed one is reported when it is planned).
 pub fn is_access_statement(sql: &str) -> bool {
-    struct AsWritten;
-    impl Resolver for AsWritten {
-        fn relation(&self, raw: &str) -> String {
-            raw.to_string()
-        }
-    }
     !matches!(parse(sql, &AsWritten), Ok(None))
 }
 
 // ---------------------------------------------------------------------------
 // Execution.
 // ---------------------------------------------------------------------------
+
+/// Fast in-memory handler for session-local `SET`/`RESET ROLE` and
+/// `SET`/`RESET SESSION AUTHORIZATION` statements without allocating a
+/// storage transaction or running WAL/metadata fsyncs.
+pub(crate) fn try_execute_session_role_switch(storage: &StorageEngine, sql: &str) -> Result<Option<()>> {
+    let trimmed = sql.trim_start();
+    let is_set_or_reset = trimmed.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("SET"))
+        || trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("RESET"));
+    if !is_set_or_reset {
+        return Ok(None);
+    }
+    match parse(sql, &AsWritten)? {
+        Some(AccessStatement::SetRole(target)) => {
+            exec_set_role(storage, target.as_deref())?;
+            Ok(Some(()))
+        }
+        Some(AccessStatement::SetSessionAuthorization(target)) => {
+            exec_set_authorization(storage, target.as_deref())?;
+            Ok(Some(()))
+        }
+        _ => Ok(None),
+    }
+}
 
 /// Run an access-control statement as the current role.
 pub(crate) fn execute(storage: &StorageEngine, statement: &AccessStatement) -> Result<()> {

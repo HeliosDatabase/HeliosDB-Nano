@@ -260,17 +260,19 @@ fn annotate_index_range_scans(executor: &Executor, plan: &LogicalPlan, node: &mu
             // eliminates (same detection the executor runs; display only).
             if let Ok(Some(spec)) = executor.index_ordered_topk_detect(input) {
                 if let Some(sort_node) = find_node_mut(node, "Sort") {
+                    let dir = if spec.ascending { "ASC" } else { "DESC" };
                     sort_node.node_type = "IndexOrderedScan".to_string();
                     sort_node.operation = format!(
-                        "Index Ordered Scan using {} on {} (ORDER BY {} ASC, no sort)",
+                        "Index Ordered Scan using {} on {} (ORDER BY {} {}, no sort)",
                         spec.index_name,
                         spec.table_name(),
-                        spec.column_name
+                        spec.column_name,
+                        dir,
                     );
                     sort_node.details.insert("index".to_string(), spec.index_name.clone());
                     sort_node
                         .details
-                        .insert("order".to_string(), format!("{} ASC", spec.column_name));
+                        .insert("order".to_string(), format!("{} {dir}", spec.column_name));
                     return;
                 }
             }

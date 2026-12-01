@@ -613,7 +613,7 @@ pub struct SnapshotManager {
     /// per-table generation it was computed at (`snapshot_cache_gen`); a stale
     /// entry is rejected on read and overwritten, replacing the former
     /// per-write O(cache-size) linear scan of `invalidate_cache_for_row`.
-    snapshot_cache: Arc<Mutex<LruCache<SnapshotCacheKey, CachedSnapshotRead>>>,
+    snapshot_cache: Arc<crate::sharded_lru::ShardedLruCache<SnapshotCacheKey, CachedSnapshotRead>>,
     /// W2.2(c): per-table snapshot-cache generation counters. A committed write
     /// to a table bumps its counter (O(1)); reads compare the cached entry's
     /// stamp and lazily evict on mismatch. Per-table (not per-row) is a safe
@@ -701,7 +701,7 @@ pub struct CacheConfig {
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            max_entries: 1000,
+            max_entries: 32_768,
             enabled: true,
         }
     }
@@ -748,7 +748,7 @@ impl SnapshotManager {
             current_scn: Arc::new(AtomicU64::new(1)),
             newest_snapshot_ts: AtomicU64::new(0),
             current_txn_id: Arc::new(AtomicU64::new(1)),
-            snapshot_cache: Arc::new(Mutex::new(LruCache::new(cache_size))),
+            snapshot_cache: Arc::new(crate::sharded_lru::ShardedLruCache::new(cache_size)),
             snapshot_cache_gen: Arc::new(dashmap::DashMap::new()),
             cache_config,
             gc_config: GcConfig::default(),
@@ -789,7 +789,7 @@ impl SnapshotManager {
             current_scn: Arc::new(AtomicU64::new(1)),
             newest_snapshot_ts: AtomicU64::new(0),
             current_txn_id: Arc::new(AtomicU64::new(1)),
-            snapshot_cache: Arc::new(Mutex::new(LruCache::new(cache_size))),
+            snapshot_cache: Arc::new(crate::sharded_lru::ShardedLruCache::new(cache_size)),
             snapshot_cache_gen: Arc::new(dashmap::DashMap::new()),
             cache_config,
             gc_config,
@@ -821,7 +821,7 @@ impl SnapshotManager {
             current_scn: Arc::new(AtomicU64::new(1)),
             newest_snapshot_ts: AtomicU64::new(0),
             current_txn_id: Arc::new(AtomicU64::new(1)),
-            snapshot_cache: Arc::new(Mutex::new(LruCache::new(cache_size))),
+            snapshot_cache: Arc::new(crate::sharded_lru::ShardedLruCache::new(cache_size)),
             snapshot_cache_gen: Arc::new(dashmap::DashMap::new()),
             cache_config,
             gc_config,
@@ -1863,10 +1863,10 @@ impl SnapshotManager {
         let cache_gen = if self.cache_config.enabled {
             let gen = self.table_cache_generation(table_name);
             let cache_key = (table_name.to_string(), row_id, snapshot_ts);
-            if let Some((entry_gen, cached_value)) = self.snapshot_cache.lock().get(&cache_key) {
-                if *entry_gen == gen {
-                    // Cache hit - return cloned value
-                    return Ok(cached_value.clone());
+            if let Some((entry_gen, cached_value)) = self.snapshot_cache.get(&cache_key) {
+                if entry_gen == gen {
+                    // Cache hit - return cached value
+                    return Ok(cached_value);
                 }
             }
             Some(gen)
@@ -1891,7 +1891,7 @@ impl SnapshotManager {
         // Store in cache if enabled (stamped with the pre-lookup generation)
         if let Some(gen) = cache_gen {
             let cache_key = (table_name.to_string(), row_id, snapshot_ts);
-            self.snapshot_cache.lock().put(cache_key, (gen, result.clone()));
+            self.snapshot_cache.put(cache_key, (gen, result.clone()));
         }
 
         Ok(result)
@@ -3943,15 +3943,14 @@ impl SnapshotManager {
     ///
     /// Returns (current_size, max_capacity) of the snapshot cache
     pub fn cache_stats(&self) -> (usize, usize) {
-        let cache = self.snapshot_cache.lock();
-        (cache.len(), cache.cap().get())
+        (self.snapshot_cache.len(), self.cache_config.max_entries)
     }
 
     /// Clear the snapshot cache
     ///
     /// Useful for testing or manual cache management
     pub fn clear_cache(&self) {
-        self.snapshot_cache.lock().clear();
+        self.snapshot_cache.clear();
     }
 
     /// Calculate approximate size of a snapshot in bytes

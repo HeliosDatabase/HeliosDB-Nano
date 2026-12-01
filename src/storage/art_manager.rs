@@ -2538,6 +2538,39 @@ impl ArtIndexManager {
         }
     }
 
+    /// Bounded descending (`DESC`) range scan over a named index.
+    pub fn index_range_scan_rev(
+        &self,
+        index_name: &str,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        limit: Option<usize>,
+    ) -> Vec<(Vec<u8>, RowId)> {
+        if let Some(tree) = self.resolve_index_tree_cached(index_name) {
+            let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+            guard.range_scan_rev(lower, upper, limit)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Zero-key-clone directional range scan returning `RowId`s only.
+    pub fn index_range_scan_row_ids(
+        &self,
+        index_name: &str,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        limit: Option<usize>,
+    ) -> Vec<RowId> {
+        if let Some(tree) = self.resolve_index_tree_cached(index_name) {
+            let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+            guard.range_scan_row_ids(lower, upper, ascending, limit)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Total `(key, row_id)` entry count of a named index (one entry per
     /// indexed row, including NULL-keyed entries).
     pub fn index_entry_count(&self, index_name: &str) -> Option<u64> {

@@ -2255,19 +2255,26 @@ where
             None
         };
 
-        // Read more data
-        let mut temp_buf = vec![0u8; 4096];
+        // Read more data directly into self.buffer without temporary Vec allocation.
         loop {
             tracing::trace!("read_message: Attempting to read from stream");
+            self.buffer.reserve(4096);
             let read = match deadline {
-                Some((timer, at)) => match tokio::time::timeout_at(at, self.stream.read(&mut temp_buf)).await {
-                    Ok(read) => read,
-                    Err(_elapsed) => {
-                        tracing::debug!("read_message: {:?} deadline expired while {:?}", timer, activity);
-                        return Ok(ReadOutcome::Expired(timer));
+                Some((timer, at)) => {
+                    match tokio::time::timeout_at(
+                        at,
+                        tokio::io::AsyncReadExt::read_buf(&mut self.stream, &mut self.buffer),
+                    )
+                    .await
+                    {
+                        Ok(read) => read,
+                        Err(_elapsed) => {
+                            tracing::debug!("read_message: {:?} deadline expired while {:?}", timer, activity);
+                            return Ok(ReadOutcome::Expired(timer));
+                        }
                     }
-                },
-                None => self.stream.read(&mut temp_buf).await,
+                }
+                None => tokio::io::AsyncReadExt::read_buf(&mut self.stream, &mut self.buffer).await,
             };
             match read {
                 Ok(0) => {
@@ -2276,7 +2283,6 @@ where
                 }
                 Ok(n) => {
                     tracing::trace!("read_message: Read {} bytes", n);
-                    self.buffer.extend_from_slice(&temp_buf[..n]);
                     // FIRST BYTE DISARMS: the client is talking.
                     deadline = None;
                     if let Some(msg) = FrontendMessage::parse(&mut self.buffer)? {
@@ -3568,22 +3574,9 @@ where
             self.send_ready_for_query().await?;
             return Ok(());
         } else if trimmed.trim_end_matches(';').trim().eq_ignore_ascii_case("RESET ALL") {
-            let _ = self.database.execute_for_session(self.session_id, "RESET ROLE");
-            self.database.reset_session_branch(self.session_id);
-            self.database.reset_session_gucs(self.session_id);
-            let _ = self.database.set_session_synchronous_commit(self.session_id, None);
-            let _ = self.database.set_session_fast_autocommit(self.session_id, false);
-            let _ = self.database.set_session_current_schema(self.session_id, None);
-            let _ = self
-                .database
-                .set_session_isolation(self.session_id, crate::session::IsolationLevel::ReadCommitted);
-            self.send_parameter_status("client_encoding", "UTF8").await?;
-            self.send_parameter_status("DateStyle", "ISO, MDY").await?;
-            self.send_parameter_status("TimeZone", "UTC").await?;
-            self.send_parameter_status("IntervalStyle", "postgres").await?;
-            self.send_parameter_status("application_name", "").await?;
-            self.send_parameter_status("helios.fast_autocommit", "off").await?;
-            self.send_command_complete("RESET").await?;
+            // PostgreSQL `RESET ALL` resets all runtime parameters except role/session_authorization.
+            self.database.reset_all_session_settings(self.session_id, false);
+            self.send_reset_parameter_statuses_and_complete("RESET").await?;
             self.send_ready_for_query().await?;
             return Ok(());
         } else if starts_with_icase(trimmed, "RESET ")
@@ -3912,32 +3905,10 @@ where
                     if crate::advisory_lock::manager().has_locks() {
                         crate::advisory_lock::manager().unlock_all(self.session_id);
                     }
-                    // sprinter 6bc4a4040eb7 (B1): back to the branch this
-                    // connection was opened on (main when none), so the next
-                    // client of a pooled connection never inherits the previous
-                    // client's `USE BRANCH`. Never fails, so the resets below
-                    // always run: a home branch dropped in the meantime is bound
-                    // anyway and the connection fails closed (3D000) until its
-                    // next client chooses a branch.
-                    self.database.reset_session_branch(self.session_id);
-                    // Reset session GUCs to their defaults.
-                    self.database.reset_session_gucs(self.session_id);
+                    // Reset session branch, GUCs, cursors, roles, and transaction defaults in one lock pass.
                     self.database.close_session_cursors(self.session_id);
-                    let _ = self.database.set_session_synchronous_commit(self.session_id, None);
-                    let _ = self.database.set_session_fast_autocommit(self.session_id, false);
-                    // Back to `public` so a pooled connection can't inherit the
-                    // previous client's search_path.
-                    let _ = self.database.set_session_current_schema(self.session_id, None);
-                    let _ = self
-                        .database
-                        .set_session_isolation(self.session_id, crate::session::IsolationLevel::ReadCommitted);
-                    // Item 10: GUC_REPORT the reset helios.* GUC and PG session GUCs.
-                    self.send_parameter_status("client_encoding", "UTF8").await?;
-                    self.send_parameter_status("DateStyle", "ISO, MDY").await?;
-                    self.send_parameter_status("TimeZone", "UTC").await?;
-                    self.send_parameter_status("IntervalStyle", "postgres").await?;
-                    self.send_parameter_status("application_name", "").await?;
-                    self.send_parameter_status("helios.fast_autocommit", "off").await?;
+                    self.database.reset_all_session_settings(self.session_id, true);
+                    self.send_reset_parameter_statuses().await?;
                 }
                 "PLANS" => {
                     self.prepared_statements.clear_all()?;
@@ -4502,10 +4473,18 @@ where
         if super::codec::all_text(plan) {
             return self.send_data_rows_direct(rows, plan).await;
         }
+        const DATA_ROW_FLUSH_AT: usize = 64 * 1024;
         const MAX_WIRE_ROW_BYTES: usize = (1usize << 30) - 1;
         let nondefault_wf = self.session_wire_format_if_nondefault();
+        let mut itoa_buf = itoa::Buffer::new();
+        let mut ryu_buf = ryu::Buffer::new();
+        self.write_buf.clear();
         for row in rows {
             if estimate_raw_tuple_bytes(row) > MAX_WIRE_ROW_BYTES {
+                if !self.write_buf.is_empty() {
+                    let _ = self.stream.write_all(&self.write_buf).await;
+                    self.write_buf.clear();
+                }
                 return Err(Error::sql_state(
                     "54000",
                     "row is too big: exceeds PostgreSQL wire row size limit (1 GiB)",
@@ -4514,18 +4493,34 @@ where
             // A cell the declared type cannot represent in binary refuses the
             // whole row (22P03) — rows already sent stand, exactly as a
             // runtime error mid-query does in PostgreSQL.
-            let values = tuple_to_pg_values_with_formats_and_settings(row, plan, nondefault_wf.as_ref())?;
-            let encoded_bytes: usize = values
-                .iter()
-                .map(|v| 4usize.saturating_add(v.as_ref().map_or(0, Vec::len)))
-                .fold(6usize, usize::saturating_add);
-            if encoded_bytes > MAX_WIRE_ROW_BYTES {
-                return Err(Error::sql_state(
-                    "54000",
-                    format!("row is too big ({encoded_bytes} bytes, maximum {MAX_WIRE_ROW_BYTES})"),
-                ));
+            if let Err(err) = super::direct_row_encode::encode_data_row_with_formats_direct(
+                &mut self.write_buf,
+                row,
+                plan,
+                nondefault_wf.as_ref(),
+                &mut itoa_buf,
+                &mut ryu_buf,
+            ) {
+                if !self.write_buf.is_empty() {
+                    let _ = self.stream.write_all(&self.write_buf).await;
+                    self.write_buf.clear();
+                }
+                return Err(err);
             }
-            self.send_message(BackendMessage::DataRow { values }).await?;
+            if self.write_buf.len() >= DATA_ROW_FLUSH_AT {
+                self.stream
+                    .write_all(&self.write_buf)
+                    .await
+                    .map_err(|e| Error::network(format!("Failed to write DataRow batch: {e}")))?;
+                self.write_buf.clear();
+            }
+        }
+        if !self.write_buf.is_empty() {
+            self.stream
+                .write_all(&self.write_buf)
+                .await
+                .map_err(|e| Error::network(format!("Failed to write DataRow batch: {e}")))?;
+            self.write_buf.clear();
         }
         Ok(())
     }
@@ -5482,6 +5477,58 @@ where
             value: value.to_string(),
         })
         .await
+    }
+
+    fn encode_reset_parameter_statuses(&mut self) {
+        const RESET_PARAMS: [(&str, &str); 6] = [
+            ("client_encoding", "UTF8"),
+            ("DateStyle", "ISO, MDY"),
+            ("TimeZone", "UTC"),
+            ("IntervalStyle", "postgres"),
+            ("application_name", ""),
+            ("helios.fast_autocommit", "off"),
+        ];
+        for (name, value) in RESET_PARAMS {
+            BackendMessage::ParameterStatus {
+                name: name.to_string(),
+                value: value.to_string(),
+            }
+            .encode(&mut self.write_buf);
+        }
+    }
+
+    async fn send_reset_parameter_statuses(&mut self) -> Result<()> {
+        self.write_buf.clear();
+        self.encode_reset_parameter_statuses();
+        self.stream
+            .write_all(&self.write_buf)
+            .await
+            .map_err(|e| Error::network(format!("Failed to send parameter statuses: {e}")))?;
+        self.write_buf.clear();
+        Ok(())
+    }
+
+    async fn send_reset_parameter_statuses_and_complete(&mut self, tag: &str) -> Result<()> {
+        if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
+            return Err(Error::transaction(unconfirmed));
+        }
+        self.write_buf.clear();
+        self.encode_reset_parameter_statuses();
+        for notice in self.database.take_statement_notices(self.session_id) {
+            BackendMessage::NoticeResponse {
+                severity: notice.severity,
+                code: notice.code,
+                message: notice.message,
+            }
+            .encode(&mut self.write_buf);
+        }
+        BackendMessage::CommandComplete { tag: tag.to_string() }.encode(&mut self.write_buf);
+        self.stream
+            .write_all(&self.write_buf)
+            .await
+            .map_err(|e| Error::network(format!("Failed to write response batch: {e}")))?;
+        self.write_buf.clear();
+        Ok(())
     }
 
     /// Send ready for query (flushes all buffered writes)
@@ -6766,7 +6813,7 @@ fn timestamptz_suffix(plan: &[super::codec::ColumnCodec], index: usize) -> &'sta
 /// and the wire plan carries it, exactly as `timestamptz_suffix` above reads
 /// it for the UTC offset. A `Value::Json` in a column declared `json`/`jsonb`
 /// is untouched.
-fn is_declared_ts_column(data_type: Option<&crate::DataType>) -> bool {
+pub(super) fn is_declared_ts_column(data_type: Option<&crate::DataType>) -> bool {
     matches!(data_type, Some(crate::DataType::TsVector | crate::DataType::TsQuery))
 }
 

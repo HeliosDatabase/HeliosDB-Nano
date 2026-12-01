@@ -15,6 +15,8 @@ pub mod branch_diff;
 // definitions (and drops) of tables, `bmeta:{level}:table:{t}`, resolved
 // through the session's chain by every catalog reader.
 pub mod branch_catalog;
+pub mod clock;
+pub use clock::LogicalClock;
 // sprinter 6bc4a4040eb7 (phase B4): a branch is a fork: the write gate's hook that
 // freezes what a live child sees before its parent changes it.
 pub(crate) mod branch_freeze;
@@ -56,8 +58,10 @@ mod mv_system_views;
 mod mvcc;
 pub mod partition_catalog;
 mod prefix_decode;
+pub(crate) mod range_topk;
 pub mod rename_lineage;
 pub mod shard_catalog;
+pub(crate) mod simd_agg;
 pub(crate) mod vector_row;
 // Spec P5.1: the replication epoch as a stored value (`repl:epoch`), read by
 // the engine at every open in every build (`replication::epoch` re-exports it

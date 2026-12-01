@@ -105,6 +105,11 @@ pub struct ArtIndexStats {
     pub delete_count: u64,
 }
 
+enum ArtScanFrame<'a> {
+    Node(&'a ArtNode, Vec<u8>),
+    InnerValues(Vec<u8>, &'a [RowId]),
+}
+
 #[derive(Debug, Clone)]
 struct DenseIntStats {
     key_width: usize,
@@ -1158,72 +1163,227 @@ impl AdaptiveRadixTree {
         upper: Option<(&[u8], bool)>,
         limit: Option<usize>,
     ) -> Vec<(Vec<u8>, RowId)> {
+        self.range_scan_dir(lower, upper, true, limit)
+    }
+
+    /// Reverse (`DESC`) bounded range scan over encoded ART keys.
+    pub fn range_scan_rev(
+        &self,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        limit: Option<usize>,
+    ) -> Vec<(Vec<u8>, RowId)> {
+        self.range_scan_dir(lower, upper, false, limit)
+    }
+
+    /// Bounded directional (`ascending = true` ASC / `false` DESC) ART range scan.
+    pub fn range_scan_dir(
+        &self,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        limit: Option<usize>,
+    ) -> Vec<(Vec<u8>, RowId)> {
         let mut out = Vec::new();
+        self.scan_dir_inner(lower, upper, ascending, limit, |key, row_id| {
+            out.push((key.to_vec(), row_id));
+        });
+        out
+    }
+
+    /// Zero-key-clone directional ART range scan returning only `RowId`s.
+    pub fn range_scan_row_ids(
+        &self,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        limit: Option<usize>,
+    ) -> Vec<RowId> {
+        let mut out = Vec::new();
+        self.scan_dir_inner(lower, upper, ascending, limit, |_, row_id| {
+            out.push(row_id);
+        });
+        out
+    }
+
+    fn push_art_child<'a>(
+        stack: &mut Vec<ArtScanFrame<'a>>,
+        parent_key: &[u8],
+        byte: u8,
+        child: &'a ArtNode,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) {
+        let mut child_key = Vec::with_capacity(parent_key.len() + 1);
+        child_key.extend_from_slice(parent_key);
+        child_key.push(byte);
+        if Self::prefix_may_intersect(&child_key, lower, upper) {
+            stack.push(ArtScanFrame::Node(child, child_key));
+        }
+    }
+
+    fn scan_dir_inner<F>(
+        &self,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        limit: Option<usize>,
+        mut emit: F,
+    ) where
+        F: FnMut(&[u8], RowId),
+    {
         let Some(root) = &self.root else {
-            return out;
+            return;
         };
         let cap = limit.unwrap_or(usize::MAX);
         if cap == 0 {
-            return out;
+            return;
         }
-        let mut stack: VecDeque<(&ArtNode, Vec<u8>)> = VecDeque::new();
-        stack.push_front((root, Vec::new()));
+        let mut emitted = 0usize;
+        // Explicit LIFO stack (`push` / `pop`) for both ASC and DESC without heap-allocating per node.
+        let mut stack: Vec<ArtScanFrame<'_>> = Vec::with_capacity(64);
+        stack.push(ArtScanFrame::Node(root, Vec::new()));
 
-        while let Some((node, key_prefix)) = stack.pop_front() {
-            if out.len() >= cap {
+        while let Some(frame) = stack.pop() {
+            if emitted >= cap {
                 break;
             }
-            if let ArtNode::Leaf(leaf) = node {
-                if Self::key_in_range(&leaf.key, lower, upper) {
-                    for v in leaf.values_iter() {
-                        out.push((leaf.key.clone(), v));
-                        if out.len() >= cap {
-                            break;
+            match frame {
+                ArtScanFrame::InnerValues(node_key, values) => {
+                    for &v in values {
+                        emit(&node_key, v);
+                        emitted += 1;
+                        if emitted >= cap {
+                            return;
                         }
                     }
                 }
-                continue;
-            }
+                ArtScanFrame::Node(node, key_prefix) => {
+                    if let ArtNode::Leaf(leaf) = node {
+                        if Self::key_in_range(&leaf.key, lower, upper) {
+                            if ascending {
+                                for v in leaf.values_iter() {
+                                    emit(&leaf.key, v);
+                                    emitted += 1;
+                                    if emitted >= cap {
+                                        return;
+                                    }
+                                }
+                            } else {
+                                for &v in leaf.extra.iter().rev().chain(std::iter::once(&leaf.primary)) {
+                                    emit(&leaf.key, v);
+                                    emitted += 1;
+                                    if emitted >= cap {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
 
-            // Inner node: extend the accumulated key with this node's
-            // compressed prefix, then prune the whole subtree if possible.
-            let header = node.header();
-            let mut node_key = key_prefix;
-            node_key.extend_from_slice(header.get_prefix());
-            if !Self::prefix_may_intersect(&node_key, lower, upper) {
-                continue;
-            }
+                    // Inner node: extend the accumulated key with this node's
+                    // compressed prefix, then prune the whole subtree if possible.
+                    let header = node.header();
+                    let mut node_key = key_prefix;
+                    node_key.extend_from_slice(header.get_prefix());
+                    if !Self::prefix_may_intersect(&node_key, lower, upper) {
+                        continue;
+                    }
 
-            // Inner-node values represent the key == node_key itself, which
-            // sorts before every extension below it.
-            if !header.values.is_empty() && Self::key_in_range(&node_key, lower, upper) {
-                for &v in &header.values {
-                    out.push((node_key.clone(), v));
-                    if out.len() >= cap {
-                        break;
+                    let emit_inner = !header.values.is_empty() && Self::key_in_range(&node_key, lower, upper);
+                    if ascending {
+                        // In ASC, `node_key` sorts strictly before all children `node_key + byte + ...`.
+                        if emit_inner {
+                            for &v in &header.values {
+                                emit(&node_key, v);
+                                emitted += 1;
+                                if emitted >= cap {
+                                    return;
+                                }
+                            }
+                        }
+                    } else if emit_inner {
+                        // In DESC, push InnerValues BEFORE children so children are popped first.
+                        stack.push(ArtScanFrame::InnerValues(node_key.clone(), &header.values));
+                    }
+
+                    match node {
+                        ArtNode::Node4(n) => {
+                            let mut small: [Option<(u8, &ArtNode)>; 4] = [None; 4];
+                            let mut len = 0usize;
+                            for (b, c) in n.iter_children() {
+                                if let Some(slot) = small.get_mut(len) {
+                                    *slot = Some((b, c));
+                                    len += 1;
+                                }
+                            }
+                            if let Some(used) = small.get_mut(..len) {
+                                used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                                if ascending {
+                                    for item in used.iter().rev().flatten() {
+                                        Self::push_art_child(&mut stack, &node_key, item.0, item.1, lower, upper);
+                                    }
+                                } else {
+                                    for item in used.iter().flatten() {
+                                        Self::push_art_child(&mut stack, &node_key, item.0, item.1, lower, upper);
+                                    }
+                                }
+                            }
+                        }
+                        ArtNode::Node16(n) => {
+                            let mut small: [Option<(u8, &ArtNode)>; 16] = [None; 16];
+                            let mut len = 0usize;
+                            for (b, c) in n.iter_children() {
+                                if let Some(slot) = small.get_mut(len) {
+                                    *slot = Some((b, c));
+                                    len += 1;
+                                }
+                            }
+                            if let Some(used) = small.get_mut(..len) {
+                                used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                                if ascending {
+                                    for item in used.iter().rev().flatten() {
+                                        Self::push_art_child(&mut stack, &node_key, item.0, item.1, lower, upper);
+                                    }
+                                } else {
+                                    for item in used.iter().flatten() {
+                                        Self::push_art_child(&mut stack, &node_key, item.0, item.1, lower, upper);
+                                    }
+                                }
+                            }
+                        }
+                        ArtNode::Node48(n) => {
+                            if ascending {
+                                for key in (0..256u16).rev() {
+                                    if let Some(child) = n.get_child(key as u8) {
+                                        Self::push_art_child(&mut stack, &node_key, key as u8, child, lower, upper);
+                                    }
+                                }
+                            } else {
+                                for (byte, child) in n.iter_children() {
+                                    Self::push_art_child(&mut stack, &node_key, byte, child, lower, upper);
+                                }
+                            }
+                        }
+                        ArtNode::Node256(n) => {
+                            if ascending {
+                                for key in (0..256u16).rev() {
+                                    if let Some(child) = n.get_child(key as u8) {
+                                        Self::push_art_child(&mut stack, &node_key, key as u8, child, lower, upper);
+                                    }
+                                }
+                            } else {
+                                for (byte, child) in n.iter_children() {
+                                    Self::push_art_child(&mut stack, &node_key, byte, child, lower, upper);
+                                }
+                            }
+                        }
+                        ArtNode::Leaf(_) => {}
                     }
                 }
             }
-
-            let mut children: Vec<(u8, &ArtNode)> = match node {
-                ArtNode::Node4(n) => n.iter_children().collect(),
-                ArtNode::Node16(n) => n.iter_children().collect(),
-                ArtNode::Node48(n) => n.iter_children().collect(),
-                ArtNode::Node256(n) => n.iter_children().collect(),
-                ArtNode::Leaf(_) => unreachable!("leaf handled above"),
-            };
-            // Node4/16 store children in insertion order; sort so the DFS
-            // yields keys in ascending byte order.
-            children.sort_unstable_by_key(|(byte, _)| *byte);
-            for (byte, child) in children.into_iter().rev() {
-                let mut child_key = node_key.clone();
-                child_key.push(byte);
-                if Self::prefix_may_intersect(&child_key, lower, upper) {
-                    stack.push_front((child, child_key));
-                }
-            }
         }
-        out
     }
 
     /// Exact bound check for a complete key.

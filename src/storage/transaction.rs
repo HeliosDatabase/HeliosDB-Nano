@@ -532,7 +532,7 @@ struct RowLockSet {
     table_locks: Arc<super::table_locks::TableLocks>,
     /// The engine's MVCC clock: a commit holding row locks takes a FRESH timestamp
     /// from it, above every earlier writer of those rows ([`Transaction::commit`]).
-    clock: Arc<RwLock<u64>>,
+    clock: Arc<super::LogicalClock>,
 }
 
 /// Spec R5.4: a transaction's row locks, kept past the transaction for a caller that
@@ -1541,7 +1541,7 @@ impl Transaction {
         &mut self,
         locks: Arc<super::row_locks::RowLocks>,
         table_locks: Arc<super::table_locks::TableLocks>,
-        clock: Arc<RwLock<u64>>,
+        clock: Arc<super::LogicalClock>,
     ) {
         self.row_locks = Some(RowLockSet {
             locks,
@@ -1743,14 +1743,14 @@ impl Transaction {
             return None;
         }
         let set = self.row_locks.as_ref()?;
-        let mut clock = set.clock.write();
-        *clock += 1;
-        let ts = *clock;
-        if self.held_rows.lock().is_empty() {
-            self.announce_insert_commit(ts);
-        } else {
-            self.announce_commit(ts);
-        }
+        let hold_empty = self.held_rows.lock().is_empty();
+        let (ts, ()) = set.clock.allocate_with(|ts| {
+            if hold_empty {
+                self.announce_insert_commit(ts);
+            } else {
+                self.announce_commit(ts);
+            }
+        });
         Some(ts)
     }
 

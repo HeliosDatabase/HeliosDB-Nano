@@ -86,9 +86,9 @@ pub struct LeafNode {
     /// The full key for this leaf
     pub key: Vec<u8>,
     /// Primary row ID value (always present, stored inline — no heap allocation)
-    primary: RowId,
+    pub(super) primary: RowId,
     /// Additional row IDs for non-unique indexes (empty Vec = no heap allocation)
-    extra: Vec<RowId>,
+    pub(super) extra: Vec<RowId>,
 }
 
 impl LeafNode {

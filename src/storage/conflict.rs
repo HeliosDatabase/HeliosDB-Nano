@@ -675,6 +675,24 @@ impl WriteConflictRegistry {
         Ok(())
     }
 
+    /// Record a committed key written outside `Transaction::commit` (e.g. an
+    /// autocommit fast-path UPDATE/DELETE) so concurrent `REPEATABLE READ` /
+    /// `SERIALIZABLE` writers conflict with `40001` instead of silently overwriting
+    /// it.
+    pub fn record_committed_key(&self, key: &[u8], commit_ts: u64) {
+        if let Some(mut occupied) = self.recent_writes.get_mut(key) {
+            if commit_ts > *occupied.value() {
+                *occupied.value_mut() = commit_ts;
+            }
+        } else {
+            self.recent_writes.insert(key.to_vec(), commit_ts);
+        }
+        let n = self.commit_count.fetch_add(1, Ordering::Relaxed);
+        if n % PRUNE_INTERVAL_COMMITS == PRUNE_INTERVAL_COMMITS - 1 {
+            self.prune();
+        }
+    }
+
     /// Drop entries no registered validating snapshot can conflict with.
     fn prune(&self) {
         let min_active = self
