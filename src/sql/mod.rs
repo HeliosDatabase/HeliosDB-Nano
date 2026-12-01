@@ -25,6 +25,7 @@ pub mod graph_functions;
 pub mod hybrid_search_fn;
 pub(crate) mod index_form_plan; // CREATE INDEX: multi-column keys, partial predicates, expression keys
 pub mod interpolate; // Shared `$`-placeholder scanner + SQL-literal renderer for routine bodies
+pub mod json_sql_std; // SQL:2023 / PG 18 SQL/JSON syntax & JSON_TABLE
 pub mod like_match; // v01.7: the one LIKE matcher of every route
 pub mod logical_plan;
 pub(crate) mod mv_destamp; // Materialized-view plans: derived-alias stamps rewritten away before persistence (GH#29 c3)
@@ -34,6 +35,7 @@ pub mod params;
 pub mod parser;
 pub mod partition; // Declarative partitioning: key, bounds, routing, hash, pruning
 pub mod partition_plan; // Scans of partitioned tables and partition pruning
+pub mod pg_compat_funcs; // PG 18 arrays, regex, formatting, math, GUC & temporal series
 pub(crate) mod pg_format;
 pub mod planner;
 pub mod procedural;

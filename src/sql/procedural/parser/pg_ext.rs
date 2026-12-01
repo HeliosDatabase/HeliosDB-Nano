@@ -60,9 +60,9 @@ fn target_names(text: &str, toks: &[Tok], what: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// `DML … RETURNING list INTO a, b`: the statement without its INTO clause
-/// and the target variables. `None` for any other statement.
-pub(super) fn split_returning_into(sql: &str) -> Result<Option<(String, Vec<String>)>> {
+/// `DML … RETURNING list INTO [STRICT] a, b`: the statement without its INTO clause,
+/// the target variables, and whether STRICT was requested. `None` for any other statement.
+pub(super) fn split_returning_into(sql: &str) -> Result<Option<(String, Vec<String>, bool)>> {
     let toks = sql_scan::tokens(sql);
     let Some(first) = toks.first() else {
         return Ok(None);
@@ -86,11 +86,9 @@ pub(super) fn split_returning_into(sql: &str) -> Result<Option<(String, Vec<Stri
     if targets.last().is_some_and(|t| t.is_punct(sql, ';')) {
         targets = targets.get(..targets.len() - 1).unwrap_or(&[]);
     }
-    if targets.first().is_some_and(|t| t.is_word(sql, "STRICT")) {
-        return Err(Error::sql_state(
-            "0A000",
-            "RETURNING … INTO STRICT is not supported; use INTO and test FOUND",
-        ));
+    let strict = targets.first().is_some_and(|t| t.is_word(sql, "STRICT"));
+    if strict {
+        targets = targets.get(1..).unwrap_or(&[]);
     }
     let names = target_names(sql, targets, "RETURNING … INTO")?;
     let statement = toks
@@ -99,7 +97,7 @@ pub(super) fn split_returning_into(sql: &str) -> Result<Option<(String, Vec<Stri
         .unwrap_or(sql)
         .trim_end()
         .to_string();
-    Ok(Some((statement, names)))
+    Ok(Some((statement, names, strict)))
 }
 
 /// Does `SELECT … INTO STRICT …` say STRICT?
@@ -115,8 +113,9 @@ fn name_text(tok: &Tok, text: &str) -> Option<String> {
     matches!(tok.kind, TokKind::Word | TokKind::Quoted).then(|| tok.text(text).trim_matches('"').to_string())
 }
 
-/// The direction of a `FETCH` or `MOVE` in a routine: the forms that reach
-/// one row.
+/// The direction of a `FETCH` or `MOVE` in a routine: PostgreSQL allows
+/// single-row directions on `FETCH ... INTO` and all scroll directions
+/// (`ALL`, `FORWARD n`, `FORWARD ALL`, `BACKWARD n`, `BACKWARD ALL`) on `MOVE`.
 fn cursor_direction(text: &str, toks: &[Tok], verb: &str) -> Result<FetchDirection> {
     let count = |from: usize| -> Result<i64> {
         span(text, toks.get(from..).unwrap_or(&[]))
@@ -124,26 +123,53 @@ fn cursor_direction(text: &str, toks: &[Tok], verb: &str) -> Result<FetchDirecti
             .parse::<i64>()
             .map_err(|_| syntax(format!("{verb}: a whole number is expected after the direction")))
     };
-    let Some(first) = toks.first() else {
-        return Ok(FetchDirection::Next);
-    };
-    let word = first.text(text).to_ascii_uppercase();
-    let alone = toks.len() == 1;
-    match word.as_str() {
-        "NEXT" | "FORWARD" if alone => Ok(FetchDirection::Next),
-        "PRIOR" | "BACKWARD" if alone => Ok(FetchDirection::Prior),
-        "FIRST" if alone => Ok(FetchDirection::First),
-        "LAST" if alone => Ok(FetchDirection::Last),
-        "ABSOLUTE" if !alone => count(1).map(FetchDirection::Absolute),
-        "RELATIVE" if !alone => count(1).map(FetchDirection::Relative),
-        _ => Err(Error::sql_state(
+    let single_row_only = verb.eq_ignore_ascii_case("FETCH");
+    let single_row_err = || {
+        Error::sql_state(
             "0A000",
             format!(
                 "{verb} in a routine moves by one row: NEXT, PRIOR, FIRST, LAST, ABSOLUTE n, RELATIVE n, \
                  FORWARD or BACKWARD (got `{}`)",
                 span(text, toks)
             ),
-        )),
+        )
+    };
+    let Some(first) = toks.first() else {
+        return Ok(FetchDirection::Next);
+    };
+    let word = first.text(text).to_ascii_uppercase();
+    let alone = toks.len() == 1;
+    let is_second_all = toks.len() == 2 && toks.get(1).is_some_and(|t| t.is_word(text, "ALL"));
+    match word.as_str() {
+        "NEXT" if alone => Ok(FetchDirection::Next),
+        "PRIOR" if alone => Ok(FetchDirection::Prior),
+        "FIRST" if alone => Ok(FetchDirection::First),
+        "LAST" if alone => Ok(FetchDirection::Last),
+        "ABSOLUTE" if !alone => count(1).map(FetchDirection::Absolute),
+        "RELATIVE" if !alone => count(1).map(FetchDirection::Relative),
+        "FORWARD" if alone => Ok(if single_row_only {
+            FetchDirection::Next
+        } else {
+            FetchDirection::Forward(None)
+        }),
+        "BACKWARD" if alone => Ok(if single_row_only {
+            FetchDirection::Prior
+        } else {
+            FetchDirection::Backward(None)
+        }),
+        "ALL" if alone && !single_row_only => Ok(FetchDirection::All),
+        "FORWARD" if is_second_all && !single_row_only => Ok(FetchDirection::ForwardAll),
+        "FORWARD" if !single_row_only => count(1).map(|n| FetchDirection::Forward(Some(n))),
+        "BACKWARD" if is_second_all && !single_row_only => Ok(FetchDirection::BackwardAll),
+        "BACKWARD" if !single_row_only => count(1).map(|n| FetchDirection::Backward(Some(n))),
+        _ => {
+            if !single_row_only {
+                if let Ok(n) = span(text, toks).replace(' ', "").parse::<i64>() {
+                    return Ok(FetchDirection::Forward(Some(n)));
+                }
+            }
+            Err(single_row_err())
+        }
     }
 }
 
@@ -393,6 +419,7 @@ impl ProceduralParser {
             Some((table, None))
         } else {
             let copied = match parts.as_slice() {
+                [var] => Some((String::new(), var.clone())),
                 [table, col] => Some((table.clone(), col.clone())),
                 [schema, table, col] => Some((format!("{schema}.{table}"), col.clone())),
                 _ => None,
@@ -499,10 +526,21 @@ impl ProceduralParser {
                     return Err(syntax(format!("RAISE … USING: `{part}` is not `option = value`")));
                 };
                 let name = name.trim().trim_end_matches(':').trim().to_ascii_uppercase();
-                if !matches!(name.as_str(), "MESSAGE" | "DETAIL" | "HINT" | "ERRCODE") {
+                if !matches!(
+                    name.as_str(),
+                    "MESSAGE"
+                        | "DETAIL"
+                        | "HINT"
+                        | "ERRCODE"
+                        | "COLUMN"
+                        | "CONSTRAINT"
+                        | "DATATYPE"
+                        | "TABLE"
+                        | "SCHEMA"
+                ) {
                     return Err(Error::sql_state(
                         "0A000",
-                        format!("RAISE … USING {name} is not supported (MESSAGE, DETAIL, HINT and ERRCODE are)"),
+                        format!("RAISE … USING {name} is not supported"),
                     ));
                 }
                 if value.trim().is_empty() || options.iter().any(|(seen, _): &(String, PlExpr)| *seen == name) {
@@ -605,6 +643,7 @@ impl ProceduralParser {
                             | "PG_EXCEPTION_CONTEXT"
                             | "COLUMN_NAME"
                             | "CONSTRAINT_NAME"
+                            | "PG_DATATYPE_NAME"
                             | "DATATYPE_NAME"
                             | "TABLE_NAME"
                             | "SCHEMA_NAME"
@@ -794,9 +833,14 @@ mod tests {
             other => panic!("{other:?}"),
         }
         match one("BEGIN INSERT INTO t (v) VALUES (x) RETURNING id, v INTO new_id, new_v; END") {
-            ProceduralStatement::Execute { sql, into_variables } => {
+            ProceduralStatement::Execute {
+                sql,
+                into_variables,
+                strict,
+            } => {
                 assert_eq!(sql, "INSERT INTO t (v) VALUES (x) RETURNING id, v");
                 assert_eq!(into_variables, ["new_id", "new_v"]);
+                assert!(!strict);
             }
             other => panic!("{other:?}"),
         }

@@ -16,11 +16,35 @@ use serde::{Deserialize, Serialize};
 /// variable scope, `$N` from the call's arguments). The parser used to wrap
 /// this text in a string literal that the runtime then took at face value, so
 /// every IF condition was false and `x := 1 + 1` stored the text `1 + 1`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PlExpr {
     /// The expression as written (trimmed).
     pub text: String,
+    /// Lazily compiled scalar fast-VM representation.
+    #[serde(skip, default)]
+    pub compiled: std::sync::OnceLock<Option<super::compiled_expr::CompiledPlExpr>>,
 }
+
+impl Clone for PlExpr {
+    fn clone(&self) -> Self {
+        let compiled = std::sync::OnceLock::new();
+        if let Some(cached) = self.compiled.get() {
+            let _ = compiled.set(cached.clone());
+        }
+        Self {
+            text: self.text.clone(),
+            compiled,
+        }
+    }
+}
+
+impl PartialEq for PlExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for PlExpr {}
 
 /// The expression text `GET DIAGNOSTICS target = ROW_COUNT` assigns from:
 /// the row count of the routine's last statement. Not SQL: no body can write it.
@@ -29,7 +53,10 @@ pub const ROW_COUNT_EXPR: &str = "\u{1}row_count";
 impl PlExpr {
     /// An expression with the given SQL text.
     pub fn new(text: impl Into<String>) -> Self {
-        Self { text: text.into() }
+        Self {
+            text: text.into(),
+            compiled: std::sync::OnceLock::new(),
+        }
     }
 }
 
@@ -123,9 +150,12 @@ pub struct VariableDeclaration {
     /// `name table%ROWTYPE`: composite row variable pre-populated with `table`'s columns.
     #[serde(default)]
     pub rowtype_table: Option<String>,
-    /// `name table.column%TYPE`: scalar variable typed after `table.column`.
+    /// `name table.column%TYPE` or `name other_var%TYPE`.
     #[serde(default)]
     pub copied_type: Option<(String, String)>,
+    /// `name ALIAS FOR target`: binds `name` directly to `$n` or another variable.
+    #[serde(default)]
+    pub alias_for: Option<String>,
 }
 
 /// A bound cursor variable's declaration: `CURSOR [(arguments)] FOR query`.
@@ -272,7 +302,12 @@ pub enum ProceduralStatement {
     },
 
     /// Execute SQL statement
-    Execute { sql: String, into_variables: Vec<String> },
+    Execute {
+        sql: String,
+        into_variables: Vec<String>,
+        #[serde(default)]
+        strict: bool,
+    },
 
     /// `EXECUTE command [INTO [STRICT] targets] [USING values]`: the command
     /// is computed, then run with the USING values bound as `$1`, `$2`, ….
@@ -357,6 +392,11 @@ pub enum FetchDirection {
     Last,
     Absolute(i64),
     Relative(i64),
+    All,
+    Forward(Option<i64>),
+    ForwardAll,
+    Backward(Option<i64>),
+    BackwardAll,
 }
 
 impl Default for FetchDirection {
@@ -470,6 +510,7 @@ mod tests {
             cursor: None,
             rowtype_table: None,
             copied_type: None,
+            alias_for: None,
         });
         block.statements.push(ProceduralStatement::Null);
 
@@ -497,6 +538,7 @@ mod tests {
             cursor: None,
             rowtype_table: None,
             copied_type: None,
+            alias_for: None,
         };
 
         assert!(decl.is_constant);

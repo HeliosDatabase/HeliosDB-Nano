@@ -5550,18 +5550,26 @@ where
         // This is intentionally narrow — full PL/pgSQL control flow
         // still errors via `pg_detect_plpgsql` below.
         let (main_body, exception_codes) = pg_split_exception(stripped);
+        let statements = pg_split_sql_respecting_quotes(main_body);
+        let dml_exception_block = !exception_codes.is_empty()
+            && !statements.is_empty()
+            && !statements.iter().any(|s| {
+                let t = s.trim_start();
+                starts_with_icase(t, "CREATE")
+                    || starts_with_icase(t, "ALTER")
+                    || starts_with_icase(t, "DROP")
+                    || starts_with_icase(t, "TRUNCATE")
+            });
 
-        if pg_detect_plpgsql(main_body).is_some() {
-            // Declarations, IF, loops, RAISE …: the engine's interpreter runs
-            // the whole block in the statement's transaction. Blocks of plain
-            // SQL keep the statement-by-statement path below.
+        if pg_detect_plpgsql(main_body).is_some() || dml_exception_block {
+            // Declarations, IF, loops, RAISE, or DML+EXCEPTION rollback blocks:
+            // run through the procedural interpreter under savepoints. Blocks of
+            // plain DDL with EXCEPTION (e.g. migration guards) keep the path below.
             self.database.execute_for_session(self.session_id, query)?;
             self.send_command_complete("DO").await?;
             self.send_ready_for_query().await?;
             return Ok(());
         }
-
-        let statements = pg_split_sql_respecting_quotes(main_body);
 
         if statements.is_empty() {
             self.send_command_complete("DO").await?;

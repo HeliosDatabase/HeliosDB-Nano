@@ -15,8 +15,8 @@ where
 {
     let has_named = raw_args.iter().any(|arg| !matches!(arg, FunctionArg::Unnamed(_)));
 
-    // Preserve multi-argument positional `unnest(a, b, ...)` when no named args are used.
-    if function_name == "unnest" && !has_named {
+    // Preserve multi-argument positional `unnest` and `__hdb_json_table` when no named args are used.
+    if matches!(function_name, "unnest" | "__hdb_json_table" | "json_table") && !has_named {
         let mut out = Vec::with_capacity(raw_args.len());
         for arg in raw_args {
             out.push(lower_unnamed_arg(arg, &mut lower_expr)?);

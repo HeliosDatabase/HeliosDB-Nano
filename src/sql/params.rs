@@ -1034,6 +1034,9 @@ pub fn current_value(name: &str) -> Option<String> {
     if is_server_level(name) || super::settings::is_registered(name) {
         return server_value(name).as_ref().map(render_value);
     }
+    if name.contains('.') && !name.starts_with("hdb.") {
+        return crate::session_guc_tls(name).as_ref().map(render_value);
+    }
     None
 }
 

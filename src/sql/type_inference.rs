@@ -271,6 +271,12 @@ impl TypeInference for LogicalExpr {
                         Ok(DataType::Float8)
                     }
                     "strftime" => Ok(DataType::Text),
+                    name if crate::sql::json_sql_std::infer_json_std_return_type(name).is_some() => {
+                        Ok(crate::sql::json_sql_std::infer_json_std_return_type(name).unwrap_or(DataType::Text))
+                    }
+                    name if crate::sql::pg_compat_funcs::infer_pg_compat_return_type(name).is_some() => {
+                        Ok(crate::sql::pg_compat_funcs::infer_pg_compat_return_type(name).unwrap_or(DataType::Text))
+                    }
 
                     _ => Ok(DataType::Text), // Conservative fallback
                 }

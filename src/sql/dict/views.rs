@@ -785,6 +785,7 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
 /// Register every canonical view whose source is registered.
 pub(crate) fn register(registry: &mut SystemViewRegistry) {
     super::sessions_locks_audit::register_pg_views(registry);
+    super::pg_stats::register_pg_stat_views(registry);
     let mut found = Vec::new();
     for projection in PROJECTIONS {
         if let Some(schema) = projection_schema(registry, projection) {
@@ -837,7 +838,12 @@ pub(crate) fn produce(registry: &SystemViewRegistry, name: &str, ctx: &DictConte
         "hdb_locks" => super::sessions_locks_audit::hdb_locks_rows(ctx),
         "hdb_audit_log" => super::sessions_locks_audit::hdb_audit_log_rows(ctx),
         "hdb_audit_verify" => super::sessions_locks_audit::hdb_audit_verify_rows(ctx),
-        other => return crate::shard::views::produce_view(other, ctx),
+        other => {
+            if let Some(res) = super::pg_stats::produce_pg_stat_view(other, ctx) {
+                return Some(res);
+            }
+            return crate::shard::views::produce_view(other, ctx);
+        }
     })
 }
 

@@ -10,6 +10,7 @@
 //! are translated to, enabling cross-dialect compatibility and execution.
 
 pub mod ast;
+pub mod compiled_expr;
 pub(crate) mod conditions;
 pub(crate) mod host_channel;
 pub mod meta;

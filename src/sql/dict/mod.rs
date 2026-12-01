@@ -19,6 +19,7 @@ pub mod alias;
 pub mod context;
 pub mod dictionary;
 pub mod oid;
+pub mod pg_stats;
 pub mod reserved;
 pub mod routines;
 pub mod sessions_locks_audit;

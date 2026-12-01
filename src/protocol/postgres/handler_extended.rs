@@ -114,6 +114,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         if crate::privileges::statement::is_access_statement(&query)
             || crate::EmbeddedDatabase::try_preparse_executor_ddl(&query)?.is_some()
             || crate::sql::Parser::try_parse_alter_column_storage(&query)?.is_some()
+            || super::copy::parse_copy(&query).is_some()
         {
             let planned = self
                 .database
@@ -577,6 +578,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         // v01.4: `DEALLOCATE` reaches this connection's protocol-level
         // statements too; one implementation, in the simple-query handler.
         let is_deallocate = Self::parse_deallocate_target(trimmed_query).is_some();
+        let is_copy = super::copy::parse_copy(trimmed_query).is_some();
         let is_wire_format_guc = super::wire_format::is_wire_format_guc_statement(trimmed_query)
             || trimmed_query
                 .trim_end_matches(';')
@@ -584,6 +586,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 .eq_ignore_ascii_case("RESET ALL");
         if is_transaction_control
             || is_deallocate
+            || is_copy
             || is_set_role
             || is_timeout_guc
             || is_application_name_set

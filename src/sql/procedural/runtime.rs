@@ -24,6 +24,8 @@ pub const MAX_SRF_RESULT_BYTES: usize = 64 * 1024 * 1024;
 pub struct VariableScope {
     /// Variables in this scope
     variables: HashMap<String, Variable>,
+    /// Case-folded alias -> canonical target name within scopes
+    aliases: HashMap<String, String>,
     /// Parent scope (for nested blocks)
     parent: Option<Box<VariableScope>>,
 }
@@ -41,6 +43,7 @@ impl VariableScope {
     pub fn new() -> Self {
         Self {
             variables: HashMap::new(),
+            aliases: HashMap::new(),
             parent: None,
         }
     }
@@ -48,8 +51,14 @@ impl VariableScope {
     pub fn with_parent(parent: VariableScope) -> Self {
         Self {
             variables: HashMap::new(),
+            aliases: HashMap::new(),
             parent: Some(Box::new(parent)),
         }
+    }
+
+    /// Declare an alias name referencing `target` in this scope.
+    pub fn declare_alias(&mut self, alias: String, target: String) {
+        self.aliases.insert(alias.to_ascii_lowercase(), target);
     }
 
     /// Declare a new variable in the current scope
@@ -66,6 +75,9 @@ impl VariableScope {
 
     /// Get a variable's value (searches parent scopes)
     pub fn get(&self, name: &str) -> Option<&Variable> {
+        if let Some(target) = self.aliases.get(&name.to_ascii_lowercase()) {
+            return self.get(target);
+        }
         if let Some(var) = self.variables.get(name) {
             Some(var)
         } else if let Some(ref parent) = self.parent {
@@ -86,12 +98,18 @@ impl VariableScope {
             if let Some((declared, var)) = self.variables.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
                 return Some((declared.as_str(), var));
             }
+            if let Some(target) = self.aliases.get(&name.to_ascii_lowercase()) {
+                return self.find(target, false);
+            }
         }
         self.parent.as_ref().and_then(|parent| parent.find(name, exact))
     }
 
     /// Set a variable's value (searches parent scopes)
     pub fn set(&mut self, name: &str, value: Value) -> Result<()> {
+        if let Some(target) = self.aliases.get(&name.to_ascii_lowercase()).cloned() {
+            return self.set(&target, value);
+        }
         if let Some(var) = self.variables.get_mut(name) {
             if var.is_constant {
                 return Err(Error::query_execution(format!("Cannot assign to constant '{}'", name)));
@@ -302,8 +320,41 @@ impl ProceduralExecutor {
     fn execute_block_in_scope(block: &ProceduralBlock, ctx: &mut ExecutionContext<'_>) -> Result<()> {
         // Declare variables
         for decl in &block.declarations {
+            if let Some(ref alias_target) = decl.alias_for {
+                let target_key = if let Some(stripped) = alias_target.strip_prefix('$') {
+                    if let Ok(idx) = stripped.parse::<usize>() {
+                        let slot_name = format!("__hdb_param_{idx}");
+                        if ctx.scope.find(&slot_name, true).is_none() {
+                            let val = idx
+                                .checked_sub(1)
+                                .and_then(|i| ctx.positional_params.get(i))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            let _ = ctx.scope.declare(
+                                slot_name.clone(),
+                                Variable {
+                                    value: val,
+                                    data_type: None,
+                                    is_constant: false,
+                                    not_null: false,
+                                },
+                            );
+                        }
+                        slot_name
+                    } else {
+                        alias_target.clone()
+                    }
+                } else {
+                    alias_target.clone()
+                };
+                ctx.scope.declare_alias(decl.name.clone(), target_key);
+                continue;
+            }
             let resolved_type = match (&decl.data_type, &decl.copied_type) {
                 (Some(dt), _) => Some(dt.clone()),
+                (None, Some((tbl, col))) if tbl.is_empty() => {
+                    ctx.scope.find(col, false).and_then(|(_, v)| v.data_type.clone())
+                }
                 (None, Some((tbl, col))) => pg_ext::resolve_copied_type(ctx, tbl, col),
                 (None, None) => None,
             };
@@ -424,6 +475,14 @@ impl ProceduralExecutor {
         }
         if expr.text == ROW_COUNT_EXPR {
             return Ok(pg_ext::row_count(ctx));
+        }
+        if let Some(compiled) = expr
+            .compiled
+            .get_or_init(|| super::compiled_expr::CompiledPlExpr::compile(text))
+        {
+            if compiled.can_eval_in_scope(&ctx.scope, |decl| pg_ext::is_record(ctx, decl)) {
+                return compiled.eval(&ctx.scope, &ctx.positional_params);
+            }
         }
         // Variables the expression names are bound as parameters; the count
         // and FOUND of the routine's last statement are not this read's.
@@ -808,7 +867,11 @@ impl ProceduralExecutor {
                 ctx.returned = true;
             }
 
-            ProceduralStatement::Execute { sql, into_variables } => {
+            ProceduralStatement::Execute {
+                sql,
+                into_variables,
+                strict,
+            } => {
                 let head = sql.trim_start();
                 if ctx.disallow_txn_control
                     && (crate::starts_with_icase(head, "COMMIT")
@@ -818,12 +881,12 @@ impl ProceduralExecutor {
                     return Err(Error::sql_state("2D000", "invalid transaction termination"));
                 }
                 // A statement of the routine, or a DML statement with
-                // `RETURNING … INTO`. It sets the row count and FOUND.
+                // `RETURNING … INTO [STRICT]`. It sets the row count and FOUND.
                 let outcome = pg_ext::run_sql(ctx, sql)?;
                 pg_ext::set_row_count(ctx, outcome.row_count);
                 let found = outcome.row_count > 0;
                 if !into_variables.is_empty() {
-                    pg_ext::assign_into(ctx, into_variables, outcome, false)?;
+                    pg_ext::assign_into(ctx, into_variables, outcome, *strict)?;
                 }
                 pg_ext::set_found(ctx, found);
             }

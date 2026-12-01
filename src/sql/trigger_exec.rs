@@ -265,6 +265,7 @@ fn rewrite_raise(statements: &mut [ProceduralStatement]) {
                 *statement = ProceduralStatement::Execute {
                     sql: format!("{RAISE_STATEMENT_MARK}{level}\u{1f}{code}\u{1f}{raw}"),
                     into_variables: Vec::new(),
+                    strict: false,
                 };
             }
             ProceduralStatement::If {
@@ -341,6 +342,47 @@ pub(crate) fn run_trigger_function(
     {
         let callback = |sql: &str| -> Result<Vec<Vec<Value>>> { statement(&state, sql, run_sql, notice) };
         let mut ctx = ExecutionContext::new(&evaluator, callback);
+        {
+            let borrowed = state.borrow();
+            let argv_vals: Vec<Value> = borrowed.call.args.iter().map(|s| Value::String(s.clone())).collect();
+            let _ = ctx.scope.declare(
+                "tg_argv".to_string(),
+                crate::sql::procedural::Variable {
+                    value: Value::Array(argv_vals),
+                    data_type: Some(crate::DataType::Array(Box::new(crate::DataType::Text))),
+                    is_constant: true,
+                    not_null: false,
+                },
+            );
+            let _ = ctx.scope.declare(
+                "tg_nargs".to_string(),
+                crate::sql::procedural::Variable {
+                    value: Value::Int4(i32::try_from(borrowed.call.args.len()).unwrap_or(i32::MAX)),
+                    data_type: Some(crate::DataType::Int4),
+                    is_constant: true,
+                    not_null: false,
+                },
+            );
+            for (name, val) in [
+                ("tg_op", borrowed.call.op.as_str()),
+                ("tg_name", borrowed.call.trigger_name),
+                ("tg_when", borrowed.call.when),
+                ("tg_level", borrowed.call.level),
+                ("tg_table_name", borrowed.call.table_name),
+                ("tg_relname", borrowed.call.table_name),
+                ("tg_table_schema", borrowed.call.table_schema),
+            ] {
+                let _ = ctx.scope.declare(
+                    name.to_string(),
+                    crate::sql::procedural::Variable {
+                        value: Value::String(val.to_string()),
+                        data_type: Some(crate::DataType::Text),
+                        is_constant: true,
+                        not_null: false,
+                    },
+                );
+            }
+        }
         ctx.max_loop_iterations = limits.0;
         ctx.default_statement_timeout_ms = limits.1;
         ProceduralExecutor::execute_routine(block, &mut ctx)?;
@@ -650,15 +692,56 @@ pub(crate) fn substitute(call: &TriggerCall<'_>, sql: &str) -> Result<String> {
             "TG_NARGS" => Some(call.args.len().to_string()),
             "TG_ARGV" => {
                 let after = tail.trim_start();
-                let inner = after.strip_prefix('[').and_then(|s| s.split_once(']'));
-                match inner {
+                let bracketed = after.strip_prefix('[').and_then(|s| {
+                    let mut depth = 1usize;
+                    let mut in_sq = false;
+                    let mut chars = s.char_indices().peekable();
+                    while let Some((idx, ch)) = chars.next() {
+                        if in_sq {
+                            if ch == '\'' {
+                                if chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                                    chars.next();
+                                } else {
+                                    in_sq = false;
+                                }
+                            }
+                            continue;
+                        }
+                        match ch {
+                            '\'' => in_sq = true,
+                            '[' => depth += 1,
+                            ']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    let inner = s.get(..idx)?;
+                                    let rem = s.get(idx + 1..).unwrap_or("");
+                                    return Some((inner, rem));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    None
+                });
+                match bracketed {
                     Some((index, remaining)) => {
-                        let literal = index
-                            .trim()
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|i| call.args.get(i))
-                            .map_or_else(|| "NULL".to_string(), |arg| text(arg.as_str()));
+                        let literal = match index.trim().parse::<usize>() {
+                            Ok(i) => call
+                                .args
+                                .get(i)
+                                .map_or_else(|| "NULL".to_string(), |arg| text(arg.as_str())),
+                            Err(_) if index.trim().parse::<i64>().is_ok() => "NULL".to_string(),
+                            Err(_) if call.args.is_empty() => "NULL".to_string(),
+                            Err(_) => {
+                                let elems = call
+                                    .args
+                                    .iter()
+                                    .map(|arg| text(arg.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!("(CASE WHEN ({index}) >= 0 THEN (ARRAY[{elems}])[1 + ({index})] ELSE NULL END)")
+                            }
+                        };
                         out.push_str(&literal);
                         rest = remaining;
                         continue;

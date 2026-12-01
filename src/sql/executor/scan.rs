@@ -3741,6 +3741,40 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                     ));
                 }
                 let params = executor.parameters();
+                if args.len() == 3
+                    && !matches!(
+                        args.first(),
+                        Some(crate::sql::LogicalExpr::Literal(
+                            crate::Value::Int2(_) | crate::Value::Int4(_) | crate::Value::Int8(_)
+                        ))
+                    )
+                {
+                    let empty_schema = Arc::new(crate::Schema { columns: vec![] });
+                    let eval = crate::sql::Evaluator::with_parameters(empty_schema, params.to_vec());
+                    let empty_tuple = Tuple::new(vec![]);
+                    let mut evaluated = Vec::with_capacity(args.len());
+                    for arg in args {
+                        evaluated.push(eval.evaluate(arg, &empty_tuple)?);
+                    }
+                    if let Some(res) = crate::sql::pg_compat_funcs::eval_temporal_generate_series(&evaluated) {
+                        let (mut schema, rows) = res?;
+                        let col_name = single_col_alias
+                            .as_deref()
+                            .or(alias.as_deref())
+                            .unwrap_or("generate_series")
+                            .to_string();
+                        if let Some(first_col) = schema.columns.first_mut() {
+                            first_col.name = col_name;
+                            first_col.source_table = Some(src_name.clone());
+                        }
+                        if decoded.with_ordinality {
+                            crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src_name);
+                            let ord_rows = crate::sql::procedural::srf::append_ordinality_values(rows);
+                            return Ok(Box::new(MaterializedOperator::new(ord_rows, Arc::new(schema))));
+                        }
+                        return Ok(Box::new(MaterializedOperator::new(rows, Arc::new(schema))));
+                    }
+                }
                 let start = eval_table_function_arg(
                     args.first()
                         .ok_or_else(|| Error::query_execution("Missing start argument"))?,
@@ -3856,6 +3890,20 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                         crate::Column::new("value", val_type).with_source_table(&src_name),
                     ],
                 };
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
+            }
+            "__hdb_json_table" | "json_table" => {
+                let empty_schema = Arc::new(crate::Schema { columns: vec![] });
+                let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());
+                let empty_tuple = Tuple::new(vec![]);
+                let mut arg_values = Vec::with_capacity(args.len());
+                for arg in args {
+                    arg_values.push(evaluator.evaluate(arg, &empty_tuple)?);
+                }
+                let (mut schema, rows) = crate::sql::json_sql_std::eval_json_table_rows(&arg_values)?;
+                for col in &mut schema.columns {
+                    col.source_table = Some(src_name.clone());
+                }
                 Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
             }
             name if crate::sql::procedural::srf::is_show_routine_table_function(name) => {

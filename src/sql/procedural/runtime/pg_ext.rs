@@ -41,6 +41,17 @@ pub(super) struct Record {
     values: Vec<Value>,
 }
 
+/// Optional object-diagnostic fields carried across `RAISE ... USING` into
+/// `GET STACKED DIAGNOSTICS`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RaisedExtra {
+    column: Option<String>,
+    constraint: Option<String>,
+    datatype: Option<String>,
+    table: Option<String>,
+    schema: Option<String>,
+}
+
 /// The error an `EXCEPTION` handler is handling.
 #[derive(Debug, Clone)]
 pub(super) struct Caught {
@@ -48,6 +59,7 @@ pub(super) struct Caught {
     message: String,
     detail: Option<String>,
     hint: Option<String>,
+    extra: RaisedExtra,
 }
 
 /// The state this module keeps in an [`ExecutionContext`].
@@ -61,6 +73,7 @@ pub struct PgState {
     writes: u64,
     records: HashMap<String, Record>,
     handling: Vec<Caught>,
+    last_raised_extra: Option<RaisedExtra>,
     table_columns: HashMap<String, Vec<String>>,
     savepoints: u64,
     /// Active MySQL `(continue_handlers, not_found_watched)` frames, innermost last.
@@ -174,6 +187,11 @@ pub(super) fn resolve_copied_type(
         _ => None,
     })?;
     crate::sql::Planner::parse_data_type_string(&dt_str).ok()
+}
+
+/// True when `declared` holds a multi-column `RECORD` or `%ROWTYPE` row.
+pub(super) fn is_record(ctx: &ExecutionContext<'_>, declared: &str) -> bool {
+    ctx.pg.records.contains_key(declared)
 }
 
 /// Return the field values of a record variable, if `name` holds a record.
@@ -641,32 +659,37 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
         let replacement = match expr {
             Expr::Identifier(ident) => {
                 let (name, quoted) = ident_name(ident);
-                match ctx.scope.find(&name, quoted) {
-                    None => None,
-                    Some((declared, variable)) => {
-                        if columns.contains(&name.to_lowercase()) {
-                            if !column_first {
-                                problem = Some(Error::Raised {
-                                    sqlstate: "42702".to_string(),
-                                    message: format!("column reference \"{name}\" is ambiguous"),
-                                    detail: Some(
-                                        "It could refer to either a PL/pgSQL variable or a table column.".to_string(),
-                                    ),
-                                    hint: Some(
-                                        "Qualify the column with its table, or the variable with its block label \
-                                         or the routine's name."
-                                            .to_string(),
-                                    ),
-                                });
+                if !quoted && name.eq_ignore_ascii_case("tg_argv") {
+                    None
+                } else {
+                    match ctx.scope.find(&name, quoted) {
+                        None => None,
+                        Some((declared, variable)) => {
+                            if columns.contains(&name.to_lowercase()) {
+                                if !column_first {
+                                    problem = Some(Error::Raised {
+                                        sqlstate: "42702".to_string(),
+                                        message: format!("column reference \"{name}\" is ambiguous"),
+                                        detail: Some(
+                                            "It could refer to either a PL/pgSQL variable or a table column."
+                                                .to_string(),
+                                        ),
+                                        hint: Some(
+                                            "Qualify the column with its table, or the variable with its block label \
+                                             or the routine's name."
+                                                .to_string(),
+                                        ),
+                                    });
+                                }
+                                None
+                            } else if ctx.pg.records.get(declared).is_some_and(|r| r.columns.len() != 1) {
+                                problem = Some(unsupported(format!(
+                                    "record variable \"{name}\" cannot be used as one value; name its fields"
+                                )));
+                                None
+                            } else {
+                                Some(bind(declared.to_string(), variable.value.clone(), &mut params))
                             }
-                            None
-                        } else if ctx.pg.records.get(declared).is_some_and(|r| r.columns.len() != 1) {
-                            problem = Some(unsupported(format!(
-                                "record variable \"{name}\" cannot be used as one value; name its fields"
-                            )));
-                            None
-                        } else {
-                            Some(bind(declared.to_string(), variable.value.clone(), &mut params))
                         }
                     }
                 }
@@ -863,13 +886,16 @@ pub(super) fn raise(
 ) -> Result<()> {
     if condition.is_none() && format.is_none() && options.is_empty() {
         // A bare RAISE: the error being handled, again.
-        return match ctx.pg.handling.last() {
-            Some(caught) => Err(Error::Raised {
-                sqlstate: caught.sqlstate.clone(),
-                message: caught.message.clone(),
-                detail: caught.detail.clone(),
-                hint: caught.hint.clone(),
-            }),
+        return match ctx.pg.handling.last().cloned() {
+            Some(caught) => {
+                ctx.pg.last_raised_extra = Some(caught.extra);
+                Err(Error::Raised {
+                    sqlstate: caught.sqlstate,
+                    message: caught.message,
+                    detail: caught.detail,
+                    hint: caught.hint,
+                })
+            }
             None => Err(Error::sql_state(
                 "0Z002",
                 "RAISE without parameters cannot be used outside an exception handler",
@@ -908,6 +934,7 @@ pub(super) fn raise(
     let mut sqlstate = condition.map(str::to_string);
     let mut detail = None;
     let mut hint = None;
+    let mut extra = RaisedExtra::default();
     for (name, expr) in options {
         let value = ProceduralExecutor::eval_expr(expr, ctx, "RAISE option")?;
         if matches!(value, Value::Null) {
@@ -921,6 +948,11 @@ pub(super) fn raise(
             "MESSAGE" => message = Some(text),
             "DETAIL" => detail = Some(text),
             "HINT" => hint = Some(text),
+            "COLUMN" => extra.column = Some(text),
+            "CONSTRAINT" => extra.constraint = Some(text),
+            "DATATYPE" => extra.datatype = Some(text),
+            "TABLE" => extra.table = Some(text),
+            "SCHEMA" => extra.schema = Some(text),
             _ => {
                 let code = match condition_sqlstate(&text.to_ascii_lowercase()) {
                     Some(code) => code.to_string(),
@@ -949,6 +981,7 @@ pub(super) fn raise(
     });
     let message = message.unwrap_or_else(|| sqlstate.clone());
     if is_exception {
+        ctx.pg.last_raised_extra = Some(extra);
         return Err(Error::Raised {
             sqlstate,
             message,
@@ -1032,6 +1065,11 @@ pub(super) fn exec_get_diagnostics(
                 "PG_EXCEPTION_DETAIL" => caught.detail.clone().unwrap_or_default(),
                 "PG_EXCEPTION_HINT" => caught.hint.clone().unwrap_or_default(),
                 "PG_EXCEPTION_CONTEXT" => routine_ctx.clone(),
+                "COLUMN_NAME" => caught.extra.column.clone().unwrap_or_default(),
+                "CONSTRAINT_NAME" => caught.extra.constraint.clone().unwrap_or_default(),
+                "PG_DATATYPE_NAME" | "DATATYPE_NAME" => caught.extra.datatype.clone().unwrap_or_default(),
+                "TABLE_NAME" => caught.extra.table.clone().unwrap_or_default(),
+                "SCHEMA_NAME" => caught.extra.schema.clone().unwrap_or_default(),
                 _ => String::new(),
             };
             let target_decl = declared_name(ctx, target)
@@ -1129,11 +1167,13 @@ pub(super) fn run_handler(
         Error::Raised { detail, hint, .. } => (detail.clone(), hint.clone()),
         _ => (None, None),
     };
+    let extra = ctx.pg.last_raised_extra.take().unwrap_or_default();
     let caught = Caught {
         sqlstate: sqlstate_of(error),
         message: error.to_string(),
         detail,
         hint,
+        extra,
     };
     ctx.push_scope();
     for (name, value) in [("sqlstate", &caught.sqlstate), ("sqlerrm", &caught.message)] {

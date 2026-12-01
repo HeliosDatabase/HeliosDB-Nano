@@ -4603,6 +4603,8 @@ impl<'a> Planner<'a> {
                 | "json_each_text"
                 | "jsonb_each"
                 | "jsonb_each_text"
+                | "__hdb_json_table"
+                | "json_table"
         ) || crate::sql::branch_diff_functions::is_branch_diff_function(&lower)
             || crate::sql::hybrid_search_fn::is_hybrid_search_function(&lower)
             || crate::sql::graph_functions::is_graph_table_function(&lower)
@@ -7304,6 +7306,16 @@ impl<'a> Planner<'a> {
                     data_type: target_type,
                 })
             }
+
+            Expr::Subscript { expr, subscript } => match subscript.as_ref() {
+                sqlparser::ast::Subscript::Index { index } => Ok(LogicalExpr::ArraySubscript {
+                    array: Box::new(self.expr_to_logical(expr)?),
+                    index: Box::new(self.expr_to_logical(index)?),
+                }),
+                sqlparser::ast::Subscript::Slice { .. } => Err(Error::query_execution(
+                    "Array slice subscripting is not yet supported in SQL expressions",
+                )),
+            },
 
             // IN list: expr IN (val1, val2, ...)
             Expr::InList { expr, list, negated } => {

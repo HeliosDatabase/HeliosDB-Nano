@@ -195,6 +195,13 @@ pub(super) fn fetch(
         FetchDirection::Last => "LAST".to_string(),
         FetchDirection::Absolute(n) => format!("ABSOLUTE {n}"),
         FetchDirection::Relative(n) => format!("RELATIVE {n}"),
+        FetchDirection::All => "ALL".to_string(),
+        FetchDirection::Forward(None) => "FORWARD".to_string(),
+        FetchDirection::Forward(Some(n)) => format!("FORWARD {n}"),
+        FetchDirection::ForwardAll => "FORWARD ALL".to_string(),
+        FetchDirection::Backward(None) => "BACKWARD".to_string(),
+        FetchDirection::Backward(Some(n)) => format!("BACKWARD {n}"),
+        FetchDirection::BackwardAll => "BACKWARD ALL".to_string(),
     };
     let verb = if move_only { "MOVE" } else { "FETCH" };
     let outcome = pg_ext::run_host(ctx, &format!("{verb} {direction} FROM {}", quoted(&portal)), Vec::new())?;

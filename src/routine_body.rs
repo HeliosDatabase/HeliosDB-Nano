@@ -71,14 +71,8 @@ fn values_of(rows: Vec<crate::Tuple>) -> Vec<Vec<Value>> {
 }
 
 impl EmbeddedDatabase {
-    fn routine_plan(&self, sql: &str) -> Result<crate::sql::LogicalPlan> {
-        let (statement, _) = self.parse_cached(sql)?;
-        let catalog = self.storage.catalog();
-        crate::sql::Planner::with_catalog(&catalog)
-            .with_sql(sql.to_string())
-            .with_current_schema(self.current_schema())
-            .with_search_path(self.current_search_path())
-            .statement_to_plan(statement)
+    fn routine_plan(&self, sql: &str) -> Result<std::sync::Arc<crate::sql::LogicalPlan>> {
+        self.parameterized_plan_cached(sql)
     }
 
     /// Run a cursor statement a routine issued for one of its cursor

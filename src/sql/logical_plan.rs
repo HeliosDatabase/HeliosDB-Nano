@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::constraints::ConstraintEnforcement;
 use super::explain_options::ExplainOptions;
+use super::type_inference::TypeInference;
 
 /// Helper module for `Arc<Schema>` serialization
 mod arc_schema_serde {
@@ -2923,12 +2924,21 @@ impl LogicalPlan {
             }
             LogicalPlan::TableFunction {
                 function_name,
+                args,
                 alias,
                 column_alias,
-                ..
             } => {
                 let decoded = crate::sql::procedural::srf::decode_column_alias(column_alias);
                 let src = alias.clone().unwrap_or_else(|| function_name.clone());
+                if function_name == "__hdb_json_table" || function_name == "json_table" {
+                    let mut schema =
+                        crate::sql::json_sql_std::json_table_schema_from_logical_args(args, alias.as_deref())
+                            .unwrap_or_else(|_| Schema { columns: vec![] });
+                    if decoded.with_ordinality {
+                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+                    }
+                    return Arc::new(schema);
+                }
                 if let Some(mut schema) =
                     crate::sql::procedural::srf::show_routine_schema(function_name, alias.as_deref())
                 {
@@ -2997,6 +3007,13 @@ impl LogicalPlan {
                 };
                 let dt = if function_name == "pg_listening_channels" {
                     DataType::Text
+                } else if function_name == "generate_series"
+                    && args
+                        .first()
+                        .and_then(|e| e.infer_type(&Schema { columns: vec![] }).ok())
+                        .is_some_and(|t| matches!(t, DataType::Date | DataType::Timestamp | DataType::Timestamptz))
+                {
+                    DataType::Timestamp
                 } else {
                     DataType::Int8
                 };

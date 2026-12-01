@@ -1424,23 +1424,9 @@ impl Evaluator {
             | "pg_catalog.websearch_to_tsquery" => crate::sql::fts_eval::eval_tsquery_constructor(&arg_values, fun),
             "ts_rank" | "ts_rank_cd" | "pg_catalog.ts_rank" | "pg_catalog.ts_rank_cd" => Self::fts_score(&arg_values),
 
-            // `current_setting(name [, missing_ok])` — Postgres GUC
-            // accessor. Used by observability tooling (DataDog,
-            // pgwatch2, pgbouncer auth_query) and by Drizzle for some
-            // session probes. We expose a small fixed set of
-            // user-relevant settings; unknown names return empty
-            // string when `missing_ok = true` (the default for the
-            // single-arg form), or an error otherwise — matching PG
-            // semantics. (KanttBan bug #9 against v3.27.0.)
-            // GH#47: a setting is written by the statement's entry point, which
-            // knows whose it is (`EmbeddedDatabase::try_handle_set_config`).
-            // Reaching here, the call is part of a larger statement or its
-            // arguments are not literals.
-            "set_config" => Err(Error::query_execution(
-                "set_config() is supported as a statement of its own with literal arguments: \
-                 SELECT set_config('name', 'value', false)"
-                    .to_string(),
-            )),
+            // Set session configuration parameter via expression/function evaluation.
+            "set_config" => crate::sql::pg_compat_funcs::eval_pg_compat_function("set_config", &arg_values)
+                .unwrap_or_else(|| Err(Error::query_execution("set_config evaluation failed"))),
 
             "current_setting" => {
                 let name = match arg_values.first() {
@@ -1628,6 +1614,12 @@ impl Evaluator {
             // straight through to the routine (PostgreSQL's non-STRICT
             // behaviour — `volatility`/`STRICT` are stored but not yet honoured).
             _ => {
+                if let Some(res) = crate::sql::json_sql_std::eval_json_std_function(fun_dispatch, &arg_values) {
+                    return res;
+                }
+                if let Some(res) = crate::sql::pg_compat_funcs::eval_pg_compat_function(fun_dispatch, &arg_values) {
+                    return res;
+                }
                 // Registry keys are bare lowercase names with no schema and no
                 // signature (`FunctionRegistry::register_function`). Accept the
                 // `public.` qualification because that is the schema every UDF
@@ -5744,7 +5736,7 @@ impl Evaluator {
         // Display renders SQL literals. Character casts store the value
         // itself; timestamps retain the existing UTC microsecond text format.
         match value {
-            Value::String(s) => s,
+            Value::String(s) | Value::Json(s) => s,
             Value::Uuid(u) => u.to_string(),
             Value::Timestamp(ts) => ts.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string(),
             Value::Date(date) => date.format("%Y-%m-%d").to_string(),

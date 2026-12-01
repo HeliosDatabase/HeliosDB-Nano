@@ -395,6 +395,9 @@ impl Parser {
         // Oracle->HeliosDB migrate emitting `CHECK (mfa IS JSON)` otherwise
         // fails to parse before the planner is ever reached.
         processed_sql = Self::preprocess_is_json(&processed_sql);
+        if let std::borrow::Cow::Owned(rewritten) = super::json_sql_std::preprocess_sql_json_std(&processed_sql) {
+            processed_sql = rewritten;
+        }
 
         // Preprocess: strip a trailing comma sitting immediately before the
         // closing `)` of a CREATE TABLE column/constraint list. a2h's

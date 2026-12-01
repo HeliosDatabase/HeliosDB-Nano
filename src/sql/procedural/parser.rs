@@ -389,6 +389,41 @@ impl ProceduralParser {
 
         self.skip_whitespace();
 
+        // `name ALIAS FOR $n | target_var;`
+        if self.try_keyword("ALIAS") {
+            self.skip_whitespace();
+            self.expect_keyword("FOR")?;
+            self.skip_whitespace();
+            let target = if self.peek_char() == Some('$') {
+                self.advance();
+                let mut num = String::from("$");
+                while let Some(c) = self.peek_char() {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        num.push(c);
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                num
+            } else {
+                self.parse_identifier()?
+            };
+            self.skip_whitespace();
+            self.eat_semicolon();
+            return Ok(Some(VariableDeclaration {
+                name,
+                data_type: None,
+                default: None,
+                is_constant: false,
+                not_null: false,
+                cursor: None,
+                rowtype_table: None,
+                copied_type: None,
+                alias_for: Some(target),
+            }));
+        }
+
         // Check for CONSTANT keyword
         let is_constant = self.try_keyword("CONSTANT");
         self.skip_whitespace();
@@ -404,6 +439,7 @@ impl ProceduralParser {
                 cursor: Some(cursor),
                 rowtype_table: None,
                 copied_type: None,
+                alias_for: None,
             }));
         }
 
@@ -440,6 +476,7 @@ impl ProceduralParser {
             cursor: None,
             rowtype_table,
             copied_type,
+            alias_for: None,
         }))
     }
 
@@ -547,6 +584,7 @@ impl ProceduralParser {
             return Ok(Some(ProceduralStatement::Execute {
                 sql: format!("SELECT {}", query),
                 into_variables: Vec::new(),
+                strict: false,
             }));
         }
 
@@ -1055,13 +1093,18 @@ impl ProceduralParser {
                 strict,
             }));
         }
-        if let Some((sql, into_variables)) = pg_ext::split_returning_into(&sql)? {
-            return Ok(Some(ProceduralStatement::Execute { sql, into_variables }));
+        if let Some((sql, into_variables, strict)) = pg_ext::split_returning_into(&sql)? {
+            return Ok(Some(ProceduralStatement::Execute {
+                sql,
+                into_variables,
+                strict,
+            }));
         }
 
         Ok(Some(ProceduralStatement::Execute {
             sql,
             into_variables: Vec::new(),
+            strict: false,
         }))
     }
 
