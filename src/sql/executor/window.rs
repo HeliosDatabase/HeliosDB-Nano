@@ -601,6 +601,10 @@ impl WindowOperator {
                         .filter(|v| !matches!(v, Value::Null))
                         .max_by(|a, b| compare_values(a, b))
                         .unwrap_or(Value::Null),
+                    crate::sql::AggregateFunction::AnyValue => values
+                        .into_iter()
+                        .find(|v| !matches!(v, Value::Null))
+                        .unwrap_or(Value::Null),
                     crate::sql::AggregateFunction::JsonAgg => {
                         // JSON aggregation - return array of values
                         Value::Array(values.clone())

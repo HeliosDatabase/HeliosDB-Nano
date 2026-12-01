@@ -1320,7 +1320,7 @@ pub(super) fn try_index_range_scan_for_scan(
     let (materialized_predicate, actual_schema) =
         materialize_scan_predicate(executor, predicate, schema.as_ref(), source_name, table_name)?;
 
-    let Some(pairs) = guarded_range_pairs(storage, &spec) else {
+    let Some(mut row_ids) = guarded_range_row_ids(storage, &spec) else {
         return Ok(None);
     };
 
@@ -1330,7 +1330,6 @@ pub(super) fn try_index_range_scan_for_scan(
     // ranges. This path carries no ordering contract — the full predicate is
     // re-applied below, and any ORDER BY is a separate plan node above this
     // scan (the ordered top-k fast path does its own bounded iteration).
-    let mut row_ids: Vec<crate::storage::RowId> = pairs.into_iter().map(|(_, row_id)| row_id).collect();
     row_ids.sort_unstable();
 
     // Adaptive cold-storage abort: point gets are µs-scale when rows sit in
@@ -1417,28 +1416,31 @@ pub(super) fn try_index_range_scan_for_scan(
 
 /// Run the bounded index scan for `spec` with the selectivity guard applied:
 /// point-fetching more than 25% of the table loses to one sequential scan, so
-/// the walk is capped at `total/4 + 1` entries and `None` (= "use the normal
-/// scan path") is returned the moment the cap is hit — rejection costs
-/// O(total/4), never a full index walk. Shared by the executor fast path and
-/// the EXPLAIN annotator so the displayed plan is the executed plan. The kill
-/// switch `HELIOS_INDEX_RANGE_OFF` covers pathological cases.
+/// dense integer primary keys reject in O(1) via `DenseIntStats::count_range`
+/// and other indexes cap the walk at `total/4 + 1` entries (`None` = "use the
+/// normal scan path"). Returning only `RowId`s avoids cloning `Vec<u8>` keys.
+pub(super) fn guarded_range_row_ids(
+    storage: &crate::storage::StorageEngine,
+    spec: &IndexRangeSpec,
+) -> Option<Vec<crate::storage::RowId>> {
+    storage.art_indexes().index_guarded_range_row_ids(
+        &spec.index_name,
+        spec.lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+        spec.upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+    )
+}
+
+/// Pair-returning sibling of [`guarded_range_row_ids`] for callers (such as
+/// EXPLAIN) that share the same O(1) dense-int / 25% selectivity guard.
 pub(super) fn guarded_range_pairs(
     storage: &crate::storage::StorageEngine,
     spec: &IndexRangeSpec,
 ) -> Option<Vec<(Vec<u8>, crate::storage::RowId)>> {
-    let art = storage.art_indexes();
-    let total = art.index_entry_count(&spec.index_name)?;
-    let cap = usize::try_from(total / 4 + 1).ok()?;
-    let pairs = art.index_range_scan(
+    storage.art_indexes().index_guarded_range_pairs(
         &spec.index_name,
         spec.lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
         spec.upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-        Some(cap),
-    );
-    if total > 0 && (pairs.len() as u64).saturating_mul(4) > total {
-        return None;
-    }
-    Some(pairs)
+    )
 }
 
 /// `pub(crate)` for `EmbeddedDatabase::plan_is_bounded_point_read` (sprinter

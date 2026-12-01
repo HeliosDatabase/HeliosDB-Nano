@@ -598,6 +598,7 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     auth_manager: Arc<AuthManager>,
     pub(super) catalog: PgCatalog,
     pub(super) prepared_statements: PreparedStatementManager,
+    pub(super) local_wire_cache: super::result_cache::LocalWireCache,
     authenticated: bool,
     pub(super) transaction_status: TransactionStatus,
     buffer: BytesMut,
@@ -841,17 +842,18 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
             admin: crate::admin::SessionOrigin::tcp(false),
             peer_addr,
             database_name: "heliosdb".to_string(),
-            stream: BufWriter::new(stream),
+            stream: BufWriter::with_capacity(32 * 1024, stream),
             database: database.clone(),
             auth_manager,
             catalog: PgCatalog::with_database(database),
             prepared_statements: PreparedStatementManager::new(),
+            local_wire_cache: super::result_cache::LocalWireCache::new(),
             authenticated: false,
             transaction_status: TransactionStatus::Idle,
             buffer,
             username: None,
             scram_state: None,
-            write_buf: BytesMut::with_capacity(4096),
+            write_buf: BytesMut::with_capacity(16 * 1024),
             suppress_ready_for_query: false,
             statement_error_reported: false,
             last_error_code: String::new(),
@@ -884,17 +886,18 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
             admin: crate::admin::SessionOrigin::new(crate::admin::Listener::Unix),
             peer_addr: None,
             database_name: "heliosdb".to_string(),
-            stream: BufWriter::new(stream),
+            stream: BufWriter::with_capacity(32 * 1024, stream),
             database: database.clone(),
             auth_manager,
             catalog: PgCatalog::with_database(database),
             prepared_statements: PreparedStatementManager::new(),
+            local_wire_cache: super::result_cache::LocalWireCache::new(),
             authenticated: false,
             transaction_status: TransactionStatus::Idle,
             buffer: BytesMut::with_capacity(8192),
             username: None,
             scram_state: None,
-            write_buf: BytesMut::with_capacity(4096),
+            write_buf: BytesMut::with_capacity(16 * 1024),
             suppress_ready_for_query: false,
             statement_error_reported: false,
             last_error_code: String::new(),
@@ -990,17 +993,18 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
             admin: crate::admin::SessionOrigin::tcp(matches!(stream, SecureConnection::Tls(_))),
             peer_addr: None,
             database_name: "heliosdb".to_string(),
-            stream: BufWriter::new(stream),
+            stream: BufWriter::with_capacity(32 * 1024, stream),
             database: database.clone(),
             auth_manager,
             catalog: PgCatalog::with_database(database),
             prepared_statements: PreparedStatementManager::new(),
+            local_wire_cache: super::result_cache::LocalWireCache::new(),
             authenticated: false,
             transaction_status: TransactionStatus::Idle,
             buffer,
             username: None,
             scram_state: None,
-            write_buf: BytesMut::with_capacity(4096),
+            write_buf: BytesMut::with_capacity(16 * 1024),
             suppress_ready_for_query: false,
             statement_error_reported: false,
             last_error_code: String::new(),
@@ -1048,6 +1052,7 @@ where
             auth_manager: Arc::new(AuthManager::new(AuthMethod::Trust)),
             catalog: PgCatalog::with_database(database),
             prepared_statements: PreparedStatementManager::new(),
+            local_wire_cache: super::result_cache::LocalWireCache::new(),
             authenticated: true,
             transaction_status: TransactionStatus::Idle,
             buffer: BytesMut::with_capacity(8192),
@@ -3076,6 +3081,7 @@ where
             self.session_id = session_id;
         }
         self.catalog = PgCatalog::with_database(Arc::clone(&placeholder));
+        self.local_wire_cache.clear();
         let engine = placeholder.storage.instance_id();
         self.database = placeholder;
         self.transaction_status = TransactionStatus::Idle;
@@ -4067,7 +4073,8 @@ where
 
         if row_returning && !cte && !plain_explain {
             if !is_show_branches {
-                if let Some((cached_rows, cached_schema)) = super::result_cache::probe(
+                if let Some((cached_rows, cached_schema)) = super::result_cache::probe_with_local(
+                    &mut self.local_wire_cache,
                     &self.database,
                     self.session_id,
                     self.transaction_status,
@@ -4097,19 +4104,23 @@ where
                     Ok((results, plan_schema)) => {
                         let schema = Self::result_schema_for_rows(&plan_schema, &results).into_owned();
                         if !is_show_branches {
+                            let results_arc = std::sync::Arc::new(results);
                             let schema_arc = std::sync::Arc::new(schema.clone());
-                            super::result_cache::store(
+                            super::result_cache::store_with_local(
+                                &mut self.local_wire_cache,
                                 &self.database,
                                 self.session_id,
                                 self.transaction_status,
                                 self.implicit_transaction,
                                 query,
-                                &results,
+                                std::sync::Arc::clone(&results_arc),
                                 &schema_arc,
                                 cache_epoch,
                             );
+                            self.send_query_result(&schema, results_arc.as_slice()).await?;
+                        } else {
+                            self.send_query_result(&schema, &results).await?;
                         }
-                        self.send_query_result(&schema, &results).await?;
                     }
                     Err(e) => {
                         if self.suppress_ready_for_query {
@@ -4726,6 +4737,7 @@ where
                 }
                 // Connection ending mid-copy: abort without inserting.
                 None | Some(FrontendMessage::Terminate) => return Ok(()),
+                Some(FrontendMessage::Flush | FrontendMessage::Sync) => continue,
                 Some(_) => {
                     return self
                         .send_error(
@@ -4908,6 +4920,7 @@ where
                     break;
                 }
                 None | Some(FrontendMessage::Terminate) => return Ok(()),
+                Some(FrontendMessage::Flush | FrontendMessage::Sync) => continue,
                 Some(_) => {
                     return self
                         .send_error(
@@ -9604,6 +9617,7 @@ mod failed_transaction_state_tests {
                 auth_manager: Arc::new(AuthManager::new(AuthMethod::Trust)),
                 catalog: PgCatalog::with_database(db),
                 prepared_statements: PreparedStatementManager::new(),
+                local_wire_cache: crate::protocol::postgres::result_cache::LocalWireCache::new(),
                 authenticated: true,
                 transaction_status: TransactionStatus::Idle,
                 buffer: BytesMut::with_capacity(8192),
@@ -9757,6 +9771,7 @@ mod show_branches_wire_tests {
                 auth_manager: Arc::new(AuthManager::new(AuthMethod::Trust)),
                 catalog: PgCatalog::with_database(db),
                 prepared_statements: PreparedStatementManager::new(),
+                local_wire_cache: crate::protocol::postgres::result_cache::LocalWireCache::new(),
                 authenticated: true,
                 transaction_status: TransactionStatus::Idle,
                 buffer: BytesMut::with_capacity(8192),
@@ -10423,6 +10438,7 @@ mod md5_auth_wire_tests {
                 auth_manager: Arc::new(auth),
                 catalog: PgCatalog::with_database(db),
                 prepared_statements: PreparedStatementManager::new(),
+                local_wire_cache: crate::protocol::postgres::result_cache::LocalWireCache::new(),
                 authenticated: false,
                 transaction_status: TransactionStatus::Idle,
                 buffer: BytesMut::with_capacity(8192),

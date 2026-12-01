@@ -760,6 +760,27 @@ struct IntegerFilterCandidate {
     value: i64,
 }
 
+struct SingleColRawSpec<'a> {
+    agg_col: Option<usize>,
+    agg_layout: Option<&'a super::simd_agg::FixedNumericColumnLayout>,
+    filter: Option<IntegerFilterCandidate>,
+    filter_layout: Option<&'a super::simd_agg::FixedNumericColumnLayout>,
+    missing: Option<&'a super::row_shape::MissingValues>,
+    use_simd_sum: bool,
+    needs_sum: bool,
+}
+
+#[derive(Default)]
+struct SingleColRawAcc {
+    count: i64,
+    non_null: u64,
+    sum_i128: i128,
+    sum_acc: i64,
+    sum_seen: bool,
+    avg_sum: f64,
+    avg_count: u64,
+}
+
 #[derive(Clone, Copy)]
 struct StringEqFilterCandidate<'a> {
     column_index: usize,
@@ -4215,9 +4236,8 @@ impl StorageEngine {
         block_opts.set_cache_index_and_filter_blocks(true); // Cache index/filter for faster lookups
         block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true); // Pin L0 blocks
 
-        // Full bloom filter: 14 bits/key → 0.08% false positive rate (vs 1% at 10 bits)
-        // Full filter (not block-based) stored per SST file — optimal for point lookups
-        block_opts.set_bloom_filter(14.0, false);
+        // Hybrid Ribbon filter: 14 bloom-equivalent bits/key, Bloom in L0 (< level 1) and Ribbon in L1+
+        block_opts.set_hybrid_ribbon_filter(14.0, 1);
         // Whole-key filtering: bloom checks exact key, not just 5-byte "data:" prefix
         // A prefix-only bloom matches ALL rows (zero selectivity for Get())
         block_opts.set_whole_key_filtering(true);
@@ -5109,11 +5129,11 @@ impl StorageEngine {
         opts.set_max_background_jobs(2);
         opts.set_enable_pipelined_write(true);
 
-        // Bloom filter for point lookups (same config as disk-backed mode)
+        // Hybrid Ribbon filter for point lookups (same config as disk-backed mode)
         let block_cache = Cache::new_lru_cache(64 * 1024 * 1024);
         let mut block_opts = BlockBasedOptions::default();
         block_opts.set_block_cache(&block_cache);
-        block_opts.set_bloom_filter(14.0, false);
+        block_opts.set_hybrid_ribbon_filter(14.0, 1);
         block_opts.set_whole_key_filtering(true);
         block_opts.set_cache_index_and_filter_blocks(true);
         // Pin the L0 files' index and filter blocks, as disk-backed mode does. Every
@@ -10180,6 +10200,16 @@ impl StorageEngine {
         Some((requested, plan))
     }
 
+    fn agg_row_count_hint(&self, table_name: &str) -> Option<usize> {
+        self.art_index_manager.pk_index_len(table_name).or_else(|| {
+            self.catalog()
+                .get_table_statistics(table_name)
+                .ok()
+                .flatten()
+                .and_then(|stats| usize::try_from(stats.row_count).ok())
+        })
+    }
+
     fn try_aggregate_primitive_row_columns(
         &self,
         table_name: &str,
@@ -10202,9 +10232,9 @@ impl StorageEngine {
             return Ok(Some(vec![Tuple::new(values)]));
         }
 
-        if let Some((sum_position, avg_position)) = Self::primitive_count_sum_avg_positions(&plan) {
+        if requested.len() == 1 {
             if let Some(tuple) =
-                self.try_aggregate_primitive_count_sum_avg(table_name, schema, &requested, sum_position, avg_position)?
+                self.try_aggregate_primitive_single_col(table_name, schema, requested.first().copied(), &plan, None)?
             {
                 return Ok(Some(vec![tuple]));
             }
@@ -10222,7 +10252,7 @@ impl StorageEngine {
 
         // R3.2: parallel partial aggregation for large tables — per-shard
         // RocksDB iterators on rayon, merged afterwards.
-        let row_count_hint = self.art_index_manager.pk_index_len(table_name);
+        let row_count_hint = self.agg_row_count_hint(table_name);
         if row_count_hint.is_some_and(agg_parallel_rows_met) {
             let partials: Vec<Option<Vec<PrimitiveRowAggregateState>>> =
                 self.par_prefix_shard_results(&prefix, |iter| {
@@ -10293,253 +10323,292 @@ impl StorageEngine {
         )]))
     }
 
-    fn primitive_count_sum_avg_positions(plan: &[PrimitiveRowAggregate]) -> Option<(usize, usize)> {
-        match plan {
-            [PrimitiveRowAggregate::CountStar, PrimitiveRowAggregate::SumInt { position: sum_position }, PrimitiveRowAggregate::Avg { position: avg_position }] => {
-                Some((*sum_position, *avg_position))
-            }
-            _ => None,
-        }
-    }
-
-    fn try_aggregate_primitive_count_sum_avg(
+    fn scan_primitive_single_col_iter(
         &self,
-        table_name: &str,
-        schema: &crate::Schema,
-        requested: &[usize],
-        sum_position: usize,
-        avg_position: usize,
-    ) -> Result<Option<Tuple>> {
-        // Spec R5.2: what a column past a narrow row's end answers (one map
-        // lookup per scan; `prefix_decode` consults it only past the row's end).
-        let missing = self.missing_values(table_name)?;
-        let missing = missing.as_deref();
-        let prefix = format!("data:{}:", table_name);
-        let prefix_bytes = prefix.as_bytes();
+        iter: &mut rocksdb::DBRawIteratorWithThreadMode<'_, DB>,
+        stop_prefix: Option<&[u8]>,
+        spec: &SingleColRawSpec<'_>,
+    ) -> Result<Option<SingleColRawAcc>> {
+        use crate::storage::prefix_decode::DecodedNumericValue;
 
-        let single_same_col = requested.len() == 1 && sum_position == 0 && avg_position == 0;
-        let single_col_idx = single_same_col.then(|| requested.first().copied()).flatten();
-        let is_safe_simd_int = single_col_idx
-            .and_then(|idx| schema.columns.get(idx))
-            .is_some_and(|col| matches!(col.data_type, crate::DataType::Int2 | crate::DataType::Int4));
-        let fast_layout = if self.key_manager.is_none() {
-            single_col_idx.and_then(|idx| super::simd_agg::FixedNumericColumnLayout::for_column(schema, idx))
-        } else {
-            None
+        let mut acc = SingleColRawAcc::default();
+        let mut batch = [0_i64; 1024];
+        let mut batch_len = 0usize;
+        let mut values = Vec::with_capacity(2);
+        let decode_both_cols = match (spec.agg_col, spec.filter) {
+            (Some(ac), Some(f)) if ac < f.column_index && spec.agg_layout.is_none() => Some([ac, f.column_index]),
+            _ => None,
         };
 
-        let mut count = 0_i64;
-        let mut sum_i128 = 0_i128;
-        let mut sum_seen = false;
-        let mut avg_sum = 0.0_f64;
-        let mut avg_count = 0_u64;
+        while iter.valid() {
+            let (Some(row_key), Some(raw_value)) = (iter.key(), iter.value()) else {
+                break;
+            };
+            if let Some(prefix_bytes) = stop_prefix {
+                if !row_key.starts_with(prefix_bytes) {
+                    break;
+                }
+            }
 
-        let row_count_hint = self.art_index_manager.pk_index_len(table_name);
-        if row_count_hint.is_some_and(agg_parallel_rows_met) {
-            if is_safe_simd_int {
-                // Fast zero-alloc raw-iterator + fixed-offset decode + AVX2 i64 batch sum + 1-division AVG.
-                let partials: Vec<Option<(i64, i128, u64)>> =
-                    self.par_prefix_shard_raw_results(&prefix, 24, |mut iter| {
-                        let mut count = 0_i64;
-                        let mut shard_sum = 0_i128;
-                        let mut non_null = 0_u64;
-                        let mut batch = [0_i64; 1024];
-                        let mut batch_len = 0usize;
-                        let mut values = Vec::with_capacity(1);
-                        while iter.valid() {
-                            let (Some(row_key), Some(raw_value)) = (iter.key(), iter.value()) else {
-                                break;
-                            };
-                            let val_opt = if let Some(layout) = fast_layout.as_ref() {
-                                layout.extract(raw_value)
-                            } else {
-                                None
-                            };
-                            let decoded_val = match val_opt {
-                                Some(v) => v,
-                                None => {
-                                    let stored = self.decode_stored_ref(row_key, raw_value)?;
-                                    if crate::storage::prefix_decode::decode_tuple_numeric_column_values_into(
-                                        &stored,
-                                        requested,
-                                        missing,
-                                        &mut values,
-                                    )
-                                    .is_none()
-                                    {
-                                        return Ok(None);
-                                    }
-                                    match values.first().copied() {
-                                        Some(v) => v,
-                                        None => return Ok(None),
-                                    }
-                                }
-                            };
-                            count += 1;
-                            if let crate::storage::prefix_decode::DecodedNumericValue::Int(v) = decoded_val {
-                                non_null += 1;
+            let mut stored_opt: Option<std::borrow::Cow<'_, [u8]>> = None;
+            let mut predecoded_agg: Option<DecodedNumericValue> = None;
+            let mut matched = true;
+
+            if let Some(f) = spec.filter {
+                let filter_val = if let Some(v) = spec.filter_layout.and_then(|layout| layout.extract(raw_value)) {
+                    v
+                } else {
+                    let stored = self.decode_stored_ref(row_key, raw_value)?;
+                    if let Some(cols) = decode_both_cols {
+                        if crate::storage::prefix_decode::decode_tuple_numeric_column_values_into(
+                            &stored,
+                            &cols,
+                            spec.missing,
+                            &mut values,
+                        )
+                        .is_none()
+                        {
+                            return Ok(None);
+                        }
+                        predecoded_agg = values.first().copied();
+                        let Some(fv) = values.get(1).copied() else {
+                            return Ok(None);
+                        };
+                        fv
+                    } else {
+                        let Some(fv) = crate::storage::prefix_decode::decode_tuple_numeric_column_value(
+                            &stored,
+                            f.column_index,
+                            spec.missing,
+                        ) else {
+                            return Ok(None);
+                        };
+                        stored_opt = Some(stored);
+                        fv
+                    }
+                };
+                match decoded_integer_matches_filter(filter_val, f) {
+                    Some(true) => {
+                        if spec.agg_col == Some(f.column_index) {
+                            predecoded_agg = Some(filter_val);
+                        }
+                    }
+                    Some(false) => matched = false,
+                    None => return Ok(None),
+                }
+            }
+
+            if matched {
+                acc.count += 1;
+                if let Some(col_idx) = spec.agg_col {
+                    let agg_val = if let Some(v) = predecoded_agg {
+                        v
+                    } else if let Some(v) = spec.agg_layout.and_then(|layout| layout.extract(raw_value)) {
+                        v
+                    } else {
+                        let stored = match stored_opt {
+                            Some(s) => s,
+                            None => self.decode_stored_ref(row_key, raw_value)?,
+                        };
+                        let Some(v) = crate::storage::prefix_decode::decode_tuple_numeric_column_value(
+                            &stored,
+                            col_idx,
+                            spec.missing,
+                        ) else {
+                            return Ok(None);
+                        };
+                        v
+                    };
+
+                    if spec.use_simd_sum {
+                        match agg_val {
+                            DecodedNumericValue::Null => {}
+                            DecodedNumericValue::Int(v) => {
+                                acc.non_null += 1;
                                 if let Some(slot) = batch.get_mut(batch_len) {
                                     *slot = v;
                                     batch_len += 1;
                                 }
                                 if batch_len == batch.len() {
-                                    shard_sum += super::simd_agg::sum_safe_i64_batch(&batch);
+                                    acc.sum_i128 += super::simd_agg::sum_safe_i64_batch(&batch);
                                     batch_len = 0;
                                 }
                             }
-                            iter.next();
+                            DecodedNumericValue::Float(_) => return Ok(None),
                         }
-                        if batch_len > 0 {
-                            if let Some(tail) = batch.get(..batch_len) {
-                                shard_sum += super::simd_agg::sum_safe_i64_batch(tail);
+                    } else {
+                        match agg_val {
+                            DecodedNumericValue::Null => {}
+                            DecodedNumericValue::Int(v) => {
+                                acc.non_null += 1;
+                                if spec.needs_sum {
+                                    acc.sum_acc = acc
+                                        .sum_acc
+                                        .checked_add(v)
+                                        .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
+                                    acc.sum_seen = true;
+                                }
+                                acc.avg_sum += v as f64;
+                                acc.avg_count += 1;
+                            }
+                            DecodedNumericValue::Float(v) => {
+                                acc.non_null += 1;
+                                acc.avg_sum += v;
+                                acc.avg_count += 1;
                             }
                         }
-                        Ok(Some((count, shard_sum, non_null)))
-                    })?;
-
-                for partial in partials {
-                    let Some((c, s, nn)) = partial else {
-                        return Ok(None);
-                    };
-                    count += c;
-                    if nn > 0 {
-                        sum_i128 += s;
-                        sum_seen = true;
-                        avg_count += nn;
                     }
                 }
-                avg_sum = sum_i128 as f64;
-            } else {
-                let partials: Vec<Option<(i64, i64, bool, f64, u64)>> =
-                    self.par_prefix_shard_raw_results(&prefix, 24, |mut iter| {
-                        let mut count = 0_i64;
-                        let mut sum = 0_i64;
-                        let mut sum_seen = false;
-                        let mut avg_sum = 0.0_f64;
-                        let mut avg_count = 0_u64;
-                        let mut values = Vec::with_capacity(requested.len());
-                        while iter.valid() {
-                            let (Some(row_key), Some(raw_value)) = (iter.key(), iter.value()) else {
-                                break;
-                            };
-                            let stored = self.decode_stored_ref(row_key, raw_value)?;
-                            let decoded = crate::storage::prefix_decode::decode_tuple_numeric_column_values_into(
-                                &stored,
-                                requested,
-                                missing,
-                                &mut values,
-                            );
-                            if decoded.is_none() {
-                                return Ok(None);
-                            }
+            }
 
-                            count += 1;
-                            if let Some(crate::storage::prefix_decode::DecodedNumericValue::Int(value)) =
-                                values.get(sum_position)
-                            {
-                                sum = sum
-                                    .checked_add(*value)
-                                    .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
-                                sum_seen = true;
-                            }
-                            match values.get(avg_position) {
-                                Some(crate::storage::prefix_decode::DecodedNumericValue::Int(value)) => {
-                                    avg_sum += *value as f64;
-                                    avg_count += 1;
-                                }
-                                Some(crate::storage::prefix_decode::DecodedNumericValue::Float(value)) => {
-                                    avg_sum += *value;
-                                    avg_count += 1;
-                                }
-                                _ => {}
-                            }
-                            iter.next();
-                        }
-                        Ok(Some((count, sum, sum_seen, avg_sum, avg_count)))
-                    })?;
+            iter.next();
+        }
 
-                let mut sum_acc = 0_i64;
-                for partial in partials {
-                    let Some((chunk_count, chunk_sum, chunk_sum_seen, chunk_avg_sum, chunk_avg_count)) = partial else {
-                        return Ok(None);
-                    };
-                    count += chunk_count;
-                    if chunk_sum_seen {
-                        sum_acc = sum_acc
-                            .checked_add(chunk_sum)
+        if spec.use_simd_sum && batch_len > 0 {
+            if let Some(tail) = batch.get(..batch_len) {
+                acc.sum_i128 += super::simd_agg::sum_safe_i64_batch(tail);
+            }
+        }
+
+        Ok(Some(acc))
+    }
+
+    fn try_aggregate_primitive_single_col(
+        &self,
+        table_name: &str,
+        schema: &crate::Schema,
+        agg_col: Option<usize>,
+        plan: &[PrimitiveRowAggregate],
+        filter: Option<IntegerFilterCandidate>,
+    ) -> Result<Option<Tuple>> {
+        let mut needs_sum = false;
+        let mut needs_avg = false;
+        for &agg in plan {
+            match agg {
+                PrimitiveRowAggregate::CountStar => {}
+                PrimitiveRowAggregate::Count { position: 0 } if agg_col.is_some() => {}
+                PrimitiveRowAggregate::SumInt { position: 0 } if agg_col.is_some() => needs_sum = true,
+                PrimitiveRowAggregate::Avg { position: 0 } if agg_col.is_some() => needs_avg = true,
+                _ => return Ok(None),
+            }
+        }
+
+        let missing = self.missing_values(table_name)?;
+        let missing = missing.as_deref();
+        let prefix = format!("data:{}:", table_name);
+        let prefix_bytes = prefix.as_bytes();
+
+        let is_safe_simd_int = agg_col
+            .and_then(|idx| schema.columns.get(idx))
+            .is_some_and(|col| matches!(col.data_type, crate::DataType::Int2 | crate::DataType::Int4));
+        let use_simd_sum = is_safe_simd_int && (needs_sum || needs_avg);
+
+        let unencrypted = self.key_manager.is_none();
+        let filter_layout = if unencrypted {
+            filter.and_then(|f| super::simd_agg::FixedNumericColumnLayout::for_column(schema, f.column_index))
+        } else {
+            None
+        };
+        let agg_layout = if unencrypted {
+            agg_col
+                .filter(|&col_idx| filter.is_none_or(|f| f.column_index != col_idx))
+                .and_then(|col_idx| super::simd_agg::FixedNumericColumnLayout::for_column(schema, col_idx))
+        } else {
+            None
+        };
+
+        let spec = SingleColRawSpec {
+            agg_col,
+            agg_layout: agg_layout.as_ref(),
+            filter,
+            filter_layout: filter_layout.as_ref(),
+            missing,
+            use_simd_sum,
+            needs_sum,
+        };
+
+        let mut total = SingleColRawAcc::default();
+        let row_count_hint = self.agg_row_count_hint(table_name);
+        if row_count_hint.is_some_and(row_agg_parallel_rows_met) {
+            let partials = self.par_prefix_shard_raw_results(&prefix, 24, |mut iter| {
+                self.scan_primitive_single_col_iter(&mut iter, None, &spec)
+            })?;
+            for partial in partials {
+                let Some(chunk) = partial else {
+                    return Ok(None);
+                };
+                total.count += chunk.count;
+                total.non_null += chunk.non_null;
+                if use_simd_sum {
+                    total.sum_i128 += chunk.sum_i128;
+                } else {
+                    if chunk.sum_seen && needs_sum {
+                        total.sum_acc = total
+                            .sum_acc
+                            .checked_add(chunk.sum_acc)
                             .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
-                        sum_seen = true;
+                        total.sum_seen = true;
                     }
-                    avg_sum += chunk_avg_sum;
-                    avg_count += chunk_avg_count;
+                    total.avg_sum += chunk.avg_sum;
+                    total.avg_count += chunk.avg_count;
                 }
-                sum_i128 = i128::from(sum_acc);
             }
         } else {
             let mut read_opts = ReadOptions::default();
             read_opts.set_total_order_seek(true);
             let mut iter = self.db.raw_iterator_opt(read_opts);
             iter.seek(prefix_bytes);
-            let mut values = Vec::with_capacity(requested.len());
-            let mut sum_acc = 0_i64;
-            while iter.valid() {
-                let (Some(key), Some(raw_value)) = (iter.key(), iter.value()) else {
-                    break;
-                };
-                if !key.starts_with(prefix_bytes) {
-                    break;
-                }
-
-                let stored = self.decode_stored_ref(key, raw_value)?;
-                let decoded = crate::storage::prefix_decode::decode_tuple_numeric_column_values_into(
-                    &stored,
-                    requested,
-                    missing,
-                    &mut values,
-                );
-                if decoded.is_none() {
-                    return Ok(None);
-                }
-
-                count += 1;
-                if let Some(crate::storage::prefix_decode::DecodedNumericValue::Int(value)) = values.get(sum_position) {
-                    sum_acc = sum_acc
-                        .checked_add(*value)
-                        .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
-                    sum_seen = true;
-                }
-                match values.get(avg_position) {
-                    Some(crate::storage::prefix_decode::DecodedNumericValue::Int(value)) => {
-                        avg_sum += *value as f64;
-                        avg_count += 1;
-                    }
-                    Some(crate::storage::prefix_decode::DecodedNumericValue::Float(value)) => {
-                        avg_sum += *value;
-                        avg_count += 1;
-                    }
-                    _ => {}
-                }
-                iter.next();
-            }
-            sum_i128 = i128::from(sum_acc);
+            let Some(acc) = self.scan_primitive_single_col_iter(&mut iter, Some(prefix_bytes), &spec)? else {
+                return Ok(None);
+            };
+            total = acc;
         }
+        let SingleColRawAcc {
+            count,
+            non_null,
+            sum_i128,
+            sum_acc,
+            sum_seen,
+            avg_sum,
+            avg_count,
+        } = total;
 
-        let final_sum = if sum_seen {
-            let s = i64::try_from(sum_i128).map_err(|_| Error::query_execution("integer overflow: BIGINT SUM"))?;
-            Value::Int8(s)
-        } else {
-            Value::Null
-        };
-
-        Ok(Some(Tuple::new(vec![
-            Value::Int8(count),
-            final_sum,
-            if avg_count == 0 {
-                Value::Null
-            } else {
-                Value::Float8(avg_sum / avg_count as f64)
-            },
-        ])))
+        let mut out = Vec::with_capacity(plan.len());
+        for &agg in plan {
+            match agg {
+                PrimitiveRowAggregate::CountStar => out.push(Value::Int8(count)),
+                PrimitiveRowAggregate::Count { .. } => out.push(Value::Int8(non_null as i64)),
+                PrimitiveRowAggregate::SumInt { .. } => {
+                    if use_simd_sum {
+                        if non_null == 0 {
+                            out.push(Value::Null);
+                        } else {
+                            let s = i64::try_from(sum_i128)
+                                .map_err(|_| Error::query_execution("integer overflow: BIGINT SUM"))?;
+                            out.push(Value::Int8(s));
+                        }
+                    } else if sum_seen {
+                        out.push(Value::Int8(sum_acc));
+                    } else {
+                        out.push(Value::Null);
+                    }
+                }
+                PrimitiveRowAggregate::Avg { .. } => {
+                    if use_simd_sum {
+                        if non_null == 0 {
+                            out.push(Value::Null);
+                        } else {
+                            out.push(Value::Float8((sum_i128 as f64) / non_null as f64));
+                        }
+                    } else if avg_count == 0 {
+                        out.push(Value::Null);
+                    } else {
+                        out.push(Value::Float8(avg_sum / avg_count as f64));
+                    }
+                }
+            }
+        }
+        Ok(Some(Tuple::new(out)))
     }
 
     pub(crate) fn try_aggregate_row_columns(
@@ -10582,6 +10651,38 @@ impl StorageEngine {
                     "Primitive row-store aggregate complete"
                 );
                 return Ok(Some(tuples));
+            }
+        }
+
+        if group_by_columns.is_empty() && filter_predicates.len() == 1 {
+            if let Some(filter) = integer_filter_candidate(schema, &filter_predicates) {
+                if let Some((agg_requested, plan)) = Self::primitive_row_aggregate_plan(schema, aggregates) {
+                    let single_int_agg = agg_requested.len() <= 1
+                        && agg_requested.first().is_none_or(|&idx| {
+                            schema
+                                .columns
+                                .get(idx)
+                                .is_some_and(|column| primitive_integer_data_type(&column.data_type))
+                        });
+                    if single_int_agg {
+                        if let Some(tuple) = self.try_aggregate_primitive_single_col(
+                            table_name,
+                            schema,
+                            agg_requested.first().copied(),
+                            &plan,
+                            Some(filter),
+                        )? {
+                            tracing::debug!(
+                                phase = "storage_row_aggregate_filtered_primitive",
+                                table = table_name,
+                                predicates = filter_predicates.len(),
+                                duration_us = scan_start.elapsed().as_micros() as u64,
+                                "Filtered primitive row-store aggregate complete"
+                            );
+                            return Ok(Some(vec![tuple]));
+                        }
+                    }
+                }
             }
         }
 
@@ -10652,7 +10753,7 @@ impl StorageEngine {
         let has_distinct = aggregates
             .iter()
             .any(|aggregate| matches!(aggregate.op, ColumnarAggregateOp::CountDistinct));
-        let row_count_hint = self.art_index_manager.pk_index_len(table_name);
+        let row_count_hint = self.agg_row_count_hint(table_name);
         let parallel = !has_distinct && row_count_hint.is_some_and(row_agg_parallel_rows_met);
 
         if group_by_columns.is_empty() {

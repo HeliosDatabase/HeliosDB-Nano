@@ -2554,6 +2554,23 @@ impl ArtIndexManager {
         }
     }
 
+    fn dense_int_range_count(
+        tree: &AdaptiveRadixTree,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) -> Option<usize> {
+        let width = tree.dense_int_width()?;
+        let lower_i64 = match lower {
+            Some((bytes, inc)) => Some((decode_int_key(bytes, width)?, inc)),
+            None => None,
+        };
+        let upper_i64 = match upper {
+            Some((bytes, inc)) => Some((decode_int_key(bytes, width)?, inc)),
+            None => None,
+        };
+        tree.dense_int_count(width, lower_i64, upper_i64)
+    }
+
     /// Zero-key-clone directional range scan returning `RowId`s only.
     pub fn index_range_scan_row_ids(
         &self,
@@ -2569,6 +2586,61 @@ impl ArtIndexManager {
         } else {
             Vec::new()
         }
+    }
+
+    /// Selectivity-guarded range scan returning `RowId`s only (`<= total / 4` entries).
+    /// Uses `DenseIntStats::count_range` for O(1) rejection/empty detection when valid,
+    /// falling back to capped `range_scan_row_ids` with no `Vec<u8>` key clones.
+    pub fn index_guarded_range_row_ids(
+        &self,
+        index_name: &str,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) -> Option<Vec<RowId>> {
+        let tree = self.resolve_index_tree_cached(index_name)?;
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        let total = guard.len();
+        if let Some(count) = Self::dense_int_range_count(&guard, lower, upper) {
+            if total > 0 && (count as u64).saturating_mul(4) > total {
+                return None;
+            }
+            if count == 0 {
+                return Some(Vec::new());
+            }
+        }
+        let cap = usize::try_from(total / 4 + 1).ok()?;
+        let row_ids = guard.range_scan_row_ids(lower, upper, true, Some(cap));
+        if total > 0 && (row_ids.len() as u64).saturating_mul(4) > total {
+            return None;
+        }
+        Some(row_ids)
+    }
+
+    /// Selectivity-guarded range scan returning `(key, RowId)` pairs (`<= total / 4` entries),
+    /// using O(1) dense-int rejection when available.
+    pub fn index_guarded_range_pairs(
+        &self,
+        index_name: &str,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) -> Option<Vec<(Vec<u8>, RowId)>> {
+        let tree = self.resolve_index_tree_cached(index_name)?;
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        let total = guard.len();
+        if let Some(count) = Self::dense_int_range_count(&guard, lower, upper) {
+            if total > 0 && (count as u64).saturating_mul(4) > total {
+                return None;
+            }
+            if count == 0 {
+                return Some(Vec::new());
+            }
+        }
+        let cap = usize::try_from(total / 4 + 1).ok()?;
+        let pairs = guard.range_scan(lower, upper, Some(cap));
+        if total > 0 && (pairs.len() as u64).saturating_mul(4) > total {
+            return None;
+        }
+        Some(pairs)
     }
 
     /// Total `(key, row_id)` entry count of a named index (one entry per

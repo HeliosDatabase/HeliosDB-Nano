@@ -189,6 +189,11 @@ pub(super) fn resolve_copied_type(
     crate::sql::Planner::parse_data_type_string(&dt_str).ok()
 }
 
+/// True when any `RECORD` or `%ROWTYPE` variable currently holds a row.
+pub(super) fn has_records(ctx: &ExecutionContext<'_>) -> bool {
+    !ctx.pg.records.is_empty()
+}
+
 /// True when `declared` holds a multi-column `RECORD` or `%ROWTYPE` row.
 pub(super) fn is_record(ctx: &ExecutionContext<'_>, declared: &str) -> bool {
     ctx.pg.records.contains_key(declared)

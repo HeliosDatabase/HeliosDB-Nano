@@ -15,20 +15,30 @@ use crate::{DataType, Error, Result, Schema, Tuple, Value};
 
 #[derive(Clone, Copy, Debug)]
 struct RangeTopKItem {
-    sort_key: i64,
+    sort_key: Option<i64>,
     row_id: u64,
     asc: bool,
+    nulls_first: bool,
 }
 
-impl RangeTopKItem {
-    #[inline]
-    fn ord_vs(&self, other_key: i64) -> std::cmp::Ordering {
-        if self.asc {
-            self.sort_key.cmp(&other_key)
-        } else {
-            other_key.cmp(&self.sort_key)
+#[inline]
+fn cmp_range_topk_keys(a: Option<i64>, b: Option<i64>, asc: bool, nulls_first: bool) -> std::cmp::Ordering {
+    let rank = |v: Option<i64>| -> u8 {
+        match (v.is_none(), nulls_first) {
+            (true, true) | (false, false) => 0,
+            (true, false) | (false, true) => 1,
         }
-    }
+    };
+    rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
+        (Some(av), Some(bv)) => {
+            if asc {
+                av.cmp(&bv)
+            } else {
+                bv.cmp(&av)
+            }
+        }
+        _ => std::cmp::Ordering::Equal,
+    })
 }
 
 impl PartialEq for RangeTopKItem {
@@ -47,7 +57,8 @@ impl PartialOrd for RangeTopKItem {
 
 impl Ord for RangeTopKItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.ord_vs(other.sort_key).then_with(|| self.row_id.cmp(&other.row_id))
+        cmp_range_topk_keys(self.sort_key, other.sort_key, self.asc, self.nulls_first)
+            .then_with(|| self.row_id.cmp(&other.row_id))
     }
 }
 
@@ -61,12 +72,18 @@ fn write_data_key_into(buf: &mut Vec<u8>, table_name: &str, row_id: u64) {
     buf.extend_from_slice(itoa_buf.format(row_id).as_bytes());
 }
 
+enum CachedSortInt {
+    Null,
+    Int(i64),
+}
+
 #[inline]
-fn extract_cached_int(val: Option<&Value>) -> Option<i64> {
+fn extract_cached_int(val: Option<&Value>) -> Option<CachedSortInt> {
     match val {
-        Some(Value::Int2(v)) => Some(i64::from(*v)),
-        Some(Value::Int4(v)) => Some(i64::from(*v)),
-        Some(Value::Int8(v)) => Some(*v),
+        Some(Value::Null) => Some(CachedSortInt::Null),
+        Some(Value::Int2(v)) => Some(CachedSortInt::Int(i64::from(*v))),
+        Some(Value::Int4(v)) => Some(CachedSortInt::Int(i64::from(*v))),
+        Some(Value::Int8(v)) => Some(CachedSortInt::Int(*v)),
         _ => None,
     }
 }
@@ -96,6 +113,7 @@ impl StorageEngine {
         output_columns: &[usize],
         sort_column: usize,
         asc: bool,
+        nulls_first: Option<bool>,
         k: usize,
     ) -> Result<Option<Vec<Tuple>>> {
         if self.is_branch_active() || k == 0 {
@@ -104,11 +122,11 @@ impl StorageEngine {
             }
             return Ok(None);
         }
+        let nulls_first = nulls_first.unwrap_or(!asc);
         let Some(sort_col_meta) = schema.columns.get(sort_column) else {
             return Ok(None);
         };
-        if sort_col_meta.nullable
-            || sort_col_meta.storage_mode != crate::ColumnStorageMode::Default
+        if sort_col_meta.storage_mode != crate::ColumnStorageMode::Default
             || !matches!(
                 sort_col_meta.data_type,
                 DataType::Int2 | DataType::Int4 | DataType::Int8
@@ -159,10 +177,11 @@ impl StorageEngine {
 
         for row_id in row_ids {
             let sort_key = if let Some(cached) = self.row_cache.get_arc(table_name, row_id) {
-                let Some(v) = extract_cached_int(cached.values.get(sort_column)) else {
-                    return Ok(None);
-                };
-                v
+                match extract_cached_int(cached.values.get(sort_column)) {
+                    Some(CachedSortInt::Null) => None,
+                    Some(CachedSortInt::Int(v)) => Some(v),
+                    None => return Ok(None),
+                }
             } else {
                 write_data_key_into(&mut key_buf, table_name, row_id);
                 let iter = raw_iter.get_or_insert_with(|| {
@@ -198,7 +217,8 @@ impl StorageEngine {
                     .and_then(|layout| layout.extract(&stored))
                     .or_else(|| prefix_decode::decode_tuple_numeric_column_value(&stored, sort_column, missing_ref));
                 match decoded {
-                    Some(DecodedNumericValue::Int(v)) => v,
+                    Some(DecodedNumericValue::Int(v)) => Some(v),
+                    Some(DecodedNumericValue::Null) => None,
                     _ => return Ok(None),
                 }
             };
@@ -207,18 +227,19 @@ impl StorageEngine {
                 true
             } else {
                 heap.peek().is_some_and(|top| {
-                    if asc {
-                        sort_key < top.sort_key
-                    } else {
-                        sort_key > top.sort_key
-                    }
+                    cmp_range_topk_keys(sort_key, top.sort_key, asc, nulls_first) == std::cmp::Ordering::Less
                 })
             };
             if replace {
                 if heap.len() >= k {
                     heap.pop();
                 }
-                heap.push(RangeTopKItem { sort_key, row_id, asc });
+                heap.push(RangeTopKItem {
+                    sort_key,
+                    row_id,
+                    asc,
+                    nulls_first,
+                });
             }
         }
         drop(raw_iter);
@@ -257,8 +278,14 @@ impl StorageEngine {
             let mut projected = Vec::with_capacity(output_columns.len());
             for &col_idx in output_columns {
                 if col_idx == sort_column {
-                    let Some(val) = int_value_for_type(sort_column_type, entry.sort_key) else {
-                        return Ok(None);
+                    let val = match entry.sort_key {
+                        Some(v) => {
+                            let Some(val) = int_value_for_type(sort_column_type, v) else {
+                                return Ok(None);
+                            };
+                            val
+                        }
+                        None => Value::Null,
                     };
                     projected.push(val);
                 } else {

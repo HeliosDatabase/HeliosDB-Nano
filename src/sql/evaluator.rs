@@ -533,6 +533,12 @@ impl Evaluator {
             }
 
             LogicalExpr::ArraySubscript { array, index } => {
+                if matches!(self.static_type_of(array), Some(DataType::Json)) {
+                    return Err(Error::sql_state(
+                        "42804",
+                        "cannot subscript type json because it is not subscriptable",
+                    ));
+                }
                 let array_val = self.evaluate(array, tuple)?;
                 let index_val = self.evaluate(index, tuple)?;
                 self.evaluate_array_subscript(&array_val, &index_val)
@@ -6306,20 +6312,54 @@ impl Evaluator {
         }
     }
 
-    /// Array subscript operator: arr[n]
-    /// Returns the nth element of an array (1-based indexing like PostgreSQL)
+    /// Array / JSONB subscript operator: `arr[n]` or `doc['k'][n]`
+    /// Returns the nth element of an array (1-based indexing) or JSONB object/array value (0-based indexing).
     fn evaluate_array_subscript(&self, array: &Value, index: &Value) -> Result<Value> {
         match (array, index) {
-            (Value::Array(arr), Value::Int2(idx)) => self.get_array_element(arr, *idx as i64),
-            (Value::Array(arr), Value::Int4(idx)) => self.get_array_element(arr, *idx as i64),
+            (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+            (Value::Array(arr), Value::Int2(idx)) => self.get_array_element(arr, i64::from(*idx)),
+            (Value::Array(arr), Value::Int4(idx)) => self.get_array_element(arr, i64::from(*idx)),
             (Value::Array(arr), Value::Int8(idx)) => self.get_array_element(arr, *idx),
-            (Value::Null, _) => Ok(Value::Null),
-            (_, Value::Null) => Ok(Value::Null),
+            (Value::Json(json_str), Value::String(key)) => {
+                let parsed: serde_json::Value = serde_json::from_str(json_str)
+                    .map_err(|e| Error::query_execution(format!("Invalid JSON value: {e}")))?;
+                match parsed {
+                    serde_json::Value::Object(map) => {
+                        Ok(map.get(key).map_or(Value::Null, |v| Value::Json(v.to_string())))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+            (Value::Json(json_str), Value::Int2(idx)) => Self::get_json_array_element(json_str, i64::from(*idx)),
+            (Value::Json(json_str), Value::Int4(idx)) => Self::get_json_array_element(json_str, i64::from(*idx)),
+            (Value::Json(json_str), Value::Int8(idx)) => Self::get_json_array_element(json_str, *idx),
             _ => Err(Error::query_execution(format!(
                 "Array subscript requires array and integer index, got {:?}[{:?}]",
                 array, index
             ))),
         }
+    }
+
+    /// Get element from JSONB array using 0-based index (negative counts from end, matching PostgreSQL).
+    fn get_json_array_element(json_str: &str, idx: i64) -> Result<Value> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON value: {e}")))?;
+        let serde_json::Value::Array(vec) = parsed else {
+            return Ok(Value::Null);
+        };
+        let len = i128::try_from(vec.len()).unwrap_or(i128::MAX);
+        let pos = if idx < 0 {
+            len + i128::from(idx)
+        } else {
+            i128::from(idx)
+        };
+        if pos < 0 {
+            return Ok(Value::Null);
+        }
+        Ok(usize::try_from(pos)
+            .ok()
+            .and_then(|u| vec.get(u))
+            .map_or(Value::Null, |elem| Value::Json(elem.to_string())))
     }
 
     /// Get element from array using 1-based index (PostgreSQL style)
@@ -9223,5 +9263,81 @@ mod tests {
             .cast_value(Value::String("not a time".into()), &DataType::Timestamptz)
             .unwrap_err();
         assert!(err.to_string().contains("TIMESTAMPTZ"), "{err}");
+    }
+
+    #[test]
+    fn jsonb_subscripting_pg_semantics() {
+        use crate::Column;
+        let schema = Arc::new(Schema::new(vec![
+            Column::new("doc", DataType::Jsonb),
+            Column::new("plain", DataType::Json),
+        ]));
+        let ev = Evaluator::new(schema);
+        let tuple = Tuple::new(vec![
+            Value::Json(r#"{"a":[10,20,30],"n":null,"s":"hi"}"#.to_string()),
+            Value::Json(r#"{"a":1}"#.to_string()),
+        ]);
+
+        // doc['a'][0] and doc['a'][-1]
+        let doc_col = LogicalExpr::Column {
+            table: None,
+            name: "doc".to_string(),
+        };
+        let doc_a = LogicalExpr::ArraySubscript {
+            array: Box::new(doc_col.clone()),
+            index: Box::new(LogicalExpr::Literal(Value::String("a".to_string()))),
+        };
+        let doc_a_0 = LogicalExpr::ArraySubscript {
+            array: Box::new(doc_a.clone()),
+            index: Box::new(LogicalExpr::Literal(Value::Int4(0))),
+        };
+        assert_eq!(ev.evaluate(&doc_a_0, &tuple).unwrap(), Value::Json("10".to_string()));
+
+        let doc_a_neg1 = LogicalExpr::ArraySubscript {
+            array: Box::new(doc_a.clone()),
+            index: Box::new(LogicalExpr::Literal(Value::Int4(-1))),
+        };
+        assert_eq!(ev.evaluate(&doc_a_neg1, &tuple).unwrap(), Value::Json("30".to_string()));
+
+        let doc_a_oob = LogicalExpr::ArraySubscript {
+            array: Box::new(doc_a),
+            index: Box::new(LogicalExpr::Literal(Value::Int4(-99))),
+        };
+        assert_eq!(ev.evaluate(&doc_a_oob, &tuple).unwrap(), Value::Null);
+
+        // JSON null value -> Value::Json("null") (not SQL NULL)
+        let doc_n = LogicalExpr::ArraySubscript {
+            array: Box::new(doc_col.clone()),
+            index: Box::new(LogicalExpr::Literal(Value::String("n".to_string()))),
+        };
+        assert_eq!(ev.evaluate(&doc_n, &tuple).unwrap(), Value::Json("null".to_string()));
+
+        // Missing key & scalar subscript -> SQL NULL
+        let doc_missing = LogicalExpr::ArraySubscript {
+            array: Box::new(doc_col.clone()),
+            index: Box::new(LogicalExpr::Literal(Value::String("missing".to_string()))),
+        };
+        assert_eq!(ev.evaluate(&doc_missing, &tuple).unwrap(), Value::Null);
+        let scalar_sub = LogicalExpr::ArraySubscript {
+            array: Box::new(LogicalExpr::ArraySubscript {
+                array: Box::new(doc_col),
+                index: Box::new(LogicalExpr::Literal(Value::String("s".to_string()))),
+            }),
+            index: Box::new(LogicalExpr::Literal(Value::Int4(0))),
+        };
+        assert_eq!(ev.evaluate(&scalar_sub, &tuple).unwrap(), Value::Null);
+
+        // Plain json column rejects subscripting
+        let plain_sub = LogicalExpr::ArraySubscript {
+            array: Box::new(LogicalExpr::Column {
+                table: None,
+                name: "plain".to_string(),
+            }),
+            index: Box::new(LogicalExpr::Literal(Value::String("a".to_string()))),
+        };
+        let err = ev.evaluate(&plain_sub, &tuple).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("cannot subscript type json because it is not subscriptable"));
     }
 }

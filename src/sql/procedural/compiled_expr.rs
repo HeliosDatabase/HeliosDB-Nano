@@ -27,6 +27,10 @@ use std::cmp::Ordering;
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledPlExpr {
     root: ExprNode,
+    /// Precomputed flag indicating whether the expression references a record
+    /// field (`rec.field`), trigger `tg_argv[...]`, or named `$var` parameter
+    /// that requires per-evaluation `can_eval_in_scope` checks.
+    pub has_record_or_dollar: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,12 +197,48 @@ impl CompiledPlExpr {
         };
 
         let root = compile_expr(expr)?;
-        Some(Self { root })
+        let has_record_or_dollar = node_any(&root, &|n| {
+            matches!(
+                n,
+                ExprNode::RecordField { .. } | ExprNode::TgArgvSubscript { .. } | ExprNode::NamedDollarVar(_)
+            )
+        });
+        Some(Self {
+            root,
+            has_record_or_dollar,
+        })
     }
 
     /// Evaluate the compiled expression against `scope` and `positional_params`.
     pub fn eval(&self, scope: &VariableScope, positional_params: &[Value]) -> Result<Value> {
-        eval_node(&self.root, scope, positional_params)
+        eval_node(&self.root, scope, positional_params).map_err(|err| match err {
+            EvalErr::UnboundVar { name, is_dollar: true } => {
+                Error::query_execution(format!("variable \"${}\" does not exist", name))
+            }
+            EvalErr::UnboundVar { name, is_dollar: false } => {
+                Error::query_execution(format!("column \"{}\" does not exist", name))
+            }
+            EvalErr::Query(e) => e,
+        })
+    }
+
+    /// Evaluate the compiled expression when there are no active records/dollars,
+    /// returning `Ok(None)` if a bare `Var` is not declared in `scope` so the
+    /// caller can fall back to full SQL evaluation.
+    pub(crate) fn eval_if_bound(&self, scope: &VariableScope, positional_params: &[Value]) -> Result<Option<Value>> {
+        match eval_node(&self.root, scope, positional_params) {
+            Ok(val) => Ok(Some(val)),
+            Err(EvalErr::UnboundVar { .. }) => Ok(None),
+            Err(EvalErr::Query(e)) => Err(e),
+        }
+    }
+
+    /// Return `true` when this compiled expression contains no record-field or
+    /// trigger-`tg_argv` references.
+    pub fn is_pure_scalar(&self) -> bool {
+        !node_any(&self.root, &|n| {
+            matches!(n, ExprNode::RecordField { .. } | ExprNode::TgArgvSubscript { .. })
+        })
     }
 
     /// Evaluate the compiled expression as a PL/pgSQL boolean condition.
@@ -215,6 +255,52 @@ impl CompiledPlExpr {
         F: Fn(&str) -> bool,
     {
         node_can_eval_in_scope(&self.root, scope, &is_record_name)
+    }
+}
+
+fn node_any(node: &ExprNode, pred: &impl Fn(&ExprNode) -> bool) -> bool {
+    if pred(node) {
+        return true;
+    }
+    match node {
+        ExprNode::Literal(_)
+        | ExprNode::PositionalParam(_)
+        | ExprNode::NamedDollarVar(_)
+        | ExprNode::Var { .. }
+        | ExprNode::RecordField { .. } => false,
+        ExprNode::Neg(inner)
+        | ExprNode::Pos(inner)
+        | ExprNode::Not(inner)
+        | ExprNode::IsNull { expr: inner, .. }
+        | ExprNode::IsBool { expr: inner, .. }
+        | ExprNode::Cast { expr: inner, .. }
+        | ExprNode::TgArgvSubscript { index: inner }
+        | ExprNode::Abs(inner)
+        | ExprNode::Lower(inner)
+        | ExprNode::Upper(inner)
+        | ExprNode::Length(inner) => node_any(inner, pred),
+        ExprNode::Binary { left, right, .. }
+        | ExprNode::Distinct { left, right, .. }
+        | ExprNode::ArraySubscript {
+            array: left,
+            index: right,
+        }
+        | ExprNode::NullIf(left, right) => node_any(left, pred) || node_any(right, pred),
+        ExprNode::Between { expr, low, high, .. } => {
+            node_any(expr, pred) || node_any(low, pred) || node_any(high, pred)
+        }
+        ExprNode::Case {
+            operand,
+            when_then,
+            else_result,
+        } => {
+            operand.as_deref().is_some_and(|op| node_any(op, pred))
+                || when_then.iter().any(|(c, r)| node_any(c, pred) || node_any(r, pred))
+                || else_result.as_deref().is_some_and(|el| node_any(el, pred))
+        }
+        ExprNode::Coalesce(items) | ExprNode::Greatest(items) | ExprNode::Least(items) => {
+            items.iter().any(|item| node_any(item, pred))
+        }
     }
 }
 
@@ -750,7 +836,22 @@ fn repair_sqlparser_string(s: &str) -> String {
     }
 }
 
-fn eval_node(node: &ExprNode, scope: &VariableScope, params: &[Value]) -> Result<Value> {
+enum EvalErr<'a> {
+    UnboundVar { name: &'a str, is_dollar: bool },
+    Query(Error),
+}
+
+impl From<Error> for EvalErr<'_> {
+    fn from(err: Error) -> Self {
+        Self::Query(err)
+    }
+}
+
+fn eval_node<'a>(
+    node: &'a ExprNode,
+    scope: &VariableScope,
+    params: &[Value],
+) -> std::result::Result<Value, EvalErr<'a>> {
     match node {
         ExprNode::Literal(v) => Ok(v.clone()),
         ExprNode::PositionalParam(idx) => Ok(idx
@@ -761,27 +862,27 @@ fn eval_node(node: &ExprNode, scope: &VariableScope, params: &[Value]) -> Result
         ExprNode::NamedDollarVar(name) => scope
             .find(name, true)
             .map(|(_, var)| var.value.clone())
-            .ok_or_else(|| Error::query_execution(format!("variable \"${}\" does not exist", name))),
+            .ok_or(EvalErr::UnboundVar { name, is_dollar: true }),
         ExprNode::Var { name, exact } => scope
             .find(name, *exact)
             .map(|(_, var)| var.value.clone())
-            .ok_or_else(|| Error::query_execution(format!("column \"{}\" does not exist", name))),
+            .ok_or(EvalErr::UnboundVar { name, is_dollar: false }),
         ExprNode::RecordField {
             record,
             record_exact,
             field,
             field_exact,
-        } => eval_record_field(scope, record, *record_exact, field, *field_exact),
-        ExprNode::Neg(inner) => eval_neg(&eval_node(inner, scope, params)?),
-        ExprNode::Pos(inner) => eval_pos(&eval_node(inner, scope, params)?),
+        } => eval_record_field(scope, record, *record_exact, field, *field_exact).map_err(EvalErr::Query),
+        ExprNode::Neg(inner) => eval_neg(&eval_node(inner, scope, params)?).map_err(EvalErr::Query),
+        ExprNode::Pos(inner) => eval_pos(&eval_node(inner, scope, params)?).map_err(EvalErr::Query),
         ExprNode::Not(inner) => match eval_node(inner, scope, params)? {
             Value::Null => Ok(Value::Null),
             Value::Boolean(b) => Ok(Value::Boolean(!b)),
-            other => Err(Error::query_execution(format!(
+            other => Err(EvalErr::Query(Error::query_execution(format!(
                 "Cannot apply NOT to {} ({})",
                 other,
                 other.data_type()
-            ))),
+            )))),
         },
         ExprNode::Binary { left, op, right } => eval_binary(left, *op, right, scope, params),
         ExprNode::IsNull { expr, negated } => {
@@ -795,12 +896,12 @@ fn eval_node(node: &ExprNode, scope: &VariableScope, params: &[Value]) -> Result
                 Value::Boolean(b) => b == *target,
                 Value::Null => false,
                 other => {
-                    return Err(Error::query_execution(format!(
+                    return Err(EvalErr::Query(Error::query_execution(format!(
                         "IS {} requires boolean, got {} ({})",
                         if *target { "TRUE" } else { "FALSE" },
                         other,
                         other.data_type()
-                    )))
+                    ))))
                 }
             };
             Ok(Value::Boolean(if *negated { !matches_target } else { matches_target }))
@@ -835,11 +936,11 @@ fn eval_node(node: &ExprNode, scope: &VariableScope, params: &[Value]) -> Result
                 match in_range {
                     Value::Null => Ok(Value::Null),
                     Value::Boolean(b) => Ok(Value::Boolean(!b)),
-                    other => Err(Error::query_execution(format!(
+                    other => Err(EvalErr::Query(Error::query_execution(format!(
                         "Cannot apply NOT to {} ({})",
                         other,
                         other.data_type()
-                    ))),
+                    )))),
                 }
             } else {
                 Ok(in_range)
@@ -873,11 +974,13 @@ fn eval_node(node: &ExprNode, scope: &VariableScope, params: &[Value]) -> Result
         }
         ExprNode::Cast { expr, target } => {
             let val = eval_node(expr, scope, params)?;
-            cast_value(val, *target)
+            cast_value(val, *target).map_err(EvalErr::Query)
         }
         ExprNode::TgArgvSubscript { index } => {
             let Some((_, var)) = scope.find("tg_argv", false) else {
-                return Err(Error::query_execution("column \"tg_argv\" does not exist"));
+                return Err(EvalErr::Query(Error::query_execution(
+                    "column \"tg_argv\" does not exist",
+                )));
             };
             let idx_val = eval_node(index, scope, params)?;
             if matches!(var.value, Value::Null) || matches!(idx_val, Value::Null) {
@@ -885,10 +988,10 @@ fn eval_node(node: &ExprNode, scope: &VariableScope, params: &[Value]) -> Result
             }
             let idx = subscript_to_i64(&idx_val)?;
             let Value::Array(ref arr) = var.value else {
-                return Err(Error::query_execution(format!(
+                return Err(EvalErr::Query(Error::query_execution(format!(
                     "Array subscript requires array and integer index, got {:?}[{:?}]",
                     var.value, idx_val
-                )));
+                ))));
             };
             if idx < 0 {
                 return Ok(Value::Null);
@@ -907,10 +1010,10 @@ fn eval_node(node: &ExprNode, scope: &VariableScope, params: &[Value]) -> Result
             }
             let idx = subscript_to_i64(&idx_val)?;
             let Value::Array(ref arr) = arr_val else {
-                return Err(Error::query_execution(format!(
+                return Err(EvalErr::Query(Error::query_execution(format!(
                     "Array subscript requires array and integer index, got {:?}[{:?}]",
                     arr_val, idx_val
-                )));
+                ))));
             };
             if idx < 1 {
                 return Ok(Value::Null);
@@ -941,22 +1044,22 @@ fn eval_node(node: &ExprNode, scope: &VariableScope, params: &[Value]) -> Result
         }
         ExprNode::Greatest(args) => eval_extremum(args, scope, params, Ordering::Greater),
         ExprNode::Least(args) => eval_extremum(args, scope, params, Ordering::Less),
-        ExprNode::Abs(inner) => eval_abs(&eval_node(inner, scope, params)?),
+        ExprNode::Abs(inner) => eval_abs(&eval_node(inner, scope, params)?).map_err(EvalErr::Query),
         ExprNode::Lower(inner) => match eval_node(inner, scope, params)? {
             Value::Null => Ok(Value::Null),
             Value::String(s) => Ok(Value::String(s.to_lowercase())),
-            other => Err(Error::query_execution(format!(
+            other => Err(EvalErr::Query(Error::query_execution(format!(
                 "LOWER requires a string argument, got {}",
                 other.data_type()
-            ))),
+            )))),
         },
         ExprNode::Upper(inner) => match eval_node(inner, scope, params)? {
             Value::Null => Ok(Value::Null),
             Value::String(s) => Ok(Value::String(s.to_uppercase())),
-            other => Err(Error::query_execution(format!(
+            other => Err(EvalErr::Query(Error::query_execution(format!(
                 "UPPER requires a string argument, got {}",
                 other.data_type()
-            ))),
+            )))),
         },
         ExprNode::Length(inner) => match eval_node(inner, scope, params)? {
             Value::Null => Ok(Value::Null),
@@ -968,10 +1071,10 @@ fn eval_node(node: &ExprNode, scope: &VariableScope, params: &[Value]) -> Result
                 let len = b.len();
                 Ok(i32::try_from(len).map_or(Value::Int8(len as i64), Value::Int4))
             }
-            other => Err(Error::query_execution(format!(
+            other => Err(EvalErr::Query(Error::query_execution(format!(
                 "LENGTH requires a string argument, got {}",
                 other.data_type()
-            ))),
+            )))),
         },
     }
 }
@@ -1126,7 +1229,12 @@ fn eval_abs(val: &Value) -> Result<Value> {
     }
 }
 
-fn eval_extremum(args: &[ExprNode], scope: &VariableScope, params: &[Value], want: Ordering) -> Result<Value> {
+fn eval_extremum<'a>(
+    args: &'a [ExprNode],
+    scope: &VariableScope,
+    params: &[Value],
+    want: Ordering,
+) -> std::result::Result<Value, EvalErr<'a>> {
     let mut best: Option<Value> = None;
     for arg in args {
         let val = eval_node(arg, scope, params)?;
@@ -1145,13 +1253,13 @@ fn eval_extremum(args: &[ExprNode], scope: &VariableScope, params: &[Value], wan
     Ok(best.unwrap_or(Value::Null))
 }
 
-fn eval_binary(
-    left_node: &ExprNode,
+fn eval_binary<'a>(
+    left_node: &'a ExprNode,
     op: BinOp,
-    right_node: &ExprNode,
+    right_node: &'a ExprNode,
     scope: &VariableScope,
     params: &[Value],
-) -> Result<Value> {
+) -> std::result::Result<Value, EvalErr<'a>> {
     match op {
         BinOp::And => {
             let l = eval_node(left_node, scope, params)?;
@@ -1159,7 +1267,7 @@ fn eval_binary(
                 return Ok(Value::Boolean(false));
             }
             let r = eval_node(right_node, scope, params)?;
-            three_valued_and(&l, &r)
+            three_valued_and(&l, &r).map_err(EvalErr::Query)
         }
         BinOp::Or => {
             let l = eval_node(left_node, scope, params)?;
@@ -1167,47 +1275,47 @@ fn eval_binary(
                 return Ok(Value::Boolean(true));
             }
             let r = eval_node(right_node, scope, params)?;
-            three_valued_or(&l, &r)
+            three_valued_or(&l, &r).map_err(EvalErr::Query)
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
             let l = eval_node(left_node, scope, params)?;
             let r = eval_node(right_node, scope, params)?;
-            eval_arithmetic(&l, op, &r)
+            eval_arithmetic(&l, op, &r).map_err(EvalErr::Query)
         }
         BinOp::Concat => {
             let l = eval_node(left_node, scope, params)?;
             let r = eval_node(right_node, scope, params)?;
-            eval_concat(l, r)
+            eval_concat(l, r).map_err(EvalErr::Query)
         }
         BinOp::Eq => {
             let l = eval_node(left_node, scope, params)?;
             let r = eval_node(right_node, scope, params)?;
-            compare_values(&l, &r, Ordering::is_eq)
+            compare_values(&l, &r, Ordering::is_eq).map_err(EvalErr::Query)
         }
         BinOp::NotEq => {
             let l = eval_node(left_node, scope, params)?;
             let r = eval_node(right_node, scope, params)?;
-            compare_values(&l, &r, Ordering::is_ne)
+            compare_values(&l, &r, Ordering::is_ne).map_err(EvalErr::Query)
         }
         BinOp::Lt => {
             let l = eval_node(left_node, scope, params)?;
             let r = eval_node(right_node, scope, params)?;
-            compare_values(&l, &r, Ordering::is_lt)
+            compare_values(&l, &r, Ordering::is_lt).map_err(EvalErr::Query)
         }
         BinOp::LtEq => {
             let l = eval_node(left_node, scope, params)?;
             let r = eval_node(right_node, scope, params)?;
-            compare_values(&l, &r, Ordering::is_le)
+            compare_values(&l, &r, Ordering::is_le).map_err(EvalErr::Query)
         }
         BinOp::Gt => {
             let l = eval_node(left_node, scope, params)?;
             let r = eval_node(right_node, scope, params)?;
-            compare_values(&l, &r, Ordering::is_gt)
+            compare_values(&l, &r, Ordering::is_gt).map_err(EvalErr::Query)
         }
         BinOp::GtEq => {
             let l = eval_node(left_node, scope, params)?;
             let r = eval_node(right_node, scope, params)?;
-            compare_values(&l, &r, Ordering::is_ge)
+            compare_values(&l, &r, Ordering::is_ge).map_err(EvalErr::Query)
         }
     }
 }
@@ -2365,5 +2473,39 @@ mod tests {
             .unwrap()
             .eval_condition(&scope, &[])
             .unwrap());
+    }
+
+    #[test]
+    fn test_has_record_or_dollar_and_eval_if_bound() {
+        let simple = CompiledPlExpr::compile("x + 1").unwrap();
+        assert!(!simple.has_record_or_dollar);
+        assert!(simple.is_pure_scalar());
+
+        let pos = CompiledPlExpr::compile("$1 + 1").unwrap();
+        assert!(!pos.has_record_or_dollar);
+        assert!(pos.is_pure_scalar());
+
+        let dollar_var = CompiledPlExpr::compile("$x + 1").unwrap();
+        assert!(dollar_var.has_record_or_dollar);
+        assert!(dollar_var.is_pure_scalar());
+
+        let rec = CompiledPlExpr::compile("rec.field + 1").unwrap();
+        assert!(rec.has_record_or_dollar);
+        assert!(!rec.is_pure_scalar());
+
+        let tg = CompiledPlExpr::compile("tg_argv[0]").unwrap();
+        assert!(tg.has_record_or_dollar);
+        assert!(!tg.is_pure_scalar());
+
+        let mut scope = VariableScope::new();
+        scope.declare("x".to_string(), make_var(Value::Int8(41))).unwrap();
+        assert_eq!(simple.eval_if_bound(&scope, &[]).unwrap(), Some(Value::Int8(42)));
+
+        let missing = CompiledPlExpr::compile("NEW").unwrap();
+        assert!(!missing.has_record_or_dollar);
+        assert_eq!(missing.eval_if_bound(&scope, &[]).unwrap(), None);
+
+        let div_zero = CompiledPlExpr::compile("x / 0").unwrap();
+        assert!(div_zero.eval_if_bound(&scope, &[]).is_err());
     }
 }

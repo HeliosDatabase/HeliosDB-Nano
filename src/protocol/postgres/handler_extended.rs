@@ -4,9 +4,24 @@
 
 use super::handler::PgConnectionHandler;
 use super::messages::BackendMessage;
-use super::prepared::{decode_parameter, substitute_parameters, Portal, PortalState, PreparedStatement};
+use super::prepared::{decode_parameter, substitute_parameters, Portal, PortalState, PreparedStatement, WirePlan};
 use crate::{Error, Result, Value};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+enum ExecRows {
+    Owned(Vec<crate::Tuple>),
+    Shared(Arc<Vec<crate::Tuple>>),
+}
+
+impl ExecRows {
+    fn as_slice(&self) -> &[crate::Tuple] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(a) => a.as_slice(),
+        }
+    }
+}
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     #[allow(clippy::similar_names)]
@@ -358,10 +373,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     ) -> Result<()> {
         tracing::debug!("Bind portal '{}' to statement '{}'", portal_name, statement_name);
 
-        // Get prepared statement
+        // Get prepared statement (borrow without cloning)
         let statement = self
             .prepared_statements
-            .get_statement(&statement_name)?
+            .get_statement_ref(&statement_name)
             .ok_or_else(|| Error::prepared_statement_missing(&statement_name))?;
 
         // Validate parameter count
@@ -422,10 +437,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             )));
         }
 
-        // Get statement
-        let statement = self
+        // Get statement handle and precomputed default all-text wire plan
+        let (statement, mut default_text_wire_plan) = self
             .prepared_statements
-            .get_statement(&portal.statement_name)?
+            .get_statement_with_plan(&portal.statement_name)
             .ok_or_else(|| Error::prepared_statement_missing(&portal.statement_name))?;
 
         if let PortalState::Suspended {
@@ -449,11 +464,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     .update_portal_state(&portal_name, PortalState::Complete)?;
                 (remaining, false)
             };
-            let plan = super::codec::wire_plan(
-                &Self::execute_result_schema(&statement, &to_send),
-                &portal.result_formats,
-            );
-            self.send_data_rows_with_formats(&to_send, &plan).await?;
+            let owned_plan;
+            let plan: &[super::codec::ColumnCodec] = if let Some(cached) =
+                Self::reusable_text_wire_plan(&statement, &portal.result_formats, default_text_wire_plan.as_deref())
+            {
+                cached
+            } else {
+                owned_plan = super::codec::wire_plan(
+                    &Self::execute_result_schema(&statement, &to_send),
+                    &portal.result_formats,
+                );
+                &owned_plan
+            };
+            self.send_data_rows_with_formats(&to_send, plan).await?;
             if suspended_again {
                 self.send_message(BackendMessage::PortalSuspended).await?;
             } else {
@@ -643,7 +666,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         }
 
         // Decision 2(h): before anything runs.
-        let statement = self.revalidate_result_shape(statement, &portal)?;
+        let statement = self.revalidate_result_shape(statement, &portal, &mut default_text_wire_plan)?;
 
         // Convert parameters from wire format to Value
         let mut param_values = Vec::new();
@@ -736,8 +759,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     // directly against the catalog-emulated result.
                     self.prepared_statements
                         .update_portal_state(&portal_name, PortalState::Complete)?;
-                    let plan = super::codec::wire_plan(&catalog_result.0, &portal.result_formats);
-                    self.send_data_rows_with_formats(&catalog_result.1, &plan).await?;
+                    let owned_plan;
+                    let plan: &[super::codec::ColumnCodec] = if let Some(cached) = Self::reusable_text_wire_plan(
+                        &statement,
+                        &portal.result_formats,
+                        default_text_wire_plan.as_deref(),
+                    )
+                    .filter(|_| {
+                        statement.result_schema.as_ref().is_some_and(|s| {
+                            s.columns.len() == catalog_result.0.columns.len()
+                                && s.columns
+                                    .iter()
+                                    .zip(&catalog_result.0.columns)
+                                    .all(|(a, b)| a.data_type == b.data_type)
+                        })
+                    }) {
+                        cached
+                    } else {
+                        owned_plan = super::codec::wire_plan(&catalog_result.0, &portal.result_formats);
+                        &owned_plan
+                    };
+                    self.send_data_rows_with_formats(&catalog_result.1, plan).await?;
                     let tag = format!("SELECT {}", catalog_result.1.len());
                     self.send_command_complete(&tag).await?;
                     return Ok(());
@@ -757,14 +799,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 && !super::handler::is_plain_explain(&statement.query)
                 && !crate::sql::Parser::is_show_branches(statement.query.trim());
             let results = if can_wire_cache {
-                if let Some((cached_rows, _)) = super::result_cache::probe(
+                if let Some((cached_rows, _)) = super::result_cache::probe_with_local(
+                    &mut self.local_wire_cache,
                     &self.database,
                     self.session_id,
                     self.transaction_status,
                     self.implicit_transaction,
                     &statement.query,
                 ) {
-                    (*cached_rows).clone()
+                    ExecRows::Shared(cached_rows)
                 } else {
                     let cache_epoch = self.database.result_cache_epoch();
                     let pinned = super::handler::run_guarded(|| Ok::<_, Error>(self.pinned_plan_for(&statement)))?;
@@ -780,22 +823,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                                 .query_params_for_session(self.session_id, &statement.query, &param_values)
                         }
                     })?;
-                    let schema_arc = std::sync::Arc::new(Self::execute_result_schema(&statement, &fresh));
-                    super::result_cache::store(
+                    let fresh_arc = Arc::new(fresh);
+                    let schema_arc = Arc::new(Self::execute_result_schema(&statement, &fresh_arc));
+                    super::result_cache::store_with_local(
+                        &mut self.local_wire_cache,
                         &self.database,
                         self.session_id,
                         self.transaction_status,
                         self.implicit_transaction,
                         &statement.query,
-                        &fresh,
+                        Arc::clone(&fresh_arc),
                         &schema_arc,
                         cache_epoch,
                     );
-                    fresh
+                    ExecRows::Shared(fresh_arc)
                 }
             } else {
                 let pinned = super::handler::run_guarded(|| Ok::<_, Error>(self.pinned_plan_for(&statement)))?;
-                super::handler::run_guarded(|| match &pinned {
+                let fresh = super::handler::run_guarded(|| match &pinned {
                     Some(pinned) => self.database.query_params_for_session_with_plan(
                         self.session_id,
                         &statement.query,
@@ -805,43 +850,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     None => self
                         .database
                         .query_params_for_session(self.session_id, &statement.query, &param_values),
-                })?
+                })?;
+                ExecRows::Owned(fresh)
             };
 
             // Handle max_rows limit
+            let results_slice = results.as_slice();
             let mut portal_suspended = false;
-            let results_to_send = if max_rows > 0 {
+            let results_to_send: &[crate::Tuple] = if max_rows > 0 && results_slice.len() > max_rows as usize {
                 let max = max_rows as usize;
-                if results.len() > max {
-                    // Portal suspended - cache remaining results
-                    let (to_send, remaining) = results.split_at(max);
-                    self.prepared_statements.update_portal_state(
-                        &portal_name,
-                        PortalState::Suspended {
-                            rows_returned: max,
-                            cached_results: Some(remaining.to_vec()),
-                        },
-                    )?;
-                    portal_suspended = true;
-                    to_send.to_vec()
-                } else {
-                    self.prepared_statements
-                        .update_portal_state(&portal_name, PortalState::Complete)?;
-                    results
-                }
+                // Portal suspended - cache remaining results
+                let (to_send, remaining) = results_slice.split_at(max);
+                self.prepared_statements.update_portal_state(
+                    &portal_name,
+                    PortalState::Suspended {
+                        rows_returned: max,
+                        cached_results: Some(remaining.to_vec()),
+                    },
+                )?;
+                portal_suspended = true;
+                to_send
             } else {
                 self.prepared_statements
                     .update_portal_state(&portal_name, PortalState::Complete)?;
-                results
+                results_slice
             };
 
             // In extended protocol, RowDescription was already sent during Describe.
             // Execute only sends DataRows and CommandComplete (or PortalSuspended).
-            let plan = super::codec::wire_plan(
-                &Self::execute_result_schema(&statement, &results_to_send),
-                &portal.result_formats,
-            );
-            self.send_data_rows_with_formats(&results_to_send, &plan).await?;
+            let owned_plan;
+            let plan: &[super::codec::ColumnCodec] = if let Some(cached) =
+                Self::reusable_text_wire_plan(&statement, &portal.result_formats, default_text_wire_plan.as_deref())
+            {
+                cached
+            } else {
+                owned_plan = super::codec::wire_plan(
+                    &Self::execute_result_schema(&statement, results_to_send),
+                    &portal.result_formats,
+                );
+                &owned_plan
+            };
+            self.send_data_rows_with_formats(results_to_send, plan).await?;
 
             if portal_suspended {
                 self.send_message(BackendMessage::PortalSuspended).await?;
@@ -1083,7 +1132,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 // Describe a prepared statement
                 let statement = self
                     .prepared_statements
-                    .get_statement(&name)?
+                    .get_statement_arc(&name)
                     .ok_or_else(|| Error::prepared_statement_missing(&name))?;
                 let statement = self.refresh_result_schema(statement)?;
 
@@ -1113,15 +1162,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             }
             DescribeTarget::Portal => {
                 // Describe a portal
-                let portal = self
-                    .prepared_statements
-                    .get_portal(&name)?
-                    .ok_or_else(|| Error::query_execution(format!("Portal '{}' not found", name)))?;
+                let (portal_statement_name, portal_result_formats) = {
+                    let portal = self
+                        .prepared_statements
+                        .get_portal_ref(&name)
+                        .ok_or_else(|| Error::query_execution(format!("Portal '{}' not found", name)))?;
+                    (portal.statement_name.clone(), portal.result_formats.clone())
+                };
 
                 let statement = self
                     .prepared_statements
-                    .get_statement(&portal.statement_name)?
-                    .ok_or_else(|| Error::prepared_statement_missing(&portal.statement_name))?;
+                    .get_statement_arc(&portal_statement_name)
+                    .ok_or_else(|| Error::prepared_statement_missing(&portal_statement_name))?;
                 let statement = self.refresh_result_schema(statement)?;
 
                 // Send RowDescription or NoData. It binds this portal; the
@@ -1130,7 +1182,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     .set_portal_described(&name, statement.result_schema.clone())?;
                 if let Some(schema) = &statement.result_schema {
                     let fields =
-                        super::handler::schema_to_field_descriptions_with_formats(schema, &portal.result_formats);
+                        super::handler::schema_to_field_descriptions_with_formats(schema, &portal_result_formats);
                     self.send_message(BackendMessage::RowDescription { fields }).await?;
                 } else {
                     self.send_message(BackendMessage::NoData).await?;
@@ -1223,7 +1275,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     /// Describe's half of decision 2(h): the row description it is about to send
     /// is the statement's shape now, so a client that Describes again has adopted
     /// the change.
-    fn refresh_result_schema(&mut self, mut statement: PreparedStatement) -> Result<PreparedStatement> {
+    fn refresh_result_schema(&mut self, mut statement: Arc<PreparedStatement>) -> Result<Arc<PreparedStatement>> {
         if let Some((fresh, stamp, scope)) = self.fresh_result_schema(&statement) {
             self.adopt_result_schema(&mut statement, fresh, stamp, scope)?;
         }
@@ -1244,9 +1296,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     /// says the plan contradicts it, and the wire writers check the rows' width.
     fn revalidate_result_shape(
         &mut self,
-        mut statement: PreparedStatement,
+        mut statement: Arc<PreparedStatement>,
         portal: &Portal,
-    ) -> Result<PreparedStatement> {
+        default_text_wire_plan: &mut Option<Arc<WirePlan>>,
+    ) -> Result<Arc<PreparedStatement>> {
         if statement.is_catalog != Some(false) || statement.result_schema.is_none() {
             return Ok(statement);
         }
@@ -1275,6 +1328,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         }
         if let Some((fresh, stamp, scope)) = fresh {
             self.adopt_result_schema(&mut statement, fresh, stamp, scope)?;
+            *default_text_wire_plan = self
+                .prepared_statements
+                .get_statement_with_plan(&statement.name)
+                .and_then(|(_, plan)| plan);
         }
         let formats = portal.result_formats.len();
         if formats > 1 && portal.shape.width_at_bind == Some(formats) {
@@ -1293,18 +1350,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     /// `fresh` becomes `statement`'s result schema, here and in the stored statement.
     fn adopt_result_schema(
         &mut self,
-        statement: &mut PreparedStatement,
+        statement: &mut Arc<PreparedStatement>,
         fresh: crate::Schema,
         stamp: (u64, u64),
         scope: Option<String>,
     ) -> Result<()> {
         self.prepared_statements
             .set_result_schema(&statement.name, fresh.clone(), stamp, scope.clone())?;
-        statement.result_schema = Some(fresh);
-        statement.result_shape.stamp = stamp;
-        statement.result_shape.scope = scope;
-        statement.result_shape.synthesised = false;
+        if let Some(updated) = self.prepared_statements.get_statement_arc(&statement.name) {
+            *statement = updated;
+        } else {
+            let stmt = Arc::make_mut(statement);
+            stmt.result_schema = Some(fresh);
+            stmt.result_shape.stamp = stamp;
+            stmt.result_shape.scope = scope;
+            stmt.result_shape.synthesised = false;
+        }
         Ok(())
+    }
+
+    fn reusable_text_wire_plan<'a>(
+        statement: &PreparedStatement,
+        result_formats: &[i16],
+        default_text_wire_plan: Option<&'a WirePlan>,
+    ) -> Option<&'a [super::codec::ColumnCodec]> {
+        if statement.result_shape.synthesised || !result_formats.iter().all(|&f| f == 0) {
+            return None;
+        }
+        let schema = statement.result_schema.as_ref()?;
+        let plan = default_text_wire_plan?;
+        (schema.columns.len() == plan.len()).then_some(plan.as_slice())
     }
 
     /// The same column names and types, in the same order.

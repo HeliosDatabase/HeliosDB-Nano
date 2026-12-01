@@ -1,0 +1,16 @@
+### Added
+
+- **Per-connection L1 wire result cache (`src/protocol/postgres/result_cache.rs`)**: Added `LocalWireCache` (session/format/epoch-isolated 64-entry LRU) checked before the 16-shard `GlobalWireCache` on eligible autocommit Simple and parameterless Extended `SELECT`s, backed by shared `Arc<Vec<Tuple>>` entries and global reset/epoch invalidation.
+- **Pure-compute `DO` fast path & tight-loop PL/pgSQL optimizations (`src/sql/procedural/{ast,runtime,compiled_expr}.rs`, `src/lib.rs`)**: Added `ProceduralBlock::is_pure_compute`, empty-alias fast path in `VariableScope`, in-place scalar `try_set_same_type` assignment, 64-iteration `loop_tick` cancel/timeout check amortization, `CompiledPlExpr::eval_if_bound` scope-guard bypass, and zero-transaction/zero-WAL-fsync execution for pure-compute autocommit `DO` blocks under `durable_commit = true`.
+- **PostgreSQL 16–18 compatibility additions & SQL `jsonb` subscripting (`src/sql/{pg_compat_funcs,evaluator,type_inference,logical_plan,planner}.rs`, `src/sql/executor/{aggregate,window}.rs`)**: Added `uuidv7([interval])`, `uuidv4()`, `uuid_extract_version`, `uuid_extract_timestamp`, `date_bin`, `array_sort`, `array_reverse`, `array_shuffle`, `array_sample`, `any_value` aggregate/window support (with `FILTER`), and `jsonb` subscripting (`doc['k'][-1]`, distinguishing JSON `null` from missing keys while rejecting plain `json`).
+
+### Changed
+
+- **PGWire Extended hot path & I/O buffering (`src/protocol/postgres/{prepared,handler,handler_extended}.rs`)**: Stored `Arc<PreparedStatement>` with precomputed default all-text `WirePlan` inside `PreparedStatementManager` (`StoredStatement`) to eliminate per-`Execute` statement clones and wire-plan rebuilds; enlarged `PgConnectionHandler` `BufWriter` to 32 KiB and `write_buf` to 16 KiB.
+- **Storage filters, Nullable Range-TopK, & filtered SIMD aggregation (`src/storage/{engine,range_topk,art_index,art_manager}.rs`, `src/sql/executor/{mod,scan}.rs`)**: Enabled hybrid Ribbon filters (`set_hybrid_ribbon_filter(14.0, 1)`) on bottommost SSTs, removed the `nullable` bailout from `Range-TopK` (`M5`) with exact PostgreSQL `NULLS FIRST|LAST` ordering, added widening `CAST(int2|int4 AS BIGINT)` support + catalog row-count parallel fallback + filtered single-integer-predicate AVX2 aggregation (`M3`), and added `O(1)` dense-integer range count rejection (`guarded_range_row_ids`) without `Vec<u8>` key cloning.
+- **DML & parameter inference parity (`src/lib.rs`, `src/protocol/postgres/param_infer.rs`)**: Switched `try_fast_prepared_dml` to `session_txns_block_fast_inserts()` and aligned `apply_update` numeric arithmetic OID inference with `apply_expr`.
+
+### Fixed
+
+- **Extended-protocol `COPY FROM STDIN` (`src/protocol/postgres/handler.rs`)**: Ignored `FrontendMessage::Flush` and `FrontendMessage::Sync` inside both text/CSV and binary `COPY FROM STDIN` loops (matching PostgreSQL `CopyGetData`), unblocking `tokio_postgres::Client::copy_in` which pipelines `Bind + Execute + Sync`.
+- **Extended `SUM(INT2|INT4)` wire type mismatch (`src/sql/type_inference.rs`)**: Inferred `DataType::Int8` instead of `Int2`/`Int4` for `SUM` over `Int2`/`Int4` columns in `RowDescription`, resolving SQLSTATE `22P03` (`a INT8 value cannot be sent as INT4 (OID 23) in binary format`) under Extended protocol.

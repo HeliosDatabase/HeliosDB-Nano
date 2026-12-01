@@ -123,6 +123,29 @@ impl ProceduralBlock {
             not_found_watched: false,
         }
     }
+
+    /// Return `true` when this block performs only pure local scalar
+    /// computation and control flow: no `%ROWTYPE`, `%TYPE`, bound cursors,
+    /// SQL statements, dynamic execution, `PERFORM`, `CALL`, record-field
+    /// references, or exception/continue handlers.
+    pub fn is_pure_compute(&self) -> bool {
+        self.exception_handlers.is_empty()
+            && self.continue_handlers.is_empty()
+            && !self.not_found_watched
+            && self.declarations.iter().all(VariableDeclaration::is_pure_compute)
+            && self.statements.iter().all(ProceduralStatement::is_pure_compute)
+    }
+}
+
+fn is_pure_pl_expr(expr: &PlExpr) -> bool {
+    let text = expr.text.trim();
+    if text.is_empty() || expr.text == ROW_COUNT_EXPR {
+        return false;
+    }
+    expr.compiled
+        .get_or_init(|| super::compiled_expr::CompiledPlExpr::compile(text))
+        .as_ref()
+        .is_some_and(super::compiled_expr::CompiledPlExpr::is_pure_scalar)
 }
 
 impl Default for ProceduralBlock {
@@ -156,6 +179,15 @@ pub struct VariableDeclaration {
     /// `name ALIAS FOR target`: binds `name` directly to `$n` or another variable.
     #[serde(default)]
     pub alias_for: Option<String>,
+}
+
+impl VariableDeclaration {
+    fn is_pure_compute(&self) -> bool {
+        self.cursor.is_none()
+            && self.rowtype_table.is_none()
+            && self.copied_type.is_none()
+            && self.default.as_ref().is_none_or(is_pure_pl_expr)
+    }
 }
 
 /// A bound cursor variable's declaration: `CURSOR [(arguments)] FOR query`.
@@ -366,6 +398,95 @@ pub enum ProceduralStatement {
     },
 }
 
+impl ProceduralStatement {
+    fn is_pure_compute(&self) -> bool {
+        match self {
+            ProceduralStatement::Assignment { target, value } => !target.contains('.') && is_pure_pl_expr(value),
+            ProceduralStatement::If {
+                condition,
+                then_block,
+                elsif_branches,
+                else_block,
+            } => {
+                is_pure_pl_expr(condition)
+                    && then_block.iter().all(Self::is_pure_compute)
+                    && elsif_branches
+                        .iter()
+                        .all(|(cond, stmts)| is_pure_pl_expr(cond) && stmts.iter().all(Self::is_pure_compute))
+                    && else_block
+                        .as_ref()
+                        .is_none_or(|stmts| stmts.iter().all(Self::is_pure_compute))
+            }
+            ProceduralStatement::Case {
+                when_branches,
+                else_block,
+            } => {
+                when_branches
+                    .iter()
+                    .all(|(cond, stmts)| is_pure_pl_expr(cond) && stmts.iter().all(Self::is_pure_compute))
+                    && else_block
+                        .as_ref()
+                        .is_none_or(|stmts| stmts.iter().all(Self::is_pure_compute))
+            }
+            ProceduralStatement::Loop { label: _, body } => body.iter().all(Self::is_pure_compute),
+            ProceduralStatement::While {
+                label: _,
+                condition,
+                body,
+            } => is_pure_pl_expr(condition) && body.iter().all(Self::is_pure_compute),
+            ProceduralStatement::Repeat {
+                label: _,
+                body,
+                until_condition,
+            } => is_pure_pl_expr(until_condition) && body.iter().all(Self::is_pure_compute),
+            ProceduralStatement::ForNumeric {
+                label: _,
+                variable,
+                lower_bound,
+                upper_bound,
+                step,
+                reverse: _,
+                body,
+            } => {
+                !variable.contains('.')
+                    && is_pure_pl_expr(lower_bound)
+                    && is_pure_pl_expr(upper_bound)
+                    && step.as_ref().is_none_or(is_pure_pl_expr)
+                    && body.iter().all(Self::is_pure_compute)
+            }
+            ProceduralStatement::Exit {
+                label: _,
+                when_condition,
+            }
+            | ProceduralStatement::Continue {
+                label: _,
+                when_condition,
+            } => when_condition.as_ref().is_none_or(is_pure_pl_expr),
+            ProceduralStatement::Return { value } => value.as_ref().is_none_or(is_pure_pl_expr),
+            ProceduralStatement::Block(inner) => inner.is_pure_compute(),
+            ProceduralStatement::Null => true,
+            ProceduralStatement::SimpleCase { .. }
+            | ProceduralStatement::ForQuery { .. }
+            | ProceduralStatement::ForExecute { .. }
+            | ProceduralStatement::ForEachArray { .. }
+            | ProceduralStatement::ReturnNext { .. }
+            | ProceduralStatement::ReturnQuery { .. }
+            | ProceduralStatement::ReturnQueryExecute { .. }
+            | ProceduralStatement::Assert { .. }
+            | ProceduralStatement::GetDiagnostics { .. }
+            | ProceduralStatement::Raise { .. }
+            | ProceduralStatement::Execute { .. }
+            | ProceduralStatement::ExecuteDynamic { .. }
+            | ProceduralStatement::Print { .. }
+            | ProceduralStatement::SelectInto { .. }
+            | ProceduralStatement::OpenCursor { .. }
+            | ProceduralStatement::FetchCursor { .. }
+            | ProceduralStatement::CloseCursor { .. }
+            | ProceduralStatement::Call { .. } => false,
+        }
+    }
+}
+
 /// RAISE severity level
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RaiseLevel {
@@ -543,5 +664,71 @@ mod tests {
 
         assert!(decl.is_constant);
         assert!(decl.not_null);
+    }
+
+    #[test]
+    fn test_is_pure_compute() {
+        let make_decl = |name: &str, default: Option<&str>| VariableDeclaration {
+            name: name.to_string(),
+            data_type: Some(DataType::Int8),
+            default: default.map(PlExpr::new),
+            is_constant: false,
+            not_null: false,
+            cursor: None,
+            rowtype_table: None,
+            copied_type: None,
+            alias_for: None,
+        };
+
+        let mut pure_block = ProceduralBlock::new();
+        pure_block.declarations.push(make_decl("acc", Some("0")));
+        pure_block.statements.push(ProceduralStatement::ForNumeric {
+            label: None,
+            variable: "i".to_string(),
+            lower_bound: PlExpr::new("1"),
+            upper_bound: PlExpr::new("10"),
+            step: None,
+            reverse: false,
+            body: vec![ProceduralStatement::Assignment {
+                target: "acc".to_string(),
+                value: PlExpr::new("acc + i"),
+            }],
+        });
+        pure_block.statements.push(ProceduralStatement::Return {
+            value: Some(PlExpr::new("acc")),
+        });
+        assert!(pure_block.is_pure_compute());
+
+        let mut rowtype_block = pure_block.clone();
+        rowtype_block.declarations = vec![VariableDeclaration {
+            rowtype_table: Some("users".to_string()),
+            ..make_decl("rec", None)
+        }];
+        assert!(!rowtype_block.is_pure_compute());
+
+        let mut sql_default = pure_block.clone();
+        sql_default.declarations = vec![make_decl("acc", Some("(SELECT count(*) FROM users)"))];
+        assert!(!sql_default.is_pure_compute());
+
+        let mut with_sql_stmt = pure_block.clone();
+        with_sql_stmt.statements.push(ProceduralStatement::Execute {
+            sql: "SELECT 1".to_string(),
+            into_variables: Vec::new(),
+            strict: false,
+        });
+        assert!(!with_sql_stmt.is_pure_compute());
+
+        let mut with_exc = pure_block.clone();
+        with_exc.exception_handlers.push(ExceptionHandler {
+            conditions: vec![ExceptionCondition::Others],
+            body: vec![ProceduralStatement::Null],
+        });
+        assert!(!with_exc.is_pure_compute());
+
+        let mut with_return_query = pure_block.clone();
+        with_return_query.statements.push(ProceduralStatement::ReturnQuery {
+            query: "SELECT 1".to_string(),
+        });
+        assert!(!with_return_query.is_pure_compute());
     }
 }

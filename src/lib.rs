@@ -4617,7 +4617,7 @@ impl EmbeddedDatabase {
         params: &[Value],
         session_txn: Option<&storage::Transaction>,
     ) -> Option<Result<u64>> {
-        if session_txn.is_some() || self.in_transaction() || self.any_session_txns() {
+        if session_txn.is_some() || self.in_transaction() || self.session_txns_block_fast_inserts() {
             return None;
         }
         let source_sql = self
@@ -8394,6 +8394,40 @@ impl EmbeddedDatabase {
             let out_values: Vec<Value> = outs.into_iter().map(|(_, _, val)| val).collect();
             Ok((0, vec![Tuple::new(out_values)]))
         }
+    }
+
+    /// Execute a pure-compute autocommit `DO` block (no SQL, no cursors, no exception handlers)
+    /// without starting or wal-flushing a storage transaction.
+    fn try_execute_pure_autocommit_do(&self, sql: &str) -> Option<Result<u64>> {
+        if !sql::do_block::looks_like_do(sql) {
+            return None;
+        }
+        let (language, body) = match sql::do_block::parse_do(sql) {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Err(e) = sql::do_block::check_language(&language) {
+            return Some(Err(e));
+        }
+        let block = match sql::routine_cache::parsed_block(&body) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(Error::sql_parse(format!("syntax error in DO block: {e}")))),
+        };
+        if !block.is_pure_compute() {
+            return None;
+        }
+        let plan = sql::LogicalPlan::Do { language, body };
+        if let Err(e) = crate::privileges::ownership::admit(&self.storage, &plan) {
+            return Some(Err(e));
+        }
+        Some(offload_statement(|| {
+            self.function_registry
+                .execute_anonymous_block(&block, |_| {
+                    Err(Error::internal("pure compute DO block unexpectedly executed SQL"))
+                })
+                .map(|()| 0)
+        }))
     }
 
     /// `DO [LANGUAGE plpgsql] $$ … $$`, both executor families: the block runs
@@ -15442,7 +15476,13 @@ impl EmbeddedDatabase {
                             (offload_statement(|| self.execute_with_implicit_transaction(sql)), false)
                         }
                     }
-                    _ => (offload_statement(|| self.execute_with_implicit_transaction(sql)), false),
+                    _ => {
+                        if let Some(result) = self.try_execute_pure_autocommit_do(sql) {
+                            (result, true)
+                        } else {
+                            (offload_statement(|| self.execute_with_implicit_transaction(sql)), false)
+                        }
+                    }
                 }
             }
         };
@@ -23473,11 +23513,19 @@ impl EmbeddedDatabase {
         plan: &sql::LogicalPlan,
         session_txn: Option<&storage::Transaction>,
     ) -> bool {
-        matches!(
-            plan,
-            sql::LogicalPlan::Call { .. } | sql::LogicalPlan::MergeInto { .. } | sql::LogicalPlan::Do { .. }
-        ) && session_txn.is_none()
-            && !self.global_txn_visible()
+        if session_txn.is_some() || self.global_txn_visible() {
+            return false;
+        }
+        match plan {
+            sql::LogicalPlan::Call { .. } | sql::LogicalPlan::MergeInto { .. } => true,
+            sql::LogicalPlan::Do { language, body } => !Self::do_plan_is_pure_compute(language, body),
+            _ => false,
+        }
+    }
+
+    fn do_plan_is_pure_compute(language: &str, body: &str) -> bool {
+        sql::do_block::check_language(language).is_ok()
+            && sql::routine_cache::parsed_block(body).is_ok_and(|b| b.is_pure_compute())
     }
 
     /// Run one params-family plan inside an implicit statement transaction —
@@ -25707,7 +25755,7 @@ impl EmbeddedDatabase {
             sql::LogicalPlan::Do { language, body } => {
                 // Params family: the caller's transaction is found as for `CALL`
                 // above (an autocommit DO gets an implicit one first:
-                // `params_call_needs_implicit_transaction`).
+                // `params_call_needs_implicit_transaction`, unless pure compute).
                 let mut _do_txn_guard = None;
                 let caller_txn: Option<&storage::Transaction> = match session_txn {
                     Some(txn) => Some(txn),
@@ -25717,15 +25765,23 @@ impl EmbeddedDatabase {
                     }
                     None => None,
                 };
-                let Some(caller_txn) = caller_txn else {
-                    return Err(Error::query_execution(
+                if let Some(caller_txn) = caller_txn {
+                    let count = self.execute_do_plan(language, body, caller_txn)?;
+                    Ok((count, Vec::new()))
+                } else if Self::do_plan_is_pure_compute(language, body) {
+                    let block = sql::routine_cache::parsed_block(body)
+                        .map_err(|e| Error::sql_parse(format!("syntax error in DO block: {e}")))?;
+                    self.function_registry.execute_anonymous_block(&block, |_| {
+                        Err(Error::internal("pure compute DO block unexpectedly executed SQL"))
+                    })?;
+                    Ok((0, Vec::new()))
+                } else {
+                    Err(Error::query_execution(
                         "the DO block was NOT executed: it must run inside the calling transaction, \
                          and this caller is already holding the global transaction lock across its \
                          statement (a trigger body, or a re-entrant call)",
-                    ));
-                };
-                let count = self.execute_do_plan(language, body, caller_txn)?;
-                Ok((count, Vec::new()))
+                    ))
+                }
             }
             // ---- Routine DDL, params family ----
             //

@@ -561,6 +561,7 @@ fn compile_plan(plan: &LogicalPlan) -> std::result::Result<IncrementalPlan, &'st
                 AggregateFunction::JsonAgg | AggregateFunction::ArrayAgg | AggregateFunction::StringAgg { .. } => {
                     return Err("collection_aggregate")
                 }
+                AggregateFunction::AnyValue => return Err("any_value_aggregate"),
             };
             agg_specs.push(AggSpec { kind });
         }

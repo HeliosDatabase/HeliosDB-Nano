@@ -407,6 +407,11 @@ impl AggregateOperator {
                             .max_by(|a, b| compare_values(a, b))
                             .unwrap_or(Value::Null))
                     }
+                    AggregateFunction::AnyValue => {
+                        // SQL standard / PG 16: ANY_VALUE returns an arbitrary non-NULL
+                        // value from the group, or NULL if no non-NULL input exists.
+                        Ok(values.into_iter().next().unwrap_or(Value::Null))
+                    }
                     AggregateFunction::JsonAgg => {
                         // JSON_AGG collects all values into a JSON array
                         use serde_json::json;
@@ -587,10 +592,11 @@ impl AggregateOperator {
         use crate::sql::{AggregateFunction, LogicalExpr};
         aggr_exprs.iter().all(|expr| {
             matches!(expr,
-                LogicalExpr::AggregateFunction { fun, distinct: false, .. }
-                if matches!(fun,
+                LogicalExpr::AggregateFunction { fun, args, distinct: false }
+                if args.len() == 1 && matches!(fun,
                     AggregateFunction::Count | AggregateFunction::Sum |
-                    AggregateFunction::Avg | AggregateFunction::Min | AggregateFunction::Max
+                    AggregateFunction::Avg | AggregateFunction::Min |
+                    AggregateFunction::Max | AggregateFunction::AnyValue
                 )
             )
         })
@@ -711,6 +717,7 @@ impl AggregateOperator {
                         AggregateFunction::Avg => StreamingAccumulator::Avg { sum: 0.0, count: 0 },
                         AggregateFunction::Min => StreamingAccumulator::Min(None),
                         AggregateFunction::Max => StreamingAccumulator::Max(None),
+                        AggregateFunction::AnyValue => StreamingAccumulator::AnyValue(None),
                         _ => StreamingAccumulator::Count(0), // unreachable due to all_streamable check
                     }
                 } else {
@@ -935,6 +942,7 @@ enum StreamingAccumulator {
     Avg { sum: f64, count: u64 },
     Min(Option<crate::Value>),
     Max(Option<crate::Value>),
+    AnyValue(Option<crate::Value>),
 }
 
 impl StreamingAccumulator {
@@ -1076,6 +1084,11 @@ impl StreamingAccumulator {
                     }
                 }
             }
+            Self::AnyValue(ref mut current) => {
+                if current.is_none() && !matches!(val, Value::Null) {
+                    *current = Some(val.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -1097,9 +1110,8 @@ impl StreamingAccumulator {
                     Ok(Value::Float8(sum / count as f64))
                 }
             }
-            // SQL standard: MIN/MAX on empty set returns NULL
-            Self::Min(v) => Ok(v.unwrap_or(Value::Null)),
-            Self::Max(v) => Ok(v.unwrap_or(Value::Null)),
+            // SQL standard: MIN/MAX/ANY_VALUE on empty set returns NULL
+            Self::Min(v) | Self::Max(v) | Self::AnyValue(v) => Ok(v.unwrap_or(Value::Null)),
         }
     }
 }

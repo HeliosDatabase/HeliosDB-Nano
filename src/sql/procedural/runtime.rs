@@ -75,8 +75,10 @@ impl VariableScope {
 
     /// Get a variable's value (searches parent scopes)
     pub fn get(&self, name: &str) -> Option<&Variable> {
-        if let Some(target) = self.aliases.get(&name.to_ascii_lowercase()) {
-            return self.get(target);
+        if !self.aliases.is_empty() {
+            if let Some(target) = self.aliases.get(&name.to_ascii_lowercase()) {
+                return self.get(target);
+            }
         }
         if let Some(var) = self.variables.get(name) {
             Some(var)
@@ -98,8 +100,10 @@ impl VariableScope {
             if let Some((declared, var)) = self.variables.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
                 return Some((declared.as_str(), var));
             }
-            if let Some(target) = self.aliases.get(&name.to_ascii_lowercase()) {
-                return self.find(target, false);
+            if !self.aliases.is_empty() {
+                if let Some(target) = self.aliases.get(&name.to_ascii_lowercase()) {
+                    return self.find(target, false);
+                }
             }
         }
         self.parent.as_ref().and_then(|parent| parent.find(name, exact))
@@ -107,8 +111,10 @@ impl VariableScope {
 
     /// Set a variable's value (searches parent scopes)
     pub fn set(&mut self, name: &str, value: Value) -> Result<()> {
-        if let Some(target) = self.aliases.get(&name.to_ascii_lowercase()).cloned() {
-            return self.set(&target, value);
+        if !self.aliases.is_empty() {
+            if let Some(target) = self.aliases.get(&name.to_ascii_lowercase()).cloned() {
+                return self.set(&target, value);
+            }
         }
         if let Some(var) = self.variables.get_mut(name) {
             if var.is_constant {
@@ -126,6 +132,53 @@ impl VariableScope {
             parent.set(name, value)
         } else {
             Err(Error::query_execution(format!("Variable '{}' not declared", name)))
+        }
+    }
+
+    /// Fast in-place assignment when `name` matches an exact variable key,
+    /// no aliases exist along the lookup path, the variable is mutable, and
+    /// `value` already matches the declared scalar `DataType`.
+    pub fn try_set_same_type(&mut self, name: &str, value: &Value) -> bool {
+        if !self.aliases.is_empty() {
+            return false;
+        }
+        if let Some(var) = self.variables.get_mut(name) {
+            if var.is_constant || (var.not_null && matches!(value, Value::Null)) {
+                return false;
+            }
+            match (value, &var.data_type) {
+                (Value::Int4(v), Some(DataType::Int4)) => {
+                    var.value = Value::Int4(*v);
+                    true
+                }
+                (Value::Int8(v), Some(DataType::Int8)) => {
+                    var.value = Value::Int8(*v);
+                    true
+                }
+                (Value::Float8(v), Some(DataType::Float8)) => {
+                    var.value = Value::Float8(*v);
+                    true
+                }
+                (Value::Boolean(v), Some(DataType::Boolean)) => {
+                    var.value = Value::Boolean(*v);
+                    true
+                }
+                (Value::String(s), Some(DataType::Text)) => {
+                    if let Value::String(existing) = &mut var.value {
+                        existing.clone_from(s);
+                    } else {
+                        var.value = Value::String(s.clone());
+                    }
+                    true
+                }
+                _ => false,
+            }
+        } else if !self.variables.is_empty() && self.variables.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+            false
+        } else if let Some(ref mut parent) = self.parent {
+            parent.try_set_same_type(name, value)
+        } else {
+            false
         }
     }
 }
@@ -480,7 +533,11 @@ impl ProceduralExecutor {
             .compiled
             .get_or_init(|| super::compiled_expr::CompiledPlExpr::compile(text))
         {
-            if compiled.can_eval_in_scope(&ctx.scope, |decl| pg_ext::is_record(ctx, decl)) {
+            if !pg_ext::has_records(ctx) && !compiled.has_record_or_dollar {
+                if let Some(val) = compiled.eval_if_bound(&ctx.scope, &ctx.positional_params)? {
+                    return Ok(val);
+                }
+            } else if compiled.can_eval_in_scope(&ctx.scope, |decl| pg_ext::is_record(ctx, decl)) {
                 return compiled.eval(&ctx.scope, &ctx.positional_params);
             }
         }
@@ -592,11 +649,6 @@ impl ProceduralExecutor {
     /// fails with SQLSTATE `57014` instead of hanging.
     fn loop_tick(ctx: &ExecutionContext<'_>, iterations: &mut u64) -> Result<()> {
         *iterations += 1;
-        if crate::session_take_cancel_request() {
-            return Err(Error::QueryCancelled(
-                "canceling statement due to user request".to_string(),
-            ));
-        }
         if ctx.max_loop_iterations > 0 && *iterations > ctx.max_loop_iterations {
             return Err(Error::sql_state(
                 "57014",
@@ -607,16 +659,23 @@ impl ProceduralExecutor {
                 ),
             ));
         }
-        let timeout_ms = match crate::session_statement_timeout_tls() {
-            Some(ms) => (ms > 0).then_some(ms),
-            None => ctx.default_statement_timeout_ms,
-        };
-        if let (Some(ms), Some(started)) = (timeout_ms, crate::statement_started_tls()) {
-            if started.elapsed() >= std::time::Duration::from_millis(ms) {
-                return Err(Error::query_timeout(format!(
-                    "canceling statement due to statement timeout ({} ms) in a routine loop",
-                    ms
-                )));
+        if (*iterations & 63) == 1 {
+            if crate::session_take_cancel_request() {
+                return Err(Error::QueryCancelled(
+                    "canceling statement due to user request".to_string(),
+                ));
+            }
+            let timeout_ms = match crate::session_statement_timeout_tls() {
+                Some(ms) => (ms > 0).then_some(ms),
+                None => ctx.default_statement_timeout_ms,
+            };
+            if let (Some(ms), Some(started)) = (timeout_ms, crate::statement_started_tls()) {
+                if started.elapsed() >= std::time::Duration::from_millis(ms) {
+                    return Err(Error::query_timeout(format!(
+                        "canceling statement due to statement timeout ({} ms) in a routine loop",
+                        ms
+                    )));
+                }
             }
         }
         Ok(())
@@ -687,17 +746,19 @@ impl ProceduralExecutor {
                     }
                 } else {
                     let val = Self::eval_expr(value, ctx, "assignment")?;
-                    // The name as declared: an unquoted name matches in any case.
-                    let target = &pg_ext::declared_name(ctx, target).unwrap_or_else(|| target.clone());
-                    let declared = ctx
-                        .scope
-                        .get(target)
-                        .ok_or_else(|| Error::query_execution(format!("Variable '{}' not declared", target)))?
-                        .data_type
-                        .clone();
-                    let val = Self::cast_to_declared(ctx, val, declared.as_ref(), target)?;
-                    pg_ext::forget_record(ctx, target);
-                    ctx.scope.set(target, val)?;
+                    if pg_ext::has_records(ctx) || !ctx.scope.try_set_same_type(target, &val) {
+                        // The name as declared: an unquoted name matches in any case.
+                        let target = &pg_ext::declared_name(ctx, target).unwrap_or_else(|| target.clone());
+                        let declared = ctx
+                            .scope
+                            .get(target)
+                            .ok_or_else(|| Error::query_execution(format!("Variable '{}' not declared", target)))?
+                            .data_type
+                            .clone();
+                        let val = Self::cast_to_declared(ctx, val, declared.as_ref(), target)?;
+                        pg_ext::forget_record(ctx, target);
+                        ctx.scope.set(target, val)?;
+                    }
                 }
             }
 
@@ -1416,5 +1477,126 @@ mod tests {
 
         // Should find variable from parent
         assert!(child.get("outer").is_some());
+    }
+
+    #[test]
+    fn test_try_set_same_type() {
+        let mut scope = VariableScope::new();
+        scope
+            .declare(
+                "i".to_string(),
+                Variable {
+                    value: Value::Int4(1),
+                    data_type: Some(DataType::Int4),
+                    is_constant: false,
+                    not_null: false,
+                },
+            )
+            .unwrap();
+        scope
+            .declare(
+                "big".to_string(),
+                Variable {
+                    value: Value::Int8(1),
+                    data_type: Some(DataType::Int8),
+                    is_constant: false,
+                    not_null: false,
+                },
+            )
+            .unwrap();
+        scope
+            .declare(
+                "f".to_string(),
+                Variable {
+                    value: Value::Float8(1.5),
+                    data_type: Some(DataType::Float8),
+                    is_constant: false,
+                    not_null: false,
+                },
+            )
+            .unwrap();
+        scope
+            .declare(
+                "flag".to_string(),
+                Variable {
+                    value: Value::Boolean(false),
+                    data_type: Some(DataType::Boolean),
+                    is_constant: false,
+                    not_null: false,
+                },
+            )
+            .unwrap();
+        scope
+            .declare(
+                "s".to_string(),
+                Variable {
+                    value: Value::String("init".to_string()),
+                    data_type: Some(DataType::Text),
+                    is_constant: false,
+                    not_null: false,
+                },
+            )
+            .unwrap();
+        scope
+            .declare(
+                "c".to_string(),
+                Variable {
+                    value: Value::Int4(7),
+                    data_type: Some(DataType::Int4),
+                    is_constant: true,
+                    not_null: false,
+                },
+            )
+            .unwrap();
+        scope
+            .declare(
+                "nn".to_string(),
+                Variable {
+                    value: Value::Int4(9),
+                    data_type: Some(DataType::Int4),
+                    is_constant: false,
+                    not_null: true,
+                },
+            )
+            .unwrap();
+
+        assert!(scope.try_set_same_type("i", &Value::Int4(42)));
+        assert_eq!(scope.get("i").unwrap().value, Value::Int4(42));
+        assert!(scope.try_set_same_type("big", &Value::Int8(99)));
+        assert_eq!(scope.get("big").unwrap().value, Value::Int8(99));
+        assert!(scope.try_set_same_type("f", &Value::Float8(2.5)));
+        assert_eq!(scope.get("f").unwrap().value, Value::Float8(2.5));
+        assert!(scope.try_set_same_type("flag", &Value::Boolean(true)));
+        assert_eq!(scope.get("flag").unwrap().value, Value::Boolean(true));
+        assert!(scope.try_set_same_type("s", &Value::String("next".to_string())));
+        assert_eq!(scope.get("s").unwrap().value, Value::String("next".to_string()));
+
+        // Reject constant, null on NOT NULL, mismatched type, and undeclared.
+        assert!(!scope.try_set_same_type("c", &Value::Int4(8)));
+        assert!(!scope.try_set_same_type("nn", &Value::Null));
+        assert!(!scope.try_set_same_type("i", &Value::Int8(5)));
+        assert!(!scope.try_set_same_type("missing", &Value::Int4(1)));
+
+        // Inner scope case-insensitive shadow must fall back rather than update outer `i`.
+        let mut child = VariableScope::with_parent(scope);
+        child
+            .declare(
+                "I".to_string(),
+                Variable {
+                    value: Value::Int4(0),
+                    data_type: Some(DataType::Int4),
+                    is_constant: false,
+                    not_null: false,
+                },
+            )
+            .unwrap();
+        assert!(!child.try_set_same_type("i", &Value::Int4(123)));
+        assert!(child.try_set_same_type("big", &Value::Int8(555)));
+        assert_eq!(child.get("big").unwrap().value, Value::Int8(555));
+        assert_eq!(child.parent.as_ref().unwrap().get("i").unwrap().value, Value::Int4(42));
+
+        // Alias presence must fall back.
+        child.declare_alias("alias_big".to_string(), "big".to_string());
+        assert!(!child.try_set_same_type("big", &Value::Int8(777)));
     }
 }

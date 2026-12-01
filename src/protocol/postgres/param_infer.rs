@@ -432,11 +432,11 @@ impl ParamScope {
                 if let Expr::BinaryOp { left, op, right } = &assignment.value {
                     if is_safe_arith(op) {
                         if let Some(index) = placeholder_index(right) {
-                            if is_numeric_literal(left) {
+                            if is_numeric_literal(left) || self.operand_oid(left).is_some_and(is_numeric_oid) {
                                 set_oid(oids, index, col_oid);
                             }
                         } else if let Some(index) = placeholder_index(left) {
-                            if is_numeric_literal(right) {
+                            if is_numeric_literal(right) || self.operand_oid(right).is_some_and(is_numeric_oid) {
                                 set_oid(oids, index, col_oid);
                             }
                         }

@@ -973,6 +973,7 @@ impl IncrementalRefresher {
                     AggregateFunction::Avg => Value::Float8(0.0),
                     AggregateFunction::Min => Value::Null,
                     AggregateFunction::Max => Value::Null,
+                    AggregateFunction::AnyValue => Value::Null,
                     AggregateFunction::JsonAgg => Value::Json("[]".to_string()),
                     AggregateFunction::ArrayAgg => Value::Array(vec![]),
                     AggregateFunction::StringAgg { .. } => Value::String(String::new()),

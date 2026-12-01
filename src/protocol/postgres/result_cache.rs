@@ -112,6 +112,7 @@ struct GlobalWireCache {
     total_bytes: AtomicUsize,
     total_entries: AtomicUsize,
     evict_cursor: AtomicUsize,
+    reset_gen: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     puts: AtomicU64,
@@ -127,6 +128,7 @@ impl Default for GlobalWireCache {
             total_bytes: AtomicUsize::new(0),
             total_entries: AtomicUsize::new(0),
             evict_cursor: AtomicUsize::new(0),
+            reset_gen: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             puts: AtomicU64::new(0),
@@ -183,12 +185,60 @@ pub fn reset_wire_result_cache() {
     }
     c.total_bytes.store(0, Ordering::Relaxed);
     c.total_entries.store(0, Ordering::Relaxed);
+    c.reset_gen.fetch_add(1, Ordering::Release);
     c.hits.store(0, Ordering::Relaxed);
     c.misses.store(0, Ordering::Relaxed);
     c.puts.store(0, Ordering::Relaxed);
     c.evictions.store(0, Ordering::Relaxed);
     c.refused_bytes.store(0, Ordering::Relaxed);
     c.bypassed.store(0, Ordering::Relaxed);
+}
+
+const LOCAL_WIRE_CACHE_CAP: usize = 64;
+
+/// Session-level isolation attributes shared between L1 (`LocalWireCache`) and
+/// L2 (`WireCacheKey`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionCacheContext {
+    engine_instance: u64,
+    role: String,
+    row_security: bool,
+    search_path: Vec<String>,
+    branch: String,
+    wire_format: crate::session::scoped::WireFormatSettings,
+}
+
+fn session_cache_context(db: &EmbeddedDatabase, session_id: SessionId) -> Option<SessionCacheContext> {
+    let Ok(session_lock) = db.session_manager.get_session(session_id) else {
+        return None;
+    };
+    let (login_id, scoped, search_path) = {
+        let s = session_lock.read();
+        (s.login_identity.clone(), Arc::clone(&s.scoped), s.search_path.clone())
+    };
+
+    let role = if let Some(active_role) = scoped.access().role().or_else(|| scoped.access().authorization()) {
+        active_role.to_string()
+    } else if let Some(login) = login_id.as_deref().filter(|s| !s.is_empty()) {
+        login.to_string()
+    } else if scoped.access().is_network() {
+        "anonymous".to_string()
+    } else {
+        scoped.username()
+    };
+
+    let row_security = scoped.guc("row_security").and_then(|v| v.as_bool()).unwrap_or(true);
+    let branch = scoped.branch_name();
+    let wire_format = scoped.wire_format();
+
+    Some(SessionCacheContext {
+        engine_instance: db.storage.instance_id(),
+        role,
+        row_security,
+        search_path,
+        branch,
+        wire_format,
+    })
 }
 
 #[inline]
@@ -210,6 +260,179 @@ fn is_session_and_sql_eligible(
         && !EmbeddedDatabase::is_wire_cache_unfit_sql(sql)
 }
 
+#[inline]
+fn is_local_wire_eligible(
+    db: &EmbeddedDatabase,
+    session_id: SessionId,
+    txn_status: TransactionStatus,
+    implicit_txn: bool,
+    sql: &str,
+) -> bool {
+    is_session_and_sql_eligible(db, session_id, txn_status, implicit_txn, sql) && !db.session_schema_active(session_id)
+}
+
+#[derive(Clone)]
+struct LocalWireEntry {
+    sql: String,
+    rows: Arc<Vec<Tuple>>,
+    schema: Arc<Schema>,
+    bytes: usize,
+    epoch: ResultCacheEpoch,
+    context: SessionCacheContext,
+}
+
+/// Lock-free, connection-private L1 wire result cache (fronted by L2 [`GlobalWireCache`]).
+pub(crate) struct LocalWireCache {
+    entries: LruCache<u64, LocalWireEntry>,
+    total_bytes: usize,
+    reset_gen: u64,
+}
+
+impl Default for LocalWireCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalWireCache {
+    pub(crate) fn new() -> Self {
+        let cap = std::num::NonZeroUsize::new(LOCAL_WIRE_CACHE_CAP).unwrap_or(std::num::NonZeroUsize::MIN);
+        Self {
+            entries: LruCache::new(cap),
+            total_bytes: 0,
+            reset_gen: global_cache().reset_gen.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn sync_reset_gen(&mut self) {
+        let gen = global_cache().reset_gen.load(Ordering::Acquire);
+        if self.reset_gen != gen {
+            self.clear();
+            self.reset_gen = gen;
+        }
+    }
+
+    pub(crate) fn probe(
+        &mut self,
+        db: &EmbeddedDatabase,
+        session_id: SessionId,
+        txn_status: TransactionStatus,
+        implicit_txn: bool,
+        sql: &str,
+    ) -> Option<(Arc<Vec<Tuple>>, Arc<Schema>)> {
+        self.sync_reset_gen();
+        if self.entries.is_empty() || !is_local_wire_eligible(db, session_id, txn_status, implicit_txn, sql) {
+            return None;
+        }
+
+        let sql_hash = hash_sql(sql);
+        let current_epoch = db.result_cache_epoch();
+        {
+            let entry = self.entries.peek(&sql_hash)?;
+            if entry.epoch != current_epoch {
+                self.clear();
+                return None;
+            }
+            if entry.sql != sql {
+                return None;
+            }
+        }
+
+        let ctx = session_cache_context(db, session_id)?;
+        let (rows, schema) = {
+            let entry = self.entries.peek(&sql_hash)?;
+            if entry.context != ctx {
+                return None;
+            }
+            (Arc::clone(&entry.rows), Arc::clone(&entry.schema))
+        };
+
+        if db.privilege_precheck_for_session(session_id, sql).is_err() {
+            return None;
+        }
+        if db.enforce_session_result_limits(session_id, &rows).is_err() {
+            return None;
+        }
+
+        // Promote in LRU after all isolation and privilege checks pass.
+        let _ = self.entries.get(&sql_hash);
+        global_cache().hits.fetch_add(1, Ordering::Relaxed);
+        Some((rows, schema))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_arc(
+        &mut self,
+        db: &EmbeddedDatabase,
+        session_id: SessionId,
+        txn_status: TransactionStatus,
+        implicit_txn: bool,
+        sql: &str,
+        rows: &Arc<Vec<Tuple>>,
+        schema: &Arc<Schema>,
+        epoch_before: ResultCacheEpoch,
+    ) {
+        self.sync_reset_gen();
+        if !is_local_wire_eligible(db, session_id, txn_status, implicit_txn, sql) {
+            return;
+        }
+        if db.result_cache_epoch() != epoch_before {
+            return;
+        }
+        let perf = &db.storage.config().performance;
+        let max_total = perf.result_cache_max_bytes;
+        let max_entry = perf.result_cache_max_entry_bytes.min(max_total);
+        if max_entry == 0 {
+            return;
+        }
+        let schema_overhead = schema.columns.len().saturating_mul(48);
+        let approx =
+            EmbeddedDatabase::approx_rows_bytes(rows, max_entry.saturating_add(1)).saturating_add(schema_overhead);
+        if approx > max_entry {
+            return;
+        }
+        let Some(ctx) = session_cache_context(db, session_id) else {
+            return;
+        };
+
+        let sql_hash = hash_sql(sql);
+        if let Some(prev) = self.entries.pop(&sql_hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+            if prev.epoch != epoch_before {
+                self.clear();
+            }
+        }
+        while self.total_bytes.saturating_add(approx) > max_total {
+            let Some((_, removed)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+        if self.total_bytes.saturating_add(approx) > max_total {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx);
+        if let Some((_, evicted)) = self.entries.push(
+            sql_hash,
+            LocalWireEntry {
+                sql: sql.to_string(),
+                rows: Arc::clone(rows),
+                schema: Arc::clone(schema),
+                bytes: approx,
+                epoch: epoch_before,
+                context: ctx,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+    }
+}
+
 /// Build the full session-isolated [`WireCacheKey`] if the session and query are eligible
 /// for wire result caching; returns `None` (and increments `bypassed`) otherwise.
 pub(crate) fn build_key_if_eligible(
@@ -224,46 +447,29 @@ pub(crate) fn build_key_if_eligible(
         return None;
     }
 
-    let Ok(session_lock) = db.session_manager.get_session(session_id) else {
+    let Some(ctx) = session_cache_context(db, session_id) else {
         global_cache().bypassed.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let (login_id, scoped, search_path) = {
-        let s = session_lock.read();
-        (s.login_identity.clone(), Arc::clone(&s.scoped), s.search_path.clone())
-    };
-
-    let role = if let Some(active_role) = scoped.access().role().or_else(|| scoped.access().authorization()) {
-        active_role.to_string()
-    } else if let Some(login) = login_id.as_deref().filter(|s| !s.is_empty()) {
-        login.to_string()
-    } else if scoped.access().is_network() {
-        "anonymous".to_string()
-    } else {
-        scoped.username()
-    };
-
-    let row_security = scoped.guc("row_security").and_then(|v| v.as_bool()).unwrap_or(true);
-    let branch = scoped.branch_name();
-    let wf = scoped.wire_format();
 
     Some(WireCacheKey {
-        engine_instance: db.storage.instance_id(),
+        engine_instance: ctx.engine_instance,
         sql: sql.to_string(),
-        role,
-        row_security,
-        search_path,
-        branch,
-        datestyle: wf.datestyle,
-        timezone: wf.timezone,
-        intervalstyle: wf.intervalstyle,
-        bytea_output: wf.bytea_output,
-        extra_float_digits: wf.extra_float_digits,
-        client_encoding: wf.client_encoding,
+        role: ctx.role,
+        row_security: ctx.row_security,
+        search_path: ctx.search_path,
+        branch: ctx.branch,
+        datestyle: ctx.wire_format.datestyle,
+        timezone: ctx.wire_format.timezone,
+        intervalstyle: ctx.wire_format.intervalstyle,
+        bytea_output: ctx.wire_format.bytea_output,
+        extra_float_digits: ctx.wire_format.extra_float_digits,
+        client_encoding: ctx.wire_format.client_encoding,
     })
 }
 
 /// Probe the wire result cache for `(db, session_id, sql)`.
+#[allow(dead_code)]
 pub(crate) fn probe(
     db: &EmbeddedDatabase,
     session_id: SessionId,
@@ -271,6 +477,16 @@ pub(crate) fn probe(
     implicit_txn: bool,
     sql: &str,
 ) -> Option<(Arc<Vec<Tuple>>, Arc<Schema>)> {
+    probe_with_epoch(db, session_id, txn_status, implicit_txn, sql).map(|(rows, schema, _)| (rows, schema))
+}
+
+fn probe_with_epoch(
+    db: &EmbeddedDatabase,
+    session_id: SessionId,
+    txn_status: TransactionStatus,
+    implicit_txn: bool,
+    sql: &str,
+) -> Option<(Arc<Vec<Tuple>>, Arc<Schema>, ResultCacheEpoch)> {
     if !is_session_and_sql_eligible(db, session_id, txn_status, implicit_txn, sql) {
         global_cache().bypassed.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -291,7 +507,7 @@ pub(crate) fn probe(
     let hit = {
         let mut guard = shard.entries.lock();
         match guard.get(&key).cloned() {
-            Some(entry) if entry.epoch == current_epoch => Some((entry.rows, entry.schema)),
+            Some(entry) if entry.epoch == current_epoch => Some((entry.rows, entry.schema, entry.epoch)),
             Some(_) => {
                 if let Some(stale) = guard.pop(&key) {
                     c.total_bytes.fetch_sub(stale.bytes, Ordering::Relaxed);
@@ -304,7 +520,7 @@ pub(crate) fn probe(
         }
     };
 
-    let Some((rows, schema)) = hit else {
+    let Some((rows, schema, epoch)) = hit else {
         c.misses.fetch_add(1, Ordering::Relaxed);
         return None;
     };
@@ -319,6 +535,24 @@ pub(crate) fn probe(
     }
 
     c.hits.fetch_add(1, Ordering::Relaxed);
+    Some((rows, schema, epoch))
+}
+
+/// Probe the connection-private L1 [`LocalWireCache`] first, falling back to the
+/// global L2 wire cache (and populating L1 on an L2 hit).
+pub(crate) fn probe_with_local(
+    local: &mut LocalWireCache,
+    db: &EmbeddedDatabase,
+    session_id: SessionId,
+    txn_status: TransactionStatus,
+    implicit_txn: bool,
+    sql: &str,
+) -> Option<(Arc<Vec<Tuple>>, Arc<Schema>)> {
+    if let Some(hit) = local.probe(db, session_id, txn_status, implicit_txn, sql) {
+        return Some(hit);
+    }
+    let (rows, schema, epoch) = probe_with_epoch(db, session_id, txn_status, implicit_txn, sql)?;
+    local.store_arc(db, session_id, txn_status, implicit_txn, sql, &rows, &schema, epoch);
     Some((rows, schema))
 }
 
@@ -345,7 +579,7 @@ fn evict_victim_across_shards(c: &GlobalWireCache, skip_idx: usize) -> bool {
 
 /// Publish `(rows, schema)` into the wire result cache if still valid at `epoch_before`
 /// and within configured byte bounds.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn store(
     db: &EmbeddedDatabase,
     session_id: SessionId,
@@ -353,6 +587,65 @@ pub(crate) fn store(
     implicit_txn: bool,
     sql: &str,
     rows: &[Tuple],
+    schema: &Arc<Schema>,
+    epoch_before: ResultCacheEpoch,
+) {
+    store_arc_global(
+        db,
+        session_id,
+        txn_status,
+        implicit_txn,
+        sql,
+        Arc::new(rows.to_vec()),
+        schema,
+        epoch_before,
+    );
+}
+
+/// Publish `(rows, schema)` into both the connection-private L1 [`LocalWireCache`]
+/// and the global L2 wire result cache, sharing the same `Arc<Vec<Tuple>>`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_with_local(
+    local: &mut LocalWireCache,
+    db: &EmbeddedDatabase,
+    session_id: SessionId,
+    txn_status: TransactionStatus,
+    implicit_txn: bool,
+    sql: &str,
+    rows: Arc<Vec<Tuple>>,
+    schema: &Arc<Schema>,
+    epoch_before: ResultCacheEpoch,
+) {
+    local.store_arc(
+        db,
+        session_id,
+        txn_status,
+        implicit_txn,
+        sql,
+        &rows,
+        schema,
+        epoch_before,
+    );
+    store_arc_global(
+        db,
+        session_id,
+        txn_status,
+        implicit_txn,
+        sql,
+        rows,
+        schema,
+        epoch_before,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_arc_global(
+    db: &EmbeddedDatabase,
+    session_id: SessionId,
+    txn_status: TransactionStatus,
+    implicit_txn: bool,
+    sql: &str,
+    rows: Arc<Vec<Tuple>>,
     schema: &Arc<Schema>,
     epoch_before: ResultCacheEpoch,
 ) {
@@ -371,7 +664,8 @@ pub(crate) fn store(
 
     let c = global_cache();
     let schema_overhead = schema.columns.len().saturating_mul(48);
-    let approx = EmbeddedDatabase::approx_rows_bytes(rows, max_entry.saturating_add(1)).saturating_add(schema_overhead);
+    let approx =
+        EmbeddedDatabase::approx_rows_bytes(&rows, max_entry.saturating_add(1)).saturating_add(schema_overhead);
     if approx > max_entry {
         c.refused_bytes.fetch_add(1, Ordering::Relaxed);
         return;
@@ -384,7 +678,7 @@ pub(crate) fn store(
     };
 
     let entry = WireCacheEntry {
-        rows: Arc::new(rows.to_vec()),
+        rows,
         schema: Arc::clone(schema),
         bytes: approx,
         epoch: epoch_before,

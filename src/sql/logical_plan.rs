@@ -2288,6 +2288,8 @@ pub enum AggregateFunction {
     Avg,
     Min,
     Max,
+    /// ANY_VALUE(expr) - return an arbitrary non-NULL value from the group
+    AnyValue,
     JsonAgg,
     /// ARRAY_AGG - collect values into an array
     ArrayAgg,

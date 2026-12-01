@@ -1090,6 +1090,23 @@ impl<'a> Executor<'a> {
             return Ok(None);
         }
 
+        let single_range_sort = match (sort_exprs.as_slice(), asc.as_slice()) {
+            ([col_expr], [val_asc]) if matches!(col_expr, crate::sql::LogicalExpr::Column { .. }) => {
+                Some((vec![col_expr.clone()], *val_asc, *val_asc))
+            }
+            (
+                [crate::sql::LogicalExpr::IsNull {
+                    expr: inner,
+                    is_null: true,
+                }, col_expr],
+                [null_asc, val_asc],
+            ) if inner.as_ref() == col_expr && matches!(col_expr, crate::sql::LogicalExpr::Column { .. }) => {
+                Some((vec![col_expr.clone()], *val_asc, !*null_asc))
+            }
+            _ => None,
+        };
+        let single_key_nulls_first = single_range_sort.as_ref().map(|(_, _, nf)| *nf);
+
         let spec_input = if project_wrap.is_some() { input } else { sort_input };
         let (effective_sort_exprs, effective_asc) = if sort_exprs
             .iter()
@@ -1150,9 +1167,22 @@ impl<'a> Executor<'a> {
         } else {
             (sort_exprs, asc)
         };
-        if let Some((spec, range_predicate)) =
-            self.direct_topk_project_spec_with_range(spec_input, &effective_sort_exprs)?
-        {
+        let resolved_spec = match self.direct_topk_project_spec_with_range(spec_input, &effective_sort_exprs)? {
+            Some(pair) => Some((pair, effective_asc.clone(), single_key_nulls_first)),
+            None => {
+                if let Some((single_exprs, sort_asc, nulls_first)) = single_range_sort {
+                    match self.direct_topk_project_spec_with_range(spec_input, &single_exprs)? {
+                        Some((spec, Some(predicate))) => {
+                            Some(((spec, Some(predicate)), vec![sort_asc], Some(nulls_first)))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(((spec, range_predicate), resolved_asc, resolved_nulls_first)) = resolved_spec {
             if self.txn_forces_slow_reads_for_table(&spec.table_name) {
                 return Ok(None);
             }
@@ -1160,10 +1190,10 @@ impl<'a> Executor<'a> {
                 if !scan::index_range_fast_path_disabled()
                     && !storage.is_branch_active()
                     && !storage.has_uncommitted_writes_for_table(&spec.table_name)
-                    && effective_asc.len() == 1
+                    && resolved_asc.len() == 1
                     && spec.sort_columns.len() == 1
                 {
-                    if let (Some(&sort_col), Some(&sort_asc)) = (spec.sort_columns.first(), effective_asc.first()) {
+                    if let (Some(&sort_col), Some(&sort_asc)) = (spec.sort_columns.first(), resolved_asc.first()) {
                         let mat_pred = self.materialize_subqueries(predicate)?;
                         if let Some(range_spec) = scan::exact_indexed_range_for_topk(
                             storage,
@@ -1181,6 +1211,7 @@ impl<'a> Executor<'a> {
                                 &spec.output_columns,
                                 sort_col,
                                 sort_asc,
+                                resolved_nulls_first,
                                 limit.saturating_add(offset),
                             )? {
                                 let input: Box<dyn PhysicalOperator> =
@@ -1199,7 +1230,7 @@ impl<'a> Executor<'a> {
                 &spec.scan_schema,
                 &spec.output_columns,
                 &spec.sort_columns,
-                &effective_asc,
+                &resolved_asc,
                 limit.saturating_add(offset),
             )? {
                 tuples
@@ -1208,7 +1239,7 @@ impl<'a> Executor<'a> {
                 &spec.scan_schema,
                 &spec.output_columns,
                 &spec.sort_columns,
-                &effective_asc,
+                &resolved_asc,
                 limit.saturating_add(offset),
             )? {
                 tuples
@@ -4005,7 +4036,7 @@ impl<'a> Executor<'a> {
             .transpose()?;
         if predicate
             .as_ref()
-            .is_some_and(|predicate| !Self::is_simple_columnar_pushdown_predicate(predicate))
+            .is_some_and(|predicate| !Self::is_simple_columnar_pushdown_predicate(predicate, &self.parameters))
         {
             return Ok(None);
         }
@@ -4062,13 +4093,14 @@ impl<'a> Executor<'a> {
         // Spec R5.6: decodes by the plan's layout; refused if the table has another.
         let now = storage.catalog().get_table_schema(table_name)?;
         scan::refuse_plan_of_another_layout(storage, table_name, &storage_table_name, schema, &now)?;
-        let tuples = storage.aggregate_columnar_columns(
+        let mut tuples = storage.aggregate_columnar_columns(
             &storage_table_name,
             schema,
             &group_indices,
             &aggregate_specs,
             &analyzed_predicates,
         )?;
+        Self::widen_cast_min_max_outputs(&mut tuples, group_by.len(), aggr_exprs, schema);
         let output_schema = AggregateOperator::output_schema(group_by, aggr_exprs, schema);
         let tuples = self.apply_having_post_filter(tuples, &output_schema, having, aggr_exprs)?;
         Ok(Some(Box::new(MaterializedOperator::new(tuples, output_schema))))
@@ -4111,7 +4143,7 @@ impl<'a> Executor<'a> {
             .transpose()?;
         if predicate
             .as_ref()
-            .is_some_and(|predicate| !Self::is_simple_columnar_pushdown_predicate(predicate))
+            .is_some_and(|predicate| !Self::is_simple_columnar_pushdown_predicate(predicate, &self.parameters))
         {
             return Ok(None);
         }
@@ -4169,7 +4201,7 @@ impl<'a> Executor<'a> {
         // Spec R5.6: decodes by the plan's layout; refused if the table has another.
         let now = storage.catalog().get_table_schema(table_name)?;
         scan::refuse_plan_of_another_layout(storage, table_name, &storage_table_name, schema, &now)?;
-        let Some(tuples) = storage.try_aggregate_row_columns(
+        let Some(mut tuples) = storage.try_aggregate_row_columns(
             &storage_table_name,
             schema,
             &group_indices,
@@ -4179,6 +4211,7 @@ impl<'a> Executor<'a> {
         else {
             return Ok(None);
         };
+        Self::widen_cast_min_max_outputs(&mut tuples, group_by.len(), aggr_exprs, schema);
         let output_schema = AggregateOperator::output_schema(group_by, aggr_exprs, schema);
         let tuples = self.apply_having_post_filter(tuples, &output_schema, having, aggr_exprs)?;
         Ok(Some(Box::new(MaterializedOperator::new(tuples, output_schema))))
@@ -4293,6 +4326,64 @@ impl<'a> Executor<'a> {
         }
     }
 
+    fn widened_int_column_expr_index(expr: &crate::sql::LogicalExpr, schema: &Schema) -> Option<(usize, bool)> {
+        if let Some(idx) = Self::column_expr_index(expr, schema) {
+            return Some((idx, false));
+        }
+        if let crate::sql::LogicalExpr::Cast {
+            expr: inner,
+            data_type: crate::DataType::Int8,
+        } = expr
+        {
+            let idx = Self::column_expr_index(inner, schema)?;
+            let column = schema.columns.get(idx)?;
+            if matches!(
+                column.data_type,
+                crate::DataType::Int2 | crate::DataType::Int4 | crate::DataType::Int8
+            ) {
+                return Some((idx, !matches!(column.data_type, crate::DataType::Int8)));
+            }
+        }
+        None
+    }
+
+    fn widen_cast_min_max_outputs(
+        tuples: &mut [crate::Tuple],
+        group_len: usize,
+        aggr_exprs: &[crate::sql::LogicalExpr],
+        schema: &Schema,
+    ) {
+        use crate::sql::logical_plan::AggregateFunction;
+        use crate::sql::LogicalExpr;
+
+        let mut widen_slots = Vec::new();
+        for (i, expr) in aggr_exprs.iter().enumerate() {
+            if let LogicalExpr::AggregateFunction { fun, args, .. } = expr {
+                if matches!(fun, AggregateFunction::Min | AggregateFunction::Max) {
+                    if let Some(arg) = args.first() {
+                        if matches!(Self::widened_int_column_expr_index(arg, schema), Some((_, true))) {
+                            widen_slots.push(group_len + i);
+                        }
+                    }
+                }
+            }
+        }
+        if widen_slots.is_empty() {
+            return;
+        }
+        for tuple in tuples {
+            for &slot_idx in &widen_slots {
+                if let Some(val) = tuple.values.get_mut(slot_idx) {
+                    match *val {
+                        crate::Value::Int2(v) => *val = crate::Value::Int8(i64::from(v)),
+                        crate::Value::Int4(v) => *val = crate::Value::Int8(i64::from(v)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     fn columnar_aggregate_spec(
         expr: &crate::sql::LogicalExpr,
         schema: &Schema,
@@ -4319,41 +4410,89 @@ impl<'a> Executor<'a> {
                 if matches!(arg, LogicalExpr::Wildcard) {
                     return None;
                 }
+                let (idx, _) = Self::widened_int_column_expr_index(arg, schema)?;
                 Some(ColumnarAggregateSpec {
                     op: ColumnarAggregateOp::CountDistinct,
-                    column_index: Some(Self::column_expr_index(arg, schema)?),
+                    column_index: Some(idx),
                 })
             }
-            AggregateFunction::Count => Some(ColumnarAggregateSpec {
-                op: ColumnarAggregateOp::Count,
-                column_index: Some(Self::column_expr_index(arg, schema)?),
-            }),
-            AggregateFunction::Sum if !distinct => Some(ColumnarAggregateSpec {
-                op: ColumnarAggregateOp::Sum,
-                column_index: Some(Self::column_expr_index(arg, schema)?),
-            }),
-            AggregateFunction::Avg if !distinct => Some(ColumnarAggregateSpec {
-                op: ColumnarAggregateOp::Avg,
-                column_index: Some(Self::column_expr_index(arg, schema)?),
-            }),
-            AggregateFunction::Min if !distinct => Some(ColumnarAggregateSpec {
-                op: ColumnarAggregateOp::Min,
-                column_index: Some(Self::column_expr_index(arg, schema)?),
-            }),
-            AggregateFunction::Max if !distinct => Some(ColumnarAggregateSpec {
-                op: ColumnarAggregateOp::Max,
-                column_index: Some(Self::column_expr_index(arg, schema)?),
-            }),
+            AggregateFunction::Count => {
+                let (idx, _) = Self::widened_int_column_expr_index(arg, schema)?;
+                Some(ColumnarAggregateSpec {
+                    op: ColumnarAggregateOp::Count,
+                    column_index: Some(idx),
+                })
+            }
+            AggregateFunction::Sum if !distinct => {
+                let (idx, _) = Self::widened_int_column_expr_index(arg, schema)?;
+                Some(ColumnarAggregateSpec {
+                    op: ColumnarAggregateOp::Sum,
+                    column_index: Some(idx),
+                })
+            }
+            AggregateFunction::Avg if !distinct => {
+                let (idx, _) = Self::widened_int_column_expr_index(arg, schema)?;
+                Some(ColumnarAggregateSpec {
+                    op: ColumnarAggregateOp::Avg,
+                    column_index: Some(idx),
+                })
+            }
+            AggregateFunction::Min if !distinct => {
+                let (idx, _) = Self::widened_int_column_expr_index(arg, schema)?;
+                Some(ColumnarAggregateSpec {
+                    op: ColumnarAggregateOp::Min,
+                    column_index: Some(idx),
+                })
+            }
+            AggregateFunction::Max if !distinct => {
+                let (idx, _) = Self::widened_int_column_expr_index(arg, schema)?;
+                Some(ColumnarAggregateSpec {
+                    op: ColumnarAggregateOp::Max,
+                    column_index: Some(idx),
+                })
+            }
             _ => None,
         }
     }
 
-    fn is_simple_columnar_pushdown_predicate(expr: &crate::sql::LogicalExpr) -> bool {
+    fn is_simple_pushdown_bound_expr(expr: &crate::sql::LogicalExpr, parameters: &[crate::Value]) -> bool {
+        use crate::sql::LogicalExpr;
+        use crate::{DataType, Value};
+
+        match expr {
+            LogicalExpr::Literal(v) => !matches!(v, Value::Null),
+            LogicalExpr::Parameter { index } if *index > 0 => {
+                parameters.get(index - 1).is_some_and(|v| !matches!(v, Value::Null))
+            }
+            LogicalExpr::Cast { expr: inner, data_type }
+                if matches!(data_type, DataType::Int2 | DataType::Int4 | DataType::Int8) =>
+            {
+                let inner_val = match inner.as_ref() {
+                    LogicalExpr::Literal(v) => Some(v),
+                    LogicalExpr::Parameter { index } if *index > 0 => parameters.get(index - 1),
+                    _ => None,
+                };
+                match (inner_val, data_type) {
+                    (Some(Value::Int2(_)), _) => true,
+                    (Some(Value::Int4(v)), DataType::Int2) => i16::try_from(*v).is_ok(),
+                    (Some(Value::Int4(_)), DataType::Int4 | DataType::Int8) => true,
+                    (Some(Value::Int8(v)), DataType::Int2) => i16::try_from(*v).is_ok(),
+                    (Some(Value::Int8(v)), DataType::Int4) => i32::try_from(*v).is_ok(),
+                    (Some(Value::Int8(_)), DataType::Int8) => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_simple_columnar_pushdown_predicate(expr: &crate::sql::LogicalExpr, parameters: &[crate::Value]) -> bool {
         use crate::sql::{BinaryOperator, LogicalExpr};
 
         match expr {
             LogicalExpr::BinaryExpr { left, op, right } if *op == BinaryOperator::And => {
-                Self::is_simple_columnar_pushdown_predicate(left) && Self::is_simple_columnar_pushdown_predicate(right)
+                Self::is_simple_columnar_pushdown_predicate(left, parameters)
+                    && Self::is_simple_columnar_pushdown_predicate(right, parameters)
             }
             LogicalExpr::BinaryExpr { left, op, right }
                 if matches!(
@@ -4363,9 +4502,16 @@ impl<'a> Executor<'a> {
                         | BinaryOperator::LtEq
                         | BinaryOperator::Gt
                         | BinaryOperator::GtEq
-                        | BinaryOperator::Like
                 ) =>
             {
+                matches!(left.as_ref(), LogicalExpr::Column { .. })
+                    && Self::is_simple_pushdown_bound_expr(right.as_ref(), parameters)
+            }
+            LogicalExpr::BinaryExpr {
+                left,
+                op: BinaryOperator::Like,
+                right,
+            } => {
                 matches!(left.as_ref(), LogicalExpr::Column { .. })
                     && matches!(right.as_ref(), LogicalExpr::Literal(v) if !matches!(v, crate::Value::Null))
             }
@@ -4377,8 +4523,8 @@ impl<'a> Executor<'a> {
                 negated: false,
             } => {
                 matches!(expr.as_ref(), LogicalExpr::Column { .. })
-                    && matches!(low.as_ref(), LogicalExpr::Literal(v) if !matches!(v, crate::Value::Null))
-                    && matches!(high.as_ref(), LogicalExpr::Literal(v) if !matches!(v, crate::Value::Null))
+                    && Self::is_simple_pushdown_bound_expr(low.as_ref(), parameters)
+                    && Self::is_simple_pushdown_bound_expr(high.as_ref(), parameters)
             }
             LogicalExpr::InList {
                 expr,
@@ -4388,7 +4534,7 @@ impl<'a> Executor<'a> {
                 matches!(expr.as_ref(), LogicalExpr::Column { .. })
                     && list
                         .iter()
-                        .all(|item| matches!(item, LogicalExpr::Literal(v) if !matches!(v, crate::Value::Null)))
+                        .all(|item| Self::is_simple_pushdown_bound_expr(item, parameters))
             }
             _ => false,
         }

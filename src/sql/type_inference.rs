@@ -94,21 +94,25 @@ impl TypeInference for LogicalExpr {
                         if args.is_empty() {
                             return Err(Error::type_conversion("SUM requires at least one argument"));
                         }
-                        // Preserve input type for SUM
-                        args[0].infer_type(schema)
+                        // Integer sums widen INT2/INT4 -> INT8 (matches PG & Nano's executor);
+                        // Int8, Float4, Float8, Numeric, etc. keep their input type.
+                        match args[0].infer_type(schema)? {
+                            DataType::Int2 | DataType::Int4 => Ok(DataType::Int8),
+                            other => Ok(other),
+                        }
                     }
                     AggregateFunction::Avg => {
                         // AVG always returns Float8
                         Ok(DataType::Float8)
                     }
-                    AggregateFunction::Min | AggregateFunction::Max => {
+                    AggregateFunction::Min | AggregateFunction::Max | AggregateFunction::AnyValue => {
                         if args.is_empty() {
                             return Err(Error::type_conversion(format!(
                                 "{:?} requires at least one argument",
                                 fun
                             )));
                         }
-                        // Preserve input type for MIN/MAX
+                        // Preserve input type for MIN/MAX/ANY_VALUE
                         args[0].infer_type(schema)
                     }
                     AggregateFunction::JsonAgg => {
@@ -271,6 +275,18 @@ impl TypeInference for LogicalExpr {
                         Ok(DataType::Float8)
                     }
                     "strftime" => Ok(DataType::Text),
+                    "date_bin" | "pg_catalog.date_bin" => match args.get(1).and_then(|a| a.infer_type(schema).ok()) {
+                        Some(DataType::Timestamp) => Ok(DataType::Timestamp),
+                        _ => Ok(DataType::Timestamptz),
+                    },
+                    "array_sort"
+                    | "pg_catalog.array_sort"
+                    | "array_reverse"
+                    | "pg_catalog.array_reverse"
+                    | "array_shuffle"
+                    | "pg_catalog.array_shuffle"
+                    | "array_sample"
+                    | "pg_catalog.array_sample" => Ok(infer_array_polymorphic_type(args, schema)),
                     name if crate::sql::json_sql_std::infer_json_std_return_type(name).is_some() => {
                         Ok(crate::sql::json_sql_std::infer_json_std_return_type(name).unwrap_or(DataType::Text))
                     }
@@ -352,11 +368,15 @@ impl TypeInference for LogicalExpr {
                 .map(|col| col.data_type.clone())
                 .ok_or_else(|| Error::type_conversion(format!("Column '{}' not found in OLD row", column))),
 
-            // Array subscript: arr[n] returns element type
+            // Array/JSONB subscript: arr[n] returns element type; jsonb[k] returns jsonb
             LogicalExpr::ArraySubscript { array, .. } => {
                 let array_type = array.infer_type(schema)?;
                 match array_type {
                     DataType::Array(elem_type) => Ok(*elem_type),
+                    DataType::Jsonb => Ok(DataType::Jsonb),
+                    DataType::Json => Err(Error::type_conversion(
+                        "cannot subscript type json because it is not subscriptable".to_string(),
+                    )),
                     _ => Err(Error::type_conversion(
                         "Array subscript requires an array type".to_string(),
                     )),
@@ -398,11 +418,16 @@ impl TypeInference for LogicalExpr {
                                 if args.is_empty() {
                                     Ok(DataType::Float8)
                                 } else {
-                                    args[0].infer_type(schema)
+                                    match args[0].infer_type(schema)? {
+                                        DataType::Int2 | DataType::Int4 => Ok(DataType::Int8),
+                                        other => Ok(other),
+                                    }
                                 }
                             }
                             crate::sql::AggregateFunction::Avg => Ok(DataType::Float8),
-                            crate::sql::AggregateFunction::Min | crate::sql::AggregateFunction::Max => {
+                            crate::sql::AggregateFunction::Min
+                            | crate::sql::AggregateFunction::Max
+                            | crate::sql::AggregateFunction::AnyValue => {
                                 if args.is_empty() {
                                     Ok(DataType::Float8)
                                 } else {
@@ -465,6 +490,7 @@ impl TypeInference for LogicalExpr {
                     | AggregateFunction::Avg
                     | AggregateFunction::Min
                     | AggregateFunction::Max
+                    | AggregateFunction::AnyValue
                     | AggregateFunction::JsonAgg
                     | AggregateFunction::ArrayAgg
                     | AggregateFunction::StringAgg { .. } => true,
@@ -809,6 +835,22 @@ fn is_numeric(data_type: &DataType) -> bool {
         data_type,
         DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Float4 | DataType::Float8 | DataType::Numeric
     )
+}
+
+/// Infer the return type of polymorphic array functions (`array_sort`,
+/// `array_reverse`, `array_shuffle`, `array_sample`) from their first argument.
+fn infer_array_polymorphic_type(args: &[LogicalExpr], schema: &Schema) -> DataType {
+    if let Some(arg0) = args.first() {
+        if let LogicalExpr::Literal(crate::Value::Array(elems)) = arg0 {
+            if let Some(non_null) = elems.iter().find(|v| !matches!(v, crate::Value::Null)) {
+                return DataType::Array(Box::new(non_null.data_type()));
+            }
+        }
+        if let Ok(dt @ DataType::Array(_)) = arg0.infer_type(schema) {
+            return dt;
+        }
+    }
+    DataType::Array(Box::new(DataType::Text))
 }
 
 #[cfg(test)]
@@ -1398,5 +1440,163 @@ mod tests {
                 "{fun}"
             );
         }
+    }
+
+    #[test]
+    fn wave5_track5e_and_sum_int_widening() {
+        use super::super::logical_plan::WindowFunctionType;
+        let schema = Schema::new(vec![
+            Column::new("i2", DataType::Int2),
+            Column::new("i4", DataType::Int4),
+            Column::new("i8", DataType::Int8),
+            Column::new("f4", DataType::Float4),
+            Column::new("num", DataType::Numeric),
+            Column::new("ts", DataType::Timestamp),
+            Column::new("tstz", DataType::Timestamptz),
+            Column::new("int_arr", DataType::Array(Box::new(DataType::Int4))),
+            Column::new("doc_jsonb", DataType::Jsonb),
+            Column::new("doc_json", DataType::Json),
+        ]);
+        let col = |name: &str| LogicalExpr::Column {
+            table: None,
+            name: name.to_string(),
+        };
+
+        // SUM(Int2|Int4) widens to Int8 for both aggregate and window SUM
+        for c in ["i2", "i4", "i8"] {
+            let agg = LogicalExpr::AggregateFunction {
+                fun: AggregateFunction::Sum,
+                args: vec![col(c)],
+                distinct: false,
+            };
+            assert_eq!(agg.infer_type(&schema).unwrap(), DataType::Int8, "agg sum({c})");
+            let win = LogicalExpr::WindowFunction {
+                fun: WindowFunctionType::Aggregate(AggregateFunction::Sum),
+                args: vec![col(c)],
+                partition_by: vec![],
+                order_by: vec![],
+                frame: None,
+            };
+            assert_eq!(win.infer_type(&schema).unwrap(), DataType::Int8, "win sum({c})");
+        }
+        assert_eq!(
+            LogicalExpr::AggregateFunction {
+                fun: AggregateFunction::Sum,
+                args: vec![col("f4")],
+                distinct: false,
+            }
+            .infer_type(&schema)
+            .unwrap(),
+            DataType::Float4
+        );
+        assert_eq!(
+            LogicalExpr::AggregateFunction {
+                fun: AggregateFunction::Sum,
+                args: vec![col("num")],
+                distinct: false,
+            }
+            .infer_type(&schema)
+            .unwrap(),
+            DataType::Numeric
+        );
+
+        // ANY_VALUE preserves input type and is nullable
+        let any_val = LogicalExpr::AggregateFunction {
+            fun: AggregateFunction::AnyValue,
+            args: vec![col("i4")],
+            distinct: false,
+        };
+        assert_eq!(any_val.infer_type(&schema).unwrap(), DataType::Int4);
+        assert!(any_val.infer_nullable(&schema));
+
+        // UUIDv7 / UUIDv4 / extractors
+        for fn_name in ["uuidv7", "pg_catalog.uuidv7", "uuidv4", "pg_catalog.uuidv4"] {
+            let expr = LogicalExpr::ScalarFunction {
+                fun: fn_name.to_string(),
+                args: vec![],
+            };
+            assert_eq!(expr.infer_type(&schema).unwrap(), DataType::Uuid);
+        }
+        assert_eq!(
+            LogicalExpr::ScalarFunction {
+                fun: "uuid_extract_version".to_string(),
+                args: vec![],
+            }
+            .infer_type(&schema)
+            .unwrap(),
+            DataType::Int2
+        );
+        assert_eq!(
+            LogicalExpr::ScalarFunction {
+                fun: "pg_catalog.uuid_extract_timestamp".to_string(),
+                args: vec![],
+            }
+            .infer_type(&schema)
+            .unwrap(),
+            DataType::Timestamptz
+        );
+
+        // date_bin matches args[1] Timestamp vs Timestamptz
+        assert_eq!(
+            LogicalExpr::ScalarFunction {
+                fun: "date_bin".to_string(),
+                args: vec![LogicalExpr::Literal(Value::Interval(60_000_000)), col("ts"), col("ts"),],
+            }
+            .infer_type(&schema)
+            .unwrap(),
+            DataType::Timestamp
+        );
+        assert_eq!(
+            LogicalExpr::ScalarFunction {
+                fun: "pg_catalog.date_bin".to_string(),
+                args: vec![
+                    LogicalExpr::Literal(Value::Interval(60_000_000)),
+                    col("tstz"),
+                    col("tstz"),
+                ],
+            }
+            .infer_type(&schema)
+            .unwrap(),
+            DataType::Timestamptz
+        );
+
+        // Polymorphic array functions preserve Array(elem)
+        for fn_name in [
+            "array_sort",
+            "pg_catalog.array_reverse",
+            "array_shuffle",
+            "array_sample",
+        ] {
+            assert_eq!(
+                LogicalExpr::ScalarFunction {
+                    fun: fn_name.to_string(),
+                    args: vec![col("int_arr")],
+                }
+                .infer_type(&schema)
+                .unwrap(),
+                DataType::Array(Box::new(DataType::Int4))
+            );
+        }
+
+        // JSONB vs JSON subscripting
+        let jb_sub = LogicalExpr::ArraySubscript {
+            array: Box::new(col("doc_jsonb")),
+            index: Box::new(LogicalExpr::Literal(Value::String("a".to_string()))),
+        };
+        assert_eq!(jb_sub.infer_type(&schema).unwrap(), DataType::Jsonb);
+        let jb_nested = LogicalExpr::ArraySubscript {
+            array: Box::new(jb_sub),
+            index: Box::new(LogicalExpr::Literal(Value::Int4(0))),
+        };
+        assert_eq!(jb_nested.infer_type(&schema).unwrap(), DataType::Jsonb);
+        let j_sub = LogicalExpr::ArraySubscript {
+            array: Box::new(col("doc_json")),
+            index: Box::new(LogicalExpr::Literal(Value::String("a".to_string()))),
+        };
+        assert!(j_sub
+            .infer_type(&schema)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot subscript type json because it is not subscriptable"));
     }
 }

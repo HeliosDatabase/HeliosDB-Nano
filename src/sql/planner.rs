@@ -5867,6 +5867,10 @@ impl<'a> Planner<'a> {
                     Self::collect_aggregates_from_logical(arg, out);
                 }
             }
+            LogicalExpr::ArraySubscript { array, index } => {
+                Self::collect_aggregates_from_logical(array, out);
+                Self::collect_aggregates_from_logical(index, out);
+            }
             _ => {}
         }
     }
@@ -5942,6 +5946,10 @@ impl<'a> Planner<'a> {
                     data_type: d2,
                 },
             ) => d1 == d2 && Self::exprs_equivalent(e1, e2),
+            (
+                LogicalExpr::ArraySubscript { array: a1, index: i1 },
+                LogicalExpr::ArraySubscript { array: a2, index: i2 },
+            ) => Self::exprs_equivalent(a1, a2) && Self::exprs_equivalent(i1, i2),
             // For everything else fall back on strict PartialEq — this
             // covers Literal, Parameter, IN, BETWEEN, Like, etc.
             _ => a == b,
@@ -6066,6 +6074,10 @@ impl<'a> Planner<'a> {
                     .map(|a| Self::rewrite_expr_replace_aggregates(a, aggr_exprs, group_by))
                     .collect(),
             },
+            LogicalExpr::ArraySubscript { array, index } => LogicalExpr::ArraySubscript {
+                array: Box::new(Self::rewrite_expr_replace_aggregates(array, aggr_exprs, group_by)),
+                index: Box::new(Self::rewrite_expr_replace_aggregates(index, aggr_exprs, group_by)),
+            },
             _ => expr.clone(),
         }
     }
@@ -6093,6 +6105,7 @@ impl<'a> Planner<'a> {
                     "AVG" => Some(AggregateFunction::Avg),
                     "MIN" => Some(AggregateFunction::Min),
                     "MAX" => Some(AggregateFunction::Max),
+                    "ANY_VALUE" | "PG_CATALOG.ANY_VALUE" => Some(AggregateFunction::AnyValue),
                     "JSON_AGG" => Some(AggregateFunction::JsonAgg),
                     "ARRAY_AGG" => Some(AggregateFunction::ArrayAgg),
                     _ => None,
@@ -6335,6 +6348,7 @@ impl<'a> Planner<'a> {
             "AVG" => WindowFunctionType::Aggregate(AggregateFunction::Avg),
             "MIN" => WindowFunctionType::Aggregate(AggregateFunction::Min),
             "MAX" => WindowFunctionType::Aggregate(AggregateFunction::Max),
+            "ANY_VALUE" | "PG_CATALOG.ANY_VALUE" => WindowFunctionType::Aggregate(AggregateFunction::AnyValue),
             _ => {
                 return Err(Error::query_execution(format!(
                     "Unknown window function: {}",

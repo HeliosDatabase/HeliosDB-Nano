@@ -341,6 +341,14 @@ impl AdaptiveRadixTree {
             .and_then(|stats| stats.count_range(key_width, lower, upper))
     }
 
+    /// Key width when dense integer PK metadata is valid, contiguous, and matches `self.size`.
+    pub fn dense_int_width(&self) -> Option<usize> {
+        self.dense_int_stats
+            .as_ref()
+            .filter(|stats| stats.valid && stats.dense && stats.len > 0 && stats.len as u64 == self.size)
+            .map(|stats| stats.key_width)
+    }
+
     /// Insert a key-value pair
     ///
     /// For PK and UNIQUE indexes, fails if key already exists.

@@ -49,16 +49,21 @@ pub fn infer_pg_compat_return_type(name_lower: &str) -> Option<DataType> {
         "array_positions" => Some(DataType::Array(Box::new(DataType::Int4))),
         "array_ndims" | "regexp_count" | "regexp_instr" | "ascii" | "width_bucket" | "scale" | "min_scale"
         | "num_nonnulls" | "num_nulls" | "pg_column_size" => Some(DataType::Int4),
+        "uuid_extract_version" => Some(DataType::Int2),
+        "uuidv7" | "uuidv4" => Some(DataType::Uuid),
         "gcd" | "lcm" | "txid_current" | "pg_current_xact_id" => Some(DataType::Int8),
         "factorial" | "trim_scale" | "div" => Some(DataType::Numeric),
         "sind" | "cosd" | "tand" => Some(DataType::Float8),
         "starts_with" | "isfinite" => Some(DataType::Boolean),
         "decode" => Some(DataType::Bytea),
-        "pg_conf_load_time" | "pg_postmaster_start_time" => Some(DataType::Timestamptz),
+        "pg_conf_load_time" | "pg_postmaster_start_time" | "uuid_extract_timestamp" | "date_bin" => {
+            Some(DataType::Timestamptz)
+        }
         "array_dims" | "regexp_substr" | "format" | "quote_ident" | "quote_literal" | "quote_nullable" | "chr"
         | "translate" | "overlay" | "md5" | "to_hex" | "encode" | "pg_current_logfile" | "set_config"
         | "helios.pipe_sql" | "pipe_sql" => Some(DataType::Text),
-        "trim_array" | "array_fill" | "string_to_table" | "regexp_match" | "regexp_matches" | "parse_ident" => {
+        "trim_array" | "array_fill" | "array_sort" | "array_reverse" | "array_shuffle" | "array_sample"
+        | "string_to_table" | "regexp_match" | "regexp_matches" | "parse_ident" => {
             Some(DataType::Array(Box::new(DataType::Text)))
         }
         _ => None,
@@ -76,6 +81,15 @@ pub fn eval_pg_compat_function(name_lower: &str, args: &[Value]) -> Option<Resul
         "array_dims" => eval_array_dims(args),
         "trim_array" => eval_trim_array(args),
         "array_fill" => eval_array_fill(args),
+        "array_sort" => eval_array_sort(args),
+        "array_reverse" => eval_array_reverse(args),
+        "array_shuffle" => eval_array_shuffle(args),
+        "array_sample" => eval_array_sample(args),
+        "uuidv7" => eval_uuidv7(args),
+        "uuidv4" => eval_uuidv4(args),
+        "uuid_extract_version" => eval_uuid_extract_version(args),
+        "uuid_extract_timestamp" => eval_uuid_extract_timestamp(args),
+        "date_bin" => eval_date_bin(args),
         "string_to_table" => eval_string_to_table(args),
         "regexp_count" => eval_regexp_count(args),
         "regexp_instr" => eval_regexp_instr(args),
@@ -227,6 +241,10 @@ fn eval_temporal_generate_series_inner(args: &[Value]) -> Result<(Schema, Vec<Tu
 }
 
 fn value_to_utc_timestamp(val: &Value) -> Result<DateTime<Utc>> {
+    value_to_utc_timestamp_for(val, "generate_series")
+}
+
+fn value_to_utc_timestamp_for(val: &Value, fn_name: &str) -> Result<DateTime<Utc>> {
     match val {
         Value::Timestamp(ts) => Ok(*ts),
         Value::Date(d) => {
@@ -236,7 +254,7 @@ fn value_to_utc_timestamp(val: &Value) -> Result<DateTime<Utc>> {
         Value::String(s) => parse_temporal_string(s),
         other => Err(Error::sql_state(
             "42883",
-            format!("expected date or timestamp in generate_series, got {other:?}"),
+            format!("expected date or timestamp in {fn_name}, got {other:?}"),
         )),
     }
 }
@@ -245,6 +263,16 @@ fn parse_temporal_string(s: &str) -> Result<DateTime<Utc>> {
     let trimmed = s.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Ok(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%#z",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+        "%Y-%m-%dT%H:%M:%S%#z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+            return Ok(dt.with_timezone(&Utc));
+        }
     }
     for fmt in [
         "%Y-%m-%d %H:%M:%S%.f",
@@ -267,12 +295,16 @@ fn parse_temporal_string(s: &str) -> Result<DateTime<Utc>> {
 }
 
 fn parse_interval_arg(val: &Value) -> Result<ParsedInterval> {
+    parse_interval_arg_for(val, "generate_series")
+}
+
+fn parse_interval_arg_for(val: &Value, fn_name: &str) -> Result<ParsedInterval> {
     match val {
         Value::Interval(us) => Ok(ParsedInterval { months: 0, micros: *us }),
         Value::String(s) => parse_pg_interval_str(s),
         other => Err(Error::sql_state(
             "42883",
-            format!("expected interval step in generate_series, got {other:?}"),
+            format!("expected interval in {fn_name}, got {other:?}"),
         )),
     }
 }
@@ -837,6 +869,455 @@ fn build_filled_array(fill_val: &Value, dims: &[usize]) -> Value {
     }
     let child = build_filled_array(fill_val, rest);
     Value::Array(vec![child; first])
+}
+
+fn eval_array_sort(args: &[Value]) -> Result<Value> {
+    if args.is_empty() || args.len() > 3 {
+        return Err(Error::sql_state("42883", "array_sort() takes 1 to 3 arguments"));
+    }
+    if args.iter().any(|a| matches!(a, Value::Null)) {
+        return Ok(Value::Null);
+    }
+    let Some(arr_arg) = args.first() else {
+        return Err(Error::sql_state("42883", "array_sort() requires an array argument"));
+    };
+    let items = match arr_arg {
+        Value::Array(v) => v,
+        other => {
+            return Err(Error::sql_state(
+                "42883",
+                format!("array_sort() requires an array as first argument, got {other:?}"),
+            ))
+        }
+    };
+    let descending = match args.get(1) {
+        None => false,
+        Some(Value::Boolean(b)) => *b,
+        Some(other) => {
+            return Err(Error::sql_state(
+                "42883",
+                format!("array_sort() descending argument must be boolean, got {other:?}"),
+            ))
+        }
+    };
+    let nulls_first = match args.get(2) {
+        None => descending,
+        Some(Value::Boolean(b)) => *b,
+        Some(other) => {
+            return Err(Error::sql_state(
+                "42883",
+                format!("array_sort() nulls_first argument must be boolean, got {other:?}"),
+            ))
+        }
+    };
+
+    let mut out = items.clone();
+    out.sort_by(|a, b| match (matches!(a, Value::Null), matches!(b, Value::Null)) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => {
+            if nulls_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if nulls_first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (false, false) => {
+            let ord = compare_values_pg_sort(a, b);
+            if descending {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+    });
+    Ok(Value::Array(out))
+}
+
+fn eval_array_reverse(args: &[Value]) -> Result<Value> {
+    let [arr_arg] = args else {
+        return Err(Error::sql_state("42883", "array_reverse() requires exactly 1 argument"));
+    };
+    match arr_arg {
+        Value::Null => Ok(Value::Null),
+        Value::Array(items) => {
+            let mut out = items.clone();
+            out.reverse();
+            Ok(Value::Array(out))
+        }
+        other => Err(Error::sql_state(
+            "42883",
+            format!("array_reverse() requires an array argument, got {other:?}"),
+        )),
+    }
+}
+
+fn random_u64() -> u64 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = uuid::Uuid::new_v4().into_bytes();
+    // Mix bytes avoiding the fixed UUIDv4 version/variant bits in b6/b8 alone.
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b7, b9]) ^ u64::from_le_bytes([b10, b11, b12, b13, b14, b15, b6, b8])
+}
+
+fn random_index_inclusive(max_inclusive: usize) -> usize {
+    if max_inclusive == 0 {
+        return 0;
+    }
+    let bound = (max_inclusive as u128) + 1;
+    let r = u128::from(random_u64());
+    usize::try_from((r * bound) >> 64).unwrap_or(0)
+}
+
+fn eval_array_shuffle(args: &[Value]) -> Result<Value> {
+    let [arr_arg] = args else {
+        return Err(Error::sql_state("42883", "array_shuffle() requires exactly 1 argument"));
+    };
+    match arr_arg {
+        Value::Null => Ok(Value::Null),
+        Value::Array(items) => {
+            let mut out = items.clone();
+            for i in (1..out.len()).rev() {
+                let j = random_index_inclusive(i);
+                out.swap(i, j);
+            }
+            Ok(Value::Array(out))
+        }
+        other => Err(Error::sql_state(
+            "42883",
+            format!("array_shuffle() requires an array argument, got {other:?}"),
+        )),
+    }
+}
+
+fn eval_array_sample(args: &[Value]) -> Result<Value> {
+    let [arr_arg, n_arg] = args else {
+        return Err(Error::sql_state("42883", "array_sample() requires exactly 2 arguments"));
+    };
+    if matches!(arr_arg, Value::Null) || matches!(n_arg, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let items = match arr_arg {
+        Value::Array(v) => v,
+        other => {
+            return Err(Error::sql_state(
+                "42883",
+                format!("array_sample() requires an array as first argument, got {other:?}"),
+            ))
+        }
+    };
+    let n = extract_int64(n_arg, "array_sample")?;
+    let len_i64 = i64::try_from(items.len()).unwrap_or(i64::MAX);
+    if n < 0 || n > len_i64 {
+        return Err(Error::sql_state(
+            "22023",
+            "sample size must be between 0 and array length",
+        ));
+    }
+    let count = usize::try_from(n).unwrap_or(items.len());
+    let mut pool = items.clone();
+    let len = pool.len();
+    for i in 0..count {
+        let j = i + random_index_inclusive(len - 1 - i);
+        pool.swap(i, j);
+    }
+    pool.truncate(count);
+    Ok(Value::Array(pool))
+}
+
+fn cmp_f64_pg(a: f64, b: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let norm = |x: f64| if x.total_cmp(&-0.0).is_eq() { 0.0 } else { x };
+            norm(a).total_cmp(&norm(b))
+        }
+    }
+}
+
+fn cmp_i128_f64(i: i128, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return Ordering::Less;
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    if let Ok(fd) = Decimal::try_from(f) {
+        return Decimal::from(i).cmp(&fd);
+    }
+    if f.abs() < 1.0 {
+        // Underflowed Decimal only when 0 < |f| < 1e-28
+        match i.cmp(&0) {
+            Ordering::Equal => {
+                if f > 0.0 {
+                    Ordering::Less
+                } else if f < 0.0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            }
+            ord => ord,
+        }
+    } else if f.is_sign_positive() {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
+}
+
+fn numeric_as_int(v: &Value) -> Option<i128> {
+    match v {
+        Value::Int2(n) => Some(i128::from(*n)),
+        Value::Int4(n) => Some(i128::from(*n)),
+        Value::Int8(n) => Some(i128::from(*n)),
+        _ => None,
+    }
+}
+
+fn numeric_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Float4(f) => Some(f64::from(*f)),
+        Value::Float8(f) => Some(*f),
+        _ => None,
+    }
+}
+
+fn compare_values_pg_sort(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if let Some(ord) = crate::sql::numeric_special::special_operator_cmp(a, b) {
+        return ord;
+    }
+    if let (Some(ia), Some(ib)) = (numeric_as_int(a), numeric_as_int(b)) {
+        return ia.cmp(&ib);
+    }
+    if let (Some(fa), Some(fb)) = (numeric_as_f64(a), numeric_as_f64(b)) {
+        return cmp_f64_pg(fa, fb);
+    }
+    if let (Some(ia), Some(fb)) = (numeric_as_int(a), numeric_as_f64(b)) {
+        return cmp_i128_f64(ia, fb);
+    }
+    if let (Some(fa), Some(ib)) = (numeric_as_f64(a), numeric_as_int(b)) {
+        return cmp_i128_f64(ib, fa).reverse();
+    }
+    match (a, b) {
+        (Value::Boolean(x), Value::Boolean(y)) => x.cmp(y),
+        (Value::Numeric(x), Value::Numeric(y)) => crate::sql::numeric_special::cmp_sort(x, y),
+        (Value::Numeric(x), other) if numeric_as_int(other).is_some() => {
+            let iy = numeric_as_int(other).unwrap_or(0);
+            if let Ok(dx) = x.trim().parse::<Decimal>() {
+                dx.cmp(&Decimal::from(iy))
+            } else {
+                x.trim()
+                    .parse::<f64>()
+                    .map_or_else(|_| x.cmp(&iy.to_string()), |fx| cmp_i128_f64(iy, fx).reverse())
+            }
+        }
+        (other, Value::Numeric(y)) if numeric_as_int(other).is_some() => {
+            let ix = numeric_as_int(other).unwrap_or(0);
+            if let Ok(dy) = y.trim().parse::<Decimal>() {
+                Decimal::from(ix).cmp(&dy)
+            } else {
+                y.trim()
+                    .parse::<f64>()
+                    .map_or_else(|_| ix.to_string().cmp(y), |fy| cmp_i128_f64(ix, fy))
+            }
+        }
+        (Value::Numeric(x), other) if numeric_as_f64(other).is_some() => {
+            let fy = numeric_as_f64(other).unwrap_or(0.0);
+            if let (Ok(dx), Ok(dy)) = (x.trim().parse::<Decimal>(), Decimal::try_from(fy)) {
+                dx.cmp(&dy)
+            } else {
+                x.trim()
+                    .parse::<f64>()
+                    .map_or_else(|_| Ordering::Less, |fx| cmp_f64_pg(fx, fy))
+            }
+        }
+        (other, Value::Numeric(y)) if numeric_as_f64(other).is_some() => {
+            let fx = numeric_as_f64(other).unwrap_or(0.0);
+            if let (Ok(dx), Ok(dy)) = (Decimal::try_from(fx), y.trim().parse::<Decimal>()) {
+                dx.cmp(&dy)
+            } else {
+                y.trim()
+                    .parse::<f64>()
+                    .map_or_else(|_| Ordering::Greater, |fy| cmp_f64_pg(fx, fy))
+            }
+        }
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
+        (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
+        (Value::Date(x), Value::Date(y)) => x.cmp(y),
+        (Value::Time(x), Value::Time(y)) => x.cmp(y),
+        (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
+        (Value::Interval(x), Value::Interval(y)) => x.cmp(y),
+        (Value::Json(x), Value::Json(y)) => x.cmp(y),
+        (Value::Array(x), Value::Array(y)) => {
+            for (ea, eb) in x.iter().zip(y.iter()) {
+                let ord = match (matches!(ea, Value::Null), matches!(eb, Value::Null)) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) => compare_values_pg_sort(ea, eb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        _ => val_to_pg_text(a)
+            .unwrap_or_default()
+            .cmp(&val_to_pg_text(b).unwrap_or_default()),
+    }
+}
+
+fn eval_uuidv4(args: &[Value]) -> Result<Value> {
+    if !args.is_empty() {
+        return Err(Error::sql_state("42883", "uuidv4() takes 0 arguments"));
+    }
+    Ok(Value::Uuid(uuid::Uuid::new_v4()))
+}
+
+fn eval_uuidv7(args: &[Value]) -> Result<Value> {
+    if args.len() > 1 {
+        return Err(Error::sql_state("42883", "uuidv7() takes 0 or 1 arguments"));
+    }
+    let now = Utc::now();
+    let shifted_ms: i128 = if let Some(shift_arg) = args.first() {
+        if matches!(shift_arg, Value::Null) {
+            return Ok(Value::Null);
+        }
+        let parsed = parse_interval_arg_for(shift_arg, "uuidv7")?;
+        if parsed.months == 0 {
+            i128::from(now.timestamp_millis()) + (i128::from(parsed.micros) / 1000)
+        } else {
+            let shifted = advance_timestamp(now, parsed, 1)?;
+            i128::from(shifted.timestamp_millis())
+        }
+    } else {
+        i128::from(now.timestamp_millis())
+    };
+
+    if !(0..=0xffff_ffff_ffff_i128).contains(&shifted_ms) {
+        return Err(Error::sql_state("22008", "timestamp out of range for UUIDv7"));
+    }
+    let ms_u64 =
+        u64::try_from(shifted_ms).map_err(|_| Error::sql_state("22008", "timestamp out of range for UUIDv7"))?;
+    let [_, _, m0, m1, m2, m3, m4, m5] = ms_u64.to_be_bytes();
+    let [_, _, _, _, _, _, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15] = uuid::Uuid::new_v4().into_bytes();
+    let bytes = [
+        m0,
+        m1,
+        m2,
+        m3,
+        m4,
+        m5,
+        (r6 & 0x0f) | 0x70,
+        r7,
+        (r8 & 0x3f) | 0x80,
+        r9,
+        r10,
+        r11,
+        r12,
+        r13,
+        r14,
+        r15,
+    ];
+    Ok(Value::Uuid(uuid::Uuid::from_bytes(bytes)))
+}
+
+fn extract_uuid(val: &Value, fn_name: &str) -> Result<uuid::Uuid> {
+    match val {
+        Value::Uuid(u) => Ok(*u),
+        Value::String(s) => uuid::Uuid::parse_str(s.trim()).map_err(|e| {
+            Error::sql_state(
+                "22P02",
+                format!("invalid input syntax for type uuid in {fn_name}: \"{s}\": {e}"),
+            )
+        }),
+        other => Err(Error::sql_state(
+            "42883",
+            format!("{fn_name}() requires a uuid argument, got {other:?}"),
+        )),
+    }
+}
+
+fn eval_uuid_extract_version(args: &[Value]) -> Result<Value> {
+    let [arg] = args else {
+        return Err(Error::sql_state(
+            "42883",
+            "uuid_extract_version() requires exactly 1 argument",
+        ));
+    };
+    if matches!(arg, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let u = extract_uuid(arg, "uuid_extract_version")?;
+    let [_, _, _, _, _, _, b6, ..] = u.into_bytes();
+    Ok(Value::Int2(i16::from((b6 >> 4) & 0x0f)))
+}
+
+fn eval_uuid_extract_timestamp(args: &[Value]) -> Result<Value> {
+    let [arg] = args else {
+        return Err(Error::sql_state(
+            "42883",
+            "uuid_extract_timestamp() requires exactly 1 argument",
+        ));
+    };
+    if matches!(arg, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let u = extract_uuid(arg, "uuid_extract_timestamp")?;
+    let [b0, b1, b2, b3, b4, b5, b6, ..] = u.into_bytes();
+    if ((b6 >> 4) & 0x0f) != 7 {
+        return Ok(Value::Null);
+    }
+    let ms = i64::from_be_bytes([0, 0, b0, b1, b2, b3, b4, b5]);
+    let dt = DateTime::from_timestamp_millis(ms).ok_or_else(|| Error::sql_state("22008", "timestamp out of range"))?;
+    Ok(Value::Timestamp(dt))
+}
+
+fn eval_date_bin(args: &[Value]) -> Result<Value> {
+    let [stride_arg, source_arg, origin_arg] = args else {
+        return Err(Error::sql_state("42883", "date_bin() requires exactly 3 arguments"));
+    };
+    if matches!(stride_arg, Value::Null) || matches!(source_arg, Value::Null) || matches!(origin_arg, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let parsed = parse_interval_arg_for(stride_arg, "date_bin")?;
+    if parsed.months != 0 {
+        return Err(Error::sql_state(
+            "0A000",
+            "timestamps cannot be binned into intervals containing months or years",
+        ));
+    }
+    if parsed.micros <= 0 {
+        return Err(Error::sql_state("22023", "stride must be greater than zero"));
+    }
+
+    let source = value_to_utc_timestamp_for(source_arg, "date_bin")?;
+    let origin = value_to_utc_timestamp_for(origin_arg, "date_bin")?;
+    let stride_us = i128::from(parsed.micros);
+    let source_us = i128::from(source.timestamp_micros());
+    let origin_us = i128::from(origin.timestamp_micros());
+    let diff = source_us - origin_us;
+    let binned_us = origin_us + diff.div_euclid(stride_us) * stride_us;
+    let binned_i64 = i64::try_from(binned_us).map_err(|_| Error::sql_state("22008", "timestamp out of range"))?;
+    let dt = DateTime::from_timestamp_micros(binned_i64)
+        .ok_or_else(|| Error::sql_state("22008", "timestamp out of range"))?;
+    Ok(Value::Timestamp(dt))
 }
 
 fn eval_string_to_table(args: &[Value]) -> Result<Value> {
@@ -2986,5 +3467,228 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(zero_err.raised_sqlstate(), Some("22023"));
+    }
+
+    #[test]
+    fn uuid_v7_v4_and_extractors() {
+        assert!(is_pg_compat_function("uuidv7"));
+        assert!(is_pg_compat_function("pg_catalog.uuidv7"));
+        assert!(is_pg_compat_function("uuidv4"));
+        assert!(is_pg_compat_function("pg_catalog.uuid_extract_version"));
+        assert!(is_pg_compat_function("pg_catalog.uuid_extract_timestamp"));
+        assert_eq!(infer_pg_compat_return_type("uuidv7"), Some(DataType::Uuid));
+        assert_eq!(infer_pg_compat_return_type("uuidv4"), Some(DataType::Uuid));
+        assert_eq!(
+            infer_pg_compat_return_type("uuid_extract_version"),
+            Some(DataType::Int2)
+        );
+        assert_eq!(
+            infer_pg_compat_return_type("uuid_extract_timestamp"),
+            Some(DataType::Timestamptz)
+        );
+
+        let v4 = eval_pg_compat_function("uuidv4", &[]).unwrap().unwrap();
+        assert_eq!(
+            eval_pg_compat_function("uuid_extract_version", std::slice::from_ref(&v4))
+                .unwrap()
+                .unwrap(),
+            Value::Int2(4)
+        );
+        assert_eq!(
+            eval_pg_compat_function("uuid_extract_timestamp", &[v4])
+                .unwrap()
+                .unwrap(),
+            Value::Null
+        );
+
+        let before_ms = Utc::now().timestamp_millis();
+        let v7 = eval_pg_compat_function("pg_catalog.uuidv7", &[]).unwrap().unwrap();
+        let after_ms = Utc::now().timestamp_millis();
+        assert_eq!(
+            eval_pg_compat_function("uuid_extract_version", std::slice::from_ref(&v7))
+                .unwrap()
+                .unwrap(),
+            Value::Int2(7)
+        );
+        let Value::Timestamp(extracted_ts) = eval_pg_compat_function("uuid_extract_timestamp", &[v7])
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected timestamp");
+        };
+        assert!(extracted_ts.timestamp_millis() >= before_ms);
+        assert!(extracted_ts.timestamp_millis() <= after_ms);
+
+        // Shift and NULL propagation
+        let shifted = eval_pg_compat_function("uuidv7", &[Value::Interval(60_000_000)])
+            .unwrap()
+            .unwrap();
+        let Value::Timestamp(shifted_ts) = eval_pg_compat_function("uuid_extract_timestamp", &[shifted])
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected shifted timestamp");
+        };
+        assert!(shifted_ts.timestamp_millis() >= before_ms + 60_000);
+        assert_eq!(
+            eval_pg_compat_function("uuidv7", &[Value::Null]).unwrap().unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            eval_pg_compat_function("uuid_extract_version", &[Value::Null])
+                .unwrap()
+                .unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            eval_pg_compat_function("uuid_extract_timestamp", &[Value::Null])
+                .unwrap()
+                .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn date_bin_pg_semantics() {
+        let origin = Value::Timestamp(DateTime::from_naive_utc_and_offset(
+            NaiveDate::from_ymd_opt(2001, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 5, 0)
+                .unwrap(),
+            Utc,
+        ));
+        let source_before = Value::Timestamp(DateTime::from_naive_utc_and_offset(
+            NaiveDate::from_ymd_opt(2001, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+            Utc,
+        ));
+        let expected_before = Value::Timestamp(DateTime::from_naive_utc_and_offset(
+            NaiveDate::from_ymd_opt(2000, 12, 31)
+                .unwrap()
+                .and_hms_opt(23, 50, 0)
+                .unwrap(),
+            Utc,
+        ));
+        assert_eq!(
+            eval_pg_compat_function(
+                "date_bin",
+                &[Value::Interval(15 * MICROS_PER_MINUTE), source_before, origin.clone()]
+            )
+            .unwrap()
+            .unwrap(),
+            expected_before
+        );
+
+        let source_after = Value::String("2001-01-01 00:34:59".into());
+        let expected_after = Value::Timestamp(DateTime::from_naive_utc_and_offset(
+            NaiveDate::from_ymd_opt(2001, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 20, 0)
+                .unwrap(),
+            Utc,
+        ));
+        assert_eq!(
+            eval_pg_compat_function(
+                "pg_catalog.date_bin",
+                &[Value::String("15 minutes".into()), source_after, origin.clone()]
+            )
+            .unwrap()
+            .unwrap(),
+            expected_after
+        );
+
+        assert_eq!(
+            eval_pg_compat_function("date_bin", &[Value::Interval(60_000_000), Value::Null, origin.clone()])
+                .unwrap()
+                .unwrap(),
+            Value::Null
+        );
+
+        let zero_err = eval_pg_compat_function("date_bin", &[Value::Interval(0), origin.clone(), origin.clone()])
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(zero_err.raised_sqlstate(), Some("22023"));
+
+        let neg_err = eval_pg_compat_function("date_bin", &[Value::Interval(-1000), origin.clone(), origin.clone()])
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(neg_err.raised_sqlstate(), Some("22023"));
+
+        let month_err = eval_pg_compat_function("date_bin", &[Value::String("1 month".into()), origin.clone(), origin])
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(month_err.raised_sqlstate(), Some("0A000"));
+    }
+
+    #[test]
+    fn array_sort_reverse_shuffle_sample_pg_semantics() {
+        let arr = Value::Array(vec![Value::Int4(3), Value::Null, Value::Int4(1), Value::Int4(2)]);
+        assert_eq!(
+            eval_pg_compat_function("array_sort", std::slice::from_ref(&arr))
+                .unwrap()
+                .unwrap(),
+            Value::Array(vec![Value::Int4(1), Value::Int4(2), Value::Int4(3), Value::Null])
+        );
+        assert_eq!(
+            eval_pg_compat_function("array_sort", &[arr.clone(), Value::Boolean(true)])
+                .unwrap()
+                .unwrap(),
+            Value::Array(vec![Value::Null, Value::Int4(3), Value::Int4(2), Value::Int4(1)])
+        );
+        assert_eq!(
+            eval_pg_compat_function(
+                "array_sort",
+                &[arr.clone(), Value::Boolean(true), Value::Boolean(false)]
+            )
+            .unwrap()
+            .unwrap(),
+            Value::Array(vec![Value::Int4(3), Value::Int4(2), Value::Int4(1), Value::Null])
+        );
+        assert_eq!(
+            eval_pg_compat_function("array_sort", &[arr.clone(), Value::Null])
+                .unwrap()
+                .unwrap(),
+            Value::Null
+        );
+
+        assert_eq!(
+            eval_pg_compat_function("array_reverse", std::slice::from_ref(&arr))
+                .unwrap()
+                .unwrap(),
+            Value::Array(vec![Value::Int4(2), Value::Int4(1), Value::Null, Value::Int4(3)])
+        );
+        assert_eq!(
+            eval_pg_compat_function("array_reverse", &[Value::Null])
+                .unwrap()
+                .unwrap(),
+            Value::Null
+        );
+
+        let Value::Array(shuffled) = eval_pg_compat_function("array_shuffle", std::slice::from_ref(&arr))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected array");
+        };
+        assert_eq!(shuffled.len(), 4);
+
+        let Value::Array(sampled) = eval_pg_compat_function("array_sample", &[arr.clone(), Value::Int4(2)])
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected array");
+        };
+        assert_eq!(sampled.len(), 2);
+
+        let err_neg = eval_pg_compat_function("array_sample", &[arr.clone(), Value::Int4(-1)])
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err_neg.raised_sqlstate(), Some("22023"));
+        let err_big = eval_pg_compat_function("array_sample", &[arr, Value::Int4(5)])
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err_big.raised_sqlstate(), Some("22023"));
     }
 }

@@ -113,12 +113,21 @@ pub enum PortalState {
     Complete,
 }
 
+/// Cached per-column wire codec plan for a prepared statement's result schema.
+pub(super) type WirePlan = Vec<super::codec::ColumnCodec>;
+
+#[derive(Debug, Clone)]
+struct StoredStatement {
+    stmt: Arc<PreparedStatement>,
+    default_text_wire_plan: Option<Arc<WirePlan>>,
+}
+
 /// Connection-private prepared statement and portal manager (zero lock overhead).
 pub struct PreparedStatementManager {
     /// Inline unnamed statement (`""`) — avoids HashMap hashing on 99% of extended queries.
-    unnamed_statement: Option<PreparedStatement>,
+    unnamed_statement: Option<StoredStatement>,
     /// Named prepared statements (name -> statement)
-    statements: HashMap<String, PreparedStatement>,
+    statements: HashMap<String, StoredStatement>,
     /// Inline unnamed portal (`""`) — avoids HashMap hashing on 99% of extended queries.
     unnamed_portal: Option<Portal>,
     /// Named portals (name -> portal)
@@ -177,9 +186,46 @@ impl PreparedStatementManager {
         self.portals.len() + usize::from(self.unnamed_portal.is_some())
     }
 
+    fn build_default_text_wire_plan(statement: &PreparedStatement) -> Option<Arc<WirePlan>> {
+        if statement.result_shape.synthesised {
+            return None;
+        }
+        statement
+            .result_schema
+            .as_ref()
+            .map(|schema| Arc::new(super::codec::wire_plan(schema, &[])))
+    }
+
+    fn get_stored_ref(&self, name: &str) -> Option<&StoredStatement> {
+        if name.is_empty() {
+            self.unnamed_statement.as_ref()
+        } else {
+            self.statements.get(name)
+        }
+    }
+
+    fn get_stored_mut(&mut self, name: &str) -> Option<&mut StoredStatement> {
+        if name.is_empty() {
+            self.unnamed_statement.as_mut()
+        } else {
+            self.statements.get_mut(name)
+        }
+    }
+
     /// Store a prepared statement with LRU eviction
     pub fn store_statement(&mut self, statement: PreparedStatement) -> Result<()> {
-        if statement.name.is_empty() {
+        self.store_statement_arc(Arc::new(statement))
+    }
+
+    /// Store a pre-wrapped `Arc<PreparedStatement>` with LRU eviction and a
+    /// precomputed default all-text wire plan when a non-synthesised schema exists.
+    pub(super) fn store_statement_arc(&mut self, statement: Arc<PreparedStatement>) -> Result<()> {
+        let default_text_wire_plan = Self::build_default_text_wire_plan(&statement);
+        let stored = StoredStatement {
+            stmt: statement,
+            default_text_wire_plan,
+        };
+        if stored.stmt.name.is_empty() {
             if self.unnamed_statement.is_none() && self.total_statement_count() >= self.max_statements {
                 if let Some(evicted_name) = self.statement_order.pop_front() {
                     self.statements.remove(&evicted_name);
@@ -188,11 +234,11 @@ impl PreparedStatementManager {
                     }
                 }
             }
-            self.unnamed_statement = Some(statement);
+            self.unnamed_statement = Some(stored);
             return Ok(());
         }
 
-        let is_new = !self.statements.contains_key(&statement.name);
+        let is_new = !self.statements.contains_key(&stored.stmt.name);
         if is_new && self.total_statement_count() >= self.max_statements {
             let mut evicted = false;
             while let Some(oldest) = self.statement_order.pop_front() {
@@ -211,34 +257,46 @@ impl PreparedStatementManager {
         }
 
         if !is_new {
-            self.statement_order.retain(|n| n != &statement.name);
+            self.statement_order.retain(|n| n != &stored.stmt.name);
         }
 
-        self.statement_order.push_back(statement.name.clone());
+        self.statement_order.push_back(stored.stmt.name.clone());
         if let Some(listed) = self.listed() {
-            let types: Vec<String> = statement
+            let types: Vec<String> = stored
+                .stmt
                 .param_types
                 .iter()
                 .map(|oid| crate::sql_prepared::type_name_of_oid(*oid))
                 .collect();
             listed.note(
-                &statement.name,
-                &statement.query,
+                &stored.stmt.name,
+                &stored.stmt.query,
                 Some(format!("{{{}}}", types.join(","))),
                 false,
             );
         }
-        self.statements.insert(statement.name.clone(), statement);
+        self.statements.insert(stored.stmt.name.clone(), stored);
         Ok(())
     }
 
     /// Borrow a prepared statement without cloning it.
     pub(super) fn get_statement_ref(&self, name: &str) -> Option<&PreparedStatement> {
-        if name.is_empty() {
-            self.unnamed_statement.as_ref()
-        } else {
-            self.statements.get(name)
-        }
+        self.get_stored_ref(name).map(|s| s.stmt.as_ref())
+    }
+
+    /// Clone only the `Arc<PreparedStatement>` handle without deep-cloning the statement.
+    pub(super) fn get_statement_arc(&self, name: &str) -> Option<Arc<PreparedStatement>> {
+        self.get_stored_ref(name).map(|s| Arc::clone(&s.stmt))
+    }
+
+    /// Clone the `Arc<PreparedStatement>` handle together with its precomputed default
+    /// all-text wire plan (if available).
+    pub(super) fn get_statement_with_plan(
+        &self,
+        name: &str,
+    ) -> Option<(Arc<PreparedStatement>, Option<Arc<WirePlan>>)> {
+        self.get_stored_ref(name)
+            .map(|s| (Arc::clone(&s.stmt), s.default_text_wire_plan.clone()))
     }
 
     /// Get a prepared statement
@@ -328,12 +386,8 @@ impl PreparedStatementManager {
         epoch: u64,
         layout: crate::storage::LayoutStamp,
     ) -> Result<()> {
-        let target = if name.is_empty() {
-            self.unnamed_statement.as_mut()
-        } else {
-            self.statements.get_mut(name)
-        };
-        if let Some(stmt) = target {
+        if let Some(stored) = self.get_stored_mut(name) {
+            let stmt = Arc::make_mut(&mut stored.stmt);
             stmt.cached_plan = Some(plan);
             stmt.cached_plan_epoch = epoch;
             stmt.cached_plan_layout = layout;
@@ -349,16 +403,14 @@ impl PreparedStatementManager {
         stamp: (u64, u64),
         scope: Option<String>,
     ) -> Result<()> {
-        let target = if name.is_empty() {
-            self.unnamed_statement.as_mut()
-        } else {
-            self.statements.get_mut(name)
-        };
-        if let Some(stmt) = target {
+        if let Some(stored) = self.get_stored_mut(name) {
+            let wire_plan = Arc::new(super::codec::wire_plan(&schema, &[]));
+            let stmt = Arc::make_mut(&mut stored.stmt);
             stmt.result_schema = Some(schema);
             stmt.result_shape.stamp = stamp;
             stmt.result_shape.scope = scope;
             stmt.result_shape.synthesised = false;
+            stored.default_text_wire_plan = Some(wire_plan);
         }
         Ok(())
     }
@@ -378,12 +430,8 @@ impl PreparedStatementManager {
 
     /// Record the row description a Describe just sent for one stored statement.
     pub fn set_described(&mut self, name: &str, described: Option<Schema>) -> Result<()> {
-        let target = if name.is_empty() {
-            self.unnamed_statement.as_mut()
-        } else {
-            self.statements.get_mut(name)
-        };
-        if let Some(stmt) = target {
+        if let Some(stored) = self.get_stored_mut(name) {
+            let stmt = Arc::make_mut(&mut stored.stmt);
             stmt.result_shape.described = described;
         }
         Ok(())
