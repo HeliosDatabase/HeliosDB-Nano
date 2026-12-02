@@ -2670,6 +2670,8 @@ pub struct StorageEngine {
     filter_delta_tracker: Arc<FilterIndexDeltaTracker>,
     /// Speculative filter manager for auto-created filters (SMFI Phase 3)
     speculative_filter_manager: Arc<SpeculativeFilterManager>,
+    /// Self-maintaining implicit storage accelerator (SMFI 2.0)
+    implicit_smfi: Arc<super::implicit_smfi::ImplicitSmfiManager>,
     /// Parallel filter engine (SMFI Phase 4)
     parallel_filter_engine: Arc<ParallelFilterEngine>,
     /// CPU monitor for background tasks
@@ -4942,6 +4944,7 @@ impl StorageEngine {
             predicate_pushdown,
             filter_delta_tracker,
             speculative_filter_manager,
+            implicit_smfi: Arc::new(super::implicit_smfi::ImplicitSmfiManager::new()),
             parallel_filter_engine,
             cpu_monitor,
             consolidation_worker,
@@ -5347,6 +5350,7 @@ impl StorageEngine {
             predicate_pushdown,
             filter_delta_tracker,
             speculative_filter_manager,
+            implicit_smfi: Arc::new(super::implicit_smfi::ImplicitSmfiManager::new()),
             parallel_filter_engine,
             cpu_monitor,
             consolidation_worker,
@@ -7007,6 +7011,34 @@ impl StorageEngine {
     #[inline]
     pub fn has_uncommitted_index_removals_for_table(&self, table: &str) -> bool {
         self.write_census.any_uncommitted_writes() && self.write_census.table_has_staged_index_removals(table)
+    }
+
+    /// True when any OTHER open transaction (excluding `txn`'s own pinned removal/unattributed
+    /// slots) has removed an index entry for `table`.
+    #[inline]
+    pub fn has_foreign_uncommitted_index_removals_for_table(&self, table: &str, txn: &Transaction) -> bool {
+        self.write_census.any_uncommitted_writes()
+            && self.write_census.table_has_foreign_staged_index_removals(
+                table,
+                txn.has_own_index_removal_for_table(table),
+                txn.has_own_unattributed_writes(),
+            )
+    }
+
+    /// Access the self-maintaining implicit storage accelerator (SMFI 2.0).
+    #[inline]
+    pub fn implicit_smfi(&self) -> &super::implicit_smfi::ImplicitSmfiManager {
+        &self.implicit_smfi
+    }
+
+    /// Create a prefix-bounded `DBRawIterator` positioned at `prefix` for SMFI builds.
+    pub(crate) fn raw_prefix_iterator_for_smfi(
+        &self,
+        prefix: &[u8],
+    ) -> rocksdb::DBRawIteratorWithThreadMode<'_, rocksdb::DB> {
+        let mut iter = self.db.raw_iterator();
+        iter.seek(prefix);
+        iter
     }
 
     /// Begin an optimistic probe of the dirty, eagerly maintained ART. A
@@ -19805,7 +19837,14 @@ impl StorageEngine {
         };
         // W3.2: UPDATE class scope.
         let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Update);
-        self.write_fast_row_update(table_name, row_id, &new_tuple, schema, _vector_write.as_mut())?;
+        self.write_fast_row_update(
+            table_name,
+            row_id,
+            Some(old_tuple),
+            &new_tuple,
+            schema,
+            _vector_write.as_mut(),
+        )?;
         cache_publication.applied = _vector_write.is_none();
         if let Some(publication) = _vector_write.as_ref() {
             publication.plan.row_group_applied();
@@ -19883,7 +19922,14 @@ impl StorageEngine {
         };
         // W3.2: UPDATE class scope.
         let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Update);
-        self.write_fast_row_update(table_name, row_id, &new_tuple, schema, _vector_write.as_mut())?;
+        self.write_fast_row_update(
+            table_name,
+            row_id,
+            vector_old_tuple,
+            &new_tuple,
+            schema,
+            _vector_write.as_mut(),
+        )?;
         cache_publication.applied = _vector_write.is_none();
         if let Some(publication) = _vector_write.as_ref() {
             publication.plan.row_group_applied();
@@ -19913,6 +19959,7 @@ impl StorageEngine {
         &self,
         table_name: &str,
         row_id: u64,
+        old_tuple: Option<&Tuple>,
         new_tuple: &Tuple,
         schema: &crate::Schema,
         publication: Option<&mut VectorRowWrite<'_>>,
@@ -19921,6 +19968,8 @@ impl StorageEngine {
             bincode::serialize(new_tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
         let key = Self::build_data_key(table_name, row_id);
         let side_storage = schema_uses_column_storage(schema).then_some((new_tuple, schema));
+        let prev_epoch = self.row_locks.table_epoch(table_name);
+        let schema_gen = self.schema_generation();
         self.write_fast_row_change(
             table_name,
             row_id,
@@ -19929,6 +19978,18 @@ impl StorageEngine {
             side_storage,
             publication,
         )?;
+        let new_epoch = self.row_locks.table_epoch(table_name);
+        if new_epoch == prev_epoch.saturating_add(1) {
+            self.implicit_smfi.on_fast_row_committed(
+                table_name,
+                row_id,
+                old_tuple,
+                Some(new_tuple),
+                schema_gen,
+                prev_epoch,
+                new_epoch,
+            );
+        }
         Ok(())
     }
 
@@ -20199,9 +20260,28 @@ impl StorageEngine {
             self.conflict_registry.end_commit(ts);
         }
         // Moved after a failure too: the write may have reached RocksDB.
+        let prev_del_epoch = self.row_locks.table_epoch(table_name);
+        let del_schema_gen = self.schema_generation();
         self.row_locks.note_rows_changed(table_name);
+        let new_del_epoch = self.row_locks.table_epoch(table_name);
         if let Some(metadata) = written? {
+            if image.is_some() {
+                self.snapshot_manager.note_hot_materialized_version(table_name, row_id);
+            } else {
+                self.snapshot_manager.clear_hot_materialized_version(table_name, row_id);
+            }
             self.snapshot_manager.publish_staged_snapshot(metadata);
+        }
+        if image.is_none() && new_del_epoch == prev_del_epoch.saturating_add(1) {
+            self.implicit_smfi.on_fast_row_committed(
+                table_name,
+                row_id,
+                None,
+                None,
+                del_schema_gen,
+                prev_del_epoch,
+                new_del_epoch,
+            );
         }
         if want_rt {
             let op = if image.is_some() {

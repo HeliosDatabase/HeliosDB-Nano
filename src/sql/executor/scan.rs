@@ -530,6 +530,19 @@ pub(super) fn index_miss_is_authoritative(storage: &crate::storage::StorageEngin
     !storage.has_uncommitted_index_removals_for_table(table_name)
 }
 
+fn index_miss_is_authoritative_for_executor(
+    storage: &crate::storage::StorageEngine,
+    executor: &Executor,
+    table_name: &str,
+) -> bool {
+    if let Some(txn) = executor.transaction() {
+        if txn.serializable_txn().is_none() && executor.txn_supports_index_probe() {
+            return !storage.has_foreign_uncommitted_index_removals_for_table(table_name, txn);
+        }
+    }
+    index_miss_is_authoritative(storage, table_name)
+}
+
 fn probe_slow_txn_rows(
     storage: &crate::storage::StorageEngine,
     executor: &Executor,
@@ -646,7 +659,7 @@ pub(super) fn try_index_point_lookup_for_scan(
 
     let key = crate::storage::ArtIndexManager::encode_key_from_values(std::iter::once(&lookup_value));
     let row_ids = storage.art_indexes().index_get_all(&index_name, &key);
-    if row_ids.is_empty() && !index_miss_is_authoritative(storage, table_name) {
+    if row_ids.is_empty() && !index_miss_is_authoritative_for_executor(storage, executor, table_name) {
         return Ok(None);
     }
     // The point shortcut has selected its key and row IDs under the plan's
@@ -867,7 +880,7 @@ pub(super) fn try_index_in_list_for_scan(
     for value in &lookup_values {
         let key = crate::storage::ArtIndexManager::encode_key_from_values(std::iter::once(value));
         let probed = storage.art_indexes().index_get_all(&index_name, &key);
-        if probed.is_empty() && !index_miss_is_authoritative(storage, table_name) {
+        if probed.is_empty() && !index_miss_is_authoritative_for_executor(storage, executor, table_name) {
             return Ok(None);
         }
         for row_id in probed {
@@ -1401,6 +1414,137 @@ pub(super) fn try_index_range_scan_for_scan(
         spec.display,
         tuples.len(),
     );
+
+    Ok(Some(Box::new(
+        ScanOperator::new(
+            table_name.clone(),
+            actual_schema,
+            projection.clone(),
+            tuples,
+            executor.parameters().to_vec(),
+        )
+        .with_timeout(executor.timeout_ctx()),
+    )))
+}
+
+/// Implicit SMFI 2.0 scan acceleration for `Filter(Scan)` plans (notably
+/// parameterized `WHERE unindexed_col = $1` / `IN (...)` / range predicates
+/// that remain `Filter(Scan)` after optimizer passes).
+///
+/// Preserves exact SQL semantics:
+/// - Only active on clean autocommit reads of real base tables (no active
+///   branch, transaction, CTE, MV, correlated subquery, or uncommitted table write).
+/// - Requires every `AND` conjunct in the predicate to resolve cleanly and
+///   pass strict column-type compatibility so invalid casts (`int_col = 'abc'`)
+///   and missing `$n` parameters always reach `Evaluator`.
+/// - Re-verifies `(schema_generation, table_epoch)` after fetching candidate
+///   `RowId`s and re-runs `filter_scan_candidates` over fetched tuples.
+pub(super) fn try_smfi_for_filter_scan(
+    executor: &Executor,
+    input: &LogicalPlan,
+    predicate: &LogicalExpr,
+) -> Result<Option<Box<dyn PhysicalOperator>>> {
+    let Some(storage) = executor.storage() else {
+        return Ok(None);
+    };
+    let LogicalPlan::Scan {
+        table_name,
+        alias,
+        schema,
+        projection,
+        as_of,
+    } = input
+    else {
+        return Ok(None);
+    };
+    if as_of.is_some()
+        || storage.is_branch_active()
+        || executor.transaction().is_some()
+        || storage.has_uncommitted_writes_for_table(table_name)
+        || executor.get_cte(table_name).is_some()
+        || storage.cached_table_kind(table_name)? != crate::storage::TableKind::Table
+    {
+        return Ok(None);
+    }
+
+    let live_schema = storage.catalog().get_table_schema(table_name)?;
+    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+
+    let source_name = alias.as_ref().unwrap_or(table_name);
+    let (materialized_predicate, actual_schema) =
+        materialize_scan_predicate(executor, predicate, &live_schema, source_name, table_name)?;
+    if Executor::expr_contains_subquery(&materialized_predicate) {
+        return Ok(None);
+    }
+
+    let mut conjuncts = Vec::new();
+    flatten_and(&materialized_predicate, &mut conjuncts);
+    if conjuncts.is_empty() {
+        return Ok(None);
+    }
+    let analyzed =
+        storage
+            .predicate_pushdown()
+            .analyze_predicate(&materialized_predicate, &live_schema, executor.parameters());
+    if analyzed.is_empty() || analyzed.len() != conjuncts.len() {
+        return Ok(None);
+    }
+
+    storage
+        .implicit_smfi()
+        .observe_and_maybe_prepare_scan(storage, table_name, &live_schema, &analyzed);
+
+    let Some((smfi_stamp, smfi_plan)) =
+        storage
+            .implicit_smfi()
+            .try_plan_scan(storage, table_name, &live_schema, &analyzed)
+    else {
+        return Ok(None);
+    };
+
+    let tuples = match smfi_plan {
+        crate::storage::implicit_smfi::SmfiScanPlan::Empty => {
+            if crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name)
+                != Some(smfi_stamp)
+            {
+                return Ok(None);
+            }
+            Vec::new()
+        }
+        crate::storage::implicit_smfi::SmfiScanPlan::CandidateRowIds(cands) => {
+            let approx_total = storage.art_indexes().pk_index_len(table_name).unwrap_or(usize::MAX);
+            if cands.len() > 1_024 && cands.len().saturating_mul(2) > approx_total {
+                return Ok(None);
+            }
+            const ABORT_MIN_ROWS: usize = 256;
+            const ABORT_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+            let fetch_started = std::time::Instant::now();
+            let decode_hint = executor.scan_decode_hint_for(table_name);
+            let mut fetched = Vec::with_capacity(cands.len());
+            for (i, rid) in cands.iter().enumerate() {
+                if cands.len() >= ABORT_MIN_ROWS && i & 0x3F == 0x3F && fetch_started.elapsed() > ABORT_BUDGET {
+                    return Ok(None);
+                }
+                if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, *rid, &live_schema, decode_hint)? {
+                    fetched.push(tuple);
+                }
+            }
+            if crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name)
+                != Some(smfi_stamp)
+            {
+                return Ok(None);
+            }
+            fetched
+        }
+    };
+
+    let actual_schema =
+        actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(&live_schema, source_name, table_name)));
+    let tuples = if tuples.is_empty() {
+        tuples
+    } else {
+        filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?
+    };
 
     Ok(Some(Box::new(
         ScanOperator::new(
@@ -3356,49 +3500,106 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                                 pushed_predicates,
                             )?
                         }
-                    } else if !pushed_predicates.is_empty() {
-                        let selected_columns: Option<Vec<usize>> = match decode_hint {
-                            Some(ScanDecodeHint::Prefix(prefix_len)) => Some((0..*prefix_len).collect()),
-                            Some(ScanDecodeHint::Columns(columns)) => Some(columns.clone()),
-                            None => None,
+                    } else if !pushed_predicates.is_empty() || (extraction_complete && !analyzed_predicates.is_empty())
+                    {
+                        let smfi_preds = if !pushed_predicates.is_empty() {
+                            pushed_predicates
+                        } else {
+                            analyzed_predicates.as_slice()
                         };
-                        let projected_filtered = if let Some(projection) = projection.as_deref() {
-                            storage.scan_table_with_schema_projected_filtered(
+                        let smfi_accelerated: Option<Vec<Tuple>> = if !storage.is_branch_active() {
+                            storage.implicit_smfi().observe_and_maybe_prepare_scan(
+                                storage,
                                 &actual_table_name,
                                 &schema,
-                                projection,
-                                pushed_predicates,
-                            )?
+                                smfi_preds,
+                            );
+                            if let Some((smfi_stamp, smfi_plan)) =
+                                storage
+                                    .implicit_smfi()
+                                    .try_plan_scan(storage, &actual_table_name, &schema, smfi_preds)
+                            {
+                                match smfi_plan {
+                                    crate::storage::implicit_smfi::SmfiScanPlan::Empty => {
+                                        (crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(
+                                            storage,
+                                            &actual_table_name,
+                                        ) == Some(smfi_stamp))
+                                        .then(Vec::new)
+                                    }
+                                    crate::storage::implicit_smfi::SmfiScanPlan::CandidateRowIds(cands) => {
+                                        let mut fetched = Vec::with_capacity(cands.len());
+                                        for rid in cands {
+                                            if let Some(t) = fetch_row_with_decode_hint(
+                                                storage,
+                                                &actual_table_name,
+                                                rid,
+                                                &schema,
+                                                decode_hint,
+                                            )? {
+                                                fetched.push(t);
+                                            }
+                                        }
+                                        (crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(
+                                            storage,
+                                            &actual_table_name,
+                                        ) == Some(smfi_stamp))
+                                        .then_some(fetched)
+                                    }
+                                }
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
-                        if let Some(projected) = projected_filtered {
-                            row_predicates_applied = true;
-                            row_projection_applied = true;
-                            projected
-                        } else if let Some(tuples) = storage.scan_table_with_schema_columns_filtered(
-                            &actual_table_name,
-                            &schema,
-                            selected_columns.as_deref(),
-                            pushed_predicates,
-                        )? {
-                            row_predicates_applied = true;
-                            tuples
+
+                        if let Some(smfi_tuples) = smfi_accelerated {
+                            smfi_tuples
                         } else {
-                            match decode_hint {
-                                Some(ScanDecodeHint::Prefix(prefix_len)) => storage
-                                    .scan_table_branch_aware_with_schema_prefix(
-                                        &actual_table_name,
-                                        &schema,
-                                        *prefix_len,
-                                    )?,
-                                Some(ScanDecodeHint::Columns(columns)) => storage
-                                    .scan_table_branch_aware_with_schema_columns(
-                                        &actual_table_name,
-                                        &schema,
-                                        columns,
-                                    )?,
-                                _ => storage.scan_table_branch_aware_with_schema(&actual_table_name, &schema)?,
+                            let selected_columns: Option<Vec<usize>> = match decode_hint {
+                                Some(ScanDecodeHint::Prefix(prefix_len)) => Some((0..*prefix_len).collect()),
+                                Some(ScanDecodeHint::Columns(columns)) => Some(columns.clone()),
+                                None => None,
+                            };
+                            let projected_filtered = if let Some(projection) = projection.as_deref() {
+                                storage.scan_table_with_schema_projected_filtered(
+                                    &actual_table_name,
+                                    &schema,
+                                    projection,
+                                    pushed_predicates,
+                                )?
+                            } else {
+                                None
+                            };
+                            if let Some(projected) = projected_filtered {
+                                row_predicates_applied = true;
+                                row_projection_applied = true;
+                                projected
+                            } else if let Some(tuples) = storage.scan_table_with_schema_columns_filtered(
+                                &actual_table_name,
+                                &schema,
+                                selected_columns.as_deref(),
+                                pushed_predicates,
+                            )? {
+                                row_predicates_applied = true;
+                                tuples
+                            } else {
+                                match decode_hint {
+                                    Some(ScanDecodeHint::Prefix(prefix_len)) => storage
+                                        .scan_table_branch_aware_with_schema_prefix(
+                                            &actual_table_name,
+                                            &schema,
+                                            *prefix_len,
+                                        )?,
+                                    Some(ScanDecodeHint::Columns(columns)) => storage
+                                        .scan_table_branch_aware_with_schema_columns(
+                                            &actual_table_name,
+                                            &schema,
+                                            columns,
+                                        )?,
+                                    _ => storage.scan_table_branch_aware_with_schema(&actual_table_name, &schema)?,
+                                }
                             }
                         }
                     } else {

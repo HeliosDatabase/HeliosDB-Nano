@@ -61,6 +61,14 @@ impl VariableScope {
         self.aliases.insert(alias.to_ascii_lowercase(), target);
     }
 
+    /// True if this scope or any ancestor scope declares a variable alias.
+    pub fn has_any_aliases_in_chain(&self) -> bool {
+        if !self.aliases.is_empty() {
+            return true;
+        }
+        self.parent.as_ref().is_some_and(|p| p.has_any_aliases_in_chain())
+    }
+
     /// Declare a new variable in the current scope
     pub fn declare(&mut self, name: String, var: Variable) -> Result<()> {
         if self.variables.contains_key(&name) {
@@ -788,11 +796,18 @@ impl ProceduralExecutor {
             }
 
             ProceduralStatement::While { label, condition, body } => {
-                let mut iterations = 0u64;
-                while Self::eval_condition(condition, ctx, "WHILE")? {
-                    Self::loop_tick(ctx, &mut iterations)?;
-                    if matches!(Self::run_loop_body(body, label.as_deref(), ctx)?, LoopFlow::Leave) {
-                        break;
+                let slow_ctx = pg_ext::has_records(ctx) || pg_ext::has_error_continue_handlers(ctx);
+                if let Some(vm_res) =
+                    super::loop_vm::try_exec_while_vm(label.as_deref(), condition, body, ctx, slow_ctx)
+                {
+                    vm_res?;
+                } else {
+                    let mut iterations = 0u64;
+                    while Self::eval_condition(condition, ctx, "WHILE")? {
+                        Self::loop_tick(ctx, &mut iterations)?;
+                        if matches!(Self::run_loop_body(body, label.as_deref(), ctx)?, LoopFlow::Leave) {
+                            break;
+                        }
                     }
                 }
             }
@@ -873,6 +888,20 @@ impl ProceduralExecutor {
                             not_null: false,
                         },
                     )?;
+                    let slow_ctx = pg_ext::has_records(ctx) || pg_ext::has_error_continue_handlers(ctx);
+                    if let Some(vm_res) = super::loop_vm::try_exec_for_numeric_vm(
+                        label.as_deref(),
+                        variable,
+                        first,
+                        last,
+                        step,
+                        *reverse,
+                        body,
+                        ctx,
+                        slow_ctx,
+                    ) {
+                        return vm_res;
+                    }
                     let mut iterations = 0u64;
                     let mut i = first;
                     // `REVERSE first .. last` counts DOWN from `first` (PostgreSQL).

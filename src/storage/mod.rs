@@ -105,6 +105,7 @@ pub(crate) mod write_outcome;
 
 // Storage-level filtering modules
 pub mod bloom_filter;
+pub mod implicit_smfi;
 pub mod predicate_pushdown;
 pub mod simd_filter;
 pub mod zone_map;

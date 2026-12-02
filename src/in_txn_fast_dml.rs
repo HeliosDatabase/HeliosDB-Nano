@@ -1,0 +1,644 @@
+//! In-transaction & cached projected Primary-Key fast paths (`READ COMMITTED`
+//! Read-after-Write `SELECT`, in-transaction PK `UPDATE`, and bounded async
+//! worker execution for multi-statement OLTP / `pgbench` TPC-B transactions).
+//!
+//! Incorporates three core OLTP mechanisms:
+//! 1. **O(1) Single-Key Own-Write Overlay**: `READ COMMITTED` point reads and
+//!    updates inside an explicit `BEGIN ... COMMIT` consult `txn.staged_row_state`
+//!    *before* touching RocksDB, returning uncommitted own-writes straight from
+//!    RAM in `O(1)` without scanning `write_set` or reading SSTs.
+//! 2. **Projected Column-Subset Decode**: Single-row PK point reads (`SELECT abalance ...`)
+//!    decode only `(pk_col_idx ∪ projected_indices)` on `RowCache` misses, avoiding
+//!    heap allocation of wide unprojected payload columns (`filler CHAR(84)`).
+//! 3. **Bounded Worker Execution**: Keeps O(1) PK `UPDATE`, PK `SELECT`, fast
+//!    `INSERT`, and small non-fsync `COMMIT`s on the async worker under
+//!    `WorkerWrite` instead of bouncing every statement across `spawn_blocking`.
+
+use std::sync::Arc;
+
+use dashmap::DashMap;
+
+use crate::{sql, storage, EmbeddedDatabase, Error, FastSelectSpec, Result, Schema, Tuple, Value};
+
+const MAX_CACHED_PROJ_SELECTS: usize = 512;
+
+#[derive(Clone)]
+struct CachedProjectedPkSelect {
+    select: Arc<FastSelectSpec>,
+    /// Output column indices in the exact order requested by `SELECT ...` (`None` = `SELECT *`).
+    output_indices: Option<Vec<usize>>,
+    /// Sorted, deduplicated union of `pk_col_idx` and `output_indices` for partial row decode.
+    decode_columns: Option<Vec<usize>>,
+    output_schema: Arc<Schema>,
+    stamp: (u64, u64),
+}
+
+static PROJ_PK_SELECT_CACHE: std::sync::OnceLock<DashMap<String, CachedProjectedPkSelect>> = std::sync::OnceLock::new();
+
+fn proj_select_cache() -> &'static DashMap<String, CachedProjectedPkSelect> {
+    PROJ_PK_SELECT_CACHE.get_or_init(DashMap::new)
+}
+
+fn strip_ident_quotes(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if inner.is_empty() || inner.contains('"') {
+            return None;
+        }
+        return Some(inner);
+    }
+    if trimmed.contains('"') {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn parse_col_ident<'a>(raw: &'a str, expected_table: &str) -> Option<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some(dot) = trimmed.find('.') {
+        let qual = strip_ident_quotes(trimmed.get(..dot)?)?;
+        let col = strip_ident_quotes(trimmed.get(dot + 1..)?)?;
+        if col.contains('.') || !qual.eq_ignore_ascii_case(expected_table) {
+            return None;
+        }
+        Some(col)
+    } else {
+        strip_ident_quotes(trimmed)
+    }
+}
+
+fn parse_pk_select_shape(sql: &str) -> Option<(Option<Vec<&str>>, &str, &str, &str)> {
+    let trimmed = sql.trim();
+    let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    if trimmed.len() < 14 || !trimmed.as_bytes().get(..6)?.eq_ignore_ascii_case(b"SELECT") {
+        return None;
+    }
+    let after_select = trimmed.get(6..)?.strip_prefix(char::is_whitespace)?.trim_start();
+    let from_pos = EmbeddedDatabase::find_sql_keyword(after_select, b"FROM")?;
+    let select_list = after_select.get(..from_pos)?.trim();
+    if select_list.is_empty()
+        || EmbeddedDatabase::contains_sql_keyword(select_list, b"DISTINCT")
+        || EmbeddedDatabase::contains_sql_keyword(select_list, b"AS")
+    {
+        return None;
+    }
+
+    let after_from = after_select
+        .get(from_pos + 4..)?
+        .strip_prefix(char::is_whitespace)?
+        .trim_start();
+    let (table_name, rest) = EmbeddedDatabase::fast_split_table_name(after_from)?;
+    if table_name.is_empty()
+        || table_name.contains('.')
+        || table_name.eq_ignore_ascii_case("pg_stat_activity")
+        || table_name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("pg_"))
+        || table_name
+            .get(..18)
+            .is_some_and(|p| p.eq_ignore_ascii_case("information_schema"))
+    {
+        return None;
+    }
+
+    let cols_opt = if select_list == "*" {
+        None
+    } else {
+        if select_list.bytes().any(|b| {
+            matches!(
+                b,
+                b'(' | b')' | b'*' | b'\'' | b'+' | b'-' | b'/' | b'%' | b':' | b'[' | b']' | b';'
+            )
+        }) {
+            return None;
+        }
+        let mut cols = Vec::new();
+        for item in select_list.split(',') {
+            let c = parse_col_ident(item, table_name)?;
+            if c.eq_ignore_ascii_case("distinct") {
+                return None;
+            }
+            cols.push(c);
+        }
+        if cols.is_empty() {
+            return None;
+        }
+        Some(cols)
+    };
+
+    let rest_ws = rest.trim_start();
+    if rest_ws.len() < 6 || !rest_ws.as_bytes().get(..5)?.eq_ignore_ascii_case(b"WHERE") {
+        return None;
+    }
+    let where_clause = rest_ws.get(5..)?.strip_prefix(char::is_whitespace)?.trim();
+    if where_clause.is_empty()
+        || where_clause.contains('(')
+        || where_clause.contains(')')
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"AND")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"OR")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"JOIN")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"ORDER")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"GROUP")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"LIMIT")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"OFFSET")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"HAVING")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"FOR")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"INTO")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"UNION")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"INTERSECT")
+        || EmbeddedDatabase::contains_sql_keyword(where_clause, b"EXCEPT")
+    {
+        return None;
+    }
+
+    let eq_pos = where_clause.find('=')?;
+    let lhs = where_clause.get(..eq_pos)?;
+    let rhs = where_clause.get(eq_pos + 1..)?.trim();
+    if rhs.is_empty() || rhs.starts_with('=') || rhs.contains('=') || lhs.ends_with(['!', '<', '>']) {
+        return None;
+    }
+    let pk_col = parse_col_ident(lhs, table_name)?;
+    if pk_col.is_empty() {
+        return None;
+    }
+    Some((cols_opt, table_name, pk_col, rhs))
+}
+
+impl EmbeddedDatabase {
+    #[inline]
+    fn split_pk_select_template_and_rhs(sql: &str) -> Option<(&str, &str)> {
+        let trimmed = sql.trim();
+        let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+        let eq_pos = trimmed.rfind('=')?;
+        let before_eq = trimmed.get(..eq_pos)?;
+        if before_eq.ends_with(['!', '<', '>', '=']) {
+            return None;
+        }
+        let template_key = trimmed.get(..=eq_pos)?;
+        let rhs = trimmed.get(eq_pos + 1..)?.trim();
+        if rhs.is_empty()
+            || rhs.contains('(')
+            || rhs.contains(')')
+            || rhs.contains(';')
+            || rhs.contains(char::is_whitespace)
+        {
+            return None;
+        }
+        Some((template_key, rhs))
+    }
+
+    fn resolve_cached_pk_select<'a>(&self, sql: &'a str) -> Option<Result<(CachedProjectedPkSelect, &'a str)>> {
+        let (template_key, rhs) = Self::split_pk_select_template_and_rhs(sql)?;
+        let current_stamp = (self.wire_plan_epoch(), self.storage.schema_generation());
+        let cache = proj_select_cache();
+        if let Some(hit) = cache.get(template_key) {
+            if hit.stamp == current_stamp && hit.select.layout.is_current() {
+                if self.tenant_manager.should_apply_rls(&hit.select.table_name, "SELECT") {
+                    return None;
+                }
+                return Some(Ok((hit.value().clone(), rhs)));
+            }
+        }
+
+        let (cols_opt, table_name, pk_col, parsed_rhs) = parse_pk_select_shape(sql)?;
+        if parsed_rhs != rhs {
+            return None;
+        }
+        match self.storage.mv_catalog().view_exists(table_name) {
+            Ok(true) | Err(_) => return None,
+            Ok(false) => {}
+        }
+        let spec = match self.fast_select_spec(table_name, pk_col)? {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+
+        let (output_indices, decode_columns, output_schema) = match cols_opt {
+            None => (None, None, Arc::clone(&spec.schema)),
+            Some(col_names) => {
+                let mut out_idx = Vec::with_capacity(col_names.len());
+                let mut proj_cols = Vec::with_capacity(col_names.len());
+                for name in &col_names {
+                    let idx = spec.schema.get_column_index(name)?;
+                    let col = spec.schema.columns.get(idx)?.clone();
+                    out_idx.push(idx);
+                    proj_cols.push(col);
+                }
+                let mut dec = Vec::with_capacity(out_idx.len() + 1);
+                dec.push(spec.pk_col_idx);
+                dec.extend_from_slice(&out_idx);
+                dec.sort_unstable();
+                dec.dedup();
+                let partial_dec = (dec.len() < spec.schema.columns.len()).then_some(dec);
+                (Some(out_idx), partial_dec, Arc::new(Schema::new(proj_cols)))
+            }
+        };
+
+        let entry = CachedProjectedPkSelect {
+            select: spec,
+            output_indices,
+            decode_columns,
+            output_schema,
+            stamp: current_stamp,
+        };
+        if cache.len() >= MAX_CACHED_PROJ_SELECTS {
+            cache.clear();
+        }
+        cache.insert(template_key.to_string(), entry.clone());
+        Some(Ok((entry, rhs)))
+    }
+
+    #[inline]
+    fn project_pk_select_tuple(row: Tuple, output_indices: Option<&[usize]>) -> Option<Tuple> {
+        let Some(indices) = output_indices else {
+            return Some(row);
+        };
+        let mut vals = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            vals.push(row.values.get(idx)?.clone());
+        }
+        Some(Tuple {
+            values: vals,
+            row_id: row.row_id,
+            branch_id: row.branch_id,
+        })
+    }
+
+    /// Cached autocommit PK point-select with partial column decode (skips decoding
+    /// unprojected wide columns like `filler CHAR(84)` on `RowCache` misses).
+    pub(crate) fn try_cached_pk_select_autocommit(
+        &self,
+        sql: &str,
+        params: Option<&[Value]>,
+    ) -> Option<Result<(Vec<Tuple>, Arc<Schema>)>> {
+        if self.in_transaction()
+            || self.storage.is_branch_active()
+            || self.current_schema_is_set()
+            || self.has_effective_tenant_context()
+            || crate::sql::temp_tables::caller_holds_temp_tables()
+        {
+            return None;
+        }
+        let (cached, rhs) = match self.resolve_cached_pk_select(sql)? {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        let spec = &cached.select;
+        let pk_value = match params {
+            Some(p) => match Self::fast_param_or_literal_value(rhs, p, &spec.pk_data_type)? {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            },
+            None => Self::fast_parse_pk_probe_value(rhs, &spec.pk_data_type)?,
+        };
+        if matches!(pk_value, Value::Numeric(_) | Value::Null) {
+            return None;
+        }
+
+        let key = storage::ArtIndexManager::encode_key_from_values(std::iter::once(&pk_value));
+        let Some(row_id) = self.storage.art_indexes().pk_index_lookup(&spec.table_name, &key) else {
+            return if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
+                Some(Ok((Vec::new(), cached.output_schema)))
+            } else {
+                None
+            };
+        };
+
+        let fetched = if self.config.storage.memory_only {
+            self.storage.get_row_by_id(&spec.table_name, row_id, &spec.schema)
+        } else {
+            self.storage.get_row_by_id_projected(
+                &spec.table_name,
+                row_id,
+                &spec.schema,
+                None,
+                cached.decode_columns.as_deref(),
+            )
+        };
+        let row = match fetched {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
+                    Some(Ok((Vec::new(), cached.output_schema)))
+                } else {
+                    None
+                };
+            }
+            Err(e) => return Some(Err(e)),
+        };
+        if !Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, &pk_value) {
+            return None;
+        }
+        let projected = Self::project_pk_select_tuple(row, cached.output_indices.as_deref())?;
+        Some(Ok((vec![projected], cached.output_schema)))
+    }
+
+    /// Fast `READ COMMITTED` in-transaction PK point `SELECT` returning `(rows, schema)`,
+    /// supporting both literal (`params = None`) and parameterized (`params = Some(...)`)
+    /// forms with `O(1)` own-write overlay (`txn.staged_row_state` consulted *before* RocksDB).
+    pub(crate) fn try_session_txn_fast_select_with_schema(
+        &self,
+        sql: &str,
+        params: Option<&[Value]>,
+        txn: &storage::Transaction,
+    ) -> Option<Result<(Vec<Tuple>, Arc<Schema>)>> {
+        if txn.validates_writes()
+            || txn.serializable_txn().is_some()
+            || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
+            || txn.is_on_branch()
+            || self.storage.is_branch_active()
+            || self.has_effective_tenant_context()
+            || self.current_schema_is_set()
+            || crate::sql::temp_tables::caller_holds_temp_tables()
+        {
+            return None;
+        }
+        let (cached, rhs) = match self.resolve_cached_pk_select(sql)? {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        let spec = &cached.select;
+        if self
+            .storage
+            .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+        {
+            return None;
+        }
+        let pk_value = match params {
+            Some(p) => match Self::fast_param_or_literal_value(rhs, p, &spec.pk_data_type)? {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            },
+            None => Self::fast_parse_pk_probe_value(rhs, &spec.pk_data_type)?,
+        };
+        if matches!(pk_value, Value::Numeric(_) | Value::Null) {
+            return None;
+        }
+
+        let key = storage::ArtIndexManager::encode_key_from_values(std::iter::once(&pk_value));
+        let Some(row_id) = self.storage.art_indexes().pk_index_lookup(&spec.table_name, &key) else {
+            if !self
+                .storage
+                .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+            {
+                return Some(Ok((Vec::new(), cached.output_schema)));
+            }
+            return None;
+        };
+        if txn.is_row_masked_by_ddl(&spec.table_name, row_id) {
+            return None;
+        }
+
+        // O(1) Read-after-Write overlay: check `txn`'s own write-set & insert-log FIRST!
+        match txn.staged_row_state(&spec.table_name, row_id) {
+            Ok(Some(None)) => return Some(Ok((Vec::new(), cached.output_schema))),
+            Ok(Some(Some(mut own_row))) => {
+                let width = spec.schema.columns.len();
+                if own_row.values.len() != width {
+                    if let Err(e) = self.storage.shape_row(&spec.table_name, width, &mut own_row) {
+                        return Some(Err(e));
+                    }
+                }
+                if !Self::fast_row_matches_probed_pk(&own_row, spec.pk_col_idx, &pk_value) {
+                    return None;
+                }
+                let projected = Self::project_pk_select_tuple(own_row, cached.output_indices.as_deref())?;
+                return Some(Ok((vec![projected], cached.output_schema)));
+            }
+            Ok(None) => {}
+            Err(e) => return Some(Err(e)),
+        }
+
+        // Untouched by `txn`: read committed storage directly (projected decode on cache miss).
+        let fetched = self.storage.get_row_by_id_projected(
+            &spec.table_name,
+            row_id,
+            &spec.schema,
+            None,
+            cached.decode_columns.as_deref(),
+        );
+        let row = match fetched {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                if !self
+                    .storage
+                    .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+                {
+                    return Some(Ok((Vec::new(), cached.output_schema)));
+                }
+                return None;
+            }
+            Err(e) => return Some(Err(e)),
+        };
+        if !Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, &pk_value) {
+            return None;
+        }
+        let projected = Self::project_pk_select_tuple(row, cached.output_indices.as_deref())?;
+        Some(Ok((vec![projected], cached.output_schema)))
+    }
+
+    /// Fast `READ COMMITTED` in-transaction PK point `SELECT` with parameters.
+    #[inline]
+    pub(crate) fn try_session_txn_fast_select_params(
+        &self,
+        sql: &str,
+        params: &[Value],
+        txn: &storage::Transaction,
+    ) -> Option<Result<Vec<Tuple>>> {
+        self.try_session_txn_fast_select_with_schema(sql, Some(params), txn)
+            .map(|res| res.map(|(rows, _)| rows))
+    }
+
+    /// Fast `READ COMMITTED` in-transaction PK `UPDATE` (`BEGIN; UPDATE ... WHERE pk = $1; ...`).
+    /// Acquires `txn.lock_row` *before* reading the row so contended hot rows (`pgbench_branches`)
+    /// read storage only once under the lock, and checks `txn.staged_row_state` first in `O(1)`.
+    pub(crate) fn try_session_txn_fast_update_params(
+        &self,
+        sql: &str,
+        plan: &sql::LogicalPlan,
+        params: &[Value],
+        txn: &storage::Transaction,
+    ) -> Option<Result<u64>> {
+        if txn.has_savepoints()
+            || txn.validates_writes()
+            || txn.serializable_txn().is_some()
+            || txn.is_read_only_mode()
+            || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
+            || txn.is_on_branch()
+            || self.storage.is_branch_active()
+            || self.has_effective_tenant_context()
+        {
+            return None;
+        }
+        let sql::LogicalPlan::Update {
+            table_name,
+            assignments,
+            selection,
+            returning,
+        } = plan
+        else {
+            return None;
+        };
+        if returning.is_some() || assignments.is_empty() {
+            return None;
+        }
+
+        let _bound_locks = txn.bind_table_locks();
+        let Ok(_locks) = self.storage.lock_main_table_for_write(table_name) else {
+            return None;
+        };
+        self.storage.refresh_snapshot_after_locks(txn);
+
+        let spec = match self.fast_param_update_spec(sql, table_name, assignments, selection, returning)? {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+
+        let pk_value = match Self::fast_pk_value_from_expr_cow(&spec.pk_expr, &spec.pk_data_type, params) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return Some(Err(e)),
+            None => return None,
+        };
+        let pk_ref = pk_value.as_ref();
+        if matches!(pk_ref, Value::Numeric(_) | Value::Null) {
+            return None;
+        }
+        if self
+            .storage
+            .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+        {
+            return None;
+        }
+
+        let pk_key = storage::ArtIndexManager::encode_key_from_values(std::iter::once(pk_ref));
+        let Some(row_id) = self.storage.art_indexes().pk_index_lookup(&spec.table_name, &pk_key) else {
+            if !self
+                .storage
+                .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+            {
+                return Some(Ok(0));
+            }
+            return None;
+        };
+        if row_id == 0 || txn.is_row_masked_by_ddl(&spec.table_name, row_id) {
+            return None;
+        }
+
+        if let Err(e) = txn.lock_row(&spec.table_name, row_id) {
+            return Some(Err(e));
+        }
+
+        // Under exclusive row lock: check `txn`'s own write-set/insert-log FIRST,
+        // else read committed row directly bypassing cache!
+        let existing_row = match txn.staged_row_state(&spec.table_name, row_id) {
+            Ok(Some(None)) => return Some(Ok(0)),
+            Ok(Some(Some(mut own))) => {
+                let width = spec.schema.columns.len();
+                if own.values.len() != width {
+                    if let Err(e) = self.storage.shape_row(&spec.table_name, width, &mut own) {
+                        return Some(Err(e));
+                    }
+                }
+                own
+            }
+            Ok(None) => match self
+                .storage
+                .get_row_by_id_for_write(&spec.table_name, row_id, &spec.schema)
+            {
+                Ok(Some(r)) => r,
+                Ok(None) => return Some(Ok(0)),
+                Err(e) => return Some(Err(e)),
+            },
+            Err(e) => return Some(Err(e)),
+        };
+
+        if !Self::fast_row_matches_probed_pk(&existing_row, spec.pk_col_idx, pk_ref) {
+            return None;
+        }
+
+        let mut evaluator: Option<sql::Evaluator> = None;
+        let mut replacements = Vec::with_capacity(spec.assignments.len());
+        for assignment in &spec.assignments {
+            let mut value = if let Some(val_res) = Self::fast_eval_param_expr(&assignment.expr, params) {
+                match val_res {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else if let Some(val_res) = Self::fast_eval_self_arithmetic_expr(
+                &assignment.expr,
+                &assignment.col_name,
+                assignment.col_idx,
+                &existing_row,
+            ) {
+                match val_res {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                let ev = evaluator
+                    .get_or_insert_with(|| sql::Evaluator::with_parameters(Arc::clone(&spec.schema), params.to_vec()));
+                match ev.evaluate(&assignment.expr, &existing_row) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                }
+            };
+            if Self::insert_value_needs_cast(&value, &assignment.data_type) {
+                value = match Self::fast_cast_value(value, &assignment.data_type) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+            }
+            if !assignment.nullable && matches!(value, Value::Null) {
+                return Some(Err(Error::constraint_violation(format!(
+                    "Column '{}' cannot be null",
+                    assignment.col_name
+                ))));
+            }
+            if assignment.col_idx >= existing_row.values.len() {
+                return None;
+            }
+            replacements.push((assignment.col_idx, value));
+        }
+
+        let needs_side_or_index = spec.assignments_affect_indexes
+            || spec
+                .schema
+                .columns
+                .iter()
+                .any(|c| c.storage_mode != crate::ColumnStorageMode::Default)
+            || self.vector_dml_gate(&spec.table_name);
+
+        if needs_side_or_index {
+            let mut new_values = existing_row.values.clone();
+            for (idx, val) in replacements {
+                if let Some(slot) = new_values.get_mut(idx) {
+                    *slot = val;
+                }
+            }
+            let new_tuple = Tuple::new(new_values);
+            Some(
+                self.stage_upsert_update(txn, &spec.table_name, &spec.schema, row_id, &existing_row, &new_tuple)
+                    .map(|()| 1),
+            )
+        } else {
+            let mut new_tuple = existing_row;
+            new_tuple.row_id = None;
+            new_tuple.branch_id = None;
+            for (idx, val) in replacements {
+                if let Some(slot) = new_tuple.values.get_mut(idx) {
+                    *slot = val;
+                }
+            }
+            let key = storage::StorageEngine::build_data_key(&spec.table_name, row_id);
+            let serialized = match bincode::serialize(&new_tuple) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(Error::storage(format!("Failed to serialize tuple: {e}")))),
+            };
+            Some(txn.put(key, serialized).map(|()| 1))
+        }
+    }
+}

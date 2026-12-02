@@ -102,21 +102,42 @@ pub fn probe_rows_statement_fresh(
     if art_row_ids.len() > MAX_SNAPSHOT_PROBE_CANDIDATES {
         return Ok(None);
     }
-    if engine.has_uncommitted_index_removals_for_table(table_name) {
+    if engine.has_foreign_uncommitted_index_removals_for_table(table_name, txn) {
         return Ok(None);
     }
 
+    let width = schema.columns.len();
     let mut base_tuples = Vec::with_capacity(art_row_ids.len());
     for &row_id in art_row_ids {
         if txn.is_row_masked_by_ddl(table_name, row_id) {
             continue;
         }
-        if let Some(tuple) = engine.get_row_by_id(table_name, row_id, schema)? {
-            base_tuples.push(tuple);
+        // O(1) own-write overlay before reading committed storage:
+        // avoids a RocksDB read + decompression when `txn` already wrote `row_id`.
+        match txn.staged_row_state(table_name, row_id)? {
+            Some(None) => continue,
+            Some(Some(mut own_tuple)) => {
+                if own_tuple.values.len() != width {
+                    engine.shape_row(table_name, width, &mut own_tuple)?;
+                }
+                base_tuples.push(own_tuple);
+            }
+            None => {
+                if let Some(tuple) = engine.get_row_by_id(table_name, row_id, schema)? {
+                    base_tuples.push(tuple);
+                }
+            }
         }
     }
 
-    merge_txn_writes_for_table(engine, txn, table_name, Some(schema.columns.len()), base_tuples)
+    // When `txn` has neither staged inserts nor moved/deleted any indexed keys on `table_name`,
+    // `art_row_ids` already covers every possible candidate row and `staged_row_state` above
+    // overlaid `txn`'s payload updates in O(1) — skip the O(|write_set|) scan!
+    if !txn.has_staged_inserts_for_table(table_name) && !txn.has_own_index_removal_for_table(table_name) {
+        return Ok(Some(base_tuples));
+    }
+
+    merge_txn_writes_for_table(engine, txn, table_name, Some(width), base_tuples)
 }
 
 fn merge_txn_writes_for_table(

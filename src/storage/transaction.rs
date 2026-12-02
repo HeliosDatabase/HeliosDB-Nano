@@ -734,6 +734,24 @@ impl UncommittedWriteCensus {
             .is_some_and(|counts| counts.removals.load(Ordering::Acquire) > 0)
     }
 
+    /// Has any OTHER open transaction (excluding a caller whose own `own_removal` /
+    /// `own_unattributed` enrollment is already pinned) removed an index entry for `table`?
+    pub fn table_has_foreign_staged_index_removals(
+        &self,
+        table: &str,
+        own_removal: bool,
+        own_unattributed: bool,
+    ) -> bool {
+        let unattr_floor = usize::from(own_unattributed);
+        if self.unattributed.load(Ordering::Acquire) > unattr_floor {
+            return true;
+        }
+        let removal_floor = usize::from(own_removal);
+        self.tables
+            .get(table)
+            .is_some_and(|counts| counts.removals.load(Ordering::Acquire) > removal_floor)
+    }
+
     fn enter(&self) {
         self.open.fetch_add(1, Ordering::AcqRel);
     }
@@ -1044,6 +1062,16 @@ impl WriteCensusGate {
             self.census.enter_table_removal(table);
             self.tables_removed.insert(table.to_string());
         }
+    }
+
+    #[inline]
+    fn has_table_removal(&self, table: &str) -> bool {
+        self.tables_removed.contains(table)
+    }
+
+    #[inline]
+    fn has_unattributed(&self) -> bool {
+        self.unattributed.load(Ordering::Acquire)
     }
 
     /// This transaction staged a key that could not be attributed to a table.
@@ -1849,6 +1877,18 @@ impl Transaction {
         if let Some(gate) = &self.write_census {
             gate.note_table_removal(table);
         }
+    }
+
+    #[inline]
+    pub fn has_own_index_removal_for_table(&self, table: &str) -> bool {
+        self.write_census
+            .as_ref()
+            .is_some_and(|gate| gate.has_table_removal(table))
+    }
+
+    #[inline]
+    pub fn has_own_unattributed_writes(&self) -> bool {
+        self.write_census.as_ref().is_some_and(|gate| gate.has_unattributed())
     }
 
     /// Decode a value read straight from RocksDB by this transaction, applying
@@ -4959,9 +4999,27 @@ impl Transaction {
         !self.write_set.is_empty() || !self.insert_log.read().is_empty()
     }
 
+    /// True if `insert_log` holds at least one staged `data:{table_name}:` insert.
+    pub fn has_staged_inserts_for_table(&self, table_name: &str) -> bool {
+        let log = self.insert_log.read();
+        if log.is_empty() {
+            return false;
+        }
+        let mut prefix = Vec::with_capacity(6 + table_name.len());
+        prefix.extend_from_slice(b"data:");
+        prefix.extend_from_slice(table_name.as_bytes());
+        prefix.push(b':');
+        log.iter().any(|(k, _)| k.starts_with(&prefix))
+    }
+
     #[allow(clippy::option_option)]
     pub fn staged_row_state(&self, table_name: &str, row_id: u64) -> Result<Option<Option<crate::Tuple>>> {
-        let key = format!("data:{table_name}:{row_id}").into_bytes();
+        let mut key = Vec::with_capacity(6 + table_name.len() + 20);
+        key.extend_from_slice(b"data:");
+        key.extend_from_slice(table_name.as_bytes());
+        key.push(b':');
+        let mut itoa_buf = itoa::Buffer::new();
+        key.extend_from_slice(itoa_buf.format(row_id).as_bytes());
         if let Some(entry) = self.write_set.get(&key) {
             return match entry.value() {
                 Some(bytes) => {
@@ -4974,11 +5032,13 @@ impl Transaction {
             };
         }
         let log = self.insert_log.read();
-        if let Some((_, bytes)) = log.iter().rev().find(|(k, _)| k == &key) {
-            let mut tuple: crate::Tuple = bincode::deserialize(bytes)
-                .map_err(|e| Error::storage(format!("Failed to deserialize staged insert tuple: {e}")))?;
-            tuple.row_id = Some(row_id);
-            return Ok(Some(Some(tuple)));
+        if !log.is_empty() {
+            if let Some((_, bytes)) = log.iter().rev().find(|(k, _)| k == &key) {
+                let mut tuple: crate::Tuple = bincode::deserialize(bytes)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize staged insert tuple: {e}")))?;
+                tuple.row_id = Some(row_id);
+                return Ok(Some(Some(tuple)));
+            }
         }
         Ok(None)
     }

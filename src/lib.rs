@@ -256,6 +256,7 @@ mod fk_update;
 pub mod generated_columns; // GENERATED ALWAYS AS (expr) STORED
 pub mod git_integration; // Git workflow integration
 pub mod graph; // Native graph adjacency lists & traversal (RAG-native)
+mod in_txn_fast_dml;
 pub mod network;
 pub mod notify; // GH#40: LISTEN / UNLISTEN / NOTIFY / pg_notify (process-wide registry)
 pub mod optimizer;
@@ -17111,7 +17112,7 @@ impl EmbeddedDatabase {
     fn worker_write_candidate(&self, sql: &str) -> bool {
         if !crate::runtime_offload::statement_offload()
             || self.in_transaction()
-            || self.session_txns_block_fast_inserts()
+            || self.any_session_txns()
             || self.storage.is_branch_active()
         {
             return false;
@@ -17301,7 +17302,9 @@ impl EmbeddedDatabase {
             // change" path may still touch (or carry) a vector column. Keep
             // the pre-update row for HNSW maintenance when the table has a
             // vector index (one atomic load otherwise).
-            let vector_old_tuple = if self.storage.vector_indexes().table_has_indexes(&spec.table_name) {
+            let vector_old_tuple = if self.storage.vector_indexes().table_has_indexes(&spec.table_name)
+                || self.storage.implicit_smfi().has_table(&spec.table_name)
+            {
                 Some(existing_row.clone())
             } else {
                 None
@@ -17949,7 +17952,7 @@ impl EmbeddedDatabase {
     fn text_worker_write_candidate(&self, sql: &str) -> bool {
         if !crate::runtime_offload::statement_offload()
             || self.in_transaction()
-            || self.session_txns_block_fast_inserts()
+            || self.any_session_txns()
             || self.has_effective_tenant_context()
             || self.current_schema_is_set()
             || self.storage.is_branch_active()
@@ -19929,7 +19932,9 @@ impl EmbeddedDatabase {
         } else {
             // R5.V1: keep the pre-update row for HNSW vector maintenance when
             // the table has a vector index (one atomic load otherwise).
-            let vector_old_tuple = if self.storage.vector_indexes().table_has_indexes(&spec.table_name) {
+            let vector_old_tuple = if self.storage.vector_indexes().table_has_indexes(&spec.table_name)
+                || self.storage.implicit_smfi().has_table(&spec.table_name)
+            {
                 Some(existing_row.clone())
             } else {
                 None
@@ -30741,6 +30746,9 @@ impl EmbeddedDatabase {
                     return Ok((Vec::new(), Self::empty_result_schema()));
                 }
             }
+            if let Some(fast) = self.try_session_txn_fast_select_with_schema(sql, None, &txn) {
+                return fast;
+            }
             let (statement, _) = self.parse_cached(sql)?;
             let catalog = self.storage.catalog();
             let planner = sql::Planner::with_catalog(&catalog)
@@ -31241,6 +31249,9 @@ impl EmbeddedDatabase {
                 if let Some(result) = self.try_session_txn_fast_insert_params(sql, &plan, params, &txn) {
                     return result;
                 }
+                if let Some(result) = self.try_session_txn_fast_update_params(sql, &plan, params, &txn) {
+                    return result;
+                }
                 let (count, _tuples) = self.execute_plan_with_params_with_sql(&plan, params, Some(&txn), Some(sql))?;
                 Ok(count)
             })
@@ -31373,6 +31384,9 @@ impl EmbeddedDatabase {
             .map_err(|_| Error::transaction("Session transaction disappeared during query"))?;
         // HDB-008: plan + execute inside the failed-transaction boundary.
         self.run_statement_in_transaction(&txn, sql, || {
+            if let Some(result) = self.try_session_txn_fast_select_params(sql, params, &txn) {
+                return result;
+            }
             let plan = match plan_override {
                 // Spec R5.6: as in `execute_params_inner_unguarded`.
                 Some(p) => match p.current() {
@@ -31789,6 +31803,20 @@ impl EmbeddedDatabase {
             let rows = result?;
             self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
             return Ok(rows);
+        }
+        if self.global_txn_visible() {
+            let fast_in_global = {
+                let guard = self.lock_owned_global_txn();
+                guard
+                    .as_ref()
+                    .and_then(|g| g.as_ref())
+                    .and_then(|txn| self.try_session_txn_fast_select_params(sql, params, txn))
+            };
+            if let Some(result) = fast_in_global {
+                let rows = result?;
+                self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+                return Ok(rows);
+            }
         }
 
         let plan_start = std::time::Instant::now();

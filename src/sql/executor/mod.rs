@@ -1407,7 +1407,13 @@ impl<'a> Executor<'a> {
         let Some(entry_count) = art.index_entry_count(&index_name) else {
             return Ok(None);
         };
-        let table_rows = storage.count_table_rows(table_name)? as u64;
+        let table_rows = match (!storage.has_uncommitted_writes_for_table(table_name))
+            .then(|| art.pk_index_len(table_name))
+            .flatten()
+        {
+            Some(n) => n as u64,
+            None => storage.count_table_rows(table_name)? as u64,
+        };
         if entry_count != table_rows {
             return Ok(None);
         }
@@ -1510,8 +1516,29 @@ impl<'a> Executor<'a> {
             let bound = evaluator.bind(pred.clone());
             (evaluator, bound)
         });
-        let decode_hint = if residual.is_none() && project_wrap.is_none() {
-            self.scan_decode_hint_for(table_name)
+        let owned_proj_hint = if residual.is_none() && self.scan_decode_hint_for(table_name).is_none() {
+            project_wrap.as_ref().and_then(|(exprs, ..)| {
+                let mut cols = Vec::with_capacity(exprs.len() + 1);
+                cols.push(col_idx);
+                for e in exprs {
+                    match e {
+                        crate::sql::LogicalExpr::Column { name, .. } => {
+                            cols.push(schema.get_column_index(name)?);
+                        }
+                        crate::sql::LogicalExpr::BoundColumn { index, .. } => cols.push(*index),
+                        crate::sql::LogicalExpr::Literal(_) | crate::sql::LogicalExpr::Parameter { .. } => {}
+                        _ => return None,
+                    }
+                }
+                cols.sort_unstable();
+                cols.dedup();
+                (cols.len() < schema.columns.len()).then_some(scan::ScanDecodeHint::Columns(cols))
+            })
+        } else {
+            None
+        };
+        let decode_hint = if residual.is_none() {
+            self.scan_decode_hint_for(table_name).or(owned_proj_hint.as_ref())
         } else {
             None
         };
@@ -1551,82 +1578,107 @@ impl<'a> Executor<'a> {
             non_null = Vec::with_capacity(k_target.min(fetch_k));
             null_head = Vec::new();
             let mut nulls_complete = false;
-            let pairs: Vec<(Vec<u8>, crate::storage::RowId)>;
+            let mut asc_nullable_pairs: Option<Vec<(Vec<u8>, crate::storage::RowId)>> = None;
+            let mut row_ids_only: Vec<crate::storage::RowId> = Vec::new();
             let exhausted: bool;
 
-            if ascending {
-                pairs = art.index_range_scan(
+            if ascending && sort_col_nullable {
+                let pairs = art.index_range_scan(
                     &index_name,
                     lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     Some(fetch_k),
                 );
                 exhausted = pairs.len() < fetch_k;
-            } else if !sort_col_nullable {
-                pairs = art.index_range_scan_rev(
-                    &index_name,
-                    lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                    Some(fetch_k),
-                );
+                asc_nullable_pairs = Some(pairs);
+            } else if ascending {
                 nulls_complete = true;
-                exhausted = pairs.len() < fetch_k;
+                row_ids_only = art.index_range_scan_row_ids(
+                    &index_name,
+                    lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    true,
+                    Some(fetch_k),
+                );
+                exhausted = row_ids_only.len() < fetch_k;
+            } else if !sort_col_nullable {
+                nulls_complete = true;
+                row_ids_only = art.index_range_scan_row_ids(
+                    &index_name,
+                    lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    false,
+                    Some(fetch_k),
+                );
+                exhausted = row_ids_only.len() < fetch_k;
             } else if !nulls_last {
                 // DESC NULLS FIRST on nullable numeric/date/time/uuid: `[0x00]` NULLs first,
                 // then non-NULLs descending strictly above `[0x00]`.
                 let mut combined = if zero_in_bounds {
-                    art.index_range_scan(
-                        &index_name,
-                        Some((zero_key, true)),
-                        Some((zero_key, true)),
-                        Some(fetch_k),
-                    )
+                    let mut nulls = art.index_get_all(&index_name, zero_key);
+                    if nulls.len() > fetch_k {
+                        nulls.truncate(fetch_k);
+                    }
+                    nulls
                 } else {
                     Vec::new()
                 };
+                let null_exhausted = combined.len() < fetch_k;
                 nulls_complete = true;
-                let rev = art.index_range_scan_rev(
+                let rev = art.index_range_scan_row_ids(
                     &index_name,
                     lower_above_zero
                         .as_ref()
                         .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    false,
                     Some(fetch_k),
                 );
-                exhausted = rev.len() < fetch_k && combined.len() < fetch_k;
+                exhausted = rev.len() < fetch_k && null_exhausted;
                 combined.extend(rev);
-                pairs = combined;
+                row_ids_only = combined;
             } else {
                 // DESC NULLS LAST: non-NULLs descending first, append `[0x00]` NULLs if short.
-                let mut combined = art.index_range_scan_rev(
+                let mut combined = art.index_range_scan_row_ids(
                     &index_name,
                     lower_above_zero
                         .as_ref()
                         .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    false,
                     Some(fetch_k),
                 );
                 let rev_exhausted = combined.len() < fetch_k;
                 nulls_complete = true;
                 let mut null_exhausted = true;
                 if combined.len() < k_target && zero_in_bounds {
-                    let nulls = art.index_range_scan(
-                        &index_name,
-                        Some((zero_key, true)),
-                        Some((zero_key, true)),
-                        Some(fetch_k),
-                    );
-                    null_exhausted = nulls.len() < fetch_k;
+                    let mut nulls = art.index_get_all(&index_name, zero_key);
+                    if nulls.len() > fetch_k {
+                        nulls.truncate(fetch_k);
+                        null_exhausted = false;
+                    }
                     combined.extend(nulls);
                 }
                 exhausted = rev_exhausted && null_exhausted;
-                pairs = combined;
+                row_ids_only = combined;
             }
 
-            for (key, row_id) in &pairs {
-                if ascending && key.as_slice() > [0u8].as_slice() {
-                    nulls_complete = true;
-                }
+            let candidate_len = asc_nullable_pairs.as_ref().map_or(row_ids_only.len(), Vec::len);
+            for cand_idx in 0..candidate_len {
+                let row_id = if let Some(pairs) = &asc_nullable_pairs {
+                    let Some((key, rid)) = pairs.get(cand_idx) else {
+                        continue;
+                    };
+                    if key.as_slice() > [0u8].as_slice() {
+                        nulls_complete = true;
+                    }
+                    *rid
+                } else {
+                    let Some(&rid) = row_ids_only.get(cand_idx) else {
+                        continue;
+                    };
+                    rid
+                };
                 fetched += 1;
                 if fetched >= ABORT_MIN_FETCHES && fetched & 0x3F == 0 && budget_started.elapsed() > ABORT_BUDGET {
                     tracing::debug!(
@@ -1642,9 +1694,9 @@ impl<'a> Executor<'a> {
                 }
                 let tuple_opt = match decode_hint {
                     Some(hint) => {
-                        scan::fetch_row_with_decode_hint(storage, table_name, *row_id, schema.as_ref(), Some(hint))?
+                        scan::fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), Some(hint))?
                     }
-                    None => storage.get_row_by_id(table_name, *row_id, schema.as_ref())?,
+                    None => storage.get_row_by_id(table_name, row_id, schema.as_ref())?,
                 };
                 let Some(tuple) = tuple_opt else {
                     continue;
@@ -4865,6 +4917,10 @@ impl<'a> Executor<'a> {
                 }
                 // Multi-column, partial and expression indexes.
                 if let Some(result) = index_form_scan::try_form_index_for_scan(self, input, predicate)? {
+                    return Ok(result);
+                }
+                // Implicit SMFI 2.0 (Bloom / Point Micro-Index / ZoneMap) for unindexed Filter(Scan).
+                if let Some(result) = scan::try_smfi_for_filter_scan(self, input, predicate)? {
                     return Ok(result);
                 }
                 let mut input_op = self.plan_to_operator(input)?;

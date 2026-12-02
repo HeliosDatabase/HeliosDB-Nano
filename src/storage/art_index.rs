@@ -1207,11 +1207,35 @@ impl AdaptiveRadixTree {
         ascending: bool,
         limit: Option<usize>,
     ) -> Vec<RowId> {
-        let mut out = Vec::new();
+        let mut out = match limit {
+            Some(cap) => Vec::with_capacity(cap.min(256)),
+            None => Vec::new(),
+        };
         self.scan_dir_inner(lower, upper, ascending, limit, |_, row_id| {
             out.push(row_id);
         });
         out
+    }
+
+    fn extend_full_node_prefix(node: &ArtNode, key_buf: &mut Vec<u8>) {
+        let header = node.header();
+        let full_len = header.prefix_len as usize;
+        if full_len == 0 {
+            return;
+        }
+        let inline = header.get_prefix();
+        if inline.len() >= full_len {
+            key_buf.extend_from_slice(inline);
+            return;
+        }
+        let depth = key_buf.len();
+        if let Some(rep) = Self::first_leaf_key(node) {
+            if let Some(slice) = rep.get(depth..depth.saturating_add(full_len)) {
+                key_buf.extend_from_slice(slice);
+                return;
+            }
+        }
+        key_buf.extend_from_slice(inline);
     }
 
     fn push_art_child<'a>(
@@ -1230,58 +1254,241 @@ impl AdaptiveRadixTree {
         }
     }
 
-    fn scan_dir_inner<F>(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn scan_node_lazy<F>(
+        node: &ArtNode,
+        key_buf: &mut Vec<u8>,
         lower: Option<(&[u8], bool)>,
         upper: Option<(&[u8], bool)>,
         ascending: bool,
-        limit: Option<usize>,
-        mut emit: F,
+        cap: usize,
+        emitted: &mut usize,
+        depth: usize,
+        emit: &mut F,
     ) where
         F: FnMut(&[u8], RowId),
     {
-        let Some(root) = &self.root else {
-            return;
-        };
-        let cap = limit.unwrap_or(usize::MAX);
-        if cap == 0 {
+        if *emitted >= cap {
             return;
         }
-        let mut emitted = 0usize;
-        // Explicit LIFO stack (`push` / `pop`) for both ASC and DESC without heap-allocating per node.
-        let mut stack: Vec<ArtScanFrame<'_>> = Vec::with_capacity(64);
-        stack.push(ArtScanFrame::Node(root, Vec::new()));
-
-        while let Some(frame) = stack.pop() {
-            if emitted >= cap {
-                break;
-            }
-            match frame {
-                ArtScanFrame::InnerValues(node_key, values) => {
-                    for &v in values {
-                        emit(&node_key, v);
-                        emitted += 1;
-                        if emitted >= cap {
+        if let ArtNode::Leaf(leaf) = node {
+            if Self::key_in_range(&leaf.key, lower, upper) {
+                if ascending {
+                    for v in leaf.values_iter() {
+                        emit(&leaf.key, v);
+                        *emitted += 1;
+                        if *emitted >= cap {
+                            return;
+                        }
+                    }
+                } else {
+                    for &v in leaf.extra.iter().rev().chain(std::iter::once(&leaf.primary)) {
+                        emit(&leaf.key, v);
+                        *emitted += 1;
+                        if *emitted >= cap {
                             return;
                         }
                     }
                 }
-                ArtScanFrame::Node(node, key_prefix) => {
+            }
+            return;
+        }
+
+        if depth >= 48 {
+            Self::scan_subtree_stack(node, key_buf, lower, upper, ascending, cap, emitted, emit);
+            return;
+        }
+
+        let base_len = key_buf.len();
+        Self::extend_full_node_prefix(node, key_buf);
+        if !Self::prefix_may_intersect(key_buf, lower, upper) {
+            key_buf.truncate(base_len);
+            return;
+        }
+
+        let header = node.header();
+        let emit_inner = !header.values.is_empty() && Self::key_in_range(key_buf, lower, upper);
+        if ascending && emit_inner {
+            for &v in &header.values {
+                emit(key_buf, v);
+                *emitted += 1;
+                if *emitted >= cap {
+                    key_buf.truncate(base_len);
+                    return;
+                }
+            }
+        }
+
+        let after_prefix_len = key_buf.len();
+        let mut visit_child = |byte: u8, child: &ArtNode, key_buf: &mut Vec<u8>, emitted: &mut usize| -> bool {
+            key_buf.push(byte);
+            if Self::prefix_may_intersect(key_buf, lower, upper) {
+                Self::scan_node_lazy(child, key_buf, lower, upper, ascending, cap, emitted, depth + 1, emit);
+            }
+            key_buf.truncate(after_prefix_len);
+            *emitted >= cap
+        };
+
+        match node {
+            ArtNode::Node4(n) => {
+                let mut small: [Option<(u8, &ArtNode)>; 4] = [None; 4];
+                let mut len = 0usize;
+                for (b, c) in n.iter_children() {
+                    if let Some(slot) = small.get_mut(len) {
+                        *slot = Some((b, c));
+                        len += 1;
+                    }
+                }
+                if let Some(used) = small.get_mut(..len) {
+                    used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                    if ascending {
+                        for &(b, c) in used.iter().flatten() {
+                            if visit_child(b, c, key_buf, emitted) {
+                                key_buf.truncate(base_len);
+                                return;
+                            }
+                        }
+                    } else {
+                        for &(b, c) in used.iter().rev().flatten() {
+                            if visit_child(b, c, key_buf, emitted) {
+                                key_buf.truncate(base_len);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            ArtNode::Node16(n) => {
+                let mut small: [Option<(u8, &ArtNode)>; 16] = [None; 16];
+                let mut len = 0usize;
+                for (b, c) in n.iter_children() {
+                    if let Some(slot) = small.get_mut(len) {
+                        *slot = Some((b, c));
+                        len += 1;
+                    }
+                }
+                if let Some(used) = small.get_mut(..len) {
+                    used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                    if ascending {
+                        for &(b, c) in used.iter().flatten() {
+                            if visit_child(b, c, key_buf, emitted) {
+                                key_buf.truncate(base_len);
+                                return;
+                            }
+                        }
+                    } else {
+                        for &(b, c) in used.iter().rev().flatten() {
+                            if visit_child(b, c, key_buf, emitted) {
+                                key_buf.truncate(base_len);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            ArtNode::Node48(n) => {
+                if ascending {
+                    for key in 0..256u16 {
+                        if let Some(child) = n.get_child(key as u8) {
+                            if visit_child(key as u8, child, key_buf, emitted) {
+                                key_buf.truncate(base_len);
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    for key in (0..256u16).rev() {
+                        if let Some(child) = n.get_child(key as u8) {
+                            if visit_child(key as u8, child, key_buf, emitted) {
+                                key_buf.truncate(base_len);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            ArtNode::Node256(n) => {
+                if ascending {
+                    for key in 0..256u16 {
+                        if let Some(child) = n.get_child(key as u8) {
+                            if visit_child(key as u8, child, key_buf, emitted) {
+                                key_buf.truncate(base_len);
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    for key in (0..256u16).rev() {
+                        if let Some(child) = n.get_child(key as u8) {
+                            if visit_child(key as u8, child, key_buf, emitted) {
+                                key_buf.truncate(base_len);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            ArtNode::Leaf(_) => {}
+        }
+
+        if !ascending && emit_inner && *emitted < cap {
+            for &v in header.values.iter().rev() {
+                emit(key_buf, v);
+                *emitted += 1;
+                if *emitted >= cap {
+                    break;
+                }
+            }
+        }
+        key_buf.truncate(base_len);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_subtree_stack<F>(
+        start_node: &ArtNode,
+        initial_prefix: &[u8],
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        cap: usize,
+        emitted: &mut usize,
+        emit: &mut F,
+    ) where
+        F: FnMut(&[u8], RowId),
+    {
+        let mut stack: Vec<ArtScanFrame<'_>> = Vec::with_capacity(32);
+        stack.push(ArtScanFrame::Node(start_node, initial_prefix.to_vec()));
+
+        while let Some(frame) = stack.pop() {
+            if *emitted >= cap {
+                break;
+            }
+            match frame {
+                ArtScanFrame::InnerValues(node_key, values) => {
+                    for &v in values.iter().rev() {
+                        emit(&node_key, v);
+                        *emitted += 1;
+                        if *emitted >= cap {
+                            return;
+                        }
+                    }
+                }
+                ArtScanFrame::Node(node, mut node_key) => {
                     if let ArtNode::Leaf(leaf) = node {
                         if Self::key_in_range(&leaf.key, lower, upper) {
                             if ascending {
                                 for v in leaf.values_iter() {
                                     emit(&leaf.key, v);
-                                    emitted += 1;
-                                    if emitted >= cap {
+                                    *emitted += 1;
+                                    if *emitted >= cap {
                                         return;
                                     }
                                 }
                             } else {
                                 for &v in leaf.extra.iter().rev().chain(std::iter::once(&leaf.primary)) {
                                     emit(&leaf.key, v);
-                                    emitted += 1;
-                                    if emitted >= cap {
+                                    *emitted += 1;
+                                    if *emitted >= cap {
                                         return;
                                     }
                                 }
@@ -1290,29 +1497,24 @@ impl AdaptiveRadixTree {
                         continue;
                     }
 
-                    // Inner node: extend the accumulated key with this node's
-                    // compressed prefix, then prune the whole subtree if possible.
-                    let header = node.header();
-                    let mut node_key = key_prefix;
-                    node_key.extend_from_slice(header.get_prefix());
+                    Self::extend_full_node_prefix(node, &mut node_key);
                     if !Self::prefix_may_intersect(&node_key, lower, upper) {
                         continue;
                     }
 
+                    let header = node.header();
                     let emit_inner = !header.values.is_empty() && Self::key_in_range(&node_key, lower, upper);
                     if ascending {
-                        // In ASC, `node_key` sorts strictly before all children `node_key + byte + ...`.
                         if emit_inner {
                             for &v in &header.values {
                                 emit(&node_key, v);
-                                emitted += 1;
-                                if emitted >= cap {
+                                *emitted += 1;
+                                if *emitted >= cap {
                                     return;
                                 }
                             }
                         }
                     } else if emit_inner {
-                        // In DESC, push InnerValues BEFORE children so children are popped first.
                         stack.push(ArtScanFrame::InnerValues(node_key.clone(), &header.values));
                     }
 
@@ -1392,6 +1594,38 @@ impl AdaptiveRadixTree {
                 }
             }
         }
+    }
+
+    fn scan_dir_inner<F>(
+        &self,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        limit: Option<usize>,
+        mut emit: F,
+    ) where
+        F: FnMut(&[u8], RowId),
+    {
+        let Some(root) = &self.root else {
+            return;
+        };
+        let cap = limit.unwrap_or(usize::MAX);
+        if cap == 0 {
+            return;
+        }
+        let mut emitted = 0usize;
+        let mut key_buf = Vec::with_capacity(32);
+        Self::scan_node_lazy(
+            root,
+            &mut key_buf,
+            lower,
+            upper,
+            ascending,
+            cap,
+            &mut emitted,
+            0,
+            &mut emit,
+        );
     }
 
     /// Exact bound check for a complete key.

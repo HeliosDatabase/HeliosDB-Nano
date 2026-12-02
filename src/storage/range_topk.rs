@@ -163,86 +163,138 @@ impl StorageEngine {
 
         let missing = self.missing_values(table_name)?;
         let missing_ref = missing.as_deref();
-        let fast_layout = self
-            .key_manager
-            .is_none()
-            .then(|| FixedNumericColumnLayout::for_column(schema, sort_column))
-            .flatten();
-
         let mut heap: BinaryHeap<RangeTopKItem> = BinaryHeap::with_capacity(k.saturating_add(1));
-        let snapshot = self.db.snapshot();
-        let mut raw_iter: Option<rocksdb::DBRawIteratorWithThreadMode<'_, rocksdb::DB>> = None;
         let mut key_buf = Vec::with_capacity(16 + table_name.len() + 20);
-        let mut prev_missed_row_id: Option<u64> = None;
+        let mut used_smfi_stamp: Option<(u64, u64)> = None;
 
-        for row_id in row_ids {
-            let sort_key = if let Some(cached) = self.row_cache.get_arc(table_name, row_id) {
-                match extract_cached_int(cached.values.get(sort_column)) {
-                    Some(CachedSortInt::Null) => None,
-                    Some(CachedSortInt::Int(v)) => Some(v),
-                    None => return Ok(None),
-                }
-            } else {
-                write_data_key_into(&mut key_buf, table_name, row_id);
-                let iter = raw_iter.get_or_insert_with(|| {
-                    let mut read_opts = ReadOptions::default();
-                    read_opts.set_snapshot(&snapshot);
-                    self.db.raw_iterator_opt(read_opts)
-                });
-                let need_seek = if let Some(prev_id) = prev_missed_row_id {
-                    if row_id == prev_id.saturating_add(1) {
-                        iter.next();
-                        !iter.valid() || iter.key() != Some(key_buf.as_slice())
-                    } else {
+        if let Some((stamp, acc)) =
+            self.implicit_smfi()
+                .get_or_prepare_dense_int_for_topk(self, table_name, schema, sort_column)
+        {
+            if let Some(dense) = acc.dense_int.as_ref() {
+                for &row_id in &row_ids {
+                    let sort_key = match dense.get(row_id) {
+                        super::implicit_smfi::DenseIntSlot::Int(v) => Some(v),
+                        super::implicit_smfi::DenseIntSlot::Null => None,
+                        super::implicit_smfi::DenseIntSlot::Missing => continue,
+                    };
+                    let replace = if heap.len() < k {
                         true
+                    } else {
+                        heap.peek().is_some_and(|top| {
+                            cmp_range_topk_keys(sort_key, top.sort_key, asc, nulls_first) == std::cmp::Ordering::Less
+                        })
+                    };
+                    if replace {
+                        if heap.len() >= k {
+                            heap.pop();
+                        }
+                        heap.push(RangeTopKItem {
+                            sort_key,
+                            row_id,
+                            asc,
+                            nulls_first,
+                        });
                     }
+                }
+                if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) == Some(stamp) {
+                    used_smfi_stamp = Some(stamp);
                 } else {
-                    true
-                };
-                if need_seek {
-                    iter.seek(&key_buf);
+                    heap.clear();
                 }
-                if !iter.valid() || iter.key() != Some(key_buf.as_slice()) {
-                    // Concurrent delete or unindexed row: decline gracefully to generic path.
-                    prev_missed_row_id = None;
-                    continue;
-                }
-                prev_missed_row_id = Some(row_id);
-                let Some(raw_value) = iter.value() else {
-                    return Ok(None);
-                };
-                let stored = self.decode_stored_ref(&key_buf, raw_value)?;
-                let decoded = fast_layout
-                    .as_ref()
-                    .and_then(|layout| layout.extract(&stored))
-                    .or_else(|| prefix_decode::decode_tuple_numeric_column_value(&stored, sort_column, missing_ref));
-                match decoded {
-                    Some(DecodedNumericValue::Int(v)) => Some(v),
-                    Some(DecodedNumericValue::Null) => None,
-                    _ => return Ok(None),
-                }
-            };
-
-            let replace = if heap.len() < k {
-                true
-            } else {
-                heap.peek().is_some_and(|top| {
-                    cmp_range_topk_keys(sort_key, top.sort_key, asc, nulls_first) == std::cmp::Ordering::Less
-                })
-            };
-            if replace {
-                if heap.len() >= k {
-                    heap.pop();
-                }
-                heap.push(RangeTopKItem {
-                    sort_key,
-                    row_id,
-                    asc,
-                    nulls_first,
-                });
             }
         }
-        drop(raw_iter);
+
+        if used_smfi_stamp.is_none() {
+            let fast_layout = self
+                .key_manager
+                .is_none()
+                .then(|| FixedNumericColumnLayout::for_column(schema, sort_column))
+                .flatten();
+            let approx_max_row_id = u64::try_from(
+                self.art_index_manager
+                    .pk_index_len(table_name)
+                    .unwrap_or(row_ids.last().copied().unwrap_or(0) as usize),
+            )
+            .unwrap_or(u64::MAX);
+            let snapshot = self.db.snapshot();
+            let mut raw_iter: Option<rocksdb::DBRawIteratorWithThreadMode<'_, rocksdb::DB>> = None;
+            let mut prev_missed_row_id: Option<u64> = None;
+
+            for row_id in row_ids {
+                let sort_key = if let Some(cached) = self.row_cache.get_arc(table_name, row_id) {
+                    match extract_cached_int(cached.values.get(sort_column)) {
+                        Some(CachedSortInt::Null) => None,
+                        Some(CachedSortInt::Int(v)) => Some(v),
+                        None => return Ok(None),
+                    }
+                } else {
+                    write_data_key_into(&mut key_buf, table_name, row_id);
+                    let iter = raw_iter.get_or_insert_with(|| {
+                        let mut read_opts = ReadOptions::default();
+                        read_opts.set_snapshot(&snapshot);
+                        self.db.raw_iterator_opt(read_opts)
+                    });
+                    // Decimal row-id keys (`data:t:100` vs `data:t:1000`) are only adjacent
+                    // in RocksDB when `prev_id * 10 > approx_max_row_id` and `prev_id % 10 != 9`.
+                    let need_seek = if let Some(prev_id) = prev_missed_row_id {
+                        if row_id == prev_id.saturating_add(1)
+                            && prev_id.saturating_mul(10) > approx_max_row_id
+                            && (prev_id % 10) != 9
+                        {
+                            iter.next();
+                            !iter.valid() || iter.key() != Some(key_buf.as_slice())
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    };
+                    if need_seek {
+                        iter.seek(&key_buf);
+                    }
+                    if !iter.valid() || iter.key() != Some(key_buf.as_slice()) {
+                        prev_missed_row_id = None;
+                        continue;
+                    }
+                    prev_missed_row_id = Some(row_id);
+                    let Some(raw_value) = iter.value() else {
+                        return Ok(None);
+                    };
+                    let stored = self.decode_stored_ref(&key_buf, raw_value)?;
+                    let decoded = fast_layout
+                        .as_ref()
+                        .and_then(|layout| layout.extract(&stored))
+                        .or_else(|| {
+                            prefix_decode::decode_tuple_numeric_column_value(&stored, sort_column, missing_ref)
+                        });
+                    match decoded {
+                        Some(DecodedNumericValue::Int(v)) => Some(v),
+                        Some(DecodedNumericValue::Null) => None,
+                        _ => return Ok(None),
+                    }
+                };
+
+                let replace = if heap.len() < k {
+                    true
+                } else {
+                    heap.peek().is_some_and(|top| {
+                        cmp_range_topk_keys(sort_key, top.sort_key, asc, nulls_first) == std::cmp::Ordering::Less
+                    })
+                };
+                if replace {
+                    if heap.len() >= k {
+                        heap.pop();
+                    }
+                    heap.push(RangeTopKItem {
+                        sort_key,
+                        row_id,
+                        asc,
+                        nulls_first,
+                    });
+                }
+            }
+        }
 
         let winners = heap.into_sorted_vec();
         let mut tuples = Vec::with_capacity(winners.len());
@@ -299,6 +351,12 @@ impl StorageEngine {
                 }
             }
             tuples.push(Tuple::with_row_id(projected, entry.row_id));
+        }
+
+        if let Some(stamp) = used_smfi_stamp {
+            if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp) {
+                return Ok(None);
+            }
         }
 
         Ok(Some(tuples))

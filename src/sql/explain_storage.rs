@@ -359,6 +359,14 @@ pub struct StorageFeatureCollector;
 impl StorageFeatureCollector {
     /// Collect storage feature reports for all tables referenced in the plan
     pub fn collect(storage: Option<&Arc<StorageEngine>>, plan: &LogicalPlan) -> Result<Vec<StorageFeatureReport>> {
+        Self::collect_from_engine(storage.map(Arc::as_ref), plan)
+    }
+
+    /// Collect storage feature reports from a borrowed `&StorageEngine` reference.
+    pub fn collect_from_engine(
+        storage: Option<&StorageEngine>,
+        plan: &LogicalPlan,
+    ) -> Result<Vec<StorageFeatureReport>> {
         let mut reports = Vec::new();
         let tables = Self::extract_tables(plan);
 
@@ -418,7 +426,7 @@ impl StorageFeatureCollector {
     }
 
     /// Collect storage features for a single table
-    fn collect_for_table(storage: &Arc<StorageEngine>, table_name: &str) -> Result<StorageFeatureReport> {
+    fn collect_for_table(storage: &StorageEngine, table_name: &str) -> Result<StorageFeatureReport> {
         let catalog = storage.catalog();
 
         // Get schema for column storage modes
@@ -446,8 +454,8 @@ impl StorageFeatureCollector {
         // Bloom filter stats (not available - filters are built per-query)
         let bloom_filter: Option<BloomFilterReport> = None;
 
-        // Zone map stats (not available - zone maps are built per-query)
-        let zone_maps: Option<ZoneMapReport> = None;
+        // Zone map stats from active SMFI 2.0 micro-block accelerators (if materialized)
+        let zone_maps: Option<ZoneMapReport> = storage.implicit_smfi().zone_map_report(table_name);
 
         // Compression stats
         let compression = catalog
@@ -535,7 +543,7 @@ impl StorageFeatureCollector {
     /// Note: Statistics collection for storage modes is not yet implemented.
     /// Returns default/placeholder values for now.
     fn get_storage_mode_details(
-        _storage: &Arc<StorageEngine>,
+        _storage: &StorageEngine,
         _table_name: &str,
         _column_name: &str,
         mode: ColumnStorageMode,
@@ -588,7 +596,7 @@ impl StorageFeatureCollector {
     ///
     /// Note: Index introspection from catalog is not yet fully implemented.
     /// Returns empty list until catalog index tracking is added.
-    fn collect_index_info(_storage: &Arc<StorageEngine>, _table_name: &str) -> Vec<IndexReport> {
+    fn collect_index_info(_storage: &StorageEngine, _table_name: &str) -> Vec<IndexReport> {
         // Index introspection from catalog not yet implemented
         // Would need catalog.get_indexes() and catalog.get_vector_index() methods
         Vec::new()
@@ -613,7 +621,7 @@ impl StorageFeatureCollector {
     /// Note: Columnar statistics collection is not yet implemented.
     /// Returns None until columnar storage statistics tracking is added.
     fn collect_columnar_stats(
-        _storage: &Arc<StorageEngine>,
+        _storage: &StorageEngine,
         _table_name: &str,
         columns: &[crate::Column],
     ) -> Option<ColumnarReport> {

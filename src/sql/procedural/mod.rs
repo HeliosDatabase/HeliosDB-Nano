@@ -13,6 +13,7 @@ pub mod ast;
 pub mod compiled_expr;
 pub(crate) mod conditions;
 pub(crate) mod host_channel;
+pub(crate) mod loop_vm;
 pub mod meta;
 pub mod mysql;
 pub mod parser;

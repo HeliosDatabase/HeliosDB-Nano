@@ -75,9 +75,12 @@ pub(super) fn handle_explain(
     // so EXPLAIN shows the access path that actually runs.
     annotate_index_range_scans(executor, plan, &mut output.plan);
 
-    // Storage features not available in this execution context
-    // (would require Arc<StorageEngine> instead of &StorageEngine)
-    let storage_features = Vec::new();
+    let storage_features = if options.storage {
+        crate::sql::explain_storage::StorageFeatureCollector::collect_from_engine(executor.storage(), plan)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // Spec R5.3: TRUNCATE runs through `ddl::handle_truncate`, which deletes at
     // once and ignores the statement's transaction, so `BEGIN; EXPLAIN ANALYZE

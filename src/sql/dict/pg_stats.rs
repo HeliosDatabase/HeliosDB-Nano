@@ -141,7 +141,27 @@ fn pg_stat_tables_schema() -> Schema {
     ])
 }
 
-/// Register the five `pg_stat_*` views on `registry`.
+fn pg_stat_smfi_schema() -> Schema {
+    schema_from_specs(&[
+        ("table_name", DataType::Text),
+        ("column_name", DataType::Text),
+        ("eq_queries", DataType::Int8),
+        ("range_queries", DataType::Int8),
+        ("topk_queries", DataType::Int8),
+        ("has_bloom", DataType::Boolean),
+        ("has_zone_map", DataType::Boolean),
+        ("has_point_index", DataType::Boolean),
+        ("has_dense_int", DataType::Boolean),
+        ("micro_blocks", DataType::Int8),
+        ("bloom_short_circuits", DataType::Int8),
+        ("point_hits", DataType::Int8),
+        ("blocks_evaluated", DataType::Int8),
+        ("blocks_skipped", DataType::Int8),
+        ("dense_topk_hits", DataType::Int8),
+    ])
+}
+
+/// Register the `pg_stat_*` monitoring views on `registry`.
 pub fn register_pg_stat_views(registry: &mut SystemViewRegistry) {
     registry.register_view(SystemViewSchema {
         name: "pg_stat_bgwriter".to_string(),
@@ -168,11 +188,16 @@ pub fn register_pg_stat_views(registry: &mut SystemViewRegistry) {
         schema: pg_stat_tables_schema(),
         description: "Access and maintenance statistics for all tables in the database".to_string(),
     });
+    registry.register_view(SystemViewSchema {
+        name: "pg_stat_smfi".to_string(),
+        schema: pg_stat_smfi_schema(),
+        description: "Self-maintaining implicit storage filter and micro-index statistics".to_string(),
+    });
 }
 
 /// Produce rows for one of the `pg_stat_*` views registered by [`register_pg_stat_views`].
 ///
-/// Returns `None` if `name` is not one of the five views.
+/// Returns `None` if `name` is not one of the registered views.
 pub fn produce_pg_stat_view(name: &str, ctx: &DictContext<'_>) -> Option<Result<Vec<Tuple>>> {
     match name {
         "pg_stat_bgwriter" => Some(Ok(pg_stat_bgwriter_rows(ctx))),
@@ -180,8 +205,36 @@ pub fn produce_pg_stat_view(name: &str, ctx: &DictContext<'_>) -> Option<Result<
         "pg_stat_statements" => Some(Ok(Vec::new())),
         "pg_stat_user_tables" => Some(pg_stat_tables_rows(ctx, false)),
         "pg_stat_all_tables" => Some(pg_stat_tables_rows(ctx, true)),
+        "pg_stat_smfi" => Some(Ok(pg_stat_smfi_rows(ctx))),
         _ => None,
     }
+}
+
+fn pg_stat_smfi_rows(ctx: &DictContext<'_>) -> Vec<Tuple> {
+    ctx.storage()
+        .implicit_smfi()
+        .stats_snapshot()
+        .into_iter()
+        .map(|s| {
+            Tuple::new(vec![
+                Value::String(s.table_name),
+                Value::String(s.column_name),
+                Value::Int8(u64_to_i64(s.eq_queries)),
+                Value::Int8(u64_to_i64(s.range_queries)),
+                Value::Int8(u64_to_i64(s.topk_queries)),
+                Value::Boolean(s.has_bloom),
+                Value::Boolean(s.has_zone_map),
+                Value::Boolean(s.has_point_index),
+                Value::Boolean(s.has_dense_int),
+                Value::Int8(u64_to_i64(s.micro_blocks)),
+                Value::Int8(u64_to_i64(s.bloom_short_circuits)),
+                Value::Int8(u64_to_i64(s.point_hits)),
+                Value::Int8(u64_to_i64(s.blocks_evaluated)),
+                Value::Int8(u64_to_i64(s.blocks_skipped)),
+                Value::Int8(u64_to_i64(s.dense_topk_hits)),
+            ])
+        })
+        .collect()
 }
 
 fn u64_to_i64(val: u64) -> i64 {
@@ -372,6 +425,7 @@ mod tests {
         assert_eq!(registry.get_schema("pg_stat_statements").unwrap().columns.len(), 20);
         assert_eq!(registry.get_schema("pg_stat_user_tables").unwrap().columns.len(), 30);
         assert_eq!(registry.get_schema("pg_stat_all_tables").unwrap().columns.len(), 30);
+        assert_eq!(registry.get_schema("pg_stat_smfi").unwrap().columns.len(), 15);
     }
 
     #[test]
@@ -388,6 +442,7 @@ mod tests {
                 "pg_stat_statements",
                 "pg_stat_user_tables",
                 "pg_stat_all_tables",
+                "pg_stat_smfi",
             ] {
                 let expected_width = registry.get_schema(view).unwrap().columns.len();
                 let rows = produce_pg_stat_view(view, &ctx).unwrap().unwrap();

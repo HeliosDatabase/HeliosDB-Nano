@@ -232,11 +232,17 @@ impl EmbeddedDatabase {
     }
 
     pub(crate) fn try_fast_projected_select_with_schema(&self, sql: &str) -> Option<Result<(Vec<Tuple>, Arc<Schema>)>> {
+        if let Some(res) = self.try_cached_pk_select_autocommit(sql, None) {
+            return Some(res);
+        }
         let parsed = Self::parse_projected_pk_select(sql)?;
         self.execute_projected_pk_select(parsed, None)
     }
 
     pub(crate) fn try_fast_projected_select_params(&self, sql: &str, params: &[Value]) -> Option<Result<Vec<Tuple>>> {
+        if let Some(res) = self.try_cached_pk_select_autocommit(sql, Some(params)) {
+            return Some(res.map(|(rows, _)| rows));
+        }
         let parsed = Self::parse_projected_pk_select(sql)?;
         self.execute_projected_pk_select(parsed, Some(params))
             .map(|res| res.map(|(rows, _)| rows))

@@ -873,7 +873,7 @@ impl SnapshotManager {
     }
 
     #[inline]
-    fn clear_hot_materialized_version(&self, table_name: &str, row_id: u64) {
+    pub(crate) fn clear_hot_materialized_version(&self, table_name: &str, row_id: u64) {
         let idx = Self::hot_version_shard_idx(table_name, row_id);
         if let Some(shard) = self.hot_materialized_versions.get(idx) {
             shard.lock().pop(&(table_name.to_string(), row_id));
@@ -2726,6 +2726,7 @@ impl SnapshotManager {
     /// batch (crash-atomic). The `data:` read returns the pre-batch value because
     /// `batch` is not yet committed. Idempotent (no-op if the newest event is
     /// already materialized). Callers gate on `maybe_elided_rows`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn materialize_elided_latest_version(
         &self,
         batch: &mut WriteBatch,
@@ -2894,30 +2895,10 @@ impl SnapshotManager {
         timestamp: u64,
         before: Option<&[u8]>,
     ) -> Result<()> {
-        if let Some(marker_ts) = self.copy_markers.covering_ts(table_name, row_id) {
-            match before {
-                Some(image) => {
-                    if marker_ts < timestamp && !self.has_any_version_index(table_name, row_id)? {
-                        self.stage_pre_image(batch, table_name, row_id, marker_ts, Some(image))?;
-                    }
-                    if self.maybe_elided_rows() {
-                        if let Some((event_ts, _)) = self.find_flagged_latest_version(table_name, row_id)? {
-                            self.stage_pre_image(batch, table_name, row_id, event_ts, Some(image))?;
-                        }
-                    }
-                }
-                None => {
-                    self.materialize_copy_marker_row(batch, table_name, row_id, timestamp)?;
-                    if self.maybe_elided_rows() {
-                        self.materialize_elided_latest_version(batch, table_name, row_id)?;
-                    }
-                }
-            }
-            return Ok(());
-        }
         if self.has_hot_materialized_version(table_name, row_id) {
             return Ok(());
         }
+        let copy_marker_ts = self.copy_markers.covering_ts(table_name, row_id);
         let prefix = format!("v_idx:{}:{}:", table_name, row_id);
         let newest = {
             let mut iter = self.db.iterator_opt(
@@ -2937,7 +2918,15 @@ impl SnapshotManager {
             }
         };
         match newest {
-            None => self.stage_pre_image(batch, table_name, row_id, REWRITE_PRE_IMAGE_TS, before)?,
+            None => {
+                if let Some(marker_ts) = copy_marker_ts {
+                    if marker_ts < timestamp {
+                        self.stage_pre_image(batch, table_name, row_id, marker_ts, before)?;
+                    }
+                } else {
+                    self.stage_pre_image(batch, table_name, row_id, REWRITE_PRE_IMAGE_TS, before)?;
+                }
+            }
             // W3.2: the newest event is elided; its value is `data:` until now.
             Some((_, Some((event_ts, true)))) => {
                 self.stage_pre_image(batch, table_name, row_id, event_ts, before)?;
@@ -3562,7 +3551,7 @@ impl SnapshotManager {
     /// The in-memory map size past which GC runs: `max_snapshots` plus a slack
     /// of as many again, at most 1000, so GC runs once per slack registrations.
     fn gc_trigger(&self) -> usize {
-        let slack = self.gc_config.max_snapshots.clamp(1, 32);
+        let slack = self.gc_config.max_snapshots.clamp(1, 1000);
         self.gc_config.max_snapshots.saturating_add(slack)
     }
 
