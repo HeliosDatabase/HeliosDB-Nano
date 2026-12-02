@@ -62,6 +62,21 @@ impl Principal {
             _ => None,
         }
     }
+
+    /// True when this principal is unconditionally a superuser without consulting
+    /// the privilege catalog (`Unrestricted`, `operator: true`, or a built-in
+    /// reserved role other than `public`).
+    #[inline]
+    pub fn is_unconditional_superuser(&self) -> bool {
+        match self {
+            Principal::Unrestricted => true,
+            Principal::Anonymous => false,
+            Principal::Role { operator: true, .. } => true,
+            Principal::Role { name, .. } => {
+                name.as_ref() != super::catalog::PUBLIC && crate::storage::is_reserved_role_name(name)
+            }
+        }
+    }
 }
 
 /// Per-session privilege state. One per connection (and one for the embedded
@@ -249,6 +264,13 @@ pub fn nothing_to_check() -> bool {
         }
         None => true,
     })
+}
+
+/// Fast lock-free check whether the current statement's principal bypasses all
+/// privilege checks without loading `privileges::catalog::snapshot`.
+#[inline]
+pub fn current_is_unconditional_superuser(storage: &StorageEngine) -> bool {
+    nothing_to_check() || current_principal(storage).is_unconditional_superuser()
 }
 
 /// What `current_user` / `current_role` / `user` answer.

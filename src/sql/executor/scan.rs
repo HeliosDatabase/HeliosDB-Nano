@@ -947,9 +947,10 @@ pub(super) fn try_index_in_list_for_scan(
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Detected index range scan: encoded bounds plus display strings for EXPLAIN.
-pub(super) struct IndexRangeSpec {
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) struct IndexRangeSpec {
     pub(super) index_name: String,
-    pub(super) column_name: String,
+    pub(crate) column_name: String,
     /// Encoded `(bound, inclusive)` — `None` = unbounded on that side.
     pub(super) lower: Option<(Vec<u8>, bool)>,
     pub(super) upper: Option<(Vec<u8>, bool)>,
@@ -959,13 +960,15 @@ pub(super) struct IndexRangeSpec {
 
 /// Diagnostic / safety kill switch for the index range scan and ordered
 /// index top-k fast paths (mirrors `HELIOS_KNN_FAST_OFF`).
-pub(super) fn index_range_fast_path_disabled() -> bool {
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn index_range_fast_path_disabled() -> bool {
     std::env::var_os("HELIOS_INDEX_RANGE_OFF").is_some()
 }
 
 /// Column types whose v2 key encoding is order-preserving, i.e. byte order of
 /// encoded keys == SQL value order. Range scans are only planned for these.
-pub(super) fn range_scannable_type(data_type: &DataType) -> bool {
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn range_scannable_type(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Int2
@@ -980,7 +983,7 @@ pub(super) fn range_scannable_type(data_type: &DataType) -> bool {
     )
 }
 
-fn flatten_and<'a>(expr: &'a LogicalExpr, out: &mut Vec<&'a LogicalExpr>) {
+pub(super) fn flatten_and<'a>(expr: &'a LogicalExpr, out: &mut Vec<&'a LogicalExpr>) {
     use crate::sql::BinaryOperator;
     if let LogicalExpr::BinaryExpr {
         left,
@@ -993,6 +996,98 @@ fn flatten_and<'a>(expr: &'a LogicalExpr, out: &mut Vec<&'a LogicalExpr>) {
     } else {
         out.push(expr);
     }
+}
+
+fn flatten_or<'a>(expr: &'a LogicalExpr, out: &mut Vec<&'a LogicalExpr>) {
+    use crate::sql::BinaryOperator;
+    if let LogicalExpr::BinaryExpr {
+        left,
+        op: BinaryOperator::Or,
+        right,
+    } = expr
+    {
+        flatten_or(left, out);
+        flatten_or(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Flatten a pure single-column `OR` disjunction (`col = v1 OR col IS NULL`) into
+/// per-branch `AnalyzedPredicate`s for SMFI low-cardinality bitmap / hash execution.
+pub(super) fn flatten_or_for_smfi(
+    storage: &crate::storage::StorageEngine,
+    expr: &LogicalExpr,
+    schema: &Schema,
+    parameters: &[Value],
+) -> Option<Vec<AnalyzedPredicate>> {
+    let mut branches = Vec::new();
+    flatten_or(expr, &mut branches);
+    if branches.len() < 2 {
+        return None;
+    }
+    let mut analyzed = Vec::with_capacity(branches.len());
+    let mut common_col: Option<usize> = None;
+    for branch in branches {
+        if Executor::expr_contains_subquery(branch) {
+            return None;
+        }
+        let mut conj = Vec::new();
+        flatten_and(branch, &mut conj);
+        if conj.len() != 1 {
+            return None;
+        }
+        let preds = storage
+            .predicate_pushdown()
+            .analyze_predicate(branch, schema, parameters);
+        if preds.len() != 1 {
+            return None;
+        }
+        let pred = preds.into_iter().next()?;
+        match common_col {
+            None => common_col = Some(pred.column_index),
+            Some(c) if c != pred.column_index => return None,
+            _ => {}
+        }
+        analyzed.push(pred);
+    }
+    Some(analyzed)
+}
+
+/// True when `spec` enforces *all* conjuncts on its indexed `NOT NULL` integer column
+/// and every conjunct in the predicate was analyzed (so skipping post-filter is exact
+/// once all residual conjuncts are also exact).
+pub(super) fn spec_covers_all_col_conjuncts_exact(
+    schema: &Schema,
+    spec: &IndexRangeSpec,
+    total_conjuncts: usize,
+    analyzed: &[AnalyzedPredicate],
+) -> bool {
+    use crate::storage::predicate_pushdown::PredicateOp;
+    if analyzed.len() != total_conjuncts {
+        return false;
+    }
+    let Some(col) = schema.get_column(&spec.column_name) else {
+        return false;
+    };
+    if (col.nullable && !col.primary_key) || !matches!(col.data_type, DataType::Int2 | DataType::Int4 | DataType::Int8)
+    {
+        return false;
+    }
+    analyzed
+        .iter()
+        .filter(|p| {
+            schema
+                .columns
+                .get(p.column_index)
+                .is_some_and(|c| c.name == spec.column_name)
+        })
+        .all(|p| {
+            matches!(
+                p.op,
+                PredicateOp::Gt | PredicateOp::GtEq | PredicateOp::Lt | PredicateOp::LtEq | PredicateOp::Between
+            )
+        })
 }
 
 fn range_column_ref<'a>(schema: &'a Schema, expr: &LogicalExpr) -> Option<&'a crate::Column> {
@@ -1016,7 +1111,8 @@ struct RawColumnBounds {
 /// single-column-indexed, range-scannable column. Returns the spec with
 /// encoded + tightened bounds, or `None` when no conjunct qualifies (mixed /
 /// uncoercible bound types simply fall back to the normal scan path).
-pub(super) fn indexed_range_lookup(
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn indexed_range_lookup(
     storage: &crate::storage::StorageEngine,
     table_name: &str,
     schema: &Schema,
@@ -1284,6 +1380,15 @@ pub(super) fn try_index_range_scan_for_scan(
     input: &LogicalPlan,
     predicate: &LogicalExpr,
 ) -> Result<Option<Box<dyn PhysicalOperator>>> {
+    try_index_range_scan_for_scan_with_output_cols(executor, input, predicate, None)
+}
+
+pub(super) fn try_index_range_scan_for_scan_with_output_cols(
+    executor: &Executor,
+    input: &LogicalPlan,
+    predicate: &LogicalExpr,
+    output_cols: Option<&[usize]>,
+) -> Result<Option<Box<dyn PhysicalOperator>>> {
     if index_range_fast_path_disabled() {
         return Ok(None);
     }
@@ -1333,6 +1438,11 @@ pub(super) fn try_index_range_scan_for_scan(
     let (materialized_predicate, actual_schema) =
         materialize_scan_predicate(executor, predicate, schema.as_ref(), source_name, table_name)?;
 
+    let clean_autocommit = !slow_txn && executor.transaction().is_none();
+    let before_stamp = clean_autocommit
+        .then(|| crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name))
+        .flatten();
+
     let Some(mut row_ids) = guarded_range_row_ids(storage, &spec) else {
         return Ok(None);
     };
@@ -1344,6 +1454,52 @@ pub(super) fn try_index_range_scan_for_scan(
     // re-applied below, and any ORDER BY is a separate plan node above this
     // scan (the ordered top-k fast path does its own bounded iteration).
     row_ids.sort_unstable();
+
+    let mut used_smfi_stamp: Option<(u64, u64)> = None;
+    let mut skip_post_filter = false;
+    if clean_autocommit
+        && !storage.has_uncommitted_writes_for_table(table_name)
+        && !Executor::expr_contains_subquery(&materialized_predicate)
+    {
+        let mut conjuncts = Vec::new();
+        flatten_and(&materialized_predicate, &mut conjuncts);
+        let analyzed = storage.predicate_pushdown().analyze_predicate(
+            &materialized_predicate,
+            schema.as_ref(),
+            executor.parameters(),
+        );
+        let residual_preds: Vec<AnalyzedPredicate> = analyzed
+            .iter()
+            .filter(|p| {
+                schema
+                    .columns
+                    .get(p.column_index)
+                    .is_some_and(|c| c.name != spec.column_name)
+            })
+            .cloned()
+            .collect();
+        if !residual_preds.is_empty() {
+            storage.implicit_smfi().observe_and_maybe_prepare_scan(
+                storage,
+                table_name,
+                schema.as_ref(),
+                &residual_preds,
+            );
+            if analyzed.len() == conjuncts.len() {
+                if let Some((smfi_stamp, pruned_ids, residual_exact)) = storage
+                    .implicit_smfi()
+                    .try_prune_sorted_candidates(storage, table_name, schema.as_ref(), &residual_preds, &row_ids)
+                {
+                    if before_stamp == Some(smfi_stamp) {
+                        row_ids = pruned_ids;
+                        used_smfi_stamp = Some(smfi_stamp);
+                        skip_post_filter = residual_exact
+                            && spec_covers_all_col_conjuncts_exact(schema.as_ref(), &spec, conjuncts.len(), &analyzed);
+                    }
+                }
+            }
+        }
+    }
 
     // Adaptive cold-storage abort: point gets are µs-scale when rows sit in
     // the row cache / memtable but can be ms-scale per get on cold blocks
@@ -1362,34 +1518,81 @@ pub(super) fn try_index_range_scan_for_scan(
             return Ok(None);
         };
         probed
+    } else if row_ids.is_empty() {
+        Vec::new()
     } else {
-        let mut tuples = Vec::with_capacity(row_ids.len());
-        let decode_hint = executor.scan_decode_hint_for(table_name);
-        for (i, row_id) in row_ids.iter().enumerate() {
-            if row_ids.len() >= ABORT_MIN_ROWS && i & 0x3F == 0x3F && fetch_started.elapsed() > ABORT_BUDGET {
-                tracing::debug!(
-                    "index range scan aborted after {} of {} fetches in {:?} (cold storage); \
-                     falling back to sequential scan for '{}' on {} ({})",
-                    i + 1,
-                    row_ids.len(),
-                    fetch_started.elapsed(),
-                    spec.index_name,
-                    table_name,
-                    spec.display,
-                );
-                return Ok(None);
+        let batch_cols: Option<Vec<usize>> = if projection.is_none() {
+            if skip_post_filter {
+                output_cols
+                    .map(|c| c.to_vec())
+                    .or_else(|| match executor.scan_decode_hint_for(table_name) {
+                        Some(ScanDecodeHint::Columns(c)) => Some(c.clone()),
+                        Some(ScanDecodeHint::Prefix(p)) => Some((0..*p).collect()),
+                        None => None,
+                    })
+                    .filter(|c| !c.is_empty() && c.len() < schema.columns.len())
+            } else if let Some(out_c) = output_cols {
+                let mut merged = out_c.to_vec();
+                if super::collect_simple_expr_cols(&materialized_predicate, schema.as_ref(), &mut merged) {
+                    merged.sort_unstable();
+                    merged.dedup();
+                    (merged.len() < schema.columns.len()).then_some(merged)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, *row_id, schema.as_ref(), decode_hint)?
-            {
-                tuples.push(tuple);
+        } else {
+            None
+        };
+
+        if let Some(cols) = batch_cols.as_deref() {
+            storage
+                .get_rows_by_ids_projected_batch(table_name, &row_ids, schema.as_ref(), Some(cols), None)?
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            let mut tuples = Vec::with_capacity(row_ids.len());
+            let decode_hint = executor.scan_decode_hint_for(table_name);
+            for (i, row_id) in row_ids.iter().enumerate() {
+                if row_ids.len() >= ABORT_MIN_ROWS && i & 0x3F == 0x3F && fetch_started.elapsed() > ABORT_BUDGET {
+                    tracing::debug!(
+                        "index range scan aborted after {} of {} fetches in {:?} (cold storage); \
+                         falling back to sequential scan for '{}' on {} ({})",
+                        i + 1,
+                        row_ids.len(),
+                        fetch_started.elapsed(),
+                        spec.index_name,
+                        table_name,
+                        spec.display,
+                    );
+                    return Ok(None);
+                }
+                if let Some(tuple) =
+                    fetch_row_with_decode_hint(storage, table_name, *row_id, schema.as_ref(), decode_hint)?
+                {
+                    tuples.push(tuple);
+                }
             }
+            tuples
         }
-        tuples
     };
+
+    if let Some(stamp) = used_smfi_stamp {
+        if crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name) != Some(stamp) {
+            return Ok(None);
+        }
+    }
 
     let actual_schema =
         actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
-    let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
+    let tuples = if skip_post_filter || tuples.is_empty() {
+        tuples
+    } else {
+        filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?
+    };
     if let Some(txn) = executor.transaction() {
         if let Some(ser) = txn.serializable_txn() {
             let matched: Option<Vec<u64>> =
@@ -1434,15 +1637,25 @@ pub(super) fn try_index_range_scan_for_scan(
 /// Preserves exact SQL semantics:
 /// - Only active on clean autocommit reads of real base tables (no active
 ///   branch, transaction, CTE, MV, correlated subquery, or uncommitted table write).
-/// - Requires every `AND` conjunct in the predicate to resolve cleanly and
-///   pass strict column-type compatibility so invalid casts (`int_col = 'abc'`)
-///   and missing `$n` parameters always reach `Evaluator`.
+/// - Requires every `AND` conjunct (or single-column `OR` disjunction) in the
+///   predicate to resolve cleanly and pass strict column-type compatibility so
+///   invalid casts (`int_col = 'abc'`) and missing `$n` parameters always reach `Evaluator`.
 /// - Re-verifies `(schema_generation, table_epoch)` after fetching candidate
-///   `RowId`s and re-runs `filter_scan_candidates` over fetched tuples.
+///   `RowId`s and re-runs `filter_scan_candidates` unless SMFI proved all predicates exact.
 pub(super) fn try_smfi_for_filter_scan(
     executor: &Executor,
     input: &LogicalPlan,
     predicate: &LogicalExpr,
+) -> Result<Option<Box<dyn PhysicalOperator>>> {
+    try_smfi_for_filter_scan_with_limit(executor, input, predicate, None, None)
+}
+
+pub(super) fn try_smfi_for_filter_scan_with_limit(
+    executor: &Executor,
+    input: &LogicalPlan,
+    predicate: &LogicalExpr,
+    max_rows: Option<usize>,
+    output_cols: Option<&[usize]>,
 ) -> Result<Option<Box<dyn PhysicalOperator>>> {
     let Some(storage) = executor.storage() else {
         return Ok(None);
@@ -1486,19 +1699,34 @@ pub(super) fn try_smfi_for_filter_scan(
         storage
             .predicate_pushdown()
             .analyze_predicate(&materialized_predicate, &live_schema, executor.parameters());
-    if analyzed.is_empty() || analyzed.len() != conjuncts.len() {
-        return Ok(None);
-    }
 
-    storage
-        .implicit_smfi()
-        .observe_and_maybe_prepare_scan(storage, table_name, &live_schema, &analyzed);
-
-    let Some((smfi_stamp, smfi_plan)) =
+    let (smfi_stamp, smfi_plan, all_exact) = if !analyzed.is_empty() && analyzed.len() == conjuncts.len() {
         storage
             .implicit_smfi()
-            .try_plan_scan(storage, table_name, &live_schema, &analyzed)
-    else {
+            .observe_and_maybe_prepare_scan(storage, table_name, &live_schema, &analyzed);
+        let Some(planned) =
+            storage
+                .implicit_smfi()
+                .try_plan_scan_limited(storage, table_name, &live_schema, &analyzed, max_rows)
+        else {
+            return Ok(None);
+        };
+        planned
+    } else if let Some(or_preds) =
+        flatten_or_for_smfi(storage, &materialized_predicate, &live_schema, executor.parameters())
+    {
+        storage
+            .implicit_smfi()
+            .observe_and_maybe_prepare_scan(storage, table_name, &live_schema, &or_preds);
+        let Some((stamp, plan)) =
+            storage
+                .implicit_smfi()
+                .try_plan_or_scan_limited(storage, table_name, &live_schema, &or_preds, max_rows)
+        else {
+            return Ok(None);
+        };
+        (stamp, plan, true)
+    } else {
         return Ok(None);
     };
 
@@ -1512,23 +1740,39 @@ pub(super) fn try_smfi_for_filter_scan(
             Vec::new()
         }
         crate::storage::implicit_smfi::SmfiScanPlan::CandidateRowIds(cands) => {
-            let approx_total = storage.art_indexes().pk_index_len(table_name).unwrap_or(usize::MAX);
-            if cands.len() > 1_024 && cands.len().saturating_mul(2) > approx_total {
-                return Ok(None);
-            }
-            const ABORT_MIN_ROWS: usize = 256;
-            const ABORT_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
-            let fetch_started = std::time::Instant::now();
-            let decode_hint = executor.scan_decode_hint_for(table_name);
-            let mut fetched = Vec::with_capacity(cands.len());
-            for (i, rid) in cands.iter().enumerate() {
-                if cands.len() >= ABORT_MIN_ROWS && i & 0x3F == 0x3F && fetch_started.elapsed() > ABORT_BUDGET {
+            if !(max_rows.is_some() && all_exact) {
+                let approx_total = storage.art_indexes().pk_index_len(table_name).unwrap_or(usize::MAX);
+                if cands.len() > 1_024 && cands.len().saturating_mul(2) > approx_total {
                     return Ok(None);
                 }
-                if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, *rid, &live_schema, decode_hint)? {
-                    fetched.push(tuple);
-                }
             }
+            let fetched: Vec<Tuple> = if all_exact
+                && projection.is_none()
+                && output_cols.is_some_and(|cols| !cols.is_empty() && cols.len() < live_schema.columns.len())
+            {
+                storage
+                    .get_rows_by_ids_projected_batch(table_name, &cands, &live_schema, output_cols, None)?
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            } else {
+                const ABORT_MIN_ROWS: usize = 256;
+                const ABORT_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+                let fetch_started = std::time::Instant::now();
+                let decode_hint = executor.scan_decode_hint_for(table_name);
+                let mut rows = Vec::with_capacity(cands.len());
+                for (i, rid) in cands.iter().enumerate() {
+                    if cands.len() >= ABORT_MIN_ROWS && i & 0x3F == 0x3F && fetch_started.elapsed() > ABORT_BUDGET {
+                        return Ok(None);
+                    }
+                    if let Some(tuple) =
+                        fetch_row_with_decode_hint(storage, table_name, *rid, &live_schema, decode_hint)?
+                    {
+                        rows.push(tuple);
+                    }
+                }
+                rows
+            };
             if crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name)
                 != Some(smfi_stamp)
             {
@@ -1540,7 +1784,7 @@ pub(super) fn try_smfi_for_filter_scan(
 
     let actual_schema =
         actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(&live_schema, source_name, table_name)));
-    let tuples = if tuples.is_empty() {
+    let tuples = if all_exact || tuples.is_empty() {
         tuples
     } else {
         filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?

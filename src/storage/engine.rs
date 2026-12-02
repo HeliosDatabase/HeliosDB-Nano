@@ -10685,6 +10685,30 @@ impl StorageEngine {
             }
         }
 
+        if group_by_columns.is_empty() && !predicates.is_empty() && !aggregates.is_empty() {
+            let all_count_non_null = aggregates.iter().all(|agg| match agg.op {
+                ColumnarAggregateOp::CountStar => true,
+                ColumnarAggregateOp::Count => agg
+                    .column_index
+                    .and_then(|idx| schema.columns.get(idx))
+                    .is_some_and(|c| !c.nullable || c.primary_key),
+                _ => false,
+            });
+            if all_count_non_null {
+                self.implicit_smfi
+                    .observe_and_maybe_prepare_scan(self, table_name, schema, predicates);
+                if let Some((stamp, count)) = self.implicit_smfi.try_exact_count(self, table_name, schema, predicates) {
+                    if let Ok(cnt_i64) = i64::try_from(count) {
+                        if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name)
+                            == Some(stamp)
+                        {
+                            return Ok(Some(vec![Tuple::new(vec![Value::Int8(cnt_i64); aggregates.len()])]));
+                        }
+                    }
+                }
+            }
+        }
+
         let filter_predicates: Vec<FilterPredicate> = predicates.iter().filter_map(columnar_filter_predicate).collect();
         if filter_predicates.len() != predicates.len() {
             return Ok(None);
@@ -11948,6 +11972,20 @@ impl StorageEngine {
         row_id: u64,
         schema: &crate::Schema,
     ) -> Result<Option<Tuple>> {
+        Ok(self
+            .get_row_by_id_for_write_with_raw(table_name, row_id, schema)?
+            .map(|(tuple, _)| tuple))
+    }
+
+    /// Fetch current stored row by `row_id` for a mutation candidate along with
+    /// the raw unsealed stored bytes (avoiding a second RocksDB read during
+    /// version pre-image materialization on `Transaction::commit`).
+    pub(crate) fn get_row_by_id_for_write_with_raw(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        schema: &crate::Schema,
+    ) -> Result<Option<(Tuple, Vec<u8>)>> {
         self.check_table_readable(table_name)?;
         let storage_key = Self::build_data_key(table_name, row_id);
         let Some(raw_value) = self.get(&storage_key)? else {
@@ -11995,7 +12033,148 @@ impl StorageEngine {
         if tuple.values.len() != width {
             self.shape_row(table_name, width, &mut tuple)?;
         }
-        Ok(Some(tuple))
+        Ok(Some((tuple, raw_value)))
+    }
+
+    /// Batch-fetch projected rows by `row_ids` using `RowCache` -> SMFI `PagedScalarColumn`
+    /// -> RocksDB `multi_get` + `decode_tuple_columns`. Used by Top-K index scans (`M4-DESC`)
+    /// so uncached cold SST fetches decompress shared 16 KiB SST blocks once and warm queries
+    /// read scalar projections straight from RAM.
+    pub fn get_rows_by_ids_projected_batch(
+        &self,
+        table_name: &str,
+        row_ids: &[u64],
+        schema: &crate::Schema,
+        columns: Option<&[usize]>,
+        known_index_col: Option<(usize, &[crate::Value])>,
+    ) -> Result<Vec<Option<Tuple>>> {
+        if row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let width = schema.columns.len();
+        let partial_cols = columns.filter(|c| c.len() < width);
+        if partial_cols.is_none() || self.is_branch_active() || self.key_manager.is_some() {
+            let mut out = Vec::with_capacity(row_ids.len());
+            for &rid in row_ids {
+                out.push(self.get_row_by_id_projected(table_name, rid, schema, None, columns)?);
+            }
+            return Ok(out);
+        }
+        self.check_table_readable(table_name)?;
+        let Some(cols) = partial_cols else {
+            return Ok(Vec::new());
+        };
+
+        let mut results: Vec<Option<Tuple>> = vec![None; row_ids.len()];
+        let mut misses: Vec<(usize, u64)> = Vec::new();
+        let known_col_idx = known_index_col.map(|(idx, _)| idx);
+
+        for (pos, &rid) in row_ids.iter().enumerate() {
+            if let Some(cached) = self.row_cache.get_arc(table_name, rid) {
+                let shaped = self.shaped_row_arc(table_name, width, cached)?;
+                if let Some(slot) = results.get_mut(pos) {
+                    *slot = Some((*shaped).clone());
+                }
+                continue;
+            }
+            let known_pair = known_index_col.and_then(|(k_idx, vals)| vals.get(pos).cloned().map(|v| (k_idx, v)));
+            if let Some(projected) = self
+                .implicit_smfi
+                .try_project_row_subset(self, table_name, schema, rid, cols, known_pair)
+            {
+                if let Some(slot) = results.get_mut(pos) {
+                    *slot = Some(projected);
+                }
+                continue;
+            }
+            misses.push((pos, rid));
+        }
+
+        if misses.is_empty() {
+            return Ok(results);
+        }
+
+        self.implicit_smfi
+            .observe_projected_cache_miss(self, table_name, schema, known_col_idx, cols);
+
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(misses.len());
+        let mut itoa_buf = itoa::Buffer::new();
+        for &(_, rid) in &misses {
+            let mut k = Vec::with_capacity(6 + table_name.len() + 20);
+            k.extend_from_slice(b"data:");
+            k.extend_from_slice(table_name.as_bytes());
+            k.push(b':');
+            k.extend_from_slice(itoa_buf.format(rid).as_bytes());
+            keys.push(k);
+        }
+
+        let raw_batch = self.db.multi_get(keys.iter());
+        let missing = self.missing_values(table_name)?;
+        let has_side_storage = cols.iter().any(|&idx| {
+            schema
+                .columns
+                .get(idx)
+                .is_some_and(|c| c.storage_mode != ColumnStorageMode::Default)
+        });
+
+        for ((pos, rid), raw_res) in misses.iter().copied().zip(raw_batch.into_iter()) {
+            let Some(raw_value) = raw_res.map_err(|e| Error::storage(format!("RocksDB multi_get failed: {e}")))? else {
+                continue;
+            };
+            let mut tuple =
+                match super::prefix_decode::decode_tuple_columns(&raw_value, cols, width, missing.as_deref()) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let mut full: Tuple = bincode::deserialize(&raw_value)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                        self.shape_row(table_name, width, &mut full)?;
+                        full
+                    }
+                };
+            tuple.row_id = Some(rid);
+            if has_side_storage {
+                for &idx in cols {
+                    let Some(column) = schema.columns.get(idx) else {
+                        continue;
+                    };
+                    match column.storage_mode {
+                        ColumnStorageMode::Dictionary => {
+                            if let Some(crate::Value::DictRef { dict_id }) = tuple.values.get(idx) {
+                                let dict_id = *dict_id;
+                                let s = self.dict_manager.decode(&self.db, table_name, &column.name, dict_id)?;
+                                if let Some(val) = tuple.values.get_mut(idx) {
+                                    *val = crate::Value::String(s);
+                                }
+                            }
+                        }
+                        ColumnStorageMode::ContentAddressed => {
+                            if let Some(crate::Value::CasRef { hash }) = tuple.values.get(idx) {
+                                let hash = *hash;
+                                let resolved = ContentAddressedStore::resolve(&self.db, &hash, &column.data_type)?;
+                                if let Some(val) = tuple.values.get_mut(idx) {
+                                    *val = resolved;
+                                }
+                            }
+                        }
+                        ColumnStorageMode::Columnar => {
+                            if matches!(tuple.values.get(idx), Some(crate::Value::ColumnarRef)) {
+                                if let Some(val) = ColumnarStore::get(&self.db, table_name, &column.name, rid)? {
+                                    if let Some(slot) = tuple.values.get_mut(idx) {
+                                        *slot = val;
+                                    }
+                                }
+                            }
+                        }
+                        ColumnStorageMode::Default => {}
+                    }
+                }
+            }
+            if let Some(slot) = results.get_mut(pos) {
+                *slot = Some(tuple);
+            }
+        }
+
+        Ok(results)
     }
 
     fn get_row_by_pk_inner(
@@ -18692,7 +18871,14 @@ impl StorageEngine {
             }
             self.conflict_registry.end_commit(timestamp);
         }
-        let (staged_version, replication_barrier) = written?;
+        self.row_locks.note_rows_changed(table_name);
+        let (staged_version, replication_barrier) = match written {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.implicit_smfi.invalidate_table(table_name);
+                return Err(e);
+            }
+        };
         exit_after_ddl_write("row_insert", table_name);
         // sprinter 5a78b8288153: durability point — the claimed entries now
         // describe a stored row and must be kept whatever follows.
@@ -18929,9 +19115,24 @@ impl StorageEngine {
             }
             self.conflict_registry.end_commit(timestamp);
         }
-        let (staged_version, replication_barrier) = written?;
+        let (staged_version, replication_barrier) = match written {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.row_locks.note_rows_changed(table_name);
+                self.implicit_smfi.invalidate_table(table_name);
+                return Err(e);
+            }
+        };
         exit_after_ddl_write("row_insert", table_name);
         claim.row_is_durable();
+        if self
+            .implicit_smfi
+            .on_fast_row_mutation(self, table_name, row_id, None, Some(&tuple), true)
+        {
+            self.row_locks.note_rows_changed_smfi_tracked(table_name);
+        } else {
+            self.row_locks.note_rows_changed(table_name);
+        }
         if let Some(publication) = claim._vector_write.as_ref() {
             publication.plan.row_group_applied();
         }
@@ -19322,6 +19523,8 @@ impl StorageEngine {
         if batch_claim._vector_write.is_none() {
             self.fence_uncertain_row_write(table_name, &batch_claim.attempt, &result);
         }
+        self.row_locks.note_rows_changed(table_name);
+        self.implicit_smfi.invalidate_table(table_name);
         result.map_err(|e| Error::storage(format!("Fast batch insert failed: {}", e)))?;
         // sprinter 5a78b8288153: the single WriteBatch landed — every row of the
         // batch is durable, so the claimed entries stop being phantoms and must
@@ -19988,29 +20191,16 @@ impl StorageEngine {
             bincode::serialize(new_tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
         let key = Self::build_data_key(table_name, row_id);
         let side_storage = schema_uses_column_storage(schema).then_some((new_tuple, schema));
-        let prev_epoch = self.row_locks.table_epoch(table_name);
-        let schema_gen = self.schema_generation();
         self.write_fast_row_change(
             table_name,
             row_id,
             &key,
             Some((&logical, &logical)),
             side_storage,
+            old_tuple,
+            Some(new_tuple),
             publication,
-        )?;
-        let new_epoch = self.row_locks.table_epoch(table_name);
-        if new_epoch == prev_epoch.saturating_add(1) {
-            self.implicit_smfi.on_fast_row_committed(
-                table_name,
-                row_id,
-                old_tuple,
-                Some(new_tuple),
-                schema_gen,
-                prev_epoch,
-                new_epoch,
-            );
-        }
-        Ok(())
+        )
     }
 
     /// Spec R5.4 (F1.3): a fast UPDATE's (`Some((stored, logical))`) or DELETE's
@@ -20033,6 +20223,7 @@ impl StorageEngine {
     /// barrier), and the table's committed-write watermark is raised to it before the
     /// row is visible (W2.5). The caller holds the row's write lock; the table's change
     /// epoch moves after the write (`storage::row_locks`), before the caller lets it go.
+    #[allow(clippy::too_many_arguments)]
     fn write_fast_row_change(
         &self,
         table_name: &str,
@@ -20040,6 +20231,8 @@ impl StorageEngine {
         key: &[u8],
         image: Option<(&[u8], &[u8])>,
         side_storage: Option<(&Tuple, &crate::Schema)>,
+        smfi_old_tuple: Option<&Tuple>,
+        smfi_new_tuple: Option<&Tuple>,
         mut publication: Option<&mut VectorRowWrite<'_>>,
     ) -> Result<()> {
         if side_storage.is_none() {
@@ -20280,11 +20473,23 @@ impl StorageEngine {
             self.conflict_registry.end_commit(ts);
         }
         // Moved after a failure too: the write may have reached RocksDB.
-        let prev_del_epoch = self.row_locks.table_epoch(table_name);
-        let del_schema_gen = self.schema_generation();
-        self.row_locks.note_rows_changed(table_name);
-        let new_del_epoch = self.row_locks.table_epoch(table_name);
-        if let Some(metadata) = written? {
+        let metadata = match written {
+            Ok(m) => m,
+            Err(e) => {
+                self.row_locks.note_rows_changed(table_name);
+                self.implicit_smfi.invalidate_table(table_name);
+                return Err(e);
+            }
+        };
+        if self
+            .implicit_smfi
+            .on_fast_row_mutation(self, table_name, row_id, smfi_old_tuple, smfi_new_tuple, false)
+        {
+            self.row_locks.note_rows_changed_smfi_tracked(table_name);
+        } else {
+            self.row_locks.note_rows_changed(table_name);
+        }
+        if let Some(metadata) = metadata {
             if image.is_some() {
                 self.snapshot_manager.note_hot_materialized_version(table_name, row_id);
             } else {
@@ -20293,17 +20498,6 @@ impl StorageEngine {
             self.snapshot_manager.publish_staged_snapshot(metadata);
         } else {
             self.snapshot_manager.clear_hot_materialized_version(table_name, row_id);
-        }
-        if image.is_none() && new_del_epoch == prev_del_epoch.saturating_add(1) {
-            self.implicit_smfi.on_fast_row_committed(
-                table_name,
-                row_id,
-                None,
-                None,
-                del_schema_gen,
-                prev_del_epoch,
-                new_del_epoch,
-            );
         }
         if want_rt {
             let op = if image.is_some() {
@@ -20354,7 +20548,7 @@ impl StorageEngine {
         row_id: u64,
         publication: Option<&mut VectorRowWrite<'_>>,
     ) -> Result<()> {
-        self.write_fast_row_change(table_name, row_id, key, None, None, publication)
+        self.write_fast_row_change(table_name, row_id, key, None, None, None, None, publication)
     }
 
     /// Sprinter 6bc4a4040eb7 (B4): [`Self::delete`] of a main row, with its delete
@@ -20405,7 +20599,14 @@ impl StorageEngine {
     /// its delete event, at one time: `AS OF` before it shows the rows.
     pub(crate) fn delete_rows_with_events(&self, keys: &[Key]) -> Result<()> {
         let timestamp = self.next_timestamp();
+        let mut last_table: Option<String> = None;
         for key in keys {
+            let tbl = Self::extract_table_from_key(key);
+            if last_table.as_deref() != Some(tbl.as_str()) {
+                self.row_locks.note_rows_changed(&tbl);
+                self.implicit_smfi.invalidate_table(&tbl);
+                last_table = Some(tbl);
+            }
             self.delete_row_with_event(key, timestamp)?;
         }
         if self.config.storage.time_travel_enabled {
@@ -20445,6 +20646,8 @@ impl StorageEngine {
             &key,
             None,
             Some((old_tuple, schema)),
+            Some(old_tuple),
+            None,
             _vector_write.as_mut(),
         )
         .map_err(|e| Error::storage(format!("Fast delete failed: {}", e)))?;

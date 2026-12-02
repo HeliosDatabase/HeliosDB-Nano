@@ -423,74 +423,94 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             return Err(Error::query_cancelled("canceling statement due to user request"));
         }
 
-        // Get portal
-        let portal = self
-            .prepared_statements
-            .get_portal(&portal_name)?
-            .ok_or_else(|| Error::query_execution(format!("Portal '{}' not found", portal_name)))?;
-
-        // Check portal state
-        if portal.state == PortalState::Complete {
-            return Err(Error::query_execution(format!(
-                "Portal '{}' already complete",
-                portal_name
-            )));
-        }
-
-        // Get statement handle and precomputed default all-text wire plan
-        let (statement, mut default_text_wire_plan) = self
-            .prepared_statements
-            .get_statement_with_plan(&portal.statement_name)
-            .ok_or_else(|| Error::prepared_statement_missing(&portal.statement_name))?;
-
-        if let PortalState::Suspended {
-            rows_returned,
-            cached_results: Some(remaining),
-        } = portal.state.clone()
-        {
-            let (to_send, suspended_again) = if max_rows > 0 && remaining.len() > max_rows as usize {
-                let max = max_rows as usize;
-                let (head, tail) = remaining.split_at(max);
-                self.prepared_statements.update_portal_state(
-                    &portal_name,
-                    PortalState::Suspended {
-                        rows_returned: rows_returned.saturating_add(head.len()),
-                        cached_results: Some(tail.to_vec()),
-                    },
-                )?;
-                (head.to_vec(), true)
-            } else {
-                self.prepared_statements
-                    .update_portal_state(&portal_name, PortalState::Complete)?;
-                (remaining, false)
-            };
-            let owned_plan;
-            let plan: &[super::codec::ColumnCodec] = if let Some(cached) =
-                Self::reusable_text_wire_plan(&statement, &portal.result_formats, default_text_wire_plan.as_deref())
-            {
-                cached
-            } else {
-                owned_plan = super::codec::wire_plan(
-                    &Self::execute_result_schema(&statement, &to_send),
-                    &portal.result_formats,
-                );
-                &owned_plan
-            };
-            self.send_data_rows_with_formats(&to_send, plan).await?;
-            if suspended_again {
-                self.send_message(BackendMessage::PortalSuspended).await?;
-            } else {
-                let tag = if super::handler::is_plain_explain(&statement.query) {
-                    "EXPLAIN".to_string()
-                } else {
-                    format!("SELECT {}", to_send.len())
-                };
-                self.send_command_complete(&tag).await?;
+        // Borrow portal without cloning its parameter buffers on the common Ready path!
+        let (is_suspended, stmt_name_opt) = {
+            let portal_ref = self
+                .prepared_statements
+                .get_portal_ref(&portal_name)
+                .ok_or_else(|| Error::query_execution(format!("Portal '{}' not found", portal_name)))?;
+            if portal_ref.state == PortalState::Complete {
+                return Err(Error::query_execution(format!(
+                    "Portal '{}' already complete",
+                    portal_name
+                )));
             }
-            return Ok(());
+            let suspended = matches!(
+                portal_ref.state,
+                PortalState::Suspended {
+                    cached_results: Some(_),
+                    ..
+                }
+            );
+            let sname = if portal_ref.statement_name.is_empty() {
+                None
+            } else {
+                Some(portal_ref.statement_name.clone())
+            };
+            (suspended, sname)
+        };
+        let stmt_name_str = stmt_name_opt.as_deref().unwrap_or("");
+
+        // Get statement handle, precomputed default all-text wire plan, and static SQL flags
+        let (statement, mut default_text_wire_plan, exec_meta) = self
+            .prepared_statements
+            .get_statement_with_plan_and_meta(stmt_name_str)
+            .ok_or_else(|| Error::prepared_statement_missing(stmt_name_str))?;
+
+        if is_suspended {
+            let portal = self
+                .prepared_statements
+                .get_portal(&portal_name)?
+                .ok_or_else(|| Error::query_execution(format!("Portal '{}' not found", portal_name)))?;
+            if let PortalState::Suspended {
+                rows_returned,
+                cached_results: Some(remaining),
+            } = portal.state
+            {
+                let (to_send, suspended_again) = if max_rows > 0 && remaining.len() > max_rows as usize {
+                    let max = max_rows as usize;
+                    let (head, tail) = remaining.split_at(max);
+                    self.prepared_statements.update_portal_state(
+                        &portal_name,
+                        PortalState::Suspended {
+                            rows_returned: rows_returned.saturating_add(head.len()),
+                            cached_results: Some(tail.to_vec()),
+                        },
+                    )?;
+                    (head.to_vec(), true)
+                } else {
+                    self.prepared_statements
+                        .update_portal_state(&portal_name, PortalState::Complete)?;
+                    (remaining, false)
+                };
+                let owned_plan;
+                let plan: &[super::codec::ColumnCodec] = if let Some(cached) =
+                    Self::reusable_text_wire_plan(&statement, &portal.result_formats, default_text_wire_plan.as_deref())
+                {
+                    cached
+                } else {
+                    owned_plan = super::codec::wire_plan(
+                        &Self::execute_result_schema(&statement, &to_send),
+                        &portal.result_formats,
+                    );
+                    &owned_plan
+                };
+                self.send_data_rows_with_formats(&to_send, plan).await?;
+                if suspended_again {
+                    self.send_message(BackendMessage::PortalSuspended).await?;
+                } else {
+                    let tag = if exec_meta.is_plain_explain {
+                        "EXPLAIN".to_string()
+                    } else {
+                        format!("SELECT {}", to_send.len())
+                    };
+                    self.send_command_complete(&tag).await?;
+                }
+                return Ok(());
+            }
         }
 
-        if statement.query.trim().is_empty() {
+        if exec_meta.is_empty {
             self.prepared_statements
                 .update_portal_state(&portal_name, PortalState::Complete)?;
             self.send_message(BackendMessage::EmptyQueryResponse).await?;
@@ -501,251 +521,176 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             return Ok(());
         }
 
-        // Spec P5.2 §2: `SELECT pg_promote(…)` is answered by this session —
-        // DataRow + CommandComplete under the portal's wire plan (Describe
-        // sent the RowDescription Parse derived: one `boolean`), never the
-        // evaluator. The portal completes first: a promotion that started
-        // ends this session after the answer.
-        if let Some(call) = super::handler::parse_pg_promote(&statement.query) {
-            self.prepared_statements
-                .update_portal_state(&portal_name, PortalState::Complete)?;
-            let formats = portal.result_formats.clone();
-            return self.answer_pg_promote(call, Some(&formats)).await;
-        }
-        #[cfg(feature = "ha-tier1")]
-        if let Some(parsed) = crate::replication::online_ops::statement::parse(&statement.query) {
-            self.prepared_statements
-                .update_portal_state(&portal_name, PortalState::Complete)?;
-            let formats = portal.result_formats.clone();
-            return self.answer_online_ha(parsed, Some(&formats)).await;
-        }
+        if !exec_meta.is_pure_dml_or_query {
+            if let Some(call) = super::handler::parse_pg_promote(&statement.query) {
+                let formats = self
+                    .prepared_statements
+                    .get_portal_ref(&portal_name)
+                    .map(|p| p.result_formats.clone())
+                    .unwrap_or_default();
+                self.prepared_statements
+                    .update_portal_state(&portal_name, PortalState::Complete)?;
+                return self.answer_pg_promote(call, Some(&formats)).await;
+            }
+            #[cfg(feature = "ha-tier1")]
+            if let Some(parsed) = crate::replication::online_ops::statement::parse(&statement.query) {
+                let formats = self
+                    .prepared_statements
+                    .get_portal_ref(&portal_name)
+                    .map(|p| p.result_formats.clone())
+                    .unwrap_or_default();
+                self.prepared_statements
+                    .update_portal_state(&portal_name, PortalState::Complete)?;
+                return self.answer_online_ha(parsed, Some(&formats)).await;
+            }
 
-        // Transaction-control statements need the connection-level state
-        // machine from the simple-query path. Letting extended Execute send
-        // BEGIN/COMMIT/ROLLBACK straight to the engine leaves the handler's
-        // TransactionStatus out of sync with the embedded transaction.
-        //
-        // ONE classifier, shared with the simple-query arms and the engine's
-        // session entry points (`super::handler::classify_transaction_control`).
-        // `ROLLBACK TO [SAVEPOINT] n` is deliberately NOT intercepted — it is a
-        // partial rollback owned by the executor's savepoint stack, and routing
-        // it here would turn it into a full rollback.
-        //
-        // sprinter afed6c8e8d1d: the whole savepoint family (`SAVEPOINT`,
-        // `RELEASE`, `ROLLBACK TO`) therefore executes as an ORDINARY statement
-        // below, through `execute_params_for_session`, which resolves it against
-        // THIS session's transaction and tags it `SAVEPOINT` / `RELEASE` /
-        // `ROLLBACK` via `get_command_tag`. That used to error
-        // ("transaction control statements must go through the session API") for
-        // every driver that binds server-side; the fix is in the engine, not a
-        // second interception here, because a savepoint is not a boundary and
-        // this handler's `transaction_status` must not change across one.
-        let trimmed_query = statement.query.trim();
-        let is_transaction_control = super::handler::classify_transaction_control(trimmed_query)
-            .is_some_and(super::handler::TxnControl::is_boundary);
-        // HC4 parity. `SET ROLE <x>` / `SET SESSION AUTHORIZATION <x>` are
-        // classified and refused (0A000, with the explanatory text) — and the
-        // `NONE` / `DEFAULT` spellings are still acked — inside
-        // `handle_single_query`. Every client that binds parameters server-side
-        // (psycopg3, JDBC, sqlx, node-postgres) reaches Execute, never the
-        // simple path, so without this delegation they got
-        // `XX000 Statement not yet supported: SetRole { … }` for the dangerous
-        // spelling, an outright error for `SET ROLE NONE`, and no effect at all
-        // from `[authentication] legacy_acl_noop`. Delegate rather than growing
-        // a second copy of the rule.
-        let is_set_role = Self::parse_set_role_target(trimmed_query).is_some();
-        // GH#28: `SET` / `RESET` of the connection-lifetime GUCs
-        // (`idle_session_timeout`, `idle_in_transaction_session_timeout`,
-        // `authentication_timeout`) — session-scoped storage for the first two
-        // and the 55P02 refusal for the third live in `handle_single_query`;
-        // delegate so psycopg3 / JDBC / sqlx / node-postgres get the same
-        // answer as psql instead of the params planner's error.
-        let is_timeout_guc = crate::EmbeddedDatabase::is_timeout_guc_statement(trimmed_query);
-        // sprinter f4f5d450e816: `SET` / `SET LOCAL` / `RESET application_name`.
-        // The engine would honour it on this path anyway (the session
-        // interceptor runs inside `execute_params_for_session`), but delegating
-        // to the simple-query arm is what makes the extended protocol emit the
-        // same GUC_REPORT `ParameterStatus` psql gets — the thing a driver reads
-        // to learn the value stuck. `SHOW` is excluded: it is answered below
-        // under the portal's own wire plan, which already sent a RowDescription.
-        let is_application_name_set = crate::EmbeddedDatabase::is_application_name_statement(trimmed_query)
-            && !super::handler::starts_with_icase(trimmed_query, "SHOW");
-        // sprinter a3077a3f68d8: `SET` / `SET LOCAL` / `RESET` of a user-settable
-        // GUC (`statement_timeout`, `work_mem`, `bulk_load_mode`, the planner
-        // switches). The engine honours it on this path anyway — the session
-        // interceptor runs inside `execute_params_for_session` — but delegating
-        // to the simple-query arm is what makes the extended protocol answer with
-        // the same `SET` / `RESET` command tag psql gets, instead of the params
-        // family's row-count tag. `SHOW` is excluded: it is answered below under
-        // the portal's own wire plan, which already sent a RowDescription.
-        let is_session_guc_set = crate::EmbeddedDatabase::is_session_guc_statement(trimmed_query)
-            && !super::handler::starts_with_icase(trimmed_query, "SHOW");
-        // sprinter 6bc4a4040eb7 (B1): `SET` / `RESET heliosdb.branch` answer
-        // with the simple-query arm's `SET` / `RESET` tag on both protocols.
-        // (`USE BRANCH` binds through the engine's per-statement branch gate
-        // on this path; `SHOW` is answered below.)
-        let is_branch_set = (super::handler::starts_with_icase(trimmed_query, "SET ")
-            || super::handler::starts_with_icase(trimmed_query, "RESET "))
-            && crate::EmbeddedDatabase::is_branch_binding_statement(trimmed_query);
-        // HDB-008: `ROLLBACK TO SAVEPOINT` is not a transaction BOUNDARY, so it
-        // is normally executed as an ordinary statement — but inside an ABORTED
-        // block the `transaction_failed()` guard below refuses it before the
-        // engine ever sees it, leaving a client that binds parameters (psycopg3,
-        // JDBC, sqlx, node-postgres — i.e. everyone on this path) with no way to
-        // recover the block PostgreSQL's way. Delegate ONLY in that state, to
-        // the simple-query handler's savepoint-recovery arm, so both protocols
-        // answer from one implementation.
-        let is_failed_savepoint_recovery = self.transaction_failed()
-            && super::handler::classify_transaction_control(trimmed_query)
-                == Some(super::handler::TxnControl::RollbackToSavepoint);
-        // v01.4: `DEALLOCATE` reaches this connection's protocol-level
-        // statements too; one implementation, in the simple-query handler.
-        let is_deallocate = Self::parse_deallocate_target(trimmed_query).is_some();
-        let is_copy = super::copy::parse_copy(trimmed_query).is_some();
-        let is_wire_format_guc = super::wire_format::is_wire_format_guc_statement(trimmed_query)
-            || trimmed_query
-                .trim_end_matches(';')
-                .trim()
-                .eq_ignore_ascii_case("RESET ALL");
-        if is_transaction_control
-            || is_deallocate
-            || is_copy
-            || is_set_role
-            || is_timeout_guc
-            || is_application_name_set
-            || is_session_guc_set
-            || is_branch_set
-            || is_wire_format_guc
-            || is_failed_savepoint_recovery
-        {
-            let previous_suppress_ready = self.suppress_ready_for_query;
-            let reported_before = self.statement_error_reported;
-            self.suppress_ready_for_query = true;
-            self.statement_error_reported = false;
-            let result = self.handle_single_query(&statement.query).await;
-            let inline_error = self.statement_error_reported;
-            self.statement_error_reported |= reported_before;
-            self.suppress_ready_for_query = previous_suppress_ready;
-            result?;
-            if inline_error {
-                self.awaiting_sync_after_error = true;
-                self.flush().await?;
+            let trimmed_query = statement.query.trim();
+            let is_transaction_control = super::handler::classify_transaction_control(trimmed_query)
+                .is_some_and(super::handler::TxnControl::is_boundary);
+            let is_set_role = Self::parse_set_role_target(trimmed_query).is_some();
+            let is_timeout_guc = crate::EmbeddedDatabase::is_timeout_guc_statement(trimmed_query);
+            let is_application_name_set = crate::EmbeddedDatabase::is_application_name_statement(trimmed_query)
+                && !super::handler::starts_with_icase(trimmed_query, "SHOW");
+            let is_session_guc_set = crate::EmbeddedDatabase::is_session_guc_statement(trimmed_query)
+                && !super::handler::starts_with_icase(trimmed_query, "SHOW");
+            let is_branch_set = (super::handler::starts_with_icase(trimmed_query, "SET ")
+                || super::handler::starts_with_icase(trimmed_query, "RESET "))
+                && crate::EmbeddedDatabase::is_branch_binding_statement(trimmed_query);
+            let is_failed_savepoint_recovery = self.transaction_failed()
+                && super::handler::classify_transaction_control(trimmed_query)
+                    == Some(super::handler::TxnControl::RollbackToSavepoint);
+            let is_deallocate = Self::parse_deallocate_target(trimmed_query).is_some();
+            let is_copy = super::copy::parse_copy(trimmed_query).is_some();
+            let is_wire_format_guc = super::wire_format::is_wire_format_guc_statement(trimmed_query)
+                || trimmed_query
+                    .trim_end_matches(';')
+                    .trim()
+                    .eq_ignore_ascii_case("RESET ALL");
+            if is_transaction_control
+                || is_deallocate
+                || is_copy
+                || is_set_role
+                || is_timeout_guc
+                || is_application_name_set
+                || is_session_guc_set
+                || is_branch_set
+                || is_wire_format_guc
+                || is_failed_savepoint_recovery
+            {
+                let previous_suppress_ready = self.suppress_ready_for_query;
+                let reported_before = self.statement_error_reported;
+                self.suppress_ready_for_query = true;
+                self.statement_error_reported = false;
+                let result = self.handle_single_query(&statement.query).await;
+                let inline_error = self.statement_error_reported;
+                self.statement_error_reported |= reported_before;
+                self.suppress_ready_for_query = previous_suppress_ready;
+                result?;
+                if inline_error {
+                    self.awaiting_sync_after_error = true;
+                    self.flush().await?;
+                    return Ok(());
+                }
+                self.prepared_statements
+                    .update_portal_state(&portal_name, PortalState::Complete)?;
                 return Ok(());
             }
-            self.prepared_statements
-                .update_portal_state(&portal_name, PortalState::Complete)?;
-            return Ok(());
-        }
 
-        if self.transaction_failed() {
+            if self.transaction_failed() {
+                return self.send_extended_failed_transaction_error().await;
+            }
+
+            if Self::is_show_all(trimmed_query) {
+                let formats = self
+                    .prepared_statements
+                    .get_portal_ref(&portal_name)
+                    .map(|p| p.result_formats.clone())
+                    .unwrap_or_default();
+                let (schema, rows) = self.show_all_result();
+                self.prepared_statements
+                    .update_portal_state(&portal_name, PortalState::Complete)?;
+                let plan = super::codec::wire_plan(&schema, &formats);
+                self.send_data_rows_with_formats(&rows, &plan).await?;
+                self.send_command_complete("SHOW").await?;
+                return Ok(());
+            }
+            if super::handler::starts_with_icase(trimmed_query, "SHOW ")
+                && !crate::sql::Parser::is_show_branches(trimmed_query)
+            {
+                let formats = self
+                    .prepared_statements
+                    .get_portal_ref(&portal_name)
+                    .map(|p| p.result_formats.clone())
+                    .unwrap_or_default();
+                let param = trimmed_query.get(5..).unwrap_or("").trim().trim_end_matches(';').trim();
+                let (col, val) = self.resolve_any_show_parameter(param)?;
+                let schema = crate::Schema::new(vec![crate::Column::new(col, crate::DataType::Text)]);
+                let rows = vec![crate::Tuple::new(vec![Value::String(val)])];
+                self.prepared_statements
+                    .update_portal_state(&portal_name, PortalState::Complete)?;
+                let plan = super::codec::wire_plan(&schema, &formats);
+                self.send_data_rows_with_formats(&rows, &plan).await?;
+                self.send_command_complete("SHOW").await?;
+                return Ok(());
+            }
+        } else if self.transaction_failed() {
             return self.send_extended_failed_transaction_error().await;
         }
 
-        if Self::is_show_all(trimmed_query) {
-            let (schema, rows) = self.show_all_result();
-            self.prepared_statements
-                .update_portal_state(&portal_name, PortalState::Complete)?;
-            let plan = super::codec::wire_plan(&schema, &portal.result_formats);
-            self.send_data_rows_with_formats(&rows, &plan).await?;
-            self.send_command_complete("SHOW").await?;
-            return Ok(());
-        }
-        if super::handler::starts_with_icase(trimmed_query, "SHOW ")
-            && !crate::sql::Parser::is_show_branches(trimmed_query)
-        {
-            let param = trimmed_query.get(5..).unwrap_or("").trim().trim_end_matches(';').trim();
-            let (col, val) = self.resolve_any_show_parameter(param)?;
-            let schema = crate::Schema::new(vec![crate::Column::new(col, crate::DataType::Text)]);
-            let rows = vec![crate::Tuple::new(vec![Value::String(val)])];
-            self.prepared_statements
-                .update_portal_state(&portal_name, PortalState::Complete)?;
-            let plan = super::codec::wire_plan(&schema, &portal.result_formats);
-            self.send_data_rows_with_formats(&rows, &plan).await?;
-            self.send_command_complete("SHOW").await?;
-            return Ok(());
-        }
+        // Extract lightweight portal shape/formats and decode parameters directly from borrowed `&Portal`
+        // without cloning `portal.params: Vec<Option<Vec<u8>>>`!
+        let (portal_result_formats, portal_shape, param_values) = {
+            let portal_ref = self
+                .prepared_statements
+                .get_portal_ref(&portal_name)
+                .ok_or_else(|| Error::query_execution(format!("Portal '{}' not found", portal_name)))?;
+            let mut decoded = Vec::with_capacity(portal_ref.params.len());
+            for (i, param_data) in portal_ref.params.iter().enumerate() {
+                if let Some(data) = param_data {
+                    let format = portal_ref.param_formats.get(i).copied().unwrap_or(0);
+                    let type_oid = statement.param_types.get(i).copied().unwrap_or(25);
+                    decoded.push(decode_parameter(data, format, type_oid)?);
+                } else {
+                    decoded.push(Value::Null);
+                }
+            }
+            (portal_ref.result_formats.clone(), portal_ref.shape.clone(), decoded)
+        };
 
         // Decision 2(h): before anything runs.
-        let statement = self.revalidate_result_shape(statement, &portal, &mut default_text_wire_plan)?;
+        let statement = self.revalidate_result_shape_from_parts(
+            statement,
+            &portal_shape,
+            portal_result_formats.len(),
+            &mut default_text_wire_plan,
+        )?;
 
-        // Convert parameters from wire format to Value
-        let mut param_values = Vec::new();
-        for (i, param_data) in portal.params.iter().enumerate() {
-            if let Some(data) = param_data {
-                let format = if i < portal.param_formats.len() {
-                    portal.param_formats[i]
-                } else {
-                    0 // Default to text format
-                };
-
-                let type_oid = if i < statement.param_types.len() {
-                    statement.param_types[i]
-                } else {
-                    25 // Default to TEXT
-                };
-
-                let value = decode_parameter(data, format, type_oid)?;
-                param_values.push(value);
-            } else {
-                param_values.push(Value::Null);
+        if exec_meta.is_sql_std {
+            let portal = self
+                .prepared_statements
+                .get_portal(&portal_name)?
+                .ok_or_else(|| Error::query_execution(format!("Portal '{}' not found", portal_name)))?;
+            if self
+                .execute_sql_std_extended(&statement, &portal, &param_values)
+                .await?
+            {
+                return Ok(());
             }
-        }
-
-        // Quirks B and E from the dashboard cutover: the previous
-        // implementation textually substituted parameter values into
-        // the SQL before running it, which (a) re-fed values through
-        // sqlparser — strings with control chars or huge length blew
-        // up parsing — and (b) made parameterised CTEs subtly fragile
-        // because some shapes of `substitute_parameters` output didn't
-        // round-trip through the planner identically to the
-        // `query_params`-threaded form. Now: keep the substituted
-        // form ONLY for the catalog dispatcher (which is regex-based
-        // and predates parameters), and route everything else through
-        // `query_params` / `execute_params_returning` / `execute_params`.
-        // R5.W2: the is-catalog decision was made once at Parse. For engine
-        // queries (`Some(false)`) both the substitution and the catalog scan
-        // are skipped on every Execute; for catalog queries (and undecided
-        // legacy statements) the substituted text is still rebuilt per
-        // Execute because the catalog handlers extract WHERE filters from
-        // the query text, which depends on the bound values.
-        if self
-            .execute_sql_std_extended(&statement, &portal, &param_values)
-            .await?
-        {
-            return Ok(());
         }
 
         let maybe_catalog = statement.is_catalog != Some(false);
 
         tracing::debug!("Executing query: {} (params: {})", statement.query, param_values.len());
 
-        // Execute query. A CTE (`WITH … SELECT …`) is row-returning but does
-        // not start with SELECT; route it through the params-aware query path
-        // too, otherwise it falls to execute_params and silently returns a
-        // command tag with zero rows over the wire (Token Dashboard #3).
-        let is_row_returning_query = super::handler::is_row_returning_sql(statement.query.trim());
+        let is_row_returning_query = exec_meta.is_row_returning;
 
         if is_row_returning_query {
-            // Catalog fast path — `pg_catalog.pg_type` and friends must
-            // resolve on the extended query protocol too, not just on
-            // simple-Q. `postgres-js`, `pg`, `psycopg` all do their
-            // connect-time type introspection through Parse / Bind /
-            // Execute; without this route, every driver gets a
-            // spurious `Table 'pg_catalog.pg_type' does not exist`.
-            // Catalog is regex-driven and doesn't speak parameters, so
-            // it sees the substituted form. Skipped entirely when Parse
-            // already decided this is an engine query (R5.W2).
             if maybe_catalog {
                 let substituted_for_catalog = if param_values.is_empty() {
                     statement.query.clone()
                 } else {
                     substitute_parameters(&statement.query, &param_values)?
                 };
-                // sprinter 1703dba8e82d: same namespace publication as Parse
-                // above, scoped to the synchronous interception only (the
-                // guard is `!Send` and must not cross the `.await`s below).
-                // sprinter ccebc95977f1: off the async worker
-                // (`runtime_offload`) when the interceptor may answer it.
                 let catalog_result = if super::catalog::PgCatalog::may_intercept(&substituted_for_catalog) {
                     crate::runtime_offload::offload_statement(|| {
                         let _temp_ns = self.temp_namespace_guard();
@@ -755,14 +700,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     None
                 };
                 if let Some(catalog_result) = catalog_result {
-                    // Mark the portal complete and emit DataRows + CommandComplete
-                    // directly against the catalog-emulated result.
                     self.prepared_statements
                         .update_portal_state(&portal_name, PortalState::Complete)?;
                     let owned_plan;
                     let plan: &[super::codec::ColumnCodec] = if let Some(cached) = Self::reusable_text_wire_plan(
                         &statement,
-                        &portal.result_formats,
+                        &portal_result_formats,
                         default_text_wire_plan.as_deref(),
                     )
                     .filter(|_| {
@@ -776,7 +719,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     }) {
                         cached
                     } else {
-                        owned_plan = super::codec::wire_plan(&catalog_result.0, &portal.result_formats);
+                        owned_plan = super::codec::wire_plan(&catalog_result.0, &portal_result_formats);
                         &owned_plan
                     };
                     self.send_data_rows_with_formats(&catalog_result.1, plan).await?;
@@ -786,18 +729,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 }
             }
 
-            // SELECT query — pass parameters to the planner via
-            // `query_params` so values stay value-shaped instead of
-            // being spliced back into SQL. The pinned plan (populated at
-            // first Execute, revalidated against the plan-cache epoch)
-            // skips the per-Execute plan-cache lookup (R5.W2).
-            // Guard the synchronous planner/executor call so a panic (e.g. an
-            // arithmetic-overflow panic under overflow-checks) becomes a
-            // recoverable XX000 error instead of dropping the connection.
-            let can_wire_cache = param_values.is_empty()
-                && !super::handler::starts_with_cte(statement.query.trim())
-                && !super::handler::is_plain_explain(&statement.query)
-                && !crate::sql::Parser::is_show_branches(statement.query.trim());
+            let can_wire_cache = param_values.is_empty() && exec_meta.can_wire_cache_shape;
             let results = if can_wire_cache {
                 if let Some((cached_rows, _)) = super::result_cache::probe_with_local(
                     &mut self.local_wire_cache,
@@ -876,17 +808,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 results_slice
             };
 
-            // In extended protocol, RowDescription was already sent during Describe.
-            // Execute only sends DataRows and CommandComplete (or PortalSuspended).
             let owned_plan;
             let plan: &[super::codec::ColumnCodec] = if let Some(cached) =
-                Self::reusable_text_wire_plan(&statement, &portal.result_formats, default_text_wire_plan.as_deref())
+                Self::reusable_text_wire_plan(&statement, &portal_result_formats, default_text_wire_plan.as_deref())
             {
                 cached
             } else {
                 owned_plan = super::codec::wire_plan(
                     &Self::execute_result_schema(&statement, results_to_send),
-                    &portal.result_formats,
+                    &portal_result_formats,
                 );
                 &owned_plan
             };
@@ -894,48 +824,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
 
             if portal_suspended {
                 self.send_message(BackendMessage::PortalSuspended).await?;
+            } else if exec_meta.is_plain_explain {
+                self.send_command_complete("EXPLAIN").await?;
             } else {
-                let tag = if super::handler::is_plain_explain(&statement.query) {
-                    "EXPLAIN".to_string()
-                } else {
-                    format!("SELECT {}", results_to_send.len())
-                };
-                self.send_command_complete(&tag).await?;
+                match results_to_send.len() {
+                    0 => self.send_command_complete("SELECT 0").await?,
+                    1 => self.send_command_complete("SELECT 1").await?,
+                    2 => self.send_command_complete("SELECT 2").await?,
+                    3 => self.send_command_complete("SELECT 3").await?,
+                    5 => self.send_command_complete("SELECT 5").await?,
+                    10 => self.send_command_complete("SELECT 10").await?,
+                    20 => self.send_command_complete("SELECT 20").await?,
+                    n => {
+                        let tag = format!("SELECT {n}");
+                        self.send_command_complete(&tag).await?;
+                    }
+                }
             }
         } else {
-            // INSERT / UPDATE / DELETE with RETURNING must route through
-            // the params-aware path so the executor evaluates `$N`
-            // against `param_values` rather than relying on textual
-            // substitution.
-            let trimmed = statement.query.trim();
-            let is_insert = super::handler::starts_with_icase(trimmed, "INSERT")
-                || super::handler::starts_with_icase(trimmed, "REPLACE");
-            let is_update = super::handler::starts_with_icase(trimmed, "UPDATE");
-            let is_delete = super::handler::starts_with_icase(trimmed, "DELETE");
-            let is_dml_returning =
-                (is_insert || is_update || is_delete) && super::handler::has_top_level_returning_clause(trimmed);
-            if is_dml_returning {
-                // Guard the synchronous DML-RETURNING execution too (the third
-                // execution entry on the extended path, alongside the SELECT
-                // and non-SELECT param arms below): a panic in the
-                // planner/evaluator becomes a recoverable XX000 error instead
-                // of unwinding the connection task and dropping the client.
+            if exec_meta.is_dml_returning {
                 let (affected, tuples) = super::handler::run_guarded(|| {
-                    // Spec 03: `_for_session`, not the session-less twin. Any
-                    // advisory lock a RETURNING expression takes must belong to
-                    // THIS connection, so `destroy_session` releases it when the
-                    // client goes away; the session-less entry point attributed
-                    // it to a per-statement owner instead, and a wire client's
-                    // `INSERT … RETURNING pg_try_advisory_lock(k)` would have
-                    // been refused outright.
-                    //
-                    // Decision 2(h): what this portal was Described as goes down
-                    // with it, and the RETURNING arm asks again holding the
-                    // statement's table locks, before its first write: a schema
-                    // statement can land between `revalidate_result_shape` and
-                    // them. Built here, inside the call, so the future holds none of it.
-                    let expected = portal
-                        .shape
+                    let expected = portal_shape
                         .described
                         .as_ref()
                         .or(statement.result_shape.described.as_ref())
@@ -953,36 +862,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 })?;
                 self.prepared_statements
                     .update_portal_state(&portal_name, PortalState::Complete)?;
-                // RowDescription was already sent during Describe; Execute
-                // only emits DataRows + CommandComplete — under the SAME wire
-                // plan Describe rendered (GH#23).
                 let plan = super::codec::wire_plan(
                     &Self::execute_result_schema(&statement, &tuples),
-                    &portal.result_formats,
+                    &portal_result_formats,
                 );
                 self.send_data_rows_with_formats(&tuples, &plan).await?;
-                let tag = if is_insert {
-                    format!("INSERT 0 {}", affected)
-                } else if is_update {
-                    format!("UPDATE {}", affected)
-                } else {
-                    format!("DELETE {}", affected)
+                let tag = match exec_meta.dml_kind {
+                    1 => format!("INSERT 0 {}", affected),
+                    2 => format!("UPDATE {}", affected),
+                    _ => format!("DELETE {}", affected),
                 };
                 self.send_command_complete(&tag).await?;
                 return Ok(());
             }
 
-            // Non-SELECT query — params-aware execution.
-            // Guard the synchronous planner/executor call (see the SELECT arm
-            // above): convert a panic into a recoverable XX000 error. W3.3:
-            // wrap the autocommit DML in the same same-row write-conflict retry
-            // as the simple-query path. The pinned plan is resolved ONCE up
-            // front (unchanged across retries), and `op` captures only
-            // `&self.database` (not `&self`) so the future stays Send.
             let policy = self.database.statement_retry_policy();
             let retriable = policy.is_enabled() && !self.database.session_in_transaction(self.session_id);
-            // Resolve the pinned plan once, still panic-guarded (it is stable
-            // across retries, so it stays out of the retried `op`).
             let pinned = super::handler::run_guarded(|| Ok::<_, Error>(self.pinned_plan_for(&statement)))?;
             let db = &self.database;
             let sid = self.session_id;
@@ -993,8 +888,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 None => db.execute_params_for_session(sid, query, params),
             })
             .await?;
-            let tag = self.get_command_tag(&statement.query, affected);
-            self.send_command_complete(&tag).await?;
+            match (exec_meta.dml_kind, affected) {
+                (1, 0) => self.send_command_complete("INSERT 0 0").await?,
+                (1, 1) => self.send_command_complete("INSERT 0 1").await?,
+                (2, 0) => self.send_command_complete("UPDATE 0").await?,
+                (2, 1) => self.send_command_complete("UPDATE 1").await?,
+                (3, 0) => self.send_command_complete("DELETE 0").await?,
+                (3, 1) => self.send_command_complete("DELETE 1").await?,
+                (1, n) => {
+                    let tag = format!("INSERT 0 {n}");
+                    self.send_command_complete(&tag).await?;
+                }
+                (2, n) => {
+                    let tag = format!("UPDATE {n}");
+                    self.send_command_complete(&tag).await?;
+                }
+                (3, n) => {
+                    let tag = format!("DELETE {n}");
+                    self.send_command_complete(&tag).await?;
+                }
+                _ => {
+                    let tag = self.get_command_tag(&statement.query, affected);
+                    self.send_command_complete(&tag).await?;
+                }
+            }
 
             // Mark portal complete
             self.prepared_statements
@@ -1297,18 +1214,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     ///
     /// A shape guessed from the statement's text is left as Described: nothing
     /// says the plan contradicts it, and the wire writers check the rows' width.
-    fn revalidate_result_shape(
+    fn revalidate_result_shape_from_parts(
         &mut self,
         mut statement: Arc<PreparedStatement>,
-        portal: &Portal,
+        portal_shape: &super::prepared::PortalShape,
+        formats_len: usize,
         default_text_wire_plan: &mut Option<Arc<WirePlan>>,
     ) -> Result<Arc<PreparedStatement>> {
         if statement.is_catalog != Some(false) || statement.result_schema.is_none() {
             return Ok(statement);
         }
         let fresh = self.fresh_result_schema(&statement);
-        let binding = portal
-            .shape
+        let binding = portal_shape
             .described
             .as_ref()
             .or(statement.result_shape.described.as_ref());
@@ -1336,12 +1253,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 .get_statement_with_plan(&statement.name)
                 .and_then(|(_, plan)| plan);
         }
-        let formats = portal.result_formats.len();
-        if formats > 1 && portal.shape.width_at_bind == Some(formats) {
+        if formats_len > 1 && portal_shape.width_at_bind == Some(formats_len) {
             if let Some(now) = &statement.result_schema {
-                if now.columns.len() != formats {
+                if now.columns.len() != formats_len {
                     return Err(Error::cached_plan_result_changed(
-                        &format!("{formats} columns, one result format each, at Bind"),
+                        &format!("{formats_len} columns, one result format each, at Bind"),
                         &Self::render_result_shape(now),
                     ));
                 }

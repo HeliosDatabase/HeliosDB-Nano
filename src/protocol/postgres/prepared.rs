@@ -116,10 +116,81 @@ pub enum PortalState {
 /// Cached per-column wire codec plan for a prepared statement's result schema.
 pub(super) type WirePlan = Vec<super::codec::ColumnCodec>;
 
+/// Precomputed SQL shape flags for a stored `PreparedStatement` so `Execute` avoids
+/// re-scanning the SQL string across a dozen utility/GUC/DML classifiers per call.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PreparedExecMeta {
+    pub is_empty: bool,
+    pub is_pure_dml_or_query: bool,
+    pub is_sql_std: bool,
+    pub is_row_returning: bool,
+    pub is_plain_explain: bool,
+    pub can_wire_cache_shape: bool,
+    pub is_dml_returning: bool,
+    /// `0 = other`, `1 = INSERT/REPLACE`, `2 = UPDATE`, `3 = DELETE`.
+    pub dml_kind: u8,
+}
+
+impl PreparedExecMeta {
+    pub(super) fn classify(query: &str) -> Self {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Self {
+                is_empty: true,
+                ..Self::default()
+            };
+        }
+        let has_promote = super::handler::parse_pg_promote(query).is_some();
+        #[cfg(feature = "ha-tier1")]
+        let has_online_ha = crate::replication::online_ops::statement::parse(query).is_some();
+        #[cfg(not(feature = "ha-tier1"))]
+        let has_online_ha = false;
+
+        let is_select = super::handler::starts_with_icase(trimmed, "SELECT");
+        let is_with = super::handler::starts_with_icase(trimmed, "WITH");
+        let is_insert = super::handler::starts_with_icase(trimmed, "INSERT")
+            || super::handler::starts_with_icase(trimmed, "REPLACE");
+        let is_update = super::handler::starts_with_icase(trimmed, "UPDATE");
+        let is_delete = super::handler::starts_with_icase(trimmed, "DELETE");
+
+        let dml_kind = if is_insert {
+            1
+        } else if is_update {
+            2
+        } else if is_delete {
+            3
+        } else {
+            0
+        };
+
+        let is_sql_std = crate::merge_into::is_merge_into(query) || crate::cursor::is_cursor_statement(query);
+        let is_row_returning = super::handler::is_row_returning_sql(trimmed);
+        let is_plain_explain = super::handler::is_plain_explain(query);
+        let can_wire_cache_shape = !super::handler::starts_with_cte(trimmed)
+            && !is_plain_explain
+            && !crate::sql::Parser::is_show_branches(trimmed);
+        let is_dml_returning = dml_kind != 0 && super::handler::has_top_level_returning_clause(trimmed);
+        let is_pure_dml_or_query =
+            (is_select || is_with || dml_kind != 0) && !has_promote && !has_online_ha && !is_sql_std;
+
+        Self {
+            is_empty: false,
+            is_pure_dml_or_query,
+            is_sql_std,
+            is_row_returning,
+            is_plain_explain,
+            can_wire_cache_shape,
+            is_dml_returning,
+            dml_kind,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StoredStatement {
     stmt: Arc<PreparedStatement>,
     default_text_wire_plan: Option<Arc<WirePlan>>,
+    exec_meta: PreparedExecMeta,
 }
 
 /// Connection-private prepared statement and portal manager (zero lock overhead).
@@ -221,9 +292,11 @@ impl PreparedStatementManager {
     /// precomputed default all-text wire plan when a non-synthesised schema exists.
     pub(super) fn store_statement_arc(&mut self, statement: Arc<PreparedStatement>) -> Result<()> {
         let default_text_wire_plan = Self::build_default_text_wire_plan(&statement);
+        let exec_meta = PreparedExecMeta::classify(&statement.query);
         let stored = StoredStatement {
             stmt: statement,
             default_text_wire_plan,
+            exec_meta,
         };
         if stored.stmt.name.is_empty() {
             if self.unnamed_statement.is_none() && self.total_statement_count() >= self.max_statements {
@@ -297,6 +370,14 @@ impl PreparedStatementManager {
     ) -> Option<(Arc<PreparedStatement>, Option<Arc<WirePlan>>)> {
         self.get_stored_ref(name)
             .map(|s| (Arc::clone(&s.stmt), s.default_text_wire_plan.clone()))
+    }
+
+    pub(super) fn get_statement_with_plan_and_meta(
+        &self,
+        name: &str,
+    ) -> Option<(Arc<PreparedStatement>, Option<Arc<WirePlan>>, PreparedExecMeta)> {
+        self.get_stored_ref(name)
+            .map(|s| (Arc::clone(&s.stmt), s.default_text_wire_plan.clone(), s.exec_meta))
     }
 
     /// Get a prepared statement

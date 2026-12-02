@@ -97,6 +97,66 @@ impl PhysicalOperator for DualScanOperator {
     }
 }
 
+pub(super) fn collect_simple_expr_cols(
+    expr: &crate::sql::LogicalExpr,
+    schema: &crate::Schema,
+    out: &mut Vec<usize>,
+) -> bool {
+    use crate::sql::LogicalExpr as E;
+    match expr {
+        E::Column { table, name } => {
+            let Some(idx) = schema
+                .get_qualified_column_index(table.as_deref(), name)
+                .or_else(|| schema.get_column_index(name))
+            else {
+                return false;
+            };
+            out.push(idx);
+            true
+        }
+        E::BoundColumn { index, .. } => {
+            if *index >= schema.columns.len() {
+                return false;
+            }
+            out.push(*index);
+            true
+        }
+        E::Literal(_) | E::Parameter { .. } => true,
+        E::BinaryExpr { left, right, .. } => {
+            collect_simple_expr_cols(left, schema, out) && collect_simple_expr_cols(right, schema, out)
+        }
+        E::UnaryExpr { expr: inner, .. } | E::IsNull { expr: inner, .. } | E::Cast { expr: inner, .. } => {
+            collect_simple_expr_cols(inner, schema, out)
+        }
+        E::ScalarFunction { args, .. } => args.iter().all(|a| collect_simple_expr_cols(a, schema, out)),
+        E::Case {
+            expr: base,
+            when_then,
+            else_result,
+        } => {
+            base.as_ref().is_none_or(|b| collect_simple_expr_cols(b, schema, out))
+                && when_then
+                    .iter()
+                    .all(|(w, t)| collect_simple_expr_cols(w, schema, out) && collect_simple_expr_cols(t, schema, out))
+                && else_result
+                    .as_ref()
+                    .is_none_or(|e| collect_simple_expr_cols(e, schema, out))
+        }
+        E::Between {
+            expr: val, low, high, ..
+        } => {
+            collect_simple_expr_cols(val, schema, out)
+                && collect_simple_expr_cols(low, schema, out)
+                && collect_simple_expr_cols(high, schema, out)
+        }
+        E::InList { expr: val, list, .. } => {
+            collect_simple_expr_cols(val, schema, out)
+                && list.iter().all(|item| collect_simple_expr_cols(item, schema, out))
+        }
+        _ => false,
+    }
+}
+
 /// THE one rule for turning a SQL literal into an ART index probe key for a
 /// column of declared type `col_type`.
 ///
@@ -1516,37 +1576,97 @@ impl<'a> Executor<'a> {
             let bound = evaluator.bind(pred.clone());
             (evaluator, bound)
         });
-        let owned_proj_hint = if residual.is_none() && self.scan_decode_hint_for(table_name).is_none() {
-            project_wrap.as_ref().and_then(|(exprs, ..)| {
-                let mut cols = Vec::with_capacity(exprs.len() + 1);
+        let mut pred_cols: Vec<usize> = Vec::new();
+        let pred_cols_exact = materialized_predicate
+            .as_ref()
+            .is_none_or(|pred| collect_simple_expr_cols(pred, schema.as_ref(), &mut pred_cols));
+        if pred_cols_exact {
+            pred_cols.sort_unstable();
+            pred_cols.dedup();
+        }
+
+        let owned_proj_hint = if pred_cols_exact && self.scan_decode_hint_for(table_name).is_none() {
+            if let Some((exprs, ..)) = project_wrap.as_ref() {
+                let mut cols = Vec::with_capacity(exprs.len() + pred_cols.len() + 1);
                 cols.push(col_idx);
+                cols.extend_from_slice(&pred_cols);
+                let mut ok = true;
                 for e in exprs {
-                    match e {
-                        crate::sql::LogicalExpr::Column { name, .. } => {
-                            cols.push(schema.get_column_index(name)?);
-                        }
-                        crate::sql::LogicalExpr::BoundColumn { index, .. } => cols.push(*index),
-                        crate::sql::LogicalExpr::Literal(_) | crate::sql::LogicalExpr::Parameter { .. } => {}
-                        _ => return None,
+                    if !collect_simple_expr_cols(e, schema.as_ref(), &mut cols) {
+                        ok = false;
+                        break;
                     }
                 }
-                cols.sort_unstable();
-                cols.dedup();
-                (cols.len() < schema.columns.len()).then_some(scan::ScanDecodeHint::Columns(cols))
-            })
+                if ok {
+                    cols.sort_unstable();
+                    cols.dedup();
+                    (cols.len() < schema.columns.len()).then_some(scan::ScanDecodeHint::Columns(cols))
+                } else {
+                    None
+                }
+            } else if let Some(proj_indices) = projection {
+                let mut cols = Vec::with_capacity(proj_indices.len() + pred_cols.len() + 1);
+                cols.push(col_idx);
+                cols.extend_from_slice(&pred_cols);
+                let mut ok = true;
+                for &idx in proj_indices {
+                    if idx < schema.columns.len() {
+                        cols.push(idx);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    cols.sort_unstable();
+                    cols.dedup();
+                    (cols.len() < schema.columns.len()).then_some(scan::ScanDecodeHint::Columns(cols))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let owned_merged_caller_hint = if pred_cols_exact && residual.is_some() {
+            match self.scan_decode_hint_for(table_name) {
+                Some(scan::ScanDecodeHint::Columns(caller_cols)) => {
+                    let mut cols = Vec::with_capacity(caller_cols.len() + pred_cols.len() + 1);
+                    cols.extend_from_slice(caller_cols);
+                    cols.push(col_idx);
+                    cols.extend_from_slice(&pred_cols);
+                    cols.sort_unstable();
+                    cols.dedup();
+                    (cols.len() < schema.columns.len()).then_some(scan::ScanDecodeHint::Columns(cols))
+                }
+                Some(scan::ScanDecodeHint::Prefix(plen)) => {
+                    let max_pred = pred_cols.iter().copied().max().unwrap_or(0).max(col_idx);
+                    let needed_len = (*plen).max(max_pred + 1);
+                    (needed_len < schema.columns.len()).then_some(scan::ScanDecodeHint::Prefix(needed_len))
+                }
+                None => None,
+            }
         } else {
             None
         };
         let decode_hint = if residual.is_none() {
             self.scan_decode_hint_for(table_name).or(owned_proj_hint.as_ref())
         } else {
-            None
+            owned_merged_caller_hint.as_ref().or(owned_proj_hint.as_ref())
         };
         let sort_col_nullable = schema.columns.get(col_idx).is_none_or(|c| c.nullable && !c.primary_key);
 
         let k_target = limit.saturating_add(offset);
         let total = entry_count as usize;
-        let mut fetch_k = k_target.saturating_mul(2).max(k_target.saturating_add(8)).min(total);
+        let tight_index_bound = materialized_predicate.is_none()
+            || (pred_cols_exact && (lower.is_some() || upper.is_some()) && pred_cols.as_slice() == [col_idx]);
+        let mut fetch_k = if tight_index_bound {
+            k_target.min(total)
+        } else {
+            k_target.saturating_mul(2).max(k_target.saturating_add(8)).min(total)
+        };
         let mut non_null: Vec<Tuple>;
         let mut null_head: Vec<Tuple>;
         const ABORT_MIN_FETCHES: usize = 512;
@@ -1674,69 +1794,142 @@ impl<'a> Executor<'a> {
             }
 
             let candidate_len = asc_nullable_pairs.as_ref().map_or(row_ids_only.len(), Vec::len);
-            for cand_idx in 0..candidate_len {
-                let row_id = if let Some(pairs) = &asc_nullable_pairs {
-                    let Some((key, rid)) = pairs.get(cand_idx) else {
-                        continue;
-                    };
-                    if key.as_slice() > [0u8].as_slice() {
-                        nulls_complete = true;
+            let batch_cols =
+                if asc_nullable_pairs.is_none() && self.transaction().is_none() && !storage.is_branch_active() {
+                    match decode_hint {
+                        Some(scan::ScanDecodeHint::Columns(cols)) => Some(cols.as_slice()),
+                        _ => None,
                     }
-                    *rid
                 } else {
-                    let Some(&rid) = row_ids_only.get(cand_idx) else {
-                        continue;
-                    };
-                    rid
+                    None
                 };
-                fetched += 1;
-                if fetched >= ABORT_MIN_FETCHES && fetched & 0x3F == 0 && budget_started.elapsed() > ABORT_BUDGET {
-                    tracing::debug!(
-                        "ordered index top-k aborted after {} fetches in {:?} (cold storage); \
-                         falling back to generic sort for '{}' on {}.{}",
-                        fetched,
-                        budget_started.elapsed(),
-                        index_name,
-                        table_name,
-                        column_name,
-                    );
-                    return Ok(None);
-                }
-                let tuple_opt = match decode_hint {
-                    Some(hint) => {
-                        scan::fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), Some(hint))?
+
+            if let Some(cols) = batch_cols {
+                let mut chunk_start = 0usize;
+                'batch_outer: while chunk_start < candidate_len {
+                    if fetched >= ABORT_MIN_FETCHES && budget_started.elapsed() > ABORT_BUDGET {
+                        tracing::debug!(
+                            "ordered index top-k aborted after {} fetches in {:?} (cold storage); \
+                             falling back to generic sort for '{}' on {}.{}",
+                            fetched,
+                            budget_started.elapsed(),
+                            index_name,
+                            table_name,
+                            column_name,
+                        );
+                        return Ok(None);
                     }
-                    None => storage.get_row_by_id(table_name, row_id, schema.as_ref())?,
-                };
-                let Some(tuple) = tuple_opt else {
-                    continue;
-                };
-                if let Some((evaluator, pred)) = &residual {
-                    match evaluator.evaluate(pred, &tuple)? {
-                        crate::Value::Boolean(true) => {}
-                        crate::Value::Boolean(false) | crate::Value::Null => continue,
-                        other => {
-                            return Err(Error::query_execution(format!(
-                                "Filter predicate must evaluate to boolean, got: {:?}",
-                                other
-                            )));
+                    let chunk_end = (chunk_start + 64).min(candidate_len);
+                    let Some(chunk_ids) = row_ids_only.get(chunk_start..chunk_end) else {
+                        break;
+                    };
+                    fetched += chunk_ids.len();
+                    let batch_tuples = storage.get_rows_by_ids_projected_batch(
+                        table_name,
+                        chunk_ids,
+                        schema.as_ref(),
+                        Some(cols),
+                        None,
+                    )?;
+                    for tuple_opt in batch_tuples {
+                        let Some(tuple) = tuple_opt else {
+                            continue;
+                        };
+                        if let Some((evaluator, pred)) = &residual {
+                            match evaluator.evaluate(pred, &tuple)? {
+                                crate::Value::Boolean(true) => {}
+                                crate::Value::Boolean(false) | crate::Value::Null => continue,
+                                other => {
+                                    return Err(Error::query_execution(format!(
+                                        "Filter predicate must evaluate to boolean, got: {:?}",
+                                        other
+                                    )));
+                                }
+                            }
+                        }
+                        if matches!(tuple.values.get(col_idx), Some(crate::Value::Null) | None) {
+                            null_head.push(tuple);
+                            if !nulls_last && null_head.len() >= k_target {
+                                break 'batch_outer;
+                            }
+                            continue;
+                        }
+                        non_null.push(tuple);
+                        if nulls_last {
+                            if non_null.len() >= k_target {
+                                break 'batch_outer;
+                            }
+                        } else if nulls_complete && null_head.len() + non_null.len() >= k_target {
+                            break 'batch_outer;
                         }
                     }
+                    chunk_start = chunk_end;
                 }
-                if matches!(tuple.values.get(col_idx), Some(crate::Value::Null) | None) {
-                    null_head.push(tuple);
-                    if !nulls_last && null_head.len() >= k_target {
+            } else {
+                for cand_idx in 0..candidate_len {
+                    let row_id = if let Some(pairs) = &asc_nullable_pairs {
+                        let Some((key, rid)) = pairs.get(cand_idx) else {
+                            continue;
+                        };
+                        if key.as_slice() > [0u8].as_slice() {
+                            nulls_complete = true;
+                        }
+                        *rid
+                    } else {
+                        let Some(&rid) = row_ids_only.get(cand_idx) else {
+                            continue;
+                        };
+                        rid
+                    };
+                    fetched += 1;
+                    if fetched >= ABORT_MIN_FETCHES && fetched & 0x3F == 0 && budget_started.elapsed() > ABORT_BUDGET {
+                        tracing::debug!(
+                            "ordered index top-k aborted after {} fetches in {:?} (cold storage); \
+                             falling back to generic sort for '{}' on {}.{}",
+                            fetched,
+                            budget_started.elapsed(),
+                            index_name,
+                            table_name,
+                            column_name,
+                        );
+                        return Ok(None);
+                    }
+                    let tuple_opt = match decode_hint {
+                        Some(hint) => {
+                            scan::fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), Some(hint))?
+                        }
+                        None => storage.get_row_by_id(table_name, row_id, schema.as_ref())?,
+                    };
+                    let Some(tuple) = tuple_opt else {
+                        continue;
+                    };
+                    if let Some((evaluator, pred)) = &residual {
+                        match evaluator.evaluate(pred, &tuple)? {
+                            crate::Value::Boolean(true) => {}
+                            crate::Value::Boolean(false) | crate::Value::Null => continue,
+                            other => {
+                                return Err(Error::query_execution(format!(
+                                    "Filter predicate must evaluate to boolean, got: {:?}",
+                                    other
+                                )));
+                            }
+                        }
+                    }
+                    if matches!(tuple.values.get(col_idx), Some(crate::Value::Null) | None) {
+                        null_head.push(tuple);
+                        if !nulls_last && null_head.len() >= k_target {
+                            break;
+                        }
+                        continue;
+                    }
+                    non_null.push(tuple);
+                    if nulls_last {
+                        if non_null.len() >= k_target {
+                            break;
+                        }
+                    } else if nulls_complete && null_head.len() + non_null.len() >= k_target {
                         break;
                     }
-                    continue;
-                }
-                non_null.push(tuple);
-                if nulls_last {
-                    if non_null.len() >= k_target {
-                        break;
-                    }
-                } else if nulls_complete && null_head.len() + non_null.len() >= k_target {
-                    break;
                 }
             }
             if exhausted
@@ -1748,7 +1941,7 @@ impl<'a> Executor<'a> {
             {
                 break;
             }
-            fetch_k = fetch_k.saturating_mul(4).min(total);
+            fetch_k = fetch_k.saturating_mul(4).max(k_target.saturating_add(8)).min(total);
         }
         let mut ordered = if nulls_last {
             let mut out = non_null;
@@ -4796,6 +4989,372 @@ impl<'a> Executor<'a> {
         Some((lower, upper))
     }
 
+    fn try_projected_filter_scan(
+        &mut self,
+        input: &LogicalPlan,
+        exprs: &[crate::sql::LogicalExpr],
+        distinct: bool,
+        distinct_on: &Option<Vec<crate::sql::LogicalExpr>>,
+    ) -> Result<Option<Box<dyn PhysicalOperator>>> {
+        if distinct || distinct_on.is_some() || exprs.is_empty() {
+            return Ok(None);
+        }
+        let LogicalPlan::Filter {
+            input: scan_in,
+            predicate,
+        } = input
+        else {
+            return Ok(None);
+        };
+        let LogicalPlan::Scan {
+            table_name,
+            schema,
+            projection: None,
+            as_of: None,
+            ..
+        } = scan_in.as_ref()
+        else {
+            return Ok(None);
+        };
+        if table_name == "information_schema.columns" {
+            return Ok(None);
+        }
+        if exprs.iter().any(Self::expr_contains_subquery) || self.current_partition_operator(scan_in)?.is_some() {
+            return Ok(None);
+        }
+        let mut proj_cols = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            if !collect_simple_expr_cols(expr, schema.as_ref(), &mut proj_cols) {
+                return Ok(None);
+            }
+        }
+        proj_cols.sort_unstable();
+        proj_cols.dedup();
+        if proj_cols.is_empty() || proj_cols.len() >= schema.columns.len() {
+            return Ok(None);
+        }
+
+        if let Some(op) = scan::try_index_point_lookup_for_scan(self, scan_in, predicate)? {
+            return Ok(Some(op));
+        }
+        if let Some(op) = scan::try_index_in_list_for_scan(self, scan_in, predicate)? {
+            return Ok(Some(op));
+        }
+        if let Some(op) =
+            scan::try_index_range_scan_for_scan_with_output_cols(self, scan_in, predicate, Some(&proj_cols))?
+        {
+            return Ok(Some(op));
+        }
+        if let Some(op) = index_form_scan::try_form_index_for_scan(self, scan_in, predicate)? {
+            return Ok(Some(op));
+        }
+        scan::try_smfi_for_filter_scan_with_limit(self, scan_in, predicate, None, Some(&proj_cols))
+    }
+
+    fn try_smfi_limit_scan(
+        &mut self,
+        input: &LogicalPlan,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Option<Box<dyn PhysicalOperator>>> {
+        let k = limit.saturating_add(offset);
+        let timeout_ctx = self.timeout_ctx.clone();
+        let wrap_limit = |op: Box<dyn PhysicalOperator>| -> Box<dyn PhysicalOperator> {
+            Box::new(LimitOperator::new(op, limit, offset).with_timeout(timeout_ctx.clone()))
+        };
+
+        match input {
+            LogicalPlan::Filter {
+                input: scan_in,
+                predicate,
+            } if matches!(scan_in.as_ref(), LogicalPlan::Scan { .. }) => {
+                if self.current_partition_operator(scan_in)?.is_some() {
+                    return Ok(None);
+                }
+                if let Some(op) = scan::try_smfi_for_filter_scan_with_limit(self, scan_in, predicate, Some(k), None)? {
+                    return Ok(Some(wrap_limit(op)));
+                }
+            }
+            LogicalPlan::FilteredScan {
+                table_name,
+                alias,
+                schema,
+                projection,
+                predicate: Some(predicate),
+                as_of,
+            } => {
+                if self.current_partition_operator(input)?.is_some() {
+                    return Ok(None);
+                }
+                let scan_plan = LogicalPlan::Scan {
+                    table_name: table_name.clone(),
+                    alias: alias.clone(),
+                    schema: schema.clone(),
+                    projection: projection.clone(),
+                    as_of: as_of.clone(),
+                };
+                if let Some(op) = scan::try_smfi_for_filter_scan_with_limit(
+                    self,
+                    &scan_plan,
+                    predicate,
+                    Some(k),
+                    projection.as_deref(),
+                )? {
+                    return Ok(Some(wrap_limit(op)));
+                }
+            }
+            LogicalPlan::Project {
+                input: proj_in,
+                exprs,
+                aliases,
+                distinct: false,
+                distinct_on: None,
+                source_alias,
+            } => {
+                if exprs.iter().any(|e| {
+                    matches!(e, crate::sql::LogicalExpr::WindowFunction { .. }) || Self::expr_contains_subquery(e)
+                }) {
+                    return Ok(None);
+                }
+                if self.current_partition_operator(proj_in)?.is_some() {
+                    return Ok(None);
+                }
+                let (scan_plan, scan_schema, existing_proj, predicate): (
+                    std::borrow::Cow<'_, LogicalPlan>,
+                    &Arc<Schema>,
+                    Option<&Vec<usize>>,
+                    &crate::sql::LogicalExpr,
+                ) = match proj_in.as_ref() {
+                    LogicalPlan::Filter {
+                        input: scan_in,
+                        predicate,
+                    } => {
+                        let LogicalPlan::Scan { schema, projection, .. } = scan_in.as_ref() else {
+                            return Ok(None);
+                        };
+                        (
+                            std::borrow::Cow::Borrowed(scan_in.as_ref()),
+                            schema,
+                            projection.as_ref(),
+                            predicate,
+                        )
+                    }
+                    LogicalPlan::FilteredScan {
+                        table_name,
+                        alias,
+                        schema,
+                        projection,
+                        predicate: Some(predicate),
+                        as_of,
+                    } => {
+                        let owned_scan = LogicalPlan::Scan {
+                            table_name: table_name.clone(),
+                            alias: alias.clone(),
+                            schema: schema.clone(),
+                            projection: projection.clone(),
+                            as_of: as_of.clone(),
+                        };
+                        (
+                            std::borrow::Cow::Owned(owned_scan),
+                            schema,
+                            projection.as_ref(),
+                            predicate,
+                        )
+                    }
+                    _ => return Ok(None),
+                };
+
+                let computed_cols: Option<Vec<usize>> = if existing_proj.is_none() {
+                    let mut cols = Vec::with_capacity(exprs.len());
+                    let mut ok = !exprs.is_empty();
+                    for e in exprs {
+                        if !collect_simple_expr_cols(e, scan_schema.as_ref(), &mut cols) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        cols.sort_unstable();
+                        cols.dedup();
+                        (cols.len() < scan_schema.columns.len()).then_some(cols)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let out_cols = existing_proj.map(Vec::as_slice).or(computed_cols.as_deref());
+
+                if let Some(op) =
+                    scan::try_smfi_for_filter_scan_with_limit(self, &scan_plan, predicate, Some(k), out_cols)?
+                {
+                    let proj_op: Box<dyn PhysicalOperator> = Box::new(
+                        ProjectOperator::new_with_distinct_on(
+                            op,
+                            exprs.clone(),
+                            aliases.clone(),
+                            false,
+                            None,
+                            self.parameters.clone(),
+                        )
+                        .with_timeout(self.timeout_ctx.clone()),
+                    );
+                    let wrapped = match source_alias {
+                        Some(sa) => Box::new(project::SourceAliasOperator::new(proj_op, sa)),
+                        None => proj_op,
+                    };
+                    return Ok(Some(wrap_limit(wrapped)));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn try_count_star_smfi(&self, input: &LogicalPlan) -> Result<Option<Box<dyn PhysicalOperator>>> {
+        let Some(storage) = self.storage else {
+            return Ok(None);
+        };
+        let (table_name, alias, schema, predicate, as_of) = match input {
+            LogicalPlan::Filter {
+                input: filter_in,
+                predicate,
+            } => match filter_in.as_ref() {
+                LogicalPlan::Scan {
+                    table_name,
+                    alias,
+                    schema,
+                    as_of,
+                    ..
+                } => (table_name, alias, schema, predicate, as_of),
+                _ => return Ok(None),
+            },
+            LogicalPlan::FilteredScan {
+                table_name,
+                alias,
+                schema,
+                predicate: Some(predicate),
+                as_of,
+                ..
+            } => (table_name, alias, schema, predicate, as_of),
+            _ => return Ok(None),
+        };
+        if as_of.is_some()
+            || storage.is_branch_active()
+            || self.transaction().is_some()
+            || storage.has_uncommitted_writes_for_table(table_name)
+            || self.get_cte(table_name).is_some()
+            || storage.cached_table_kind(table_name)? != crate::storage::TableKind::Table
+        {
+            return Ok(None);
+        }
+
+        let live_schema = storage.catalog().get_table_schema(table_name)?;
+        scan::refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+
+        let source_name = alias.as_ref().unwrap_or(table_name);
+        let (mat_pred, _) = scan::materialize_scan_predicate(self, predicate, &live_schema, source_name, table_name)?;
+        if Self::expr_contains_subquery(&mat_pred) {
+            return Ok(None);
+        }
+
+        let mut conjuncts = Vec::new();
+        scan::flatten_and(&mat_pred, &mut conjuncts);
+        let analyzed = storage
+            .predicate_pushdown()
+            .analyze_predicate(&mat_pred, &live_schema, &self.parameters);
+
+        if !analyzed.is_empty() && analyzed.len() == conjuncts.len() {
+            storage
+                .implicit_smfi()
+                .observe_and_maybe_prepare_scan(storage, table_name, &live_schema, &analyzed);
+            if let Some((stamp, cnt)) =
+                storage
+                    .implicit_smfi()
+                    .try_exact_count(storage, table_name, &live_schema, &analyzed)
+            {
+                if let Ok(cnt_i64) = i64::try_from(cnt) {
+                    if crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name)
+                        == Some(stamp)
+                    {
+                        return Ok(Some(Self::count_star_schema_operator(cnt_i64)));
+                    }
+                }
+            }
+
+            if let Some(spec) =
+                scan::indexed_range_lookup(storage, table_name, &live_schema, &mat_pred, &self.parameters)
+            {
+                if scan::spec_covers_all_col_conjuncts_exact(&live_schema, &spec, conjuncts.len(), &analyzed) {
+                    let residual_preds: Vec<_> = analyzed
+                        .iter()
+                        .filter(|p| {
+                            live_schema
+                                .columns
+                                .get(p.column_index)
+                                .is_some_and(|c| c.name != spec.column_name)
+                        })
+                        .cloned()
+                        .collect();
+                    if !residual_preds.is_empty() {
+                        storage.implicit_smfi().observe_and_maybe_prepare_scan(
+                            storage,
+                            table_name,
+                            &live_schema,
+                            &residual_preds,
+                        );
+                        let before_stamp = crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(
+                            storage, table_name,
+                        );
+                        if let Some(mut row_ids) = scan::guarded_range_row_ids(storage, &spec) {
+                            row_ids.sort_unstable();
+                            if let Some((smfi_stamp, pruned, true)) =
+                                storage.implicit_smfi().try_prune_sorted_candidates(
+                                    storage,
+                                    table_name,
+                                    &live_schema,
+                                    &residual_preds,
+                                    &row_ids,
+                                )
+                            {
+                                if before_stamp == Some(smfi_stamp)
+                                    && crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(
+                                        storage, table_name,
+                                    ) == Some(smfi_stamp)
+                                {
+                                    if let Ok(cnt_i64) = i64::try_from(pruned.len()) {
+                                        return Ok(Some(Self::count_star_schema_operator(cnt_i64)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        if let Some(or_preds) = scan::flatten_or_for_smfi(storage, &mat_pred, &live_schema, &self.parameters) {
+            storage
+                .implicit_smfi()
+                .observe_and_maybe_prepare_scan(storage, table_name, &live_schema, &or_preds);
+            if let Some((stamp, cnt)) =
+                storage
+                    .implicit_smfi()
+                    .try_exact_or_count(storage, table_name, &live_schema, &or_preds)
+            {
+                if let Ok(cnt_i64) = i64::try_from(cnt) {
+                    if crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name)
+                        == Some(stamp)
+                    {
+                        return Ok(Some(Self::count_star_schema_operator(cnt_i64)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Convert a logical plan to a physical operator.
     ///
     /// GH#29: a projection that carries a `source_alias` (a derived table or
@@ -5050,7 +5609,10 @@ impl<'a> Executor<'a> {
                         }
                     }
 
-                    let input_op = self.plan_to_operator(input)?;
+                    let input_op = match self.try_projected_filter_scan(input, exprs, *distinct, distinct_on)? {
+                        Some(op) => op,
+                        None => self.plan_to_operator(input)?,
+                    };
                     let input_schema = input_op.schema();
                     let outer_schema = self.project_outer_schema(input, &input_schema);
                     // Correlated scalar subquery in a projection (e.g.
@@ -5308,6 +5870,9 @@ impl<'a> Executor<'a> {
                     if let Some(topk) = self.try_storage_direct_topk(input, *limit, *offset)? {
                         return Ok(topk);
                     }
+                    if let Some(smfi_limit) = self.try_smfi_limit_scan(input, *limit, *offset)? {
+                        return Ok(smfi_limit);
+                    }
                     if let Some((sort_exprs, sort_asc, sort_input, project_wrap)) = Self::extract_sort_for_topk(input) {
                         Self::refuse_as_of_vector_sort(&sort_exprs, sort_input)?;
                         let sort_input_op = self.plan_to_operator(sort_input)?;
@@ -5491,6 +6056,9 @@ impl<'a> Executor<'a> {
                                 if let Some(range_count) = self.try_count_star_pk_range(input.as_ref())? {
                                     return Ok(range_count);
                                 }
+                                if let Some(smfi_count) = self.try_count_star_smfi(input.as_ref())? {
+                                    return Ok(smfi_count);
+                                }
 
                                 let scan_table_filtered = match filter_input.as_ref() {
                                     LogicalPlan::Scan { table_name, .. } => {
@@ -5578,6 +6146,9 @@ impl<'a> Executor<'a> {
                                 }
                                 if let Some(range_count) = self.try_count_star_pk_range(input.as_ref())? {
                                     return Ok(range_count);
+                                }
+                                if let Some(smfi_count) = self.try_count_star_smfi(input.as_ref())? {
+                                    return Ok(smfi_count);
                                 }
                             }
                         } // end if is_count_star

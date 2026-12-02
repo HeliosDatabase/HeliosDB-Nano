@@ -161,6 +161,20 @@ fn pg_stat_smfi_schema() -> Schema {
     ])
 }
 
+fn pg_stat_smfi_tiers_schema() -> Schema {
+    schema_from_specs(&[
+        ("table_name", DataType::Text),
+        ("column_name", DataType::Text),
+        ("index_tier", DataType::Text),
+        ("distinct_estimate", DataType::Int8),
+        ("null_grouped_rows", DataType::Int8),
+        ("value_groups", DataType::Int8),
+        ("paged_chunks", DataType::Int8),
+        ("point_proj_hits", DataType::Int8),
+        ("tier_transitions", DataType::Int8),
+    ])
+}
+
 /// Register the `pg_stat_*` monitoring views on `registry`.
 pub fn register_pg_stat_views(registry: &mut SystemViewRegistry) {
     registry.register_view(SystemViewSchema {
@@ -193,6 +207,12 @@ pub fn register_pg_stat_views(registry: &mut SystemViewRegistry) {
         schema: pg_stat_smfi_schema(),
         description: "Self-maintaining implicit storage filter and micro-index statistics".to_string(),
     });
+    registry.register_view(SystemViewSchema {
+        name: "pg_stat_smfi_tiers".to_string(),
+        schema: pg_stat_smfi_tiers_schema(),
+        description: "Adaptive SMFI index tier selection, cardinality, NULL/value grouping, and live transition stats"
+            .to_string(),
+    });
 }
 
 /// Produce rows for one of the `pg_stat_*` views registered by [`register_pg_stat_views`].
@@ -206,8 +226,30 @@ pub fn produce_pg_stat_view(name: &str, ctx: &DictContext<'_>) -> Option<Result<
         "pg_stat_user_tables" => Some(pg_stat_tables_rows(ctx, false)),
         "pg_stat_all_tables" => Some(pg_stat_tables_rows(ctx, true)),
         "pg_stat_smfi" => Some(Ok(pg_stat_smfi_rows(ctx))),
+        "pg_stat_smfi_tiers" => Some(Ok(pg_stat_smfi_tiers_rows(ctx))),
         _ => None,
     }
+}
+
+fn pg_stat_smfi_tiers_rows(ctx: &DictContext<'_>) -> Vec<Tuple> {
+    ctx.storage()
+        .implicit_smfi()
+        .tier_snapshots()
+        .into_iter()
+        .map(|s| {
+            Tuple::new(vec![
+                Value::String(s.table_name),
+                Value::String(s.column_name),
+                Value::String(s.index_tier.to_string()),
+                Value::Int8(u64_to_i64(s.distinct_estimate)),
+                Value::Int8(u64_to_i64(s.null_grouped_rows)),
+                Value::Int8(u64_to_i64(s.value_groups)),
+                Value::Int8(u64_to_i64(s.paged_chunks)),
+                Value::Int8(u64_to_i64(s.point_proj_hits)),
+                Value::Int8(u64_to_i64(s.tier_transitions)),
+            ])
+        })
+        .collect()
 }
 
 fn pg_stat_smfi_rows(ctx: &DictContext<'_>) -> Vec<Tuple> {
@@ -426,6 +468,7 @@ mod tests {
         assert_eq!(registry.get_schema("pg_stat_user_tables").unwrap().columns.len(), 30);
         assert_eq!(registry.get_schema("pg_stat_all_tables").unwrap().columns.len(), 30);
         assert_eq!(registry.get_schema("pg_stat_smfi").unwrap().columns.len(), 15);
+        assert_eq!(registry.get_schema("pg_stat_smfi_tiers").unwrap().columns.len(), 9);
     }
 
     #[test]
@@ -443,6 +486,7 @@ mod tests {
                 "pg_stat_user_tables",
                 "pg_stat_all_tables",
                 "pg_stat_smfi",
+                "pg_stat_smfi_tiers",
             ] {
                 let expected_width = registry.get_schema(view).unwrap().columns.len();
                 let rows = produce_pg_stat_view(view, &ctx).unwrap().unwrap();

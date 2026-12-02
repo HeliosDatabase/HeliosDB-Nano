@@ -127,20 +127,42 @@ enum PendingOp {
 }
 
 #[derive(Default)]
-struct Pending {
+struct PendingInner {
     /// The block's NOTIFY / LISTEN / UNLISTEN in statement order. A savepoint
     /// marks a length of it, so ROLLBACK TO undoes all three alike.
     queue: Vec<PendingOp>,
     seen: HashSet<(u64, String, String)>,
 }
 
-/// The process-wide registry. See the module documentation.
+/// Zero-allocation transaction-block marker until the transaction actually
+/// executes `LISTEN`, `UNLISTEN`, or `NOTIFY`.
 #[derive(Default)]
+struct Pending {
+    inner: Option<Box<PendingInner>>,
+}
+
+impl Pending {
+    #[inline]
+    fn get_or_init(&mut self) -> &mut PendingInner {
+        self.inner.get_or_insert_with(|| Box::new(PendingInner::default()))
+    }
+}
+
+/// The process-wide registry. See the module documentation.
 pub struct NotifyHub {
     listeners: Mutex<HashMap<i32, Listener>>,
     /// One entry per open transaction block, keyed by backend pid. Sharded:
     /// every BEGIN and COMMIT touches it.
     open_txns: DashMap<i32, Pending>,
+}
+
+impl Default for NotifyHub {
+    fn default() -> Self {
+        Self {
+            listeners: Mutex::new(HashMap::new()),
+            open_txns: DashMap::with_shard_amount(64),
+        }
+    }
 }
 
 /// The one registry of this process.
@@ -216,7 +238,7 @@ impl NotifyHub {
         match self.listeners.lock().get_mut(&pid) {
             Some(listener) => {
                 if let Some(mut pending) = self.open_txns.get_mut(&pid) {
-                    pending.queue.push(PendingOp::Listen(channel.to_string()));
+                    pending.get_or_init().queue.push(PendingOp::Listen(channel.to_string()));
                 } else {
                     listener.channels.insert(channel.to_string());
                 }
@@ -235,7 +257,10 @@ impl NotifyHub {
     /// effect at COMMIT, like LISTEN.
     pub fn unlisten(&self, pid: i32, channel: Option<&str>) {
         if let Some(mut pending) = self.open_txns.get_mut(&pid) {
-            pending.queue.push(PendingOp::Unlisten(channel.map(str::to_string)));
+            pending
+                .get_or_init()
+                .queue
+                .push(PendingOp::Unlisten(channel.map(str::to_string)));
             return;
         }
         self.apply_unlisten(pid, channel);
@@ -262,23 +287,27 @@ impl NotifyHub {
     pub fn txn_end(&self, pid: i32, commit: bool) {
         if let Some((_, pending)) = self.open_txns.remove(&pid) {
             if commit {
-                // LISTEN/UNLISTEN first, in order, then the notifications: as
-                // in PostgreSQL, a block that both listens and notifies on a
-                // channel hears its own notification.
-                let mut notifications = Vec::new();
-                for op in pending.queue {
-                    match op {
-                        PendingOp::Notify(engine, channel, payload) => notifications.push((engine, channel, payload)),
-                        PendingOp::Listen(channel) => {
-                            if let Some(listener) = self.listeners.lock().get_mut(&pid) {
-                                listener.channels.insert(channel);
+                if let Some(inner) = pending.inner {
+                    // LISTEN/UNLISTEN first, in order, then the notifications: as
+                    // in PostgreSQL, a block that both listens and notifies on a
+                    // channel hears its own notification.
+                    let mut notifications = Vec::new();
+                    for op in inner.queue {
+                        match op {
+                            PendingOp::Notify(engine, channel, payload) => {
+                                notifications.push((engine, channel, payload))
                             }
+                            PendingOp::Listen(channel) => {
+                                if let Some(listener) = self.listeners.lock().get_mut(&pid) {
+                                    listener.channels.insert(channel);
+                                }
+                            }
+                            PendingOp::Unlisten(channel) => self.apply_unlisten(pid, channel.as_deref()),
                         }
-                        PendingOp::Unlisten(channel) => self.apply_unlisten(pid, channel.as_deref()),
                     }
-                }
-                for (engine, channel, payload) in notifications {
-                    self.deliver(engine, pid, &channel, &payload);
+                    for (engine, channel, payload) in notifications {
+                        self.deliver(engine, pid, &channel, &payload);
+                    }
                 }
             }
         }
@@ -288,10 +317,11 @@ impl NotifyHub {
     pub fn notify(&self, pid: i32, engine: u64, channel: &str, payload: &str) -> Result<()> {
         validate(channel, payload)?;
         if let Some(mut pending) = self.open_txns.get_mut(&pid) {
+            let inner = pending.get_or_init();
             let key = (engine, channel.to_string(), payload.to_string());
-            if pending.seen.insert(key.clone()) {
+            if inner.seen.insert(key.clone()) {
                 let (engine, channel, payload) = key;
-                pending.queue.push(PendingOp::Notify(engine, channel, payload));
+                inner.queue.push(PendingOp::Notify(engine, channel, payload));
             }
             return Ok(());
         }
@@ -301,23 +331,30 @@ impl NotifyHub {
 
     /// How many actions `pid`'s open block has queued (savepoint mark).
     pub fn pending_len(&self, pid: i32) -> usize {
-        self.open_txns.get(&pid).map_or(0, |p| p.queue.len())
+        self.open_txns
+            .get(&pid)
+            .and_then(|p| p.inner.as_ref().map(|i| i.queue.len()))
+            .unwrap_or(0)
     }
 
     /// `ROLLBACK TO SAVEPOINT`: drop what was queued after the mark
     /// (notifications, LISTENs and UNLISTENs alike).
     pub fn truncate_pending(&self, pid: i32, len: usize) {
         if let Some(mut pending) = self.open_txns.get_mut(&pid) {
-            pending.queue.truncate(len);
-            let seen = pending
-                .queue
-                .iter()
-                .filter_map(|op| match op {
-                    PendingOp::Notify(engine, channel, payload) => Some((*engine, channel.clone(), payload.clone())),
-                    _ => None,
-                })
-                .collect();
-            pending.seen = seen;
+            if let Some(inner) = pending.inner.as_mut() {
+                inner.queue.truncate(len);
+                let seen = inner
+                    .queue
+                    .iter()
+                    .filter_map(|op| match op {
+                        PendingOp::Notify(engine, channel, payload) => {
+                            Some((*engine, channel.clone(), payload.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                inner.seen = seen;
+            }
         }
     }
 }

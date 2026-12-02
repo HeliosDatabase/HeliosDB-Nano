@@ -98,7 +98,12 @@ pub struct RoleLimitsPatch {
 
 struct CachedEngineRoles {
     generation: u64,
+    has_any_query_limits: bool,
     roles: HashMap<String, (RoleRecord, RoleLimits)>,
+}
+
+thread_local! {
+    static TLS_HAS_ROLE_QUERY_LIMITS: Cell<Option<(u64, u64, bool)>> = const { Cell::new(None) };
 }
 
 struct RoleRuntime {
@@ -135,6 +140,51 @@ fn runtime_for(engine: u64, role: &str) -> Arc<RoleRuntime> {
     Arc::clone(runtime_states().entry(key).or_default().value())
 }
 
+/// Fast thread-local check whether ANY role on `storage` at the current schema generation
+/// configures per-query resource limits (`max_concurrent_queries`, `statements_per_minute`,
+/// `statement_timeout`, `max_result_rows`, `max_memory_bytes`).
+#[inline]
+pub fn engine_has_any_role_query_limits(storage: &StorageEngine) -> Result<bool> {
+    let engine = storage.instance_id();
+    let generation = storage.schema_generation();
+    if let Some((eng, gen, has_any)) = TLS_HAS_ROLE_QUERY_LIMITS.with(Cell::get) {
+        if eng == engine && gen == generation {
+            return Ok(has_any);
+        }
+    }
+    if let Some(entry) = role_cache().get(&engine) {
+        if entry.generation == generation {
+            let has_any = entry.has_any_query_limits;
+            TLS_HAS_ROLE_QUERY_LIMITS.with(|c| c.set(Some((engine, generation, has_any))));
+            return Ok(has_any);
+        }
+    }
+    let listed = storage.catalog().list_roles_with_limits()?;
+    let mut has_any = false;
+    let mut map = HashMap::with_capacity(listed.len());
+    for (rec, lim) in listed {
+        if lim.max_concurrent_queries.is_some()
+            || lim.statements_per_minute.is_some()
+            || lim.statement_timeout_ms.is_some()
+            || lim.max_result_rows.is_some()
+            || lim.max_memory_bytes.is_some()
+        {
+            has_any = true;
+        }
+        map.insert(rec.name.to_ascii_lowercase(), (rec, lim));
+    }
+    role_cache().insert(
+        engine,
+        CachedEngineRoles {
+            generation,
+            has_any_query_limits: has_any,
+            roles: map,
+        },
+    );
+    TLS_HAS_ROLE_QUERY_LIMITS.with(|c| c.set(Some((engine, generation, has_any))));
+    Ok(has_any)
+}
+
 fn lookup_role_limits(storage: &StorageEngine, role: &str) -> Result<Option<(RoleRecord, RoleLimits)>> {
     if role.is_empty() || is_reserved_role_name(role) {
         return Ok(None);
@@ -148,12 +198,29 @@ fn lookup_role_limits(storage: &StorageEngine, role: &str) -> Result<Option<(Rol
         }
     }
     let listed = storage.catalog().list_roles_with_limits()?;
+    let mut has_any = false;
     let mut map = HashMap::with_capacity(listed.len());
     for (rec, lim) in listed {
+        if lim.max_concurrent_queries.is_some()
+            || lim.statements_per_minute.is_some()
+            || lim.statement_timeout_ms.is_some()
+            || lim.max_result_rows.is_some()
+            || lim.max_memory_bytes.is_some()
+        {
+            has_any = true;
+        }
         map.insert(rec.name.to_ascii_lowercase(), (rec, lim));
     }
     let found = map.get(&key).cloned();
-    role_cache().insert(engine, CachedEngineRoles { generation, roles: map });
+    role_cache().insert(
+        engine,
+        CachedEngineRoles {
+            generation,
+            has_any_query_limits: has_any,
+            roles: map,
+        },
+    );
+    TLS_HAS_ROLE_QUERY_LIMITS.with(|c| c.set(Some((engine, generation, has_any))));
     Ok(found)
 }
 
@@ -269,7 +336,7 @@ fn now_epoch_ms() -> u64 {
 /// Admit a single statement execution for `role` on `storage`.
 /// Nested internal SQL calls on the same thread reuse the outer deadline and do not double-count.
 pub fn admit_role_query(storage: &StorageEngine, role: &str, nested: bool) -> Result<Option<RoleQueryGuard>> {
-    if nested || role.is_empty() || is_reserved_role_name(role) {
+    if nested || role.is_empty() || is_reserved_role_name(role) || !engine_has_any_role_query_limits(storage)? {
         return Ok(None);
     }
     let Some((record, limits)) = lookup_role_limits(storage, role)? else {
@@ -404,7 +471,7 @@ pub fn effective_role_for_limits(storage: &StorageEngine, fallback_login: Option
 /// Enforce `max_result_rows` and `max_memory_bytes` for `role` on a materialized result set.
 pub fn enforce_role_result_rows(storage: &StorageEngine, role: &str, rows: &[Tuple]) -> Result<()> {
     check_role_statement_timeout()?;
-    if role.is_empty() || is_reserved_role_name(role) {
+    if role.is_empty() || is_reserved_role_name(role) || !engine_has_any_role_query_limits(storage)? {
         return Ok(());
     }
     let Some((record, limits)) = lookup_role_limits(storage, role)? else {

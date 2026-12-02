@@ -196,9 +196,13 @@ impl<'a> Gate<'a> {
     pub(crate) fn for_principal(storage: &'a StorageEngine, principal: Principal) -> Result<Self> {
         let snapshot = catalog::snapshot(storage)?;
         let superuser = snapshot.is_superuser(&principal);
-        let identities = match &principal {
-            Principal::Role { name, .. } => snapshot.identities(name),
-            _ => Vec::new(),
+        let identities = if superuser {
+            Vec::new()
+        } else {
+            match &principal {
+                Principal::Role { name, .. } => snapshot.identities(name),
+                _ => Vec::new(),
+            }
         };
         Ok(Self {
             storage,
@@ -906,6 +910,9 @@ fn primary_key_columns(storage: &StorageEngine, relation: &str) -> Option<Vec<St
 
 /// Check a plan against the role running the current statement.
 pub fn check_plan(storage: &StorageEngine, plan: &LogicalPlan) -> Result<()> {
+    if super::access::current_is_unconditional_superuser(storage) {
+        return Ok(());
+    }
     match Gate::current(storage)? {
         Some(gate) => gate.statement(plan),
         None => Ok(()),
@@ -914,6 +921,9 @@ pub fn check_plan(storage: &StorageEngine, plan: &LogicalPlan) -> Result<()> {
 
 /// Check one privilege on one relation (bulk load paths that never plan).
 pub fn check_relation(storage: &StorageEngine, relation: &str, privilege: &str, columns: &[String]) -> Result<()> {
+    if super::access::current_is_unconditional_superuser(storage) {
+        return Ok(());
+    }
     match Gate::current(storage)? {
         Some(gate) => {
             let columns = if columns.is_empty() {

@@ -174,6 +174,9 @@ pub struct Transaction {
     snapshot_manager: Arc<SnapshotManager>,
     /// Write set (buffered writes) - uses DashMap for lock-free concurrent access
     write_set: Arc<DashMap<Key, Option<Vec<u8>>>>,
+    /// Pre-update committed `data:` images captured during in-transaction row-locked reads,
+    /// avoiding a duplicate RocksDB read during `stage_row_pre_history_with_image` at commit.
+    pre_images: DashMap<Key, Vec<u8>>,
     /// Append-only data-row inserts staged by SQL fast paths.
     ///
     /// Large explicit-transaction INSERT loops are single-writer in the embedded
@@ -453,6 +456,9 @@ pub struct Transaction {
     engine_weak: Option<std::sync::Weak<super::engine::StorageEngine>>,
     /// Noted shard slots and reference tables written by this transaction (`None` on unsharded paths).
     noted_shard_writes: parking_lot::Mutex<Option<crate::shard::guard::NotedShardWrites>>,
+    /// True when a `READ COMMITTED` session transaction deferred its per-statement
+    /// `snapshot_barrier` refresh until a non-PK-fast statement actually needs `snapshot_ts`.
+    rc_snapshot_stale: AtomicBool,
 }
 
 thread_local! {
@@ -578,6 +584,7 @@ impl Drop for Transaction {
         // set. Rebuild its derived state from what is ACTUALLY stored (which
         // also handles an uncertain failed write) before its census/locks go.
         self.write_set.clear();
+        self.pre_images.clear();
         self.insert_log.write().clear();
         self.row_counter_stages.write().clear();
         self.reconcile_rollback_actions_from(0);
@@ -1224,6 +1231,7 @@ impl Transaction {
             transaction_id,
             snapshot_manager,
             write_set: Arc::new(DashMap::with_shard_amount(TXN_MAP_SHARDS)),
+            pre_images: DashMap::with_shard_amount(TXN_MAP_SHARDS),
             insert_log: Arc::new(RwLock::new(Vec::new())),
             announced: AtomicU8::new(ANNOUNCED_NONE),
             row_counter_stages: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -1283,6 +1291,7 @@ impl Transaction {
             ddl_journal: OnceLock::new(),
             engine_weak: None,
             noted_shard_writes: parking_lot::Mutex::new(None),
+            rc_snapshot_stale: AtomicBool::new(false),
         })
     }
 
@@ -1583,16 +1592,51 @@ impl Transaction {
     /// COMMITTED's row lock). The caller then changes the row as it is NOW committed
     /// (`storage::row_locks`, "The protocol"). A no-op on a bare store.
     pub fn lock_row(&self, table: &str, row_id: u64) -> Result<()> {
+        let _ = self.lock_row_returning_newly_acquired(table, row_id)?;
+        Ok(())
+    }
+
+    /// Acquire the `READ COMMITTED` update lock on `(table, row_id)` and return `Ok(true)`
+    /// iff this call newly acquired it (not previously held by `self`).
+    pub(crate) fn lock_row_returning_newly_acquired(&self, table: &str, row_id: u64) -> Result<bool> {
         let Some(set) = &self.row_locks else {
-            return Ok(());
+            return Ok(false);
         };
-        if set
+        let acquired = set
             .locks
-            .lock(self.transaction_id, table, row_id, set.table_locks.row_lock_bounds())?
-        {
+            .lock(self.transaction_id, table, row_id, set.table_locks.row_lock_bounds())?;
+        if acquired {
             self.held_rows.lock().push(super::row_locks::RowKey::new(table, row_id));
         }
-        Ok(())
+        Ok(acquired)
+    }
+
+    /// Release a newly acquired lock when an uncontended probe discovers the row has no
+    /// committed `data:` entry (foreign uncommitted insert).
+    pub(crate) fn unlock_newly_acquired_row(&self, table: &str, row_id: u64) {
+        let Some(set) = &self.row_locks else {
+            return;
+        };
+        let target = super::row_locks::RowKey::new(table, row_id);
+        let removed = {
+            let mut held = self.held_rows.lock();
+            if let Some(pos) = held.iter().rposition(|k| *k == target) {
+                held.remove(pos);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            set.locks.unlock_all(self.transaction_id, &[target]);
+        }
+    }
+
+    /// Cache the committed `data:` pre-image of `key` on its first read under row lock
+    /// so `commit` does not have to re-read `data:` from RocksDB to materialize history.
+    #[inline]
+    pub(crate) fn record_pre_image_if_absent(&self, key: Key, raw: Vec<u8>) {
+        self.pre_images.entry(key).or_insert(raw);
     }
 
     /// Acquire a `SELECT ... FOR UPDATE / FOR SHARE` row lock for this transaction under
@@ -2161,6 +2205,7 @@ impl Transaction {
             transaction_id,
             snapshot_manager,
             write_set: Arc::new(DashMap::with_shard_amount(TXN_MAP_SHARDS)),
+            pre_images: DashMap::with_shard_amount(TXN_MAP_SHARDS),
             insert_log: Arc::new(RwLock::new(Vec::new())),
             announced: AtomicU8::new(ANNOUNCED_NONE),
             row_counter_stages: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -2220,6 +2265,7 @@ impl Transaction {
             ddl_journal: OnceLock::new(),
             engine_weak: None,
             noted_shard_writes: parking_lot::Mutex::new(None),
+            rc_snapshot_stale: AtomicBool::new(false),
         })
     }
 
@@ -2501,11 +2547,11 @@ impl Transaction {
 
         // Track dirty state with proper table/row granularity
         if let Some(ref tracker) = self.dirty_tracker {
-            // Parse key to extract table_name and row_key for proper tracking
-            // Key format: "data:{table_name}:{row_id}"
             const DATA_PREFIX: &[u8] = b"data:";
             if key.starts_with(DATA_PREFIX) {
-                if let Ok(key_str) = std::str::from_utf8(&key) {
+                if !tracker.records_history() {
+                    tracker.mark_dirty_fast();
+                } else if let Ok(key_str) = std::str::from_utf8(&key) {
                     let rest = &key_str[5..]; // Skip "data:" prefix
                     if let Some(colon_pos) = rest.find(':') {
                         let table_name = &rest[..colon_pos];
@@ -2973,6 +3019,7 @@ impl Transaction {
                 self.retire_announcement(commit_ts);
                 self.acquired_locks.write().clear();
                 self.write_set.clear();
+                self.pre_images.clear();
                 self.insert_log.write().clear();
                 self.row_counter_stages.write().clear();
                 self.state.store(TransactionState::Aborted.to_u8(), Ordering::Release);
@@ -3112,6 +3159,8 @@ impl Transaction {
 
         // Iterate over DashMap entries
         let mut touches_columnar = false;
+        let has_held_row_locks = !self.held_rows.lock().is_empty();
+        let has_pre_images = !self.pre_images.is_empty();
         for entry in self.write_set.iter() {
             let (key, value) = (entry.key(), entry.value());
             // R3.1/R3.3: columnar batches stage zone-stats (`colz:`) and
@@ -3126,6 +3175,7 @@ impl Transaction {
             {
                 touches_columnar = true;
             }
+            let is_overwrite = has_held_row_locks || (has_pre_images && self.pre_images.contains_key(key));
             // Preserve history in the SAME batch before replacing a main row.
             // A bulk-loaded/older row may have no version yet: without its
             // pre-image, the first transaction update makes it disappear from
@@ -3136,9 +3186,11 @@ impl Transaction {
                     if let Ok(text) = std::str::from_utf8(rest) {
                         if let Some((table, row)) = text.rsplit_once(':') {
                             if let Ok(row_id) = row.parse::<u64>() {
+                                let cached_pre = if has_pre_images { self.pre_images.get(key) } else { None };
+                                let pre_slice = cached_pre.as_deref().map(Vec::as_slice);
                                 if let Err(error) = self
                                     .snapshot_manager
-                                    .stage_row_pre_history(&mut batch, table, row_id, commit_ts)
+                                    .stage_row_pre_history_with_image(&mut batch, table, row_id, commit_ts, pre_slice)
                                 {
                                     return Err(self.abort_partial_commit(commit_ts, error));
                                 }
@@ -3162,7 +3214,7 @@ impl Transaction {
                         key,
                         val,
                         self.versioning_enabled,
-                        elide,
+                        elide && !is_overwrite,
                         commit_ts_text.as_bytes(),
                         reverse_ts_text.as_bytes(),
                         &commit_ts_bytes,
@@ -3205,57 +3257,95 @@ impl Transaction {
             }
         }
 
+        let pending_commit_events = if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+            if engine.should_track_mv_deltas() || engine.commit_bus().has_any_listeners() {
+                match engine.prepare_txn_commit_notifications_and_deltas(
+                    &self.insert_log.read(),
+                    &self.write_set,
+                    &mut batch,
+                ) {
+                    Ok(events) => events,
+                    Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        // W2.5: raise the committed-write watermark for every table this
+        // transaction wrote to `commit_ts` BEFORE the batch is applied.
+        if let Some(watermarks) = &self.write_watermarks {
+            for table in self.written_tables.iter() {
+                let table_str = table.key().as_str();
+                if let Some(mut occupied) = watermarks.get_mut(table_str) {
+                    if commit_ts > *occupied.value() {
+                        *occupied.value_mut() = commit_ts;
+                    }
+                } else {
+                    watermarks.insert(table.key().clone(), commit_ts);
+                }
+            }
+        }
+
         // Direct, volatile and transactional writers share the gate's counter
         // locks. Normalize at the last staging point, then keep these locks
         // through the SAME data/WAL group. A delayed older transaction cannot
         // overwrite a newer allocation or logical UpdateCounter value.
-        let mut counter_tables: Vec<_> = self.row_counter_stages.read().keys().cloned().collect();
-        counter_tables.sort();
-        let counter_locks: Vec<_> = counter_tables
-            .iter()
-            .map(|table| self.gate.counter_lock(table))
-            .collect();
-        let counter_guards: Vec<_> = counter_locks.iter().map(|lock| lock.lock()).collect();
-        for (table, staged) in self.row_counter_stages.write().iter_mut() {
-            let current = match self.gate.raise_counter_high_water(table, *staged) {
-                Some(current) => current,
-                None => match self.read_raw_decoded(&format!("counter:{table}").into_bytes()) {
-                    Ok(Some(bytes)) => match bincode::deserialize::<u64>(&bytes) {
-                        Ok(durable) => durable.max(*staged),
-                        Err(error) => {
-                            return Err(self.abort_partial_commit(
-                                commit_ts,
-                                Error::storage(format!("invalid durable row counter: {error}")),
-                            ))
-                        }
-                    },
-                    Ok(None) => *staged,
-                    Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
-                },
-            };
-            *staged = current;
+        let mut counter_locks = Vec::new();
+        let has_counter_stages = !self.row_counter_stages.read().is_empty();
+        if has_counter_stages {
+            let mut counter_tables: Vec<_> = self.row_counter_stages.read().keys().cloned().collect();
+            counter_tables.sort();
+            counter_locks = counter_tables
+                .iter()
+                .map(|table| self.gate.counter_lock(table))
+                .collect();
         }
+        let counter_guards: Vec<_> = counter_locks.iter().map(|lock| lock.lock()).collect();
+        if has_counter_stages {
+            for (table, staged) in self.row_counter_stages.write().iter_mut() {
+                let current = match self.gate.raise_counter_high_water(table, *staged) {
+                    Some(current) => current,
+                    None => match self.read_raw_decoded(&format!("counter:{table}").into_bytes()) {
+                        Ok(Some(bytes)) => match bincode::deserialize::<u64>(&bytes) {
+                            Ok(durable) => durable.max(*staged),
+                            Err(error) => {
+                                return Err(self.abort_partial_commit(
+                                    commit_ts,
+                                    Error::storage(format!("invalid durable row counter: {error}")),
+                                ))
+                            }
+                        },
+                        Ok(None) => *staged,
+                        Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
+                    },
+                };
+                *staged = current;
+            }
 
-        for (table_name, row_id) in self.row_counter_stages.read().iter() {
-            let key = format!("counter:{}", table_name);
-            // Must NOT early-return with `?` in this loop: an announced
-            // in-flight commit that never reaches `end_commit` would stall the
-            // snapshot barrier forever — hence `abort_partial_commit`.
-            let value = match bincode::serialize(row_id) {
-                Ok(value) => value,
-                Err(e) => {
-                    let e = Error::storage(format!("Failed to serialize counter: {}", e));
-                    return Err(self.abort_partial_commit(commit_ts, e));
-                }
-            };
-            // `counter:` is a sealed keyspace (`put_internal` seals it on every
-            // other route), so this batch seals it too rather than making the
-            // on-disk form depend on which route flushed the counter.
-            let stored = match tde::seal(self.key_manager.as_deref(), &value) {
-                Ok(stored) => stored,
-                Err(e) => return Err(self.abort_partial_commit(commit_ts, e)),
-            };
-            batch.put(key.as_bytes(), stored.as_ref());
+            for (table_name, row_id) in self.row_counter_stages.read().iter() {
+                let key = format!("counter:{}", table_name);
+                // Must NOT early-return with `?` in this loop: an announced
+                // in-flight commit that never reaches `end_commit` would stall the
+                // snapshot barrier forever — hence `abort_partial_commit`.
+                let value = match bincode::serialize(row_id) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        let e = Error::storage(format!("Failed to serialize counter: {}", e));
+                        return Err(self.abort_partial_commit(commit_ts, e));
+                    }
+                };
+                // `counter:` is a sealed keyspace (`put_internal` seals it on every
+                // other route), so this batch seals it too rather than making the
+                // on-disk form depend on which route flushed the counter.
+                let stored = match tde::seal(self.key_manager.as_deref(), &value) {
+                    Ok(stored) => stored,
+                    Err(e) => return Err(self.abort_partial_commit(commit_ts, e)),
+                };
+                batch.put(key.as_bytes(), stored.as_ref());
+            }
         }
 
         // Explicit/session transactions derive history from the final staged
@@ -3400,49 +3490,6 @@ impl Transaction {
                 ) {
                     return Err(self.abort_partial_commit(commit_ts, error));
                 }
-            }
-        }
-
-        let pending_commit_events = if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
-            if engine.should_track_mv_deltas() || engine.commit_bus().has_any_listeners() {
-                match engine.prepare_txn_commit_notifications_and_deltas(
-                    &self.insert_log.read(),
-                    &self.write_set,
-                    &mut batch,
-                ) {
-                    Ok(events) => events,
-                    Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
-                }
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-
-        // W2.5: raise the committed-write watermark for every table this
-        // transaction wrote to `commit_ts` BEFORE the batch is applied. The
-        // ordering is load-bearing (opposite of the row-cache fence below): a
-        // concurrent in-transaction reader whose snapshot predates this commit
-        // must see the raised watermark no later than it could observe this
-        // commit's `data:` bytes, so it keeps taking the snapshot path for
-        // these tables (fast-path readers also re-check the watermark after
-        // their scan and discard a scan that raced a commit). `written_tables`
-        // holds only main-branch `data:` tables — branch `bdata:` writes and
-        // raw non-`data:` keys never enter it — matching the branch-blind map,
-        // which a branch session never reads (sprinter 6bc4a4040eb7 B1).
-        // Over-raising on a later failed
-        // `db.write` only forces the safe snapshot path.
-        if let Some(watermarks) = &self.write_watermarks {
-            for table in self.written_tables.iter() {
-                watermarks
-                    .entry(table.key().clone())
-                    .and_modify(|w| {
-                        if commit_ts > *w {
-                            *w = commit_ts;
-                        }
-                    })
-                    .or_insert(commit_ts);
             }
         }
 
@@ -3617,14 +3664,6 @@ impl Transaction {
                 settle(self, attempt.outcome(), false);
             }
         }
-        if let Some((wal, staged)) = staged_wal {
-            let wal = wal.read();
-            if result.is_ok() {
-                wal.publish_staged(staged);
-            } else {
-                wal.abandon_staged(staged);
-            }
-        }
 
         // A write may have landed even when its fsync reports an error.
         // Invalidate historical lookup cache generations before readers pass
@@ -3645,14 +3684,28 @@ impl Transaction {
         // fence is wired (`has_row_cache`), so this is the only invalidation
         // pass on the hot path; the table name is borrowed straight out of
         // the key to avoid `written_data_keys`'s per-row String allocation.
-        if result.is_ok() && !self.write_set.is_empty() {
-            if let Some(cache) = &self.row_cache {
-                for entry in self.write_set.iter() {
-                    if let Some(rest) = entry.key().strip_prefix(b"data:".as_slice()) {
-                        if let Ok(text) = std::str::from_utf8(rest) {
-                            if let Some(pos) = text.rfind(':') {
-                                if let Ok(row_id) = text[pos + 1..].parse::<u64>() {
-                                    cache.invalidate(&text[..pos], row_id);
+        if !self.write_set.is_empty() {
+            for entry in self.write_set.iter() {
+                if let Some(rest) = entry.key().strip_prefix(b"data:".as_slice()) {
+                    if let Ok(text) = std::str::from_utf8(rest) {
+                        if let Some(pos) = text.rfind(':') {
+                            if let Ok(row_id) = text[pos + 1..].parse::<u64>() {
+                                let table_slice = &text[..pos];
+                                if result.is_ok() {
+                                    if let Some(cache) = &self.row_cache {
+                                        cache.invalidate(table_slice, row_id);
+                                    }
+                                    if wrote
+                                        && self.versioning_enabled
+                                        && entry.value().is_some()
+                                        && (has_held_row_locks
+                                            || (has_pre_images && self.pre_images.contains_key(entry.key())))
+                                    {
+                                        self.snapshot_manager.note_hot_materialized_version(table_slice, row_id);
+                                    }
+                                } else {
+                                    self.snapshot_manager
+                                        .clear_hot_materialized_version(table_slice, row_id);
                                 }
                             }
                         }
@@ -3742,7 +3795,7 @@ impl Transaction {
         // write may have reached RocksDB. A failed commit keeps its rows locked for
         // its caller's index undo (`RowLockHold`, else `Drop`).
         if let Some(set) = &self.row_locks {
-            if !self.write_set.is_empty() {
+            if !self.written_tables.is_empty() {
                 for table in self.written_tables.iter() {
                     set.locks.note_rows_changed(table.key());
                 }
@@ -3753,6 +3806,15 @@ impl Transaction {
         }
         if result.is_ok() {
             self.release_row_locks();
+        }
+
+        if let Some((wal, staged)) = staged_wal {
+            let wal = wal.read();
+            if result.is_ok() {
+                wal.publish_staged(staged);
+            } else {
+                wal.abandon_staged(staged);
+            }
         }
 
         // Layer-1 serializable write-log publication BEFORE lifting the commit barrier:
@@ -4374,6 +4436,7 @@ impl Transaction {
 
         // Clear write set (DashMap handles concurrency)
         self.write_set.clear();
+        self.pre_images.clear();
         self.insert_log.write().clear();
         self.row_counter_stages.write().clear();
 
@@ -4627,6 +4690,14 @@ impl Transaction {
     /// Useful for READ COMMITTED isolation level where each statement
     /// should see a fresh snapshot of the database.
     pub fn refresh_snapshot(&mut self, new_ts: u64) {
+        self.refresh_snapshot_shared(new_ts);
+        self.snapshot = Snapshot::new(new_ts);
+    }
+
+    /// Shared-reference snapshot refresh (`&self`), clearing any deferred `READ COMMITTED`
+    /// stale marker and avoiding exclusive `SessionTxnSlot` write locks on every statement.
+    pub fn refresh_snapshot_shared(&self, new_ts: u64) {
+        self.rc_snapshot_stale.store(false, Ordering::Release);
         if let Some(registry) = &self.conflict_registry {
             if self.conflict_validation {
                 registry.repeatable_snapshot_barrier(new_ts);
@@ -4636,7 +4707,26 @@ impl Transaction {
             }
         }
         self.snapshot_ts.store(new_ts, Ordering::Release);
-        self.snapshot = Snapshot::new(new_ts);
+    }
+
+    /// Defer `READ COMMITTED` per-statement `snapshot_barrier` until a statement
+    /// actually executes a non-PK-fast plan that consults `snapshot_ts`.
+    #[inline]
+    pub(crate) fn mark_rc_snapshot_stale(&self) {
+        if !self.conflict_validation {
+            self.rc_snapshot_stale.store(true, Ordering::Release);
+        }
+    }
+
+    /// Materialize a deferred `READ COMMITTED` statement snapshot when entering
+    /// general query/DML execution.
+    #[inline]
+    pub(crate) fn ensure_rc_snapshot_fresh(&self, storage: &super::StorageEngine) {
+        if !self.conflict_validation && self.rc_snapshot_stale.swap(false, Ordering::AcqRel) {
+            let generation = storage.schema_generation();
+            self.refresh_snapshot_shared(storage.current_timestamp());
+            self.set_snapshot_generation(generation);
+        }
     }
 
     /// Spec R5.1: the schema generation read before this transaction's snapshot.
@@ -4769,6 +4859,7 @@ impl Transaction {
         for key in &current_keys {
             if !snapshot_keys.contains(key) {
                 self.write_set.remove(key);
+                self.pre_images.remove(key);
             }
         }
 
@@ -4998,6 +5089,24 @@ impl Transaction {
                 .map(|(key, _)| key.clone()),
         );
         keys
+    }
+
+    /// True when this transaction's `COMMIT` is a bounded non-fsync write batch
+    /// (`<= 16` staged rows, `sync_commit == false`, no logical-WAL fsync, no DDL,
+    /// no branch overlay, no sync standby wait, no serializable read-set validation)
+    /// that can safely execute inside `runtime_offload::WorkerWrite`.
+    pub(crate) fn is_bounded_worker_commit(&self) -> bool {
+        !self.sync_commit
+            && !self.logical_wal_sync
+            && !self.derive_wal_sync.load(Ordering::Relaxed)
+            && self.rocksdb_wal_enabled
+            && !self.is_sql_aborted()
+            && !self.is_on_branch()
+            && self.ddl_journal.get().is_none_or(|j| j.is_empty())
+            && self.serializable_txn.lock().is_none()
+            && self.deferred_parent_fk_checks.lock().is_empty()
+            && super::replication_wait::barrier(&self.db).is_none()
+            && self.write_set.len().saturating_add(self.insert_log.read().len()) <= 16
     }
 
     pub fn set_serializable_registry(&mut self, registry: Arc<super::serializable::SerializableRegistry>) {

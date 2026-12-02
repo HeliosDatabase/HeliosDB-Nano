@@ -1092,3 +1092,1041 @@ fn smfi_zonemap_dedup_nan_ddl_and_topk_residual_nulls() {
         "FLOAT8 modulo must be rejected just like the interpreter and PostgreSQL"
     );
 }
+
+#[test]
+fn smfi_v3_adaptive_tiers_null_grouping_on_the_fly_morph_and_unbounded_row_ids() {
+    let dir = TempDir::new().unwrap();
+    let db = EmbeddedDatabase::new(dir.path()).unwrap();
+
+    db.execute(
+        "CREATE TABLE smfi_adapt (
+            id INT PRIMARY KEY,
+            status TEXT,
+            ext_key TEXT NOT NULL,
+            abalance BIGINT NOT NULL,
+            filler CHAR(84) NOT NULL
+        )",
+    )
+    .unwrap();
+
+    // Insert 5,000 rows (>= 4,096 so `PagedTypedColumnSlice` auto-materializes too):
+    // - Rows 1..=1024 have `status = NULL` (an entire all-NULL 1,024-row block!).
+    // - Rows 1025..=5000 cycle across 4 distinct `status` values + periodic NULLs.
+    let statuses = ["ACTIVE", "PENDING", "ARCHIVED", "HOLD"];
+    for chunk_start in (1..=5_000_i32).step_by(500) {
+        let chunk_end = (chunk_start + 499).min(5_000);
+        let mut values_sql = String::with_capacity(64 * 500);
+        for id in chunk_start..=chunk_end {
+            if !values_sql.is_empty() {
+                values_sql.push(',');
+            }
+            let st_lit = if id <= 1_024 || id % 5 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("'{}'", statuses[(id as usize) % 4])
+            };
+            values_sql.push_str(&format!("({id}, {st_lit}, 'ek_{id:06}', {}, 'x')", i64::from(id) * 10));
+        }
+        db.execute(&format!("INSERT INTO smfi_adapt VALUES {values_sql}"))
+            .unwrap();
+    }
+
+    // 1. Warm low-cardinality `status` and high-cardinality `ext_key`.
+    for _ in 0..3 {
+        let r = db
+            .query("SELECT COUNT(*) FROM smfi_adapt WHERE status = 'ACTIVE'", &[])
+            .unwrap();
+        assert!(matches!(r[0].values[0], Value::Int8(n) if n > 0));
+        let u = db
+            .query("SELECT id FROM smfi_adapt WHERE ext_key = 'ek_004321'", &[])
+            .unwrap();
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].values[0], Value::Int4(4_321));
+    }
+
+    // Verify NULL grouping & IN-list & range queries on `status` match exact ground truth!
+    let expected_nulls: i64 = (1..=5_000_i32).filter(|&id| id <= 1_024 || id % 5 == 0).count() as i64;
+    let null_rows = db.query("SELECT id FROM smfi_adapt WHERE status IS NULL", &[]).unwrap();
+    assert_eq!(null_rows.len() as i64, expected_nulls);
+
+    let not_null_rows = db
+        .query("SELECT id FROM smfi_adapt WHERE status IS NOT NULL", &[])
+        .unwrap();
+    assert_eq!(not_null_rows.len() as i64, 5_000 - expected_nulls);
+
+    // 2. Warm PK point projection (`SELECT abalance FROM smfi_adapt WHERE id = $1`) > 16 misses.
+    for probe_id in (100..=2_500_i32).step_by(100) {
+        let res = db
+            .query_params(
+                "SELECT abalance FROM smfi_adapt WHERE id = $1",
+                &[Value::Int4(probe_id)],
+            )
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].values[0], Value::Int8(i64::from(probe_id) * 10));
+    }
+
+    // Check `pg_stat_smfi_tiers`:
+    let tiers = db
+        .query(
+            "SELECT column_name, index_tier, null_grouped_rows, value_groups, paged_chunks, point_proj_hits \
+             FROM pg_stat_smfi_tiers WHERE table_name = 'smfi_adapt' ORDER BY column_name",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        tiers.len(),
+        3,
+        "expected abalance, ext_key, status in pg_stat_smfi_tiers: {tiers:?}"
+    );
+    // Row 0: abalance -> PAGED_COLUMN_SLICE
+    assert_eq!(tiers[0].values[0], Value::String("abalance".to_string()));
+    assert_eq!(tiers[0].values[1], Value::String("PAGED_COLUMN_SLICE".to_string()));
+    assert!(matches!(tiers[0].values[4], Value::Int8(chunks) if chunks >= 2));
+    assert!(matches!(tiers[0].values[5], Value::Int8(hits) if hits > 0));
+    // Row 1: ext_key -> SELECTIVE_HASH_DIR
+    assert_eq!(tiers[1].values[0], Value::String("ext_key".to_string()));
+    assert_eq!(tiers[1].values[1], Value::String("SELECTIVE_HASH_DIR".to_string()));
+    // Row 2: status -> LOW_CARD_GROUPED_BITMAP
+    assert_eq!(tiers[2].values[0], Value::String("status".to_string()));
+    assert_eq!(tiers[2].values[1], Value::String("LOW_CARD_GROUPED_BITMAP".to_string()));
+    assert_eq!(tiers[2].values[2], Value::Int8(expected_nulls));
+    assert_eq!(tiers[2].values[3], Value::Int8(4));
+
+    // Verify `EXPLAIN (STORAGE)` surfaces SMFI bloom filters & adaptive tiers:
+    let explain = db
+        .query("EXPLAIN (STORAGE) SELECT id FROM smfi_adapt WHERE status = 'HOLD'", &[])
+        .unwrap();
+    let explain_txt = explain
+        .iter()
+        .filter_map(|r| match r.values.first() {
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        explain_txt.contains("LOW_CARD_GROUPED_BITMAP"),
+        "EXPLAIN (STORAGE) should report adaptive SMFI tier, got:\n{explain_txt}"
+    );
+
+    // 3. On-the-fly morphing: inject 550 high-cardinality distinct values into `status` via fast PK UPDATEs!
+    for id in 1..=550_i32 {
+        db.execute_params(
+            "UPDATE smfi_adapt SET status = $1 WHERE id = $2",
+            &[Value::String(format!("UNIQ_STATUS_{id:04}")), Value::Int4(id)],
+        )
+        .unwrap();
+    }
+
+    // `status` must have morphed out of `LOW_CARD_GROUPED_BITMAP` on the fly with `tier_transitions >= 1`
+    // while still answering equality queries with 100% accuracy!
+    let morphed_row = db
+        .query("SELECT id FROM smfi_adapt WHERE status = 'UNIQ_STATUS_0549'", &[])
+        .unwrap();
+    assert_eq!(morphed_row.len(), 1);
+    assert_eq!(morphed_row[0].values[0], Value::Int4(549));
+
+    let status_tier_after = db
+        .query(
+            "SELECT index_tier, tier_transitions FROM pg_stat_smfi_tiers \
+             WHERE table_name = 'smfi_adapt' AND column_name = 'status'",
+            &[],
+        )
+        .unwrap();
+    assert_ne!(
+        status_tier_after[0].values[0],
+        Value::String("LOW_CARD_GROUPED_BITMAP".to_string()),
+        "status should have morphed out of LOW_CARD_GROUPED_BITMAP after cardinality surge"
+    );
+    assert!(
+        matches!(status_tier_after[0].values[1], Value::Int8(tr) if tr >= 1),
+        "expected tier_transitions >= 1, got {:?}",
+        status_tier_after[0].values
+    );
+
+    // 4. Unbounded sparse `row_id`s well past the old 2,000,000-row & 65,536-block caps:
+    db.execute("CREATE TABLE smfi_unbounded (id SERIAL PRIMARY KEY, region TEXT, score BIGINT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO smfi_unbounded (id, region, score) VALUES (75000000, 'MARS', 750)")
+        .unwrap();
+    for i in 1..=20_i64 {
+        let reg = if i % 2 == 0 { "'ORBIT'" } else { "NULL" };
+        db.execute(&format!(
+            "INSERT INTO smfi_unbounded (region, score) VALUES ({reg}, {})",
+            1_000 + i
+        ))
+        .unwrap();
+    }
+    for _ in 0..3 {
+        let hit = db
+            .query(
+                "SELECT score FROM smfi_unbounded WHERE region = 'ORBIT' ORDER BY id DESC LIMIT 1",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].values[0], Value::Int8(1_020));
+    }
+    let miss = db
+        .query("SELECT id FROM smfi_unbounded WHERE region = 'JUPITER'", &[])
+        .unwrap();
+    assert!(miss.is_empty());
+    let ub_stats = db
+        .query(
+            "SELECT has_bloom, has_zone_map FROM pg_stat_smfi \
+             WHERE table_name = 'smfi_unbounded' AND column_name = 'region'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(ub_stats.len(), 1);
+    assert_eq!(ub_stats[0].values[0], Value::Boolean(true));
+    assert_eq!(ub_stats[0].values[1], Value::Boolean(true));
+}
+
+#[test]
+fn smfi_v3_post_warmup_insert_autocommit_and_transactional_zero_false_negatives() {
+    let dir = TempDir::new().unwrap();
+    let db = EmbeddedDatabase::new(dir.path()).unwrap();
+
+    db.execute("CREATE TABLE smfi_ins (id INT PRIMARY KEY, code TEXT, grp TEXT)")
+        .unwrap();
+    for id in 1..=300_i32 {
+        db.execute(&format!(
+            "INSERT INTO smfi_ins VALUES ({id}, 'code_{id:04}', 'G{}')",
+            id % 3
+        ))
+        .unwrap();
+    }
+
+    // Warm both high-cardinality `code` (`SelectiveHashDirectory` + Bloom) and low-cardinality `grp` (`LowCardGroupedBitmap`).
+    for _ in 0..3 {
+        assert!(db
+            .query("SELECT id FROM smfi_ins WHERE code = 'never_existed'", &[])
+            .unwrap()
+            .is_empty());
+        assert!(!db
+            .query("SELECT id FROM smfi_ins WHERE grp = 'G1'", &[])
+            .unwrap()
+            .is_empty());
+    }
+
+    // 1. Fast autocommit single-row INSERT after SMFI warmup MUST NEVER be missed by Bloom or point index!
+    db.execute_params(
+        "INSERT INTO smfi_ins VALUES ($1, $2, $3)",
+        &[
+            Value::Int4(301),
+            Value::String("fresh_autocommit".to_string()),
+            Value::String("G_NEW_AUTO".to_string()),
+        ],
+    )
+    .unwrap();
+    let r_auto = db
+        .query("SELECT id FROM smfi_ins WHERE code = 'fresh_autocommit'", &[])
+        .unwrap();
+    assert_eq!(r_auto.len(), 1, "fast autocommit INSERT missed by warmed SMFI!");
+    assert_eq!(r_auto[0].values[0], Value::Int4(301));
+    let g_auto = db
+        .query("SELECT id FROM smfi_ins WHERE grp = 'G_NEW_AUTO'", &[])
+        .unwrap();
+    assert_eq!(g_auto.len(), 1);
+
+    // 2. Explicit session-transaction INSERT (`BEGIN ... INSERT ... COMMIT`) after SMFI warmup MUST NEVER be missed!
+    let sid = db
+        .create_session("postgres", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.execute_for_session(sid, "BEGIN").unwrap();
+    db.execute_params_for_session(
+        sid,
+        "INSERT INTO smfi_ins VALUES ($1, $2, $3)",
+        &[
+            Value::Int4(302),
+            Value::String("fresh_txn".to_string()),
+            Value::String("G_NEW_TXN".to_string()),
+        ],
+    )
+    .unwrap();
+    db.execute_for_session(sid, "COMMIT").unwrap();
+
+    let r_txn = db
+        .query("SELECT id FROM smfi_ins WHERE code = 'fresh_txn'", &[])
+        .unwrap();
+    assert_eq!(r_txn.len(), 1, "transactional INSERT missed by warmed SMFI!");
+    assert_eq!(r_txn[0].values[0], Value::Int4(302));
+
+    // 3. Multi-row batch INSERT after re-warming SMFI MUST NEVER be missed!
+    for _ in 0..3 {
+        let _ = db
+            .query("SELECT id FROM smfi_ins WHERE code = 'still_missing'", &[])
+            .unwrap();
+    }
+    db.execute("INSERT INTO smfi_ins VALUES (303, 'fresh_batch_1', 'G0'), (304, 'fresh_batch_2', 'G1')")
+        .unwrap();
+    let r_batch = db
+        .query("SELECT id FROM smfi_ins WHERE code = 'fresh_batch_2'", &[])
+        .unwrap();
+    assert_eq!(r_batch.len(), 1, "batch INSERT missed by warmed SMFI!");
+    assert_eq!(r_batch[0].values[0], Value::Int4(304));
+}
+
+#[test]
+fn smfi_v3_concurrent_m12_mixed_pk_select_and_fast_update_linearizability() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+
+    db.execute(
+        "CREATE TABLE m12_accounts (
+            aid INT PRIMARY KEY,
+            bid INT NOT NULL,
+            abalance BIGINT NOT NULL,
+            filler CHAR(84) NOT NULL
+        )",
+    )
+    .unwrap();
+
+    for chunk_start in (1..=5_000_i32).step_by(500) {
+        let chunk_end = (chunk_start + 499).min(5_000);
+        let mut values_sql = String::with_capacity(48 * 500);
+        for aid in chunk_start..=chunk_end {
+            if !values_sql.is_empty() {
+                values_sql.push(',');
+            }
+            values_sql.push_str(&format!("({aid}, 1, 1000, 'pad')"));
+        }
+        db.execute(&format!("INSERT INTO m12_accounts VALUES {values_sql}"))
+            .unwrap();
+    }
+
+    // Warm SMFI `PagedTypedColumnSlice` on `abalance`.
+    for aid in (1..=2_500_i32).step_by(100) {
+        let rows = db
+            .query_params("SELECT abalance FROM m12_accounts WHERE aid = $1", &[Value::Int4(aid)])
+            .unwrap();
+        assert_eq!(rows[0].values[0], Value::Int8(1_000));
+    }
+
+    let hits_before = match db
+        .query(
+            "SELECT point_proj_hits FROM pg_stat_smfi_tiers \
+             WHERE table_name = 'm12_accounts' AND column_name = 'abalance'",
+            &[],
+        )
+        .unwrap()
+        .first()
+        .map(|r| &r.values[0])
+    {
+        Some(Value::Int8(h)) => *h,
+        other => panic!("expected PAGED_COLUMN_SLICE tier for abalance, got {other:?}"),
+    };
+
+    // Run 12 concurrent workers doing 80% PK projected SELECT + 20% fast autocommit PK UPDATE (`+1`).
+    let barrier = Arc::new(std::sync::Barrier::new(12));
+    let mut handles = Vec::with_capacity(12);
+    for tid in 0..12_u64 {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut updates_done = 0_i64;
+            for step in 0..250_u64 {
+                let aid = (((tid * 397 + step * 31) % 5_000) + 1) as i32;
+                if step % 5 == 0 {
+                    let n = db
+                        .execute_params(
+                            "UPDATE m12_accounts SET abalance = abalance + 1 WHERE aid = $1",
+                            &[Value::Int4(aid)],
+                        )
+                        .unwrap();
+                    assert_eq!(n, 1);
+                    updates_done += 1;
+                } else {
+                    let rows = db
+                        .query_params("SELECT abalance FROM m12_accounts WHERE aid = $1", &[Value::Int4(aid)])
+                        .unwrap();
+                    assert_eq!(rows.len(), 1);
+                    match rows[0].values[0] {
+                        Value::Int8(v) => assert!(v >= 1_000, "corrupted abalance {v}"),
+                        ref other => panic!("unexpected value {other:?}"),
+                    }
+                }
+            }
+            updates_done
+        }));
+    }
+
+    let total_updates: i64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    let sum_rows = db.query("SELECT SUM(abalance) FROM m12_accounts", &[]).unwrap();
+    assert_eq!(
+        sum_rows[0].values[0],
+        Value::Int8(5_000 * 1_000 + total_updates),
+        "exact balance conservation violated under concurrent M12!"
+    );
+
+    let hits_after = match db
+        .query(
+            "SELECT point_proj_hits FROM pg_stat_smfi_tiers \
+             WHERE table_name = 'm12_accounts' AND column_name = 'abalance'",
+            &[],
+        )
+        .unwrap()[0]
+        .values[0]
+    {
+        Value::Int8(h) => h,
+        ref other => panic!("unexpected hits {other:?}"),
+    };
+    assert!(
+        hits_after > hits_before + 1_000,
+        "SMFI PagedTypedColumnSlice was invalidated under concurrency! before={hits_before}, after={hits_after}"
+    );
+}
+
+#[test]
+fn tpcb_concurrent_commit_elision_current_timestamp_and_m4_desc_tight_art() {
+    for (time_travel, elide) in [(true, true), (false, false)] {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.storage.path = Some(dir.path().to_path_buf());
+        cfg.storage.time_travel_enabled = time_travel;
+        cfg.storage.elide_latest_version = elide;
+        let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+
+        db.execute("CREATE TABLE tpcb_branches (bid INT PRIMARY KEY, bbalance BIGINT NOT NULL, filler CHAR(88))")
+            .unwrap();
+        db.execute(
+            "CREATE TABLE tpcb_tellers (tid INT PRIMARY KEY, bid INT NOT NULL, tbalance BIGINT NOT NULL, filler CHAR(84))",
+        )
+        .unwrap();
+        db.execute(
+            "CREATE TABLE tpcb_accounts (aid INT PRIMARY KEY, bid INT NOT NULL, abalance BIGINT NOT NULL, filler CHAR(84))",
+        )
+        .unwrap();
+        db.execute("CREATE TABLE tpcb_history (tid INT, bid INT, aid INT, delta BIGINT, mtime TIMESTAMP)")
+            .unwrap();
+
+        for bid in 1..=4_i32 {
+            db.execute(&format!("INSERT INTO tpcb_branches VALUES ({bid}, 0, 'b')"))
+                .unwrap();
+        }
+        for tid in 1..=16_i32 {
+            db.execute(&format!(
+                "INSERT INTO tpcb_tellers VALUES ({tid}, {}, 0, 't')",
+                ((tid - 1) % 4) + 1
+            ))
+            .unwrap();
+        }
+        for aid in 1..=400_i32 {
+            db.execute(&format!(
+                "INSERT INTO tpcb_accounts VALUES ({aid}, {}, 0, 'a')",
+                ((aid - 1) % 4) + 1
+            ))
+            .unwrap();
+        }
+
+        // If `time_travel` is enabled, pin a REPEATABLE READ session at the initial 0 state!
+        let rr_sid = if time_travel {
+            let sid = db
+                .create_session("postgres", heliosdb_nano::session::IsolationLevel::RepeatableRead)
+                .unwrap();
+            db.execute_for_session(sid, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .unwrap();
+            let init_b = db
+                .query_params_for_session(sid, "SELECT SUM(bbalance) FROM tpcb_branches", &[])
+                .unwrap();
+            assert_eq!(init_b[0].values[0], Value::Int8(0));
+            Some(sid)
+        } else {
+            None
+        };
+
+        // Spawn 8 concurrent TPC-B sessions executing the exact 5-statement transaction
+        // (including `CURRENT_TIMESTAMP` in `INSERT INTO tpcb_history`)!
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for worker in 0..8_i32 {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let sid = db
+                    .create_session("postgres", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+                    .unwrap();
+                barrier.wait();
+                let mut net_delta = 0_i64;
+                for iter in 0..40_i32 {
+                    let aid = ((worker * 47 + iter * 13) % 400) + 1;
+                    let tid = ((worker * 7 + iter * 3) % 16) + 1;
+                    let bid = ((tid - 1) % 4) + 1;
+                    let delta = i64::from((iter % 11) - 5) * 10 + 1;
+
+                    db.execute_for_session(sid, "BEGIN").unwrap();
+                    db.execute_params_for_session(
+                        sid,
+                        "UPDATE tpcb_accounts SET abalance = abalance + $1 WHERE aid = $2",
+                        &[Value::Int8(delta), Value::Int4(aid)],
+                    )
+                    .unwrap();
+                    let raw = db
+                        .query_params_for_session(
+                            sid,
+                            "SELECT abalance FROM tpcb_accounts WHERE aid = $1",
+                            &[Value::Int4(aid)],
+                        )
+                        .unwrap();
+                    assert_eq!(raw.len(), 1);
+                    db.execute_params_for_session(
+                        sid,
+                        "UPDATE tpcb_tellers SET tbalance = tbalance + $1 WHERE tid = $2",
+                        &[Value::Int8(delta), Value::Int4(tid)],
+                    )
+                    .unwrap();
+                    db.execute_params_for_session(
+                        sid,
+                        "UPDATE tpcb_branches SET bbalance = bbalance + $1 WHERE bid = $2",
+                        &[Value::Int8(delta), Value::Int4(bid)],
+                    )
+                    .unwrap();
+                    db.execute_params_for_session(
+                        sid,
+                        "INSERT INTO tpcb_history (tid, bid, aid, delta, mtime) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
+                        &[
+                            Value::Int4(tid),
+                            Value::Int4(bid),
+                            Value::Int4(aid),
+                            Value::Int8(delta),
+                        ],
+                    )
+                    .unwrap();
+                    db.execute_for_session(sid, "COMMIT").unwrap();
+                    net_delta += delta;
+                }
+                net_delta
+            }));
+        }
+
+        let expected_sum: i64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+
+        // Verify pinned REPEATABLE READ snapshot STILL sees 0 across all 320 overwrite commits!
+        if let Some(sid) = rr_sid {
+            let rr_b = db
+                .query_params_for_session(sid, "SELECT SUM(bbalance) FROM tpcb_branches", &[])
+                .unwrap();
+            assert_eq!(
+                rr_b[0].values[0],
+                Value::Int8(0),
+                "REPEATABLE READ lost pre-image across multi-overwrite commits!"
+            );
+            db.execute_for_session(sid, "COMMIT").unwrap();
+        }
+
+        let sum_a = db.query("SELECT SUM(abalance) FROM tpcb_accounts", &[]).unwrap()[0].values[0].clone();
+        let sum_t = db.query("SELECT SUM(tbalance) FROM tpcb_tellers", &[]).unwrap()[0].values[0].clone();
+        let sum_b = db.query("SELECT SUM(bbalance) FROM tpcb_branches", &[]).unwrap()[0].values[0].clone();
+        assert_eq!(sum_a, Value::Int8(expected_sum));
+        assert_eq!(sum_t, Value::Int8(expected_sum));
+        assert_eq!(sum_b, Value::Int8(expected_sum));
+
+        let hist_cnt = db
+            .query("SELECT COUNT(*) FROM tpcb_history WHERE mtime IS NOT NULL", &[])
+            .unwrap();
+        assert_eq!(hist_cnt[0].values[0], Value::Int8(8 * 40));
+
+        // Verify M4-DESC tight-bound ART + projected batch fetch:
+        let m4 = db
+            .query_params(
+                "SELECT aid, abalance FROM tpcb_accounts WHERE aid <= $1 ORDER BY aid DESC LIMIT 20",
+                &[Value::Int4(257)],
+            )
+            .unwrap();
+        assert_eq!(m4.len(), 20);
+        for (idx, row) in m4.iter().enumerate() {
+            assert_eq!(row.values[0], Value::Int4(257 - idx as i32));
+        }
+    }
+}
+
+#[test]
+fn smfi3_low_card_exact_count_limit_disjunction_and_pk_range_pruning() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+
+    db.execute(
+        "CREATE TABLE w7_smfi_test (
+            aid INT PRIMARY KEY,
+            region_grp TEXT,
+            payload TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+
+    // Populate 4,000 rows:
+    //  - aid % 10 == 0 => NULL (400 rows)
+    //  - aid % 3 == 0  => 'us-west'
+    //  - aid % 3 == 1  => 'eu-central'
+    //  - aid % 3 == 2  => 'ap-south'
+    let insert_sid = db
+        .create_session("postgres", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.execute_for_session(insert_sid, "BEGIN").unwrap();
+    for chunk_start in (1..=4_000_i32).step_by(200) {
+        let mut sql = String::from("INSERT INTO w7_smfi_test VALUES ");
+        let chunk_end = (chunk_start + 199).min(4_000);
+        for aid in chunk_start..=chunk_end {
+            if aid > chunk_start {
+                sql.push_str(", ");
+            }
+            if aid % 10 == 0 {
+                sql.push_str(&format!("({aid}, NULL, 'p-{aid}')"));
+            } else {
+                let reg = match aid % 3 {
+                    0 => "'us-west'",
+                    1 => "'eu-central'",
+                    _ => "'ap-south'",
+                };
+                sql.push_str(&format!("({aid}, {reg}, 'p-{aid}')"));
+            }
+        }
+        db.execute_for_session(insert_sid, &sql).unwrap();
+    }
+    db.execute_for_session(insert_sid, "COMMIT").unwrap();
+
+    // Ground truth counters from simple arithmetic:
+    let compute_expected = |rows: &[Option<String>]| -> (i64, i64, i64, i64, i64) {
+        let mut us = 0;
+        let mut nulls = 0;
+        let mut us_or_null = 0;
+        let mut us_le_1024 = 0;
+        let mut null_le_1024 = 0;
+        for (idx, reg) in rows.iter().enumerate() {
+            let aid = idx as i32 + 1;
+            let is_us = reg.as_deref() == Some("us-west");
+            let is_null = reg.is_none();
+            if is_us {
+                us += 1;
+                if aid <= 1024 {
+                    us_le_1024 += 1;
+                }
+            }
+            if is_null {
+                nulls += 1;
+                if aid <= 1024 {
+                    null_le_1024 += 1;
+                }
+            }
+            if is_us || is_null {
+                us_or_null += 1;
+            }
+        }
+        (us, nulls, us_or_null, us_le_1024, null_le_1024)
+    };
+
+    let mut ground: Vec<Option<String>> = (1..=4_000_i32)
+        .map(|aid| {
+            if aid % 10 == 0 {
+                None
+            } else {
+                Some(
+                    match aid % 3 {
+                        0 => "us-west",
+                        1 => "eu-central",
+                        _ => "ap-south",
+                    }
+                    .to_string(),
+                )
+            }
+        })
+        .collect();
+
+    let verify_all = |label: &str, ground: &[Option<String>]| {
+        let (exp_us, exp_null, exp_or, exp_us_1024, exp_null_1024) = compute_expected(ground);
+        // Repeat enough rounds so round 1..2 warms SMFI and round 3..4 hits hot LowCardGroupedBitmap!
+        for _ in 0..3 {
+            let c_us = db
+                .query("SELECT COUNT(*) FROM w7_smfi_test WHERE region_grp = 'us-west'", &[])
+                .unwrap();
+            assert_eq!(c_us[0].values[0], Value::Int8(exp_us), "{label} COUNT(*) eq");
+
+            let c_us_param = db
+                .query_params(
+                    "SELECT COUNT(*) FROM w7_smfi_test WHERE region_grp = $1",
+                    &[Value::String("us-west".into())],
+                )
+                .unwrap();
+            assert_eq!(
+                c_us_param[0].values[0],
+                Value::Int8(exp_us),
+                "{label} COUNT(*) param eq"
+            );
+
+            let c_null = db
+                .query("SELECT COUNT(*) FROM w7_smfi_test WHERE region_grp IS NULL", &[])
+                .unwrap();
+            assert_eq!(c_null[0].values[0], Value::Int8(exp_null), "{label} COUNT(*) IS NULL");
+
+            let c_or = db
+                .query(
+                    "SELECT COUNT(*) FROM w7_smfi_test WHERE region_grp = 'us-west' OR region_grp IS NULL",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(c_or[0].values[0], Value::Int8(exp_or), "{label} COUNT(*) OR");
+
+            let c_range = db
+                .query(
+                    "SELECT COUNT(*) FROM w7_smfi_test WHERE region_grp = 'us-west' AND aid <= 1024",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(c_range[0].values[0], Value::Int8(exp_us_1024), "{label} COUNT(*) range");
+
+            let lim_us = db
+                .query(
+                    "SELECT aid FROM w7_smfi_test WHERE region_grp = 'us-west' LIMIT 15",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(lim_us.len(), 15.min(exp_us as usize), "{label} LIMIT eq");
+            for r in &lim_us {
+                let Value::Int4(aid) = r.values[0] else {
+                    panic!("expected Int4 aid");
+                };
+                assert_eq!(ground[(aid - 1) as usize].as_deref(), Some("us-west"));
+            }
+
+            let lim_or = db
+                .query(
+                    "SELECT aid FROM w7_smfi_test WHERE region_grp IS NULL OR region_grp = 'eu-central' LIMIT 20",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(lim_or.len(), 20, "{label} LIMIT OR");
+            for r in &lim_or {
+                let Value::Int4(aid) = r.values[0] else {
+                    panic!("expected Int4 aid");
+                };
+                let val = ground[(aid - 1) as usize].as_deref();
+                assert!(val.is_none() || val == Some("eu-central"));
+            }
+
+            let proj_us = db
+                .query_params(
+                    "SELECT aid FROM w7_smfi_test WHERE region_grp = $1 AND aid <= 1024",
+                    &[Value::String("us-west".into())],
+                )
+                .unwrap();
+            assert_eq!(proj_us.len(), exp_us_1024 as usize, "{label} ART+SMFI eq");
+            for r in &proj_us {
+                let Value::Int4(aid) = r.values[0] else {
+                    panic!("expected Int4 aid");
+                };
+                assert!(aid <= 1024);
+                assert_eq!(ground[(aid - 1) as usize].as_deref(), Some("us-west"));
+            }
+
+            let proj_null = db
+                .query(
+                    "SELECT aid FROM w7_smfi_test WHERE region_grp IS NULL AND aid <= 1024",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(proj_null.len(), exp_null_1024 as usize, "{label} ART+SMFI IS NULL");
+            for r in &proj_null {
+                let Value::Int4(aid) = r.values[0] else {
+                    panic!("expected Int4 aid");
+                };
+                assert!(aid <= 1024);
+                assert!(ground[(aid - 1) as usize].is_none());
+            }
+        }
+    };
+
+    verify_all("initial", &ground);
+
+    // Live mutations across value_groups & null_group must keep SMFI 100% linearizable:
+    db.execute("UPDATE w7_smfi_test SET region_grp = NULL WHERE aid = 3")
+        .unwrap();
+    ground[2] = None;
+    db.execute("UPDATE w7_smfi_test SET region_grp = 'us-west' WHERE aid = 10")
+        .unwrap();
+    ground[9] = Some("us-west".into());
+    db.execute("UPDATE w7_smfi_test SET region_grp = 'ap-south' WHERE aid = 6")
+        .unwrap();
+    ground[5] = Some("ap-south".into());
+    db.execute("DELETE FROM w7_smfi_test WHERE aid = 9 OR aid = 20")
+        .unwrap();
+    ground[8] = Some("deleted".into());
+    ground[19] = Some("deleted".into());
+
+    verify_all("post-mutation", &ground);
+
+    // Cross-type literal matching and runtime error preservation across SMFI COUNT(*)/LIMIT/OR paths:
+    let cross = db
+        .query("SELECT COUNT(*) FROM w7_smfi_test WHERE aid = '1'", &[])
+        .unwrap();
+    assert_eq!(cross[0].values[0], Value::Int8(1));
+    assert!(
+        db.query(
+            "SELECT COUNT(*) FROM w7_smfi_test WHERE (1 / 0) = 1 AND region_grp = 'nonexistent'",
+            &[]
+        )
+        .is_err(),
+        "division by zero must never be swallowed by SMFI COUNT(*) short-circuit"
+    );
+    assert!(
+        db.query(
+            "SELECT aid FROM w7_smfi_test WHERE (1 / 0) = 1 AND region_grp = 'nonexistent' LIMIT 5",
+            &[]
+        )
+        .is_err(),
+        "division by zero must never be swallowed by SMFI LIMIT short-circuit"
+    );
+    assert!(
+        db.query(
+            "SELECT COUNT(*) FROM w7_smfi_test WHERE (1 / 0) = 1 OR region_grp = 'nonexistent'",
+            &[]
+        )
+        .is_err(),
+        "division by zero must never be swallowed by SMFI OR short-circuit"
+    );
+}
+
+#[test]
+fn contended_tpcb_striped_condvar_and_flag_only_dirty_tracker() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+
+    db.execute("CREATE TABLE ct_branches (bid INT PRIMARY KEY, bbalance BIGINT NOT NULL, filler CHAR(88))")
+        .unwrap();
+    db.execute(
+        "CREATE TABLE ct_tellers (tid INT PRIMARY KEY, bid INT NOT NULL, tbalance BIGINT NOT NULL, filler CHAR(84))",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE ct_accounts (aid INT PRIMARY KEY, bid INT NOT NULL, abalance BIGINT NOT NULL, filler CHAR(84))",
+    )
+    .unwrap();
+    db.execute("CREATE TABLE ct_history (tid INT, bid INT, aid INT, delta BIGINT, mtime TIMESTAMP)")
+        .unwrap();
+
+    for bid in 1..=4_i32 {
+        db.execute(&format!("INSERT INTO ct_branches VALUES ({bid}, 0, 'b')"))
+            .unwrap();
+    }
+    for tid in 1..=16_i32 {
+        db.execute(&format!(
+            "INSERT INTO ct_tellers VALUES ({tid}, {}, 0, 't')",
+            ((tid - 1) % 4) + 1
+        ))
+        .unwrap();
+    }
+    for aid in 1..=2_000_i32 {
+        db.execute(&format!(
+            "INSERT INTO ct_accounts VALUES ({aid}, {}, 0, 'a')",
+            ((aid - 1) % 4) + 1
+        ))
+        .unwrap();
+    }
+
+    const THREADS: usize = 16;
+    const TXNS_PER_THREAD: usize = 30;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+
+    for t in 0..THREADS {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let sid = db
+                .create_session("postgres", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+                .unwrap();
+            db.execute_for_session(sid, "SET synchronous_commit = off").unwrap();
+            barrier.wait();
+            let mut sum_delta = 0_i64;
+            for step in 0..TXNS_PER_THREAD {
+                let aid = (((t * 173 + step * 37) % 2_000) + 1) as i32;
+                let tid = ((t + step) % 16 + 1) as i32;
+                let bid = ((t + step) % 4 + 1) as i32;
+                let delta = ((t + step) % 11) as i64 - 5;
+
+                db.execute_for_session(sid, "BEGIN").unwrap();
+                db.execute_params_for_session(
+                    sid,
+                    "UPDATE ct_accounts SET abalance = abalance + $1 WHERE aid = $2",
+                    &[Value::Int8(delta), Value::Int4(aid)],
+                )
+                .unwrap();
+                let ab = db
+                    .query_params_for_session(
+                        sid,
+                        "SELECT abalance FROM ct_accounts WHERE aid = $1",
+                        &[Value::Int4(aid)],
+                    )
+                    .unwrap();
+                assert_eq!(ab.len(), 1);
+                db.execute_params_for_session(
+                    sid,
+                    "UPDATE ct_tellers SET tbalance = tbalance + $1 WHERE tid = $2",
+                    &[Value::Int8(delta), Value::Int4(tid)],
+                )
+                .unwrap();
+                db.execute_params_for_session(
+                    sid,
+                    "UPDATE ct_branches SET bbalance = bbalance + $1 WHERE bid = $2",
+                    &[Value::Int8(delta), Value::Int4(bid)],
+                )
+                .unwrap();
+                db.execute_params_for_session(
+                    sid,
+                    "INSERT INTO ct_history VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
+                    &[Value::Int4(tid), Value::Int4(bid), Value::Int4(aid), Value::Int8(delta)],
+                )
+                .unwrap();
+                db.execute_for_session(sid, "COMMIT").unwrap();
+                sum_delta += delta;
+            }
+            sum_delta
+        }));
+    }
+
+    let expected_sum: i64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    let sum_a = db.query("SELECT SUM(abalance) FROM ct_accounts", &[]).unwrap()[0].values[0].clone();
+    let sum_t = db.query("SELECT SUM(tbalance) FROM ct_tellers", &[]).unwrap()[0].values[0].clone();
+    let sum_b = db.query("SELECT SUM(bbalance) FROM ct_branches", &[]).unwrap()[0].values[0].clone();
+    assert_eq!(sum_a, Value::Int8(expected_sum));
+    assert_eq!(sum_t, Value::Int8(expected_sum));
+    assert_eq!(sum_b, Value::Int8(expected_sum));
+
+    let hist_cnt = db
+        .query("SELECT COUNT(*) FROM ct_history WHERE mtime IS NOT NULL", &[])
+        .unwrap();
+    assert_eq!(hist_cnt[0].values[0], Value::Int8((THREADS * TXNS_PER_THREAD) as i64));
+    assert!(db.is_dirty());
+}
+
+#[test]
+fn tpcb_pgwire_32_clients_small_worker_pool_no_starvation() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+
+    db.execute("CREATE TABLE st_branches (bid INT PRIMARY KEY, bbalance BIGINT NOT NULL, filler CHAR(88))")
+        .unwrap();
+    db.execute(
+        "CREATE TABLE st_tellers (tid INT PRIMARY KEY, bid INT NOT NULL, tbalance BIGINT NOT NULL, filler CHAR(84))",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE st_accounts (aid INT PRIMARY KEY, bid INT NOT NULL, abalance BIGINT NOT NULL, filler CHAR(84))",
+    )
+    .unwrap();
+    db.execute("CREATE TABLE st_history (tid INT, bid INT, aid INT, delta BIGINT)")
+        .unwrap();
+
+    for bid in 1..=8_i32 {
+        db.execute(&format!("INSERT INTO st_branches VALUES ({bid}, 0, 'b')"))
+            .unwrap();
+    }
+    for tid in 1..=32_i32 {
+        db.execute(&format!(
+            "INSERT INTO st_tellers VALUES ({tid}, {}, 0, 't')",
+            ((tid - 1) % 8) + 1
+        ))
+        .unwrap();
+    }
+    for aid in 1..=400_i32 {
+        db.execute(&format!(
+            "INSERT INTO st_accounts VALUES ({aid}, {}, 0, 'a')",
+            ((aid - 1) % 8) + 1
+        ))
+        .unwrap();
+    }
+
+    // Small 4-worker server runtime with 32 concurrent contending PGWire clients:
+    // without `off_worker` in `LockManager::acquire_lock`, contended waiters pin
+    // async worker threads and starve the lock-holder's `INSERT`/`COMMIT` packets.
+    heliosdb_nano::runtime_offload::enable_for_server();
+    let srv_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = srv_rt.block_on(serve_pg(Arc::clone(&db)));
+
+    let cli_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let net_delta = cli_rt.block_on(async {
+        let mut joins = Vec::with_capacity(32);
+        let ready = Arc::new(tokio::sync::Barrier::new(32));
+        for w in 0..32_usize {
+            let ready = Arc::clone(&ready);
+            let conn_str = format!("host=127.0.0.1 port={port} user=postgres dbname=postgres");
+            joins.push(tokio::spawn(async move {
+                let (c, conn) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                c.batch_execute("SET synchronous_commit = off").await.unwrap();
+                let s_ua = c
+                    .prepare("UPDATE st_accounts SET abalance = abalance + $1 WHERE aid = $2")
+                    .await
+                    .unwrap();
+                let s_sa = c
+                    .prepare("SELECT abalance FROM st_accounts WHERE aid = $1")
+                    .await
+                    .unwrap();
+                let s_ut = c
+                    .prepare("UPDATE st_tellers SET tbalance = tbalance + $1 WHERE tid = $2")
+                    .await
+                    .unwrap();
+                let s_ub = c
+                    .prepare("UPDATE st_branches SET bbalance = bbalance + $1 WHERE bid = $2")
+                    .await
+                    .unwrap();
+                let s_ih = c
+                    .prepare("INSERT INTO st_history VALUES ($1, $2, $3, $4)")
+                    .await
+                    .unwrap();
+                ready.wait().await;
+                let mut sum = 0_i64;
+                for step in 0..8_usize {
+                    let aid = i32::try_from(((w * 29 + step * 17) % 400) + 1).unwrap();
+                    let tid = i32::try_from(((w + step) % 32) + 1).unwrap();
+                    let bid = ((tid - 1) / 4) + 1;
+                    let delta = if step % 2 == 0 { 11_i64 } else { -3_i64 };
+                    c.batch_execute("BEGIN").await.unwrap();
+                    c.execute(&s_ua, &[&delta, &aid]).await.unwrap();
+                    let row = c.query_one(&s_sa, &[&aid]).await.unwrap();
+                    let _: i64 = row.get(0);
+                    c.execute(&s_ut, &[&delta, &tid]).await.unwrap();
+                    c.execute(&s_ub, &[&delta, &bid]).await.unwrap();
+                    c.execute(&s_ih, &[&tid, &bid, &aid, &delta]).await.unwrap();
+                    c.batch_execute("COMMIT").await.unwrap();
+                    sum += delta;
+                }
+                sum
+            }));
+        }
+        let mut total = 0_i64;
+        for j in joins {
+            total += j.await.unwrap();
+        }
+        total
+    });
+
+    let sum_a = db.query("SELECT SUM(abalance) FROM st_accounts", &[]).unwrap()[0].values[0].clone();
+    let sum_t = db.query("SELECT SUM(tbalance) FROM st_tellers", &[]).unwrap()[0].values[0].clone();
+    let sum_b = db.query("SELECT SUM(bbalance) FROM st_branches", &[]).unwrap()[0].values[0].clone();
+    assert_eq!(sum_a, Value::Int8(net_delta));
+    assert_eq!(sum_t, Value::Int8(net_delta));
+    assert_eq!(sum_b, Value::Int8(net_delta));
+    let hist = db.query("SELECT COUNT(*), SUM(delta) FROM st_history", &[]).unwrap();
+    assert_eq!(hist[0].values[0], Value::Int8(32 * 8));
+    assert_eq!(hist[0].values[1], Value::Int8(net_delta));
+}

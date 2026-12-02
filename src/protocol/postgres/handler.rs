@@ -1579,10 +1579,15 @@ where
     /// PostgreSQL client ever talks to.
     pub(super) async fn dispatch_message(&mut self, msg: FrontendMessage) -> Result<()> {
         let wait_for_sync = Self::message_requires_sync_after_error(&msg);
-        let stmt_sql: Option<String> = match &msg {
-            FrontendMessage::Query { query } | FrontendMessage::Parse { query, .. } => Some(query.clone()),
-            FrontendMessage::Execute { portal_name, .. } => self.prepared_statements.portal_query(portal_name),
-            _ => None,
+        enum LazyErrSql {
+            None,
+            Owned(String),
+            Portal(String),
+        }
+        let err_sql = match &msg {
+            FrontendMessage::Query { query } | FrontendMessage::Parse { query, .. } => LazyErrSql::Owned(query.clone()),
+            FrontendMessage::Execute { portal_name, .. } => LazyErrSql::Portal(portal_name.clone()),
+            _ => LazyErrSql::None,
         };
         // Spec P2.1: each message is one client request with its own slot
         // for a commit its standbys did not confirm (`sync_timeout_action =
@@ -1591,7 +1596,16 @@ where
         let handled = crate::storage::replication_wait::report_scope(self.handle_message(msg)).await;
         if let Err(e) = handled {
             tracing::error!("Error handling message: {}", e);
-            self.send_error_for_query_with_sql(&e, wait_for_sync, stmt_sql.as_deref())
+            let resolved_portal_sql = match &err_sql {
+                LazyErrSql::Portal(name) => self.prepared_statements.portal_query(name),
+                _ => None,
+            };
+            let stmt_sql_ref: Option<&str> = match &err_sql {
+                LazyErrSql::Owned(s) => Some(s.as_str()),
+                LazyErrSql::Portal(_) => resolved_portal_sql.as_deref(),
+                LazyErrSql::None => None,
+            };
+            self.send_error_for_query_with_sql(&e, wait_for_sync, stmt_sql_ref)
                 .await?;
             if wait_for_sync {
                 self.awaiting_sync_after_error = true;
@@ -2314,6 +2328,34 @@ where
     /// Parse/Bind/Execute/Sync pipeline through the same dispatch the main
     /// loop uses (the loop is just `read_message` → `handle_message`).
     pub(super) async fn handle_message(&mut self, msg: FrontendMessage) -> Result<()> {
+        if self.authenticated {
+            match msg {
+                FrontendMessage::Bind {
+                    portal_name,
+                    statement_name,
+                    param_formats,
+                    params,
+                    result_formats,
+                } => {
+                    return self
+                        .handle_bind_extended(portal_name, statement_name, param_formats, params, result_formats)
+                        .await;
+                }
+                FrontendMessage::Sync => {
+                    return self.send_ready_for_query().await;
+                }
+                FrontendMessage::Flush => {
+                    return self.flush().await;
+                }
+                FrontendMessage::Close { target, name } => {
+                    return self.handle_close(target, name).await;
+                }
+                FrontendMessage::Terminate => {
+                    return Ok(());
+                }
+                other => return Box::pin(self.handle_message_inner(other)).await,
+            }
+        }
         Box::pin(self.handle_message_inner(msg)).await
     }
 

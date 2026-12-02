@@ -62,7 +62,7 @@
 //! shard the shard's mutex is taken before the wait graph's, never the other way.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar, Mutex};
@@ -80,7 +80,7 @@ fn now_unix_micros() -> i64 {
 }
 
 /// How many independently locked maps the rows are spread over.
-const SHARDS: usize = 64;
+const SHARDS: usize = 256;
 
 /// How many change epochs the tables are spread over.
 const EPOCH_SLOTS: usize = 1024;
@@ -287,6 +287,8 @@ pub struct RowLocks {
     /// Waiter -> the owner it waits for: edges of the wait graph, while contended.
     waits_for: Mutex<HashMap<u64, u64>>,
     epochs: Box<[AtomicU64]>,
+    /// Change epoch counting ONLY mutations that did NOT update SMFI in-place.
+    untracked_epochs: Box<[AtomicU64]>,
     /// Acquisitions that had to wait. A test surface.
     contended: AtomicU64,
     /// Waits refused as deadlocks. A test surface.
@@ -296,6 +298,7 @@ pub struct RowLocks {
     /// it may run. A statement on that thread waiting for one of its rows would wait
     /// for itself.
     thread_bound: Mutex<HashMap<u64, u64>>,
+    has_thread_bound: AtomicUsize,
 }
 
 impl Default for RowLocks {
@@ -311,24 +314,39 @@ impl RowLocks {
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             waits_for: Mutex::new(HashMap::new()),
             epochs: (0..EPOCH_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            untracked_epochs: (0..EPOCH_SLOTS).map(|_| AtomicU64::new(0)).collect(),
             contended: AtomicU64::new(0),
             deadlocks: AtomicU64::new(0),
             thread_bound: Mutex::new(HashMap::new()),
+            has_thread_bound: AtomicUsize::new(0),
         }
     }
 
     /// `owner` can only be ended by the calling thread (see `thread_bound`).
     pub fn bind_owner_to_this_thread(&self, owner: u64) {
-        self.thread_bound.lock().insert(owner, current_thread_token());
+        let mut guard = self.thread_bound.lock();
+        if guard.insert(owner, current_thread_token()).is_none() {
+            self.has_thread_bound.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// `owner` ended.
     pub fn unbind_owner(&self, owner: u64) {
-        self.thread_bound.lock().remove(&owner);
+        if self.has_thread_bound.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self.thread_bound.lock();
+        if guard.remove(&owner).is_some() {
+            self.has_thread_bound.fetch_sub(1, Ordering::Release);
+        }
     }
 
     /// Is `holder` an owner only this thread can end? Asked on contention only.
+    #[inline]
     fn held_by_this_thread(&self, holder: u64) -> bool {
+        if self.has_thread_bound.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.thread_bound.lock().get(&holder) == Some(&current_thread_token())
     }
 
@@ -391,7 +409,28 @@ impl RowLocks {
     /// locks are released (module documentation).
     #[inline]
     pub fn note_rows_changed(&self, table: &str) {
+        let hash = table_hash(table);
+        self.epoch_slot_of(hash).fetch_add(1, Ordering::SeqCst);
+        self.untracked_epoch_slot_of(hash).fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Rows of `table` changed AND SMFI updated its in-memory structures in-place
+    /// before releasing the row lock, so `untracked_epochs` stays unchanged.
+    #[inline]
+    pub fn note_rows_changed_smfi_tracked(&self, table: &str) {
         self.epoch_slot(table).fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Monotonic counter of main-branch mutations on `table` that bypassed SMFI in-place maintenance.
+    #[inline]
+    pub fn untracked_table_epoch(&self, table: &str) -> u64 {
+        self.untracked_epoch_slot_of(table_hash(table)).load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    #[allow(clippy::indexing_slicing)]
+    fn untracked_epoch_slot_of(&self, hash: u64) -> &AtomicU64 {
+        &self.untracked_epochs[(hash % EPOCH_SLOTS as u64) as usize]
     }
 
     /// Acquisitions that had to wait, so far.
@@ -402,6 +441,18 @@ impl RowLocks {
     /// Waits refused as deadlocks, so far.
     pub fn deadlocks(&self) -> u64 {
         self.deadlocks.load(Ordering::Relaxed)
+    }
+
+    /// Non-blocking check whether `(table, row_id)` is currently locked by any owner other than `owner`.
+    #[inline]
+    pub fn is_row_locked_by_other(&self, table: &str, row_id: u64, owner: u64) -> bool {
+        let key = RowKey::new(table, row_id);
+        let state = self.shard(key).state.lock();
+        match state.rows.get(&key) {
+            None => false,
+            Some(LockHolders::Exclusive { owner: holder, .. }) => *holder != owner,
+            Some(LockHolders::Shared(list)) => list.iter().any(|&(h, _)| h != owner),
+        }
     }
 
     /// Lock row `row_id` of `table` for `owner`, waiting for another owner's hold to
@@ -546,6 +597,7 @@ impl RowLocks {
                 mode,
                 wait_start_us: wait_started_us,
             });
+            let mut last_recorded_blocker: Option<u64> = None;
             let outcome = loop {
                 if let Some(acquired) = Self::try_acquire_in_shard(&mut state, owner, key, mode) {
                     break Ok(acquired);
@@ -577,15 +629,25 @@ impl RowLocks {
                          {table}"
                     )));
                 }
-                if blockers.iter().any(|&h| self.closes_cycle(owner, h)) {
+                if blockers.len() > 1 || last_recorded_blocker != Some(first_blocker) {
+                    if blockers.iter().any(|&h| self.closes_cycle(owner, h)) {
+                        self.deadlocks.fetch_add(1, Ordering::Relaxed);
+                        break Err(Error::deadlock(format!(
+                            "detected deadlock: waiting for row {row_id} of table {table}, held by a transaction that \
+                             waits, directly or through others, for a row this one holds; retry the transaction"
+                        )));
+                    }
+                    if blockers.len() > 1 {
+                        let _ = self.closes_cycle(owner, first_blocker);
+                    }
+                    last_recorded_blocker = Some(first_blocker);
+                } else if self.chain_reaches_owner(first_blocker, owner) {
                     self.deadlocks.fetch_add(1, Ordering::Relaxed);
                     break Err(Error::deadlock(format!(
                         "detected deadlock: waiting for row {row_id} of table {table}, held by a transaction that \
                          waits, directly or through others, for a row this one holds; retry the transaction"
                     )));
                 }
-                // Record representative edge to `first_blocker` for subsequent deadlock checks.
-                let _ = self.closes_cycle(owner, first_blocker);
                 let waited = started.elapsed();
                 if waited >= bounds.lock_timeout {
                     break Err(Error::row_lock_timeout(table, row_id, waited));
@@ -601,8 +663,13 @@ impl RowLocks {
             if let Some(pos) = state.waiters.iter().position(|w| w.owner == owner && w.key == key) {
                 state.waiters.swap_remove(pos);
             }
+            if outcome.is_err() && state.waiting > 0 {
+                shard.released.notify_all();
+            }
             drop(state);
-            self.waits_for.lock().remove(&owner);
+            if last_recorded_blocker.is_some() {
+                self.waits_for.lock().remove(&owner);
+            }
             outcome
         })
     }
@@ -616,6 +683,22 @@ impl RowLocks {
         for _ in 0..MAX_WAIT_CHAIN {
             if current == owner {
                 graph.remove(&owner);
+                return true;
+            }
+            match graph.get(&current) {
+                Some(next) => current = *next,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Check if `holder`'s wait chain now reaches `owner` without mutating `waits_for`.
+    fn chain_reaches_owner(&self, holder: u64, owner: u64) -> bool {
+        let graph = self.waits_for.lock();
+        let mut current = holder;
+        for _ in 0..MAX_WAIT_CHAIN {
+            if current == owner {
                 return true;
             }
             match graph.get(&current) {
@@ -652,8 +735,17 @@ impl RowLocks {
         if remove_entry {
             state.rows.remove(&key);
         }
-        if released_any && state.waiting > 0 {
-            shard.released.notify_all();
+        if released_any && state.waiting > 0 && state.waiters.iter().any(|w| w.key == key) {
+            let single_exclusive_wakeup = remove_entry
+                && state
+                    .waiters
+                    .iter()
+                    .all(|w| w.key == key && w.mode == RowLockMode::Update);
+            if single_exclusive_wakeup {
+                shard.released.notify_one();
+            } else {
+                shard.released.notify_all();
+            }
         }
     }
 

@@ -33,16 +33,26 @@
 
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 pub(crate) const VMETA_PREFIX: &str = "vmeta:";
 
+/// Maximum rows per COPY interval for which we allocate the 1-bit-per-row
+/// in-process untouched tracker (~8 MiB at 67M rows; 125 KiB at 1M rows).
+const MAX_FRESH_BITSET_ROWS: u64 = 67_108_864;
+
 /// One durable marker over a contiguous row-id range inserted at `ts`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Interval {
     first: u64,
     last: u64,
     ts: u64,
+    /// Present only for intervals created by live `COPY` in the current process.
+    /// A `0` bit means `(table, row_id)` has never been claimed by any pre-history
+    /// materializer since `COPY` wrote it, proving `v_idx:` has no entry without
+    /// needing a negative `total_order_seek` RocksDB iterator scan.
+    fresh_touched: Option<Arc<[AtomicU64]>>,
 }
 
 /// In-memory index of live COPY markers, keyed by table.
@@ -110,17 +120,32 @@ impl CopyMarkers {
 
     /// Record a marker in the in-memory index (call after the durable write).
     pub(crate) fn insert(&self, table: &str, first: u64, last: u64, ts: u64) {
+        self.insert_inner(table, first, last, ts, true);
+    }
+
+    fn insert_inner(&self, table: &str, first: u64, last: u64, ts: u64, live_fresh: bool) {
+        let fresh_touched = if live_fresh && last >= first && (last - first) < MAX_FRESH_BITSET_ROWS {
+            let count = (last - first + 1) as usize;
+            let words = count.div_ceil(64);
+            let vec: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+            Some(Arc::from(vec))
+        } else {
+            None
+        };
         let mut g = self.by_table.write();
-        g.entry(table.to_string())
-            .or_default()
-            .push(Interval { first, last, ts });
+        g.entry(table.to_string()).or_default().push(Interval {
+            first,
+            last,
+            ts,
+            fresh_touched,
+        });
         self.any.store(true, Ordering::Relaxed);
     }
 
     /// Load one marker record found during the open-time `vmeta:` scan.
     pub(crate) fn load_record(&self, key: &[u8], value: &[u8]) {
         if let Some((table, first, last, ts)) = Self::parse_marker(key, value) {
-            self.insert(&table, first, last, ts);
+            self.insert_inner(&table, first, last, ts, false);
         }
     }
 
@@ -162,7 +187,7 @@ impl CopyMarkers {
         if value.len() != 8 || first > last || table.is_empty() {
             return Err(crate::Error::storage("invalid COPY visibility marker interval"));
         }
-        self.insert(&table, first, last, ts);
+        self.insert_inner(&table, first, last, ts, false);
         Ok(())
     }
 
@@ -189,6 +214,28 @@ impl CopyMarkers {
             .iter()
             .find(|iv| row_id >= iv.first && row_id <= iv.last)
             .map(|iv| iv.ts)
+    }
+
+    /// Atomically claim `(table, row_id)` if it belongs to a live in-process `COPY`
+    /// interval and has never been claimed since `COPY` inserted it. Returns
+    /// `Some(marker_ts)` at most once per `row_id`, avoiding a negative RocksDB
+    /// `v_idx:` `total_order_seek` iterator probe on first mutation.
+    pub(crate) fn claim_untouched_live_copy_ts(&self, table: &str, row_id: u64) -> Option<u64> {
+        if self.is_empty() {
+            return None;
+        }
+        let g = self.by_table.read();
+        let intervals = g.get(table)?;
+        let iv = intervals.iter().find(|iv| row_id >= iv.first && row_id <= iv.last)?;
+        let bits = iv.fresh_touched.as_ref()?;
+        let offset = (row_id - iv.first) as usize;
+        let word = bits.get(offset >> 6)?;
+        let mask = 1u64 << (offset & 63);
+        if (word.fetch_or(mask, Ordering::AcqRel) & mask) == 0 {
+            Some(iv.ts)
+        } else {
+            None
+        }
     }
 }
 

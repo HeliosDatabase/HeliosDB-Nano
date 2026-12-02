@@ -111,7 +111,7 @@ impl EmbeddedDatabase {
         if let Some(scoped) = crate::session_scoped_state_tls() {
             crate::shard::pins::check(&scoped, &self.storage, sql)?;
         }
-        if access::nothing_to_check() {
+        if access::current_is_unconditional_superuser(&self.storage) {
             return Ok(());
         }
         let Some(gate) = gate::Gate::current(&self.storage)? else {
@@ -175,7 +175,7 @@ impl EmbeddedDatabase {
         if let Some(scoped) = crate::session_scoped_state_tls() {
             crate::shard::pins::check(&scoped, &self.storage, sql)?;
         }
-        if access::nothing_to_check() {
+        if access::current_is_unconditional_superuser(&self.storage) {
             return Ok(());
         }
         let _search_path = if crate::SESSION_SCHEMA_OVERRIDE_ACTIVE.with(std::cell::Cell::get) {

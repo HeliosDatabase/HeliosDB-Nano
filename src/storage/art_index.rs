@@ -1193,7 +1193,7 @@ impl AdaptiveRadixTree {
         limit: Option<usize>,
     ) -> Vec<(Vec<u8>, RowId)> {
         let mut out = Vec::new();
-        self.scan_dir_inner(lower, upper, ascending, limit, |key, row_id| {
+        self.scan_dir_inner(lower, upper, ascending, limit, true, |key, row_id| {
             out.push((key.to_vec(), row_id));
         });
         out
@@ -1211,7 +1211,7 @@ impl AdaptiveRadixTree {
             Some(cap) => Vec::with_capacity(cap.min(256)),
             None => Vec::new(),
         };
-        self.scan_dir_inner(lower, upper, ascending, limit, |_, row_id| {
+        self.scan_dir_inner(lower, upper, ascending, limit, false, |_, row_id| {
             out.push(row_id);
         });
         out
@@ -1254,12 +1254,10 @@ impl AdaptiveRadixTree {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn scan_node_lazy<F>(
+    /// Fast zero-key, zero-comparison interior subtree traversal once `(lo_tight, hi_tight)`
+    /// are both `false` and the caller only needs `RowId`s (`range_scan_row_ids`).
+    fn emit_unbounded_row_ids<F>(
         node: &ArtNode,
-        key_buf: &mut Vec<u8>,
-        lower: Option<(&[u8], bool)>,
-        upper: Option<(&[u8], bool)>,
         ascending: bool,
         cap: usize,
         emitted: &mut usize,
@@ -1272,7 +1270,317 @@ impl AdaptiveRadixTree {
             return;
         }
         if let ArtNode::Leaf(leaf) = node {
-            if Self::key_in_range(&leaf.key, lower, upper) {
+            if ascending {
+                for v in leaf.values_iter() {
+                    emit(&[], v);
+                    *emitted += 1;
+                    if *emitted >= cap {
+                        return;
+                    }
+                }
+            } else {
+                for &v in leaf.extra.iter().rev().chain(std::iter::once(&leaf.primary)) {
+                    emit(&[], v);
+                    *emitted += 1;
+                    if *emitted >= cap {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        if depth >= 48 {
+            enum RawFrame<'a> {
+                Node(&'a ArtNode),
+                Values(&'a [RowId]),
+            }
+            let mut stack: Vec<RawFrame<'_>> = Vec::with_capacity(32);
+            stack.push(RawFrame::Node(node));
+            while let Some(frame) = stack.pop() {
+                if *emitted >= cap {
+                    break;
+                }
+                match frame {
+                    RawFrame::Values(vals) => {
+                        if ascending {
+                            for &v in vals {
+                                emit(&[], v);
+                                *emitted += 1;
+                                if *emitted >= cap {
+                                    break;
+                                }
+                            }
+                        } else {
+                            for &v in vals.iter().rev() {
+                                emit(&[], v);
+                                *emitted += 1;
+                                if *emitted >= cap {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    RawFrame::Node(cur) => match cur {
+                        ArtNode::Leaf(leaf) => {
+                            if ascending {
+                                for v in leaf.values_iter() {
+                                    emit(&[], v);
+                                    *emitted += 1;
+                                    if *emitted >= cap {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                for &v in leaf.extra.iter().rev().chain(std::iter::once(&leaf.primary)) {
+                                    emit(&[], v);
+                                    *emitted += 1;
+                                    if *emitted >= cap {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        other => {
+                            let hdr = other.header();
+                            if !ascending && !hdr.values.is_empty() {
+                                stack.push(RawFrame::Values(&hdr.values));
+                            }
+                            match other {
+                                ArtNode::Node4(n) => {
+                                    let mut small: [Option<(u8, &ArtNode)>; 4] = [None; 4];
+                                    let mut len = 0usize;
+                                    for (b, c) in n.iter_children() {
+                                        if let Some(slot) = small.get_mut(len) {
+                                            *slot = Some((b, c));
+                                            len += 1;
+                                        }
+                                    }
+                                    if let Some(used) = small.get_mut(..len) {
+                                        used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                                        if ascending {
+                                            for item in used.iter().rev().flatten() {
+                                                stack.push(RawFrame::Node(item.1));
+                                            }
+                                        } else {
+                                            for item in used.iter().flatten() {
+                                                stack.push(RawFrame::Node(item.1));
+                                            }
+                                        }
+                                    }
+                                }
+                                ArtNode::Node16(n) => {
+                                    let mut small: [Option<(u8, &ArtNode)>; 16] = [None; 16];
+                                    let mut len = 0usize;
+                                    for (b, c) in n.iter_children() {
+                                        if let Some(slot) = small.get_mut(len) {
+                                            *slot = Some((b, c));
+                                            len += 1;
+                                        }
+                                    }
+                                    if let Some(used) = small.get_mut(..len) {
+                                        used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                                        if ascending {
+                                            for item in used.iter().rev().flatten() {
+                                                stack.push(RawFrame::Node(item.1));
+                                            }
+                                        } else {
+                                            for item in used.iter().flatten() {
+                                                stack.push(RawFrame::Node(item.1));
+                                            }
+                                        }
+                                    }
+                                }
+                                ArtNode::Node48(n) => {
+                                    if ascending {
+                                        for key in (0..256u16).rev() {
+                                            if let Some(child) = n.get_child(key as u8) {
+                                                stack.push(RawFrame::Node(child));
+                                            }
+                                        }
+                                    } else {
+                                        for (_, child) in n.iter_children() {
+                                            stack.push(RawFrame::Node(child));
+                                        }
+                                    }
+                                }
+                                ArtNode::Node256(n) => {
+                                    if ascending {
+                                        for key in (0..256u16).rev() {
+                                            if let Some(child) = n.get_child(key as u8) {
+                                                stack.push(RawFrame::Node(child));
+                                            }
+                                        }
+                                    } else {
+                                        for (_, child) in n.iter_children() {
+                                            stack.push(RawFrame::Node(child));
+                                        }
+                                    }
+                                }
+                                ArtNode::Leaf(_) => {}
+                            }
+                            if ascending && !hdr.values.is_empty() {
+                                stack.push(RawFrame::Values(&hdr.values));
+                            }
+                        }
+                    },
+                }
+            }
+            return;
+        }
+
+        let header = node.header();
+        if ascending && !header.values.is_empty() {
+            for &v in &header.values {
+                emit(&[], v);
+                *emitted += 1;
+                if *emitted >= cap {
+                    return;
+                }
+            }
+        }
+
+        match node {
+            ArtNode::Node4(n) => {
+                let mut small: [Option<(u8, &ArtNode)>; 4] = [None; 4];
+                let mut len = 0usize;
+                for (b, c) in n.iter_children() {
+                    if let Some(slot) = small.get_mut(len) {
+                        *slot = Some((b, c));
+                        len += 1;
+                    }
+                }
+                if let Some(used) = small.get_mut(..len) {
+                    used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                    if ascending {
+                        for &(_, c) in used.iter().flatten() {
+                            Self::emit_unbounded_row_ids(c, ascending, cap, emitted, depth + 1, emit);
+                            if *emitted >= cap {
+                                return;
+                            }
+                        }
+                    } else {
+                        for &(_, c) in used.iter().rev().flatten() {
+                            Self::emit_unbounded_row_ids(c, ascending, cap, emitted, depth + 1, emit);
+                            if *emitted >= cap {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            ArtNode::Node16(n) => {
+                let mut small: [Option<(u8, &ArtNode)>; 16] = [None; 16];
+                let mut len = 0usize;
+                for (b, c) in n.iter_children() {
+                    if let Some(slot) = small.get_mut(len) {
+                        *slot = Some((b, c));
+                        len += 1;
+                    }
+                }
+                if let Some(used) = small.get_mut(..len) {
+                    used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                    if ascending {
+                        for &(_, c) in used.iter().flatten() {
+                            Self::emit_unbounded_row_ids(c, ascending, cap, emitted, depth + 1, emit);
+                            if *emitted >= cap {
+                                return;
+                            }
+                        }
+                    } else {
+                        for &(_, c) in used.iter().rev().flatten() {
+                            Self::emit_unbounded_row_ids(c, ascending, cap, emitted, depth + 1, emit);
+                            if *emitted >= cap {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            ArtNode::Node48(n) => {
+                if ascending {
+                    for key in 0..256u16 {
+                        if let Some(child) = n.get_child(key as u8) {
+                            Self::emit_unbounded_row_ids(child, ascending, cap, emitted, depth + 1, emit);
+                            if *emitted >= cap {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    for key in (0..256u16).rev() {
+                        if let Some(child) = n.get_child(key as u8) {
+                            Self::emit_unbounded_row_ids(child, ascending, cap, emitted, depth + 1, emit);
+                            if *emitted >= cap {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            ArtNode::Node256(n) => {
+                if ascending {
+                    for key in 0..256u16 {
+                        if let Some(child) = n.get_child(key as u8) {
+                            Self::emit_unbounded_row_ids(child, ascending, cap, emitted, depth + 1, emit);
+                            if *emitted >= cap {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    for key in (0..256u16).rev() {
+                        if let Some(child) = n.get_child(key as u8) {
+                            Self::emit_unbounded_row_ids(child, ascending, cap, emitted, depth + 1, emit);
+                            if *emitted >= cap {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            ArtNode::Leaf(_) => {}
+        }
+
+        if !ascending && !header.values.is_empty() && *emitted < cap {
+            for &v in header.values.iter().rev() {
+                emit(&[], v);
+                *emitted += 1;
+                if *emitted >= cap {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_node_lazy<F>(
+        node: &ArtNode,
+        key_buf: &mut Vec<u8>,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        lo_tight: bool,
+        hi_tight: bool,
+        need_key: bool,
+        ascending: bool,
+        cap: usize,
+        emitted: &mut usize,
+        depth: usize,
+        emit: &mut F,
+    ) where
+        F: FnMut(&[u8], RowId),
+    {
+        if *emitted >= cap {
+            return;
+        }
+        if !lo_tight && !hi_tight && !need_key {
+            Self::emit_unbounded_row_ids(node, ascending, cap, emitted, depth, emit);
+            return;
+        }
+        let lo_eff = lo_tight.then_some(lower).flatten();
+        let hi_eff = hi_tight.then_some(upper).flatten();
+        if let ArtNode::Leaf(leaf) = node {
+            if (!lo_tight && !hi_tight) || Self::key_in_range(&leaf.key, lo_eff, hi_eff) {
                 if ascending {
                     for v in leaf.values_iter() {
                         emit(&leaf.key, v);
@@ -1295,19 +1603,20 @@ impl AdaptiveRadixTree {
         }
 
         if depth >= 48 {
-            Self::scan_subtree_stack(node, key_buf, lower, upper, ascending, cap, emitted, emit);
+            Self::scan_subtree_stack(node, key_buf, lo_eff, hi_eff, ascending, cap, emitted, emit);
             return;
         }
 
         let base_len = key_buf.len();
         Self::extend_full_node_prefix(node, key_buf);
-        if !Self::prefix_may_intersect(key_buf, lower, upper) {
+        if (lo_tight || hi_tight) && !Self::prefix_may_intersect(key_buf, lo_eff, hi_eff) {
             key_buf.truncate(base_len);
             return;
         }
 
         let header = node.header();
-        let emit_inner = !header.values.is_empty() && Self::key_in_range(key_buf, lower, upper);
+        let emit_inner =
+            !header.values.is_empty() && ((!lo_tight && !hi_tight) || Self::key_in_range(key_buf, lo_eff, hi_eff));
         if ascending && emit_inner {
             for &v in &header.values {
                 emit(key_buf, v);
@@ -1320,115 +1629,177 @@ impl AdaptiveRadixTree {
         }
 
         let after_prefix_len = key_buf.len();
-        let mut visit_child = |byte: u8, child: &ArtNode, key_buf: &mut Vec<u8>, emitted: &mut usize| -> bool {
-            key_buf.push(byte);
-            if Self::prefix_may_intersect(key_buf, lower, upper) {
-                Self::scan_node_lazy(child, key_buf, lower, upper, ascending, cap, emitted, depth + 1, emit);
+        let (lo_tight_after, min_byte) = if let Some((lo_k, _)) = lo_eff {
+            let cmp_len = after_prefix_len.min(lo_k.len());
+            let prefix_gt = key_buf
+                .get(..cmp_len)
+                .zip(lo_k.get(..cmp_len))
+                .is_some_and(|(a, b)| a > b);
+            if prefix_gt || after_prefix_len >= lo_k.len() {
+                (false, 0u8)
+            } else {
+                (true, lo_k.get(after_prefix_len).copied().unwrap_or(0))
             }
-            key_buf.truncate(after_prefix_len);
-            *emitted >= cap
+        } else {
+            (false, 0u8)
+        };
+        let (hi_tight_after, max_byte, can_visit_children) = if let Some((hi_k, _)) = hi_eff {
+            let cmp_len = after_prefix_len.min(hi_k.len());
+            let prefix_lt = key_buf
+                .get(..cmp_len)
+                .zip(hi_k.get(..cmp_len))
+                .is_some_and(|(a, b)| a < b);
+            if prefix_lt {
+                (false, 255u8, true)
+            } else if after_prefix_len >= hi_k.len() {
+                (false, 0u8, false)
+            } else {
+                (true, hi_k.get(after_prefix_len).copied().unwrap_or(255), true)
+            }
+        } else {
+            (false, 255u8, true)
         };
 
-        match node {
-            ArtNode::Node4(n) => {
-                let mut small: [Option<(u8, &ArtNode)>; 4] = [None; 4];
-                let mut len = 0usize;
-                for (b, c) in n.iter_children() {
-                    if let Some(slot) = small.get_mut(len) {
-                        *slot = Some((b, c));
-                        len += 1;
+        if can_visit_children && min_byte <= max_byte {
+            let mut visit_child = |byte: u8, child: &ArtNode, key_buf: &mut Vec<u8>, emitted: &mut usize| -> bool {
+                let child_lo = lo_tight_after && byte == min_byte;
+                let child_hi = hi_tight_after && byte == max_byte;
+                if !child_lo && !child_hi && !need_key {
+                    Self::emit_unbounded_row_ids(child, ascending, cap, emitted, depth + 1, emit);
+                    return *emitted >= cap;
+                }
+                key_buf.push(byte);
+                if (!child_lo && !child_hi)
+                    || Self::prefix_may_intersect(
+                        key_buf,
+                        child_lo.then_some(lower).flatten(),
+                        child_hi.then_some(upper).flatten(),
+                    )
+                {
+                    Self::scan_node_lazy(
+                        child,
+                        key_buf,
+                        lower,
+                        upper,
+                        child_lo,
+                        child_hi,
+                        need_key,
+                        ascending,
+                        cap,
+                        emitted,
+                        depth + 1,
+                        emit,
+                    );
+                }
+                key_buf.truncate(after_prefix_len);
+                *emitted >= cap
+            };
+
+            match node {
+                ArtNode::Node4(n) => {
+                    let mut small: [Option<(u8, &ArtNode)>; 4] = [None; 4];
+                    let mut len = 0usize;
+                    for (b, c) in n.iter_children() {
+                        if b >= min_byte && b <= max_byte {
+                            if let Some(slot) = small.get_mut(len) {
+                                *slot = Some((b, c));
+                                len += 1;
+                            }
+                        }
+                    }
+                    if let Some(used) = small.get_mut(..len) {
+                        used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                        if ascending {
+                            for &(b, c) in used.iter().flatten() {
+                                if visit_child(b, c, key_buf, emitted) {
+                                    key_buf.truncate(base_len);
+                                    return;
+                                }
+                            }
+                        } else {
+                            for &(b, c) in used.iter().rev().flatten() {
+                                if visit_child(b, c, key_buf, emitted) {
+                                    key_buf.truncate(base_len);
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
-                if let Some(used) = small.get_mut(..len) {
-                    used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                ArtNode::Node16(n) => {
+                    let mut small: [Option<(u8, &ArtNode)>; 16] = [None; 16];
+                    let mut len = 0usize;
+                    for (b, c) in n.iter_children() {
+                        if b >= min_byte && b <= max_byte {
+                            if let Some(slot) = small.get_mut(len) {
+                                *slot = Some((b, c));
+                                len += 1;
+                            }
+                        }
+                    }
+                    if let Some(used) = small.get_mut(..len) {
+                        used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                        if ascending {
+                            for &(b, c) in used.iter().flatten() {
+                                if visit_child(b, c, key_buf, emitted) {
+                                    key_buf.truncate(base_len);
+                                    return;
+                                }
+                            }
+                        } else {
+                            for &(b, c) in used.iter().rev().flatten() {
+                                if visit_child(b, c, key_buf, emitted) {
+                                    key_buf.truncate(base_len);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                ArtNode::Node48(n) => {
                     if ascending {
-                        for &(b, c) in used.iter().flatten() {
-                            if visit_child(b, c, key_buf, emitted) {
-                                key_buf.truncate(base_len);
-                                return;
+                        for key in (min_byte as u16)..=(max_byte as u16) {
+                            if let Some(child) = n.get_child(key as u8) {
+                                if visit_child(key as u8, child, key_buf, emitted) {
+                                    key_buf.truncate(base_len);
+                                    return;
+                                }
                             }
                         }
                     } else {
-                        for &(b, c) in used.iter().rev().flatten() {
-                            if visit_child(b, c, key_buf, emitted) {
-                                key_buf.truncate(base_len);
-                                return;
+                        for key in ((min_byte as u16)..=(max_byte as u16)).rev() {
+                            if let Some(child) = n.get_child(key as u8) {
+                                if visit_child(key as u8, child, key_buf, emitted) {
+                                    key_buf.truncate(base_len);
+                                    return;
+                                }
                             }
                         }
                     }
                 }
-            }
-            ArtNode::Node16(n) => {
-                let mut small: [Option<(u8, &ArtNode)>; 16] = [None; 16];
-                let mut len = 0usize;
-                for (b, c) in n.iter_children() {
-                    if let Some(slot) = small.get_mut(len) {
-                        *slot = Some((b, c));
-                        len += 1;
-                    }
-                }
-                if let Some(used) = small.get_mut(..len) {
-                    used.sort_unstable_by_key(|item| item.map_or(0, |(b, _)| b));
+                ArtNode::Node256(n) => {
                     if ascending {
-                        for &(b, c) in used.iter().flatten() {
-                            if visit_child(b, c, key_buf, emitted) {
-                                key_buf.truncate(base_len);
-                                return;
+                        for key in (min_byte as u16)..=(max_byte as u16) {
+                            if let Some(child) = n.get_child(key as u8) {
+                                if visit_child(key as u8, child, key_buf, emitted) {
+                                    key_buf.truncate(base_len);
+                                    return;
+                                }
                             }
                         }
                     } else {
-                        for &(b, c) in used.iter().rev().flatten() {
-                            if visit_child(b, c, key_buf, emitted) {
-                                key_buf.truncate(base_len);
-                                return;
+                        for key in ((min_byte as u16)..=(max_byte as u16)).rev() {
+                            if let Some(child) = n.get_child(key as u8) {
+                                if visit_child(key as u8, child, key_buf, emitted) {
+                                    key_buf.truncate(base_len);
+                                    return;
+                                }
                             }
                         }
                     }
                 }
+                ArtNode::Leaf(_) => {}
             }
-            ArtNode::Node48(n) => {
-                if ascending {
-                    for key in 0..256u16 {
-                        if let Some(child) = n.get_child(key as u8) {
-                            if visit_child(key as u8, child, key_buf, emitted) {
-                                key_buf.truncate(base_len);
-                                return;
-                            }
-                        }
-                    }
-                } else {
-                    for key in (0..256u16).rev() {
-                        if let Some(child) = n.get_child(key as u8) {
-                            if visit_child(key as u8, child, key_buf, emitted) {
-                                key_buf.truncate(base_len);
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            ArtNode::Node256(n) => {
-                if ascending {
-                    for key in 0..256u16 {
-                        if let Some(child) = n.get_child(key as u8) {
-                            if visit_child(key as u8, child, key_buf, emitted) {
-                                key_buf.truncate(base_len);
-                                return;
-                            }
-                        }
-                    }
-                } else {
-                    for key in (0..256u16).rev() {
-                        if let Some(child) = n.get_child(key as u8) {
-                            if visit_child(key as u8, child, key_buf, emitted) {
-                                key_buf.truncate(base_len);
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            ArtNode::Leaf(_) => {}
         }
 
         if !ascending && emit_inner && *emitted < cap {
@@ -1602,6 +1973,7 @@ impl AdaptiveRadixTree {
         upper: Option<(&[u8], bool)>,
         ascending: bool,
         limit: Option<usize>,
+        need_key: bool,
         mut emit: F,
     ) where
         F: FnMut(&[u8], RowId),
@@ -1614,12 +1986,19 @@ impl AdaptiveRadixTree {
             return;
         }
         let mut emitted = 0usize;
-        let mut key_buf = Vec::with_capacity(32);
+        let mut key_buf = Vec::with_capacity(if need_key || lower.is_some() || upper.is_some() {
+            32
+        } else {
+            0
+        });
         Self::scan_node_lazy(
             root,
             &mut key_buf,
             lower,
             upper,
+            lower.is_some(),
+            upper.is_some(),
+            need_key,
             ascending,
             cap,
             &mut emitted,

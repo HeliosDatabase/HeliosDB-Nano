@@ -171,7 +171,7 @@ impl StorageEngine {
             self.implicit_smfi()
                 .get_or_prepare_dense_int_for_topk(self, table_name, schema, sort_column)
         {
-            if let Some(dense) = acc.dense_int.as_ref() {
+            if let Some(dense) = acc.dense_int() {
                 for &row_id in &row_ids {
                     let sort_key = match dense.get(row_id) {
                         super::implicit_smfi::DenseIntSlot::Int(v) => Some(v),

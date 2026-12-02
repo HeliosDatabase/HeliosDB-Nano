@@ -208,6 +208,13 @@ impl WriteConflictRegistry {
         }
     }
 
+    /// True when at least one snapshot-validating transaction (`REPEATABLE READ`,
+    /// `SERIALIZABLE`, or global embedded handle) is currently open.
+    #[inline]
+    pub fn has_validating_transactions(&self) -> bool {
+        !self.active_snapshots.is_empty()
+    }
+
     /// [`Self::begin_commit`] for a commit that stages only INSERT rows. Paired
     /// with [`Self::end_insert_commit`]; same ordering rule (inside the engine
     /// timestamp lock).
@@ -274,6 +281,17 @@ impl WriteConflictRegistry {
     /// lock BEFORE this snapshot's ts was allocated under the same lock, so
     /// its ring entry and `pending_count` increment are visible here — the
     /// fast paths cannot miss it.
+    /// Highest timestamp guaranteed not to block in [`Self::snapshot_barrier`]:
+    /// `current_ts` when no commit is in flight, else `applied_watermark`.
+    #[inline]
+    pub fn nonblocking_snapshot_floor(&self, current_ts: u64) -> u64 {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            current_ts
+        } else {
+            self.applied_watermark.load(Ordering::Acquire)
+        }
+    }
+
     pub fn snapshot_barrier(&self, snapshot_ts: u64) {
         if self.pending_count.load(Ordering::Acquire) == 0 {
             return;
@@ -627,6 +645,24 @@ impl WriteConflictRegistry {
         commit_ts: u64,
     ) -> std::result::Result<(), (Key, u64)> {
         if write_set.is_empty() {
+            return Ok(());
+        }
+
+        if !validate {
+            for item in write_set.iter() {
+                let key = item.key();
+                if let Some(mut occupied) = self.recent_writes.get_mut(key.as_slice()) {
+                    if commit_ts > *occupied.value() {
+                        *occupied.value_mut() = commit_ts;
+                    }
+                } else {
+                    self.recent_writes.insert(key.clone(), commit_ts);
+                }
+            }
+            let n = self.commit_count.fetch_add(1, Ordering::Relaxed);
+            if n % PRUNE_INTERVAL_COMMITS == PRUNE_INTERVAL_COMMITS - 1 {
+                self.prune();
+            }
             return Ok(());
         }
 

@@ -13,6 +13,7 @@
 use crate::config::LockConfig;
 use crate::{Error, Result};
 use dashmap::DashMap;
+use parking_lot::{Condvar, Mutex};
 use rand::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -373,20 +374,34 @@ impl StatementRetryPolicy {
     }
 }
 
+const LOCK_WAIT_STRIPES: usize = 64;
+
 /// Lock Manager - coordinates concurrent access with deadlock detection
 ///
 /// Thread-safe implementation using DashMap for lock-free concurrent operations.
 /// Supports automatic deadlock detection and resolution with configurable timeouts.
-#[derive(Debug)]
 pub struct LockManager {
     /// Map of resource -> lock state (lock-free concurrent access)
     locks: Arc<DashMap<String, LockState>>,
     /// Wait-for graph: transaction -> transactions it's waiting for
     wait_graph: Arc<DashMap<u64, Vec<u64>>>,
+    /// Striped condition variables waking lock waiters immediately on release
+    wait_stripes: Arc<[(Mutex<u64>, Condvar); LOCK_WAIT_STRIPES]>,
     /// Lock acquisition timeout in milliseconds
     timeout_ms: u64,
     /// W3.3 autocommit statement-retry policy (read by the wire handler).
     retry_policy: StatementRetryPolicy,
+}
+
+impl std::fmt::Debug for LockManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockManager")
+            .field("locks_len", &self.locks.len())
+            .field("wait_graph_len", &self.wait_graph.len())
+            .field("timeout_ms", &self.timeout_ms)
+            .field("retry_policy", &self.retry_policy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LockManager {
@@ -397,12 +412,35 @@ impl LockManager {
 
     /// Create a new LockManager with an explicit timeout and retry policy.
     pub fn new_with_retry(timeout_ms: u64, retry_policy: StatementRetryPolicy) -> Self {
+        let wait_stripes = Arc::new(std::array::from_fn(|_| (Mutex::new(0u64), Condvar::new())));
         Self {
             locks: Arc::new(DashMap::new()),
             wait_graph: Arc::new(DashMap::new()),
+            wait_stripes,
             timeout_ms,
             retry_policy,
         }
+    }
+
+    #[inline]
+    fn wait_stripe_for(&self, resource: &str) -> &(Mutex<u64>, Condvar) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in resource.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let [first, ..] = &*self.wait_stripes;
+        self.wait_stripes
+            .get((h as usize) & (LOCK_WAIT_STRIPES - 1))
+            .unwrap_or(first)
+    }
+
+    #[inline]
+    fn notify_waiters_for(&self, resource: &str) {
+        let (mu, cv) = self.wait_stripe_for(resource);
+        let mut gen = mu.lock();
+        *gen = gen.wrapping_add(1);
+        cv.notify_all();
     }
 
     /// Build a `LockManager` from the `[locks]` config section.
@@ -493,7 +531,19 @@ impl LockManager {
             "Acquiring lock"
         );
 
-        loop {
+        if let Ok(guard) = self.try_acquire_lock(resource, transaction_id, lock_type) {
+            trace!(
+                txn_id = transaction_id,
+                resource = %resource,
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                "Lock acquired"
+            );
+            return Ok(guard);
+        }
+        let stripe = self.wait_stripe_for(resource);
+
+        crate::runtime_offload::off_worker(|| loop {
+            let observed_gen = *stripe.0.lock();
             // Try to acquire the lock
             match self.try_acquire_lock(resource, transaction_id, lock_type) {
                 Ok(guard) => {
@@ -546,12 +596,21 @@ impl LockManager {
                         ));
                     }
 
-                    // Wait briefly before retrying
-                    std::thread::sleep(Duration::from_millis(1));
+                    // Block on this resource's stripe Condvar until the holder
+                    // releases (or a bounded 500 µs slice to recheck deadlocks/timeout).
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if !remaining.is_zero() {
+                        let (mu, cv) = stripe;
+                        let mut guard = mu.lock();
+                        if *guard == observed_gen {
+                            let wait_slice = remaining.min(Duration::from_micros(500));
+                            let _ = cv.wait_for(&mut guard, wait_slice);
+                        }
+                    }
                 }
                 Err(e) => return Err(e),
             }
-        }
+        })
     }
 
     /// Try to acquire a lock without blocking
@@ -629,8 +688,10 @@ impl LockManager {
         );
 
         // Decrement this transaction's acquisition count on the lock state
+        let mut notify_waiters = false;
         if let Some(mut lock_state) = self.locks.get_mut(resource) {
             let fully_released = lock_state.release_once(transaction_id);
+            notify_waiters = fully_released && !lock_state.waiters.is_empty();
 
             // If the holder is really gone and nothing else references the
             // resource, remove the lock entry. Guarded on `fully_released` so a
@@ -643,6 +704,10 @@ impl LockManager {
 
         // Remove from wait graph
         self.wait_graph.remove(&transaction_id);
+
+        if notify_waiters {
+            self.notify_waiters_for(resource);
+        }
 
         Ok(())
     }
@@ -763,11 +828,15 @@ impl LockManager {
 
         // Remove from all lock states
         let keys: Vec<String> = self.locks.iter().map(|entry| entry.key().clone()).collect();
+        let mut notify_keys = Vec::new();
 
         for key in keys {
+            let mut released_with_waiters = false;
             if let Some(mut lock_state) = self.locks.get_mut(&key) {
+                let was_holder = lock_state.holders.contains(&transaction_id);
                 lock_state.remove_holder(transaction_id);
                 lock_state.remove_waiter(transaction_id);
+                released_with_waiters = was_holder && !lock_state.waiters.is_empty();
 
                 // Clean up empty lock entries
                 if lock_state.holders.is_empty() && lock_state.waiters.is_empty() {
@@ -775,6 +844,12 @@ impl LockManager {
                     self.locks.remove(&key);
                 }
             }
+            if released_with_waiters {
+                notify_keys.push(key);
+            }
+        }
+        for key in &notify_keys {
+            self.notify_waiters_for(key);
         }
     }
 
@@ -859,6 +934,7 @@ impl Clone for LockManager {
         Self {
             locks: Arc::clone(&self.locks),
             wait_graph: Arc::clone(&self.wait_graph),
+            wait_stripes: Arc::clone(&self.wait_stripes),
             timeout_ms: self.timeout_ms,
             retry_policy: self.retry_policy,
         }

@@ -185,6 +185,10 @@ pub struct Snapshot {
 
 type CacheSlot = (u64, Arc<Snapshot>);
 
+thread_local! {
+    static TLS_PRIV_SNAPSHOT: std::cell::RefCell<Option<(u64, u64, Arc<Snapshot>)>> = const { std::cell::RefCell::new(None) };
+}
+
 fn cache() -> &'static parking_lot::RwLock<HashMap<u64, CacheSlot>> {
     static CACHE: std::sync::OnceLock<parking_lot::RwLock<HashMap<u64, CacheSlot>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
@@ -197,9 +201,20 @@ pub fn snapshot(storage: &StorageEngine) -> Result<Arc<Snapshot>> {
     }
     let engine = storage.instance_id();
     let generation = storage.schema_generation();
+    if let Some(hit) = TLS_PRIV_SNAPSHOT.with(|cell| {
+        let borrow = cell.borrow();
+        let (eng, gen, ref snap) = *borrow.as_ref()?;
+        (eng == engine && gen == generation).then(|| Arc::clone(snap))
+    }) {
+        return Ok(hit);
+    }
     if let Some((cached_generation, snapshot)) = cache().read().get(&engine) {
         if *cached_generation == generation {
-            return Ok(Arc::clone(snapshot));
+            let arc = Arc::clone(snapshot);
+            TLS_PRIV_SNAPSHOT.with(|cell| {
+                *cell.borrow_mut() = Some((engine, generation, Arc::clone(&arc)));
+            });
+            return Ok(arc);
         }
     }
     let snapshot = Arc::new(Snapshot::load(storage)?);
@@ -209,6 +224,10 @@ pub fn snapshot(storage: &StorageEngine) -> Result<Arc<Snapshot>> {
         slots.clear();
     }
     slots.insert(engine, (generation, Arc::clone(&snapshot)));
+    drop(slots);
+    TLS_PRIV_SNAPSHOT.with(|cell| {
+        *cell.borrow_mut() = Some((engine, generation, Arc::clone(&snapshot)));
+    });
     Ok(snapshot)
 }
 

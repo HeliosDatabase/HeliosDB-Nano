@@ -451,10 +451,10 @@ impl StorageFeatureCollector {
             );
         }
 
-        // Bloom filter stats (not available - filters are built per-query)
-        let bloom_filter: Option<BloomFilterReport> = None;
+        // Bloom filter stats from active SMFI 3.0 column Bloom filters (if materialized)
+        let bloom_filter: Option<BloomFilterReport> = storage.implicit_smfi().bloom_report(table_name);
 
-        // Zone map stats from active SMFI 2.0 micro-block accelerators (if materialized)
+        // Zone map stats from active SMFI 3.0 micro-block accelerators (if materialized)
         let zone_maps: Option<ZoneMapReport> = storage.implicit_smfi().zone_map_report(table_name);
 
         // Compression stats
@@ -596,10 +596,20 @@ impl StorageFeatureCollector {
     ///
     /// Note: Index introspection from catalog is not yet fully implemented.
     /// Returns empty list until catalog index tracking is added.
-    fn collect_index_info(_storage: &StorageEngine, _table_name: &str) -> Vec<IndexReport> {
-        // Index introspection from catalog not yet implemented
-        // Would need catalog.get_indexes() and catalog.get_vector_index() methods
-        Vec::new()
+    fn collect_index_info(storage: &StorageEngine, table_name: &str) -> Vec<IndexReport> {
+        storage
+            .implicit_smfi()
+            .table_tier_indexes(table_name)
+            .into_iter()
+            .map(|(col_name, tier_type, _distinct)| IndexReport {
+                name: format!("smfi_{table_name}_{col_name}"),
+                index_type: tier_type,
+                columns: vec![col_name],
+                size_bytes: None,
+                used_in_plan: true,
+                reason_not_used: None,
+            })
+            .collect()
     }
 
     /// Check if statistics are stale

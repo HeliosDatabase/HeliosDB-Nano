@@ -2644,13 +2644,17 @@ impl SnapshotManager {
     }
 
     fn materialize_copy_marker_row_durable_inner(&self, table_name: &str, row_id: u64) -> Result<()> {
-        let marker_ts = match self.copy_markers.covering_ts(table_name, row_id) {
-            Some(ts) => ts,
-            None => return Ok(()),
+        let marker_ts = if let Some(ts) = self.copy_markers.claim_untouched_live_copy_ts(table_name, row_id) {
+            ts
+        } else {
+            let Some(ts) = self.copy_markers.covering_ts(table_name, row_id) else {
+                return Ok(());
+            };
+            if self.has_any_version_index(table_name, row_id)? {
+                return Ok(());
+            }
+            ts
         };
-        if self.has_any_version_index(table_name, row_id)? {
-            return Ok(());
-        }
         let data_key = format!("data:{}:{}", table_name, row_id);
         let old_value = self
             .db
@@ -2764,15 +2768,20 @@ impl SnapshotManager {
         row_id: u64,
         new_timestamp: u64,
     ) -> Result<()> {
-        let marker_ts = match self.copy_markers.covering_ts(table_name, row_id) {
-            Some(ts) => ts,
-            None => return Ok(()),
+        let marker_ts = if let Some(ts) = self.copy_markers.claim_untouched_live_copy_ts(table_name, row_id) {
+            if ts >= new_timestamp {
+                return Ok(());
+            }
+            ts
+        } else {
+            let Some(ts) = self.copy_markers.covering_ts(table_name, row_id) else {
+                return Ok(());
+            };
+            if ts >= new_timestamp || self.has_any_version_index(table_name, row_id)? {
+                return Ok(());
+            }
+            ts
         };
-        // A mutation landing at the exact marker ts needs no separate insert
-        // version, and an already-materialized row must not be double-written.
-        if marker_ts >= new_timestamp || self.has_any_version_index(table_name, row_id)? {
-            return Ok(());
-        }
         let data_key = format!("data:{}:{}", table_name, row_id);
         let old_value = self
             .db
@@ -2888,7 +2897,7 @@ impl SnapshotManager {
         self.stage_row_pre_history_with_image(batch, table_name, row_id, timestamp, None)
     }
 
-    fn stage_row_pre_history_with_image(
+    pub(crate) fn stage_row_pre_history_with_image(
         &self,
         batch: &mut WriteBatch,
         table_name: &str,
@@ -2897,6 +2906,12 @@ impl SnapshotManager {
         before: Option<&[u8]>,
     ) -> Result<()> {
         if self.has_hot_materialized_version(table_name, row_id) {
+            return Ok(());
+        }
+        if let Some(marker_ts) = self.copy_markers.claim_untouched_live_copy_ts(table_name, row_id) {
+            if marker_ts < timestamp {
+                self.stage_pre_image(batch, table_name, row_id, marker_ts, before)?;
+            }
             return Ok(());
         }
         let copy_marker_ts = self.copy_markers.covering_ts(table_name, row_id);

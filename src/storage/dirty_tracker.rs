@@ -135,6 +135,8 @@ pub struct DirtyTracker {
     last_dump_seq: Arc<AtomicU64>,
     /// Lock-free dirty flag
     is_dirty: Arc<AtomicBool>,
+    /// Whether per-row change history is buffered (`false` = O(1) lock-free dirty flag only).
+    record_history: Arc<AtomicBool>,
 }
 
 impl DirtyTracker {
@@ -143,12 +145,38 @@ impl DirtyTracker {
         Self::with_max_buffer_size(DEFAULT_MAX_BUFFER_SIZE)
     }
 
+    /// Create a lock-free flag-only DirtyTracker (for `EmbeddedDatabase` OLTP paths
+    /// that only query `is_dirty()`, without allocating or locking a 100k `ChangeBuffer`).
+    pub fn flag_only() -> Self {
+        Self {
+            changes: Arc::new(RwLock::new(ChangeBuffer::new(0))),
+            last_dump_seq: Arc::new(AtomicU64::new(0)),
+            is_dirty: Arc::new(AtomicBool::new(false)),
+            record_history: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// Create a new DirtyTracker with custom buffer size
     pub fn with_max_buffer_size(max_size: usize) -> Self {
         Self {
             changes: Arc::new(RwLock::new(ChangeBuffer::new(max_size))),
             last_dump_seq: Arc::new(AtomicU64::new(0)),
             is_dirty: Arc::new(AtomicBool::new(false)),
+            record_history: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Whether this tracker records per-row change history in `changes`.
+    #[inline]
+    pub fn records_history(&self) -> bool {
+        self.record_history.load(Ordering::Relaxed)
+    }
+
+    /// Mark the tracker dirty using a single atomic check-then-store (no locks).
+    #[inline]
+    pub fn mark_dirty_fast(&self) {
+        if !self.is_dirty.load(Ordering::Relaxed) {
+            self.is_dirty.store(true, Ordering::Release);
         }
     }
 
@@ -163,6 +191,10 @@ impl DirtyTracker {
             return Err(DirtyTrackerError::InvalidParameter(
                 "Table name and row key cannot be empty".to_string(),
             ));
+        }
+        if !self.record_history.load(Ordering::Relaxed) {
+            self.mark_dirty_fast();
+            return Ok(());
         }
 
         let mut buffer = self.changes.write();
@@ -196,6 +228,10 @@ impl DirtyTracker {
                 "Table name and row key cannot be empty".to_string(),
             ));
         }
+        if !self.record_history.load(Ordering::Relaxed) {
+            self.mark_dirty_fast();
+            return Ok(());
+        }
 
         let mut buffer = self.changes.write();
 
@@ -226,6 +262,10 @@ impl DirtyTracker {
             return Err(DirtyTrackerError::InvalidParameter(
                 "Table name and row key cannot be empty".to_string(),
             ));
+        }
+        if !self.record_history.load(Ordering::Relaxed) {
+            self.mark_dirty_fast();
+            return Ok(());
         }
 
         let mut buffer = self.changes.write();
@@ -333,6 +373,7 @@ impl Clone for DirtyTracker {
             changes: Arc::clone(&self.changes),
             last_dump_seq: Arc::clone(&self.last_dump_seq),
             is_dirty: Arc::clone(&self.is_dirty),
+            record_history: Arc::clone(&self.record_history),
         }
     }
 }

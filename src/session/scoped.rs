@@ -1658,9 +1658,11 @@ impl SessionScopedState {
             let trimmed = sql.trim();
             if !trimmed.is_empty() {
                 let truncated = truncate_on_char_boundary(trimmed, ACTIVITY_QUERY_MAX_BYTES);
-                let mut q = self.current_query.write();
-                q.clear();
-                q.push_str(truncated);
+                if self.current_query.read().as_str() != truncated {
+                    let mut q = self.current_query.write();
+                    q.clear();
+                    q.push_str(truncated);
+                }
             }
             let now_us = now_unix_micros();
             self.query_start_us.store(now_us, Ordering::Relaxed);

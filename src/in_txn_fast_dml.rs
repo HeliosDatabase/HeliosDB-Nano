@@ -34,9 +34,15 @@ struct CachedProjectedPkSelect {
     stamp: (u64, u64),
 }
 
-type EngineProjCache = DashMap<String, CachedProjectedPkSelect>;
+type EngineProjCache = DashMap<String, Arc<CachedProjectedPkSelect>>;
 
 static PROJ_PK_SELECT_CACHE: std::sync::OnceLock<DashMap<u64, Arc<EngineProjCache>>> = std::sync::OnceLock::new();
+
+type LastProjSelectSlot = (u64, (u64, u64), String, Arc<CachedProjectedPkSelect>);
+
+thread_local! {
+    static LAST_PROJ_PK_SELECT: std::cell::RefCell<Option<LastProjSelectSlot>> = const { std::cell::RefCell::new(None) };
+}
 
 fn proj_select_cache_for_engine(engine_id: u64) -> Arc<EngineProjCache> {
     let outer = PROJ_PK_SELECT_CACHE.get_or_init(DashMap::new);
@@ -206,10 +212,32 @@ impl EmbeddedDatabase {
         Some((template_key, rhs))
     }
 
-    fn resolve_cached_pk_select<'a>(&self, sql: &'a str) -> Option<Result<(CachedProjectedPkSelect, &'a str)>> {
+    fn resolve_cached_pk_select<'a>(&self, sql: &'a str) -> Option<Result<(Arc<CachedProjectedPkSelect>, &'a str)>> {
         let (template_key, rhs) = Self::split_pk_select_template_and_rhs(sql)?;
+        let engine_id = self.storage.instance_id();
         let current_stamp = (self.wire_plan_epoch(), self.storage.schema_generation());
-        let cache = proj_select_cache_for_engine(self.storage.instance_id());
+
+        if let Some(tls_hit) = LAST_PROJ_PK_SELECT.with(|cell| {
+            let borrow = cell.borrow();
+            let (id, stamp, ref key, ref entry) = *borrow.as_ref()?;
+            if id == engine_id && stamp == current_stamp && key == template_key && entry.select.layout.is_current() {
+                Some(Arc::clone(entry))
+            } else {
+                None
+            }
+        }) {
+            if self
+                .tenant_manager
+                .should_apply_rls(&tls_hit.select.table_name, "SELECT")
+                || self.shard_declines_fast_read(&tls_hit.select.table_name)
+            {
+                return None;
+            }
+            tls_hit.select.layout.record();
+            return Some(Ok((tls_hit, rhs)));
+        }
+
+        let cache = proj_select_cache_for_engine(engine_id);
         if let Some(hit) = cache.get(template_key) {
             if hit.stamp == current_stamp && hit.select.layout.is_current() {
                 if self.tenant_manager.should_apply_rls(&hit.select.table_name, "SELECT")
@@ -218,7 +246,16 @@ impl EmbeddedDatabase {
                     return None;
                 }
                 hit.select.layout.record();
-                return Some(Ok((hit.value().clone(), rhs)));
+                let arc_entry = Arc::clone(hit.value());
+                LAST_PROJ_PK_SELECT.with(|cell| {
+                    *cell.borrow_mut() = Some((
+                        engine_id,
+                        current_stamp,
+                        template_key.to_string(),
+                        Arc::clone(&arc_entry),
+                    ));
+                });
+                return Some(Ok((arc_entry, rhs)));
             }
         }
 
@@ -256,17 +293,20 @@ impl EmbeddedDatabase {
             }
         };
 
-        let entry = CachedProjectedPkSelect {
+        let entry = Arc::new(CachedProjectedPkSelect {
             select: spec,
             output_indices,
             decode_columns,
             output_schema,
             stamp: current_stamp,
-        };
+        });
         if cache.len() >= MAX_CACHED_PROJ_SELECTS {
             cache.clear();
         }
-        cache.insert(template_key.to_string(), entry.clone());
+        cache.insert(template_key.to_string(), Arc::clone(&entry));
+        LAST_PROJ_PK_SELECT.with(|cell| {
+            *cell.borrow_mut() = Some((engine_id, current_stamp, template_key.to_string(), Arc::clone(&entry)));
+        });
         Some(Ok((entry, rhs)))
     }
 
@@ -320,11 +360,25 @@ impl EmbeddedDatabase {
         let key = storage::ArtIndexManager::encode_key_from_values(std::iter::once(&pk_value));
         let Some(row_id) = self.storage.art_indexes().pk_index_lookup(&spec.table_name, &key) else {
             return if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
-                Some(Ok((Vec::new(), cached.output_schema)))
+                Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))))
             } else {
                 None
             };
         };
+
+        if let Some(ref out_indices) = cached.output_indices {
+            if let Some(projected) = self.storage.implicit_smfi().try_project_pk_row(
+                &self.storage,
+                &spec.table_name,
+                &spec.schema,
+                row_id,
+                spec.pk_col_idx,
+                &pk_value,
+                out_indices,
+            ) {
+                return Some(Ok((vec![projected], Arc::clone(&cached.output_schema))));
+            }
+        }
 
         let fetched = if self.config.storage.memory_only {
             self.storage.get_row_by_id(&spec.table_name, row_id, &spec.schema)
@@ -341,7 +395,7 @@ impl EmbeddedDatabase {
             Ok(Some(r)) => r,
             Ok(None) => {
                 return if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
-                    Some(Ok((Vec::new(), cached.output_schema)))
+                    Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))))
                 } else {
                     None
                 };
@@ -351,8 +405,17 @@ impl EmbeddedDatabase {
         if !Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, &pk_value) {
             return None;
         }
+        if let Some(ref out_indices) = cached.output_indices {
+            self.storage.implicit_smfi().observe_projected_cache_miss(
+                &self.storage,
+                &spec.table_name,
+                &spec.schema,
+                Some(spec.pk_col_idx),
+                out_indices,
+            );
+        }
         let projected = Self::project_pk_select_tuple(row, cached.output_indices.as_deref())?;
-        Some(Ok((vec![projected], cached.output_schema)))
+        Some(Ok((vec![projected], Arc::clone(&cached.output_schema))))
     }
 
     /// Fast `READ COMMITTED` in-transaction PK point `SELECT` returning `(rows, schema)`,
@@ -403,7 +466,7 @@ impl EmbeddedDatabase {
                 .storage
                 .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
             {
-                return Some(Ok((Vec::new(), cached.output_schema)));
+                return Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))));
             }
             return None;
         };
@@ -413,7 +476,7 @@ impl EmbeddedDatabase {
 
         // O(1) Read-after-Write overlay: check `txn`'s own write-set & insert-log FIRST!
         match txn.staged_row_state(&spec.table_name, row_id) {
-            Ok(Some(None)) => return Some(Ok((Vec::new(), cached.output_schema))),
+            Ok(Some(None)) => return Some(Ok((Vec::new(), Arc::clone(&cached.output_schema)))),
             Ok(Some(Some(mut own_row))) => {
                 let width = spec.schema.columns.len();
                 if own_row.values.len() != width {
@@ -425,10 +488,24 @@ impl EmbeddedDatabase {
                     return None;
                 }
                 let projected = Self::project_pk_select_tuple(own_row, cached.output_indices.as_deref())?;
-                return Some(Ok((vec![projected], cached.output_schema)));
+                return Some(Ok((vec![projected], Arc::clone(&cached.output_schema))));
             }
             Ok(None) => {}
             Err(e) => return Some(Err(e)),
+        }
+
+        if let Some(ref out_indices) = cached.output_indices {
+            if let Some(projected) = self.storage.implicit_smfi().try_project_pk_row(
+                &self.storage,
+                &spec.table_name,
+                &spec.schema,
+                row_id,
+                spec.pk_col_idx,
+                &pk_value,
+                out_indices,
+            ) {
+                return Some(Ok((vec![projected], Arc::clone(&cached.output_schema))));
+            }
         }
 
         // Untouched by `txn`: read committed storage directly (projected decode on cache miss).
@@ -446,7 +523,7 @@ impl EmbeddedDatabase {
                     .storage
                     .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
                 {
-                    return Some(Ok((Vec::new(), cached.output_schema)));
+                    return Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))));
                 }
                 return None;
             }
@@ -455,8 +532,17 @@ impl EmbeddedDatabase {
         if !Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, &pk_value) {
             return None;
         }
+        if let Some(ref out_indices) = cached.output_indices {
+            self.storage.implicit_smfi().observe_projected_cache_miss(
+                &self.storage,
+                &spec.table_name,
+                &spec.schema,
+                Some(spec.pk_col_idx),
+                out_indices,
+            );
+        }
         let projected = Self::project_pk_select_tuple(row, cached.output_indices.as_deref())?;
-        Some(Ok((vec![projected], cached.output_schema)))
+        Some(Ok((vec![projected], Arc::clone(&cached.output_schema))))
     }
 
     /// Fast `READ COMMITTED` in-transaction PK point `SELECT` with parameters.
@@ -560,7 +646,15 @@ impl EmbeddedDatabase {
                 {
                     return None;
                 }
-                if self.storage.has_uncommitted_writes_for_table(&spec.table_name) {
+                // Only probe `committed_data_key_exists` before locking when another transaction
+                // actually holds the row lock on `row_id` (avoiding a duplicate RocksDB read on
+                // uncontended rows while still never blocking on a locked foreign uncommitted insert).
+                if self.storage.has_uncommitted_writes_for_table(&spec.table_name)
+                    && self
+                        .storage
+                        .row_locks()
+                        .is_row_locked_by_other(&spec.table_name, row_id, txn.transaction_id())
+                {
                     match self.storage.committed_data_key_exists(&spec.table_name, row_id) {
                         Ok(false) => return Some(Ok(0)),
                         Ok(true) => {}
@@ -572,13 +666,14 @@ impl EmbeddedDatabase {
             Err(e) => return Some(Err(e)),
         };
 
-        if let Err(e) = txn.lock_row(&spec.table_name, row_id) {
-            return Some(Err(e));
-        }
+        let newly_locked = match txn.lock_row_returning_newly_acquired(&spec.table_name, row_id) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
 
         // Under exclusive row lock: reuse `txn`'s staged image if present,
-        // else read committed row once directly bypassing cache.
-        let existing_row = match pre_lock_own {
+        // else read committed row + raw pre-image bytes in a single RocksDB get.
+        let (existing_row, raw_pre_image) = match pre_lock_own {
             Some(mut own) => {
                 let width = spec.schema.columns.len();
                 if own.values.len() != width {
@@ -586,14 +681,19 @@ impl EmbeddedDatabase {
                         return Some(Err(e));
                     }
                 }
-                own
+                (own, None)
             }
             None => match self
                 .storage
-                .get_row_by_id_for_write(&spec.table_name, row_id, &spec.schema)
+                .get_row_by_id_for_write_with_raw(&spec.table_name, row_id, &spec.schema)
             {
-                Ok(Some(r)) => r,
-                Ok(None) => return Some(Ok(0)),
+                Ok(Some((r, raw))) => (r, Some(raw)),
+                Ok(None) => {
+                    if newly_locked {
+                        txn.unlock_newly_acquired_row(&spec.table_name, row_id);
+                    }
+                    return Some(Ok(0));
+                }
                 Err(e) => return Some(Err(e)),
             },
         };
@@ -676,6 +776,11 @@ impl EmbeddedDatabase {
                 }
             }
             let key = storage::StorageEngine::build_data_key(&spec.table_name, row_id);
+            if let Some(raw_pre) = raw_pre_image {
+                if self.storage.time_travel_enabled() && self.storage.key_manager_ref().is_none() {
+                    txn.record_pre_image_if_absent(key.clone(), raw_pre);
+                }
+            }
             let serialized = match bincode::serialize(&new_tuple) {
                 Ok(b) => b,
                 Err(e) => return Some(Err(Error::storage(format!("Failed to serialize tuple: {e}")))),
