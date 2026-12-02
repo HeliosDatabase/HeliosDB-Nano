@@ -3175,6 +3175,15 @@ impl Transaction {
                 }
                 None => {
                     batch.delete(key);
+                    if let Some(rest) = key.strip_prefix(b"data:".as_slice()) {
+                        if let Ok(text) = std::str::from_utf8(rest) {
+                            if let Some((table, row)) = text.rsplit_once(':') {
+                                if let Ok(row_id) = row.parse::<u64>() {
+                                    self.snapshot_manager.clear_hot_materialized_version(table, row_id);
+                                }
+                            }
+                        }
+                    }
                     // Sprinter 6bc4a4040eb7 (B4): when the row went. In the same
                     // batch: `AS OF` a time before this returns the row, and an
                     // `AS OF` branch anchored there too.
@@ -4059,26 +4068,28 @@ impl Transaction {
         // disabled — saves 2 extra keys/row and a second serialization of the
         // row value. Read-committed reads use the `data:` key directly, so they
         // are unaffected.
+        let parsed_main_row = key
+            .strip_prefix(b"data:")
+            .and_then(|rest| std::str::from_utf8(rest).ok())
+            .and_then(|text| text.rsplit_once(':'))
+            .and_then(|(table, row)| row.parse::<u64>().ok().map(|rid| (table, rid)));
         if versioning_enabled {
             // The row store may contain compact physical references. The v:
             // twin must instead contain logical values, decoded from THIS
             // commit's sidecars when they are still pending. Such a twin cannot
             // be elided: data: does not contain the same logical row bytes.
-            let logical = if let Some(rest) = key.strip_prefix(b"data:") {
-                let text = std::str::from_utf8(rest).ok();
-                if let Some((table, row)) = text.and_then(|text| text.rsplit_once(':')) {
-                    if let Ok(row) = row.parse::<u64>() {
-                        snapshots.logical_current_row_for_history(table, row, val, pending)?
-                    } else {
-                        std::borrow::Cow::Borrowed(val)
-                    }
-                } else {
-                    std::borrow::Cow::Borrowed(val)
-                }
+            let logical = if let Some((table, row)) = parsed_main_row {
+                snapshots.logical_current_row_for_history(table, row, val, pending)?
             } else {
                 std::borrow::Cow::Borrowed(val)
             };
             let same_image = matches!(logical, std::borrow::Cow::Borrowed(_));
+            let elide_this = elide && same_image;
+            if elide_this {
+                if let Some((table, row)) = parsed_main_row {
+                    snapshots.clear_hot_materialized_version(table, row);
+                }
+            }
             let version = if same_image {
                 std::borrow::Cow::Borrowed(stored.as_ref())
             } else {
@@ -4088,13 +4099,15 @@ impl Transaction {
                 batch,
                 key,
                 version.as_ref(),
-                elide && same_image,
+                elide_this,
                 commit_ts_text,
                 reverse_ts_text,
                 commit_ts_bytes,
                 version_key_buf,
                 version_index_key_buf,
             );
+        } else if let Some((table, row)) = parsed_main_row {
+            snapshots.clear_hot_materialized_version(table, row);
         }
         Ok(())
     }

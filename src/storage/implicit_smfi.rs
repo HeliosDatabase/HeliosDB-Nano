@@ -173,6 +173,21 @@ pub fn canonical_smfi_key(val: &Value) -> Option<Vec<u8>> {
 }
 
 #[inline]
+fn value_has_nan(val: &Value) -> bool {
+    matches!(val, Value::Float4(f) if f.is_nan()) || matches!(val, Value::Float8(f) if f.is_nan())
+}
+
+#[inline]
+fn cmp_pg_f64(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+    }
+}
+
+#[inline]
 fn compare_smfi_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Value::Int2(x), Value::Int2(y)) => Some(x.cmp(y)),
@@ -184,10 +199,10 @@ fn compare_smfi_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         (Value::Int8(x), Value::Int2(y)) => Some(x.cmp(&i64::from(*y))),
         (Value::Int4(x), Value::Int8(y)) => Some(i64::from(*x).cmp(y)),
         (Value::Int8(x), Value::Int4(y)) => Some(x.cmp(&i64::from(*y))),
-        (Value::Float8(x), Value::Float8(y)) if !x.is_nan() && !y.is_nan() => x.partial_cmp(y),
-        (Value::Float4(x), Value::Float4(y)) if !x.is_nan() && !y.is_nan() => x.partial_cmp(y),
-        (Value::Float4(x), Value::Float8(y)) if !x.is_nan() && !y.is_nan() => f64::from(*x).partial_cmp(y),
-        (Value::Float8(x), Value::Float4(y)) if !x.is_nan() && !y.is_nan() => x.partial_cmp(&f64::from(*y)),
+        (Value::Float8(x), Value::Float8(y)) => Some(cmp_pg_f64(*x, *y)),
+        (Value::Float4(x), Value::Float4(y)) => Some(cmp_pg_f64(f64::from(*x), f64::from(*y))),
+        (Value::Float4(x), Value::Float8(y)) => Some(cmp_pg_f64(f64::from(*x), *y)),
+        (Value::Float8(x), Value::Float4(y)) => Some(cmp_pg_f64(*x, f64::from(*y))),
         (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
         (Value::Boolean(x), Value::Boolean(y)) => Some(x.cmp(y)),
         (Value::Date(x), Value::Date(y)) => Some(x.cmp(y)),
@@ -210,10 +225,7 @@ pub struct MicroBlockSummary {
 }
 
 impl MicroBlockSummary {
-    fn observe(&mut self, row_id: u64, val: &Value) {
-        if self.row_ids.last().copied() != Some(row_id) {
-            self.row_ids.push(row_id);
-        }
+    fn observe_value_only(&mut self, val: &Value) {
         if matches!(val, Value::Null) {
             self.has_null = true;
             return;
@@ -241,6 +253,20 @@ impl MicroBlockSummary {
                 .get_or_insert_with(|| CompactBloom::with_capacity(SMFI_MICRO_BLOCK_ROWS as usize));
             bloom.insert_bytes(&key);
         }
+    }
+
+    fn observe(&mut self, row_id: u64, val: &Value) {
+        if self.row_ids.last().copied() != Some(row_id) {
+            self.row_ids.push(row_id);
+        }
+        self.observe_value_only(val);
+    }
+
+    fn observe_live_update(&mut self, row_id: u64, val: &Value) {
+        if let Err(pos) = self.row_ids.binary_search(&row_id) {
+            self.row_ids.insert(pos, row_id);
+        }
+        self.observe_value_only(val);
     }
 
     fn may_match_predicate(&self, pred: &AnalyzedPredicate) -> bool {
@@ -556,7 +582,9 @@ fn smfi_value_matches_col_type(col_type: &DataType, val: &Value) -> bool {
         DataType::Int2 | DataType::Int4 | DataType::Int8 => {
             matches!(val, Value::Int2(_) | Value::Int4(_) | Value::Int8(_))
         }
-        DataType::Float4 | DataType::Float8 => matches!(val, Value::Float4(_) | Value::Float8(_)),
+        DataType::Float4 | DataType::Float8 => {
+            matches!(val, Value::Float4(f) if !f.is_nan()) || matches!(val, Value::Float8(f) if !f.is_nan())
+        }
         DataType::Boolean => matches!(val, Value::Boolean(_)),
         // `Char(n)` (`bpchar`) ignores trailing spaces under SQL `=`, so exclude it from exact byte hashing.
         DataType::Text | DataType::Varchar(_) => matches!(val, Value::String(_)),
@@ -717,6 +745,17 @@ impl ImplicitSmfiManager {
             return None;
         }
         let stamp = Self::current_clean_stamp(engine, table_name)?;
+        // Never short-circuit `SmfiScanPlan::Empty` across a conjunct that requires
+        // runtime type coercion (e.g. `WHERE int_col = 'bad' AND ext_code = -999`),
+        // so invalid cast syntax always reaches `Evaluator`.
+        if !predicates.iter().all(|p| {
+            schema
+                .columns
+                .get(p.column_index)
+                .is_some_and(|c| smfi_predicate_type_compatible(&c.data_type, p))
+        }) {
+            return None;
+        }
         let table_entry = self.tables.get(table_name)?;
         let cols_guard = table_entry.read();
 
@@ -844,6 +883,7 @@ impl ImplicitSmfiManager {
                 // Only use targeted row-id fetch when Zone/Block-Bloom pruned >= 50% of blocks!
                 if total_non_empty >= 2 && skipped.saturating_mul(2) >= total_non_empty {
                     matching_ids.sort_unstable();
+                    matching_ids.dedup();
                     best_candidates = Some(match best_candidates {
                         None => matching_ids,
                         Some(prev) => intersect_sorted(&prev, &matching_ids),
@@ -949,6 +989,10 @@ impl ImplicitSmfiManager {
                         to_remove.push(col_name.clone());
                         continue;
                     };
+                    if value_has_nan(val) {
+                        to_remove.push(col_name.clone());
+                        continue;
+                    }
                     let old_val = old_tuple.and_then(|o| o.values.get(acc.column_index));
                     if old_val == Some(val) {
                         acc.table_epoch = new_epoch;
@@ -988,15 +1032,17 @@ impl ImplicitSmfiManager {
                         }
                     }
                     let block_idx = usize::try_from(row_id / SMFI_MICRO_BLOCK_ROWS).unwrap_or(usize::MAX);
-                    if block_idx < 65_536 {
-                        if acc.blocks.len() <= block_idx {
-                            acc.blocks.resize_with(block_idx + 1, MicroBlockSummary::default);
+                    if !acc.blocks.is_empty() {
+                        if block_idx < 65_536 {
+                            if acc.blocks.len() <= block_idx {
+                                acc.blocks.resize_with(block_idx + 1, MicroBlockSummary::default);
+                            }
+                            if let Some(block) = acc.blocks.get_mut(block_idx) {
+                                block.observe_live_update(row_id, val);
+                            }
+                        } else {
+                            acc.blocks.clear();
                         }
-                        if let Some(block) = acc.blocks.get_mut(block_idx) {
-                            block.observe(row_id, val);
-                        }
-                    } else {
-                        acc.blocks.clear();
                     }
                     if let Some(dense) = &mut acc.dense_int {
                         let ok = match val {
@@ -1063,8 +1109,10 @@ impl ImplicitSmfiManager {
             col_name: String,
             fast_int: Option<FixedNumericColumnLayout>,
             is_int: bool,
+            has_nan: bool,
             table_bloom: CompactBloom,
             blocks: Vec<MicroBlockSummary>,
+            blocks_complete: bool,
             point_map: Option<HashMap<Vec<u8>, Vec<u64>>>,
             dense_int: Option<DenseIntColumnCache>,
             max_bucket_len: usize,
@@ -1090,8 +1138,10 @@ impl ImplicitSmfiManager {
                 col_name: col_name.clone(),
                 fast_int: FixedNumericColumnLayout::for_column(schema, *col_idx),
                 is_int,
+                has_nan: false,
                 table_bloom: CompactBloom::with_capacity(approx_rows.max(256)),
                 blocks: Vec::with_capacity((approx_rows / 1024).saturating_add(2)),
+                blocks_complete: true,
                 point_map: (*want_point && approx_rows <= MAX_POINT_INDEX_ROWS)
                     .then(|| HashMap::with_capacity(approx_rows.min(65_536))),
                 dense_int: (*want_dense && is_int)
@@ -1141,12 +1191,17 @@ impl ImplicitSmfiManager {
                                 b.table_bloom.insert_bytes(&k);
                             }
                             let block_idx = usize::try_from(row_id / SMFI_MICRO_BLOCK_ROWS).unwrap_or(usize::MAX);
-                            if block_idx < 65_536 {
-                                if b.blocks.len() <= block_idx {
-                                    b.blocks.resize_with(block_idx + 1, MicroBlockSummary::default);
-                                }
-                                if let Some(blk) = b.blocks.get_mut(block_idx) {
-                                    blk.observe(row_id, &val_obj);
+                            if b.blocks_complete {
+                                if block_idx < 65_536 {
+                                    if b.blocks.len() <= block_idx {
+                                        b.blocks.resize_with(block_idx + 1, MicroBlockSummary::default);
+                                    }
+                                    if let Some(blk) = b.blocks.get_mut(block_idx) {
+                                        blk.observe(row_id, &val_obj);
+                                    }
+                                } else {
+                                    b.blocks_complete = false;
+                                    b.blocks.clear();
                                 }
                             }
                             if let Some(dense) = &mut b.dense_int {
@@ -1158,12 +1213,17 @@ impl ImplicitSmfiManager {
                         Some(DecodedNumericValue::Null) => {
                             b.row_count += 1;
                             let block_idx = usize::try_from(row_id / SMFI_MICRO_BLOCK_ROWS).unwrap_or(usize::MAX);
-                            if block_idx < 65_536 {
-                                if b.blocks.len() <= block_idx {
-                                    b.blocks.resize_with(block_idx + 1, MicroBlockSummary::default);
-                                }
-                                if let Some(blk) = b.blocks.get_mut(block_idx) {
-                                    blk.observe(row_id, &Value::Null);
+                            if b.blocks_complete {
+                                if block_idx < 65_536 {
+                                    if b.blocks.len() <= block_idx {
+                                        b.blocks.resize_with(block_idx + 1, MicroBlockSummary::default);
+                                    }
+                                    if let Some(blk) = b.blocks.get_mut(block_idx) {
+                                        blk.observe(row_id, &Value::Null);
+                                    }
+                                } else {
+                                    b.blocks_complete = false;
+                                    b.blocks.clear();
                                 }
                             }
                             if let Some(dense) = &mut b.dense_int {
@@ -1185,6 +1245,13 @@ impl ImplicitSmfiManager {
                     let Some(val) = decoded.get(pos) else {
                         continue;
                     };
+                    if value_has_nan(val) {
+                        b.has_nan = true;
+                        b.point_map = None;
+                        b.blocks_complete = false;
+                        b.blocks.clear();
+                        continue;
+                    }
                     b.row_count += 1;
                     if let Some(k) = canonical_smfi_key(val) {
                         b.table_bloom.insert_bytes(&k);
@@ -1204,12 +1271,17 @@ impl ImplicitSmfiManager {
                     }
 
                     let block_idx = usize::try_from(row_id / SMFI_MICRO_BLOCK_ROWS).unwrap_or(usize::MAX);
-                    if block_idx < 65_536 {
-                        if b.blocks.len() <= block_idx {
-                            b.blocks.resize_with(block_idx + 1, MicroBlockSummary::default);
-                        }
-                        if let Some(blk) = b.blocks.get_mut(block_idx) {
-                            blk.observe(row_id, val);
+                    if b.blocks_complete {
+                        if block_idx < 65_536 {
+                            if b.blocks.len() <= block_idx {
+                                b.blocks.resize_with(block_idx + 1, MicroBlockSummary::default);
+                            }
+                            if let Some(blk) = b.blocks.get_mut(block_idx) {
+                                blk.observe(row_id, val);
+                            }
+                        } else {
+                            b.blocks_complete = false;
+                            b.blocks.clear();
                         }
                     }
                     if b.is_int {
@@ -1249,11 +1321,16 @@ impl ImplicitSmfiManager {
         );
         let mut guard = table_map.write();
         for mut b in builders {
+            if b.has_nan {
+                guard.remove(&b.col_name);
+                continue;
+            }
             if guard.len() >= MAX_ACCELERATED_COLS_PER_TABLE && !guard.contains_key(&b.col_name) {
                 continue;
             }
             for blk in &mut b.blocks {
                 blk.row_ids.sort_unstable();
+                blk.row_ids.dedup();
             }
             // Keep `point_map` only when equality lookups are genuinely selective
             // (largest bucket <= 10% of table rows or <= 64 rows); low-cardinality

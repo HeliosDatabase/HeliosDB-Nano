@@ -339,9 +339,16 @@ impl ParamScope {
                         }
                         _ => &[],
                     };
+                    let udf_arg_oids: Option<Vec<i32>> = if arg_oids.is_empty() {
+                        crate::sql::procedural::srf::user_function_in_param_types(&raw_name)
+                            .map(|types| types.iter().map(super::handler::datatype_to_oid).collect())
+                    } else {
+                        None
+                    };
+                    let effective_arg_oids: &[i32] = udf_arg_oids.as_deref().unwrap_or(arg_oids);
                     for (pos, arg) in list.args.iter().enumerate() {
                         if let sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(e)) = arg {
-                            if let (Some(index), Some(&oid)) = (placeholder_index(e), arg_oids.get(pos)) {
+                            if let (Some(index), Some(&oid)) = (placeholder_index(e), effective_arg_oids.get(pos)) {
                                 set_oid(oids, index, oid);
                             }
                         }

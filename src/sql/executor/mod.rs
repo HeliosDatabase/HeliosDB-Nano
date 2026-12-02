@@ -1615,11 +1615,13 @@ impl<'a> Executor<'a> {
                 // DESC NULLS FIRST on nullable numeric/date/time/uuid: `[0x00]` NULLs first,
                 // then non-NULLs descending strictly above `[0x00]`.
                 let mut combined = if zero_in_bounds {
-                    let mut nulls = art.index_get_all(&index_name, zero_key);
-                    if nulls.len() > fetch_k {
-                        nulls.truncate(fetch_k);
-                    }
-                    nulls
+                    art.index_range_scan_row_ids(
+                        &index_name,
+                        Some((zero_key, true)),
+                        Some((zero_key, true)),
+                        true,
+                        Some(fetch_k),
+                    )
                 } else {
                     Vec::new()
                 };
@@ -1638,7 +1640,8 @@ impl<'a> Executor<'a> {
                 combined.extend(rev);
                 row_ids_only = combined;
             } else {
-                // DESC NULLS LAST: non-NULLs descending first, append `[0x00]` NULLs if short.
+                // DESC NULLS LAST: non-NULLs descending first, append `[0x00]` NULLs if short
+                // (or when a residual filter may discard non-NULL candidates).
                 let mut combined = art.index_range_scan_row_ids(
                     &index_name,
                     lower_above_zero
@@ -1650,15 +1653,22 @@ impl<'a> Executor<'a> {
                 );
                 let rev_exhausted = combined.len() < fetch_k;
                 nulls_complete = true;
-                let mut null_exhausted = true;
-                if combined.len() < k_target && zero_in_bounds {
-                    let mut nulls = art.index_get_all(&index_name, zero_key);
-                    if nulls.len() > fetch_k {
-                        nulls.truncate(fetch_k);
-                        null_exhausted = false;
-                    }
+                let null_exhausted = if !zero_in_bounds {
+                    true
+                } else if residual.is_some() || combined.len() < k_target {
+                    let nulls = art.index_range_scan_row_ids(
+                        &index_name,
+                        Some((zero_key, true)),
+                        Some((zero_key, true)),
+                        true,
+                        Some(fetch_k),
+                    );
+                    let exhausted_nulls = nulls.len() < fetch_k;
                     combined.extend(nulls);
-                }
+                    exhausted_nulls
+                } else {
+                    false
+                };
                 exhausted = rev_exhausted && null_exhausted;
                 row_ids_only = combined;
             }

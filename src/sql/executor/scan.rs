@@ -3507,7 +3507,9 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                         } else {
                             analyzed_predicates.as_slice()
                         };
-                        let smfi_accelerated: Option<Vec<Tuple>> = if !storage.is_branch_active() {
+                        let smfi_accelerated: Option<Vec<Tuple>> = if !storage.is_branch_active()
+                            && executor.transaction().is_none()
+                        {
                             storage.implicit_smfi().observe_and_maybe_prepare_scan(
                                 storage,
                                 &actual_table_name,

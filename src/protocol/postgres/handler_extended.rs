@@ -1110,7 +1110,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             return None;
         }
         let (pinned, epoch) = self.database.wire_parameterized_plan(query).ok()?;
-        let schema = (*pinned.plan.schema()).clone();
+        let schema = {
+            let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
+            (*pinned.plan.schema()).clone()
+        };
         if schema.columns.is_empty() {
             return None;
         }
@@ -1425,6 +1428,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         // sprinter 6bc4a4040eb7 (phase B3): type the parameters from the
         // session's branch catalog when it is on a branch.
         let _branch_catalog = self.temp_namespace_guard();
+        let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
         let current_schema = self.database.session_current_schema(self.session_id).unwrap_or(None);
         let current_search_path = self.database.session_search_path(self.session_id).unwrap_or_default();
         let catalog = self.database.storage.catalog();
@@ -1460,6 +1464,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         // will execute against — on a branch, its branch catalog's definition
         // (an ADD COLUMN on the branch widens the RowDescription there only).
         let _branch_catalog = self.temp_namespace_guard();
+        let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
 
         // Resolve bare names against THIS session's `search_path` so Describe
         // reports the schema-scoped relation's columns (and doesn't fail on a

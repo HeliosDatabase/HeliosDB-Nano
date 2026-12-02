@@ -730,5 +730,365 @@ async fn live_pg18_differential_parity_wave6() {
     pg.batch_execute("ROLLBACK").await.unwrap();
     nano.batch_execute("ROLLBACK").await.unwrap();
 
-    pg.batch_execute("DROP TABLE IF EXISTS w6_diff_tbl").await.unwrap();
+    // 3. Differential PL/pgSQL FLOAT8 NaN loop semantics + Extended-Protocol binary scalar UDF OID.
+    let fn_sql = "
+        CREATE OR REPLACE FUNCTION w6_diff_nan_loop(n INT) RETURNS BIGINT AS $$
+        DECLARE
+            x FLOAT8 := 'NaN'::float8;
+            acc BIGINT := 0;
+            i INT := 0;
+        BEGIN
+            WHILE x <> x LOOP
+                acc := -999;
+                EXIT;
+            END LOOP;
+            WHILE i < n LOOP
+                i := i + 1;
+                IF x = 'NaN'::float8 AND x > 1e300::float8 THEN
+                    acc := acc + i;
+                END IF;
+            END LOOP;
+            RETURN acc;
+        END;
+        $$ LANGUAGE plpgsql;
+    ";
+    pg.batch_execute(fn_sql).await.unwrap();
+    nano.batch_execute(fn_sql).await.unwrap();
+
+    let pg_udf: i64 = pg
+        .query_one("SELECT w6_diff_nan_loop($1)", &[&100_i32])
+        .await
+        .unwrap()
+        .get(0);
+    let nano_udf: i64 = nano
+        .query_one("SELECT w6_diff_nan_loop($1)", &[&100_i32])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(nano_udf, pg_udf);
+    assert_eq!(nano_udf, 5_050);
+
+    pg.batch_execute("DROP FUNCTION IF EXISTS w6_diff_nan_loop(INT); DROP TABLE IF EXISTS w6_diff_tbl;")
+        .await
+        .unwrap();
+}
+
+#[test]
+fn cross_db_proj_pk_select_cache_isolation_and_elided_mvcc_stability() {
+    // 1. Two independent EmbeddedDatabase instances with identical table/column names
+    //    at DIFFERENT column positions and types at the same initial `(0, 1)` stamp
+    //    must NEVER collide in `PROJ_PK_SELECT_CACHE`.
+    let dir1 = TempDir::new().unwrap();
+    let dir2 = TempDir::new().unwrap();
+    let db1 = EmbeddedDatabase::new(dir1.path()).unwrap();
+    let db2 = EmbeddedDatabase::new(dir2.path()).unwrap();
+
+    db1.execute("CREATE TABLE shared_t (id INT PRIMARY KEY, a TEXT, b INT)")
+        .unwrap();
+    db2.execute("CREATE TABLE shared_t (id INT PRIMARY KEY, b INT, a TEXT)")
+        .unwrap();
+
+    db1.execute("INSERT INTO shared_t VALUES (1, 'alpha', 111)").unwrap();
+    db2.execute("INSERT INTO shared_t VALUES (1, 222, 'beta')").unwrap();
+
+    let r1 = db1.query("SELECT a FROM shared_t WHERE id = 1", &[]).unwrap();
+    let r2 = db2.query("SELECT a FROM shared_t WHERE id = 1", &[]).unwrap();
+    assert_eq!(r1[0].values[0], Value::String("alpha".to_string()));
+    assert_eq!(r2[0].values[0], Value::String("beta".to_string()));
+
+    let p1 = db1
+        .query_params("SELECT a FROM shared_t WHERE id = $1", &[Value::Int4(1)])
+        .unwrap();
+    let p2 = db2
+        .query_params("SELECT a FROM shared_t WHERE id = $1", &[Value::Int4(1)])
+        .unwrap();
+    assert_eq!(p1[0].values[0], Value::String("alpha".to_string()));
+    assert_eq!(p2[0].values[0], Value::String("beta".to_string()));
+
+    // 2. Elided transactional commit after fast autocommit UPDATE must clear
+    //    `hot_materialized_versions` so a subsequent UPDATE materializes the elided
+    //    version for concurrent `REPEATABLE READ` snapshots.
+    let dir_mvcc = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir_mvcc.path().to_path_buf());
+    cfg.storage.time_travel_enabled = true;
+    cfg.storage.elide_latest_version = true;
+    let db_mvcc = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+
+    db_mvcc
+        .execute("CREATE TABLE elide_t (id INT PRIMARY KEY, v INT NOT NULL)")
+        .unwrap();
+    db_mvcc.execute("INSERT INTO elide_t VALUES (1, 10)").unwrap();
+    // Fast autocommit UPDATE populates `hot_materialized_versions` for `("elide_t", 1)`.
+    db_mvcc
+        .execute_params(
+            "UPDATE elide_t SET v = $1 WHERE id = $2",
+            &[Value::Int4(20), Value::Int4(1)],
+        )
+        .unwrap();
+    // Explicit transaction commits an ELIDED version `v = 30`.
+    db_mvcc.execute("BEGIN").unwrap();
+    db_mvcc
+        .execute_params(
+            "UPDATE elide_t SET v = $1 WHERE id = $2",
+            &[Value::Int4(30), Value::Int4(1)],
+        )
+        .unwrap();
+    db_mvcc.execute("COMMIT").unwrap();
+
+    // Open a REPEATABLE READ session pinned at `v = 30`.
+    let rr_sid = db_mvcc
+        .create_session("postgres", heliosdb_nano::session::IsolationLevel::RepeatableRead)
+        .unwrap();
+    db_mvcc
+        .execute_for_session(rr_sid, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .unwrap();
+    let rr_first = db_mvcc
+        .query_params_for_session(rr_sid, "SELECT v FROM elide_t WHERE id = $1", &[Value::Int4(1)])
+        .unwrap();
+    assert_eq!(rr_first[0].values[0], Value::Int4(30));
+
+    // Overwrite row 1 in autocommit (`v = 40`): must materialize `v = 30` first!
+    db_mvcc
+        .execute_params(
+            "UPDATE elide_t SET v = $1 WHERE id = $2",
+            &[Value::Int4(40), Value::Int4(1)],
+        )
+        .unwrap();
+
+    let rr_second = db_mvcc
+        .query_params_for_session(rr_sid, "SELECT v FROM elide_t WHERE id = $1", &[Value::Int4(1)])
+        .unwrap();
+    assert_eq!(
+        rr_second[0].values[0],
+        Value::Int4(30),
+        "REPEATABLE READ saw post-snapshot overwrite after elided commit!"
+    );
+    db_mvcc.execute_for_session(rr_sid, "COMMIT").unwrap();
+
+    // 3. Uncommitted foreign INSERT must NOT block a concurrent READ COMMITTED PK UPDATE.
+    let writer_sid = db_mvcc
+        .create_session("postgres", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
+    let updater_sid = db_mvcc
+        .create_session("postgres", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
+    db_mvcc.execute_for_session(writer_sid, "BEGIN").unwrap();
+    db_mvcc
+        .execute_params_for_session(
+            writer_sid,
+            "INSERT INTO elide_t VALUES ($1, $2)",
+            &[Value::Int4(999), Value::Int4(1)],
+        )
+        .unwrap();
+
+    db_mvcc.execute_for_session(updater_sid, "BEGIN").unwrap();
+    let updated = db_mvcc
+        .execute_params_for_session(
+            updater_sid,
+            "UPDATE elide_t SET v = $1 WHERE id = $2",
+            &[Value::Int4(77), Value::Int4(999)],
+        )
+        .unwrap();
+    assert_eq!(updated, 0, "RC UPDATE must see 0 committed rows without blocking");
+    db_mvcc.execute_for_session(updater_sid, "COMMIT").unwrap();
+    db_mvcc.execute_for_session(writer_sid, "ROLLBACK").unwrap();
+}
+
+#[test]
+fn smfi_zonemap_dedup_nan_ddl_and_topk_residual_nulls() {
+    let dir = TempDir::new().unwrap();
+    let db = EmbeddedDatabase::new(dir.path()).unwrap();
+
+    // 1. Mid-block UPDATE on an SMFI-accelerated table must NEVER duplicate `row_id`
+    //    in `MicroBlockSummary::row_ids`, and cross-conjunct cast errors must raise!
+    db.execute(
+        "CREATE TABLE smfi_edge (
+            id INT PRIMARY KEY,
+            ext_code INT NOT NULL,
+            fval FLOAT8,
+            f_finite FLOAT8 NOT NULL,
+            other_int INT NOT NULL
+        )",
+    )
+    .unwrap();
+
+    let mut batch = Vec::with_capacity(500);
+    for id in 1..=3_000_i32 {
+        let fv = if id == 2_500 {
+            Value::Float8(f64::NAN)
+        } else {
+            Value::Float8(f64::from(id))
+        };
+        let ffin = if id == 1 {
+            Value::Float8(-0.0)
+        } else {
+            Value::Float8(f64::from(id))
+        };
+        batch.push(vec![Value::Int4(id), Value::Int4(id * 10), fv, ffin, Value::Int4(id)]);
+        if batch.len() == 500 {
+            db.execute_many_params("INSERT INTO smfi_edge VALUES ($1, $2, $3, $4, $5)", &batch)
+                .unwrap();
+            batch.clear();
+        }
+    }
+
+    // Materialize SMFI on `ext_code` and `f_finite` (`-0.0 == 0.0` canonical key),
+    // and verify `fval` (with `NaN`) never suffers cold-vs-warm SMFI drift!
+    let cold_nan_eq = db
+        .query_params(
+            "SELECT id FROM smfi_edge WHERE fval = $1 ORDER BY id",
+            &[Value::Float8(2_500.0)],
+        )
+        .unwrap();
+    for _ in 0..3 {
+        let r = db
+            .query_params("SELECT id FROM smfi_edge WHERE ext_code >= $1", &[Value::Int4(29_950)])
+            .unwrap();
+        assert_eq!(r.len(), 6);
+        let z0 = db
+            .query_params("SELECT id FROM smfi_edge WHERE f_finite = $1", &[Value::Float8(0.0)])
+            .unwrap();
+        assert_eq!(z0.len(), 1);
+        assert_eq!(z0[0].values[0], Value::Int4(1));
+        let warm_nan_eq = db
+            .query_params(
+                "SELECT id FROM smfi_edge WHERE fval = $1 ORDER BY id",
+                &[Value::Float8(2_500.0)],
+            )
+            .unwrap();
+        assert_eq!(
+            warm_nan_eq, cold_nan_eq,
+            "SMFI must never diverge from cold scan on NaN columns"
+        );
+    }
+
+    // Update mid-block row 2997 twice via fast PK UPDATE; subsequent range scan
+    // must still return each matching row ONCE (no duplicate row 2997!).
+    for new_code in [88_888_i32, 99_999_i32] {
+        db.execute_params(
+            "UPDATE smfi_edge SET ext_code = $1 WHERE id = $2",
+            &[Value::Int4(new_code), Value::Int4(2_997)],
+        )
+        .unwrap();
+    }
+    let after_upd = db
+        .query_params(
+            "SELECT id FROM smfi_edge WHERE ext_code >= $1 ORDER BY id ASC",
+            &[Value::Int4(29_950)],
+        )
+        .unwrap();
+    assert_eq!(after_upd.len(), 6, "duplicate row_id emitted after mid-block UPDATE!");
+
+    // Cross-conjunct invalid numeric parameter alongside a Bloom miss on `Filter(Scan)` must still error!
+    assert!(
+        db.query_params(
+            "SELECT id FROM smfi_edge WHERE other_int = $1 AND ext_code = $2",
+            &[Value::Numeric("not_a_num".to_string()), Value::Int4(-999_999)],
+        )
+        .is_err(),
+        "invalid cross-type parameter must not be swallowed by Bloom short-circuit"
+    );
+
+    // Schema evolution (`ALTER TABLE ... ADD COLUMN ... DEFAULT` + `RENAME COLUMN`)
+    // must keep SMFI and Range-TopK (`RowCache` shaping) consistent.
+    db.execute("ALTER TABLE smfi_edge ADD COLUMN bonus INT DEFAULT 500")
+        .unwrap();
+    // Populate RowCache with unshaped pre-ADD-COLUMN row 100.
+    let _ = db
+        .query_params("SELECT id, bonus FROM smfi_edge WHERE id = $1", &[Value::Int4(100)])
+        .unwrap();
+    for _ in 0..3 {
+        let top_bonus = db
+            .query_params(
+                "SELECT id, bonus FROM smfi_edge WHERE id BETWEEN $1 AND $2 ORDER BY bonus DESC, id ASC LIMIT 3",
+                &[Value::Int4(95), Value::Int4(105)],
+            )
+            .unwrap();
+        assert_eq!(top_bonus.len(), 3);
+        assert_eq!(top_bonus[0].values[1], Value::Int4(500));
+    }
+    db.execute("ALTER TABLE smfi_edge RENAME COLUMN ext_code TO ext_code_v2")
+        .unwrap();
+    let renamed = db
+        .query_params(
+            "SELECT id FROM smfi_edge WHERE ext_code_v2 = $1",
+            &[Value::Int4(99_999)],
+        )
+        .unwrap();
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(renamed[0].values[0], Value::Int4(2_997));
+
+    // 2. Ordered Index Top-K `DESC NULLS LAST` when a residual predicate discards
+    //    all non-NULL candidates must still return matching NULL rows!
+    db.execute("CREATE TABLE topk_res (id INT PRIMARY KEY, score INT, keep_row BOOLEAN)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_topk_res_score ON topk_res(score)")
+        .unwrap();
+    for i in 1..=6_i32 {
+        db.execute_params(
+            "INSERT INTO topk_res VALUES ($1, $2, false)",
+            &[Value::Int4(i), Value::Int4(i * 10)],
+        )
+        .unwrap();
+    }
+    for i in 7..=9_i32 {
+        db.execute_params("INSERT INTO topk_res VALUES ($1, NULL, true)", &[Value::Int4(i)])
+            .unwrap();
+    }
+    // `WHERE score <= 100 AND (score IS NULL OR score < 0)` bounds the index on `score`
+    // (`upper = 100`), fetches the 6 non-NULL rows (`>= LIMIT 3`), discards all 6 via
+    // the residual, and MUST still emit the 3 NULL rows!
+    let res_nl = db
+        .query(
+            "SELECT id, score FROM topk_res \
+             WHERE (score <= 100 OR score IS NULL) AND score IS NULL \
+             ORDER BY score DESC NULLS LAST, id ASC LIMIT 3",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(res_nl.len(), 3);
+
+    // Also test range-bounded residual on `score <= 100` where non-NULLs fail odd check
+    // and NULLs are absent vs present:
+    let res_odd = db
+        .query(
+            "SELECT id FROM topk_res WHERE score <= 100 AND score % 2 = 1 ORDER BY score DESC NULLS LAST LIMIT 5",
+            &[],
+        )
+        .unwrap();
+    assert!(res_odd.is_empty());
+
+    // 3. PL/pgSQL `loop_vm` corner cases: FLOAT8 `%` error, `NaN`, and mixed `"x"` + `x` quoting.
+    db.execute(
+        "CREATE FUNCTION loop_quoted_ident() RETURNS INT AS $$
+         DECLARE
+             x INT := 0;
+         BEGIN
+             WHILE x < 5 LOOP
+                 \"x\" := x + 1;
+             END LOOP;
+             RETURN x;
+         END;
+         $$ LANGUAGE plpgsql;",
+    )
+    .unwrap();
+    let q_res = db.query("SELECT loop_quoted_ident()", &[]).unwrap();
+    assert_eq!(q_res[0].values[0], Value::Int4(5));
+
+    assert!(
+        db.execute(
+            "DO $$
+             DECLARE
+                 f FLOAT8 := 5.5;
+             BEGIN
+                 WHILE f > 0.0 LOOP
+                     f := f % 2.0;
+                 END LOOP;
+             END;
+             $$;"
+        )
+        .is_err(),
+        "FLOAT8 modulo must be rejected just like the interpreter and PostgreSQL"
+    );
 }

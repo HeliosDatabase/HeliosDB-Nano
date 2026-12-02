@@ -20,6 +20,7 @@ use dashmap::DashMap;
 
 use crate::{sql, storage, EmbeddedDatabase, Error, FastSelectSpec, Result, Schema, Tuple, Value};
 
+const MAX_CACHED_ENGINES: usize = 64;
 const MAX_CACHED_PROJ_SELECTS: usize = 512;
 
 #[derive(Clone)]
@@ -33,10 +34,24 @@ struct CachedProjectedPkSelect {
     stamp: (u64, u64),
 }
 
-static PROJ_PK_SELECT_CACHE: std::sync::OnceLock<DashMap<String, CachedProjectedPkSelect>> = std::sync::OnceLock::new();
+type EngineProjCache = DashMap<String, CachedProjectedPkSelect>;
 
-fn proj_select_cache() -> &'static DashMap<String, CachedProjectedPkSelect> {
-    PROJ_PK_SELECT_CACHE.get_or_init(DashMap::new)
+static PROJ_PK_SELECT_CACHE: std::sync::OnceLock<DashMap<u64, Arc<EngineProjCache>>> = std::sync::OnceLock::new();
+
+fn proj_select_cache_for_engine(engine_id: u64) -> Arc<EngineProjCache> {
+    let outer = PROJ_PK_SELECT_CACHE.get_or_init(DashMap::new);
+    if let Some(existing) = outer.get(&engine_id) {
+        return Arc::clone(existing.value());
+    }
+    if outer.len() >= MAX_CACHED_ENGINES {
+        outer.clear();
+    }
+    Arc::clone(
+        outer
+            .entry(engine_id)
+            .or_insert_with(|| Arc::new(DashMap::new()))
+            .value(),
+    )
 }
 
 fn strip_ident_quotes(raw: &str) -> Option<&str> {
@@ -194,12 +209,15 @@ impl EmbeddedDatabase {
     fn resolve_cached_pk_select<'a>(&self, sql: &'a str) -> Option<Result<(CachedProjectedPkSelect, &'a str)>> {
         let (template_key, rhs) = Self::split_pk_select_template_and_rhs(sql)?;
         let current_stamp = (self.wire_plan_epoch(), self.storage.schema_generation());
-        let cache = proj_select_cache();
+        let cache = proj_select_cache_for_engine(self.storage.instance_id());
         if let Some(hit) = cache.get(template_key) {
             if hit.stamp == current_stamp && hit.select.layout.is_current() {
-                if self.tenant_manager.should_apply_rls(&hit.select.table_name, "SELECT") {
+                if self.tenant_manager.should_apply_rls(&hit.select.table_name, "SELECT")
+                    || self.shard_declines_fast_read(&hit.select.table_name)
+                {
                     return None;
                 }
+                hit.select.layout.record();
                 return Some(Ok((hit.value().clone(), rhs)));
             }
         }
@@ -528,15 +546,40 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        // Probe `txn`'s own write-set / insert-log before taking a row lock so
+        // own deletes (`Ok(Some(None))`) and foreign uncommitted inserts
+        // (`Ok(None)` with no committed `data:` key) return `UPDATE 0` immediately
+        // without blocking on another session's uncommitted insert lock.
+        let pre_lock_own = match txn.staged_row_state(&spec.table_name, row_id) {
+            Ok(Some(None)) => return Some(Ok(0)),
+            Ok(Some(Some(own))) => Some(own),
+            Ok(None) => {
+                if self
+                    .storage
+                    .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+                {
+                    return None;
+                }
+                if self.storage.has_uncommitted_writes_for_table(&spec.table_name) {
+                    match self.storage.committed_data_key_exists(&spec.table_name, row_id) {
+                        Ok(false) => return Some(Ok(0)),
+                        Ok(true) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                None
+            }
+            Err(e) => return Some(Err(e)),
+        };
+
         if let Err(e) = txn.lock_row(&spec.table_name, row_id) {
             return Some(Err(e));
         }
 
-        // Under exclusive row lock: check `txn`'s own write-set/insert-log FIRST,
-        // else read committed row directly bypassing cache!
-        let existing_row = match txn.staged_row_state(&spec.table_name, row_id) {
-            Ok(Some(None)) => return Some(Ok(0)),
-            Ok(Some(Some(mut own))) => {
+        // Under exclusive row lock: reuse `txn`'s staged image if present,
+        // else read committed row once directly bypassing cache.
+        let existing_row = match pre_lock_own {
+            Some(mut own) => {
                 let width = spec.schema.columns.len();
                 if own.values.len() != width {
                     if let Err(e) = self.storage.shape_row(&spec.table_name, width, &mut own) {
@@ -545,7 +588,7 @@ impl EmbeddedDatabase {
                 }
                 own
             }
-            Ok(None) => match self
+            None => match self
                 .storage
                 .get_row_by_id_for_write(&spec.table_name, row_id, &spec.schema)
             {
@@ -553,7 +596,6 @@ impl EmbeddedDatabase {
                 Ok(None) => return Some(Ok(0)),
                 Err(e) => return Some(Err(e)),
             },
-            Err(e) => return Some(Err(e)),
         };
 
         if !Self::fast_row_matches_probed_pk(&existing_row, spec.pk_col_idx, pk_ref) {

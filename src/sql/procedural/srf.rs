@@ -536,6 +536,28 @@ pub fn is_user_table_function(func_name: &str) -> bool {
     lookup_user_function(func_name).is_some()
 }
 
+/// Declared scalar return type for a user-defined scalar function in the active engine.
+pub fn user_scalar_function_return_type(func_name: &str) -> Option<DataType> {
+    let (func, meta) = lookup_user_function(func_name)?;
+    if matches!(meta.return_shape, RoutineReturnShape::Scalar) {
+        func.return_type
+    } else {
+        None
+    }
+}
+
+/// Declared positional `IN` / `INOUT` parameter types for a user-defined function.
+pub fn user_function_in_param_types(func_name: &str) -> Option<Vec<DataType>> {
+    let (func, _) = lookup_user_function(func_name)?;
+    let types: Vec<DataType> = func
+        .params
+        .iter()
+        .filter(|p| !matches!(p.mode, ParamMode::Out))
+        .map(|p| p.data_type.clone())
+        .collect();
+    Some(types)
+}
+
 /// Look up `(StoredFunction, RoutineMeta)` for `func_name` in the active engine.
 pub fn lookup_user_function(func_name: &str) -> Option<(StoredFunction, RoutineMeta)> {
     let bare = strip_public_prefix(func_name);

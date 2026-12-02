@@ -223,7 +223,8 @@ impl StorageEngine {
 
             for row_id in row_ids {
                 let sort_key = if let Some(cached) = self.row_cache.get_arc(table_name, row_id) {
-                    match extract_cached_int(cached.values.get(sort_column)) {
+                    let shaped = self.shaped_row_arc(table_name, schema.columns.len(), cached)?;
+                    match extract_cached_int(shaped.values.get(sort_column)) {
                         Some(CachedSortInt::Null) => None,
                         Some(CachedSortInt::Int(v)) => Some(v),
                         None => return Ok(None),
@@ -302,9 +303,10 @@ impl StorageEngine {
             let decoded_row = if output_decode_columns.is_empty() {
                 None
             } else if let Some(cached) = self.row_cache.get_arc(table_name, entry.row_id) {
+                let shaped = self.shaped_row_arc(table_name, schema.columns.len(), cached)?;
                 let mut vals = Vec::with_capacity(output_decode_columns.len());
                 for &col_idx in &output_decode_columns {
-                    let Some(v) = cached.values.get(col_idx) else {
+                    let Some(v) = shaped.values.get(col_idx) else {
                         return Ok(None);
                     };
                     vals.push(v.clone());

@@ -713,6 +713,16 @@ fn eval_reg_expr(expr: &RegExpr, slots: &[RegVal], params: &[RegVal]) -> Result<
 }
 
 #[inline]
+fn cmp_pg_f64(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+    }
+}
+
+#[inline]
 fn eval_float_bin(a: f64, b: f64, op: RegBinOp) -> Result<RegVal> {
     match op {
         RegBinOp::Add => Ok(RegVal::Float(a + b)),
@@ -724,18 +734,13 @@ fn eval_float_bin(a: f64, b: f64, op: RegBinOp) -> Result<RegVal> {
             }
             Ok(RegVal::Float(a / b))
         }
-        RegBinOp::Mod => {
-            if b == 0.0 {
-                return Err(Error::sql_state("22012", "division by zero"));
-            }
-            Ok(RegVal::Float(a % b))
-        }
-        RegBinOp::Eq => Ok(RegVal::Bool(a.partial_cmp(&b) == Some(std::cmp::Ordering::Equal))),
-        RegBinOp::NotEq => Ok(RegVal::Bool(a.partial_cmp(&b) != Some(std::cmp::Ordering::Equal))),
-        RegBinOp::Lt => Ok(RegVal::Bool(a < b)),
-        RegBinOp::LtEq => Ok(RegVal::Bool(a <= b)),
-        RegBinOp::Gt => Ok(RegVal::Bool(a > b)),
-        RegBinOp::GtEq => Ok(RegVal::Bool(a >= b)),
+        RegBinOp::Mod => Err(Error::sql_state("42883", "Modulo requires integer operands")),
+        RegBinOp::Eq => Ok(RegVal::Bool(cmp_pg_f64(a, b) == std::cmp::Ordering::Equal)),
+        RegBinOp::NotEq => Ok(RegVal::Bool(cmp_pg_f64(a, b) != std::cmp::Ordering::Equal)),
+        RegBinOp::Lt => Ok(RegVal::Bool(cmp_pg_f64(a, b) == std::cmp::Ordering::Less)),
+        RegBinOp::LtEq => Ok(RegVal::Bool(cmp_pg_f64(a, b) != std::cmp::Ordering::Greater)),
+        RegBinOp::Gt => Ok(RegVal::Bool(cmp_pg_f64(a, b) == std::cmp::Ordering::Greater)),
+        RegBinOp::GtEq => Ok(RegVal::Bool(cmp_pg_f64(a, b) != std::cmp::Ordering::Less)),
         RegBinOp::And | RegBinOp::Or => Ok(RegVal::Null),
     }
 }
@@ -872,6 +877,12 @@ fn bind_slots_from_scope(
     for sym in &prog.vars {
         let (declared_name, var) = ctx.scope.find(&sym.name, sym.exact)?;
         if sym.assigned && var.is_constant {
+            return None;
+        }
+        // If mixed quoted/unquoted references (`"x"` and `x`) resolved to the
+        // same underlying variable, fall back to the interpreter rather than
+        // splitting one variable across two register slots.
+        if meta.iter().any(|m: &BoundSlot| m.declared_name == declared_name) {
             return None;
         }
         let st = SlotType::from_data_type_or_value(var.data_type.as_ref(), &var.value)?;

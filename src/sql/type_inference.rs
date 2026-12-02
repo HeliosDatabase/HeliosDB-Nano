@@ -294,7 +294,9 @@ impl TypeInference for LogicalExpr {
                         Ok(crate::sql::pg_compat_funcs::infer_pg_compat_return_type(name).unwrap_or(DataType::Text))
                     }
 
-                    _ => Ok(DataType::Text), // Conservative fallback
+                    _ => Ok(
+                        crate::sql::procedural::srf::user_scalar_function_return_type(fun).unwrap_or(DataType::Text)
+                    ),
                 }
             }
 

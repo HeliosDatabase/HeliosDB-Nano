@@ -7031,6 +7031,22 @@ impl StorageEngine {
         &self.implicit_smfi
     }
 
+    /// Fast committed-row existence probe (`data:{table}:{row_id}`) without
+    /// deserializing or populating `RowCache`. Used to avoid locking foreign
+    /// uncommitted `INSERT` keys in `READ COMMITTED` PK `UPDATE`.
+    pub(crate) fn committed_data_key_exists(&self, table_name: &str, row_id: u64) -> Result<bool> {
+        let mut key = Vec::with_capacity(6 + table_name.len() + 20);
+        key.extend_from_slice(b"data:");
+        key.extend_from_slice(table_name.as_bytes());
+        key.push(b':');
+        let mut itoa_buf = itoa::Buffer::new();
+        key.extend_from_slice(itoa_buf.format(row_id).as_bytes());
+        self.db
+            .get_pinned(&key)
+            .map(|v| v.is_some())
+            .map_err(|e| Error::storage(format!("RocksDB get failed: {e}")))
+    }
+
     /// Create a prefix-bounded `DBRawIterator` positioned at `prefix` for SMFI builds.
     pub(crate) fn raw_prefix_iterator_for_smfi(
         &self,
@@ -11865,8 +11881,12 @@ impl StorageEngine {
         };
         let mut tuple = match decoded {
             Ok(t) => t,
-            Err(_) => bincode::deserialize(&raw_value)
-                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?,
+            Err(_) => {
+                let mut full: Tuple = bincode::deserialize(&raw_value)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                self.shape_row(table_name, width, &mut full)?;
+                full
+            }
         };
         tuple.row_id = Some(row_id);
 
@@ -20271,6 +20291,8 @@ impl StorageEngine {
                 self.snapshot_manager.clear_hot_materialized_version(table_name, row_id);
             }
             self.snapshot_manager.publish_staged_snapshot(metadata);
+        } else {
+            self.snapshot_manager.clear_hot_materialized_version(table_name, row_id);
         }
         if image.is_none() && new_del_epoch == prev_del_epoch.saturating_add(1) {
             self.implicit_smfi.on_fast_row_committed(

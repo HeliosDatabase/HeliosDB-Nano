@@ -2566,6 +2566,7 @@ impl SnapshotManager {
     /// engine's fast batch path; the `vmeta:` key itself is written inside that
     /// same `WriteBatch` for atomicity.
     pub(crate) fn record_copy_marker(&self, table_name: &str, first: u64, last: u64, ts: u64) {
+        self.clear_all_hot_materialized_versions();
         self.copy_markers.insert(table_name, first, last, ts);
     }
 
