@@ -459,6 +459,8 @@ pub struct Transaction {
     /// True when a `READ COMMITTED` session transaction deferred its per-statement
     /// `snapshot_barrier` refresh until a non-PK-fast statement actually needs `snapshot_ts`.
     rc_snapshot_stale: AtomicBool,
+    /// O(1) decoded cache of the most recent staged tuple (`2-Stmt RaW` avoids bincode::deserialize).
+    last_staged_tuple: parking_lot::Mutex<Option<(Vec<u8>, crate::Tuple)>>,
 }
 
 thread_local! {
@@ -698,6 +700,10 @@ struct TableWriteCensus {
     /// (miss gate) — a staged `DELETE`, or an `UPDATE` that moved an indexed
     /// value.
     removals: AtomicUsize,
+    /// Transactions that removed a PRIMARY KEY entry for this table (`DELETE`,
+    /// `TRUNCATE`, or PK-column `UPDATE`). Secondary-index updates do NOT
+    /// set this, keeping concurrent PK fast paths unlocked.
+    pk_removals: AtomicUsize,
 }
 
 impl UncommittedWriteCensus {
@@ -759,6 +765,24 @@ impl UncommittedWriteCensus {
             .is_some_and(|counts| counts.removals.load(Ordering::Acquire) > removal_floor)
     }
 
+    /// Has any OTHER open transaction (excluding a caller whose own PK removal /
+    /// unattributed enrollment is pinned) removed a PRIMARY KEY entry for `table`?
+    pub fn table_has_foreign_staged_pk_removals(
+        &self,
+        table: &str,
+        own_pk_removal: bool,
+        own_unattributed: bool,
+    ) -> bool {
+        let unattr_floor = usize::from(own_unattributed);
+        if self.unattributed.load(Ordering::Acquire) > unattr_floor {
+            return true;
+        }
+        let removal_floor = usize::from(own_pk_removal);
+        self.tables
+            .get(table)
+            .is_some_and(|counts| counts.pk_removals.load(Ordering::Acquire) > removal_floor)
+    }
+
     fn enter(&self) {
         self.open.fetch_add(1, Ordering::AcqRel);
     }
@@ -809,6 +833,20 @@ impl UncommittedWriteCensus {
         }
     }
 
+    fn enter_table_pk_removal(&self, table: &str) {
+        self.tables
+            .entry(table.to_string())
+            .or_default()
+            .pk_removals
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn leave_table_pk_removal(&self, table: &str) {
+        if let Some(counts) = self.tables.get(table) {
+            Self::decrement(&counts.pk_removals);
+        }
+    }
+
     /// `fetch_update` rather than `fetch_sub` so an (edit-induced) unpaired
     /// release can never wrap a counter to `usize::MAX` and disable a fast path
     /// for the life of the process. `WriteCensusGate` guarantees pairing; this
@@ -833,7 +871,8 @@ impl UncommittedWriteCensus {
             counted: true,
             unattributed: every_table,
             tables_written: tables.clone(),
-            tables_removed: tables,
+            tables_removed: tables.clone(),
+            tables_pk_removed: tables,
         })
     }
 
@@ -868,6 +907,9 @@ impl UncommittedWriteCensus {
         for table in &membership.tables_removed {
             self.enter_table_removal(table);
         }
+        for table in &membership.tables_pk_removed {
+            self.enter_table_pk_removal(table);
+        }
         UncommittedWriteHold {
             census: Arc::clone(self),
             membership,
@@ -883,6 +925,7 @@ struct CensusMembership {
     unattributed: bool,
     tables_written: Vec<String>,
     tables_removed: Vec<String>,
+    tables_pk_removed: Vec<String>,
 }
 
 /// A standalone copy of one transaction's census membership, released on `Drop`.
@@ -903,6 +946,9 @@ pub struct UncommittedWriteHold {
 
 impl Drop for UncommittedWriteHold {
     fn drop(&mut self) {
+        for table in &self.membership.tables_pk_removed {
+            self.census.leave_table_pk_removal(table);
+        }
         for table in &self.membership.tables_removed {
             self.census.leave_table_removal(table);
         }
@@ -985,6 +1031,8 @@ struct WriteCensusGate {
     tables_written: TxnSet,
     /// Tables whose `removals` slot this transaction holds.
     tables_removed: TxnSet,
+    /// Tables whose PRIMARY KEY index had a key removed by this transaction.
+    tables_pk_removed: TxnSet,
     /// Ordinary staged values do not arm autocommit membership. Eager index
     /// additions explicitly arm cardinality; removals also arm missing-key
     /// probes. See [`Transaction::set_removal_census`].
@@ -1000,6 +1048,7 @@ impl WriteCensusGate {
             unattributed: AtomicBool::new(false),
             tables_written: TxnSet::new(),
             tables_removed: TxnSet::new(),
+            tables_pk_removed: TxnSet::new(),
             removals_only: false,
         }
     }
@@ -1076,6 +1125,23 @@ impl WriteCensusGate {
         self.tables_removed.contains(table)
     }
 
+    fn note_table_pk_removal(&self, table: &str) {
+        if self.tables_pk_removed.contains(table) {
+            return;
+        }
+        self.arm_table_write(table);
+        let _enrollment = self.enrollment.lock();
+        if !self.tables_pk_removed.contains(table) {
+            self.census.enter_table_pk_removal(table);
+            self.tables_pk_removed.insert(table.to_string());
+        }
+    }
+
+    #[inline]
+    fn has_table_pk_removal(&self, table: &str) -> bool {
+        self.tables_pk_removed.contains(table)
+    }
+
     #[inline]
     fn has_unattributed(&self) -> bool {
         self.unattributed.load(Ordering::Acquire)
@@ -1104,11 +1170,16 @@ impl WriteCensusGate {
             unattributed: self.unattributed.load(Ordering::Acquire),
             tables_written: self.tables_written.iter().map(|t| t.key().clone()).collect(),
             tables_removed: self.tables_removed.iter().map(|t| t.key().clone()).collect(),
+            tables_pk_removed: self.tables_pk_removed.iter().map(|t| t.key().clone()).collect(),
         }
     }
 
     /// Idempotent: leaves every slot exactly once, however this transaction ends.
     fn release(&self) {
+        for table in self.tables_pk_removed.iter() {
+            self.census.leave_table_pk_removal(table.key());
+        }
+        self.tables_pk_removed.clear();
         for table in self.tables_removed.iter() {
             self.census.leave_table_removal(table.key());
         }
@@ -1292,6 +1363,7 @@ impl Transaction {
             engine_weak: None,
             noted_shard_writes: parking_lot::Mutex::new(None),
             rc_snapshot_stale: AtomicBool::new(false),
+            last_staged_tuple: parking_lot::Mutex::new(None),
         })
     }
 
@@ -1930,6 +2002,20 @@ impl Transaction {
             .is_some_and(|gate| gate.has_table_removal(table))
     }
 
+    /// Record that this transaction removed a PRIMARY KEY entry for `table`.
+    pub fn note_pk_index_key_removal(&self, table: &str) {
+        if let Some(gate) = &self.write_census {
+            gate.note_table_pk_removal(table);
+        }
+    }
+
+    #[inline]
+    pub fn has_own_pk_index_removal_for_table(&self, table: &str) -> bool {
+        self.write_census
+            .as_ref()
+            .is_some_and(|gate| gate.has_table_pk_removal(table))
+    }
+
     #[inline]
     pub fn has_own_unattributed_writes(&self) -> bool {
         self.write_census.as_ref().is_some_and(|gate| gate.has_unattributed())
@@ -2266,6 +2352,7 @@ impl Transaction {
             engine_weak: None,
             noted_shard_writes: parking_lot::Mutex::new(None),
             rc_snapshot_stale: AtomicBool::new(false),
+            last_staged_tuple: parking_lot::Mutex::new(None),
         })
     }
 
@@ -2509,6 +2596,23 @@ impl Transaction {
         tde::open_opt(self.key_manager.as_deref(), key, raw)
     }
 
+    /// Stage a row write along with its decoded `Tuple` for O(1) read-after-write
+    /// lookups in the same transaction without a second `bincode::deserialize`.
+    pub fn put_with_tuple(&self, key: Key, value: Vec<u8>, tuple: crate::Tuple) -> Result<()> {
+        let key_copy = key.clone();
+        self.put(key, value)?;
+        *self.last_staged_tuple.lock() = Some((key_copy, tuple));
+        Ok(())
+    }
+
+    #[inline]
+    fn invalidate_last_staged_tuple(&self, key: &[u8]) {
+        let mut guard = self.last_staged_tuple.lock();
+        if guard.as_ref().is_some_and(|(k, _)| k.as_slice() == key) {
+            *guard = None;
+        }
+    }
+
     /// Write a value
     ///
     /// Buffered in write set until commit.
@@ -2527,6 +2631,7 @@ impl Transaction {
         }
 
         self.enroll_staged_key(&key)?;
+        self.invalidate_last_staged_tuple(&key);
         self.record_stmt_shadow(&key);
 
         if let Some(table) = key.strip_prefix(b"counter:") {
@@ -2602,6 +2707,7 @@ impl Transaction {
         }
 
         self.enroll_staged_key(&key)?;
+        self.invalidate_last_staged_tuple(&key);
         // R2.3: attribute the staged insert to its table (see `written_tables`).
         self.note_written_key(&key, StagedKey::Value)?;
         let added = key.len() + value.len();
@@ -2674,6 +2780,7 @@ impl Transaction {
         }
 
         self.enroll_staged_key(&key)?;
+        self.invalidate_last_staged_tuple(&key);
         self.record_stmt_shadow(&key);
 
         // R2.3: attribute the staged tombstone to its table (see `written_tables`).
@@ -3289,62 +3396,16 @@ impl Transaction {
             }
         }
 
-        // Direct, volatile and transactional writers share the gate's counter
-        // locks. Normalize at the last staging point, then keep these locks
-        // through the SAME data/WAL group. A delayed older transaction cannot
-        // overwrite a newer allocation or logical UpdateCounter value.
-        let mut counter_locks = Vec::new();
+        // Normalize staged row counters before building logical WAL entries
+        // (`UpdateCounter` ops read `row_counter_stages`). When the gate has the
+        // engine's atomic high-water map, this is lock-free and `counter_lock`
+        // is deferred into `WriteGate` right around the final write/cohort.
         let has_counter_stages = !self.row_counter_stages.read().is_empty();
-        if has_counter_stages {
-            let mut counter_tables: Vec<_> = self.row_counter_stages.read().keys().cloned().collect();
-            counter_tables.sort();
-            counter_locks = counter_tables
-                .iter()
-                .map(|table| self.gate.counter_lock(table))
-                .collect();
-        }
-        let counter_guards: Vec<_> = counter_locks.iter().map(|lock| lock.lock()).collect();
-        if has_counter_stages {
+        if has_counter_stages && self.gate.has_counter_values() {
             for (table, staged) in self.row_counter_stages.write().iter_mut() {
-                let current = match self.gate.raise_counter_high_water(table, *staged) {
-                    Some(current) => current,
-                    None => match self.read_raw_decoded(&format!("counter:{table}").into_bytes()) {
-                        Ok(Some(bytes)) => match bincode::deserialize::<u64>(&bytes) {
-                            Ok(durable) => durable.max(*staged),
-                            Err(error) => {
-                                return Err(self.abort_partial_commit(
-                                    commit_ts,
-                                    Error::storage(format!("invalid durable row counter: {error}")),
-                                ))
-                            }
-                        },
-                        Ok(None) => *staged,
-                        Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
-                    },
-                };
-                *staged = current;
-            }
-
-            for (table_name, row_id) in self.row_counter_stages.read().iter() {
-                let key = format!("counter:{}", table_name);
-                // Must NOT early-return with `?` in this loop: an announced
-                // in-flight commit that never reaches `end_commit` would stall the
-                // snapshot barrier forever — hence `abort_partial_commit`.
-                let value = match bincode::serialize(row_id) {
-                    Ok(value) => value,
-                    Err(e) => {
-                        let e = Error::storage(format!("Failed to serialize counter: {}", e));
-                        return Err(self.abort_partial_commit(commit_ts, e));
-                    }
-                };
-                // `counter:` is a sealed keyspace (`put_internal` seals it on every
-                // other route), so this batch seals it too rather than making the
-                // on-disk form depend on which route flushed the counter.
-                let stored = match tde::seal(self.key_manager.as_deref(), &value) {
-                    Ok(stored) => stored,
-                    Err(e) => return Err(self.abort_partial_commit(commit_ts, e)),
-                };
-                batch.put(key.as_bytes(), stored.as_ref());
+                if let Some(current) = self.gate.raise_counter_high_water(table, *staged) {
+                    *staged = current;
+                }
             }
         }
 
@@ -3535,7 +3596,7 @@ impl Transaction {
         // Spec R5.4 (F1.5): the `snapshot:` record `AS OF` resolves this commit by
         // rides the commit's own group (it was a write group of its own after it).
         // A commit that writes nothing registers it as before, below.
-        let staged_snapshot = if batch.is_empty() {
+        let staged_snapshot = if batch.is_empty() && !has_counter_stages {
             None
         } else {
             match self.snapshot_manager.stage_snapshot_record(&mut batch, commit_ts, None) {
@@ -3549,18 +3610,8 @@ impl Transaction {
             }
         };
 
-        // An empty batch is not handed to RocksDB at all. Nothing was staged:
-        // a read-only transaction, or an autocommit statement that wrote
-        // outside its write set and logged nothing (CREATE / USE / MERGE
-        // BRANCH). RocksDB would still log it, as a write group with no
-        // operations that consumes no sequence number — a record a physical
-        // standby reading this WAL has to skip. A commit that asked for a
-        // synced write keeps its fsync: it can be the durability barrier for
-        // writes the statement made outside the write set. On a closed gate
-        // this is what `WriteGate::write` already did with an empty batch, so
-        // COMMIT of a read-only transaction on a read-only or physical open
-        // still succeeds without attempting a write.
         let noted_shard = self.noted_shard_writes.lock().clone();
+        let has_shard_writes = noted_shard.is_some();
         let _shard_map_guard = match crate::shard::guard::before_commit(
             self.db.as_ref(),
             self.gate.shard_state().map(Arc::as_ref),
@@ -3576,7 +3627,7 @@ impl Transaction {
             }
         };
 
-        let wrote = !batch.is_empty();
+        let wrote = !batch.is_empty() || has_counter_stages;
         if let Some(plan) = &mut vector_plan {
             plan.write_call_started();
         }
@@ -3584,37 +3635,121 @@ impl Transaction {
             .serializable_registry
             .as_ref()
             .map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
-        let result = if batch.is_empty() {
-            if self.rocksdb_wal_enabled && ((self.sync_commit && !group_fsync) || wal_force_sync) && self.gate.is_open()
-            {
+        let wal_last_lsn = staged_wal.as_ref().and_then(|(_, staged)| staged.highest_lsn());
+        let needs_sync_write = (self.sync_commit && !group_fsync) || wal_force_sync;
+        let can_combine = self.gate.has_counter_values()
+            && self.rocksdb_wal_enabled
+            && !needs_sync_write
+            && self.key_manager.is_none()
+            && !touches_columnar
+            && !writes_dictionaries
+            && !has_shard_writes
+            && self.ddl_journal.get().is_none_or(|j| j.is_empty());
+
+        let result = if !wrote {
+            if self.rocksdb_wal_enabled && needs_sync_write && self.gate.is_open() {
                 self.db.flush_wal(true).map_err(Error::from)
             } else {
                 Ok(())
             }
-        } else if self.rocksdb_wal_enabled {
-            if (self.sync_commit && !group_fsync) || wal_force_sync {
-                // R1.3 phase 1 fallback (no group committer wired): one
-                // synced WriteBatch per commit; RocksDB write groups
-                // amortize it across concurrent committers.
+        } else if can_combine {
+            let counter_stages: Vec<(String, u64)> = if has_counter_stages {
+                self.row_counter_stages
+                    .read()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.gate
+                .write_with_counter_stages(&self.db, batch, counter_stages, wal_last_lsn, attempt)
+        } else {
+            let counter_locks: Vec<_> = if has_counter_stages {
+                let mut counter_tables: Vec<_> = self.row_counter_stages.read().keys().cloned().collect();
+                counter_tables.sort();
+                counter_tables
+                    .iter()
+                    .map(|table| self.gate.counter_lock(table))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let _counter_guards: Vec<_> = counter_locks.iter().map(|lock| lock.lock()).collect();
+            if has_counter_stages {
+                for (table, staged) in self.row_counter_stages.write().iter_mut() {
+                    let current = match self.gate.raise_counter_high_water(table, *staged) {
+                        Some(current) => current,
+                        None => match self.read_raw_decoded(&format!("counter:{table}").into_bytes()) {
+                            Ok(Some(bytes)) => match bincode::deserialize::<u64>(&bytes) {
+                                Ok(durable) => durable.max(*staged),
+                                Err(error) => {
+                                    if let Some((wal, staged)) = staged_wal.take() {
+                                        wal.read().abandon_staged(staged);
+                                    }
+                                    return Err(self.abort_partial_commit(
+                                        commit_ts,
+                                        Error::storage(format!("invalid durable row counter: {error}")),
+                                    ));
+                                }
+                            },
+                            Ok(None) => *staged,
+                            Err(error) => {
+                                if let Some((wal, staged)) = staged_wal.take() {
+                                    wal.read().abandon_staged(staged);
+                                }
+                                return Err(self.abort_partial_commit(commit_ts, error));
+                            }
+                        },
+                    };
+                    *staged = current;
+                }
+                for (table_name, row_id) in self.row_counter_stages.read().iter() {
+                    let key = format!("counter:{}", table_name);
+                    let value = match bincode::serialize(row_id) {
+                        Ok(value) => value,
+                        Err(e) => {
+                            if let Some((wal, staged)) = staged_wal.take() {
+                                wal.read().abandon_staged(staged);
+                            }
+                            let e = Error::storage(format!("Failed to serialize counter: {}", e));
+                            return Err(self.abort_partial_commit(commit_ts, e));
+                        }
+                    };
+                    let stored = match tde::seal(self.key_manager.as_deref(), &value) {
+                        Ok(stored) => stored,
+                        Err(e) => {
+                            if let Some((wal, staged)) = staged_wal.take() {
+                                wal.read().abandon_staged(staged);
+                            }
+                            return Err(self.abort_partial_commit(commit_ts, e));
+                        }
+                    };
+                    batch.put(key.as_bytes(), stored.as_ref());
+                }
+            }
+            if self.rocksdb_wal_enabled {
+                if needs_sync_write {
+                    let mut write_opts = WriteOptions::default();
+                    write_opts.set_sync(true);
+                    match attempt {
+                        Some(attempt) => self.gate.write_observed(&self.db, batch, Some(&write_opts), attempt),
+                        None => self.gate.write(&self.db, batch, Some(&write_opts)),
+                    }
+                } else {
+                    match attempt {
+                        Some(attempt) => self.gate.write_observed(&self.db, batch, None, attempt),
+                        None => self.gate.write(&self.db, batch, None),
+                    }
+                }
+            } else {
                 let mut write_opts = WriteOptions::default();
-                write_opts.set_sync(true);
+                write_opts.set_sync(false);
+                write_opts.disable_wal(true);
                 match attempt {
                     Some(attempt) => self.gate.write_observed(&self.db, batch, Some(&write_opts), attempt),
                     None => self.gate.write(&self.db, batch, Some(&write_opts)),
                 }
-            } else {
-                match attempt {
-                    Some(attempt) => self.gate.write_observed(&self.db, batch, None, attempt),
-                    None => self.gate.write(&self.db, batch, None),
-                }
-            }
-        } else {
-            let mut write_opts = WriteOptions::default();
-            write_opts.set_sync(false);
-            write_opts.disable_wal(true);
-            match attempt {
-                Some(attempt) => self.gate.write_observed(&self.db, batch, Some(&write_opts), attempt),
-                None => self.gate.write(&self.db, batch, Some(&write_opts)),
             }
         };
         drop(_shard_map_guard);
@@ -3658,7 +3793,6 @@ impl Transaction {
             self.snapshot_manager.forget_committed_dictionaries();
         }
         drop(dictionary_guard);
-        drop(counter_guards);
         if result.is_err() {
             if let Some(attempt) = attempt {
                 settle(self, attempt.outcome(), false);
@@ -3796,8 +3930,23 @@ impl Transaction {
         // its caller's index undo (`RowLockHold`, else `Drop`).
         if let Some(set) = &self.row_locks {
             if !self.written_tables.is_empty() {
+                let small_smfi_engine =
+                    (!self.is_on_branch() && self.key_manager.is_none() && result.is_ok() && write_count <= 64)
+                        .then(|| self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade))
+                        .flatten();
+                let insert_log_guard = small_smfi_engine.as_ref().map(|_| self.insert_log.read());
                 for table in self.written_tables.iter() {
-                    set.locks.note_rows_changed(table.key());
+                    let maintained = match (&small_smfi_engine, &insert_log_guard) {
+                        (Some(engine), Some(log)) if engine.implicit_smfi().has_table(table.key()) => {
+                            engine.apply_small_txn_to_smfi(table.key(), log, &self.write_set, &self.pre_images)
+                        }
+                        _ => false,
+                    };
+                    if maintained {
+                        set.locks.note_rows_changed_smfi_tracked(table.key());
+                    } else {
+                        set.locks.note_rows_changed(table.key());
+                    }
                 }
             }
             for (level, table) in &branch_tables {
@@ -4885,6 +5034,7 @@ impl Transaction {
         // savepoint are gone from the write set, so their index is rebuilt from
         // it on next use, and the key claims taken after the savepoint are
         // released — another writer may take those keys now, as on main.
+        *self.last_staged_tuple.lock() = None;
         self.branch_staged.lock().rewound();
         self.branch_claims.lock().truncate(snapshot.branch_claims_len);
         self.commit_wal_ops.write().truncate(snapshot.commit_wal_ops_len);
@@ -5142,6 +5292,16 @@ impl Transaction {
         key.push(b':');
         let mut itoa_buf = itoa::Buffer::new();
         key.extend_from_slice(itoa_buf.format(row_id).as_bytes());
+        {
+            let cached = self.last_staged_tuple.lock();
+            if let Some((cached_key, cached_tuple)) = cached.as_ref() {
+                if cached_key == &key {
+                    let mut tuple = cached_tuple.clone();
+                    tuple.row_id = Some(row_id);
+                    return Ok(Some(Some(tuple)));
+                }
+            }
+        }
         if let Some(entry) = self.write_set.get(&key) {
             return match entry.value() {
                 Some(bytes) => {

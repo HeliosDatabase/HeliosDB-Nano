@@ -20,6 +20,36 @@ name: Perf smoke gate
 #      regression — that is this gate's reason to exist.
 
 on:
+  workflow_dispatch:
+    inputs:
+      protocol:
+        description: 'Protocol gate to run'
+        required: false
+        default: 'pgwire'
+        type: choice
+        options:
+          - pgwire
+          - embedded
+          - mysqlwire
+          - sqlite
+      tier:
+        description: 'Benchmark tier'
+        required: false
+        default: 'ci'
+        type: choice
+        options:
+          - ci
+          - release
+      suite:
+        description: 'PG-wire suite selector'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - pgbench
+          - pg35
+          - 1m_row
   push:
     branches: [main]
     paths:
@@ -72,5 +102,40 @@ jobs:
         with:
           name: perf-gate-results
           path: benches/public/results/ci_smoke_*/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  pgwire-perf-smoke:
+    name: PG-wire perf smoke (Track 8D)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-gate
+
+      - name: Self-test perf gate checker
+        run: python3 benches/public/perf_gate_check.py --self-test
+
+      - name: Run PG-wire perf gates
+        run: |
+          PROTOCOL="${{ github.event.inputs.protocol || 'pgwire' }}"
+          TIER="${{ github.event.inputs.tier || 'ci' }}"
+          SUITE="${{ github.event.inputs.suite || 'all' }}"
+          scripts/perf_gate.sh --protocol "$PROTOCOL" --tier "$TIER" --suite "$SUITE"
+
+      - name: Upload PG-wire gate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgwire-perf-gate-results
+          path: benches/public/results/perf_gate_*/
           retention-days: 30
           if-no-files-found: ignore

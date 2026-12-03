@@ -1676,6 +1676,11 @@ wheel actually reaches users on release day).
    pretending the Python wheel is current when it hasn't published since `py-v4.2.0`.
 7. GitHub issue #5 is closed (with a pointer to the A2 work) or re-scoped to an accurate residual
    gap; issue #1 status is whatever the requester's response dictates, not blocking.
+8. **Track 8D Locked PG-Wire Performance Gates**: `scripts/perf_gate.sh --protocol pgwire`
+   (`pgbench`, `pg35`, and `1m_row` suites checked against `benches/public/baselines/pgwire_ci_baseline.json`
+   and `pgwire_release_baseline.json` via `benches/public/perf_gate_check.py`) must pass on CI and
+   release runs with zero regression on winning categories; `mysqlwire` and `sqlite` modular slots
+   remain wired under `scripts/perf_gate.sh` for their protocol-specific gates.
 
 ---
 

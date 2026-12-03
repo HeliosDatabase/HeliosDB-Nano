@@ -2017,6 +2017,8 @@ pub struct EmbeddedDatabase {
     fk_validation_source: std::sync::Arc<parking_lot::RwLock<FkValidationSource>>,
     /// Deferred FK checks queued until COMMIT.
     deferred_fk_checks: std::sync::Arc<parking_lot::Mutex<Vec<PendingFkCheck>>>,
+    /// Lock-free count of queued `deferred_fk_checks` (`0` skips commit/clear locks).
+    deferred_fk_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// `SET CONSTRAINTS ... DEFERRED` — a transaction-scoped request to defer
     /// every enforceable FK check to COMMIT (PostgreSQL scopes SET CONSTRAINTS to
     /// the current transaction). ORed into the `check_fk_constraints_on_write`
@@ -2376,6 +2378,15 @@ enum ArtUndoOp {
         old_col_values: std::collections::HashMap<String, Value>,
         new_col_values: std::collections::HashMap<String, Value>,
     },
+    /// HOT-style selective ART update undo: only touches `index_names` (skips unchanged PK).
+    RestoreSelectiveUpdated {
+        table_name: String,
+        row_id: u64,
+        old_col_values: std::collections::HashMap<String, Value>,
+        new_col_values: std::collections::HashMap<String, Value>,
+        index_names: Vec<String>,
+        pk_removed: bool,
+    },
     /// R5.V1: HNSW vector-index undo entries. Vector indexes are maintained
     /// eagerly at statement time exactly like ART, so their undo ops ride the
     /// same per-transaction (and per-session) log and are replayed by the
@@ -2403,6 +2414,29 @@ struct FastParamInsertSpec {
     schema: std::sync::Arc<Schema>,
     columns: Vec<FastParamInsertColumn>,
     all_columns_explicit_no_default: bool,
+}
+
+enum CopyBatchRows<'a> {
+    Borrowed(&'a [Vec<Option<String>>]),
+    Owned(Vec<Vec<Option<String>>>),
+}
+
+impl CopyBatchRows<'_> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Borrowed(rows) => rows.is_empty(),
+            Self::Owned(rows) => rows.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(rows) => rows.len(),
+            Self::Owned(rows) => rows.len(),
+        }
+    }
 }
 
 struct FastLiteralInsertSpec {
@@ -5889,6 +5923,7 @@ impl EmbeddedDatabase {
         b"PG_BACKEND_PID".as_slice(),
         b"APPLICATION_NAME".as_slice(),
         b"PG_STAT_ACTIVITY".as_slice(),
+        b"PG_STAT_SMFI".as_slice(),
         b"PG_CURSORS".as_slice(),
         b"PG_PREPARED_STATEMENTS".as_slice(),
         // sprinter 6bc4a4040eb7 (B1): `current_setting('heliosdb.branch')`
@@ -7408,7 +7443,7 @@ impl EmbeddedDatabase {
             if result.is_ok() && !written.is_empty() {
                 self.invalidate_row_cache_for(&written);
             }
-            self.deferred_fk_checks.lock().clear();
+            self.clear_deferred_fk_checks();
             self.constraints_all_deferred
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             self.invalidate_result_cache();
@@ -7521,7 +7556,7 @@ impl EmbeddedDatabase {
             // on ROLLBACK exactly as on COMMIT.
             self.embedded_scoped.end_transaction();
             txn.rollback()?;
-            self.deferred_fk_checks.lock().clear();
+            self.clear_deferred_fk_checks();
             self.constraints_all_deferred
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             Ok(())
@@ -7568,6 +7603,20 @@ impl EmbeddedDatabase {
         match &op {
             ArtUndoOp::RestoreDeleted { table_name, .. } | ArtUndoOp::RestoreUpdated { table_name, .. } => {
                 txn.note_index_key_removal(table_name);
+                txn.note_pk_index_key_removal(table_name);
+            }
+            ArtUndoOp::RestoreSelectiveUpdated {
+                table_name,
+                index_names,
+                pk_removed,
+                ..
+            } => {
+                if !index_names.is_empty() {
+                    txn.note_index_key_removal(table_name);
+                }
+                if *pk_removed {
+                    txn.note_pk_index_key_removal(table_name);
+                }
             }
             // An INSERT only ADDS keys: it can never cause a probe to miss.
             // `note_written_key` has already armed this table's cardinality
@@ -8079,6 +8128,43 @@ impl EmbeddedDatabase {
                         .on_insert(&table_name, row_id, &old_col_values)
                     {
                         tracing::debug!("ART rollback restore update for '{}' row {}: {}", table_name, row_id, e);
+                    }
+                }
+                ArtUndoOp::RestoreSelectiveUpdated {
+                    table_name,
+                    row_id,
+                    old_col_values,
+                    new_col_values,
+                    index_names,
+                    ..
+                } => {
+                    if !index_names.is_empty() {
+                        if let Err(e) = self.storage.art_indexes().on_delete_named_indexes(
+                            &table_name,
+                            row_id,
+                            &new_col_values,
+                            &index_names,
+                        ) {
+                            tracing::debug!(
+                                "ART selective rollback remove update for '{}' row {}: {}",
+                                table_name,
+                                row_id,
+                                e
+                            );
+                        }
+                        if let Err(e) = self.storage.art_indexes().on_insert_named_indexes(
+                            &table_name,
+                            row_id,
+                            &old_col_values,
+                            &index_names,
+                        ) {
+                            tracing::debug!(
+                                "ART selective rollback restore update for '{}' row {}: {}",
+                                table_name,
+                                row_id,
+                                e
+                            );
+                        }
                     }
                 }
                 ArtUndoOp::VectorUndo(ops) => {
@@ -13476,6 +13562,7 @@ impl EmbeddedDatabase {
                         // the key goes, so a MERGE BRANCH that looks under the tree's
                         // lock either sees this writer or sees the key.
                         txn.note_index_key_removal(table_name);
+                        txn.note_pk_index_key_removal(table_name);
                         if let Err(e) = self.remove_index_entries_held(txn, table_name, *row_id, &col_values) {
                             tracing::debug!("ART index delete for table '{}': {}", table_name, e);
                         }
@@ -13963,6 +14050,7 @@ impl EmbeddedDatabase {
                 FkValidationSource::Engine,
             )),
             deferred_fk_checks: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            deferred_fk_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             constraints_all_deferred: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
             )),
@@ -14141,6 +14229,7 @@ impl EmbeddedDatabase {
                 FkValidationSource::Engine,
             )),
             deferred_fk_checks: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            deferred_fk_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             constraints_all_deferred: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
             )),
@@ -14469,6 +14558,7 @@ impl EmbeddedDatabase {
             fk_validation_mode: std::sync::Arc::new(parking_lot::RwLock::new(FkValidationMode::Enforced)),
             fk_validation_source: std::sync::Arc::new(parking_lot::RwLock::new(FkValidationSource::Engine)),
             deferred_fk_checks: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            deferred_fk_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             constraints_all_deferred: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cold_optimizer: std::sync::OnceLock::new(),
             udf_bridge: std::sync::OnceLock::new(),
@@ -14644,7 +14734,7 @@ impl EmbeddedDatabase {
                     // takes the index fast path (see `rollback_internal_locked`).
                     self.rollback_art_undo_for(undo_txn_id);
                     let _ = txn.rollback();
-                    self.deferred_fk_checks.lock().clear();
+                    self.clear_deferred_fk_checks();
                     return Err(e);
                 }
             }
@@ -14658,7 +14748,7 @@ impl EmbeddedDatabase {
             if let Err(gone) = self.storage.validate_branch_binding(&binding) {
                 self.rollback_art_undo_for(undo_txn_id);
                 let _ = txn.rollback();
-                self.deferred_fk_checks.lock().clear();
+                self.clear_deferred_fk_checks();
                 return Err(gone);
             }
         }
@@ -14669,9 +14759,9 @@ impl EmbeddedDatabase {
             return Err(e);
         }
         let committed = self.commit_owned_statement(txn, undo_txn_id);
-        self.deferred_fk_checks.lock().clear();
+        self.clear_deferred_fk_checks();
         committed?;
-        self.deferred_fk_checks.lock().clear();
+        self.clear_deferred_fk_checks();
         self.invalidate_result_cache();
         self.storage.increment_lsn();
         tracing::debug!(
@@ -15847,22 +15937,22 @@ impl EmbeddedDatabase {
                     Err(e) => {
                         self.rollback_art_undo_for(undo_txn_id);
                         let _ = txn.rollback();
-                        self.deferred_fk_checks.lock().clear();
+                        self.clear_deferred_fk_checks();
                         return Some(Err(e));
                     }
                 };
             if let Err(e) = self.validate_deferred_fk_checks(Some(&txn)) {
                 self.rollback_art_undo_for(undo_txn_id);
                 let _ = txn.rollback();
-                self.deferred_fk_checks.lock().clear();
+                self.clear_deferred_fk_checks();
                 return Some(Err(e));
             }
             if let Err(e) = self.commit_owned_statement(txn, undo_txn_id) {
-                self.deferred_fk_checks.lock().clear();
+                self.clear_deferred_fk_checks();
                 return Some(Err(e));
             }
             let _ = self.take_raii_art_undo(undo_txn_id);
-            self.deferred_fk_checks.lock().clear();
+            self.clear_deferred_fk_checks();
             self.storage.increment_lsn();
             return Some(Ok(inserted));
         }
@@ -15949,56 +16039,57 @@ impl EmbeddedDatabase {
         })
     }
 
+    pub(crate) fn copy_bulk_insert_owned_for_session(
+        &self,
+        session_id: crate::session::SessionId,
+        table_name: &str,
+        columns: &[String],
+        rows: Vec<Vec<Option<String>>>,
+    ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
+        let _identity_override = match self.session_statement_context_guard(session_id) {
+            Ok(guard) => guard,
+            Err(e) => return Ok(Err(e)),
+        };
+        let _session_bound = SessionBoundStatementGuard::bind();
+        match self.copy_bulk_insert_with_rows(table_name, columns, CopyBatchRows::Owned(rows)) {
+            Ok(res) => Ok(res),
+            Err(CopyBatchRows::Owned(rows)) => Err(rows),
+            Err(CopyBatchRows::Borrowed(_)) => unreachable!(),
+        }
+    }
+
     pub(crate) fn copy_bulk_insert(
         &self,
         table_name: &str,
         columns: &[String],
         rows: &[Vec<Option<String>>],
     ) -> Option<Result<u64>> {
+        self.copy_bulk_insert_with_rows(table_name, columns, CopyBatchRows::Borrowed(rows))
+            .ok()
+    }
+
+    fn copy_bulk_insert_with_rows<'a>(
+        &self,
+        table_name: &str,
+        columns: &[String],
+        rows: CopyBatchRows<'a>,
+    ) -> std::result::Result<Result<u64>, CopyBatchRows<'a>> {
         // Spec P1.4: COPY FROM reaches this fast path from the wire handler
         // directly, past every SQL entry point, so it refuses on its own — and
-        // answers rather than declining (`None`): the caller's generic
+        // answers rather than declining (`Err(rows)`): the caller's generic
         // fallback would render the rows as INSERTs only to have each refused.
         if let Err(e) = self.refuse_write_on_physical_standby("COPY FROM") {
-            return Some(Err(e));
+            return Ok(Err(e));
         }
         // Privileges: this path never plans, so INSERT is checked here.
         if let Err(e) = crate::privileges::gate::check_relation(&self.storage, table_name, "INSERT", columns) {
-            return Some(Err(e));
+            return Ok(Err(e));
         }
         if rows.is_empty() {
-            return Some(Ok(0));
+            return Ok(Ok(0));
         }
         // W3.2: COPY class scope for the batch write below.
         let _wv = write_volume::stmt_scope(write_volume::StmtClass::Copy);
-        // Fall back for every shape the fast batch path does not preserve.
-        //
-        // #87: the session-transaction term is `session_txns_block_fast_inserts`
-        // (= an open session transaction AND time-travel OFF), NOT the raw
-        // process-wide `any_session_txns()` it used to be. The correctness
-        // property being guarded is snapshot isolation for OTHER sessions: a
-        // fast batch write that skipped MVCC version keys would become visible
-        // inside an older snapshot. With time-travel ON that cannot happen —
-        // `insert_prepared_tuples_fast_batch` writes the `v:`/`vmeta:` gate and
-        // raises the per-table committed-write watermark BEFORE the rows land,
-        // and says so in its own contract (storage/engine.rs: "This batch path
-        // … is NOT blocked while a session transaction is open (its callers only
-        // bail on `session_txns_block_fast_inserts`…)"). COPY was the one caller
-        // that did not match that contract, so a single unrelated idle
-        // transaction anywhere in the process demoted every concurrent COPY to
-        // the ~10x-slower render-to-SQL path. With time-travel OFF there is no
-        // version gate, so the process-wide bail still applies — narrowing it
-        // there WOULD be a correctness bug.
-        // sprinter 37a5968e7698: the `!savepoints.is_empty()` term that used to
-        // stand here read the ONE handle-level stack, so ANY connection's open
-        // savepoint demoted this path. Savepoints now live on the transaction
-        // that established them, and the `in_transaction()` bail in this same
-        // condition makes "this handle has no transaction, therefore no
-        // savepoint" an invariant of this function, so the term is vacuously
-        // false. A SESSION transaction's savepoint could never undo a write
-        // made here either: both undo primitives
-        // (`Transaction::rollback_to_savepoint`, `rollback_art_undo_to`) act
-        // only on the transaction that captured it.
         if self.in_transaction()
             || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
@@ -16009,49 +16100,66 @@ impl EmbeddedDatabase {
             || self.storage.fast_dml_requires_logical_wal()
             || self.partition_involved(table_name)
         {
-            return None;
+            return Err(rows);
         }
 
         // Spec R5.1: COPY FROM's lock, through its one batch. COPY reaches this from the
         // wire handler with no statement above it, off the async worker.
-        let _locks = lock_main_table_or_return!(self, table_name);
+        let _locks = match self.storage.lock_main_table_for_write(table_name) {
+            Ok(locks) => locks,
+            Err(e) => return Ok(Err(e)),
+        };
         let explicit_columns: Option<Vec<&str>> =
             (!columns.is_empty()).then(|| columns.iter().map(String::as_str).collect());
         // `fast_literal_insert_spec` resolves the schema + column indices and
         // records the table's FK/CHECK metadata in `spec.constraints` (for an
         // unknown table/column it still bails → the generic path handles that).
-        let spec = match self.fast_literal_insert_spec(table_name, explicit_columns.as_deref(), None)? {
-            Ok(spec) => spec,
-            Err(e) => return Some(Err(e)),
+        let spec = match self.fast_literal_insert_spec(table_name, explicit_columns.as_deref(), None) {
+            Some(Ok(spec)) => spec,
+            Some(Err(e)) => return Ok(Err(e)),
+            None => return Err(rows),
         };
         // Dictionary/CAS column storage needs the per-row transform; let the
         // generic path handle those tables.
         if !Self::fast_insert_batch_can_use_direct_write(&spec.schema) {
-            return None;
+            return Err(rows);
         }
         // W2.1: constrained tables validate in-batch (below). Bail to the
         // generic path for FK-validation shapes whose *timing* this path does
         // not reproduce (DEFERRED / AUDIT / per-FK deferred/lock-free).
         if let Some(constraints) = spec.constraints.as_deref() {
             if !self.copy_batch_constraints_eligible(constraints) {
-                return None;
+                return Err(rows);
             }
         }
 
         // W3.4: total COPY-funnel wall time (the ART-share denominator). Starts
         // here, past the shape bails/spec resolve, so it measures pure insert
         // work; drops at function end. Inert unless `copy_phase_stats` is on.
-        let _cps_total = copy_phase_stats::time(copy_phase_stats::Phase::Total, rows.len() as u64);
+        let row_count = rows.len();
+        let _cps_total = copy_phase_stats::time(copy_phase_stats::Phase::Total, row_count as u64);
 
         // Decode every row up front. Any malformed row or failed cast rejects
         // the whole COPY before a single write (atomicity).
-        let mut tuples = Vec::with_capacity(rows.len());
+        let mut tuples = Vec::with_capacity(row_count);
         {
-            let _cps = copy_phase_stats::time(copy_phase_stats::Phase::TypeConvert, rows.len() as u64);
-            for row in rows {
-                match Self::materialize_copy_tuple(&spec, row) {
-                    Ok(tuple) => tuples.push(tuple),
-                    Err(e) => return Some(Err(e)),
+            let _cps = copy_phase_stats::time(copy_phase_stats::Phase::TypeConvert, row_count as u64);
+            match rows {
+                CopyBatchRows::Borrowed(rows) => {
+                    for row in rows {
+                        match Self::materialize_copy_tuple(&spec, row) {
+                            Ok(tuple) => tuples.push(tuple),
+                            Err(e) => return Ok(Err(e)),
+                        }
+                    }
+                }
+                CopyBatchRows::Owned(rows) => {
+                    for row in rows {
+                        match Self::materialize_copy_tuple_owned(&spec, row) {
+                            Ok(tuple) => tuples.push(tuple),
+                            Err(e) => return Ok(Err(e)),
+                        }
+                    }
                 }
             }
         }
@@ -16068,12 +16176,12 @@ impl EmbeddedDatabase {
                 let _cps = copy_phase_stats::time(copy_phase_stats::Phase::CheckConstraint, tuples.len() as u64);
                 let compiled = match self.compile_check_constraints(constraints, &spec.schema) {
                     Ok(compiled) => compiled,
-                    Err(e) => return Some(Err(e)),
+                    Err(e) => return Ok(Err(e)),
                 };
                 if !compiled.is_empty() {
                     for tuple in &tuples {
                         if let Err(e) = compiled.validate(tuple) {
-                            return Some(Err(e));
+                            return Ok(Err(e));
                         }
                     }
                 }
@@ -16090,13 +16198,13 @@ impl EmbeddedDatabase {
             let _cps = copy_phase_stats::time(copy_phase_stats::Phase::Prepare, tuples.len() as u64);
             match self.prepare_fast_insert_batch(table_name, tuples, &spec.schema) {
                 Ok(prepared) => prepared,
-                Err(e) => return Some(Err(e)),
+                Err(e) => return Ok(Err(e)),
             }
         };
         {
             let _cps = copy_phase_stats::time(copy_phase_stats::Phase::ValidateBatch, prepared.len() as u64);
             if let Err(e) = self.validate_fast_insert_batch(table_name, &spec.schema, &prepared) {
-                return Some(Err(e));
+                return Ok(Err(e));
             }
         }
         // W2.1: FK validation on the prepared (PK-filled) tuples — matches the
@@ -16108,7 +16216,7 @@ impl EmbeddedDatabase {
             if !constraints.foreign_keys.is_empty() {
                 let _cps = copy_phase_stats::time(copy_phase_stats::Phase::FkConstraint, prepared.len() as u64);
                 if let Err(e) = self.validate_copy_batch_fks(table_name, constraints, &spec.schema, &prepared) {
-                    return Some(Err(e));
+                    return Ok(Err(e));
                 }
             }
         }
@@ -16117,14 +16225,14 @@ impl EmbeddedDatabase {
             .insert_prepared_tuples_fast_batch(table_name, prepared, &spec.schema)
         {
             Ok(inserted) => inserted,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Ok(Err(e)),
         };
         if let Err(e) = self.storage.durable_autocommit_barrier() {
-            return Some(Err(e));
+            return Ok(Err(e));
         }
         self.storage.increment_lsn();
         self.invalidate_result_cache();
-        Some(Ok(inserted))
+        Ok(Ok(inserted))
     }
 
     /// W2.1: decide whether the COPY batch path can validate `table`'s FK
@@ -16339,10 +16447,22 @@ impl EmbeddedDatabase {
     /// `Some(text)` becomes `Value::String(text)` cast via `fast_cast_value` —
     /// the same result, without the SQL round-trip.
     fn materialize_copy_tuple(spec: &FastLiteralInsertSpec, row: &[Option<String>]) -> Result<Tuple> {
-        if row.len() != spec.col_indices.len() {
+        Self::materialize_copy_tuple_iter(spec, row.len(), row.iter().cloned())
+    }
+
+    fn materialize_copy_tuple_owned(spec: &FastLiteralInsertSpec, row: Vec<Option<String>>) -> Result<Tuple> {
+        let len = row.len();
+        Self::materialize_copy_tuple_iter(spec, len, row.into_iter())
+    }
+
+    fn materialize_copy_tuple_iter<I>(spec: &FastLiteralInsertSpec, row_len: usize, fields: I) -> Result<Tuple>
+    where
+        I: Iterator<Item = Option<String>>,
+    {
+        if row_len != spec.col_indices.len() {
             return Err(Error::query_execution(format!(
                 "COPY row has {} fields but {} target columns",
-                row.len(),
+                row_len,
                 spec.col_indices.len()
             )));
         }
@@ -16354,10 +16474,10 @@ impl EmbeddedDatabase {
             vec![false; spec.schema.columns.len()]
         };
 
-        for (i, (&col_idx, target_type)) in spec.col_indices.iter().zip(&spec.target_types).enumerate() {
-            let value = match &row[i] {
+        for (field, (&col_idx, target_type)) in fields.zip(spec.col_indices.iter().zip(&spec.target_types)) {
+            let value = match field {
                 None => Value::Null,
-                Some(text) => Self::fast_cast_value(Value::String(text.clone()), target_type)?,
+                Some(text) => Self::fast_cast_value(Value::String(text), target_type)?,
             };
             if let Some(slot) = tuple_values.get_mut(col_idx) {
                 *slot = value;
@@ -16861,6 +16981,61 @@ impl EmbeddedDatabase {
             (Value::Int8(v), DataType::Float4) => Ok(Value::Float4(v as f32)),
             (Value::Int8(v), DataType::Float8) => Ok(Value::Float8(v as f64)),
             (Value::Float4(v), DataType::Float8) => Ok(Value::Float8(f64::from(v))),
+            (Value::String(s), DataType::Int2) => s
+                .trim()
+                .parse::<i16>()
+                .map(Value::Int2)
+                .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to INT2: {}", s, e))),
+            (Value::String(s), DataType::Int4) => s
+                .trim()
+                .parse::<i32>()
+                .map(Value::Int4)
+                .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to INT4: {}", s, e))),
+            (Value::String(s), DataType::Int8) => s
+                .trim()
+                .parse::<i64>()
+                .map(Value::Int8)
+                .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to INT8: {}", s, e))),
+            (Value::String(s), DataType::Float4) => s
+                .trim()
+                .parse::<f32>()
+                .map(Value::Float4)
+                .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to FLOAT4: {}", s, e))),
+            (Value::String(s), DataType::Float8) => s
+                .trim()
+                .parse::<f64>()
+                .map(Value::Float8)
+                .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to FLOAT8: {}", s, e))),
+            (Value::String(s), DataType::Boolean) => {
+                if s.eq_ignore_ascii_case("true")
+                    || s.eq_ignore_ascii_case("t")
+                    || s.eq_ignore_ascii_case("yes")
+                    || s.eq_ignore_ascii_case("y")
+                    || s == "1"
+                {
+                    Ok(Value::Boolean(true))
+                } else if s.eq_ignore_ascii_case("false")
+                    || s.eq_ignore_ascii_case("f")
+                    || s.eq_ignore_ascii_case("no")
+                    || s.eq_ignore_ascii_case("n")
+                    || s == "0"
+                {
+                    Ok(Value::Boolean(false))
+                } else {
+                    Err(Error::query_execution(format!("Cannot cast '{}' to BOOLEAN", s)))
+                }
+            }
+            (Value::String(mut s), DataType::Char(n)) => {
+                let want = *n;
+                let have = s.chars().count();
+                if have < want {
+                    s.reserve(want - have);
+                    for _ in have..want {
+                        s.push(' ');
+                    }
+                }
+                Ok(Value::String(s))
+            }
             (value, _) => {
                 let evaluator = sql::Evaluator::new(std::sync::Arc::new(Schema { columns: vec![] }));
                 evaluator.cast_value(value, target_type)
@@ -18189,14 +18364,14 @@ impl EmbeddedDatabase {
                     // statement re-report the same violation at its own commit
                     // (found by the HDB-003 restore tests on a restored
                     // DEFERRABLE INITIALLY DEFERRED foreign key).
-                    self.deferred_fk_checks.lock().clear();
+                    self.clear_deferred_fk_checks();
                     return Err(e);
                 }
                 let had_ddl = txn.existing_ddl_journal().is_some_and(|j| !j.is_empty());
                 if let Err(e) = self.commit_owned_statement(txn, undo_txn_id) {
                     drop(census_hold);
                     drop(row_hold);
-                    self.deferred_fk_checks.lock().clear();
+                    self.clear_deferred_fk_checks();
                     return Err(e);
                 }
                 if had_ddl {
@@ -18205,7 +18380,7 @@ impl EmbeddedDatabase {
                 let _ = self.take_raii_art_undo(undo_txn_id);
                 drop(census_hold);
                 drop(row_hold);
-                self.deferred_fk_checks.lock().clear();
+                self.clear_deferred_fk_checks();
                 // Increment LSN to track transaction commits
                 self.storage.increment_lsn();
                 tracing::debug!(
@@ -18221,7 +18396,7 @@ impl EmbeddedDatabase {
                 let _ = txn.rollback(); // Ignore rollback errors
                 drop(census_hold);
                 drop(row_hold);
-                self.deferred_fk_checks.lock().clear();
+                self.clear_deferred_fk_checks();
                 Err(e)
             }
         }
@@ -18774,6 +18949,7 @@ impl EmbeddedDatabase {
                             .any(|row| row.committed.is_some() && row.committed != row.staged)
                         {
                             txn.note_index_key_removal(table_name);
+                            txn.note_pk_index_key_removal(table_name);
                         }
                         self.push_art_undo_first(
                             txn,
@@ -19273,9 +19449,22 @@ impl EmbeddedDatabase {
             .pk_index_len(table_name)
             .map_or(true, |len| len != 0);
 
+        let mut form_keys = storage::index_form::FormBatchKeys::for_table(&self.storage, table_name);
+        if self
+            .storage
+            .art_indexes()
+            .all_unique_specs_enforced_by_art(table_name, schema, &unique_specs)
+        {
+            // Every plain PK/UNIQUE column set is enforced atomically pre-write by
+            // `BatchIndexClaim::acquire`; only validate partial/expression index forms here.
+            for (_, tuple) in prepared {
+                form_keys.admit(schema, tuple)?;
+            }
+            return Ok(());
+        }
+
         let duplicate_key_slots = prepared.len().saturating_mul(unique_specs.len()).max(1);
         let mut seen = std::collections::HashSet::with_capacity(duplicate_key_slots);
-        let mut form_keys = storage::index_form::FormBatchKeys::for_table(&self.storage, table_name);
         for (_, tuple) in prepared {
             form_keys.admit(schema, tuple)?;
             if check_existing_unique_indexes {
@@ -20639,33 +20828,62 @@ impl EmbeddedDatabase {
             .stage_tuple_for_column_storage_in_transaction(table_name, row_id, updated, schema, txn)?;
         let key = self.storage.branch_aware_data_key(table_name, row_id);
         let value = bincode::serialize(updated).map_err(|e| Error::storage(e.to_string()))?;
-        txn.put(key, value)?;
-        if self
-            .storage
-            .art_indexes()
-            .tuple_update_affects_indexes(table_name, schema, pre_image, updated)
+        if self.storage.implicit_smfi().has_table(table_name)
+            && self.storage.key_manager_ref().is_none()
+            && !self.storage.is_branch_active()
         {
-            let old_col_values = Self::tuple_column_values(schema, pre_image);
-            let new_col_values = Self::tuple_column_values(schema, updated);
-            if let Err(e) = self.remove_index_entries_held(txn, table_name, row_id, &old_col_values) {
-                tracing::debug!("ART index on-conflict/delete-old for '{}': {}", table_name, e);
+            if let Ok(raw_pre) = bincode::serialize(pre_image) {
+                txn.record_pre_image_if_absent(key.clone(), raw_pre);
             }
-            if let Err(e) = self
-                .storage
-                .art_indexes()
-                .on_insert(table_name, row_id, &new_col_values)
-            {
+        }
+        txn.put_with_tuple(key, value, updated.clone())?;
+        match self.storage.art_indexes().on_update_holding(
+            table_name,
+            row_id,
+            schema,
+            pre_image,
+            updated,
+            txn.transaction_id(),
+        ) {
+            Ok(outcome) => {
+                if outcome.took_hold && txn.first_index_key_hold() {
+                    let art = std::sync::Arc::clone(self.storage.art_indexes());
+                    let owner = txn.transaction_id();
+                    txn.after_commit(move || art.release_holds_of(owner));
+                }
+                if !outcome.touched_indexes.is_empty() {
+                    self.push_art_undo(
+                        txn,
+                        ArtUndoOp::RestoreSelectiveUpdated {
+                            table_name: table_name.to_string(),
+                            row_id,
+                            old_col_values: outcome.old_values,
+                            new_col_values: outcome.new_values,
+                            index_names: outcome.touched_indexes,
+                            pk_removed: outcome.pk_removed,
+                        },
+                    );
+                }
+            }
+            Err(e) => {
+                if txn.first_index_key_hold() {
+                    let art = std::sync::Arc::clone(self.storage.art_indexes());
+                    let owner = txn.transaction_id();
+                    txn.after_commit(move || art.release_holds_of(owner));
+                }
                 storage::StorageEngine::note_index_maintenance_failure(table_name, row_id, &e);
+                let old_col_values = Self::tuple_column_values(schema, pre_image);
+                let new_col_values = Self::tuple_column_values(schema, updated);
+                self.push_art_undo(
+                    txn,
+                    ArtUndoOp::RestoreUpdated {
+                        table_name: table_name.to_string(),
+                        row_id,
+                        old_col_values,
+                        new_col_values,
+                    },
+                );
             }
-            self.push_art_undo(
-                txn,
-                ArtUndoOp::RestoreUpdated {
-                    table_name: table_name.to_string(),
-                    row_id,
-                    old_col_values,
-                    new_col_values,
-                },
-            );
         }
         if self.vector_dml_gate(table_name) {
             let vops = self.storage.vector_indexes().on_row_update_staged(
@@ -22548,7 +22766,7 @@ impl EmbeddedDatabase {
         } = plan
         {
             if (1..=Self::BOUNDED_TOPK_READ_ROWS).contains(limit) && *offset == 0 {
-                return self.plan_is_bounded_topk_read(input, params);
+                return self.plan_is_bounded_topk_read(input, params) || self.plan_is_bounded_smfi_limit_read(input);
             }
             return false;
         }
@@ -22661,6 +22879,42 @@ impl EmbeddedDatabase {
             }
             _ => false,
         }
+    }
+
+    fn plan_is_bounded_smfi_limit_read(&self, input: &sql::LogicalPlan) -> bool {
+        let scan_node = match input {
+            sql::LogicalPlan::Project {
+                input: inner,
+                exprs,
+                distinct: false,
+                distinct_on: None,
+                ..
+            } if exprs.iter().all(Self::is_plain_output_expr) => inner.as_ref(),
+            other => other,
+        };
+        let table_name = match scan_node {
+            sql::LogicalPlan::FilteredScan {
+                table_name,
+                predicate: Some(_),
+                as_of: None,
+                ..
+            } => table_name,
+            sql::LogicalPlan::Filter { input: inner, .. } => match inner.as_ref() {
+                sql::LogicalPlan::Scan {
+                    table_name,
+                    as_of: None,
+                    ..
+                } => table_name,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        !self.tenant_manager.should_apply_rls(table_name, "SELECT")
+            && !self.storage.has_uncommitted_writes_for_table(table_name)
+            && self
+                .storage
+                .implicit_smfi()
+                .has_synced_table_state(&self.storage, table_name)
     }
 
     fn plan_is_bounded_topk_read(&self, input: &sql::LogicalPlan, params: &[Value]) -> bool {
@@ -23856,14 +24110,14 @@ impl EmbeddedDatabase {
                     let _ = txn.rollback();
                     drop(census_hold);
                     drop(row_hold);
-                    self.deferred_fk_checks.lock().clear();
+                    self.clear_deferred_fk_checks();
                     return Err(e);
                 }
                 let had_ddl = txn.existing_ddl_journal().is_some_and(|j| !j.is_empty());
                 if let Err(e) = self.commit_owned_statement(txn, undo_txn_id) {
                     drop(census_hold);
                     drop(row_hold);
-                    self.deferred_fk_checks.lock().clear();
+                    self.clear_deferred_fk_checks();
                     return Err(e);
                 }
                 if had_ddl {
@@ -23872,7 +24126,7 @@ impl EmbeddedDatabase {
                 let _ = self.take_raii_art_undo(undo_txn_id);
                 drop(census_hold);
                 drop(row_hold);
-                self.deferred_fk_checks.lock().clear();
+                self.clear_deferred_fk_checks();
                 self.storage.increment_lsn();
                 Ok(out)
             }
@@ -23881,7 +24135,7 @@ impl EmbeddedDatabase {
                 let _ = txn.rollback();
                 drop(census_hold);
                 drop(row_hold);
-                self.deferred_fk_checks.lock().clear();
+                self.clear_deferred_fk_checks();
                 Err(e)
             }
         }
@@ -25807,6 +26061,7 @@ impl EmbeddedDatabase {
                         // lock either sees this writer or sees the key.
                         if let Some(txn) = active_txn {
                             txn.note_index_key_removal(table_name);
+                            txn.note_pk_index_key_removal(table_name);
                         }
                         // Spec R5.4 (review F3): held for the transaction, which may
                         // still roll back.
@@ -28462,7 +28717,7 @@ impl EmbeddedDatabase {
             result
         };
         let bounded_commit = !self.storage.is_branch_active()
-            && self.deferred_fk_checks.lock().is_empty()
+            && self.deferred_fk_count.load(std::sync::atomic::Ordering::Acquire) == 0
             && self
                 .session_txn_slot(session_id)
                 .and_then(|slot| slot.read().as_ref().map(storage::Transaction::is_bounded_worker_commit))
@@ -28550,7 +28805,7 @@ impl EmbeddedDatabase {
                 if had_ddl {
                     self.invalidate_plan_cache();
                 }
-                self.deferred_fk_checks.lock().clear();
+                self.clear_deferred_fk_checks();
                 self.constraints_all_deferred
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 self.invalidate_result_cache();
@@ -28587,7 +28842,7 @@ impl EmbeddedDatabase {
                         session.scoped.record_mysql_shard_error(mapped);
                     }
                 }
-                self.deferred_fk_checks.lock().clear();
+                self.clear_deferred_fk_checks();
                 self.constraints_all_deferred
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 self.invalidate_result_cache();
@@ -28695,7 +28950,7 @@ impl EmbeddedDatabase {
         // Drop any deferred-FK checks queued in the aborted transaction and
         // clear the transaction-scoped `SET CONSTRAINTS` deferral (mirrors
         // `rollback_internal`).
-        self.deferred_fk_checks.lock().clear();
+        self.clear_deferred_fk_checks();
         self.constraints_all_deferred
             .store(false, std::sync::atomic::Ordering::Relaxed);
 
@@ -31434,6 +31689,9 @@ impl EmbeddedDatabase {
         params: &[Value],
         plan_override: Option<&PinnedPlan>,
     ) -> Result<u64> {
+        if self.session_transactions.contains_key(&session_id) {
+            return self.execute_params_for_session_inner_body(session_id, sql, params, plan_override);
+        }
         let statement = || {
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.execute_params_for_session_inner_body(session_id, sql, params, plan_override)
@@ -31535,40 +31793,101 @@ impl EmbeddedDatabase {
             return self.execute_params_inner(sql, params, plan_override);
         }
 
-        // 4.42.0 R1: a statement in a session transaction is general work. No
-        // bounded write reaches here (`worker_write_candidate` takes none while
-        // any session transaction is open); were one to, it leaves the worker.
+        if let Some(fast_res) = self.try_execute_params_in_session_txn_on_worker(session_id, sql, params, plan_override)
+        {
+            return fast_res;
+        }
+
+        // General in-transaction DML: runs off the async worker (`runtime_offload`).
         offload_statement(|| {
-            let slot = self
-                .session_txn_slot(session_id)
-                .ok_or_else(|| Error::transaction("Session transaction disappeared during execute"))?;
-            // HDB-008: refuse before `touch_session_for_statement` (see
-            // `execute_for_session`).
-            self.refuse_session_statement_if_failed(&slot, sql)?;
-            self.touch_session_for_statement(session_id)?;
-            let txn = parking_lot::RwLockReadGuard::try_map(slot.read(), |t| t.as_ref())
-                .map_err(|_| Error::transaction("Session transaction disappeared during execute"))?;
-            // HDB-008: plan + fast path + execute inside the failed-transaction
-            // boundary.
-            self.run_statement_in_transaction(&txn, sql, || {
+            self.run_layout_statement(true, || {
+                let slot = self
+                    .session_txn_slot(session_id)
+                    .ok_or_else(|| Error::transaction("Session transaction disappeared during execute"))?;
+                // HDB-008: refuse before `touch_session_for_statement` (see
+                // `execute_for_session`).
+                self.refuse_session_statement_if_failed(&slot, sql)?;
+                self.touch_session_for_statement(session_id)?;
+                let txn = parking_lot::RwLockReadGuard::try_map(slot.read(), |t| t.as_ref())
+                    .map_err(|_| Error::transaction("Session transaction disappeared during execute"))?;
+                // HDB-008: plan + fast path + execute inside the failed-transaction
+                // boundary.
+                self.run_statement_in_transaction(&txn, sql, || {
+                    let plan = match plan_override {
+                        // Spec R5.6: as in `execute_params_inner_unguarded`.
+                        Some(p) => match p.current() {
+                            Some(plan) => plan,
+                            None => self.parameterized_plan_cached(sql)?,
+                        },
+                        None => self.parameterized_plan_cached(sql)?,
+                    };
+                    if let Some(result) = self.try_session_txn_fast_insert_params(sql, &plan, params, &txn) {
+                        return result;
+                    }
+                    if let Some(result) = self.try_session_txn_fast_update_params(sql, &plan, params, &txn) {
+                        return result;
+                    }
+                    let (count, _tuples) =
+                        self.execute_plan_with_params_with_sql(&plan, params, Some(&txn), Some(sql))?;
+                    Ok(count)
+                })
+            })
+        })
+    }
+
+    fn try_execute_params_in_session_txn_on_worker(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+    ) -> Option<Result<u64>> {
+        if self.storage.is_branch_active() || self.has_effective_tenant_context() {
+            return None;
+        }
+        let slot = self.session_txn_slot(session_id)?;
+        if slot.read().as_ref().is_none_or(storage::Transaction::is_sql_aborted) {
+            return None;
+        }
+        let _on_worker = crate::runtime_offload::WorkerWrite::enter();
+        let outcome: Result<Option<u64>> = self.run_layout_statement(true, || {
+            let guard = slot.read();
+            let Some(txn) = guard.as_ref() else {
+                return Ok(None);
+            };
+            if txn.has_savepoints() || txn.validates_writes() || txn.is_read_only_mode() {
+                return Ok(None);
+            }
+            self.run_statement_in_transaction(txn, sql, || {
                 let plan = match plan_override {
-                    // Spec R5.6: as in `execute_params_inner_unguarded`.
                     Some(p) => match p.current() {
                         Some(plan) => plan,
                         None => self.parameterized_plan_cached(sql)?,
                     },
                     None => self.parameterized_plan_cached(sql)?,
                 };
-                if let Some(result) = self.try_session_txn_fast_insert_params(sql, &plan, params, &txn) {
-                    return result;
+                if let Some(res) = self.try_session_txn_fast_update_params(sql, &plan, params, txn) {
+                    return res.map(Some);
                 }
-                if let Some(result) = self.try_session_txn_fast_update_params(sql, &plan, params, &txn) {
-                    return result;
+                if let Some(res) = self.try_session_txn_fast_insert_params(sql, &plan, params, txn) {
+                    return res.map(Some);
                 }
-                let (count, _tuples) = self.execute_plan_with_params_with_sql(&plan, params, Some(&txn), Some(sql))?;
-                Ok(count)
+                Ok(None)
             })
-        })
+        });
+        match outcome {
+            Ok(None) => None,
+            Ok(Some(count)) => {
+                if let Err(e) = self.touch_session_for_statement(session_id) {
+                    return Some(Err(e));
+                }
+                Some(Ok(count))
+            }
+            Err(e) => {
+                let _ = self.touch_session_for_statement(session_id);
+                Some(Err(e))
+            }
+        }
     }
 
     /// `query_params` for a wire session (extended-protocol SELECT, plus the
@@ -34569,6 +34888,7 @@ impl EmbeddedDatabase {
             fk_validation_mode: self.fk_validation_mode.clone(),
             fk_validation_source: self.fk_validation_source.clone(),
             deferred_fk_checks: self.deferred_fk_checks.clone(),
+            deferred_fk_count: self.deferred_fk_count.clone(),
             cold_optimizer: self.cold_optimizer.clone(),
             // DELIBERATELY EMPTY — do not "fix" this to `self.udf_bridge.clone()`.
             // The UDF bridge's executor closure captures a clone minted right
@@ -36430,12 +36750,23 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
+    #[inline]
+    fn clear_deferred_fk_checks(&self) {
+        if self.deferred_fk_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            self.deferred_fk_checks.lock().clear();
+            self.deferred_fk_count.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn validate_deferred_fk_checks(&self, active_txn: Option<&storage::Transaction>) -> Result<()> {
         // Transaction-owned child/parent obligations are independent of the
         // legacy queue below. Refuse while the caller still owns the transaction
         // and its eager ART undo, before announcing an in-flight commit timestamp.
         if let Some(txn) = active_txn {
             txn.preflight_parent_fk_checks()?;
+        }
+        if self.deferred_fk_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Ok(());
         }
         let checks = {
             let checks = self.deferred_fk_checks.lock();
@@ -36495,7 +36826,7 @@ impl EmbeddedDatabase {
                 )));
             }
         }
-        self.deferred_fk_checks.lock().clear();
+        self.clear_deferred_fk_checks();
         Ok(())
     }
 
@@ -41632,14 +41963,14 @@ mod tests {
         for row in &results {
             if let Some(Value::String(dept)) = row.get(1) {
                 let sum_val = row.get(3).unwrap();
-                let expected: f64 = match dept.as_str() {
-                    "Engineering" => 340_000.0,
-                    "Sales" => 185_000.0,
-                    "Marketing" => 80_000.0,
+                let expected: i64 = match dept.as_str() {
+                    "Engineering" => 340_000,
+                    "Sales" => 185_000,
+                    "Marketing" => 80_000,
                     _ => panic!("unexpected dept"),
                 };
                 assert!(
-                    matches!(sum_val, Value::Float8(v) if (*v - expected).abs() < 0.01),
+                    matches!(sum_val, Value::Int8(v) if *v == expected),
                     "SUM for {} should be {}, got {:?}",
                     dept,
                     expected,
@@ -41661,16 +41992,16 @@ mod tests {
             .query("SELECT val, SUM(val) OVER (ORDER BY val) FROM nums", &[])
             .unwrap();
         assert_eq!(results.len(), 3);
-        let sums: Vec<f64> = results
+        let sums: Vec<i64> = results
             .iter()
             .map(|r| match r.get(1).unwrap() {
-                Value::Float8(v) => *v,
-                other => panic!("expected Float8, got {:?}", other),
+                Value::Int8(v) => *v,
+                other => panic!("expected Int8, got {:?}", other),
             })
             .collect();
-        assert!((sums[0] - 10.0).abs() < 0.01, "Running sum row 1 = 10");
-        assert!((sums[1] - 30.0).abs() < 0.01, "Running sum row 2 = 30");
-        assert!((sums[2] - 60.0).abs() < 0.01, "Running sum row 3 = 60");
+        assert_eq!(sums[0], 10, "Running sum row 1 = 10");
+        assert_eq!(sums[1], 30, "Running sum row 2 = 30");
+        assert_eq!(sums[2], 60, "Running sum row 3 = 60");
     }
 
     #[test]
@@ -41878,10 +42209,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].get(2).unwrap(), &Value::Int8(1), "ROW_NUMBER = 1");
         assert_eq!(results[0].get(3).unwrap(), &Value::Int8(1), "RANK = 1");
-        assert!(
-            matches!(results[0].get(4).unwrap(), Value::Float8(v) if (*v - 80000.0).abs() < 0.01),
-            "SUM = 80000"
-        );
+        assert_eq!(results[0].get(4).unwrap(), &Value::Int8(80_000), "SUM = 80000");
     }
 
     #[test]
@@ -41947,15 +42275,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(results.len(), 6);
-        let total: f64 = 120_000.0 + 110_000.0 + 110_000.0 + 90_000.0 + 95_000.0 + 80_000.0;
+        let total: i64 = 120_000 + 110_000 + 110_000 + 90_000 + 95_000 + 80_000;
         for row in &results {
             let sum_val = row.get(3).unwrap();
-            assert!(
-                matches!(sum_val, Value::Float8(v) if (*v - total).abs() < 0.01),
-                "Total SUM should be {}, got {:?}",
-                total,
-                sum_val
-            );
+            assert_eq!(sum_val, &Value::Int8(total), "Total SUM should be {}", total);
             let count_val = row.get(4).unwrap();
             assert_eq!(count_val, &Value::Int8(6), "Total COUNT should be 6");
         }
@@ -42040,10 +42363,7 @@ mod tests {
         sorted.sort();
         assert_eq!(sorted, vec![1, 2, 3]);
         for row in &results {
-            assert!(
-                matches!(row.get(3).unwrap(), Value::Float8(v) if (*v - 126.0).abs() < 0.01),
-                "SUM should be 126"
-            );
+            assert_eq!(row.get(3).unwrap(), &Value::Int8(126), "SUM should be 126");
         }
     }
 
@@ -42072,10 +42392,7 @@ mod tests {
         assert_eq!(row.get(2).unwrap(), &Value::Int8(1), "RANK = 1");
         assert_eq!(row.get(3).unwrap(), &Value::Null, "LAG = NULL");
         assert_eq!(row.get(4).unwrap(), &Value::Null, "LEAD = NULL");
-        assert!(
-            matches!(row.get(5).unwrap(), Value::Float8(v) if (*v - 42.0).abs() < 0.01),
-            "SUM = 42"
-        );
+        assert_eq!(row.get(5).unwrap(), &Value::Int8(42), "SUM = 42");
         assert_eq!(row.get(6).unwrap(), &Value::Int8(1), "COUNT = 1");
     }
 
@@ -42098,17 +42415,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(results.len(), 4);
-        let sums: Vec<f64> = results
+        let sums: Vec<i64> = results
             .iter()
             .map(|r| match r.get(1).unwrap() {
-                Value::Float8(v) => *v,
-                other => panic!("expected Float8, got {:?}", other),
+                Value::Int8(v) => *v,
+                other => panic!("expected Int8, got {:?}", other),
             })
             .collect();
-        assert!((sums[0] - 10.0).abs() < 0.01);
-        assert!((sums[1] - 30.0).abs() < 0.01);
-        assert!((sums[2] - 60.0).abs() < 0.01);
-        assert!((sums[3] - 100.0).abs() < 0.01);
+        assert_eq!(sums[0], 10);
+        assert_eq!(sums[1], 30);
+        assert_eq!(sums[2], 60);
+        assert_eq!(sums[3], 100);
     }
 
     #[test]
@@ -42126,18 +42443,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(results.len(), 4);
-        let sums: Vec<f64> = results
+        let sums: Vec<i64> = results
             .iter()
             .map(|r| match r.get(1).unwrap() {
-                Value::Float8(v) => *v,
-                other => panic!("expected Float8, got {:?}", other),
+                Value::Int8(v) => *v,
+                other => panic!("expected Int8, got {:?}", other),
             })
             .collect();
         // [10,20]=30, [10,20,30]=60, [20,30,40]=90, [30,40]=70
-        assert!((sums[0] - 30.0).abs() < 0.01, "Row 1: got {}", sums[0]);
-        assert!((sums[1] - 60.0).abs() < 0.01, "Row 2: got {}", sums[1]);
-        assert!((sums[2] - 90.0).abs() < 0.01, "Row 3: got {}", sums[2]);
-        assert!((sums[3] - 70.0).abs() < 0.01, "Row 4: got {}", sums[3]);
+        assert_eq!(sums[0], 30, "Row 1: got {}", sums[0]);
+        assert_eq!(sums[1], 60, "Row 2: got {}", sums[1]);
+        assert_eq!(sums[2], 90, "Row 3: got {}", sums[2]);
+        assert_eq!(sums[3], 70, "Row 4: got {}", sums[3]);
     }
 
     #[test]
@@ -42154,8 +42471,9 @@ mod tests {
         assert_eq!(results.len(), 3);
         for row in &results {
             let sum_val = row.get(1).unwrap();
-            assert!(
-                matches!(sum_val, Value::Float8(v) if (*v - 60.0).abs() < 0.01),
+            assert_eq!(
+                sum_val,
+                &Value::Int8(60),
                 "Full frame SUM should be 60, got {:?}",
                 sum_val
             );
@@ -42178,15 +42496,15 @@ mod tests {
         assert_eq!(results.len(), 3);
         for row in &results {
             let val = match row.get(0).unwrap() {
-                Value::Int4(v) => *v as f64,
-                Value::Int8(v) => *v as f64,
+                Value::Int4(v) => *v as i64,
+                Value::Int8(v) => *v,
                 _ => panic!("unexpected type"),
             };
             let sum = match row.get(1).unwrap() {
-                Value::Float8(v) => *v,
-                other => panic!("expected Float8, got {:?}", other),
+                Value::Int8(v) => *v,
+                other => panic!("expected Int8, got {:?}", other),
             };
-            assert!((sum - val).abs() < 0.01, "CURRENT ROW frame SUM should equal own value");
+            assert_eq!(sum, val, "CURRENT ROW frame SUM should equal own value");
         }
     }
 
@@ -42205,19 +42523,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(results.len(), 5);
-        let sums: Vec<f64> = results
+        let sums: Vec<i64> = results
             .iter()
             .map(|r| match r.get(1).unwrap() {
-                Value::Float8(v) => *v,
-                other => panic!("expected Float8, got {:?}", other),
+                Value::Int8(v) => *v,
+                other => panic!("expected Int8, got {:?}", other),
             })
             .collect();
         // [10]=10, [10,20]=30, [10,20,30]=60, [20,30,40]=90, [30,40,50]=120
-        assert!((sums[0] - 10.0).abs() < 0.01);
-        assert!((sums[1] - 30.0).abs() < 0.01);
-        assert!((sums[2] - 60.0).abs() < 0.01);
-        assert!((sums[3] - 90.0).abs() < 0.01);
-        assert!((sums[4] - 120.0).abs() < 0.01);
+        assert_eq!(sums[0], 10);
+        assert_eq!(sums[1], 30);
+        assert_eq!(sums[2], 60);
+        assert_eq!(sums[3], 90);
+        assert_eq!(sums[4], 120);
     }
 
     // -------------------------------------------------------------------
@@ -42285,25 +42603,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(results.len(), 3, "Only Engineering employees");
-        let sums: Vec<f64> = results
+        let sums: Vec<i64> = results
             .iter()
             .map(|r| match r.get(2).unwrap() {
-                Value::Float8(v) => *v,
-                other => panic!("expected Float8, got {:?}", other),
+                Value::Int8(v) => *v,
+                other => panic!("expected Int8, got {:?}", other),
             })
             .collect();
         // Running sum with ORDER BY salary (110000, 110000, 120000):
         // Max running sum should be 340000
-        let max_sum = sums.iter().cloned().fold(0.0_f64, f64::max);
-        assert!(
-            (max_sum - 340_000.0).abs() < 0.01,
-            "Max running sum should be 340000, got {}",
-            max_sum
-        );
+        let max_sum = sums.iter().copied().max().unwrap_or(0);
+        assert_eq!(max_sum, 340_000, "Max running sum should be 340000, got {}", max_sum);
         // Min running sum should be at least 110000 (first row)
-        let min_sum = sums.iter().cloned().fold(f64::MAX, f64::min);
+        let min_sum = sums.iter().copied().min().unwrap_or(0);
         assert!(
-            min_sum >= 109_999.0,
+            min_sum >= 110_000,
             "Min running sum should be >= 110000, got {}",
             min_sum
         );

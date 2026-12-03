@@ -1,0 +1,573 @@
+{
+  "commit": "e142b967-dirty",
+  "defaults": {
+    "max_latency_ratio": 1.2,
+    "min_ratio": 0.85
+  },
+  "host": {
+    "logical_cpus": 16
+  },
+  "metrics": {
+    "1m_row.copy_1m_rows_per_sec": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 263631.4032,
+      "speedup": 0.6285,
+      "suite": "1m_row",
+      "unit": "rows/s",
+      "value": 165692.8645
+    },
+    "1m_row.m12_mixed_80_20_c32_ops": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 128547.0641,
+      "speedup": 1.0321,
+      "suite": "1m_row",
+      "unit": "ops/s",
+      "value": 132667.4812
+    },
+    "1m_row.m4_desc_secidx_limit20_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 15.7876,
+      "speedup": 471.5093,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 7444.0082
+    },
+    "1m_row.m5_range_topk_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 639.2995,
+      "speedup": 3.3361,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 2132.742
+    },
+    "1m_row.plpgsql_10k_loop_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 352.4859,
+      "speedup": 1.8419,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 649.2608
+    },
+    "1m_row.point_pk_c1_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 13294.3147,
+      "speedup": 1.1568,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 15378.9559
+    },
+    "1m_row.point_pk_c32_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 191370.906,
+      "speedup": 1.0148,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 194197.4851
+    },
+    "1m_row.raw_2stmt_rc_c1_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 3859.968,
+      "speedup": 0.6713,
+      "suite": "1m_row",
+      "unit": "tps",
+      "value": 2591.0612
+    },
+    "1m_row.smfi_high_card_hit_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 20.3819,
+      "speedup": 333.9983,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 6807.5096
+    },
+    "1m_row.smfi_high_card_miss_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 20.6628,
+      "speedup": 359.6249,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 7430.8682
+    },
+    "1m_row.smfi_low_card_count_star_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 17.8045,
+      "speedup": 445.9225,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 7939.4201
+    },
+    "1m_row.smfi_low_card_limit20_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 10851.4079,
+      "speedup": 0.8219,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 8918.9256
+    },
+    "1m_row.smfi_low_card_null_range_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 3042.9596,
+      "speedup": 1.4974,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 4556.4232
+    },
+    "1m_row.tpcb_5stmt_c32_sync_off_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 23544.5764,
+      "speedup": 0.1031,
+      "suite": "1m_row",
+      "unit": "tps",
+      "value": 2427.3133
+    },
+    "1m_row.tpcb_5stmt_c32_sync_on_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 463.3923,
+      "speedup": 1.5864,
+      "suite": "1m_row",
+      "unit": "tps",
+      "value": 735.1194
+    },
+    "pg35_4_table_join_us": {
+      "category": "4-table JOIN",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 530.021,
+      "speedup": 0.1762,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 3008.307
+    },
+    "pg35_aggregation_us": {
+      "category": "Aggregation",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 305.7545,
+      "speedup": 1.3875,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 220.359
+    },
+    "pg35_alter_table_us": {
+      "category": "ALTER TABLE",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 22141.282,
+      "speedup": 25.7286,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 860.5715
+    },
+    "pg35_case_expr_us": {
+      "category": "CASE expr",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 292.033,
+      "speedup": 1.2318,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 237.07
+    },
+    "pg35_create_drop_view_us": {
+      "category": "CREATE/DROP VIEW",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 22523.5955,
+      "speedup": 44.1711,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 509.9175
+    },
+    "pg35_create_index_us": {
+      "category": "CREATE INDEX",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 23600.2935,
+      "speedup": 29.5265,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 799.292
+    },
+    "pg35_create_table_us": {
+      "category": "CREATE TABLE",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 22858.8905,
+      "speedup": 26.218,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 871.878
+    },
+    "pg35_cte_us": {
+      "category": "CTE",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 524.215,
+      "speedup": 0.4403,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 1190.6515
+    },
+    "pg35_delete_point_us": {
+      "category": "DELETE point",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 10488.1195,
+      "speedup": 30.1801,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 347.518
+    },
+    "pg35_distinct_us": {
+      "category": "DISTINCT",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 251.713,
+      "speedup": 1.2428,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 202.5305
+    },
+    "pg35_drop_table_us": {
+      "category": "DROP TABLE",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 11045.752,
+      "speedup": 26.3929,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 418.5115
+    },
+    "pg35_exists_subquery_us": {
+      "category": "EXISTS subquery",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 495.2805,
+      "speedup": 1.9603,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 252.655
+    },
+    "pg35_full_scan_filter_us": {
+      "category": "Full scan+filter",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 294.814,
+      "speedup": 1.3421,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 219.6725
+    },
+    "pg35_geomean_us": {
+      "category": "GEOMEAN",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 1726.4411,
+      "speedup": 3.5505,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 486.2511
+    },
+    "pg35_in_subquery_us": {
+      "category": "IN subquery",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 421.237,
+      "speedup": 1.5576,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 270.433
+    },
+    "pg35_inner_join_us": {
+      "category": "INNER JOIN",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 278.313,
+      "speedup": 0.2255,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 1233.9435
+    },
+    "pg35_insert_multi_row_us": {
+      "category": "INSERT multi-row",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 11146.602,
+      "speedup": 16.7666,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 664.8085
+    },
+    "pg35_insert_select_us": {
+      "category": "INSERT..SELECT",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 11132.34,
+      "speedup": 19.3425,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 575.5365
+    },
+    "pg35_insert_single_us": {
+      "category": "INSERT single",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 10627.7165,
+      "speedup": 33.7284,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 315.097
+    },
+    "pg35_left_join_us": {
+      "category": "LEFT JOIN",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 281.379,
+      "speedup": 0.2293,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 1227.1905
+    },
+    "pg35_like_between_in_us": {
+      "category": "LIKE/BETWEEN/IN",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 311.565,
+      "speedup": 1.2716,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 245.015
+    },
+    "pg35_order_limit_us": {
+      "category": "ORDER+LIMIT",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 319.861,
+      "speedup": 1.4263,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 224.2515
+    },
+    "pg35_point_lookup_us": {
+      "category": "Point lookup",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 227.698,
+      "speedup": 0.7316,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 311.214
+    },
+    "pg35_prepared_stmts_us": {
+      "category": "Prepared stmts",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 279.3545,
+      "speedup": 0.5565,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 502.0025
+    },
+    "pg35_recursive_cte_us": {
+      "category": "Recursive CTE",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 347.8385,
+      "speedup": 0.5032,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 691.299
+    },
+    "pg35_refresh_matview_us": {
+      "category": "REFRESH MATVIEW",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 13073.0105,
+      "speedup": 8.2981,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 1575.415
+    },
+    "pg35_scalar_subquery_us": {
+      "category": "Scalar subquery",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 379.152,
+      "speedup": 1.3683,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 277.096
+    },
+    "pg35_set_show_reset_us": {
+      "category": "SET/SHOW/RESET",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 282.04,
+      "speedup": 0.8527,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 330.751
+    },
+    "pg35_string_ops_us": {
+      "category": "String ops",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 300.76,
+      "speedup": 1.2082,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 248.9275
+    },
+    "pg35_transaction_ctl_us": {
+      "category": "Transaction ctl",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 11054.5835,
+      "speedup": 11.8227,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 935.032
+    },
+    "pg35_truncate_us": {
+      "category": "TRUNCATE",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 67863.7375,
+      "speedup": 26.5667,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 2554.469
+    },
+    "pg35_union_us": {
+      "category": "UNION",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 356.2695,
+      "speedup": 1.4908,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 238.974
+    },
+    "pg35_update_point_us": {
+      "category": "UPDATE point",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 10691.8125,
+      "speedup": 27.0266,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 395.603
+    },
+    "pg35_update_subquery_us": {
+      "category": "UPDATE+subquery",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 10545.923,
+      "speedup": 21.719,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 485.5625
+    },
+    "pg35_upsert_us": {
+      "category": "UPSERT",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 10538.113,
+      "speedup": 31.7295,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 332.124
+    },
+    "pg35_window_funcs_us": {
+      "category": "Window funcs",
+      "higher_is_better": false,
+      "max_latency_ratio": 1.2,
+      "pg_value": 548.5205,
+      "speedup": 1.7941,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 305.744
+    },
+    "pgbench.m12_mixed_80_20_c32_ops": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 173143.749,
+      "speedup": 0.8756,
+      "suite": "pgbench",
+      "unit": "ops/s",
+      "value": 151612.8989
+    },
+    "pgbench.pgbench_select_c1_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 14790.0572,
+      "speedup": 1.2161,
+      "suite": "pgbench",
+      "unit": "qps",
+      "value": 17986.7854
+    },
+    "pgbench.pgbench_select_c32_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 181145.7656,
+      "speedup": 1.0914,
+      "suite": "pgbench",
+      "unit": "qps",
+      "value": 197708.9359
+    },
+    "pgbench.raw_2stmt_rc_c1_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 3905.2262,
+      "speedup": 0.7068,
+      "suite": "pgbench",
+      "unit": "tps",
+      "value": 2760.2401
+    },
+    "pgbench.tpcb_5stmt_c32_sync_off_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 25654.0595,
+      "speedup": 0.1261,
+      "suite": "pgbench",
+      "unit": "tps",
+      "value": 3234.2856
+    },
+    "pgbench.tpcb_5stmt_c32_sync_on_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.85,
+      "pg_value": 408.1494,
+      "speedup": 1.6069,
+      "suite": "pgbench",
+      "unit": "tps",
+      "value": 655.8374
+    }
+  },
+  "note": "Initial release placeholder baseline for Track 8D pgwire_perf_gates; lock via scripts/perf_gate.sh --protocol pgwire --tier release --record-baseline.",
+  "protocol": "pgwire",
+  "recorded_at": "2026-12-03T11:06:36+00:00",
+  "schema_version": 1,
+  "server_config": {
+    "durable_commit": false,
+    "max_connections": 128,
+    "memory_only": false,
+    "statement_offload": true
+  },
+  "status": "locked",
+  "tier": "release"
+}

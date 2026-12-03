@@ -57,6 +57,10 @@ pub(super) fn at_cardinality_enrollment_attempt(table: &str) {
     }
 }
 
+pub(super) fn has_insertion_hook(table: &str) -> bool {
+    HOOKS.with(|slot| slot.borrow().insertion.as_ref().is_some_and(|hook| hook.table == table))
+}
+
 pub(super) fn after_index_insertion(table: &str, row: RowId) {
     let callback = HOOKS.with(|slot| {
         let mut hooks = slot.borrow_mut();

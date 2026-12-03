@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "protocol": "sqlite",
+  "status": "unimplemented",
+  "note": "Planned SQLite compatibility mirror performance gates (Track 8D modular slot). Exit 0 by default or 2 under --strict-unimplemented.",
+  "driver": "EmbeddedDatabase SQLite compat / sqlite3 mirror",
+  "target_metrics": [
+    {
+      "name": "sqlite.point_select_c1_qps",
+      "suite": "mirror",
+      "unit": "qps",
+      "higher_is_better": true,
+      "min_ratio_release": 0.85,
+      "min_ratio_ci": 0.50
+    },
+    {
+      "name": "sqlite.txn_write_c1_tps",
+      "suite": "mirror",
+      "unit": "tps",
+      "higher_is_better": true,
+      "min_ratio_release": 0.85,
+      "min_ratio_ci": 0.50
+    },
+    {
+      "name": "sqlite.bulk_insert_txn_rows_per_sec",
+      "suite": "mirror",
+      "unit": "rows/s",
+      "higher_is_better": true,
+      "min_ratio_release": 0.85,
+      "min_ratio_ci": 0.50
+    },
+    {
+      "name": "sqlite.json_and_fts_query_us",
+      "suite": "mirror",
+      "unit": "us",
+      "higher_is_better": false,
+      "max_latency_ratio_release": 1.20,
+      "max_latency_ratio_ci": 2.00
+    }
+  ]
+}

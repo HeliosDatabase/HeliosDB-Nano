@@ -1568,14 +1568,29 @@ impl<'a> Executor<'a> {
         }) {
             return Ok(None);
         }
-        // Residual filter: the FULL (materialized) predicate is re-applied
-        // per row, so bound semantics stay identical to the generic path.
+        // Residual filter: omit per-row re-evaluation when no predicate exists or when
+        // every conjunct is already enforced exactly by the integer index range bounds.
         let materialized_predicate = predicate.map(|p| self.materialize_subqueries(p)).transpose()?;
-        let residual = materialized_predicate.as_ref().map(|pred| {
-            let evaluator = crate::sql::Evaluator::with_parameters(actual_schema.clone(), self.parameters.clone());
-            let bound = evaluator.bind(pred.clone());
-            (evaluator, bound)
-        });
+        let predicate_is_exact_index_bound = match &materialized_predicate {
+            None => true,
+            Some(pred) => {
+                schema.columns.get(col_idx).is_some_and(|col| {
+                    matches!(
+                        col.data_type,
+                        crate::DataType::Int2 | crate::DataType::Int4 | crate::DataType::Int8
+                    )
+                }) && scan::range_predicate_is_exact_for_column(schema.as_ref(), &column_name, pred, &self.parameters)
+            }
+        };
+        let residual = if predicate_is_exact_index_bound {
+            None
+        } else {
+            materialized_predicate.as_ref().map(|pred| {
+                let evaluator = crate::sql::Evaluator::with_parameters(actual_schema.clone(), self.parameters.clone());
+                let bound = evaluator.bind(pred.clone());
+                (evaluator, bound)
+            })
+        };
         let mut pred_cols: Vec<usize> = Vec::new();
         let pred_cols_exact = materialized_predicate
             .as_ref()
@@ -1685,13 +1700,17 @@ impl<'a> Executor<'a> {
                 _ => Some((vec![0u8], false)),
             }
         };
-        let zero_in_bounds = match (
-            lower.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
-            upper.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
-        ) {
-            (Some((lb, inc)), _) if zero_key < lb || (zero_key == lb && !inc) => false,
-            (_, Some((ub, inc))) if zero_key > ub || (zero_key == ub && !inc) => false,
-            _ => true,
+        let zero_in_bounds = if predicate_is_exact_index_bound && materialized_predicate.is_some() {
+            false
+        } else {
+            match (
+                lower.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+                upper.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+            ) {
+                (Some((lb, inc)), _) if zero_key < lb || (zero_key == lb && !inc) => false,
+                (_, Some((ub, inc))) if zero_key > ub || (zero_key == ub && !inc) => false,
+                _ => true,
+            }
         };
 
         loop {
@@ -1794,10 +1813,20 @@ impl<'a> Executor<'a> {
             }
 
             let candidate_len = asc_nullable_pairs.as_ref().map_or(row_ids_only.len(), Vec::len);
+            let owned_prefix_cols =
+                (asc_nullable_pairs.is_none() && self.transaction().is_none() && !storage.is_branch_active())
+                    .then(|| match decode_hint {
+                        Some(scan::ScanDecodeHint::Prefix(n)) if *n < schema.columns.len() => {
+                            Some((0..*n).collect::<Vec<usize>>())
+                        }
+                        _ => None,
+                    })
+                    .flatten();
             let batch_cols =
                 if asc_nullable_pairs.is_none() && self.transaction().is_none() && !storage.is_branch_active() {
                     match decode_hint {
                         Some(scan::ScanDecodeHint::Columns(cols)) => Some(cols.as_slice()),
+                        Some(scan::ScanDecodeHint::Prefix(_)) => owned_prefix_cols.as_deref(),
                         _ => None,
                     }
                 } else {
@@ -1819,7 +1848,14 @@ impl<'a> Executor<'a> {
                         );
                         return Ok(None);
                     }
-                    let chunk_end = (chunk_start + 64).min(candidate_len);
+                    let rem = if nulls_last {
+                        k_target.saturating_sub(non_null.len())
+                    } else {
+                        k_target.saturating_sub(null_head.len() + non_null.len())
+                    }
+                    .max(1);
+                    let max_chunk = if residual.is_none() { rem.min(64) } else { 64 };
+                    let chunk_end = (chunk_start + max_chunk).min(candidate_len);
                     let Some(chunk_ids) = row_ids_only.get(chunk_start..chunk_end) else {
                         break;
                     };

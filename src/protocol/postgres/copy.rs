@@ -645,6 +645,8 @@ pub(crate) struct CopyStreamDecoder {
     pending: Vec<u8>,
     /// Text: the `\.` end-of-data marker was seen — ignore all further input.
     text_done: bool,
+    /// CSV state: `csv_row` pre-sized from previous row width.
+    last_cols: usize,
     // CSV state — mirrors the locals of `parse_csv_rows` so a frame boundary
     // anywhere inside a record is transparent.
     csv_field: String,
@@ -669,6 +671,7 @@ impl CopyStreamDecoder {
             overflow_kind: None,
             pending: Vec::new(),
             text_done: false,
+            last_cols: 0,
             csv_field: String::new(),
             csv_row: Vec::new(),
             csv_in_quotes: false,
@@ -818,7 +821,11 @@ impl CopyStreamDecoder {
         if s.is_empty() {
             return;
         }
-        let row: Vec<Option<String>> = s.split('\t').map(decode_text_field).collect();
+        let mut row = Vec::with_capacity(self.last_cols.max(8));
+        for field in s.split('\t') {
+            row.push(decode_text_field(field));
+        }
+        self.last_cols = row.len();
         self.push_row(row);
     }
 
@@ -912,7 +919,9 @@ impl CopyStreamDecoder {
             '\n' => {
                 let f = finish_csv_field(&self.csv_field, self.csv_was_quoted);
                 self.csv_row.push(f);
-                let row = std::mem::take(&mut self.csv_row);
+                let next_cap = self.csv_row.len().max(self.last_cols);
+                self.last_cols = next_cap;
+                let row = std::mem::replace(&mut self.csv_row, Vec::with_capacity(next_cap));
                 self.push_row(row);
                 self.csv_field.clear();
                 self.csv_was_quoted = false;

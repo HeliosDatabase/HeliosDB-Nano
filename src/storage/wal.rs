@@ -363,6 +363,7 @@ pub struct WalMetrics {
 }
 
 /// One reserved LSN in the ordered publisher.
+#[derive(Clone, Copy)]
 enum Slot {
     /// Allocated; its write has not resolved yet.
     Reserved,
@@ -375,7 +376,8 @@ enum Slot {
 struct PublishState {
     /// Lowest LSN not yet resolved. Everything below it has been published or skipped.
     next: u64,
-    slots: std::collections::BTreeMap<u64, Slot>,
+    /// Contiguous state for LSNs starting at `next`: `slots[i]` tracks `next + i`.
+    slots: VecDeque<Slot>,
 }
 
 /// Tracks, strictly in LSN order, which logical WAL entries the writes that
@@ -398,7 +400,7 @@ impl Publisher {
         Self {
             state: Mutex::new(PublishState {
                 next: last_lsn + 1,
-                slots: std::collections::BTreeMap::new(),
+                slots: VecDeque::new(),
             }),
             published: AtomicU64::new(last_lsn),
         }
@@ -410,8 +412,9 @@ impl Publisher {
     fn reserve(&self, current: &AtomicU64, count: u64) -> u64 {
         let mut state = self.state.lock();
         let first = current.fetch_add(count, Ordering::SeqCst) + 1;
-        for lsn in first..first + count {
-            state.slots.insert(lsn, Slot::Reserved);
+        let needed = (first + count).saturating_sub(state.next) as usize;
+        if needed > state.slots.len() {
+            state.slots.resize(needed, Slot::Reserved);
         }
         first
     }
@@ -421,17 +424,15 @@ impl Publisher {
     fn resolve(&self, items: impl IntoIterator<Item = (u64, bool)>) {
         let mut state = self.state.lock();
         for (lsn, persisted) in items {
-            state
-                .slots
-                .insert(lsn, if persisted { Slot::Ready } else { Slot::Skipped });
-        }
-        loop {
-            let next = state.next;
-            if matches!(state.slots.get(&next), None | Some(Slot::Reserved)) {
-                break;
+            if let Some(offset) = lsn.checked_sub(state.next).and_then(|d| usize::try_from(d).ok()) {
+                if let Some(slot) = state.slots.get_mut(offset) {
+                    *slot = if persisted { Slot::Ready } else { Slot::Skipped };
+                }
             }
-            state.slots.remove(&next);
-            state.next = next + 1;
+        }
+        while matches!(state.slots.front(), Some(Slot::Ready | Slot::Skipped)) {
+            state.slots.pop_front();
+            state.next += 1;
         }
         self.published.store(state.next - 1, Ordering::SeqCst);
     }
@@ -537,6 +538,13 @@ pub(crate) mod statement_capture {
 #[must_use = "a staged WAL batch must be published or abandoned"]
 pub struct StagedWal {
     entries: Vec<WalEntry>,
+}
+
+impl StagedWal {
+    /// Highest LSN reserved by this staged WAL batch, if non-empty.
+    pub fn highest_lsn(&self) -> Option<u64> {
+        self.entries.last().map(|entry| entry.lsn)
+    }
 }
 
 /// Write-Ahead Log
@@ -917,21 +925,42 @@ impl WriteAheadLog {
         let count = operations.len() as u64;
         let first = self.reserve(count);
         let mut entries = Vec::with_capacity(operations.len());
-        let mut sealed = Vec::with_capacity(operations.len());
+        let mut packed = Vec::with_capacity(operations.len() * 96);
+        let mut ranges: Vec<([u8; 32], usize, usize)> = Vec::with_capacity(operations.len());
+        let mut scratch = Vec::with_capacity(128);
         for (offset, operation) in operations.into_iter().enumerate() {
             let entry = WalEntry::new(first + offset as u64, operation);
-            match stored_entry_bytes(self.key_manager.as_deref(), &entry) {
-                Ok(data) => sealed.push((format!("wal:entries:{:020}", entry.lsn), data)),
+            scratch.clear();
+            if let Err(e) = bincode::serialize_into(&mut scratch, &entry) {
+                self.skip(first..first + count);
+                return Err(Error::storage(format!("Failed to serialize WAL entry: {e}")));
+            }
+            let sealed = match tde::seal(self.key_manager.as_deref(), &scratch) {
+                Ok(sealed) => sealed,
                 Err(e) => {
                     self.skip(first..first + count);
                     return Err(e);
                 }
+            };
+            let mut key_buf = [0u8; 32];
+            let (prefix, digits) = key_buf.split_at_mut(12);
+            prefix.copy_from_slice(b"wal:entries:");
+            let mut lsn = entry.lsn;
+            for digit in digits.iter_mut().rev() {
+                *digit = b'0' + (lsn % 10) as u8;
+                lsn /= 10;
             }
+            let start = packed.len();
+            packed.extend_from_slice(sealed.as_ref());
+            let end = packed.len();
+            ranges.push((key_buf, start, end));
             entries.push(entry);
         }
         // Only now touch the caller's batch, so a sealing failure leaves it untouched.
-        for (key, data) in &sealed {
-            batch.put(key.as_bytes(), data);
+        for (key_buf, start, end) in &ranges {
+            if let Some(slice) = packed.get(*start..*end) {
+                batch.put(key_buf.as_slice(), slice);
+            }
         }
         batch.put(b"wal:last_lsn", (first + count - 1).to_le_bytes());
         Ok(Some(StagedWal { entries }))

@@ -1400,6 +1400,184 @@ impl PagedScalarColumn {
     }
 }
 
+const DICT_MAX_DISTINCT: usize = 254;
+
+#[derive(Debug, Clone)]
+struct DictPage {
+    present_bits: [u64; SCALAR_PAGE_WORDS],
+    null_bits: [u64; SCALAR_PAGE_WORDS],
+    codes: Option<Box<[u8]>>,
+}
+
+impl DictPage {
+    fn new() -> Self {
+        Self {
+            present_bits: [0u64; SCALAR_PAGE_WORDS],
+            null_bits: [0u64; SCALAR_PAGE_WORDS],
+            codes: None,
+        }
+    }
+
+    #[inline]
+    fn set_null(&mut self, slot: usize) {
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        if let Some(p) = self.present_bits.get_mut(wi) {
+            *p |= mask;
+        }
+        if let Some(n) = self.null_bits.get_mut(wi) {
+            *n |= mask;
+        }
+    }
+
+    #[inline]
+    fn set_code(&mut self, slot: usize, code: u8) {
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        let arr = self
+            .codes
+            .get_or_insert_with(|| vec![0u8; SCALAR_PAGE_ROWS as usize].into_boxed_slice());
+        if let Some(cell) = arr.get_mut(slot) {
+            *cell = code;
+        }
+        if let Some(p) = self.present_bits.get_mut(wi) {
+            *p |= mask;
+        }
+        if let Some(n) = self.null_bits.get_mut(wi) {
+            *n &= !mask;
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self, slot: usize) {
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        if let Some(p) = self.present_bits.get_mut(wi) {
+            *p &= !mask;
+        }
+        if let Some(n) = self.null_bits.get_mut(wi) {
+            *n &= !mask;
+        }
+    }
+}
+
+/// 64-stripe sparse dictionary-coded column store for low-cardinality strings (`<= 254` distinct).
+#[derive(Debug)]
+pub struct PagedDictColumn {
+    stripes: Box<[RwLock<HashMap<u64, DictPage>>]>,
+    dict: RwLock<Vec<Value>>,
+    rev: RwLock<HashMap<String, u8>>,
+    overflowed: AtomicBool,
+    page_count: AtomicU64,
+}
+
+impl PagedDictColumn {
+    fn new() -> Self {
+        let stripes: Vec<RwLock<HashMap<u64, DictPage>>> =
+            (0..SCALAR_STRIPES).map(|_| RwLock::new(HashMap::new())).collect();
+        Self {
+            stripes: stripes.into_boxed_slice(),
+            dict: RwLock::new(Vec::new()),
+            rev: RwLock::new(HashMap::new()),
+            overflowed: AtomicBool::new(false),
+            page_count: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn stripe_of(&self, page_id: u64) -> Option<&RwLock<HashMap<u64, DictPage>>> {
+        self.stripes.get((page_id as usize) & (SCALAR_STRIPES - 1))
+    }
+
+    fn intern(&self, val: &Value) -> Option<u8> {
+        let Value::String(s) = val else {
+            return None;
+        };
+        if self.overflowed.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(&code) = self.rev.read().get(s.as_str()) {
+            return Some(code);
+        }
+        let mut rev = self.rev.write();
+        if let Some(&code) = rev.get(s.as_str()) {
+            return Some(code);
+        }
+        let mut dict = self.dict.write();
+        if dict.len() >= DICT_MAX_DISTINCT {
+            self.overflowed.store(true, Ordering::Release);
+            return None;
+        }
+        let code = dict.len() as u8;
+        dict.push(val.clone());
+        rev.insert(s.clone(), code);
+        Some(code)
+    }
+
+    fn upsert_value(&self, row_id: u64, val: &Value) -> bool {
+        let page_id = row_id / SCALAR_PAGE_ROWS;
+        let slot = (row_id % SCALAR_PAGE_ROWS) as usize;
+        let Some(stripe) = self.stripe_of(page_id) else {
+            return false;
+        };
+        match val {
+            Value::Null => {
+                let mut map = stripe.write();
+                let page = map.entry(page_id).or_insert_with(|| {
+                    self.page_count.fetch_add(1, Ordering::Relaxed);
+                    DictPage::new()
+                });
+                page.set_null(slot);
+                true
+            }
+            Value::String(_) => {
+                let Some(code) = self.intern(val) else {
+                    return false;
+                };
+                let mut map = stripe.write();
+                let page = map.entry(page_id).or_insert_with(|| {
+                    self.page_count.fetch_add(1, Ordering::Relaxed);
+                    DictPage::new()
+                });
+                page.set_code(slot, code);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn delete_row(&self, row_id: u64) {
+        let page_id = row_id / SCALAR_PAGE_ROWS;
+        let slot = (row_id % SCALAR_PAGE_ROWS) as usize;
+        let Some(stripe) = self.stripe_of(page_id) else {
+            return;
+        };
+        let mut map = stripe.write();
+        if let Some(page) = map.get_mut(&page_id) {
+            page.clear(slot);
+        }
+    }
+
+    #[inline]
+    pub fn get_value(&self, row_id: u64) -> Option<Value> {
+        let page_id = row_id / SCALAR_PAGE_ROWS;
+        let slot = (row_id % SCALAR_PAGE_ROWS) as usize;
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        let stripe = self.stripe_of(page_id)?;
+        let map = stripe.read();
+        let page = map.get(&page_id)?;
+        if page.present_bits.get(wi).is_none_or(|w| (*w & mask) == 0) {
+            return None;
+        }
+        if page.null_bits.get(wi).is_some_and(|w| (*w & mask) != 0) {
+            return Some(Value::Null);
+        }
+        let code = page.codes.as_ref()?.get(slot).copied()?;
+        self.dict.read().get(code as usize).cloned()
+    }
+}
+
 /// Filter-side index structure owned under a per-column `RwLock` (separate from
 /// the 64-stripe `PagedScalarColumn` so point-projection reads/updates never
 /// contend with filter structures).
@@ -1423,6 +1601,7 @@ pub struct ImplicitColumnAccel {
     has_filter: AtomicBool,
     filter: RwLock<Option<ColumnFilterState>>,
     pub dense_scalar: Option<Arc<PagedScalarColumn>>,
+    pub paged_dict: Option<Arc<PagedDictColumn>>,
     stats: Arc<ColumnWorkloadStats>,
 }
 
@@ -1436,6 +1615,21 @@ impl ImplicitColumnAccel {
     #[inline]
     pub fn dense_int(&self) -> Option<&PagedScalarColumn> {
         self.dense_scalar.as_deref()
+    }
+
+    /// Project a single value from either `PagedScalarColumn` or `PagedDictColumn`.
+    #[inline]
+    pub fn get_projected_value(&self, row_id: u64) -> Option<Value> {
+        if let Some(slice) = &self.dense_scalar {
+            return slice.get_value(row_id);
+        }
+        self.paged_dict.as_ref().and_then(|d| d.get_value(row_id))
+    }
+
+    /// True when this column holds a RAM projection slice (`PagedScalarColumn` or `PagedDictColumn`).
+    #[inline]
+    pub fn has_projected_slice(&self) -> bool {
+        self.dense_scalar.is_some() || self.paged_dict.is_some()
     }
 }
 
@@ -1617,6 +1811,7 @@ struct BuildTarget {
     want_filter: bool,
     want_point_dir: bool,
     want_scalar_slice: bool,
+    want_dict_slice: bool,
 }
 
 impl ImplicitSmfiManager {
@@ -1750,6 +1945,7 @@ impl ImplicitSmfiManager {
                     want_filter: true,
                     want_point_dir: want_point,
                     want_scalar_slice: want_scalar || existing_scalar,
+                    want_dict_slice: false,
                 });
             }
         }
@@ -2019,6 +2215,7 @@ impl ImplicitSmfiManager {
             want_filter: true,
             want_point_dir: false,
             want_scalar_slice: true,
+            want_dict_slice: false,
         };
         self.build_columns_for_table(engine, table_name, schema, &[target])
             .ok()?;
@@ -2085,11 +2282,7 @@ impl ImplicitSmfiManager {
                         all_found = false;
                         break;
                     };
-                    let Some(slice) = acc.dense_scalar.as_ref() else {
-                        all_found = false;
-                        break;
-                    };
-                    let Some(val) = slice.get_value(row_id) else {
+                    let Some(val) = acc.get_projected_value(row_id) else {
                         all_found = false;
                         break;
                     };
@@ -2120,8 +2313,8 @@ impl ImplicitSmfiManager {
         None
     }
 
-    /// Record a `RowCache` miss on a projected scalar read (`pgbench -S` / `M12` / `M4-DESC`)
-    /// and materialize `PagedTypedColumnSlice` once the column is proven hot (`>= 16` misses).
+    /// Record a `RowCache` miss on a projected scalar/dict read (`pgbench -S` / `M12` / `M4-DESC`)
+    /// and materialize `PagedScalarColumn` / `PagedDictColumn` once the column is proven hot (`>= 16` misses).
     pub fn observe_projected_cache_miss(
         &self,
         engine: &StorageEngine,
@@ -2130,7 +2323,22 @@ impl ImplicitSmfiManager {
         pk_col_idx: Option<usize>,
         projected_indices: &[usize],
     ) {
-        if engine.key_manager_ref().is_some()
+        self.observe_projected_cache_misses(engine, table_name, schema, pk_col_idx, projected_indices, 1);
+    }
+
+    /// Record `miss_count` `RowCache` misses across `projected_indices`, immediately
+    /// triggering RAM projection slice build once cumulative misses reach `16`.
+    pub fn observe_projected_cache_misses(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        schema: &Schema,
+        pk_col_idx: Option<usize>,
+        projected_indices: &[usize],
+        miss_count: usize,
+    ) {
+        if miss_count == 0
+            || engine.key_manager_ref().is_some()
             || engine.is_branch_active()
             || engine.has_uncommitted_writes_for_table(table_name)
         {
@@ -2138,11 +2346,16 @@ impl ImplicitSmfiManager {
         }
         // Only build implicit projection slices on tables larger than small test fixtures
         // (`>= 4,096` rows, where `RowCache` cannot hold the entire working set).
-        let approx_rows = engine.art_indexes().pk_index_len(table_name).unwrap_or(0);
+        let approx_rows = engine
+            .art_indexes()
+            .pk_index_len(table_name)
+            .or_else(|| engine.row_counter_high_water(table_name).map(|n| n as usize))
+            .unwrap_or(0);
         if approx_rows < 4_096 {
             return;
         }
 
+        let delta = miss_count as u64;
         let mut targets = Vec::new();
         for &col_idx in projected_indices {
             if Some(col_idx) == pk_col_idx {
@@ -2151,15 +2364,20 @@ impl ImplicitSmfiManager {
             let Some(col) = schema.columns.get(col_idx) else {
                 continue;
             };
-            if col.storage_mode != ColumnStorageMode::Default || ScalarKind::from_data_type(&col.data_type).is_none() {
+            if col.storage_mode != ColumnStorageMode::Default {
+                continue;
+            }
+            let is_scalar = ScalarKind::from_data_type(&col.data_type).is_some();
+            let is_dict_eligible = !is_scalar && matches!(col.data_type, DataType::Text | DataType::Varchar(_));
+            if !is_scalar && !is_dict_eligible {
                 continue;
             }
             let key = (table_name.to_string(), col_idx);
             let misses = match self.proj_misses.get(&key) {
-                Some(counter) => counter.fetch_add(1, Ordering::Relaxed) + 1,
+                Some(counter) => counter.fetch_add(delta, Ordering::Relaxed).saturating_add(delta),
                 None => {
                     let entry = self.proj_misses.entry(key).or_insert_with(|| AtomicU64::new(0));
-                    entry.fetch_add(1, Ordering::Relaxed) + 1
+                    entry.fetch_add(delta, Ordering::Relaxed).saturating_add(delta)
                 }
             };
             if misses < POINT_PROJ_WARMUP_MISSES {
@@ -2171,23 +2389,151 @@ impl ImplicitSmfiManager {
                         .read()
                         .get(col_idx)
                         .and_then(Option::as_ref)
-                        .is_some_and(|acc| acc.dense_scalar.is_some())
+                        .is_some_and(|acc| acc.has_projected_slice())
             });
             if !already_built {
                 let st = self.stats_for(table_name, &col.name);
-                st.point_proj_queries.fetch_add(1, Ordering::Relaxed);
+                st.point_proj_queries.fetch_add(delta, Ordering::Relaxed);
                 targets.push(BuildTarget {
                     col_idx,
                     col_name: col.name.clone(),
                     want_filter: false,
                     want_point_dir: false,
-                    want_scalar_slice: true,
+                    want_scalar_slice: is_scalar,
+                    want_dict_slice: is_dict_eligible,
                 });
             }
         }
 
         if !targets.is_empty() {
             let _ = self.build_columns_for_table(engine, table_name, schema, &targets);
+        }
+    }
+
+    /// Batched projection helper acquiring `tables.get` and `col_by_idx.read()` ONCE
+    /// per batch instead of once per row (`M4-DESC` / `SMFI Low-Card LIMIT 20`).
+    /// Unfilled entries `(pos, rid)` are appended to `misses`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_project_rows_batch(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        schema: &Schema,
+        pending: &[(usize, u64)],
+        needed_columns: &[usize],
+        known_col: Option<&(usize, &[Value])>,
+        known_const: Option<&(usize, Value)>,
+        results: &mut [Option<Tuple>],
+        misses: &mut Vec<(usize, u64)>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        if engine.key_manager_ref().is_some()
+            || engine.is_branch_active()
+            || engine.has_uncommitted_writes_for_table(table_name)
+        {
+            misses.extend_from_slice(pending);
+            return;
+        }
+        let Some(t) = self.tables.get(table_name) else {
+            misses.extend_from_slice(pending);
+            return;
+        };
+        if !t.matches_engine(engine, table_name) {
+            misses.extend_from_slice(pending);
+            return;
+        }
+
+        let width = schema.columns.len();
+        let by_idx = t.col_by_idx.read();
+        let mut col_slices: Vec<(usize, Option<&ImplicitColumnAccel>)> = Vec::with_capacity(needed_columns.len());
+        let mut read_any_slice = false;
+        let mut all_resolvable = true;
+        for &col_idx in needed_columns {
+            if known_const.is_some_and(|(k_idx, _)| *k_idx == col_idx)
+                || known_col.is_some_and(|(k_idx, _)| *k_idx == col_idx)
+            {
+                col_slices.push((col_idx, None));
+                continue;
+            }
+            let Some(Some(acc)) = by_idx.get(col_idx) else {
+                all_resolvable = false;
+                break;
+            };
+            if !acc.has_projected_slice() {
+                all_resolvable = false;
+                break;
+            }
+            read_any_slice = true;
+            col_slices.push((col_idx, Some(acc.as_ref())));
+        }
+
+        if !all_resolvable || !read_any_slice {
+            drop(by_idx);
+            misses.extend_from_slice(pending);
+            return;
+        }
+
+        let mut filled_positions: Vec<usize> = Vec::with_capacity(pending.len());
+        for &(pos, rid) in pending {
+            let mut values = vec![Value::Null; width];
+            let mut row_ok = true;
+            for &(col_idx, acc_opt) in &col_slices {
+                if let Some((_, val)) = known_const.filter(|(k_idx, _)| *k_idx == col_idx) {
+                    if let Some(slot) = values.get_mut(col_idx) {
+                        *slot = val.clone();
+                    }
+                    continue;
+                }
+                if let Some((_, vals)) = known_col.filter(|(k_idx, _)| *k_idx == col_idx) {
+                    if let Some(val) = vals.get(pos) {
+                        if let Some(slot) = values.get_mut(col_idx) {
+                            *slot = val.clone();
+                        }
+                        continue;
+                    }
+                }
+                let Some(val) = acc_opt.and_then(|acc| acc.get_projected_value(rid)) else {
+                    row_ok = false;
+                    break;
+                };
+                if let Some(slot) = values.get_mut(col_idx) {
+                    *slot = val;
+                }
+            }
+            if row_ok {
+                if let Some(slot) = results.get_mut(pos) {
+                    *slot = Some(Tuple {
+                        values,
+                        row_id: Some(rid),
+                        branch_id: None,
+                    });
+                    filled_positions.push(pos);
+                }
+            } else {
+                misses.push((pos, rid));
+            }
+        }
+        if !t.matches_engine(engine, table_name) || engine.has_uncommitted_writes_for_table(table_name) {
+            drop(by_idx);
+            for pos in filled_positions {
+                if let Some(slot) = results.get_mut(pos) {
+                    *slot = None;
+                }
+            }
+            misses.clear();
+            misses.extend_from_slice(pending);
+        } else {
+            if !filled_positions.is_empty() {
+                let hits = filled_positions.len() as u64;
+                for &(_, acc_opt) in &col_slices {
+                    if let Some(acc) = acc_opt {
+                        acc.stats.point_proj_hits.fetch_add(hits, Ordering::Relaxed);
+                    }
+                }
+            }
+            drop(by_idx);
         }
     }
 
@@ -2228,8 +2574,7 @@ impl ImplicitSmfiManager {
                 }
             }
             let acc = by_idx.get(col_idx)?.as_ref()?;
-            let slice = acc.dense_scalar.as_ref()?;
-            let val = slice.get_value(row_id)?;
+            let val = acc.get_projected_value(row_id)?;
             if let Some(slot) = values.get_mut(col_idx) {
                 *slot = val;
             }
@@ -2255,6 +2600,14 @@ impl ImplicitSmfiManager {
         !self.tables.is_empty() && self.tables.contains_key(table_name)
     }
 
+    /// Check whether `table_name` holds clean, up-to-date SMFI accelerators matching `engine`.
+    #[inline]
+    pub fn has_synced_table_state(&self, engine: &StorageEngine, table_name: &str) -> bool {
+        self.tables
+            .get(table_name)
+            .is_some_and(|t| t.matches_engine(engine, table_name))
+    }
+
     /// Incrementally maintain active SMFI structures in-place on fast `UPDATE` / `DELETE` / `INSERT`.
     /// Returns `true` when every active column on `table_name` was updated cleanly in-place
     /// (allowing the caller to use `note_rows_changed_smfi_tracked` so concurrent `c=32`
@@ -2271,10 +2624,11 @@ impl ImplicitSmfiManager {
         let Some(table_entry) = self.tables.get(table_name) else {
             return false;
         };
-        if table_entry.invalidated.load(Ordering::Acquire) {
-            return false;
-        }
-        if table_entry.schema_gen.load(Ordering::Acquire) != engine.schema_generation() {
+        if table_entry.invalidated.load(Ordering::Acquire)
+            || table_entry.schema_gen.load(Ordering::Acquire) != engine.schema_generation()
+            || table_entry.base_untracked_epoch.load(Ordering::Acquire)
+                != engine.row_locks().untracked_table_epoch(table_name)
+        {
             table_entry.invalidated.store(true, Ordering::Release);
             return false;
         }
@@ -2299,9 +2653,15 @@ impl ImplicitSmfiManager {
                     if !is_insert && old_val == Some(val) {
                         continue;
                     }
-                    // 1. Update 64-stripe `PagedScalarColumn` in-place (zero Vec cloning!).
+                    // 1. Update 64-stripe `PagedScalarColumn` / `PagedDictColumn` in-place (zero Vec cloning!).
                     if let Some(slice) = &acc.dense_scalar {
                         if !slice.upsert_value(row_id, val) {
+                            table_entry.invalidated.store(true, Ordering::Release);
+                            return false;
+                        }
+                    }
+                    if let Some(dict) = &acc.paged_dict {
+                        if !dict.upsert_value(row_id, val) {
                             table_entry.invalidated.store(true, Ordering::Release);
                             return false;
                         }
@@ -2425,7 +2785,7 @@ impl ImplicitSmfiManager {
                             }
 
                             if morphed {
-                                let new_tier = if acc.dense_scalar.is_some() {
+                                let new_tier = if acc.has_projected_slice() {
                                     SmfiIndexTier::PagedTypedColumnSlice
                                 } else {
                                     SmfiIndexTier::ZoneBloomOnly
@@ -2441,6 +2801,9 @@ impl ImplicitSmfiManager {
                     // Row delete
                     if let Some(slice) = &acc.dense_scalar {
                         slice.delete_row(row_id);
+                    }
+                    if let Some(dict) = &acc.paged_dict {
+                        dict.delete_row(row_id);
                     }
                     if acc.has_filter.load(Ordering::Acquire) {
                         let mut f_guard = acc.filter.write();
@@ -2488,7 +2851,7 @@ impl ImplicitSmfiManager {
                                 morphed = true;
                             }
                             if morphed {
-                                let new_tier = if acc.dense_scalar.is_some() {
+                                let new_tier = if acc.has_projected_slice() {
                                     SmfiIndexTier::PagedTypedColumnSlice
                                 } else {
                                     SmfiIndexTier::ZoneBloomOnly
@@ -2577,6 +2940,7 @@ impl ImplicitSmfiManager {
             low_card: Option<LowCardValueGroups>,
             point_map: Option<HashMap<Vec<u8>, Vec<u64>>>,
             dense_scalar: Option<Arc<PagedScalarColumn>>,
+            paged_dict: Option<Arc<PagedDictColumn>>,
             max_bucket_len: usize,
             row_count: usize,
             null_count: usize,
@@ -2601,6 +2965,8 @@ impl ImplicitSmfiManager {
                 continue;
             };
             let scalar_kind = ScalarKind::from_data_type(&col_meta.data_type);
+            let is_dict_eligible =
+                t.want_dict_slice && matches!(col_meta.data_type, DataType::Text | DataType::Varchar(_));
             builders.push(ColBuilder {
                 target: t.clone(),
                 fast_int: FixedNumericColumnLayout::for_column(schema, t.col_idx),
@@ -2619,6 +2985,7 @@ impl ImplicitSmfiManager {
                 dense_scalar: (t.want_scalar_slice)
                     .then(|| scalar_kind.map(|k| Arc::new(PagedScalarColumn::new(k))))
                     .flatten(),
+                paged_dict: is_dict_eligible.then(|| Arc::new(PagedDictColumn::new())),
                 max_bucket_len: 0,
                 row_count: 0,
                 null_count: 0,
@@ -2726,6 +3093,11 @@ impl ImplicitSmfiManager {
                     if let Some(slice) = &b.dense_scalar {
                         if !slice.upsert_value(row_id, val) {
                             b.dense_scalar = None;
+                        }
+                    }
+                    if let Some(dict) = &b.paged_dict {
+                        if !dict.upsert_value(row_id, val) {
+                            b.paged_dict = None;
                         }
                     }
                     if !b.target.want_filter {
@@ -2850,6 +3222,10 @@ impl ImplicitSmfiManager {
             let merged_scalar = b
                 .dense_scalar
                 .or_else(|| prev_acc.as_ref().and_then(|p| p.dense_scalar.clone()));
+            let merged_dict = b
+                .paged_dict
+                .or_else(|| prev_acc.as_ref().and_then(|p| p.paged_dict.clone()));
+            let has_proj_slice = merged_scalar.is_some() || merged_dict.is_some();
 
             let filter_state = if b.target.want_filter {
                 Some(ColumnFilterState {
@@ -2882,12 +3258,12 @@ impl ImplicitSmfiManager {
                     SmfiIndexTier::LowCardGroupedBitmap
                 } else if f.point_index.is_some() {
                     SmfiIndexTier::SelectiveHashDirectory
-                } else if merged_scalar.is_some() {
+                } else if has_proj_slice {
                     SmfiIndexTier::PagedTypedColumnSlice
                 } else {
                     SmfiIndexTier::ZoneBloomOnly
                 }
-            } else if merged_scalar.is_some() {
+            } else if has_proj_slice {
                 SmfiIndexTier::PagedTypedColumnSlice
             } else {
                 SmfiIndexTier::Learning
@@ -2909,6 +3285,7 @@ impl ImplicitSmfiManager {
                 has_filter: AtomicBool::new(has_filter),
                 filter: RwLock::new(filter_state),
                 dense_scalar: merged_scalar,
+                paged_dict: merged_dict,
                 stats,
             });
 

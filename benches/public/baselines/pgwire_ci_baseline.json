@@ -1,0 +1,459 @@
+{
+  "commit": "e142b967-dirty",
+  "defaults": {
+    "max_latency_ratio": 2.0,
+    "min_ratio": 0.5
+  },
+  "host": {
+    "logical_cpus": 16
+  },
+  "metrics": {
+    "1m_row.copy_1m_rows_per_sec": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "rows/s",
+      "value": 195088.401
+    },
+    "1m_row.m12_mixed_80_20_c32_ops": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "ops/s",
+      "value": 97866.4006
+    },
+    "1m_row.m4_desc_secidx_limit20_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 7945.3181
+    },
+    "1m_row.m5_range_topk_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 2383.8572
+    },
+    "1m_row.plpgsql_10k_loop_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 622.2854
+    },
+    "1m_row.point_pk_c1_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 18002.624
+    },
+    "1m_row.point_pk_c32_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 143168.646
+    },
+    "1m_row.raw_2stmt_rc_c1_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "tps",
+      "value": 1733.01
+    },
+    "1m_row.smfi_high_card_hit_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 7632.2556
+    },
+    "1m_row.smfi_high_card_miss_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 7979.5988
+    },
+    "1m_row.smfi_low_card_count_star_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 7750.8778
+    },
+    "1m_row.smfi_low_card_limit20_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 8555.0403
+    },
+    "1m_row.smfi_low_card_null_range_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "qps",
+      "value": 5018.5844
+    },
+    "1m_row.tpcb_5stmt_c32_sync_off_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "tps",
+      "value": 3367.8988
+    },
+    "1m_row.tpcb_5stmt_c32_sync_on_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "1m_row",
+      "unit": "tps",
+      "value": 565.5901
+    },
+    "pg35_4_table_join_us": {
+      "category": "4-table JOIN",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 2668.037
+    },
+    "pg35_aggregation_us": {
+      "category": "Aggregation",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 212.1435
+    },
+    "pg35_alter_table_us": {
+      "category": "ALTER TABLE",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 689.5105
+    },
+    "pg35_case_expr_us": {
+      "category": "CASE expr",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 233.143
+    },
+    "pg35_create_drop_view_us": {
+      "category": "CREATE/DROP VIEW",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 594.3315
+    },
+    "pg35_create_index_us": {
+      "category": "CREATE INDEX",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 882.3825
+    },
+    "pg35_create_table_us": {
+      "category": "CREATE TABLE",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 765.864
+    },
+    "pg35_cte_us": {
+      "category": "CTE",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 1012.1615
+    },
+    "pg35_delete_point_us": {
+      "category": "DELETE point",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 336.672
+    },
+    "pg35_distinct_us": {
+      "category": "DISTINCT",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 191.9905
+    },
+    "pg35_drop_table_us": {
+      "category": "DROP TABLE",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 374.022
+    },
+    "pg35_exists_subquery_us": {
+      "category": "EXISTS subquery",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 231.5105
+    },
+    "pg35_full_scan_filter_us": {
+      "category": "Full scan+filter",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 229.7215
+    },
+    "pg35_geomean_us": {
+      "category": "GEOMEAN",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 468.0828
+    },
+    "pg35_in_subquery_us": {
+      "category": "IN subquery",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 227.9235
+    },
+    "pg35_inner_join_us": {
+      "category": "INNER JOIN",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 975.453
+    },
+    "pg35_insert_multi_row_us": {
+      "category": "INSERT multi-row",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 626.2915
+    },
+    "pg35_insert_select_us": {
+      "category": "INSERT..SELECT",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 586.081
+    },
+    "pg35_insert_single_us": {
+      "category": "INSERT single",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 313.1185
+    },
+    "pg35_left_join_us": {
+      "category": "LEFT JOIN",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 965.158
+    },
+    "pg35_like_between_in_us": {
+      "category": "LIKE/BETWEEN/IN",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 230.9185
+    },
+    "pg35_order_limit_us": {
+      "category": "ORDER+LIMIT",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 754.117
+    },
+    "pg35_point_lookup_us": {
+      "category": "Point lookup",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 282.395
+    },
+    "pg35_prepared_stmts_us": {
+      "category": "Prepared stmts",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 529.2745
+    },
+    "pg35_recursive_cte_us": {
+      "category": "Recursive CTE",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 590.1135
+    },
+    "pg35_refresh_matview_us": {
+      "category": "REFRESH MATVIEW",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 964.9325
+    },
+    "pg35_scalar_subquery_us": {
+      "category": "Scalar subquery",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 207.8255
+    },
+    "pg35_set_show_reset_us": {
+      "category": "SET/SHOW/RESET",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 269.3005
+    },
+    "pg35_string_ops_us": {
+      "category": "String ops",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 244.805
+    },
+    "pg35_transaction_ctl_us": {
+      "category": "Transaction ctl",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 1018.859
+    },
+    "pg35_truncate_us": {
+      "category": "TRUNCATE",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 2342.095
+    },
+    "pg35_union_us": {
+      "category": "UNION",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 220.079
+    },
+    "pg35_update_point_us": {
+      "category": "UPDATE point",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 365.9925
+    },
+    "pg35_update_subquery_us": {
+      "category": "UPDATE+subquery",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 510.4495
+    },
+    "pg35_upsert_us": {
+      "category": "UPSERT",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 436.7255
+    },
+    "pg35_window_funcs_us": {
+      "category": "Window funcs",
+      "higher_is_better": false,
+      "max_latency_ratio": 2.0,
+      "suite": "pg35",
+      "unit": "us",
+      "value": 283.4475
+    },
+    "pgbench.m12_mixed_80_20_c32_ops": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "pgbench",
+      "unit": "ops/s",
+      "value": 104687.3992
+    },
+    "pgbench.pgbench_select_c1_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "pgbench",
+      "unit": "qps",
+      "value": 18191.4093
+    },
+    "pgbench.pgbench_select_c32_qps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "pgbench",
+      "unit": "qps",
+      "value": 135018.4301
+    },
+    "pgbench.raw_2stmt_rc_c1_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "pgbench",
+      "unit": "tps",
+      "value": 2850.2434
+    },
+    "pgbench.tpcb_5stmt_c32_sync_off_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "pgbench",
+      "unit": "tps",
+      "value": 4685.88
+    },
+    "pgbench.tpcb_5stmt_c32_sync_on_tps": {
+      "higher_is_better": true,
+      "min_ratio": 0.5,
+      "suite": "pgbench",
+      "unit": "tps",
+      "value": 582.1364
+    }
+  },
+  "note": "Initial ci placeholder baseline for Track 8D pgwire_perf_gates; lock via scripts/perf_gate.sh --protocol pgwire --tier ci --record-baseline.",
+  "protocol": "pgwire",
+  "recorded_at": "2026-12-03T11:38:59+00:00",
+  "schema_version": 1,
+  "server_config": {
+    "durable_commit": false,
+    "max_connections": 128,
+    "memory_only": false,
+    "statement_offload": true
+  },
+  "status": "locked",
+  "tier": "ci"
+}

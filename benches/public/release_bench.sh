@@ -21,7 +21,8 @@
 # order, and writes RESULTS.md with the identity of every binary it measured.
 #
 # Environment:
-#   PHASES        steps to run                   (default "prepare build pg35 wire report")
+#   PHASES        steps to run                   (default "prepare build pg35 wire report";
+#                                                 optional "pgwire_gates" runs Track 8D release gates)
 #   WORK          clone and build directories     (default <out-dir>/work)
 #   CANDIDATE_TARGET_DIR                          (default $CARGO_TARGET_DIR, else <tree>/target)
 #   BASELINE_TARGET_DIR                           (default <WORK>/target-baseline)
@@ -124,6 +125,15 @@ PY
         "$PUB/wire_pk_ab.sh" "$OUT/wire" "$BASE_LABEL=$BASE_BIN" "$CAND_LABEL=$CAND_BIN"
 fi
 
+if has_phase pgwire_gates; then
+    echo "== pgwire_gates: Track 8D locked PG-wire performance gates (release) =="
+    PGWIRE_ARGS=(--protocol pgwire --tier release --out "$OUT/pgwire_gates" --cargo "$CARGO")
+    if [ -n "${PG35_CONNSTR:-}" ]; then
+        PGWIRE_ARGS+=(--pg-url "$PG35_CONNSTR")
+    fi
+    "$ROOT/scripts/perf_gate.sh" "${PGWIRE_ARGS[@]}"
+fi
+
 if has_phase report; then
     {
         echo "# Release benchmark: $CAND_LABEL against $BASE_LABEL"
@@ -160,6 +170,12 @@ if has_phase report; then
             echo
             cat "$OUT/wire/summary.md"
         fi
+        if [ -f "$OUT/pgwire_gates/pgwire_receipt.json" ]; then
+            echo
+            echo "## Track 8D: Locked PG-wire performance gates"
+            echo
+            echo "Receipt: \`pgwire_gates/pgwire_receipt.json\`"
+        fi
         echo
         echo "## Files"
         echo
@@ -167,6 +183,7 @@ if has_phase report; then
         echo "- \`pg35/arms/<label>-r<round>/\`: the harness's strict receipt and log of every run"
         echo "- \`pg35/postgres-preflight.json\`: identity and settings of the PostgreSQL reference"
         echo "- \`wire/results.jsonl\`, \`wire/provenance.txt\`: every wire run with its latency percentiles"
+        echo "- \`pgwire_gates/pgwire_receipt.json\`: Track 8D PG-wire gate receipt (when \`pgwire_gates\` phase is enabled)"
     } > "$OUT/RESULTS.md"
     echo "wrote $OUT/RESULTS.md"
 fi

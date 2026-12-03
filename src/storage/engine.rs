@@ -2348,6 +2348,10 @@ impl<'a> BatchIndexClaim<'a> {
         schema: &'a crate::Schema,
         rows: &'a [(u64, Tuple)],
     ) -> Result<Self> {
+        let mut form_keys = super::index_form::FormBatchKeys::for_table(engine, table_name);
+        for (_, tuple) in rows {
+            form_keys.admit(schema, tuple)?;
+        }
         let mut claim = Self {
             engine,
             table_name,
@@ -2359,11 +2363,16 @@ impl<'a> BatchIndexClaim<'a> {
             _cardinality: engine.write_census.hold_for_index_insert(table_name),
             _vector_write: engine.vector_row_write(table_name, rows.iter().map(|(row, _)| *row)),
         };
-        for (row_id, tuple) in rows {
-            // On refusal `claim` is dropped by the `?`, which releases the
-            // rows already claimed — the whole batch, all or nothing.
-            engine.claim_index_entries(table_name, *row_id, schema, tuple)?;
-            claim.claimed += 1;
+        while claim.claimed < rows.len() {
+            let remaining = rows.get(claim.claimed..).unwrap_or(&[]);
+            match engine
+                .art_index_manager
+                .claim_insert_tuples_batch(table_name, schema, remaining, &mut claim.claimed)
+            {
+                Ok(None) => break,
+                Ok(Some(hold)) => engine.wait_out_key_hold(table_name, &hold, None)?,
+                Err(e) => return Err(Error::constraint_violation(e.to_string())),
+            }
         }
         Ok(claim)
     }
@@ -2394,9 +2403,10 @@ impl Drop for BatchIndexClaim<'_> {
         {
             return;
         }
-        for (row_id, tuple) in self.rows.iter().take(self.claimed) {
+        if let Some(slice) = self.rows.get(..self.claimed) {
             self.engine
-                .release_index_claim(self.table_name, *row_id, self.schema, tuple);
+                .art_index_manager
+                .release_insert_tuples_batch(self.table_name, self.schema, slice);
         }
     }
 }
@@ -7021,6 +7031,18 @@ impl StorageEngine {
             && self.write_census.table_has_foreign_staged_index_removals(
                 table,
                 txn.has_own_index_removal_for_table(table),
+                txn.has_own_unattributed_writes(),
+            )
+    }
+
+    /// Like [`Self::has_foreign_uncommitted_index_removals_for_table`], but returns `true` only
+    /// when another active transaction has staged a removal or replacement of a PRIMARY KEY entry on `table`.
+    #[inline]
+    pub fn has_foreign_uncommitted_pk_removals_for_table(&self, table: &str, txn: &Transaction) -> bool {
+        self.write_census.any_uncommitted_writes()
+            && self.write_census.table_has_foreign_staged_pk_removals(
+                table,
+                txn.has_own_pk_index_removal_for_table(table),
                 txn.has_own_unattributed_writes(),
             )
     }
@@ -12048,6 +12070,22 @@ impl StorageEngine {
         columns: Option<&[usize]>,
         known_index_col: Option<(usize, &[crate::Value])>,
     ) -> Result<Vec<Option<Tuple>>> {
+        self.get_rows_by_ids_projected_batch_with_const(table_name, row_ids, schema, columns, known_index_col, None)
+    }
+
+    /// Batch point lookup across `row_ids` with optional `known_index_col` (per-row key values)
+    /// and `known_const_col` (constant equality predicate column from SMFI/index scans),
+    /// probing `RowCache` and SMFI's batched `PagedTypedColumnSlice` (`PagedScalarColumn` /
+    /// `PagedDictColumn`) under a single read lock before falling back to RocksDB `multi_get`.
+    pub fn get_rows_by_ids_projected_batch_with_const(
+        &self,
+        table_name: &str,
+        row_ids: &[u64],
+        schema: &crate::Schema,
+        columns: Option<&[usize]>,
+        known_index_col: Option<(usize, &[crate::Value])>,
+        known_const_col: Option<(usize, crate::Value)>,
+    ) -> Result<Vec<Option<Tuple>>> {
         if row_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -12066,8 +12104,10 @@ impl StorageEngine {
         };
 
         let mut results: Vec<Option<Tuple>> = vec![None; row_ids.len()];
-        let mut misses: Vec<(usize, u64)> = Vec::new();
-        let known_col_idx = known_index_col.map(|(idx, _)| idx);
+        let mut pending: Vec<(usize, u64)> = Vec::new();
+        let known_col_idx = known_index_col
+            .map(|(idx, _)| idx)
+            .or_else(|| known_const_col.as_ref().map(|(idx, _)| *idx));
 
         for (pos, &rid) in row_ids.iter().enumerate() {
             if let Some(cached) = self.row_cache.get_arc(table_name, rid) {
@@ -12077,25 +12117,32 @@ impl StorageEngine {
                 }
                 continue;
             }
-            let known_pair = known_index_col.and_then(|(k_idx, vals)| vals.get(pos).cloned().map(|v| (k_idx, v)));
-            if let Some(projected) = self
-                .implicit_smfi
-                .try_project_row_subset(self, table_name, schema, rid, cols, known_pair)
-            {
-                if let Some(slot) = results.get_mut(pos) {
-                    *slot = Some(projected);
-                }
-                continue;
-            }
-            misses.push((pos, rid));
+            pending.push((pos, rid));
         }
+
+        if pending.is_empty() {
+            return Ok(results);
+        }
+
+        let mut misses: Vec<(usize, u64)> = Vec::new();
+        self.implicit_smfi.try_project_rows_batch(
+            self,
+            table_name,
+            schema,
+            &pending,
+            cols,
+            known_index_col.as_ref(),
+            known_const_col.as_ref(),
+            &mut results,
+            &mut misses,
+        );
 
         if misses.is_empty() {
             return Ok(results);
         }
 
         self.implicit_smfi
-            .observe_projected_cache_miss(self, table_name, schema, known_col_idx, cols);
+            .observe_projected_cache_misses(self, table_name, schema, known_col_idx, cols, misses.len());
 
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(misses.len());
         let mut itoa_buf = itoa::Buffer::new();
@@ -14934,6 +14981,7 @@ impl StorageEngine {
         // stays up until the keys are settled, either way, or a COUNT from the index
         // would answer in between with old and new keys both in it.
         txn.note_index_key_removal(table);
+        txn.note_pk_index_key_removal(table);
         let census = txn.write_census_hold();
         let changes: Vec<MergedRowChange<'_>> = rows
             .iter()
@@ -19153,6 +19201,126 @@ impl StorageEngine {
         Ok(row_id)
     }
 
+    /// Incrementally update active in-memory SMFI structures on small committed
+    /// main-branch transactions (`<= 64` mutations) so concurrent OLTP updates
+    /// (`pgbench`) preserve `PagedTypedColumnSlice`, ZoneMaps, and bitmaps.
+    pub(crate) fn apply_small_txn_to_smfi(
+        &self,
+        table_name: &str,
+        insert_log: &[(Vec<u8>, Vec<u8>)],
+        write_set: &dashmap::DashMap<Vec<u8>, Option<Vec<u8>>>,
+        pre_images: &dashmap::DashMap<Vec<u8>, Vec<u8>>,
+    ) -> bool {
+        if !self.implicit_smfi.has_table(table_name) || self.key_manager.is_some() {
+            return false;
+        }
+        let Ok(schema) = self.catalog().get_table_schema(table_name) else {
+            return false;
+        };
+        let width = schema.columns.len();
+        let data_prefix = format!("data:{table_name}:");
+        let prefix_bytes = data_prefix.as_bytes();
+
+        for entry in write_set.iter() {
+            let key = entry.key();
+            if !key.starts_with(prefix_bytes) {
+                continue;
+            }
+            let Some(rid_bytes) = key.get(prefix_bytes.len()..) else {
+                continue;
+            };
+            let Ok(row_id) = std::str::from_utf8(rid_bytes)
+                .map_err(|_| ())
+                .and_then(|s| s.parse::<u64>().map_err(|_| ()))
+            else {
+                continue;
+            };
+            let Some(pre_bytes) = pre_images.get(key.as_slice()) else {
+                if entry.value().is_some() && insert_log.iter().any(|(ik, _)| ik.as_slice() == key.as_slice()) {
+                    continue;
+                }
+                self.implicit_smfi.invalidate_table(table_name);
+                return false;
+            };
+            let Ok(mut old_tuple) = bincode::deserialize::<Tuple>(&pre_bytes) else {
+                self.implicit_smfi.invalidate_table(table_name);
+                return false;
+            };
+            if self.shape_row(table_name, width, &mut old_tuple).is_err() {
+                self.implicit_smfi.invalidate_table(table_name);
+                return false;
+            }
+            let new_tuple = match entry.value() {
+                Some(new_bytes) => {
+                    let Ok(mut t) = bincode::deserialize::<Tuple>(new_bytes) else {
+                        self.implicit_smfi.invalidate_table(table_name);
+                        return false;
+                    };
+                    if self.shape_row(table_name, width, &mut t).is_err() {
+                        self.implicit_smfi.invalidate_table(table_name);
+                        return false;
+                    }
+                    Some(t)
+                }
+                None => None,
+            };
+            if !self.implicit_smfi.on_fast_row_mutation(
+                self,
+                table_name,
+                row_id,
+                Some(&old_tuple),
+                new_tuple.as_ref(),
+                false,
+            ) {
+                self.implicit_smfi.invalidate_table(table_name);
+                return false;
+            }
+        }
+
+        for (key, new_bytes) in insert_log {
+            if !key.starts_with(prefix_bytes) {
+                continue;
+            }
+            let Some(rid_bytes) = key.get(prefix_bytes.len()..) else {
+                continue;
+            };
+            let Ok(row_id) = std::str::from_utf8(rid_bytes)
+                .map_err(|_| ())
+                .and_then(|s| s.parse::<u64>().map_err(|_| ()))
+            else {
+                continue;
+            };
+            let bytes: Vec<u8> = if let Some(ws_val) = write_set.get(key.as_slice()) {
+                match ws_val.value() {
+                    Some(b) => b.clone(),
+                    None => {
+                        self.implicit_smfi.invalidate_table(table_name);
+                        return false;
+                    }
+                }
+            } else {
+                new_bytes.clone()
+            };
+            let Ok(mut t) = bincode::deserialize::<Tuple>(&bytes) else {
+                self.implicit_smfi.invalidate_table(table_name);
+                return false;
+            };
+            if self.shape_row(table_name, width, &mut t).is_err() {
+                self.implicit_smfi.invalidate_table(table_name);
+                return false;
+            }
+            if !self
+                .implicit_smfi
+                .on_fast_row_mutation(self, table_name, row_id, None, Some(&t), true)
+            {
+                self.implicit_smfi.invalidate_table(table_name);
+                return false;
+            }
+        }
+
+        true
+    }
+
     /// Fast autocommit batch INSERT for already-validated rows in default or
     /// columnar row storage.
     ///
@@ -19266,11 +19434,14 @@ impl StorageEngine {
         let data_prefix = format!("data:{}:", table_name);
         let mut row_id_buf = itoa::Buffer::new();
         let mut key_buf = Vec::with_capacity(data_prefix.len() + 32);
+        let mut ser_buf = Vec::with_capacity(256);
+        let mut logical_buf = Vec::new();
 
-        // Serialize the storage-format row: columnar slots are replaced by
-        // `ColumnarRef` markers; the values themselves travel through the
-        // grouped batch writes appended to the same WriteBatch below.
-        let serialize_stored = |tuple: &Tuple| -> Result<Vec<u8>> {
+        // Serialize the storage-format row into a reusable buffer: columnar slots
+        // are replaced by `ColumnarRef` markers; the values themselves travel through
+        // the grouped batch writes appended to the same WriteBatch below.
+        let serialize_stored_into = |tuple: &Tuple, out: &mut Vec<u8>| -> Result<()> {
+            out.clear();
             if uses_columnar {
                 let mut stored = tuple.clone();
                 for &idx in &columnar_indices {
@@ -19278,9 +19449,11 @@ impl StorageEngine {
                         *val = crate::Value::ColumnarRef;
                     }
                 }
-                bincode::serialize(&stored).map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))
+                bincode::serialize_into(out, &stored)
+                    .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))
             } else {
-                bincode::serialize(tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))
+                bincode::serialize_into(out, tuple)
+                    .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))
             }
         };
 
@@ -19308,7 +19481,7 @@ impl StorageEngine {
                 if row_id > vlast {
                     vlast = row_id;
                 }
-                let value = serialize_stored(&tuple)?;
+                serialize_stored_into(&tuple, &mut ser_buf)?;
                 let row_id_str = row_id_buf.format(row_id);
 
                 key_buf.clear();
@@ -19317,7 +19490,7 @@ impl StorageEngine {
                 // Seal at the batch builder, not at the call site: this is one
                 // of the three `data:` writes in this function and they must all
                 // land in the same on-disk form as `StorageEngine::put`.
-                let stored = self.seal_stored(&value)?;
+                let stored = self.seal_stored(&ser_buf)?;
                 batch.put(&key_buf, stored.as_ref());
                 // W3.2: `data:` bytes. The version chain here is a SINGLE
                 // `vmeta:` marker (recorded below), not per-row `v:`/`v_idx:` —
@@ -19353,21 +19526,23 @@ impl StorageEngine {
             let mut version_index_key_buf = Vec::with_capacity(version_index_prefix.len() + 64);
 
             for (row_id, tuple) in prepared {
-                let value = serialize_stored(&tuple)?;
+                serialize_stored_into(&tuple, &mut ser_buf)?;
                 // Version history stays logical (full values, like
                 // insert_tuple_fast): AS OF reads must not see ColumnarRef.
-                let logical_value = if uses_columnar {
-                    bincode::serialize(&tuple)
-                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?
+                let logical_bytes: &[u8] = if uses_columnar {
+                    logical_buf.clear();
+                    bincode::serialize_into(&mut logical_buf, &tuple)
+                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+                    &logical_buf
                 } else {
-                    value.clone()
+                    &ser_buf
                 };
                 let row_id_str = row_id_buf.format(row_id);
 
                 key_buf.clear();
                 key_buf.extend_from_slice(data_prefix.as_bytes());
                 key_buf.extend_from_slice(row_id_str.as_bytes());
-                let stored = self.seal_stored(&value)?;
+                let stored = self.seal_stored(&ser_buf)?;
                 batch.put(&key_buf, stored.as_ref());
                 if wv {
                     crate::write_volume::add_row();
@@ -19383,9 +19558,9 @@ impl StorageEngine {
                 version_key_buf.extend_from_slice(version_suffix.as_bytes());
                 // The `v:` twin holds the LOGICAL row image (never a
                 // `ColumnarRef` placeholder), so it is sealed from
-                // `logical_value` rather than reusing `stored` — on the
+                // `logical_bytes` rather than reusing `stored` — on the
                 // columnar arm the two are genuinely different plaintexts.
-                let stored_version = self.seal_stored(&logical_value)?;
+                let stored_version = self.seal_stored(logical_bytes)?;
                 batch.put(&version_key_buf, stored_version.as_ref());
 
                 version_index_key_buf.clear();
@@ -19412,13 +19587,13 @@ impl StorageEngine {
             }
         } else {
             for (row_id, tuple) in prepared {
-                let value = serialize_stored(&tuple)?;
+                serialize_stored_into(&tuple, &mut ser_buf)?;
                 let row_id_str = row_id_buf.format(row_id);
 
                 key_buf.clear();
                 key_buf.extend_from_slice(data_prefix.as_bytes());
                 key_buf.extend_from_slice(row_id_str.as_bytes());
-                let stored = self.seal_stored(&value)?;
+                let stored = self.seal_stored(&ser_buf)?;
                 batch.put(&key_buf, stored.as_ref());
                 if wv {
                     crate::write_volume::add_row();
@@ -23489,6 +23664,7 @@ impl StorageEngine {
         mutations: &[GenericRowMutation],
     ) -> Result<()> {
         txn.note_index_key_removal(table);
+        txn.note_pk_index_key_removal(table);
         let census = txn.write_census_hold();
         let proposed: Vec<_> = mutations
             .iter()

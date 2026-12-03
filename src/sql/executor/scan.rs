@@ -1294,6 +1294,63 @@ pub(crate) fn indexed_range_lookup(
     None
 }
 
+/// True when the entire `predicate` consists solely of `>` / `>=` / `<` / `<=` / `BETWEEN`
+/// comparisons against `column_name` with non-null constant/parameter bounds (so an index
+/// range scan on `column_name` enforces every conjunct without residual re-evaluation).
+pub(super) fn range_predicate_is_exact_for_column(
+    schema: &Schema,
+    column_name: &str,
+    predicate: &LogicalExpr,
+    parameters: &[Value],
+) -> bool {
+    use crate::sql::BinaryOperator;
+
+    let mut conjuncts = Vec::new();
+    flatten_and(predicate, &mut conjuncts);
+    if conjuncts.is_empty() {
+        return false;
+    }
+    for conjunct in conjuncts {
+        match conjunct {
+            LogicalExpr::BinaryExpr { left, op, right } => {
+                if !matches!(
+                    op,
+                    BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq
+                ) {
+                    return false;
+                }
+                let matched_col = if let Some(c) = range_column_ref(schema, left) {
+                    lookup_bound_value(right, parameters)
+                        .is_some_and(|v| !matches!(v, Value::Null) && c.name == column_name)
+                } else if let Some(c) = range_column_ref(schema, right) {
+                    lookup_bound_value(left, parameters)
+                        .is_some_and(|v| !matches!(v, Value::Null) && c.name == column_name)
+                } else {
+                    false
+                };
+                if !matched_col {
+                    return false;
+                }
+            }
+            LogicalExpr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => {
+                let matched_col = range_column_ref(schema, expr).is_some_and(|c| c.name == column_name)
+                    && lookup_bound_value(low, parameters).is_some_and(|v| !matches!(v, Value::Null))
+                    && lookup_bound_value(high, parameters).is_some_and(|v| !matches!(v, Value::Null));
+                if !matched_col {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Range lookup accepted ONLY when the entire `predicate` consists solely of
 /// comparisons / `BETWEEN` on the single chosen `NOT NULL` indexed column (no
 /// residual conjuncts left un-checked) and the index covers every row in the table.
@@ -1304,8 +1361,6 @@ pub(super) fn exact_indexed_range_for_topk(
     predicate: &LogicalExpr,
     parameters: &[Value],
 ) -> Result<Option<IndexRangeSpec>> {
-    use crate::sql::BinaryOperator;
-
     let Some(spec) = indexed_range_lookup(storage, table_name, schema, predicate, parameters) else {
         return Ok(None);
     };
@@ -1315,49 +1370,8 @@ pub(super) fn exact_indexed_range_for_topk(
     if col.nullable && !col.primary_key {
         return Ok(None);
     }
-
-    let mut conjuncts = Vec::new();
-    flatten_and(predicate, &mut conjuncts);
-    if conjuncts.is_empty() {
+    if !range_predicate_is_exact_for_column(schema, &spec.column_name, predicate, parameters) {
         return Ok(None);
-    }
-    for conjunct in conjuncts {
-        match conjunct {
-            LogicalExpr::BinaryExpr { left, op, right } => {
-                if !matches!(
-                    op,
-                    BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq
-                ) {
-                    return Ok(None);
-                }
-                let matched_col = if let Some(c) = range_column_ref(schema, left) {
-                    lookup_bound_value(right, parameters)
-                        .is_some_and(|v| !matches!(v, Value::Null) && c.name == spec.column_name)
-                } else if let Some(c) = range_column_ref(schema, right) {
-                    lookup_bound_value(left, parameters)
-                        .is_some_and(|v| !matches!(v, Value::Null) && c.name == spec.column_name)
-                } else {
-                    false
-                };
-                if !matched_col {
-                    return Ok(None);
-                }
-            }
-            LogicalExpr::Between {
-                expr,
-                low,
-                high,
-                negated: false,
-            } => {
-                let matched_col = range_column_ref(schema, expr).is_some_and(|c| c.name == spec.column_name)
-                    && lookup_bound_value(low, parameters).is_some_and(|v| !matches!(v, Value::Null))
-                    && lookup_bound_value(high, parameters).is_some_and(|v| !matches!(v, Value::Null));
-                if !matched_col {
-                    return Ok(None);
-                }
-            }
-            _ => return Ok(None),
-        }
     }
 
     let Some(entry_count) = storage.art_indexes().index_entry_count(&spec.index_name) else {
@@ -1700,7 +1714,9 @@ pub(super) fn try_smfi_for_filter_scan_with_limit(
             .predicate_pushdown()
             .analyze_predicate(&materialized_predicate, &live_schema, executor.parameters());
 
-    let (smfi_stamp, smfi_plan, all_exact) = if !analyzed.is_empty() && analyzed.len() == conjuncts.len() {
+    let (smfi_stamp, smfi_plan, all_exact, known_const_col) = if !analyzed.is_empty()
+        && analyzed.len() == conjuncts.len()
+    {
         storage
             .implicit_smfi()
             .observe_and_maybe_prepare_scan(storage, table_name, &live_schema, &analyzed);
@@ -1711,7 +1727,31 @@ pub(super) fn try_smfi_for_filter_scan_with_limit(
         else {
             return Ok(None);
         };
-        planned
+        let const_col = if planned.2 {
+            analyzed.iter().find_map(|p| {
+                if p.op != crate::storage::predicate_pushdown::PredicateOp::Eq || matches!(p.value, Value::Null) {
+                    return None;
+                }
+                let col = live_schema.columns.get(p.column_index)?;
+                if !matches!(
+                    col.data_type,
+                    DataType::Int2
+                        | DataType::Int4
+                        | DataType::Int8
+                        | DataType::Boolean
+                        | DataType::Text
+                        | DataType::Varchar(_)
+                ) {
+                    return None;
+                }
+                super::coerce_literal_to_column_type(p.value.clone(), &col.data_type)
+                    .filter(|v| !matches!(v, Value::Null))
+                    .map(|v| (p.column_index, v))
+            })
+        } else {
+            None
+        };
+        (planned.0, planned.1, planned.2, const_col)
     } else if let Some(or_preds) =
         flatten_or_for_smfi(storage, &materialized_predicate, &live_schema, executor.parameters())
     {
@@ -1725,7 +1765,7 @@ pub(super) fn try_smfi_for_filter_scan_with_limit(
         else {
             return Ok(None);
         };
-        (stamp, plan, true)
+        (stamp, plan, true, None)
     } else {
         return Ok(None);
     };
@@ -1751,7 +1791,14 @@ pub(super) fn try_smfi_for_filter_scan_with_limit(
                 && output_cols.is_some_and(|cols| !cols.is_empty() && cols.len() < live_schema.columns.len())
             {
                 storage
-                    .get_rows_by_ids_projected_batch(table_name, &cands, &live_schema, output_cols, None)?
+                    .get_rows_by_ids_projected_batch_with_const(
+                        table_name,
+                        &cands,
+                        &live_schema,
+                        output_cols,
+                        None,
+                        known_const_col,
+                    )?
                     .into_iter()
                     .flatten()
                     .collect()

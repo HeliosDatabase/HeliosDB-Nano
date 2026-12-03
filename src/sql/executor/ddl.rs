@@ -1204,6 +1204,7 @@ fn truncate_single_table_in_txn(
         txn.after_commit(move || art.release_holds_of(owner));
     }
     txn.note_index_key_removal(table_name);
+    txn.note_pk_index_key_removal(table_name);
     for tuple in &rows {
         let Some(id) = tuple.row_id else {
             continue;

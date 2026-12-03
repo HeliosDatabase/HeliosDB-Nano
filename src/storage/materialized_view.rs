@@ -584,6 +584,7 @@ impl<'a> MaterializedViewCatalog<'a> {
         // publication/undo, even though this is a DDL batch rather than DML.
         let census = self.storage.begin_transaction()?;
         census.note_index_key_removal(&table);
+        census.note_pk_index_key_removal(&table);
         // A logical-shape replacement drops the old index definitions. Validate
         // its new schema-owned keys using the same index implementation BEFORE
         // the write; publish the validated trees only after the catalog flip.

@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "protocol": "mysqlwire",
+  "status": "unimplemented",
+  "note": "Planned MySQL wire protocol performance gates (Track 8D modular slot). Exit 0 by default or 2 under --strict-unimplemented.",
+  "driver": "mysql_async / mysql2",
+  "target_metrics": [
+    {
+      "name": "mysqlwire.oltp_point_select_c1_qps",
+      "suite": "sysbench",
+      "unit": "qps",
+      "higher_is_better": true,
+      "min_ratio_release": 0.85,
+      "min_ratio_ci": 0.50
+    },
+    {
+      "name": "mysqlwire.oltp_point_select_c32_qps",
+      "suite": "sysbench",
+      "unit": "qps",
+      "higher_is_better": true,
+      "min_ratio_release": 0.85,
+      "min_ratio_ci": 0.50
+    },
+    {
+      "name": "mysqlwire.oltp_read_write_c32_tps",
+      "suite": "sysbench",
+      "unit": "tps",
+      "higher_is_better": true,
+      "min_ratio_release": 0.85,
+      "min_ratio_ci": 0.50
+    },
+    {
+      "name": "mysqlwire.prepared_pk_update_c32_tps",
+      "suite": "sysbench",
+      "unit": "tps",
+      "higher_is_better": true,
+      "min_ratio_release": 0.85,
+      "min_ratio_ci": 0.50
+    },
+    {
+      "name": "mysqlwire.bulk_insert_100k_rows_per_sec",
+      "suite": "bulk",
+      "unit": "rows/s",
+      "higher_is_better": true,
+      "min_ratio_release": 0.85,
+      "min_ratio_ci": 0.50
+    }
+  ]
+}

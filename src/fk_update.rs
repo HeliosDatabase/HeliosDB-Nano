@@ -625,6 +625,7 @@ impl EmbeddedDatabase {
         txn.delete(storage::StorageEngine::build_data_key(table, row_id))?;
         let values = Self::tuple_column_values(schema, row);
         txn.note_index_key_removal(table);
+        txn.note_pk_index_key_removal(table);
         // Register the inverse before a fallible index operation can partially
         // remove keys. Full/statement/savepoint rollback restores the old row.
         self.push_art_undo(

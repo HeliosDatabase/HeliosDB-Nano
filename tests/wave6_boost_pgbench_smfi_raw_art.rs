@@ -2130,3 +2130,446 @@ fn tpcb_pgwire_32_clients_small_worker_pool_no_starvation() {
     assert_eq!(hist[0].values[0], Value::Int8(32 * 8));
     assert_eq!(hist[0].values[1], Value::Int8(net_delta));
 }
+
+#[test]
+fn wave8_rc_pk_update_and_select_do_not_stall_on_secondary_index_removals() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+    db.execute("CREATE TABLE w8_sec (aid INT PRIMARY KEY, grp INT NOT NULL, bal BIGINT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_w8_sec_grp ON w8_sec(grp)").unwrap();
+    for aid in 1..=200_i32 {
+        db.execute(&format!("INSERT INTO w8_sec VALUES ({aid}, {}, 100)", (aid % 5) + 1))
+            .unwrap();
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = rt.block_on(serve_pg(Arc::clone(&db)));
+    let conn_str = format!("host=127.0.0.1 port={port} user=postgres dbname=postgres");
+
+    rt.block_on(async {
+        let (holder, h_conn) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = h_conn.await;
+        });
+        // Hold an uncommitted secondary-index removal (aid = 1: grp changes 2 -> 99; PK unchanged).
+        holder.batch_execute("BEGIN").await.unwrap();
+        holder
+            .execute("UPDATE w8_sec SET grp = 99 WHERE aid = 1", &[])
+            .await
+            .unwrap();
+
+        // Other connections updating/reading disjoint PKs should see committed rows cleanly.
+        let mut workers = Vec::new();
+        for w in 0..8_i32 {
+            let cs = conn_str.clone();
+            workers.push(tokio::spawn(async move {
+                let (c, conn) = tokio_postgres::connect(&cs, tokio_postgres::NoTls).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let upd = c
+                    .prepare("UPDATE w8_sec SET bal = bal + $1 WHERE aid = $2")
+                    .await
+                    .unwrap();
+                let sel = c.prepare("SELECT bal FROM w8_sec WHERE aid = $1").await.unwrap();
+                for step in 0..5_i32 {
+                    let aid = 2 + ((w * 7 + step) % 198);
+                    c.batch_execute("BEGIN").await.unwrap();
+                    c.execute(&upd, &[&5_i64, &aid]).await.unwrap();
+                    let bal: i64 = c.query_one(&sel, &[&aid]).await.unwrap().get(0);
+                    assert!(bal >= 105);
+                    c.batch_execute("COMMIT").await.unwrap();
+                }
+            }));
+        }
+        for j in workers {
+            j.await.unwrap();
+        }
+
+        // Uncommitted secondary-index value must not leak to other readers, and PK change arms fallback.
+        let (reader, r_conn) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = r_conn.await;
+        });
+        let seen_uncommitted = reader
+            .query("SELECT aid FROM w8_sec WHERE grp = 99", &[])
+            .await
+            .unwrap();
+        assert!(seen_uncommitted.is_empty());
+
+        holder.batch_execute("COMMIT").await.unwrap();
+        let seen_committed = reader
+            .query("SELECT aid FROM w8_sec WHERE grp = 99", &[])
+            .await
+            .unwrap();
+        assert_eq!(seen_committed.len(), 1);
+        assert_eq!(seen_committed[0].get::<_, i32>(0), 1);
+
+        // Changing a PK in an uncommitted txn must keep RC isolation accurate (miss returns 0 rows / falls back).
+        holder.batch_execute("BEGIN").await.unwrap();
+        holder
+            .execute("UPDATE w8_sec SET aid = 999 WHERE aid = 1", &[])
+            .await
+            .unwrap();
+        let old_pk_sel = reader.prepare("SELECT bal FROM w8_sec WHERE aid = $1").await.unwrap();
+        let before_commit = reader.query(&old_pk_sel, &[&1_i32]).await.unwrap();
+        assert_eq!(before_commit.len(), 1);
+        holder.batch_execute("COMMIT").await.unwrap();
+        let after_commit_old = reader.query(&old_pk_sel, &[&1_i32]).await.unwrap();
+        assert!(after_commit_old.is_empty());
+        let after_commit_new = reader.query(&old_pk_sel, &[&999_i32]).await.unwrap();
+        assert_eq!(after_commit_new.len(), 1);
+    });
+}
+
+#[test]
+fn wave8_unsynced_batch_combiner_preserves_monotonic_counters_across_reopen() {
+    let dir = TempDir::new().unwrap();
+    {
+        let mut cfg = Config::default();
+        cfg.storage.path = Some(dir.path().to_path_buf());
+        let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+        db.execute("CREATE TABLE w8_comb (id SERIAL PRIMARY KEY, worker INT NOT NULL, v INT NOT NULL)")
+            .unwrap();
+
+        heliosdb_nano::runtime_offload::enable_for_server();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let port = rt.block_on(serve_pg(Arc::clone(&db)));
+        let conn_str = format!("host=127.0.0.1 port={port} user=postgres dbname=postgres");
+
+        rt.block_on(async {
+            let ready = Arc::new(tokio::sync::Barrier::new(16));
+            let mut joins = Vec::with_capacity(16);
+            for w in 0..16_i32 {
+                let cs = conn_str.clone();
+                let ready = Arc::clone(&ready);
+                joins.push(tokio::spawn(async move {
+                    let (c, conn) = tokio_postgres::connect(&cs, tokio_postgres::NoTls).await.unwrap();
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    c.batch_execute("SET synchronous_commit = off").await.unwrap();
+                    let ins = c
+                        .prepare("INSERT INTO w8_comb (worker, v) VALUES ($1, $2)")
+                        .await
+                        .unwrap();
+                    ready.wait().await;
+                    for step in 0..25_i32 {
+                        c.execute(&ins, &[&w, &step]).await.unwrap();
+                    }
+                }));
+            }
+            for j in joins {
+                j.await.unwrap();
+            }
+        });
+        let rows = db.query("SELECT COUNT(*), MAX(id) FROM w8_comb", &[]).unwrap();
+        assert_eq!(rows[0].values[0], Value::Int8(400));
+    }
+
+    // Reopen and verify row counter persisted monotonically with no ID collisions.
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    let db2 = EmbeddedDatabase::with_config(cfg).unwrap();
+    for step in 0..10_i32 {
+        db2.execute(&format!("INSERT INTO w8_comb (worker, v) VALUES (99, {step})"))
+            .unwrap();
+    }
+    let rows = db2
+        .query("SELECT COUNT(*), MIN(id), MAX(id) FROM w8_comb", &[])
+        .unwrap();
+    assert_eq!(rows[0].values[0], Value::Int8(410));
+    assert_eq!(rows[0].values[1], Value::Int4(1));
+    assert_eq!(rows[0].values[2], Value::Int4(410));
+}
+
+#[test]
+fn wave8_m4_desc_secidx_exact_range_and_prefix_decode() {
+    let dir = TempDir::new().unwrap();
+    let db = EmbeddedDatabase::new(dir.path()).unwrap();
+    db.execute("CREATE TABLE w8_m4 (aid INT PRIMARY KEY, bid INT NOT NULL, score INT, pad TEXT)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_w8_m4_score ON w8_m4(score)").unwrap();
+    for aid in 1..=2500_i32 {
+        if aid % 10 == 0 {
+            db.execute(&format!(
+                "INSERT INTO w8_m4 VALUES ({aid}, {}, NULL, 'n')",
+                (aid % 7) + 1
+            ))
+            .unwrap();
+        } else {
+            let score = (aid * 37) % 2000;
+            db.execute(&format!(
+                "INSERT INTO w8_m4 VALUES ({aid}, {}, {score}, 'r{aid}')",
+                (aid % 7) + 1
+            ))
+            .unwrap();
+        }
+    }
+
+    let got_range = db
+        .query(
+            "SELECT aid, bid, score FROM w8_m4 WHERE score >= 200 AND score <= 1500 ORDER BY score DESC, aid ASC LIMIT 20",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(got_range.len(), 20);
+    for r in &got_range {
+        match r.values[2] {
+            Value::Int4(s) => assert!((200..=1500).contains(&s)),
+            ref other => panic!("unexpected score in exact bound range: {other:?}"),
+        }
+    }
+
+    // Exercise residual-elided DESC Top-K with ScanDecodeHint::Prefix (`aid, bid` prefix columns) and nullable upper bound.
+    let got_desc = db
+        .query(
+            "SELECT aid, bid FROM w8_m4 WHERE score < 500 ORDER BY score DESC LIMIT 20",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(got_desc.len(), 20);
+    let check_ids = db
+        .query(
+            "SELECT aid FROM w8_m4 WHERE score IS NOT NULL AND score < 500 ORDER BY score DESC LIMIT 20",
+            &[],
+        )
+        .unwrap();
+    // Same top 20 scores (< 500, no NULLs leaked into DESC scan).
+    let got_aids: Vec<Value> = got_desc.iter().map(|r| r.values[0].clone()).collect();
+    let expected_aids: Vec<Value> = check_ids.iter().map(|r| r.values[0].clone()).collect();
+    assert_eq!(got_aids.len(), expected_aids.len());
+    for aid_val in &got_aids {
+        let score_row = db
+            .query(&format!("SELECT score FROM w8_m4 WHERE aid = {aid_val}"), &[])
+            .unwrap();
+        match score_row[0].values[0] {
+            Value::Int4(s) => assert!(s < 500),
+            ref other => panic!("NULL or unexpected score leaked into DESC exact bound: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn wave8_copy_direct_casting_and_atomic_23505_rollback() {
+    use bytes::Bytes;
+    use futures::{pin_mut, SinkExt};
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+    db.execute(
+        "CREATE TABLE w8_copy (id BIGINT PRIMARY KEY, s SMALLINT, i INT, f4 REAL, f8 DOUBLE PRECISION, flag BOOLEAN, code CHAR(6), tag TEXT)",
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = rt.block_on(serve_pg(Arc::clone(&db)));
+    let conn_str = format!("host=127.0.0.1 port={port} user=postgres dbname=postgres");
+
+    rt.block_on(async {
+        let (client, conn) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let sink = client.copy_in("COPY w8_copy FROM STDIN").await.unwrap();
+        pin_mut!(sink);
+        sink.as_mut()
+            .send(Bytes::from_static(
+                b"1\t -12 \t42\t1.5\t2.25\tt\tab\thello\n2\t300\t99\t-0.5\t8.5\tNO\t\t\\N\n",
+            ))
+            .await
+            .unwrap();
+        let inserted = sink.finish().await.unwrap();
+        assert_eq!(inserted, 2);
+
+        let r1 = client
+            .query_one("SELECT s, i, f4, f8, flag, code, tag FROM w8_copy WHERE id = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(r1.get::<_, i16>(0), -12);
+        assert_eq!(r1.get::<_, i32>(1), 42);
+        assert!((r1.get::<_, f32>(2) - 1.5).abs() < 1e-6);
+        assert!((r1.get::<_, f64>(3) - 2.25).abs() < 1e-12);
+        assert!(r1.get::<_, bool>(4));
+        assert_eq!(r1.get::<_, &str>(5), "ab    ");
+        assert_eq!(r1.get::<_, &str>(6), "hello");
+
+        let r2 = client
+            .query_one("SELECT flag, code, tag FROM w8_copy WHERE id = 2", &[])
+            .await
+            .unwrap();
+        assert!(!r2.get::<_, bool>(0));
+        assert_eq!(r2.get::<_, &str>(1), "      ");
+        assert!(r2.get::<_, Option<String>>(2).is_none());
+
+        // Atomic intra-batch 23505 rollback: row 10 followed by duplicate 10 leaves zero partial rows/claims.
+        let bad_sink = client.copy_in("COPY w8_copy FROM STDIN").await.unwrap();
+        pin_mut!(bad_sink);
+        bad_sink
+            .as_mut()
+            .send(Bytes::from_static(
+                b"10\t1\t1\t1\t1\t1\ta\tx\n10\t2\t2\t2\t2\t0\tb\ty\n",
+            ))
+            .await
+            .unwrap();
+        let err = bad_sink.finish().await.unwrap_err();
+        let sqlstate = err.code().map(|c| c.code().to_string());
+        assert_eq!(sqlstate.as_deref(), Some("23505"));
+
+        // Key 10 must NOT remain claimed after the rolled-back COPY.
+        client
+            .execute(
+                "INSERT INTO w8_copy VALUES (10, 1, 2, 3.0, 4.0, true, 'ok', 'after')",
+                &[],
+            )
+            .await
+            .unwrap();
+        let cnt: i64 = client
+            .query_one("SELECT COUNT(*) FROM w8_copy", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(cnt, 3);
+    });
+}
+
+#[test]
+fn wave8_small_txn_preserves_smfi_dict_and_scalar_slices() {
+    use bytes::Bytes;
+    use futures::{pin_mut, SinkExt};
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+    db.execute(
+        "CREATE TABLE w8_smfi (id INT PRIMARY KEY, grp INT NOT NULL, cat VARCHAR(32) NOT NULL, val INT NOT NULL)",
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = rt.block_on(serve_pg(Arc::clone(&db)));
+    let conn_str = format!("host=127.0.0.1 port={port} user=postgres dbname=postgres");
+
+    rt.block_on(async {
+        let (c, conn) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let sink = c.copy_in("COPY w8_smfi FROM STDIN").await.unwrap();
+        pin_mut!(sink);
+        let mut payload = String::with_capacity(128 * 1024);
+        for id in 1..=4_200_i32 {
+            payload.push_str(&format!("{id}\t{}\tcat_{}\t{}\n", id % 10, id % 6, id * 3));
+        }
+        sink.as_mut().send(Bytes::from(payload)).await.unwrap();
+        assert_eq!(sink.finish().await.unwrap(), 4_200);
+
+        // Warm up LowCardGroupedBitmap (`WHERE cat = 'cat_2'`) plus `PagedScalarColumn`
+        // + `PagedDictColumn` (`WHERE id = $1` selecting both `cat` and `val` across >= 20 rows).
+        for _ in 0..24 {
+            let res = c
+                .query(
+                    "SELECT id, cat, val FROM w8_smfi WHERE cat = 'cat_2' LIMIT 20",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.len(), 20);
+        }
+        let sel_pk = c.prepare("SELECT cat, val FROM w8_smfi WHERE id = $1").await.unwrap();
+        for probe_id in 500..524_i32 {
+            let r = c.query_one(&sel_pk, &[&probe_id]).await.unwrap();
+            assert_eq!(r.get::<_, &str>(0), format!("cat_{}", probe_id % 6));
+        }
+
+        c.batch_execute("SET synchronous_commit = off").await.unwrap();
+        let upd = c
+            .prepare("UPDATE w8_smfi SET val = val + $1 WHERE id = $2")
+            .await
+            .unwrap();
+        // Pick an id with `cat = 'cat_2'` (`id = 2`: `2 % 6 == 2`).
+        c.batch_execute("BEGIN").await.unwrap();
+        c.execute(&upd, &[&77_i32, &2_i32]).await.unwrap();
+        c.batch_execute("COMMIT").await.unwrap();
+
+        let row = c.query_one(&sel_pk, &[&2_i32]).await.unwrap();
+        assert_eq!(row.get::<_, &str>(0), "cat_2");
+        assert_eq!(row.get::<_, i32>(1), 2 * 3 + 77);
+
+        let top = c
+            .query(
+                "SELECT id, cat, val FROM w8_smfi WHERE cat = 'cat_2' LIMIT 20",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(top.len(), 20);
+        let row2 = top.iter().find(|r| r.get::<_, i32>(0) == 2).unwrap();
+        assert_eq!(row2.get::<_, &str>(1), "cat_2");
+        assert_eq!(row2.get::<_, i32>(2), 2 * 3 + 77);
+
+        let tiers_before = c
+            .query(
+                "SELECT column_name, index_tier, point_proj_hits FROM pg_stat_smfi_tiers WHERE table_name = 'w8_smfi' ORDER BY column_name",
+                &[],
+            )
+            .await
+            .unwrap();
+        let val_row_before = tiers_before
+            .iter()
+            .find(|r| r.get::<_, &str>(0) == "val")
+            .expect("val tier snapshot present after small txn");
+        assert_ne!(val_row_before.get::<_, &str>(1), "Learning");
+        let val_hits_before: i64 = val_row_before.get(2);
+        assert!(val_hits_before > 0, "SMFI val slice must remain active across small txn commit");
+
+        // Probe fresh unseen row ids + parameterized low-card LIMIT 20 (bypasses ResultCache & RowCache).
+        for fresh_id in 800..804_i32 {
+            let r = c.query_one(&sel_pk, &[&fresh_id]).await.unwrap();
+            assert_eq!(r.get::<_, &str>(0), format!("cat_{}", fresh_id % 6));
+            assert_eq!(r.get::<_, i32>(1), fresh_id * 3);
+        }
+        let top2 = c
+            .query(
+                "SELECT id, cat, val FROM w8_smfi WHERE cat = $1 LIMIT 20",
+                &[&"cat_3"],
+            )
+            .await
+            .unwrap();
+        assert_eq!(top2.len(), 20);
+        let tiers_after = c
+            .query(
+                "SELECT column_name, index_tier, point_proj_hits FROM pg_stat_smfi_tiers WHERE table_name = 'w8_smfi' ORDER BY column_name",
+                &[],
+            )
+            .await
+            .unwrap();
+        let val_row_after = tiers_after
+            .iter()
+            .find(|r| r.get::<_, &str>(0) == "val")
+            .expect("val tier snapshot present after post-txn queries");
+        assert_ne!(val_row_after.get::<_, &str>(1), "Learning");
+        let val_hits_after: i64 = val_row_after.get(2);
+        assert!(val_hits_after > val_hits_before);
+    });
+}

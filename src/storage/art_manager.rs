@@ -495,6 +495,21 @@ pub struct IndexShapeView {
     pub form: Option<Arc<IndexForm>>,
 }
 
+/// Outcome of a selective in-place index update (`ArtIndexManager::on_update_holding`).
+#[derive(Debug, Default)]
+pub struct UpdateIndexOutcome {
+    /// True iff the table's PRIMARY KEY index had a key removed or replaced.
+    pub pk_removed: bool,
+    /// True iff any PRIMARY KEY or UNIQUE hold was recorded for the caller's txn.
+    pub took_hold: bool,
+    /// Names of the specific ART indexes that actually had entries mutated.
+    pub touched_indexes: Vec<String>,
+    /// Pre-image column values restricted to the touched indexes (for undo).
+    pub old_values: HashMap<String, Value>,
+    /// Post-image column values restricted to the touched indexes (for undo).
+    pub new_values: HashMap<String, Value>,
+}
+
 /// Metadata about a foreign key constraint
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignKeyInfo {
@@ -4293,17 +4308,33 @@ impl ArtIndexManager {
     /// the ART. `RowState` is what separates the two cases; this entry point has
     /// no `NotStored` caller, so it is fixed at the maintenance rule.
     pub fn on_insert(&self, table: &str, row_id: RowId, column_values: &HashMap<String, Value>) -> ArtResult<()> {
+        self.on_insert_filtered(table, row_id, column_values, None)
+    }
+
+    fn on_insert_filtered(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column_values: &HashMap<String, Value>,
+        only_indexes: Option<&[String]>,
+    ) -> ArtResult<()> {
+        if matches!(only_indexes, Some([])) {
+            return Ok(());
+        }
         let resolved = super::ddl_journal::resolve_private_art_table(table);
         let table = resolved.as_ref();
         self.note_mutation();
         // W3.4 §3.2: resolve the table's own indexes from the per-table entry
         // list (leaf lock: clone the names, release) instead of scanning the
         // whole `indexes` map.
-        let mut names = {
-            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
-            match table_indexes.get(table) {
-                Some(list) if !list.is_empty() => list.clone(),
-                _ => return Ok(()),
+        let mut names = match only_indexes {
+            Some(filter) => filter.to_vec(),
+            None => {
+                let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+                match table_indexes.get(table) {
+                    Some(list) if !list.is_empty() => list.clone(),
+                    _ => return Ok(()),
+                }
             }
         };
         names.retain(|n| !Self::is_retired_for_caller(n));
@@ -4542,6 +4573,193 @@ impl ArtIndexManager {
             }
             (Err(_), Some(hold)) => Ok(Some(hold)),
             (Err(refusal), None) => Err(refusal),
+        }
+    }
+
+    /// Batch pre-commit claim of PK/UNIQUE and non-unique ART entries for `rows`
+    /// (`RowState::NotStored`, all-or-nothing), resolving table indexes ONCE per batch
+    /// instead of re-acquiring `table_indexes` + `indexes` read locks on every row.
+    /// Increments `claimed` for each fully claimed leading row so `Drop` unwinds exact
+    /// committed-prefix claims on error.
+    pub fn claim_insert_tuples_batch(
+        &self,
+        table: &str,
+        schema: &Schema,
+        rows: &[(RowId, Tuple)],
+        claimed: &mut usize,
+    ) -> ArtResult<Option<KeyHold>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        self.note_mutation();
+        let wv = crate::write_volume::enabled();
+        let mut names = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            match table_indexes.get(table) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => {
+                    *claimed += rows.len();
+                    return Ok(None);
+                }
+            }
+        };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            *claimed += rows.len();
+            return Ok(None);
+        }
+
+        #[cfg(test)]
+        if count_publication_tests::has_insertion_hook(table) {
+            for (row_id, tuple) in rows {
+                if let Some(hold) = self.reserve_insert_tuple_as(table, *row_id, schema, tuple, None)? {
+                    return Ok(Some(hold));
+                }
+                *claimed += 1;
+            }
+            return Ok(None);
+        }
+
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let mut frag_cache: Vec<(usize, bool, Vec<u8>)> = Vec::new();
+        let mut held = None;
+
+        // Fast single-index path (e.g. initial COPY INTO table with only PRIMARY KEY):
+        // resolve column indices once and hold the single tree write lock per 4096-row chunk.
+        if names.len() == 1 {
+            if let Some(only_name) = names.first() {
+                if let Some(entry) = indexes.get(only_name) {
+                    if entry.form.is_none() {
+                        let mut col_indices = Vec::with_capacity(entry.columns.len());
+                        let mut all_cols = true;
+                        for column in &entry.columns {
+                            if let Some(idx) = schema.get_column_index(column) {
+                                col_indices.push(idx);
+                            } else {
+                                all_cols = false;
+                                break;
+                            }
+                        }
+                        if all_cols {
+                            let enforces = matches!(entry.index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique);
+                            let mut col_refs: Vec<&Value> = Vec::with_capacity(col_indices.len());
+                            for chunk in rows.chunks(4096) {
+                                let mut index = entry.tree.write().unwrap_or_else(|e| e.into_inner());
+                                for (row_id, tuple) in chunk {
+                                    col_refs.clear();
+                                    let mut missing = false;
+                                    for &idx in &col_indices {
+                                        if let Some(v) = tuple.values.get(idx) {
+                                            col_refs.push(v);
+                                        } else {
+                                            missing = true;
+                                            break;
+                                        }
+                                    }
+                                    if missing {
+                                        *claimed += 1;
+                                        continue;
+                                    }
+                                    if Self::key_is_null_distinct(entry.index_type, col_refs.iter().copied()) {
+                                        *claimed += 1;
+                                        continue;
+                                    }
+                                    let key = Self::encode_key_from_values(col_refs.iter().copied());
+                                    if wv {
+                                        crate::write_volume::add(
+                                            crate::write_volume::Category::IndexKey,
+                                            (key.len() + 8) as u64,
+                                        );
+                                    }
+                                    if enforces {
+                                        if let Err(hold) =
+                                            entry.settle_hold(only_name, &key, *row_id, HoldRule::Claim(None))
+                                        {
+                                            drop(index);
+                                            return Ok(Some(hold));
+                                        }
+                                    }
+                                    match index.insert(&key, *row_id) {
+                                        Ok(()) => {
+                                            if entry.index_type == ArtIndexType::PrimaryKey && col_refs.len() == 1 {
+                                                if let Some((value, key_width)) =
+                                                    col_refs.first().copied().and_then(Self::int_value_width)
+                                                {
+                                                    index.record_dense_int_insert(key_width, value);
+                                                }
+                                            }
+                                            *claimed += 1;
+                                        }
+                                        Err(e) if enforces => {
+                                            drop(index);
+                                            return Err(Self::rejected_duplicate_error(
+                                                Self::violation_name(entry, only_name),
+                                                entry.index_type,
+                                                &e,
+                                            ));
+                                        }
+                                        Err(_) => {
+                                            *claimed += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (row_id, tuple) in rows {
+            frag_cache.clear();
+            let outcome = Self::insert_row_indexes(
+                &indexes,
+                &names,
+                *row_id,
+                schema,
+                tuple,
+                &mut frag_cache,
+                wv,
+                RowState::NotStored,
+                HoldRule::Claim(None),
+                &mut held,
+            );
+            match (outcome, held.take()) {
+                (Ok(()), _) => *claimed += 1,
+                (Err(_), Some(hold)) => return Ok(Some(hold)),
+                (Err(refusal), None) => return Err(refusal),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Release batch-claimed index entries for `rows` on `BatchIndexClaim` rollback,
+    /// resolving table indexes once per batch.
+    pub fn release_insert_tuples_batch(&self, table: &str, schema: &Schema, rows: &[(RowId, Tuple)]) {
+        if rows.is_empty() {
+            return;
+        }
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let mut names = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            match table_indexes.get(table) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => return,
+            }
+        };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return;
+        }
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let mut frag_cache: Vec<(usize, bool, Vec<u8>)> = Vec::new();
+        for (row_id, tuple) in rows {
+            frag_cache.clear();
+            let _ = Self::delete_tuple_indexes(&indexes, &names, *row_id, schema, tuple, &mut frag_cache);
         }
     }
 
@@ -4907,15 +5125,32 @@ impl ArtIndexManager {
         column_values: &HashMap<String, Value>,
         holder: Option<u64>,
     ) -> ArtResult<()> {
+        self.on_delete_filtered(table, row_id, column_values, holder, None)
+    }
+
+    fn on_delete_filtered(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column_values: &HashMap<String, Value>,
+        holder: Option<u64>,
+        only_indexes: Option<&[String]>,
+    ) -> ArtResult<()> {
+        if matches!(only_indexes, Some([])) {
+            return Ok(());
+        }
         let resolved = super::ddl_journal::resolve_private_art_table(table);
         let table = resolved.as_ref();
         self.note_mutation();
         // W3.4 §3.2: resolve the table's own indexes (leaf lock, cloned+released).
-        let mut names = {
-            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
-            match table_indexes.get(table) {
-                Some(list) if !list.is_empty() => list.clone(),
-                _ => return Ok(()),
+        let mut names = match only_indexes {
+            Some(filter) => filter.to_vec(),
+            None => {
+                let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+                match table_indexes.get(table) {
+                    Some(list) if !list.is_empty() => list.clone(),
+                    _ => return Ok(()),
+                }
             }
         };
         names.retain(|n| !Self::is_retired_for_caller(n));
@@ -5124,33 +5359,18 @@ impl ArtIndexManager {
         Ok(changes)
     }
 
-    /// Update indexes after DELETE using the already-materialized tuple.
-    pub fn on_delete_tuple(&self, table: &str, row_id: RowId, schema: &Schema, tuple: &Tuple) -> ArtResult<()> {
-        let resolved = super::ddl_journal::resolve_private_art_table(table);
-        let table = resolved.as_ref();
-        self.note_mutation();
-        // W3.4 §3.2: resolve the table's own indexes (leaf lock, cloned+released).
-        let mut names = {
-            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
-            match table_indexes.get(table) {
-                Some(list) if !list.is_empty() => list.clone(),
-                _ => return Ok(()),
-            }
-        };
-        names.retain(|n| !Self::is_retired_for_caller(n));
-        if names.is_empty() {
-            return Ok(());
-        }
-        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+    fn delete_tuple_indexes(
+        indexes: &HashMap<String, IndexEntry>,
+        names: &[String],
+        row_id: RowId,
+        schema: &Schema,
+        tuple: &Tuple,
+        frag_cache: &mut Vec<(usize, bool, Vec<u8>)>,
+    ) -> ArtResult<()> {
         let multi_index = names.len() > 1;
-        let mut frag_cache: Vec<(usize, bool, Vec<u8>)> = Vec::new();
-        // Same rule as the `HashMap`-shaped `on_delete`: visit every index, then
-        // report the first error. Bailing mid-loop left the indexes AFTER the
-        // failing one still holding the DELETED row — entries pointing at a row
-        // that no longer exists, which then reject the next writer of that key.
         let mut first_error: Option<ArtIndexError> = None;
 
-        for name in &names {
+        for name in names {
             if Self::is_retired_for_caller(name) {
                 continue;
             }
@@ -5188,7 +5408,7 @@ impl ArtIndexManager {
             }
 
             let key = if multi_index && matches!(form_key, FormKey::Plain) {
-                Self::encode_key_cached(&mut frag_cache, &resolved)
+                Self::encode_key_cached(frag_cache, &resolved)
             } else {
                 Self::encode_key_from_values(resolved.iter().map(|(_, v)| *v))
             };
@@ -5200,7 +5420,7 @@ impl ArtIndexManager {
                             && entry.index_type == ArtIndexType::PrimaryKey
                             && entry.columns.len() == 1
                         {
-                            if let Some((value, _)) = Self::int_value_width(resolved[0].1) {
+                            if let Some((value, _)) = resolved.first().and_then(|(_, v)| Self::int_value_width(v)) {
                                 index.record_dense_int_delete(value);
                             }
                         }
@@ -5221,6 +5441,233 @@ impl ArtIndexManager {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Update indexes after DELETE using the already-materialized tuple.
+    pub fn on_delete_tuple(&self, table: &str, row_id: RowId, schema: &Schema, tuple: &Tuple) -> ArtResult<()> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        self.note_mutation();
+        // W3.4 §3.2: resolve the table's own indexes (leaf lock, cloned+released).
+        let mut names = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            match table_indexes.get(table) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => return Ok(()),
+            }
+        };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(());
+        }
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let mut frag_cache: Vec<(usize, bool, Vec<u8>)> = Vec::new();
+        Self::delete_tuple_indexes(&indexes, &names, row_id, schema, tuple, &mut frag_cache)
+    }
+
+    /// Selective in-place index update (PostgreSQL HOT-inspired): only inspects,
+    /// locks, removes/holds, and re-inserts the specific indexes whose key or
+    /// partial predicate actually changed between `pre_image` and `updated`.
+    /// Unchanged indexes (such as the PRIMARY KEY during a balance update) are
+    /// untouched, avoiding phantom PK removal census entries.
+    pub fn on_update_holding(
+        &self,
+        table: &str,
+        row_id: RowId,
+        schema: &Schema,
+        pre_image: &Tuple,
+        updated: &Tuple,
+        owner_txn_id: u64,
+    ) -> ArtResult<UpdateIndexOutcome> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let mut outcome = UpdateIndexOutcome::default();
+        let mut names = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            match table_indexes.get(table) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => return Ok(outcome),
+            }
+        };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(outcome);
+        }
+        self.note_mutation();
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let mut first_error: Option<ArtIndexError> = None;
+
+        for name in &names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
+            let Some(entry) = indexes.get(name) else {
+                continue;
+            };
+            let ref_cols = entry
+                .form
+                .as_ref()
+                .map_or(entry.columns.as_slice(), |f| f.referenced_columns());
+            let col_changed = ref_cols.iter().any(|col_name| {
+                let Some(idx) = schema.get_column_index(col_name) else {
+                    return true;
+                };
+                pre_image.values.get(idx) != updated.values.get(idx)
+            });
+            if !col_changed {
+                continue;
+            }
+
+            let old_key = Self::entry_row_key(entry, schema, pre_image);
+            let new_key = Self::entry_row_key(entry, schema, updated);
+            if old_key == new_key {
+                continue;
+            }
+
+            for col_name in ref_cols {
+                if let Some(idx) = schema.get_column_index(col_name) {
+                    if let Some(val) = pre_image.values.get(idx) {
+                        outcome
+                            .old_values
+                            .entry(col_name.clone())
+                            .or_insert_with(|| val.clone());
+                    }
+                    if let Some(val) = updated.values.get(idx) {
+                        outcome
+                            .new_values
+                            .entry(col_name.clone())
+                            .or_insert_with(|| val.clone());
+                    }
+                }
+            }
+            outcome.touched_indexes.push(name.clone());
+
+            let enforces = matches!(entry.index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique);
+            let mut index = entry.tree.write().unwrap_or_else(|e| e.into_inner());
+
+            if let Some(ref k) = old_key {
+                match entry.index_type {
+                    ArtIndexType::PrimaryKey | ArtIndexType::Unique => match index.remove(k) {
+                        Ok(previous) => {
+                            if previous == Some(row_id) {
+                                entry.hold(k.clone(), owner_txn_id, row_id);
+                                outcome.took_hold = true;
+                            }
+                            if previous.is_some() && entry.index_type == ArtIndexType::PrimaryKey {
+                                outcome.pk_removed = true;
+                                if let Some((value, _)) = Self::entry_dense_int(entry, schema, pre_image) {
+                                    index.record_dense_int_delete(value);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if first_error.is_none() {
+                                first_error = Some(e);
+                            }
+                        }
+                    },
+                    ArtIndexType::ForeignKey | ArtIndexType::Manual => {
+                        let _ = index.remove_value(k, row_id);
+                    }
+                }
+            }
+
+            if let Some(k) = new_key {
+                if enforces {
+                    let _ = entry.settle_hold(name, &k, row_id, HoldRule::Maintain);
+                }
+                match index.insert(&k, row_id) {
+                    Ok(()) => {
+                        if entry.index_type == ArtIndexType::PrimaryKey {
+                            if let Some((value, key_width)) = Self::entry_dense_int(entry, schema, updated) {
+                                index.record_dense_int_insert(key_width, value);
+                            }
+                        }
+                    }
+                    Err(e) if enforces => {
+                        if first_error.is_none() {
+                            first_error = Some(Self::stored_duplicate_error(
+                                Self::violation_name(entry, name),
+                                row_id,
+                                &e,
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(outcome),
+        }
+    }
+
+    /// Returns `true` when every multi-column or single-column unique constraint index
+    /// set in `specs` has a corresponding live, non-retired enforcing (`PrimaryKey | Unique`)
+    /// plain-column ART index on `table`.
+    pub fn all_unique_specs_enforced_by_art(&self, table: &str, schema: &Schema, specs: &[Vec<usize>]) -> bool {
+        if specs.is_empty() {
+            return true;
+        }
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let names = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            match table_indexes.get(table) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => return false,
+            }
+        };
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        specs.iter().all(|spec| {
+            names.iter().any(|name| {
+                if Self::is_retired_for_caller(name) {
+                    return false;
+                }
+                let Some(entry) = indexes.get(name) else {
+                    return false;
+                };
+                if entry.form.is_some()
+                    || !matches!(entry.index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique)
+                    || entry.columns.len() != spec.len()
+                {
+                    return false;
+                }
+                entry
+                    .columns
+                    .iter()
+                    .zip(spec.iter())
+                    .all(|(col_name, &idx)| schema.get_column_index(col_name) == Some(idx))
+            })
+        })
+    }
+
+    /// Delete `(row_id, column_values)` only from `only_indexes` (selective rollback).
+    pub fn on_delete_named_indexes(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column_values: &HashMap<String, Value>,
+        only_indexes: &[String],
+    ) -> ArtResult<()> {
+        self.on_delete_filtered(table, row_id, column_values, None, Some(only_indexes))
+    }
+
+    /// Insert `(row_id, column_values)` only into `only_indexes` (selective rollback).
+    pub fn on_insert_named_indexes(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column_values: &HashMap<String, Value>,
+        only_indexes: &[String],
+    ) -> ArtResult<()> {
+        self.on_insert_filtered(table, row_id, column_values, Some(only_indexes))
     }
 
     /// Remove one single-column primary-key entry when the caller already has

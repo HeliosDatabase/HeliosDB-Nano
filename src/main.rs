@@ -1316,17 +1316,7 @@ enum Commands {
     Admin(Vec<String>),
     /// Install/follow a closed physical receiver; never exposes SQL or serving readiness.
     Resync(ResyncArgs),
-    /// Recover a STOPPED physical standby. --from-archive: advance it from
-    /// archived WAL segments copied into one or more directories (spec P3.2;
-    /// Oracle: RECOVER STANDBY DATABASE); every segment is verified before
-    /// anything is applied, and the groups go through the same apply path as
-    /// a live standby's. --from-primary: rebuild it from its primary by the
-    /// cheapest safe route — nothing when the primary still serves its next
-    /// write group, else only the key ranges that differ, else a full copy
-    /// (spec P4.1; Oracle: RECOVER STANDBY DATABASE FROM SERVICE). Exits 0 on
-    /// success, 1 on an error, 2 with the missing range when the segments
-    /// stop short, 3 when a full copy is needed but was not applied
-    /// (--no-full-copy, or an occupied directory without --replace).
+    /// Recover a stopped physical standby from archived WAL or primary
     Recover(RecoverArgs),
     /// Adopt a stopped database's complete local state without logical redo.
     RecoverWal {
@@ -1336,32 +1326,13 @@ enum Commands {
         #[arg(long, required = true)]
         adopt_local_state: bool,
     },
-    /// Promote a STOPPED physical standby to the primary of its dataset at
-    /// the next epoch (spec P5.1; Oracle: SWITCHOVER / FAILOVER TO;
-    /// PostgreSQL: pg_ctl promote). The old primary is fenced first over its
-    /// replication port — once it is proven to serve this standby's cursor;
-    /// it refuses every write from then on — and tailed through its final
-    /// sequence, so nothing it committed is lost. A primary that answers is
-    /// always fenced; --force only promotes anyway when it cannot be fenced
-    /// or tailed (down or isolated: writes it committed after this standby's
-    /// cursor are lost), --no-fence never contacts it (a rehearsal on a
-    /// cloned directory). The dataset history is inherited, never a new one.
-    /// Interrupted, it is finished by running it again. Exits 0 on success, 1
-    /// on an error, 2 when refused (a running standby, no standby, an
-    /// interrupted fast-forward, a primary already superseded, or one that
-    /// did not answer the fence without --force).
+    /// Promote a stopped physical standby to primary
     Promote(PromoteArgs),
-    /// Physical standby tools. `standby verify`: prove a STOPPED physical
-    /// standby's replicated keyspace is byte-identical to its primary's at the
-    /// primary's current cut (spec R1 §1; plan "Verification" §3).
+    /// Verify a stopped physical standby against its primary
     Standby(StandbyArgs),
-    /// Inspect and maintain a WAL archive (archived segments, spec P3.1)
-    /// offline: list, verify, gaps, prune. Reads the files only and takes no
-    /// database lock.
+    /// Inspect and maintain archived WAL segments offline
     Archive(ArchiveArgs),
-    /// The tamper-evident audit log (`[audit] enabled = true`) offline:
-    /// `audit verify` walks its hash chain and reports the first broken link.
-    /// Exit status: 0 the chain verifies, 1 an error, 2 a broken link.
+    /// Verify the tamper-evident audit log hash chain offline
     Audit(AuditArgs),
     /// Start the database server
     Start {

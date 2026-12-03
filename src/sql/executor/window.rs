@@ -576,11 +576,64 @@ impl WindowOperator {
                         Value::Int8(non_null as i64)
                     }
                     crate::sql::AggregateFunction::Sum => {
-                        let nums: Vec<f64> = values.iter().filter_map(|v| value_to_f64(v)).collect();
-                        if nums.is_empty() {
+                        let non_null: Vec<&Value> = values.iter().filter(|v| !matches!(v, Value::Null)).collect();
+                        if non_null.is_empty() {
                             Value::Null
+                        } else if let Some(sp) =
+                            crate::sql::numeric_special::fold_sum_specials(non_null.iter().copied())
+                        {
+                            sp.to_value()
+                        } else if non_null
+                            .iter()
+                            .any(|v| matches!(v, Value::Float4(_) | Value::Float8(_)))
+                        {
+                            Value::Float8(non_null.iter().filter_map(|v| value_to_f64(v)).sum())
+                        } else if non_null.iter().any(|v| matches!(v, Value::Numeric(_))) {
+                            use rust_decimal::Decimal;
+                            let mut sum = Decimal::from(0);
+                            for val in non_null {
+                                match val {
+                                    Value::Int2(i) => sum += Decimal::from(*i),
+                                    Value::Int4(i) => sum += Decimal::from(*i),
+                                    Value::Int8(i) => sum += Decimal::from(*i),
+                                    Value::Numeric(n) => {
+                                        if let Ok(dec) = n.parse::<Decimal>() {
+                                            sum += dec;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Value::Numeric(sum.to_string())
                         } else {
-                            Value::Float8(nums.iter().sum())
+                            let mut sum: Option<i64> = Some(0);
+                            let mut sum_i128: i128 = 0;
+                            let mut all_ints = true;
+                            for val in &non_null {
+                                let addend = match val {
+                                    Value::Int2(i) => i64::from(*i),
+                                    Value::Int4(i) => i64::from(*i),
+                                    Value::Int8(i) => *i,
+                                    _ => {
+                                        all_ints = false;
+                                        break;
+                                    }
+                                };
+                                sum_i128 += i128::from(addend);
+                                sum = sum.and_then(|acc| acc.checked_add(addend));
+                            }
+                            if !all_ints {
+                                let mut nums = non_null.iter().filter_map(|v| value_to_f64(v)).peekable();
+                                if nums.peek().is_none() {
+                                    Value::Null
+                                } else {
+                                    Value::Float8(nums.sum())
+                                }
+                            } else if let Some(exact) = sum {
+                                Value::Int8(exact)
+                            } else {
+                                Value::Numeric(sum_i128.to_string())
+                            }
                         }
                     }
                     crate::sql::AggregateFunction::Avg => {

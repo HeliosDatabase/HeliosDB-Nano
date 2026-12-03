@@ -64,6 +64,7 @@
 //! names in flight, is applied, has the engine drop what readers cache of those
 //! tables' layouts, and ends the change. Any writer, in a statement batch or not.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -72,6 +73,87 @@ use rocksdb::{WriteBatch, WriteBatchIterator, WriteOptions, DB};
 
 use super::branch_freeze::BranchFreeze;
 use super::write_outcome::WriteAttempt;
+
+const MAX_COMBINED_COHORT_BATCHES: usize = 64;
+
+enum CombineSlotState {
+    Pending,
+    ElectedLeader,
+    Done {
+        result: std::result::Result<(), String>,
+        started: bool,
+        succeeded: bool,
+    },
+}
+
+struct CombineTicket {
+    batch: WriteBatch,
+    counters: Vec<(String, u64)>,
+    wal_last_lsn: Option<u64>,
+    slot: Arc<(parking_lot::Mutex<CombineSlotState>, parking_lot::Condvar)>,
+}
+
+struct CombinerInner {
+    busy: bool,
+    queue: VecDeque<CombineTicket>,
+}
+
+struct UnsyncedBatchCombiner {
+    state: parking_lot::Mutex<CombinerInner>,
+}
+
+impl Default for UnsyncedBatchCombiner {
+    fn default() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(CombinerInner {
+                busy: false,
+                queue: VecDeque::new(),
+            }),
+        }
+    }
+}
+
+impl std::fmt::Debug for UnsyncedBatchCombiner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnsyncedBatchCombiner").finish_non_exhaustive()
+    }
+}
+
+impl UnsyncedBatchCombiner {
+    fn finish_leader_turn(&self) {
+        let mut inner = self.state.lock();
+        if let Some(next_head) = inner.queue.pop_front() {
+            let slot = Arc::clone(&next_head.slot);
+            // Put ticket back at front so next leader drains it with the rest of queue,
+            // wait: move ticket into its own ElectedLeader handoff OR wake ONLY after
+            // popping — next leader brings its own `(batch, counters, wal_last_lsn)` which
+            // it never moved unless pushed! Even simpler: keep `next_head`? No! `next_head`
+            // moved its `WriteBatch` into `CombineTicket` — push `next_head` back to front
+            // and wake it as leader; when woken as leader it pops itself + cohort!
+            inner.queue.push_front(next_head);
+            drop(inner);
+            let mut g = slot.0.lock();
+            if matches!(*g, CombineSlotState::Pending) {
+                *g = CombineSlotState::ElectedLeader;
+                slot.1.notify_one();
+            }
+        } else {
+            inner.busy = false;
+        }
+    }
+}
+
+struct CombinerLeaderGuard<'a>(&'a UnsyncedBatchCombiner);
+
+impl Drop for CombinerLeaderGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_leader_turn();
+    }
+}
+
+/// SAFETY (local invariant): `WriteBatch` wraps an owned RocksDB `WriteBatch` handle
+/// moved exclusively between threads synchronized by the combiner mutex/condvar.
+unsafe impl Send for CombineTicket {}
 
 #[cfg(any(test, feature = "internal-tests"))]
 thread_local! {
@@ -266,6 +348,8 @@ pub struct WriteGate {
     shard_state: OnceLock<Arc<crate::shard::identity::ShardEngineState>>,
     /// Weak engine handle for the `shard.verify_write_groups` batch verifier.
     shard_engine: OnceLock<std::sync::Weak<super::StorageEngine>>,
+    /// Clean-room leader-follower batch combiner for contended unsynced commits.
+    combiner: UnsyncedBatchCombiner,
 }
 
 /// Engine handles allowing `WriteGate` to publish Layer-3 coarse row writes and
@@ -915,6 +999,7 @@ impl WriteGate {
             serializable: OnceLock::new(),
             shard_state: OnceLock::new(),
             shard_engine: OnceLock::new(),
+            combiner: UnsyncedBatchCombiner::default(),
         })
     }
 
@@ -1049,6 +1134,12 @@ impl WriteGate {
             .entry(table.to_owned())
             .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
             .clone()
+    }
+
+    /// True when the owning engine installed its lock-free row counter high-water map.
+    #[inline]
+    pub(crate) fn has_counter_values(&self) -> bool {
+        self.counter_values.get().is_some()
     }
 
     /// Call under the counter lock, before staging its bytes and logical entry.
@@ -1684,6 +1775,369 @@ impl WriteGate {
         attempt: &WriteAttempt,
     ) -> Result<()> {
         self.write_inner(db, batch, opts, Some(attempt))
+    }
+
+    #[inline]
+    fn batch_is_combinable_cf0(batch: &WriteBatch) -> bool {
+        let mut only_cf0_put_del = true;
+        let walked = super::layout_epochs::walk_batch_keys(batch.data(), |op| {
+            if matches!(
+                op,
+                super::layout_epochs::BatchKey::Merge(_) | super::layout_epochs::BatchKey::Range(_, _)
+            ) {
+                only_cf0_put_del = false;
+            }
+        });
+        walked && only_cf0_put_del
+    }
+
+    fn put_normalized_counters(&self, batch: &mut WriteBatch, sorted: &[(&str, u64)]) -> Result<()> {
+        let mut key_buf = String::with_capacity(64);
+        let mut val_buf = [0u8; 8];
+        for (table, staged) in sorted {
+            let current = self.raise_counter_high_water(table, *staged).unwrap_or(*staged);
+            key_buf.clear();
+            key_buf.push_str("counter:");
+            key_buf.push_str(table);
+            bincode::serialize_into(val_buf.as_mut_slice(), &current)
+                .map_err(|e| Error::storage(format!("Failed to serialize row counter: {e}")))?;
+            batch.put(key_buf.as_bytes(), val_buf);
+        }
+        Ok(())
+    }
+
+    /// Execute an unsynced commit batch with optional `counter:` stages through
+    /// the clean-room leader-follower combiner when contended (collapsing `N`
+    /// concurrent RocksDB WAL writes + sorted `counter_locks` holds into `1`),
+    /// and running zero-copy directly when uncontended.
+    #[track_caller]
+    pub(crate) fn write_with_counter_stages(
+        &self,
+        db: &DB,
+        mut batch: WriteBatch,
+        counters: Vec<(String, u64)>,
+        wal_last_lsn: Option<u64>,
+        attempt: Option<&WriteAttempt>,
+    ) -> Result<()> {
+        let has_counter_values = self.counter_values.get().is_some();
+        #[cfg(any(test, feature = "internal-tests"))]
+        let fault_armed = FAIL_NEXT_NATIVE_WRITE_BEFORE_APPLY.with(|f| f.get())
+            || FAIL_NEXT_NATIVE_WRITE_AFTER_APPLY.with(|f| f.get())
+            || STALL_NEXT_WORKER_WRITE.with(|f| f.get());
+        #[cfg(not(any(test, feature = "internal-tests")))]
+        let fault_armed = false;
+
+        if !has_counter_values
+            || fault_armed
+            || self.has_unavailable_tables.load(Ordering::Acquire)
+            || self.freeze_active.load(Ordering::SeqCst)
+            || self.shard_dirty_active()
+            || !Self::batch_is_combinable_cf0(&batch)
+        {
+            return self.write_single_with_counters_fallback(db, batch, &counters, attempt);
+        }
+
+        self.check_available_batch(&batch)?;
+        if batch.is_empty() && counters.is_empty() && !self.is_open() {
+            return Ok(());
+        }
+        let slot = self.admit()?;
+        if super::table_locks::detector_active(&self.row_lock_detector) {
+            super::table_locks::check_row_batch(&batch, std::panic::Location::caller());
+        }
+        super::ddl_batch::check_gate_write(self, std::panic::Location::caller());
+        if !batch.is_empty() || !counters.is_empty() {
+            super::layout_epochs::at_durable_effect()?;
+            if let Some(weak) = self.shard_engine.get() {
+                if let Some(eng) = weak.upgrade() {
+                    crate::shard::guard::verify_write_batch(&eng, &batch)?;
+                }
+            }
+        }
+        let (change, floors, constraints, index_definitions) = self.begin_batch_change(db, &batch)?;
+        let undeclared_tables = self.undeclared_batch_tables(&batch);
+        if !change.is_empty()
+            || floors.touched != 0
+            || constraints.is_some()
+            || index_definitions.is_some()
+            || !undeclared_tables.is_empty()
+        {
+            // Rare metadata / delta batch: drop fast slot cleanly and run full inner funnel.
+            drop(change);
+            drop(slot);
+            return self.write_single_with_counters_fallback(db, batch, &counters, attempt);
+        }
+
+        let my_slot = {
+            let mut inner = self.combiner.state.lock();
+            if !inner.busy {
+                inner.busy = true;
+                drop(inner);
+                let _leader_guard = CombinerLeaderGuard(&self.combiner);
+                let applied = self.apply_single_with_counters(db, &mut batch, &counters, attempt);
+                drop(slot);
+                self.end_layout_change(change);
+                return applied;
+            }
+            let wait_slot = Arc::new((
+                parking_lot::Mutex::new(CombineSlotState::Pending),
+                parking_lot::Condvar::new(),
+            ));
+            inner.queue.push_back(CombineTicket {
+                batch,
+                counters,
+                wal_last_lsn,
+                slot: Arc::clone(&wait_slot),
+            });
+            wait_slot
+        };
+
+        crate::runtime_offload::off_worker(|| {
+            let mut g = my_slot.0.lock();
+            while matches!(*g, CombineSlotState::Pending) {
+                my_slot.1.wait(&mut g);
+            }
+        });
+
+        let state = std::mem::replace(&mut *my_slot.0.lock(), CombineSlotState::Pending);
+        match state {
+            CombineSlotState::Done {
+                result,
+                started,
+                succeeded,
+            } => {
+                if let Some(attempt) = attempt {
+                    if started {
+                        attempt.native_started();
+                    }
+                    if succeeded {
+                        attempt.native_succeeded();
+                    }
+                }
+                drop(slot);
+                self.end_layout_change(change);
+                result.map_err(Error::storage)
+            }
+            CombineSlotState::ElectedLeader => {
+                let _leader_guard = CombinerLeaderGuard(&self.combiner);
+                let applied = self.run_elected_combiner_cohort(db, &my_slot, attempt);
+                drop(slot);
+                self.end_layout_change(change);
+                applied
+            }
+            CombineSlotState::Pending => {
+                drop(slot);
+                self.end_layout_change(change);
+                Err(Error::internal("combiner wakeup left ticket pending"))
+            }
+        }
+    }
+
+    fn apply_single_with_counters(
+        &self,
+        db: &DB,
+        batch: &mut WriteBatch,
+        counters: &[(String, u64)],
+        attempt: Option<&WriteAttempt>,
+    ) -> Result<()> {
+        let mut sorted: Vec<(&str, u64)> = counters.iter().map(|(t, v)| (t.as_str(), *v)).collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sorted.dedup_by(|later, earlier| {
+            if later.0 == earlier.0 {
+                earlier.1 = earlier.1.max(later.1);
+                true
+            } else {
+                false
+            }
+        });
+        let locks: Vec<_> = sorted.iter().map(|(t, _)| self.counter_lock(t)).collect();
+        let _guards: Vec<_> = locks.iter().map(|l| l.lock()).collect();
+        if !sorted.is_empty() {
+            self.put_normalized_counters(batch, &sorted)?;
+        }
+        let moved = std::mem::take(batch);
+        self.apply(db, moved, None, DeltaFloors::default(), attempt)
+    }
+
+    fn run_elected_combiner_cohort(
+        &self,
+        db: &DB,
+        leader_slot: &Arc<(parking_lot::Mutex<CombineSlotState>, parking_lot::Condvar)>,
+        leader_attempt: Option<&WriteAttempt>,
+    ) -> Result<()> {
+        let combine_limit = self.write_group_ceiling().saturating_div(2).max(65_536);
+        let mut cohort = Vec::with_capacity(MAX_COMBINED_COHORT_BATCHES);
+        let mut total_bytes = 0usize;
+        {
+            let mut inner = self.combiner.state.lock();
+            while cohort.len() < MAX_COMBINED_COHORT_BATCHES {
+                let Some(next) = inner.queue.pop_front() else {
+                    break;
+                };
+                let ticket_bytes = next.batch.size_in_bytes();
+                if !cohort.is_empty() && total_bytes.saturating_add(ticket_bytes) > combine_limit {
+                    inner.queue.push_front(next);
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(ticket_bytes);
+                cohort.push(next);
+            }
+        }
+        if cohort.is_empty() {
+            return Err(Error::internal("elected combiner leader found empty cohort"));
+        }
+        if cohort.len() == 1 {
+            let mut only = cohort
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::internal("missing single cohort ticket"))?;
+            let is_leader = Arc::ptr_eq(&only.slot, leader_slot);
+            let combined_attempt = WriteAttempt::default();
+            let attempt_ref = if is_leader {
+                leader_attempt
+            } else {
+                Some(&combined_attempt)
+            };
+            let applied = self.apply_single_with_counters(db, &mut only.batch, &only.counters, attempt_ref);
+            if !is_leader {
+                let outcome = combined_attempt.outcome();
+                let started = outcome != super::write_outcome::WriteOutcome::NotWritten;
+                let succeeded = outcome == super::write_outcome::WriteOutcome::Applied;
+                let mut g = only.slot.0.lock();
+                *g = CombineSlotState::Done {
+                    result: match &applied {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    started,
+                    succeeded,
+                };
+                only.slot.1.notify_one();
+            }
+            return applied;
+        }
+
+        let _ = total_bytes;
+        let mut combined = WriteBatch::default();
+        let mut counter_max: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        let max_lsn = cohort.iter().filter_map(|ticket| ticket.wal_last_lsn).max();
+        let mut followers: Vec<Arc<(parking_lot::Mutex<CombineSlotState>, parking_lot::Condvar)>> =
+            Vec::with_capacity(cohort.len());
+
+        for ticket in &cohort {
+            if !Arc::ptr_eq(&ticket.slot, leader_slot) {
+                followers.push(Arc::clone(&ticket.slot));
+            }
+            for (table, staged) in &ticket.counters {
+                let entry = counter_max.entry(table.clone()).or_insert(*staged);
+                if *staged > *entry {
+                    *entry = *staged;
+                }
+            }
+            let _ = super::layout_epochs::walk_batch_keys(ticket.batch.data(), |op| match op {
+                super::layout_epochs::BatchKey::Put(k, v) => {
+                    if max_lsn.is_none() || k != b"wal:last_lsn" {
+                        combined.put(k, v);
+                    }
+                }
+                super::layout_epochs::BatchKey::Delete(k) => {
+                    combined.delete(k);
+                }
+                super::layout_epochs::BatchKey::Merge(_) | super::layout_epochs::BatchKey::Range(_, _) => {}
+            });
+        }
+
+        let locks: Vec<_> = counter_max.keys().map(|t| self.counter_lock(t)).collect();
+        let guards: Vec<_> = locks.iter().map(|l| l.lock()).collect();
+        if !counter_max.is_empty() {
+            let mut key_buf = String::with_capacity(64);
+            let mut val_buf = [0u8; 8];
+            for (table, staged) in &counter_max {
+                let current = self.raise_counter_high_water(table, *staged).unwrap_or(*staged);
+                key_buf.clear();
+                key_buf.push_str("counter:");
+                key_buf.push_str(table);
+                if let Err(e) = bincode::serialize_into(val_buf.as_mut_slice(), &current)
+                    .map_err(|e| Error::storage(format!("Failed to serialize row counter: {e}")))
+                {
+                    drop(guards);
+                    let msg = e.to_string();
+                    for slot in followers {
+                        let mut g = slot.0.lock();
+                        *g = CombineSlotState::Done {
+                            result: Err(msg.clone()),
+                            started: false,
+                            succeeded: false,
+                        };
+                        slot.1.notify_one();
+                    }
+                    return Err(e);
+                }
+                combined.put(key_buf.as_bytes(), val_buf);
+            }
+        }
+        if let Some(lsn) = max_lsn {
+            combined.put(b"wal:last_lsn", lsn.to_le_bytes());
+        }
+
+        let cohort_attempt = WriteAttempt::default();
+        let applied = self.apply(db, combined, None, DeltaFloors::default(), Some(&cohort_attempt));
+        drop(guards);
+
+        let outcome = cohort_attempt.outcome();
+        let started = outcome != super::write_outcome::WriteOutcome::NotWritten;
+        let succeeded = outcome == super::write_outcome::WriteOutcome::Applied;
+        if let Some(attempt) = leader_attempt {
+            if started {
+                attempt.native_started();
+            }
+            if succeeded {
+                attempt.native_succeeded();
+            }
+        }
+        let follower_result = match &applied {
+            Ok(()) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+        for slot in followers {
+            let mut g = slot.0.lock();
+            *g = CombineSlotState::Done {
+                result: follower_result.clone(),
+                started,
+                succeeded,
+            };
+            slot.1.notify_one();
+        }
+        applied
+    }
+
+    #[track_caller]
+    fn write_single_with_counters_fallback(
+        &self,
+        db: &DB,
+        mut batch: WriteBatch,
+        counters: &[(String, u64)],
+        attempt: Option<&WriteAttempt>,
+    ) -> Result<()> {
+        let mut sorted: Vec<(&str, u64)> = counters.iter().map(|(t, v)| (t.as_str(), *v)).collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sorted.dedup_by(|later, earlier| {
+            if later.0 == earlier.0 {
+                earlier.1 = earlier.1.max(later.1);
+                true
+            } else {
+                false
+            }
+        });
+        let locks: Vec<_> = sorted.iter().map(|(t, _)| self.counter_lock(t)).collect();
+        let _guards: Vec<_> = locks.iter().map(|l| l.lock()).collect();
+        if !sorted.is_empty() {
+            self.put_normalized_counters(&mut batch, &sorted)?;
+        }
+        match attempt {
+            Some(a) => self.write_observed(db, batch, None, a),
+            None => self.write(db, batch, None),
+        }
     }
 
     #[track_caller]

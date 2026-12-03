@@ -443,12 +443,6 @@ impl EmbeddedDatabase {
             Err(e) => return Some(Err(e)),
         };
         let spec = &cached.select;
-        if self
-            .storage
-            .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
-        {
-            return None;
-        }
         let pk_value = match params {
             Some(p) => match Self::fast_param_or_literal_value(rhs, p, &spec.pk_data_type)? {
                 Ok(v) => v,
@@ -464,7 +458,7 @@ impl EmbeddedDatabase {
         let Some(row_id) = self.storage.art_indexes().pk_index_lookup(&spec.table_name, &key) else {
             if !self
                 .storage
-                .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+                .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
             {
                 return Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))));
             }
@@ -521,7 +515,7 @@ impl EmbeddedDatabase {
             Ok(None) => {
                 if !self
                     .storage
-                    .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+                    .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
                 {
                     return Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))));
                 }
@@ -611,18 +605,12 @@ impl EmbeddedDatabase {
         if matches!(pk_ref, Value::Numeric(_) | Value::Null) {
             return None;
         }
-        if self
-            .storage
-            .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
-        {
-            return None;
-        }
 
         let pk_key = storage::ArtIndexManager::encode_key_from_values(std::iter::once(pk_ref));
         let Some(row_id) = self.storage.art_indexes().pk_index_lookup(&spec.table_name, &pk_key) else {
             if !self
                 .storage
-                .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+                .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
             {
                 return Some(Ok(0));
             }
@@ -642,7 +630,7 @@ impl EmbeddedDatabase {
             Ok(None) => {
                 if self
                     .storage
-                    .has_foreign_uncommitted_index_removals_for_table(&spec.table_name, txn)
+                    .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
                 {
                     return None;
                 }
@@ -754,6 +742,15 @@ impl EmbeddedDatabase {
                 .any(|c| c.storage_mode != crate::ColumnStorageMode::Default)
             || self.vector_dml_gate(&spec.table_name);
 
+        if let Some(raw_pre) = raw_pre_image {
+            if (self.storage.time_travel_enabled() || self.storage.implicit_smfi().has_table(&spec.table_name))
+                && self.storage.key_manager_ref().is_none()
+            {
+                let key = storage::StorageEngine::build_data_key(&spec.table_name, row_id);
+                txn.record_pre_image_if_absent(key, raw_pre);
+            }
+        }
+
         if needs_side_or_index {
             let mut new_values = existing_row.values.clone();
             for (idx, val) in replacements {
@@ -776,16 +773,11 @@ impl EmbeddedDatabase {
                 }
             }
             let key = storage::StorageEngine::build_data_key(&spec.table_name, row_id);
-            if let Some(raw_pre) = raw_pre_image {
-                if self.storage.time_travel_enabled() && self.storage.key_manager_ref().is_none() {
-                    txn.record_pre_image_if_absent(key.clone(), raw_pre);
-                }
-            }
             let serialized = match bincode::serialize(&new_tuple) {
                 Ok(b) => b,
                 Err(e) => return Some(Err(Error::storage(format!("Failed to serialize tuple: {e}")))),
             };
-            Some(txn.put(key, serialized).map(|()| 1))
+            Some(txn.put_with_tuple(key, serialized, new_tuple).map(|()| 1))
         }
     }
 }

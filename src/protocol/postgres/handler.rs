@@ -5094,20 +5094,22 @@ where
         // shapes it does not cover (triggers, FK/CHECK, RLS, …), in which case
         // we fall through to the generic SQL path below with identical
         // semantics.
-        if !self.database.session_in_transaction(self.session_id) {
+        let rows = if !self.database.session_in_transaction(self.session_id) {
             // HDB-009: `_for_session`, so a `DEFAULT current_user` column this
             // path evaluates itself records THIS connection's login — the
             // generic fallback below already did (it goes through
             // `execute_for_session`), and the two must not disagree.
             match self
                 .database
-                .copy_bulk_insert_for_session(self.session_id, &copy.table, &copy.columns, &rows)
+                .copy_bulk_insert_owned_for_session(self.session_id, &copy.table, &copy.columns, rows)
             {
-                Some(Ok(_)) => return Ok(Ok(total)),
-                Some(Err(e)) => return Ok(Err(e)),
-                None => {} // fall back to the generic SQL path
+                Ok(Ok(_)) => return Ok(Ok(total)),
+                Ok(Err(e)) => return Ok(Err(e)),
+                Err(rows) => rows, // fall back to the generic SQL path
             }
-        }
+        } else {
+            rows
+        };
 
         // R-B4: route the generic fallback through the SESSION so that COPY
         // inside `BEGIN … ROLLBACK` participates in the transaction (previously

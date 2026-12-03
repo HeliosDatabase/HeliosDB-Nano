@@ -308,6 +308,40 @@ key, flag, command or route fails the test until a test sets it or it is listed 
 known gap with its owner; a listed gap that was closed fails the test until its line is
 removed. Defect class: an option that parses, is documented, and does nothing.
 
+### 15. Locked PG-wire performance gates (`scripts/perf_gate.sh`, Track 8D)
+`tests/pgwire_perf_gates.rs` drives a real `PgServer` (`127.0.0.1:0`, `max_connections = 128`,
+`runtime_offload::enable_for_server()`, `memory_only = false` unless configured) from a
+separate multi-thread Tokio client runtime via `tokio-postgres`, and writes a structured JSON
+receipt evaluated by `benches/public/perf_gate_check.py`:
+
+```bash
+scripts/perf_gate.sh --protocol pgwire --tier ci      # CI smoke (~1.5s/cell, 20k/100k rows, 30 pg35 iters)
+scripts/perf_gate.sh --protocol pgwire --tier release # Release gate (~5s/cell, 100k/1M rows, 200 pg35 iters)
+scripts/perf_gate.sh --protocol pgwire --tier release --pg-url "host=127.0.0.1 port=25433 user=bench password=benchpass dbname=benchdb"
+scripts/perf_gate.sh --protocol pgwire --tier release --record-baseline
+```
+
+Three `pgwire` suites are covered (`--suite pgbench|pg35|1m_row|all`):
+- **`pgbench`**: `pgbench_select_c1_qps`, `pgbench_select_c32_qps`, `raw_2stmt_rc_c1_tps`,
+  `tpcb_5stmt_c32_sync_off_tps`, `tpcb_5stmt_c32_sync_on_tps`, `m12_mixed_80_20_c32_ops`
+  with balance-conservation assertions.
+- **`pg35`**: all 35 SQL categories over real PG-wire with per-iteration semantic assertions
+  and overall `pg35_geomean_us` (`higher_is_better: false`).
+- **`1m_row`**: `COPY FROM STDIN` (`copy_1m_rows_per_sec`), `CREATE INDEX`, and all 15
+  canonical workloads (`point_pk_c1_qps`, `point_pk_c32_qps`, `raw_2stmt_rc_c1_tps`,
+  `tpcb_5stmt_c32_sync_off_tps`, `tpcb_5stmt_c32_sync_on_tps`, `m12_mixed_80_20_c32_ops`,
+  `m4_desc_secidx_limit20_qps`, `m5_range_topk_qps`, `smfi_high_card_hit_qps`,
+  `smfi_high_card_miss_qps`, `smfi_low_card_null_range_qps`, `smfi_low_card_limit20_qps`,
+  `smfi_low_card_count_star_qps`, `plpgsql_10k_loop_qps`).
+
+`scripts/perf_gate.sh` also dispatches `--protocol embedded` (invoking
+`benches/public/ci_perf_smoke.sh` and optionally `benches/public/pg35_run.py`) as well as the
+modular `--protocol mysqlwire` and `--protocol sqlite` slots backed by
+`benches/public/baselines/{mysqlwire,sqlite}_gate_manifest.json` (exit `0` by default or `2`
+with `--strict-unimplemented`). Baselines live in
+`benches/public/baselines/pgwire_{ci,release}_baseline.json` (`release` defaults: `min_ratio=0.85`
+throughput, `max_latency_ratio=1.20` latency; `ci` defaults: `0.50` / `2.00`).
+
 ## Merge / release criteria
 
 - One reviewable unit per commit on a wave branch; **wave gate** (suites + doc + clippy
