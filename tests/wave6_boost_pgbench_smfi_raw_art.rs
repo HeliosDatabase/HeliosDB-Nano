@@ -2573,3 +2573,522 @@ fn wave8_small_txn_preserves_smfi_dict_and_scalar_slices() {
         assert!(val_hits_after > val_hits_before);
     });
 }
+
+#[test]
+fn wave9_escrow_32_thread_sum_conservation_with_rollbacks() {
+    use heliosdb_nano::session::IsolationLevel;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = true;
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+    db.execute("CREATE TABLE esc_branches (bid INT PRIMARY KEY, bbalance INT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE TABLE esc_tellers (tid INT PRIMARY KEY, tbalance INT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE TABLE esc_accounts (aid INT PRIMARY KEY, abalance INT NOT NULL)")
+        .unwrap();
+
+    db.execute("INSERT INTO esc_branches VALUES (1, 0)").unwrap();
+    for tid in 1..=10_i32 {
+        db.execute_params("INSERT INTO esc_tellers VALUES ($1, 0)", &[Value::Int4(tid)])
+            .unwrap();
+    }
+    for aid in 1..=200_i32 {
+        db.execute_params("INSERT INTO esc_accounts VALUES ($1, 1000)", &[Value::Int4(aid)])
+            .unwrap();
+    }
+
+    const THREADS: usize = 32;
+    const TXNS_PER_THREAD: usize = 80;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let expected_delta_sum = Arc::new(AtomicI64::new(0));
+    let committed_txns = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::with_capacity(THREADS);
+    for t_idx in 0..THREADS {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        let expected_delta_sum = Arc::clone(&expected_delta_sum);
+        let committed_txns = Arc::clone(&committed_txns);
+        handles.push(thread::spawn(move || {
+            let sid = db
+                .create_session(&format!("escrow_w_{t_idx}"), IsolationLevel::ReadCommitted)
+                .unwrap();
+            db.execute_in_session(sid, "SET synchronous_commit = off").unwrap();
+            barrier.wait();
+
+            let mut local_sum = 0_i64;
+            let mut local_commits = 0_usize;
+            for iter in 0..TXNS_PER_THREAD {
+                let aid = ((t_idx * 13 + iter * 7) % 200 + 1) as i32;
+                let tid = ((t_idx + iter) % 10 + 1) as i32;
+                let delta = (((t_idx + iter) % 20 + 1) as i32) * if (t_idx + iter) % 2 == 0 { 3 } else { -2 };
+
+                db.begin_transaction_for_session(sid).unwrap();
+                let u_a = db
+                    .execute_params_for_session(
+                        sid,
+                        "UPDATE esc_accounts SET abalance = abalance + $1 WHERE aid = $2",
+                        &[Value::Int4(delta), Value::Int4(aid)],
+                    )
+                    .unwrap();
+                assert_eq!(u_a, 1);
+
+                let (rows, _) = db
+                    .query_with_columns_for_session(
+                        sid,
+                        &format!("SELECT abalance FROM esc_accounts WHERE aid = {aid}"),
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+
+                let u_t = db
+                    .execute_params_for_session(
+                        sid,
+                        "UPDATE esc_tellers SET tbalance = tbalance + $1 WHERE tid = $2",
+                        &[Value::Int4(delta), Value::Int4(tid)],
+                    )
+                    .unwrap();
+                assert_eq!(u_t, 1);
+
+                // Every worker hammers the single shared hot row `bid = 1`.
+                let u_b = db
+                    .execute_params_for_session(
+                        sid,
+                        "UPDATE esc_branches SET bbalance = bbalance + $1 WHERE bid = $2",
+                        &[Value::Int4(delta), Value::Int4(1)],
+                    )
+                    .unwrap();
+                assert_eq!(u_b, 1);
+
+                if iter % 5 == 4 {
+                    db.rollback_transaction_for_session(sid).unwrap();
+                } else {
+                    db.commit_transaction_for_session(sid).unwrap();
+                    local_sum += i64::from(delta);
+                    local_commits += 1;
+                }
+            }
+            expected_delta_sum.fetch_add(local_sum, Ordering::Relaxed);
+            committed_txns.fetch_add(local_commits, Ordering::Relaxed);
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let expected_delta = expected_delta_sum.load(Ordering::Relaxed);
+    assert_eq!(
+        committed_txns.load(Ordering::Relaxed),
+        THREADS * (TXNS_PER_THREAD - TXNS_PER_THREAD / 5)
+    );
+
+    let bsum = match db
+        .query("SELECT bbalance FROM esc_branches WHERE bid = 1", &[])
+        .unwrap()[0]
+        .values[0]
+    {
+        Value::Int4(v) => i64::from(v),
+        Value::Int8(v) => v,
+        ref other => panic!("unexpected bbalance: {other:?}"),
+    };
+    let tsum = match db.query("SELECT SUM(tbalance) FROM esc_tellers", &[]).unwrap()[0].values[0] {
+        Value::Int8(v) => v,
+        Value::Int4(v) => i64::from(v),
+        ref other => panic!("unexpected tsum: {other:?}"),
+    };
+    let asum = match db.query("SELECT SUM(abalance) FROM esc_accounts", &[]).unwrap()[0].values[0] {
+        Value::Int8(v) => v,
+        Value::Int4(v) => i64::from(v),
+        ref other => panic!("unexpected asum: {other:?}"),
+    };
+    assert_eq!(bsum, expected_delta, "branch hot row must match committed escrow sum");
+    assert_eq!(tsum, expected_delta, "tellers sum must match committed escrow sum");
+    assert_eq!(
+        asum,
+        200_000 + expected_delta,
+        "accounts sum must conserve total balance"
+    );
+}
+
+#[test]
+fn wave9_escrow_read_your_own_delta_under_contention() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = true;
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    db.execute("CREATE TABLE esc_ryow (id INT PRIMARY KEY, bal BIGINT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO esc_ryow VALUES (1, 1000)").unwrap();
+
+    let s1 = db.create_session("ryow_1", IsolationLevel::ReadCommitted).unwrap();
+    let s2 = db.create_session("ryow_2", IsolationLevel::ReadCommitted).unwrap();
+
+    db.begin_transaction_for_session(s1).unwrap();
+    db.begin_transaction_for_session(s2).unwrap();
+
+    assert_eq!(
+        db.execute_params_for_session(
+            s1,
+            "UPDATE esc_ryow SET bal = bal + $1 WHERE id = $2",
+            &[Value::Int8(50), Value::Int4(1)],
+        )
+        .unwrap(),
+        1
+    );
+    // Second concurrent escrow claim on the same row must succeed immediately.
+    assert_eq!(
+        db.execute_params_for_session(
+            s2,
+            "UPDATE esc_ryow SET bal = bal - $1 WHERE id = $2",
+            &[Value::Int8(20), Value::Int4(1)],
+        )
+        .unwrap(),
+        1
+    );
+
+    // Non-blocking own-read SELECT inside both open transactions.
+    let r1 = db
+        .query_with_columns_for_session(s1, "SELECT bal FROM esc_ryow WHERE id = 1")
+        .unwrap()
+        .0;
+    let r2 = db
+        .query_with_columns_for_session(s2, "SELECT bal FROM esc_ryow WHERE id = 1")
+        .unwrap()
+        .0;
+    assert_eq!(r1[0].values[0], Value::Int8(1050));
+    assert_eq!(r2[0].values[0], Value::Int8(980));
+
+    db.commit_transaction_for_session(s1).unwrap();
+    db.commit_transaction_for_session(s2).unwrap();
+
+    let final_rows = db.query("SELECT bal FROM esc_ryow WHERE id = 1", &[]).unwrap();
+    assert_eq!(final_rows[0].values[0], Value::Int8(1030));
+}
+
+#[test]
+fn wave9_escrow_multi_delta_coalescing_and_savepoint_rollback() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = true;
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    db.execute("CREATE TABLE esc_sp (id INT PRIMARY KEY, bal INT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO esc_sp VALUES (1, 100)").unwrap();
+
+    let s1 = db.create_session("sp_1", IsolationLevel::ReadCommitted).unwrap();
+    let s2 = db.create_session("sp_2", IsolationLevel::ReadCommitted).unwrap();
+
+    db.begin_transaction_for_session(s1).unwrap();
+    db.execute_params_for_session(
+        s1,
+        "UPDATE esc_sp SET bal = bal + $1 WHERE id = $2",
+        &[Value::Int4(30), Value::Int4(1)],
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_with_columns_for_session(s1, "SELECT bal FROM esc_sp WHERE id = 1")
+            .unwrap()
+            .0[0]
+            .values[0],
+        Value::Int4(130)
+    );
+
+    db.execute_in_session(s1, "SAVEPOINT s_esc").unwrap();
+    db.execute_params_for_session(
+        s1,
+        "UPDATE esc_sp SET bal = bal - $1 WHERE id = $2",
+        &[Value::Int4(50), Value::Int4(1)],
+    )
+    .unwrap();
+    db.execute_params_for_session(
+        s1,
+        "UPDATE esc_sp SET bal = bal + $1 WHERE id = $2",
+        &[Value::Int4(10), Value::Int4(1)],
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_with_columns_for_session(s1, "SELECT bal FROM esc_sp WHERE id = 1")
+            .unwrap()
+            .0[0]
+            .values[0],
+        Value::Int4(90)
+    );
+
+    // Concurrent session adds +200 while s1 holds savepointed escrow claims.
+    db.begin_transaction_for_session(s2).unwrap();
+    db.execute_params_for_session(
+        s2,
+        "UPDATE esc_sp SET bal = bal + $1 WHERE id = $2",
+        &[Value::Int4(200), Value::Int4(1)],
+    )
+    .unwrap();
+
+    db.execute_in_session(s1, "ROLLBACK TO SAVEPOINT s_esc").unwrap();
+    assert_eq!(
+        db.query_with_columns_for_session(s1, "SELECT bal FROM esc_sp WHERE id = 1")
+            .unwrap()
+            .0[0]
+            .values[0],
+        Value::Int4(130)
+    );
+    db.execute_params_for_session(
+        s1,
+        "UPDATE esc_sp SET bal = bal + $1 WHERE id = $2",
+        &[Value::Int4(5), Value::Int4(1)],
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_with_columns_for_session(s1, "SELECT bal FROM esc_sp WHERE id = 1")
+            .unwrap()
+            .0[0]
+            .values[0],
+        Value::Int4(135)
+    );
+
+    db.commit_transaction_for_session(s1).unwrap();
+    db.commit_transaction_for_session(s2).unwrap();
+
+    let final_rows = db.query("SELECT bal FROM esc_sp WHERE id = 1", &[]).unwrap();
+    assert_eq!(final_rows[0].values[0], Value::Int4(335));
+}
+
+#[test]
+fn wave9_escrow_int4_overflow_returns_22003_and_preserves_state() {
+    use tokio_postgres::NoTls;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+        db.execute("CREATE TABLE esc_ovf (id INT PRIMARY KEY, bal INT NOT NULL)")
+            .unwrap();
+        db.execute("INSERT INTO esc_ovf VALUES (1, 2147483640)").unwrap();
+        let port = serve_pg(Arc::clone(&db)).await;
+
+        let conn_str = format!("host=127.0.0.1 port={port} user=postgres");
+        let (c1, h1) = tokio_postgres::connect(&conn_str, NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = h1.await;
+        });
+
+        let upd = c1
+            .prepare("UPDATE esc_ovf SET bal = bal + $1 WHERE id = $2")
+            .await
+            .unwrap();
+
+        c1.batch_execute("BEGIN").await.unwrap();
+        c1.execute(&upd, &[&5_i32, &1_i32]).await.unwrap();
+        c1.batch_execute("SAVEPOINT before_ovf").await.unwrap();
+
+        let err = c1
+            .execute(&upd, &[&10_i32, &1_i32])
+            .await
+            .expect_err("INT4 overflow must fail");
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("22003"),
+            "overflow inside escrow/fallback must emit SQLSTATE 22003: {err:?}"
+        );
+
+        c1.batch_execute("ROLLBACK TO SAVEPOINT before_ovf").await.unwrap();
+        c1.batch_execute("COMMIT").await.unwrap();
+
+        let r = c1.query_one("SELECT bal FROM esc_ovf WHERE id = 1", &[]).await.unwrap();
+        assert_eq!(r.get::<_, i32>(0), 2_147_483_645);
+
+        let err2 = c1
+            .execute(&upd, &[&10_i32, &1_i32])
+            .await
+            .expect_err("standalone INT4 overflow must fail");
+        assert_eq!(err2.code().map(|c| c.code()), Some("22003"));
+
+        let r2 = c1.query_one("SELECT bal FROM esc_ovf WHERE id = 1", &[]).await.unwrap();
+        assert_eq!(r2.get::<_, i32>(0), 2_147_483_645);
+    });
+}
+
+#[test]
+fn wave9_escrow_blocks_non_escrow_update_delete_and_for_update() {
+    use tokio_postgres::NoTls;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+        db.execute("CREATE TABLE esc_blk (id INT PRIMARY KEY, bal INT NOT NULL, note TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO esc_blk VALUES (1, 100, 'init')").unwrap();
+        let port = serve_pg(Arc::clone(&db)).await;
+
+        let conn_str = format!("host=127.0.0.1 port={port} user=postgres");
+        let (c1, h1) = tokio_postgres::connect(&conn_str, NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = h1.await;
+        });
+        let (c2, h2) = tokio_postgres::connect(&conn_str, NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = h2.await;
+        });
+
+        let upd = c1
+            .prepare("UPDATE esc_blk SET bal = bal + $1 WHERE id = $2")
+            .await
+            .unwrap();
+        c1.batch_execute("BEGIN").await.unwrap();
+        c1.execute(&upd, &[&25_i32, &1_i32]).await.unwrap();
+
+        let e_nowait = c2
+            .query("SELECT bal FROM esc_blk WHERE id = 1 FOR UPDATE NOWAIT", &[])
+            .await
+            .expect_err("FOR UPDATE NOWAIT must fail while escrow claim is active");
+        assert_eq!(e_nowait.code().map(|c| c.code()), Some("55P03"));
+
+        c2.batch_execute("BEGIN; SET LOCAL lock_timeout = '80ms'")
+            .await
+            .unwrap();
+        let e_upd = c2
+            .execute("UPDATE esc_blk SET note = 'blocked' WHERE id = 1", &[])
+            .await
+            .expect_err("non-escrow UPDATE must block against active escrow claim");
+        assert_eq!(e_upd.code().map(|c| c.code()), Some("55P03"));
+        c2.batch_execute("ROLLBACK").await.unwrap();
+
+        c2.batch_execute("BEGIN; SET LOCAL lock_timeout = '80ms'")
+            .await
+            .unwrap();
+        let e_del = c2
+            .execute("DELETE FROM esc_blk WHERE id = 1", &[])
+            .await
+            .expect_err("DELETE must block against active escrow claim");
+        assert_eq!(e_del.code().map(|c| c.code()), Some("55P03"));
+        c2.batch_execute("ROLLBACK").await.unwrap();
+
+        c1.batch_execute("COMMIT").await.unwrap();
+
+        c2.execute("UPDATE esc_blk SET note = 'ok' WHERE id = 1", &[])
+            .await
+            .unwrap();
+        let row = c2
+            .query_one("SELECT bal, note FROM esc_blk WHERE id = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 125);
+        assert_eq!(row.get::<_, &str>(1), "ok");
+    });
+}
+
+#[test]
+fn wave9_escrow_time_travel_as_of_and_wal_replay() {
+    use heliosdb_nano::session::IsolationLevel;
+    use heliosdb_nano::storage::{WalOperation, WalSyncMode, WriteAheadLog, WriteGate};
+    use rocksdb::{Options, DB};
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    cfg.storage.memory_only = false;
+    cfg.storage.wal_enabled = true;
+    cfg.storage.logical_wal_per_statement = true;
+    cfg.storage.wal_checkpoint_on_close = false;
+    cfg.storage.wal_checkpoint_interval_entries = 0;
+    cfg.storage.wal_checkpoint_interval_secs = 0;
+
+    let (scn_100, scn_125, scn_115) = {
+        let db = EmbeddedDatabase::with_config(cfg.clone()).unwrap();
+        db.execute("CREATE TABLE esc_tt (id INT PRIMARY KEY, bal INT NOT NULL)")
+            .unwrap();
+        db.execute("INSERT INTO esc_tt VALUES (1, 100)").unwrap();
+
+        let s = db.create_session("tt_escrow", IsolationLevel::ReadCommitted).unwrap();
+        db.begin_transaction_for_session(s).unwrap();
+        db.execute_params_for_session(
+            s,
+            "UPDATE esc_tt SET bal = bal + $1 WHERE id = $2",
+            &[Value::Int4(25), Value::Int4(1)],
+        )
+        .unwrap();
+        db.commit_transaction_for_session(s).unwrap();
+
+        db.begin_transaction_for_session(s).unwrap();
+        db.execute_params_for_session(
+            s,
+            "UPDATE esc_tt SET bal = bal - $1 WHERE id = $2",
+            &[Value::Int4(10), Value::Int4(1)],
+        )
+        .unwrap();
+        db.commit_transaction_for_session(s).unwrap();
+
+        let find_scn = |expected: i32| {
+            (1..=64_u64)
+                .find(|scn| {
+                    db.query(&format!("SELECT bal FROM esc_tt AS OF SCN {scn} WHERE id = 1"), &[])
+                        .is_ok_and(|rows| rows.len() == 1 && rows[0].values[0] == Value::Int4(expected))
+                })
+                .unwrap_or_else(|| panic!("expected AS OF SCN history for balance {expected}"))
+        };
+        let s0 = find_scn(100);
+        let s1 = find_scn(125);
+        let s2 = find_scn(115);
+        assert!(s0 < s1 && s1 < s2, "SCNs must advance: {s0} < {s1} < {s2}");
+        (s0, s1, s2)
+    };
+
+    // Inspect retained logical WAL entries directly before reopening.
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(false);
+        opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
+        let mut raw = None;
+        for _ in 0..100 {
+            if let Ok(handle) = DB::open(&opts, dir.path()) {
+                raw = Some(Arc::new(handle));
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let raw = raw.expect("open raw RocksDB for WAL inspection");
+        let wal = WriteAheadLog::open(raw, WriteGate::open(), WalSyncMode::Sync).unwrap();
+        let replayed = wal.replay().unwrap();
+        let put_count = replayed
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.operation,
+                    WalOperation::Insert { table, key, .. } | WalOperation::Update { table, key, .. }
+                        if table == "esc_tt" && key == b"data:esc_tt:1"
+                )
+            })
+            .count();
+        assert!(
+            put_count >= 2,
+            "expected escrow commits in logical WAL replay for data:esc_tt:1, found {put_count}"
+        );
+    }
+
+    let reopened = EmbeddedDatabase::with_config(cfg).unwrap();
+    let cur = reopened.query("SELECT bal FROM esc_tt WHERE id = 1", &[]).unwrap();
+    assert_eq!(cur[0].values[0], Value::Int4(115));
+    let r0 = reopened
+        .query(&format!("SELECT bal FROM esc_tt AS OF SCN {scn_100} WHERE id = 1"), &[])
+        .unwrap();
+    let r1 = reopened
+        .query(&format!("SELECT bal FROM esc_tt AS OF SCN {scn_125} WHERE id = 1"), &[])
+        .unwrap();
+    let r2 = reopened
+        .query(&format!("SELECT bal FROM esc_tt AS OF SCN {scn_115} WHERE id = 1"), &[])
+        .unwrap();
+    assert_eq!(r0[0].values[0], Value::Int4(100));
+    assert_eq!(r1[0].values[0], Value::Int4(125));
+    assert_eq!(r2[0].values[0], Value::Int4(115));
+}

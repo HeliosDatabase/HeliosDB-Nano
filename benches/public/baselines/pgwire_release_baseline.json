@@ -1,5 +1,5 @@
 {
-  "commit": "e142b967-dirty",
+  "commit": "72f11ee7-dirty",
   "defaults": {
     "max_latency_ratio": 1.2,
     "min_ratio": 0.85
@@ -11,8 +11,8 @@
     "1m_row.copy_1m_rows_per_sec": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 263631.4032,
-      "speedup": 0.6285,
+      "pg_value": 107747.2444,
+      "speedup": 1.3338,
       "suite": "1m_row",
       "unit": "rows/s",
       "value": 165692.8645
@@ -20,8 +20,8 @@
     "1m_row.m12_mixed_80_20_c32_ops": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 128547.0641,
-      "speedup": 1.0321,
+      "pg_value": 171462.313,
+      "speedup": 0.737,
       "suite": "1m_row",
       "unit": "ops/s",
       "value": 132667.4812
@@ -29,8 +29,8 @@
     "1m_row.m4_desc_secidx_limit20_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 15.7876,
-      "speedup": 471.5093,
+      "pg_value": 14.871,
+      "speedup": 485.8687,
       "suite": "1m_row",
       "unit": "qps",
       "value": 7444.0082
@@ -38,8 +38,8 @@
     "1m_row.m5_range_topk_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 639.2995,
-      "speedup": 3.3361,
+      "pg_value": 799.1762,
+      "speedup": 2.6204,
       "suite": "1m_row",
       "unit": "qps",
       "value": 2132.742
@@ -47,8 +47,8 @@
     "1m_row.plpgsql_10k_loop_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 352.4859,
-      "speedup": 1.8419,
+      "pg_value": 361.3419,
+      "speedup": 1.7715,
       "suite": "1m_row",
       "unit": "qps",
       "value": 649.2608
@@ -56,17 +56,17 @@
     "1m_row.point_pk_c1_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 13294.3147,
-      "speedup": 1.1568,
+      "pg_value": 13231.8233,
+      "speedup": 1.3271,
       "suite": "1m_row",
       "unit": "qps",
-      "value": 15378.9559
+      "value": 17033.7853
     },
     "1m_row.point_pk_c32_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 191370.906,
-      "speedup": 1.0148,
+      "pg_value": 190243.461,
+      "speedup": 0.9575,
       "suite": "1m_row",
       "unit": "qps",
       "value": 194197.4851
@@ -74,8 +74,8 @@
     "1m_row.raw_2stmt_rc_c1_tps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 3859.968,
-      "speedup": 0.6713,
+      "pg_value": 3625.8736,
+      "speedup": 0.6653,
       "suite": "1m_row",
       "unit": "tps",
       "value": 2591.0612
@@ -83,8 +83,8 @@
     "1m_row.smfi_high_card_hit_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 20.3819,
-      "speedup": 333.9983,
+      "pg_value": 20.3111,
+      "speedup": 318.8346,
       "suite": "1m_row",
       "unit": "qps",
       "value": 6807.5096
@@ -92,8 +92,8 @@
     "1m_row.smfi_high_card_miss_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 20.6628,
-      "speedup": 359.6249,
+      "pg_value": 20.1338,
+      "speedup": 328.7653,
       "suite": "1m_row",
       "unit": "qps",
       "value": 7430.8682
@@ -101,8 +101,8 @@
     "1m_row.smfi_low_card_count_star_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 17.8045,
-      "speedup": 445.9225,
+      "pg_value": 19.4321,
+      "speedup": 427.7363,
       "suite": "1m_row",
       "unit": "qps",
       "value": 7939.4201
@@ -110,8 +110,8 @@
     "1m_row.smfi_low_card_limit20_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 10851.4079,
-      "speedup": 0.8219,
+      "pg_value": 11153.0166,
+      "speedup": 0.819,
       "suite": "1m_row",
       "unit": "qps",
       "value": 8918.9256
@@ -119,8 +119,8 @@
     "1m_row.smfi_low_card_null_range_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 3042.9596,
-      "speedup": 1.4974,
+      "pg_value": 21.3654,
+      "speedup": 209.5038,
       "suite": "1m_row",
       "unit": "qps",
       "value": 4556.4232
@@ -128,17 +128,17 @@
     "1m_row.tpcb_5stmt_c32_sync_off_tps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 23544.5764,
-      "speedup": 0.1031,
+      "pg_value": 23571.8408,
+      "speedup": 0.1928,
       "suite": "1m_row",
       "unit": "tps",
-      "value": 2427.3133
+      "value": 4407.5918
     },
     "1m_row.tpcb_5stmt_c32_sync_on_tps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 463.3923,
-      "speedup": 1.5864,
+      "pg_value": 332.5151,
+      "speedup": 2.1392,
       "suite": "1m_row",
       "unit": "tps",
       "value": 735.1194
@@ -147,18 +147,18 @@
       "category": "4-table JOIN",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 530.021,
-      "speedup": 0.1762,
+      "pg_value": 534.3845,
+      "speedup": 0.1952,
       "suite": "pg35",
       "unit": "us",
-      "value": 3008.307
+      "value": 2819.7022
     },
     "pg35_aggregation_us": {
       "category": "Aggregation",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 305.7545,
-      "speedup": 1.3875,
+      "pg_value": 300.77,
+      "speedup": 1.4354,
       "suite": "pg35",
       "unit": "us",
       "value": 220.359
@@ -167,8 +167,8 @@
       "category": "ALTER TABLE",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 22141.282,
-      "speedup": 25.7286,
+      "pg_value": 21188.7825,
+      "speedup": 23.7632,
       "suite": "pg35",
       "unit": "us",
       "value": 860.5715
@@ -177,8 +177,8 @@
       "category": "CASE expr",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 292.033,
-      "speedup": 1.2318,
+      "pg_value": 293.5715,
+      "speedup": 1.0326,
       "suite": "pg35",
       "unit": "us",
       "value": 237.07
@@ -187,8 +187,8 @@
       "category": "CREATE/DROP VIEW",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 22523.5955,
-      "speedup": 44.1711,
+      "pg_value": 21742.0965,
+      "speedup": 41.0483,
       "suite": "pg35",
       "unit": "us",
       "value": 509.9175
@@ -197,8 +197,8 @@
       "category": "CREATE INDEX",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 23600.2935,
-      "speedup": 29.5265,
+      "pg_value": 22590.9825,
+      "speedup": 26.8382,
       "suite": "pg35",
       "unit": "us",
       "value": 799.292
@@ -207,8 +207,8 @@
       "category": "CREATE TABLE",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 22858.8905,
-      "speedup": 26.218,
+      "pg_value": 22278.681,
+      "speedup": 24.3724,
       "suite": "pg35",
       "unit": "us",
       "value": 871.878
@@ -217,28 +217,28 @@
       "category": "CTE",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 524.215,
-      "speedup": 0.4403,
+      "pg_value": 511.702,
+      "speedup": 0.5201,
       "suite": "pg35",
       "unit": "us",
-      "value": 1190.6515
+      "value": 1013.3434
     },
     "pg35_delete_point_us": {
       "category": "DELETE point",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 10488.1195,
-      "speedup": 30.1801,
+      "pg_value": 10633.555,
+      "speedup": 35.9319,
       "suite": "pg35",
       "unit": "us",
-      "value": 347.518
+      "value": 304.8141
     },
     "pg35_distinct_us": {
       "category": "DISTINCT",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 251.713,
-      "speedup": 1.2428,
+      "pg_value": 249.443,
+      "speedup": 1.2118,
       "suite": "pg35",
       "unit": "us",
       "value": 202.5305
@@ -247,8 +247,8 @@
       "category": "DROP TABLE",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 11045.752,
-      "speedup": 26.3929,
+      "pg_value": 12823.035,
+      "speedup": 29.0308,
       "suite": "pg35",
       "unit": "us",
       "value": 418.5115
@@ -257,18 +257,18 @@
       "category": "EXISTS subquery",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 495.2805,
-      "speedup": 1.9603,
+      "pg_value": 488.749,
+      "speedup": 2.345,
       "suite": "pg35",
       "unit": "us",
-      "value": 252.655
+      "value": 214.6747
     },
     "pg35_full_scan_filter_us": {
       "category": "Full scan+filter",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 294.814,
-      "speedup": 1.3421,
+      "pg_value": 297.6195,
+      "speedup": 1.3924,
       "suite": "pg35",
       "unit": "us",
       "value": 219.6725
@@ -277,78 +277,78 @@
       "category": "GEOMEAN",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 1726.4411,
-      "speedup": 3.5505,
+      "pg_value": 1736.988,
+      "speedup": 3.7844,
       "suite": "pg35",
       "unit": "us",
-      "value": 486.2511
+      "value": 472.7517
     },
     "pg35_in_subquery_us": {
       "category": "IN subquery",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 421.237,
-      "speedup": 1.5576,
+      "pg_value": 441.795,
+      "speedup": 1.9549,
       "suite": "pg35",
       "unit": "us",
-      "value": 270.433
+      "value": 232.7749
     },
     "pg35_inner_join_us": {
       "category": "INNER JOIN",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 278.313,
-      "speedup": 0.2255,
+      "pg_value": 281.1335,
+      "speedup": 0.2637,
       "suite": "pg35",
       "unit": "us",
-      "value": 1233.9435
+      "value": 1098.0042
     },
     "pg35_insert_multi_row_us": {
       "category": "INSERT multi-row",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 11146.602,
-      "speedup": 16.7666,
+      "pg_value": 10897.877,
+      "speedup": 17.6885,
       "suite": "pg35",
       "unit": "us",
-      "value": 664.8085
+      "value": 634.5809
     },
     "pg35_insert_select_us": {
       "category": "INSERT..SELECT",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 11132.34,
-      "speedup": 19.3425,
+      "pg_value": 11464.0405,
+      "speedup": 22.1021,
       "suite": "pg35",
       "unit": "us",
-      "value": 575.5365
+      "value": 534.2455
     },
     "pg35_insert_single_us": {
       "category": "INSERT single",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 10627.7165,
-      "speedup": 33.7284,
+      "pg_value": 10322.4805,
+      "speedup": 38.2261,
       "suite": "pg35",
       "unit": "us",
-      "value": 315.097
+      "value": 278.1386
     },
     "pg35_left_join_us": {
       "category": "LEFT JOIN",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 281.379,
-      "speedup": 0.2293,
+      "pg_value": 278.8845,
+      "speedup": 0.2693,
       "suite": "pg35",
       "unit": "us",
-      "value": 1227.1905
+      "value": 1066.5763
     },
     "pg35_like_between_in_us": {
       "category": "LIKE/BETWEEN/IN",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 311.565,
-      "speedup": 1.2716,
+      "pg_value": 316.164,
+      "speedup": 1.1884,
       "suite": "pg35",
       "unit": "us",
       "value": 245.015
@@ -357,8 +357,8 @@
       "category": "ORDER+LIMIT",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 319.861,
-      "speedup": 1.4263,
+      "pg_value": 310.604,
+      "speedup": 1.2635,
       "suite": "pg35",
       "unit": "us",
       "value": 224.2515
@@ -367,28 +367,28 @@
       "category": "Point lookup",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 227.698,
-      "speedup": 0.7316,
+      "pg_value": 241.479,
+      "speedup": 0.9063,
       "suite": "pg35",
       "unit": "us",
-      "value": 311.214
+      "value": 274.4342
     },
     "pg35_prepared_stmts_us": {
       "category": "Prepared stmts",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 279.3545,
-      "speedup": 0.5565,
+      "pg_value": 287.826,
+      "speedup": 0.6628,
       "suite": "pg35",
       "unit": "us",
-      "value": 502.0025
+      "value": 447.2734
     },
     "pg35_recursive_cte_us": {
       "category": "Recursive CTE",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 347.8385,
-      "speedup": 0.5032,
+      "pg_value": 341.873,
+      "speedup": 0.5036,
       "suite": "pg35",
       "unit": "us",
       "value": 691.299
@@ -397,8 +397,8 @@
       "category": "REFRESH MATVIEW",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 13073.0105,
-      "speedup": 8.2981,
+      "pg_value": 11878.2185,
+      "speedup": 7.0152,
       "suite": "pg35",
       "unit": "us",
       "value": 1575.415
@@ -407,28 +407,28 @@
       "category": "Scalar subquery",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 379.152,
-      "speedup": 1.3683,
+      "pg_value": 369.615,
+      "speedup": 1.8039,
       "suite": "pg35",
       "unit": "us",
-      "value": 277.096
+      "value": 211.047
     },
     "pg35_set_show_reset_us": {
       "category": "SET/SHOW/RESET",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 282.04,
-      "speedup": 0.8527,
+      "pg_value": 286.348,
+      "speedup": 0.9851,
       "suite": "pg35",
       "unit": "us",
-      "value": 330.751
+      "value": 299.386
     },
     "pg35_string_ops_us": {
       "category": "String ops",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 300.76,
-      "speedup": 1.2082,
+      "pg_value": 304.6125,
+      "speedup": 1.1346,
       "suite": "pg35",
       "unit": "us",
       "value": 248.9275
@@ -437,28 +437,28 @@
       "category": "Transaction ctl",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 11054.5835,
-      "speedup": 11.8227,
+      "pg_value": 16020.4185,
+      "speedup": 19.3919,
       "suite": "pg35",
       "unit": "us",
-      "value": 935.032
+      "value": 850.9221
     },
     "pg35_truncate_us": {
       "category": "TRUNCATE",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 67863.7375,
-      "speedup": 26.5667,
+      "pg_value": 60991.663,
+      "speedup": 25.3392,
       "suite": "pg35",
       "unit": "us",
-      "value": 2554.469
+      "value": 2479.2188
     },
     "pg35_union_us": {
       "category": "UNION",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 356.2695,
-      "speedup": 1.4908,
+      "pg_value": 348.7655,
+      "speedup": 1.4635,
       "suite": "pg35",
       "unit": "us",
       "value": 238.974
@@ -467,18 +467,18 @@
       "category": "UPDATE point",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 10691.8125,
-      "speedup": 27.0266,
+      "pg_value": 10517.6215,
+      "speedup": 31.4354,
       "suite": "pg35",
       "unit": "us",
-      "value": 395.603
+      "value": 344.6159
     },
     "pg35_update_subquery_us": {
       "category": "UPDATE+subquery",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 10545.923,
-      "speedup": 21.719,
+      "pg_value": 10721.0345,
+      "speedup": 23.0372,
       "suite": "pg35",
       "unit": "us",
       "value": 485.5625
@@ -487,18 +487,18 @@
       "category": "UPSERT",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 10538.113,
-      "speedup": 31.7295,
+      "pg_value": 10553.0285,
+      "speedup": 34.2036,
       "suite": "pg35",
       "unit": "us",
-      "value": 332.124
+      "value": 317.7916
     },
     "pg35_window_funcs_us": {
       "category": "Window funcs",
       "higher_is_better": false,
       "max_latency_ratio": 1.2,
-      "pg_value": 548.5205,
-      "speedup": 1.7941,
+      "pg_value": 551.166,
+      "speedup": 1.8046,
       "suite": "pg35",
       "unit": "us",
       "value": 305.744
@@ -506,8 +506,8 @@
     "pgbench.m12_mixed_80_20_c32_ops": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 173143.749,
-      "speedup": 0.8756,
+      "pg_value": 167251.0711,
+      "speedup": 0.9024,
       "suite": "pgbench",
       "unit": "ops/s",
       "value": 151612.8989
@@ -515,8 +515,8 @@
     "pgbench.pgbench_select_c1_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 14790.0572,
-      "speedup": 1.2161,
+      "pg_value": 15548.7433,
+      "speedup": 1.0617,
       "suite": "pgbench",
       "unit": "qps",
       "value": 17986.7854
@@ -524,8 +524,8 @@
     "pgbench.pgbench_select_c32_qps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 181145.7656,
-      "speedup": 1.0914,
+      "pg_value": 183827.6712,
+      "speedup": 1.0299,
       "suite": "pgbench",
       "unit": "qps",
       "value": 197708.9359
@@ -533,8 +533,8 @@
     "pgbench.raw_2stmt_rc_c1_tps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 3905.2262,
-      "speedup": 0.7068,
+      "pg_value": 4447.7145,
+      "speedup": 0.6149,
       "suite": "pgbench",
       "unit": "tps",
       "value": 2760.2401
@@ -542,25 +542,25 @@
     "pgbench.tpcb_5stmt_c32_sync_off_tps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 25654.0595,
-      "speedup": 0.1261,
+      "pg_value": 23860.0578,
+      "speedup": 0.2772,
       "suite": "pgbench",
       "unit": "tps",
-      "value": 3234.2856
+      "value": 6414.9768
     },
     "pgbench.tpcb_5stmt_c32_sync_on_tps": {
       "higher_is_better": true,
       "min_ratio": 0.85,
-      "pg_value": 408.1494,
-      "speedup": 1.6069,
+      "pg_value": 488.2876,
+      "speedup": 1.3958,
       "suite": "pgbench",
       "unit": "tps",
       "value": 655.8374
     }
   },
-  "note": "Initial release placeholder baseline for Track 8D pgwire_perf_gates; lock via scripts/perf_gate.sh --protocol pgwire --tier release --record-baseline.",
+  "note": "Locked Wave 9 release baseline recorded from verified pgwire_perf_gates receipt (higher OLTP floors locked; zero Wave 8 floor lowered).",
   "protocol": "pgwire",
-  "recorded_at": "2026-12-03T11:06:36+00:00",
+  "recorded_at": "2026-12-03T22:27:28+00:00",
   "schema_version": 1,
   "server_config": {
     "durable_commit": false,

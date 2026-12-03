@@ -10,6 +10,7 @@ use crate::crypto::KeyManager;
 use crate::{Error, Result};
 use parking_lot::Mutex;
 use rocksdb::{WriteBatch, WriteOptions, DB};
+use serde::ser::{SerializeStructVariant, Serializer};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -419,6 +420,30 @@ impl Publisher {
         first
     }
 
+    /// Resolve `count` contiguous LSNs starting at `first_lsn` (`true` =
+    /// persisted, `false` = a hole) and advance the watermark over every
+    /// entry now contiguous with it.
+    fn resolve_range(&self, first_lsn: u64, count: u64, persisted: bool) {
+        if count == 0 {
+            return;
+        }
+        let mut state = self.state.lock();
+        let status = if persisted { Slot::Ready } else { Slot::Skipped };
+        for offset in 0..count {
+            let lsn = first_lsn + offset;
+            if let Some(idx) = lsn.checked_sub(state.next).and_then(|d| usize::try_from(d).ok()) {
+                if let Some(slot) = state.slots.get_mut(idx) {
+                    *slot = status;
+                }
+            }
+        }
+        while matches!(state.slots.front(), Some(Slot::Ready | Slot::Skipped)) {
+            state.slots.pop_front();
+            state.next += 1;
+        }
+        self.published.store(state.next - 1, Ordering::SeqCst);
+    }
+
     /// Resolve reserved LSNs (`true` = persisted, `false` = a hole) and
     /// advance the watermark over every entry now contiguous with it.
     fn resolve(&self, items: impl IntoIterator<Item = (u64, bool)>) {
@@ -530,20 +555,95 @@ pub(crate) mod statement_capture {
     }
 }
 
+/// Borrowed WAL operation for zero-clone commit-time serialization.
+///
+/// Discriminants and field names MUST match [`WalOperation`] identically for
+/// `bincode` compatibility.
+#[derive(Clone, Copy)]
+pub enum WalOperationRef<'a> {
+    Insert {
+        table: &'a str,
+        key: &'a [u8],
+        tuple: &'a [u8],
+    },
+    Update {
+        table: &'a str,
+        key: &'a [u8],
+        tuple: &'a [u8],
+    },
+    Delete {
+        table: &'a str,
+        key: &'a [u8],
+    },
+    UpdateCounter {
+        table_name: &'a str,
+        new_value: u64,
+    },
+    Owned(&'a WalOperation),
+}
+
+impl Serialize for WalOperationRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match *self {
+            Self::Insert { table, key, tuple } => {
+                let mut s = serializer.serialize_struct_variant("WalOperation", 0, "Insert", 3)?;
+                s.serialize_field("table", table)?;
+                s.serialize_field("key", key)?;
+                s.serialize_field("tuple", tuple)?;
+                s.end()
+            }
+            Self::Update { table, key, tuple } => {
+                let mut s = serializer.serialize_struct_variant("WalOperation", 1, "Update", 3)?;
+                s.serialize_field("table", table)?;
+                s.serialize_field("key", key)?;
+                s.serialize_field("tuple", tuple)?;
+                s.end()
+            }
+            Self::Delete { table, key } => {
+                let mut s = serializer.serialize_struct_variant("WalOperation", 2, "Delete", 2)?;
+                s.serialize_field("table", table)?;
+                s.serialize_field("key", key)?;
+                s.end()
+            }
+            Self::UpdateCounter { table_name, new_value } => {
+                let mut s = serializer.serialize_struct_variant("WalOperation", 23, "UpdateCounter", 2)?;
+                s.serialize_field("table_name", table_name)?;
+                s.serialize_field("new_value", &new_value)?;
+                s.end()
+            }
+            Self::Owned(op) => op.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WalEntryRef<'a> {
+    lsn: u64,
+    timestamp: u64,
+    operation: WalOperationRef<'a>,
+}
+
 /// Entries reserved and sealed into a caller's batch but not yet durable.
 ///
 /// Created by [`WriteAheadLog::stage`]. After the caller's write the owner MUST call
 /// exactly one of [`WriteAheadLog::publish_staged`] / [`WriteAheadLog::abandon_staged`];
 /// dropping it unresolved would stall publication of every later entry.
+#[derive(Debug, Clone, Copy)]
 #[must_use = "a staged WAL batch must be published or abandoned"]
 pub struct StagedWal {
-    entries: Vec<WalEntry>,
+    first_lsn: u64,
+    count: u64,
 }
 
 impl StagedWal {
     /// Highest LSN reserved by this staged WAL batch, if non-empty.
     pub fn highest_lsn(&self) -> Option<u64> {
-        self.entries.last().map(|entry| entry.lsn)
+        (self.count > 0).then_some(self.first_lsn + self.count - 1)
+    }
+
+    /// Contiguous half-open LSN range reserved by this staged WAL batch.
+    pub fn lsn_range(&self) -> std::ops::Range<u64> {
+        self.first_lsn..(self.first_lsn + self.count)
     }
 }
 
@@ -604,6 +704,8 @@ pub struct WriteAheadLog {
     appends_since_checkpoint: AtomicU64,
     /// Epoch seconds of the last periodic checkpoint (lock-free time check).
     last_checkpoint_epoch_secs: AtomicU64,
+    /// Single-flight guard preventing concurrent 32-thread checkpoint stampedes.
+    checkpoint_in_progress: AtomicBool,
     /// How many entries to keep BELOW the checkpoint for standbys (0 = keep
     /// none). The checkpoint is the redo floor; entries kept under it are never
     /// replayed on this store, only served to a standby catching up. See
@@ -701,6 +803,7 @@ impl WriteAheadLog {
             checkpoint_interval_secs: 0,
             appends_since_checkpoint: AtomicU64::new(0),
             last_checkpoint_epoch_secs: AtomicU64::new(Self::now_epoch_secs()),
+            checkpoint_in_progress: AtomicBool::new(false),
             retain_entries: 0,
         };
 
@@ -799,17 +902,32 @@ impl WriteAheadLog {
         if !due_by_entries && !due_by_time {
             return;
         }
-        let lsn = self.current_lsn();
+        if self
+            .checkpoint_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetGuard<'a>(&'a AtomicBool);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard(&self.checkpoint_in_progress);
+        self.appends_since_checkpoint.store(0, Ordering::Release);
+        self.last_checkpoint_epoch_secs
+            .store(Self::now_epoch_secs(), Ordering::Release);
+
+        let lsn = self.published_lsn();
         if lsn == 0 {
             return;
         }
-        match self.truncate_to_checkpoint(lsn) {
-            Ok(_) => {
-                self.appends_since_checkpoint.store(0, Ordering::Release);
-                self.last_checkpoint_epoch_secs
-                    .store(Self::now_epoch_secs(), Ordering::Release);
-            }
-            Err(e) => warn!("logical WAL periodic checkpoint at LSN {} failed: {}", lsn, e),
+        let sync = matches!(self.sync_mode, WalSyncMode::Sync);
+        let outcome = crate::runtime_offload::off_worker(|| self.truncate_to_checkpoint_with_sync(lsn, sync));
+        if let Err(e) = outcome {
+            warn!("logical WAL periodic checkpoint at LSN {} failed: {}", lsn, e);
         }
     }
 
@@ -911,6 +1029,86 @@ impl WriteAheadLog {
         replication_wait::wait(barrier);
     }
 
+    /// Stream-seal `op_count` operations into `batch` under freshly reserved LSNs
+    /// WITHOUT writing or cloning owned `WalOperation` payloads.
+    pub(crate) fn stage_streaming<F>(
+        &self,
+        op_count: usize,
+        stream: F,
+        batch: &mut WriteBatch,
+    ) -> Result<Option<StagedWal>>
+    where
+        F: FnOnce(&mut dyn FnMut(WalOperationRef<'_>) -> Result<()>) -> Result<()>,
+    {
+        if op_count == 0 {
+            return Ok(None);
+        }
+        let count = op_count as u64;
+        let first = self.reserve(count);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let mut packed = Vec::with_capacity(op_count * 96);
+        let mut ranges: Vec<([u8; 32], usize, usize)> = Vec::with_capacity(op_count);
+        let mut scratch = Vec::with_capacity(128);
+        let mut emitted: u64 = 0;
+        let key_manager = self.key_manager.as_deref();
+
+        let stream_res = {
+            let mut push = |operation: WalOperationRef<'_>| -> Result<()> {
+                let lsn = first + emitted;
+                emitted += 1;
+                let entry = WalEntryRef {
+                    lsn,
+                    timestamp,
+                    operation,
+                };
+                scratch.clear();
+                bincode::serialize_into(&mut scratch, &entry)
+                    .map_err(|e| Error::storage(format!("Failed to serialize WAL entry: {e}")))?;
+                let sealed = tde::seal(key_manager, &scratch)?;
+                let mut key_buf = [0u8; 32];
+                let (prefix, digits) = key_buf.split_at_mut(12);
+                prefix.copy_from_slice(b"wal:entries:");
+                let mut n = lsn;
+                for digit in digits.iter_mut().rev() {
+                    *digit = b'0' + (n % 10) as u8;
+                    n /= 10;
+                }
+                let start = packed.len();
+                packed.extend_from_slice(sealed.as_ref());
+                let end = packed.len();
+                ranges.push((key_buf, start, end));
+                Ok(())
+            };
+            stream(&mut push)
+        };
+
+        if let Err(e) = stream_res {
+            self.publisher.resolve_range(first, count, false);
+            return Err(e);
+        }
+        if emitted == 0 {
+            self.publisher.resolve_range(first, count, false);
+            return Ok(None);
+        }
+        if emitted < count {
+            self.publisher.resolve_range(first + emitted, count - emitted, false);
+        }
+        // Only now touch the caller's batch, so a sealing failure leaves it untouched.
+        for (key_buf, start, end) in &ranges {
+            if let Some(slice) = packed.get(*start..*end) {
+                batch.put(key_buf.as_slice(), slice);
+            }
+        }
+        batch.put(b"wal:last_lsn", (first + emitted - 1).to_le_bytes());
+        Ok(Some(StagedWal {
+            first_lsn: first,
+            count: emitted,
+        }))
+    }
+
     /// Seal `operations` into `batch` under freshly reserved LSNs WITHOUT writing.
     ///
     /// The caller writes `batch` (its data plus these entries plus `wal:last_lsn`) in
@@ -919,51 +1117,16 @@ impl WriteAheadLog {
     /// there is no state where a standby can be shown an entry for data that did not
     /// commit, and none where committed data lacks its entry.
     pub fn stage(&self, operations: Vec<WalOperation>, batch: &mut WriteBatch) -> Result<Option<StagedWal>> {
-        if operations.is_empty() {
-            return Ok(None);
-        }
-        let count = operations.len() as u64;
-        let first = self.reserve(count);
-        let mut entries = Vec::with_capacity(operations.len());
-        let mut packed = Vec::with_capacity(operations.len() * 96);
-        let mut ranges: Vec<([u8; 32], usize, usize)> = Vec::with_capacity(operations.len());
-        let mut scratch = Vec::with_capacity(128);
-        for (offset, operation) in operations.into_iter().enumerate() {
-            let entry = WalEntry::new(first + offset as u64, operation);
-            scratch.clear();
-            if let Err(e) = bincode::serialize_into(&mut scratch, &entry) {
-                self.skip(first..first + count);
-                return Err(Error::storage(format!("Failed to serialize WAL entry: {e}")));
-            }
-            let sealed = match tde::seal(self.key_manager.as_deref(), &scratch) {
-                Ok(sealed) => sealed,
-                Err(e) => {
-                    self.skip(first..first + count);
-                    return Err(e);
+        self.stage_streaming(
+            operations.len(),
+            |push| {
+                for op in &operations {
+                    push(WalOperationRef::Owned(op))?;
                 }
-            };
-            let mut key_buf = [0u8; 32];
-            let (prefix, digits) = key_buf.split_at_mut(12);
-            prefix.copy_from_slice(b"wal:entries:");
-            let mut lsn = entry.lsn;
-            for digit in digits.iter_mut().rev() {
-                *digit = b'0' + (lsn % 10) as u8;
-                lsn /= 10;
-            }
-            let start = packed.len();
-            packed.extend_from_slice(sealed.as_ref());
-            let end = packed.len();
-            ranges.push((key_buf, start, end));
-            entries.push(entry);
-        }
-        // Only now touch the caller's batch, so a sealing failure leaves it untouched.
-        for (key_buf, start, end) in &ranges {
-            if let Some(slice) = packed.get(*start..*end) {
-                batch.put(key_buf.as_slice(), slice);
-            }
-        }
-        batch.put(b"wal:last_lsn", (first + count - 1).to_le_bytes());
-        Ok(Some(StagedWal { entries }))
+                Ok(())
+            },
+            batch,
+        )
     }
 
     /// The staged batch is durable: publish its entries in LSN order. Returns
@@ -971,16 +1134,17 @@ impl WriteAheadLog {
     /// on the physical sequence it read after that write
     /// ([`Self::wait_replicated_sequence`]), not on this logical LSN.
     pub fn publish_staged(&self, staged: StagedWal) -> u64 {
-        let highest = staged.entries.last().map_or(0, |entry| entry.lsn);
-        self.publisher
-            .resolve(staged.entries.iter().map(|entry| (entry.lsn, true)));
+        let Some(highest) = staged.highest_lsn() else {
+            return 0;
+        };
+        self.publisher.resolve_range(staged.first_lsn, staged.count, true);
         self.maybe_advance_checkpoint();
         highest
     }
 
     /// The staged batch was not written: its LSNs become holes and nothing is published.
     pub fn abandon_staged(&self, staged: StagedWal) {
-        self.skip(staged.entries.iter().map(|entry| entry.lsn));
+        self.publisher.resolve_range(staged.first_lsn, staged.count, false);
     }
 
     /// Append an entry to the WAL
@@ -1162,7 +1326,7 @@ impl WriteAheadLog {
         let Some(staged) = self.stage(operations, &mut batch)? else {
             return Ok(Vec::new());
         };
-        let lsns: Vec<u64> = staged.entries.iter().map(|entry| entry.lsn).collect();
+        let lsns: Vec<u64> = staged.lsn_range().collect();
 
         // Deliberately bypasses `WalSyncMode::GroupCommit` the way `append_nosync`
         // does: the "batched/nosync family" of appends always writes directly.
@@ -1424,6 +1588,10 @@ impl WriteAheadLog {
     ///
     /// Returns the number of entries deleted.
     pub fn truncate_to_checkpoint(&self, up_to_lsn: u64) -> Result<usize> {
+        self.truncate_to_checkpoint_with_sync(up_to_lsn, true)
+    }
+
+    fn truncate_to_checkpoint_with_sync(&self, up_to_lsn: u64, sync: bool) -> Result<usize> {
         let delete_through = up_to_lsn.saturating_sub(self.retain_entries);
         let pruned_through = self.pruned_through()?.max(delete_through);
         let mut batch = WriteBatch::default();
@@ -1480,7 +1648,7 @@ impl WriteAheadLog {
         }
 
         let mut sync_opts = WriteOptions::default();
-        sync_opts.set_sync(true);
+        sync_opts.set_sync(sync);
         self.gate
             .write(&self.db, batch, Some(&sync_opts))
             .map_err(|e| Error::storage(format!("Failed to checkpoint WAL: {}", e)))?;
@@ -2779,6 +2947,75 @@ mod tests {
             assert!(lsn > 0);
 
             wal.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn wal_operation_ref_bincode_matches_owned_wal_entry() {
+        let owned_ops = vec![
+            WalOperation::Insert {
+                table: "branches".to_string(),
+                key: b"data:branches:1".to_vec(),
+                tuple: vec![1, 2, 3, 4],
+            },
+            WalOperation::Update {
+                table: "tellers".to_string(),
+                key: b"data:tellers:7".to_vec(),
+                tuple: vec![9, 8, 7],
+            },
+            WalOperation::Delete {
+                table: "accounts".to_string(),
+                key: b"data:accounts:42".to_vec(),
+            },
+            WalOperation::UpdateCounter {
+                table_name: "history".to_string(),
+                new_value: 123_456,
+            },
+            WalOperation::Truncate {
+                table: "tmp".to_string(),
+            },
+        ];
+        for (idx, op) in owned_ops.iter().enumerate() {
+            let lsn = idx as u64 + 10;
+            let timestamp = 1_700_000_000_000 + lsn;
+            let owned_entry = WalEntry {
+                lsn,
+                timestamp,
+                operation: op.clone(),
+            };
+            let op_ref = match op {
+                WalOperation::Insert { table, key, tuple } => WalOperationRef::Insert {
+                    table: table.as_str(),
+                    key: key.as_slice(),
+                    tuple: tuple.as_slice(),
+                },
+                WalOperation::Update { table, key, tuple } => WalOperationRef::Update {
+                    table: table.as_str(),
+                    key: key.as_slice(),
+                    tuple: tuple.as_slice(),
+                },
+                WalOperation::Delete { table, key } => WalOperationRef::Delete {
+                    table: table.as_str(),
+                    key: key.as_slice(),
+                },
+                WalOperation::UpdateCounter { table_name, new_value } => WalOperationRef::UpdateCounter {
+                    table_name: table_name.as_str(),
+                    new_value: *new_value,
+                },
+                other => WalOperationRef::Owned(other),
+            };
+            let ref_entry = WalEntryRef {
+                lsn,
+                timestamp,
+                operation: op_ref,
+            };
+            let expected = bincode::serialize(&owned_entry).unwrap();
+            let actual = bincode::serialize(&ref_entry).unwrap();
+            assert_eq!(actual, expected, "bincode mismatch for op index {idx}");
+            let decoded = WalEntry::deserialize(&actual).unwrap();
+            assert_eq!(decoded.lsn, lsn);
+            assert_eq!(decoded.timestamp, timestamp);
+            assert_eq!(decoded.operation, *op);
         }
     }
 }

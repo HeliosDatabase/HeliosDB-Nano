@@ -2488,6 +2488,13 @@ enum FastPkRow {
     Failed(Error),
 }
 
+pub(crate) struct EscrowArithSpec {
+    pub col_idx: usize,
+    pub is_int4: bool,
+    pub negate: bool,
+    pub delta_expr: sql::LogicalExpr,
+}
+
 struct FastParamUpdateSpec {
     table_name: String,
     schema: std::sync::Arc<Schema>,
@@ -2500,6 +2507,7 @@ struct FastParamUpdateSpec {
     pk_col_idx: usize,
     assignments: Vec<FastParamUpdateAssignment>,
     assignments_affect_indexes: bool,
+    escrow_arith: Option<EscrowArithSpec>,
 }
 
 struct FastParamDeleteSpec {
@@ -17470,6 +17478,7 @@ impl EmbeddedDatabase {
                 &assignment.col_name,
                 assignment.col_idx,
                 &existing_row,
+                params,
             ) {
                 match value {
                     Ok(value) => value,
@@ -17857,6 +17866,13 @@ impl EmbeddedDatabase {
         // `fast_pk_expr_from_selection` has already refused anything but a SOLE
         // primary-key column, so the first `primary_key` column IS the probed one.
         let pk_col_idx = schema.columns.iter().position(|column| column.primary_key)?;
+        let escrow_arith = Self::build_escrow_arith_spec(
+            table_name,
+            &schema,
+            &fast_assignments,
+            assignments_affect_indexes,
+            self.vector_dml_gate(table_name),
+        );
         Some(Ok(FastParamUpdateSpec {
             table_name: table_name.to_string(),
             schema,
@@ -17865,7 +17881,69 @@ impl EmbeddedDatabase {
             pk_col_idx,
             assignments: fast_assignments,
             assignments_affect_indexes,
+            escrow_arith,
         }))
+    }
+
+    fn build_escrow_arith_spec(
+        table_name: &str,
+        schema: &Schema,
+        assignments: &[FastParamUpdateAssignment],
+        assignments_affect_indexes: bool,
+        vector_gated: bool,
+    ) -> Option<EscrowArithSpec> {
+        if assignments.len() != 1
+            || assignments_affect_indexes
+            || vector_gated
+            || schema
+                .columns
+                .iter()
+                .any(|c| c.storage_mode != crate::ColumnStorageMode::Default)
+        {
+            return None;
+        }
+        let a = assignments.first()?;
+        let is_int4 = match a.data_type {
+            DataType::Int4 => true,
+            DataType::Int8 => false,
+            _ => return None,
+        };
+        let sql::LogicalExpr::BinaryExpr { left, op, right } = &a.expr else {
+            return None;
+        };
+        let col_matches = |expr: &sql::LogicalExpr| {
+            matches!(
+                expr,
+                sql::LogicalExpr::Column { table, name }
+                    if table.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(table_name))
+                        && name.eq_ignore_ascii_case(&a.col_name)
+            )
+        };
+        let (negate, delta_expr) = match op {
+            sql::BinaryOperator::Plus => {
+                if col_matches(left) && Self::fast_param_insert_expr_supported(right) {
+                    (false, right.as_ref().clone())
+                } else if col_matches(right) && Self::fast_param_insert_expr_supported(left) {
+                    (false, left.as_ref().clone())
+                } else {
+                    return None;
+                }
+            }
+            sql::BinaryOperator::Minus => {
+                if col_matches(left) && Self::fast_param_insert_expr_supported(right) {
+                    (true, right.as_ref().clone())
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        Some(EscrowArithSpec {
+            col_idx: a.col_idx,
+            is_int4,
+            negate,
+            delta_expr,
+        })
     }
 
     fn fast_param_delete_spec(
@@ -18046,6 +18124,7 @@ impl EmbeddedDatabase {
         col_name: &str,
         col_idx: usize,
         row: &Tuple,
+        params: &[Value],
     ) -> Option<Result<Value>> {
         let sql::LogicalExpr::BinaryExpr { left, op, right } = expr else {
             return None;
@@ -18061,18 +18140,28 @@ impl EmbeddedDatabase {
             return None;
         }
 
-        let sql::LogicalExpr::Column { table: None, name } = left.as_ref() else {
-            return None;
-        };
-        if !name.eq_ignore_ascii_case(col_name) {
-            return None;
-        }
-        let sql::LogicalExpr::Literal(rhs) = right.as_ref() else {
-            return None;
-        };
         let current = row.values.get(col_idx)?;
-
-        Some(Self::fast_apply_numeric_op(current, op, rhs))
+        let is_col = |expr: &sql::LogicalExpr| {
+            matches!(
+                expr,
+                sql::LogicalExpr::Column { table: None, name } if name.eq_ignore_ascii_case(col_name)
+            )
+        };
+        if is_col(left) {
+            let rhs = match Self::fast_eval_param_expr(right, params)? {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            return Some(Self::fast_apply_numeric_op(current, op, &rhs));
+        }
+        if matches!(op, sql::BinaryOperator::Plus | sql::BinaryOperator::Multiply) && is_col(right) {
+            let lhs = match Self::fast_eval_param_expr(left, params)? {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            return Some(Self::fast_apply_numeric_op(&lhs, op, current));
+        }
+        None
     }
 
     fn fast_apply_numeric_op(left: &Value, op: &sql::BinaryOperator, right: &Value) -> Result<Value> {
@@ -18157,7 +18246,7 @@ impl EmbeddedDatabase {
             _ => None,
         }
         .and_then(convert)
-        .ok_or_else(|| Error::query_execution("Arithmetic overflow"))?;
+        .ok_or_else(|| Error::sql_state("22003", "integer out of range"))?;
         Ok(value)
     }
 
@@ -28795,6 +28884,7 @@ impl EmbeddedDatabase {
                 let _ddl_guard = had_ddl.then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
                 self.validate_deferred_fk_checks(Some(&txn))
                     .and_then(|()| self.pre_validate_serializable_txn(&txn))
+                    .and_then(|()| txn.materialize_all_escrow_for_commit())
             } {
                 {
                     let _ddl_guard =

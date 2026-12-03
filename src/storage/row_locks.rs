@@ -61,11 +61,11 @@
 //! no stripe, registry or hook lock of the freeze while it waits for a row. Within one
 //! shard the shard's mutex is taken before the wait graph's, never the other way.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::{Error, Result};
 
@@ -235,10 +235,77 @@ pub struct RowLockSnapshot {
     pub wait_start_us: Option<i64>,
 }
 
+/// Outcome of attempting to reserve an O'Neil Escrow delta claim on a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscrowClaimOutcome {
+    /// Claim granted inside type overflow bounds; delta bounds deltas recorded.
+    Claimed { pos_added: i128, neg_added: i128 },
+    /// Committed row does not exist.
+    RowMissing,
+    /// Contended by an incompatible lock, null value, or potential overflow; caller falls back to `RowLock`.
+    Fallback,
+}
+
+enum EscrowCommitTry {
+    Busy,
+    Acquired(Option<(crate::Tuple, Vec<u8>)>),
+}
+
+#[derive(Debug)]
+struct EscrowHoldState {
+    col_idx: usize,
+    is_int4: bool,
+    committed_val: i64,
+    sum_pos_claims: i128,
+    sum_neg_claims: i128,
+    claims: Vec<(u64, i32)>,
+    commit_holder: Option<(u64, i32)>,
+}
+
+impl EscrowHoldState {
+    fn check_and_add(&mut self, owner: u64, pid: i32, delta: i64) -> Option<(i128, i128)> {
+        let pos_add = i128::from(delta.max(0));
+        let neg_add = i128::from(delta.min(0));
+        let next_pos = self.sum_pos_claims.checked_add(pos_add)?;
+        let next_neg = self.sum_neg_claims.checked_add(neg_add)?;
+        let base = i128::from(self.committed_val);
+        let min_possible = base.checked_add(next_neg)?;
+        let max_possible = base.checked_add(next_pos)?;
+        let (type_min, type_max) = if self.is_int4 {
+            (i128::from(i32::MIN), i128::from(i32::MAX))
+        } else {
+            (i128::from(i64::MIN), i128::from(i64::MAX))
+        };
+        if min_possible < type_min || max_possible > type_max {
+            return None;
+        }
+        self.sum_pos_claims = next_pos;
+        self.sum_neg_claims = next_neg;
+        if !self.claims.iter().any(|&(h, _)| h == owner) {
+            self.claims.push((owner, pid));
+        }
+        Some((pos_add, neg_add))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedEscrowRow {
+    pub non_escrow_epoch: u64,
+    pub schema_gen: u64,
+    pub col_idx: usize,
+    pub is_int4: bool,
+    pub committed_val: i64,
+    pub tuple: crate::Tuple,
+    pub raw_bytes: Vec<u8>,
+}
+
+const ESCROW_SHARD_CACHE_CAP: usize = 256;
+
 #[derive(Debug)]
 enum LockHolders {
     Exclusive { owner: u64, pid: i32 },
     Shared(Vec<(u64, i32)>),
+    Escrow(Box<EscrowHoldState>),
 }
 
 #[derive(Debug, Clone)]
@@ -250,12 +317,15 @@ struct RowWaiter {
     row_id: u64,
     mode: RowLockMode,
     wait_start_us: i64,
+    escrow_commit: bool,
 }
 
 #[derive(Debug, Default)]
 struct ShardState {
     /// Row -> current holder(s).
     rows: HashMap<RowKey, LockHolders>,
+    /// Bounded hot committed base-row cache for O'Neil Escrow updates.
+    escrow_cache: HashMap<RowKey, CachedEscrowRow>,
     /// Owners sleeping on this shard's condition variable.
     waiting: usize,
     /// Contended waiters currently sleeping on this shard.
@@ -289,6 +359,12 @@ pub struct RowLocks {
     epochs: Box<[AtomicU64]>,
     /// Change epoch counting ONLY mutations that did NOT update SMFI in-place.
     untracked_epochs: Box<[AtomicU64]>,
+    /// Change epoch bumped ONLY by non-escrow mutations (normal UPDATE/DELETE/INSERT/DDL),
+    /// keeping `escrow_cache` warm across consecutive escrow-only commits.
+    non_escrow_epochs: Box<[AtomicU64]>,
+    /// Tables where a transaction performed read-after-write after an escrow claim
+    /// (bypassing escrow on that table on subsequent transactions).
+    read_after_write_tables: RwLock<HashSet<String>>,
     /// Acquisitions that had to wait. A test surface.
     contended: AtomicU64,
     /// Waits refused as deadlocks. A test surface.
@@ -315,6 +391,8 @@ impl RowLocks {
             waits_for: Mutex::new(HashMap::new()),
             epochs: (0..EPOCH_SLOTS).map(|_| AtomicU64::new(0)).collect(),
             untracked_epochs: (0..EPOCH_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            non_escrow_epochs: (0..EPOCH_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            read_after_write_tables: RwLock::new(HashSet::new()),
             contended: AtomicU64::new(0),
             deadlocks: AtomicU64::new(0),
             thread_bound: Mutex::new(HashMap::new()),
@@ -412,12 +490,30 @@ impl RowLocks {
         let hash = table_hash(table);
         self.epoch_slot_of(hash).fetch_add(1, Ordering::SeqCst);
         self.untracked_epoch_slot_of(hash).fetch_add(1, Ordering::SeqCst);
+        self.non_escrow_epoch_slot_of(hash).fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Rows of `table` changed AND SMFI updated its in-memory structures in-place
+    /// Rows of `table` changed AND SMFI updated its in-place structures
     /// before releasing the row lock, so `untracked_epochs` stays unchanged.
     #[inline]
     pub fn note_rows_changed_smfi_tracked(&self, table: &str) {
+        let hash = table_hash(table);
+        self.epoch_slot_of(hash).fetch_add(1, Ordering::SeqCst);
+        self.non_escrow_epoch_slot_of(hash).fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Rows of `table` changed solely via Escrow commits (leaving `non_escrow_epochs`
+    /// untouched so hot `escrow_cache` entries updated by `finish_escrow_commit` remain valid).
+    #[inline]
+    pub fn note_rows_changed_escrow_only(&self, table: &str) {
+        let hash = table_hash(table);
+        self.epoch_slot_of(hash).fetch_add(1, Ordering::SeqCst);
+        self.untracked_epoch_slot_of(hash).fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Escrow-only variant when SMFI was also updated in-place.
+    #[inline]
+    pub fn note_rows_changed_escrow_smfi_tracked(&self, table: &str) {
         self.epoch_slot(table).fetch_add(1, Ordering::SeqCst);
     }
 
@@ -427,10 +523,35 @@ impl RowLocks {
         self.untracked_epoch_slot_of(table_hash(table)).load(Ordering::SeqCst)
     }
 
+    /// Monotonic counter of non-escrow main-branch mutations on `table`.
+    #[inline]
+    pub fn non_escrow_table_epoch(&self, table: &str) -> u64 {
+        self.non_escrow_epoch_slot_of(table_hash(table)).load(Ordering::SeqCst)
+    }
+
     #[inline]
     #[allow(clippy::indexing_slicing)]
     fn untracked_epoch_slot_of(&self, hash: u64) -> &AtomicU64 {
         &self.untracked_epochs[(hash % EPOCH_SLOTS as u64) as usize]
+    }
+
+    #[inline]
+    #[allow(clippy::indexing_slicing)]
+    fn non_escrow_epoch_slot_of(&self, hash: u64) -> &AtomicU64 {
+        &self.non_escrow_epochs[(hash % EPOCH_SLOTS as u64) as usize]
+    }
+
+    #[inline]
+    pub fn is_read_after_write_table(&self, table: &str) -> bool {
+        let guard = self.read_after_write_tables.read();
+        !guard.is_empty() && guard.contains(table)
+    }
+
+    pub fn mark_read_after_write_table(&self, table: &str) {
+        if self.read_after_write_tables.read().contains(table) {
+            return;
+        }
+        self.read_after_write_tables.write().insert(table.to_string());
     }
 
     /// Acquisitions that had to wait, so far.
@@ -452,6 +573,9 @@ impl RowLocks {
             None => false,
             Some(LockHolders::Exclusive { owner: holder, .. }) => *holder != owner,
             Some(LockHolders::Shared(list)) => list.iter().any(|&(h, _)| h != owner),
+            Some(LockHolders::Escrow(esc)) => {
+                esc.commit_holder.is_some_and(|(h, _)| h != owner) || esc.claims.iter().any(|&(h, _)| h != owner)
+            }
         }
     }
 
@@ -551,6 +675,21 @@ impl RowLocks {
                     }
                 }
             },
+            Some(holders @ LockHolders::Escrow(_)) => {
+                let sole_owner = matches!(
+                    holders,
+                    LockHolders::Escrow(esc)
+                        if !esc.claims.iter().any(|&(h, _)| h != owner)
+                            && esc.commit_holder.is_none_or(|(h, _)| h == owner)
+                );
+                if sole_owner {
+                    state.escrow_cache.remove(&key);
+                    *holders = LockHolders::Exclusive { owner, pid };
+                    Some(RowLockOutcome::Acquired)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -565,6 +704,15 @@ impl RowLocks {
                 }
             }
             Some(LockHolders::Shared(list)) => list.iter().map(|&(h, _)| h).filter(|&h| h != owner).collect(),
+            Some(LockHolders::Escrow(esc)) => {
+                let mut out: Vec<u64> = esc.claims.iter().map(|&(h, _)| h).filter(|&h| h != owner).collect();
+                if let Some((h, _)) = esc.commit_holder {
+                    if h != owner && !out.contains(&h) {
+                        out.push(h);
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -596,6 +744,7 @@ impl RowLocks {
                 row_id,
                 mode,
                 wait_start_us: wait_started_us,
+                escrow_commit: false,
             });
             let mut last_recorded_blocker: Option<u64> = None;
             let outcome = loop {
@@ -730,6 +879,7 @@ impl RowLocks {
                         remove_entry = list.is_empty();
                     }
                 }
+                LockHolders::Escrow(_) => {}
             }
         }
         if remove_entry {
@@ -763,6 +913,10 @@ impl RowLocks {
             None => None,
             Some(LockHolders::Exclusive { owner: h, .. }) => Some(*h),
             Some(LockHolders::Shared(list)) => list.first().map(|&(h, _)| h),
+            Some(LockHolders::Escrow(esc)) => esc
+                .commit_holder
+                .map(|(h, _)| h)
+                .or_else(|| esc.claims.first().map(|&(h, _)| h)),
         }
     }
 
@@ -817,6 +971,37 @@ impl RowLocks {
                             });
                         }
                     }
+                    LockHolders::Escrow(esc) => {
+                        if let Some((owner, pid)) = esc.commit_holder {
+                            out.push(RowLockSnapshot {
+                                table_hash: key.table,
+                                table_name: None,
+                                row_id: key.row,
+                                owner,
+                                pid,
+                                is_transaction: owner < stmt_base,
+                                mode: "ExclusiveLock",
+                                granted: true,
+                                wait_start_us: None,
+                            });
+                        }
+                        for &(owner, pid) in &esc.claims {
+                            if esc.commit_holder.is_some_and(|(h, _)| h == owner) {
+                                continue;
+                            }
+                            out.push(RowLockSnapshot {
+                                table_hash: key.table,
+                                table_name: None,
+                                row_id: key.row,
+                                owner,
+                                pid,
+                                is_transaction: owner < stmt_base,
+                                mode: "RowExclusiveLock",
+                                granted: true,
+                                wait_start_us: None,
+                            });
+                        }
+                    }
                 }
             }
             for w in &state.waiters {
@@ -865,6 +1050,18 @@ impl RowLocks {
                                 }
                             }
                         }
+                        LockHolders::Escrow(esc) => {
+                            if let Some((owner, pid)) = esc.commit_holder {
+                                if owner != w.owner && pid > 0 && pid != waiter_pid {
+                                    blockers.push(pid);
+                                }
+                            }
+                            for &(owner, pid) in &esc.claims {
+                                if owner != w.owner && pid > 0 && pid != waiter_pid {
+                                    blockers.push(pid);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -872,6 +1069,408 @@ impl RowLocks {
         blockers.sort_unstable();
         blockers.dedup();
         blockers
+    }
+
+    /// Reserve a commutative delta claim under O'Neil's Escrow method.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_claim_escrow<F>(
+        &self,
+        owner: u64,
+        table: &str,
+        row_id: u64,
+        col_idx: usize,
+        is_int4: bool,
+        delta: i64,
+        schema_gen: u64,
+        load_committed: F,
+    ) -> Result<EscrowClaimOutcome>
+    where
+        F: FnOnce() -> Result<Option<(crate::Tuple, Vec<u8>, Option<i64>)>>,
+    {
+        let key = RowKey::new(table, row_id);
+        let shard = self.shard(key);
+        let pid = current_backend_pid();
+        let cur_epoch = self.non_escrow_table_epoch(table);
+
+        {
+            let mut state = shard.state.lock();
+            match state.rows.get_mut(&key) {
+                Some(LockHolders::Exclusive { .. } | LockHolders::Shared(_)) => {
+                    return Ok(EscrowClaimOutcome::Fallback);
+                }
+                Some(LockHolders::Escrow(esc)) => {
+                    if esc.col_idx != col_idx || esc.is_int4 != is_int4 {
+                        return Ok(EscrowClaimOutcome::Fallback);
+                    }
+                    return Ok(match esc.check_and_add(owner, pid, delta) {
+                        Some((pos_added, neg_added)) => EscrowClaimOutcome::Claimed { pos_added, neg_added },
+                        None => EscrowClaimOutcome::Fallback,
+                    });
+                }
+                None => {}
+            }
+
+            if let Some(cached) = state.escrow_cache.get(&key) {
+                if cached.non_escrow_epoch == cur_epoch
+                    && cached.schema_gen == schema_gen
+                    && cached.col_idx == col_idx
+                    && cached.is_int4 == is_int4
+                {
+                    let mut esc = Box::new(EscrowHoldState {
+                        col_idx,
+                        is_int4,
+                        committed_val: cached.committed_val,
+                        sum_pos_claims: 0,
+                        sum_neg_claims: 0,
+                        claims: Vec::with_capacity(4),
+                        commit_holder: None,
+                    });
+                    return Ok(match esc.check_and_add(owner, pid, delta) {
+                        Some((pos_added, neg_added)) => {
+                            state.rows.insert(key, LockHolders::Escrow(esc));
+                            EscrowClaimOutcome::Claimed { pos_added, neg_added }
+                        }
+                        None => EscrowClaimOutcome::Fallback,
+                    });
+                }
+            }
+        }
+
+        // Cold cache miss: load committed row without holding the shard mutex.
+        let pre_epoch = self.non_escrow_table_epoch(table);
+        let Some((mut tuple, raw_bytes, maybe_val)) = load_committed()? else {
+            return Ok(EscrowClaimOutcome::RowMissing);
+        };
+        let Some(committed_val) = maybe_val else {
+            return Ok(EscrowClaimOutcome::Fallback);
+        };
+        tuple.row_id = None;
+        tuple.branch_id = None;
+
+        let mut state = shard.state.lock();
+        if self.non_escrow_table_epoch(table) != pre_epoch {
+            return Ok(EscrowClaimOutcome::Fallback);
+        }
+        match state.rows.get_mut(&key) {
+            Some(LockHolders::Exclusive { .. } | LockHolders::Shared(_)) => {
+                return Ok(EscrowClaimOutcome::Fallback);
+            }
+            Some(LockHolders::Escrow(esc)) => {
+                if esc.col_idx != col_idx || esc.is_int4 != is_int4 {
+                    return Ok(EscrowClaimOutcome::Fallback);
+                }
+                return Ok(match esc.check_and_add(owner, pid, delta) {
+                    Some((pos_added, neg_added)) => EscrowClaimOutcome::Claimed { pos_added, neg_added },
+                    None => EscrowClaimOutcome::Fallback,
+                });
+            }
+            None => {}
+        }
+
+        if state.escrow_cache.len() >= ESCROW_SHARD_CACHE_CAP && !state.escrow_cache.contains_key(&key) {
+            state.escrow_cache.clear();
+        }
+        state.escrow_cache.insert(
+            key,
+            CachedEscrowRow {
+                non_escrow_epoch: pre_epoch,
+                schema_gen,
+                col_idx,
+                is_int4,
+                committed_val,
+                tuple,
+                raw_bytes,
+            },
+        );
+        let mut esc = Box::new(EscrowHoldState {
+            col_idx,
+            is_int4,
+            committed_val,
+            sum_pos_claims: 0,
+            sum_neg_claims: 0,
+            claims: Vec::with_capacity(4),
+            commit_holder: None,
+        });
+        Ok(match esc.check_and_add(owner, pid, delta) {
+            Some((pos_added, neg_added)) => {
+                state.rows.insert(key, LockHolders::Escrow(esc));
+                EscrowClaimOutcome::Claimed { pos_added, neg_added }
+            }
+            None => EscrowClaimOutcome::Fallback,
+        })
+    }
+
+    /// Release an uncommitted escrow claim (rollback, savepoint rewind, or own-read upgrade).
+    pub(crate) fn release_escrow_claim(
+        &self,
+        owner: u64,
+        key: RowKey,
+        pos_added: i128,
+        neg_added: i128,
+        remove_owner: bool,
+    ) {
+        let shard = self.shard(key);
+        let mut state = shard.state.lock();
+        let mut owner_removed = false;
+        let mut remove_entry = false;
+        if let Some(LockHolders::Escrow(esc)) = state.rows.get_mut(&key) {
+            esc.sum_pos_claims = (esc.sum_pos_claims - pos_added).max(0);
+            esc.sum_neg_claims = (esc.sum_neg_claims - neg_added).min(0);
+            if remove_owner {
+                if let Some(pos) = esc.claims.iter().position(|&(h, _)| h == owner) {
+                    esc.claims.swap_remove(pos);
+                    owner_removed = true;
+                }
+            }
+            if esc.claims.is_empty() && esc.commit_holder.is_none() {
+                remove_entry = true;
+            }
+        }
+        if remove_entry {
+            state.rows.remove(&key);
+        }
+        if owner_removed && state.waiting > 0 && (remove_entry || state.waiters.iter().any(|w| w.key == key)) {
+            shard.released.notify_all();
+        }
+    }
+
+    #[inline]
+    fn try_acquire_escrow_commit_in_shard(
+        state: &mut ShardState,
+        owner: u64,
+        pid: i32,
+        key: RowKey,
+        expected_non_escrow_epoch: u64,
+        schema_gen: u64,
+    ) -> EscrowCommitTry {
+        match state.rows.get_mut(&key) {
+            Some(LockHolders::Exclusive { owner: h, .. }) if *h == owner => return EscrowCommitTry::Acquired(None),
+            Some(LockHolders::Exclusive { .. } | LockHolders::Shared(_)) => return EscrowCommitTry::Busy,
+            Some(LockHolders::Escrow(esc)) => {
+                if esc.commit_holder.is_some_and(|(h, _)| h != owner) {
+                    return EscrowCommitTry::Busy;
+                }
+                esc.commit_holder = Some((owner, pid));
+            }
+            None => {
+                // Defensive: re-create minimal holder if somehow missing.
+                state.rows.insert(
+                    key,
+                    LockHolders::Escrow(Box::new(EscrowHoldState {
+                        col_idx: 0,
+                        is_int4: false,
+                        committed_val: 0,
+                        sum_pos_claims: 0,
+                        sum_neg_claims: 0,
+                        claims: vec![(owner, pid)],
+                        commit_holder: Some((owner, pid)),
+                    })),
+                );
+            }
+        }
+        let cached = state
+            .escrow_cache
+            .get(&key)
+            .filter(|c| c.non_escrow_epoch == expected_non_escrow_epoch && c.schema_gen == schema_gen)
+            .map(|c| (c.tuple.clone(), c.raw_bytes.clone()));
+        EscrowCommitTry::Acquired(cached)
+    }
+
+    /// Acquire the short in-memory commit slot for an escrow transaction WITHOUT
+    /// waiting on other transactions' uncommitted `EscrowClaim`s. Returns `Some((tuple, raw))`
+    /// when `escrow_cache` hits for `(expected_non_escrow_epoch, schema_gen)`.
+    pub(crate) fn acquire_escrow_commit(
+        &self,
+        owner: u64,
+        key: RowKey,
+        table: &str,
+        row_id: u64,
+        expected_non_escrow_epoch: u64,
+        schema_gen: u64,
+        bounds: RowLockBounds,
+    ) -> Result<Option<(crate::Tuple, Vec<u8>)>> {
+        let pid = current_backend_pid();
+        let shard = self.shard(key);
+        {
+            let mut state = shard.state.lock();
+            if let EscrowCommitTry::Acquired(cached) = Self::try_acquire_escrow_commit_in_shard(
+                &mut state,
+                owner,
+                pid,
+                key,
+                expected_non_escrow_epoch,
+                schema_gen,
+            ) {
+                return Ok(cached);
+            }
+        }
+
+        for _ in 0..24 {
+            std::hint::spin_loop();
+            let mut state = shard.state.lock();
+            if let EscrowCommitTry::Acquired(cached) = Self::try_acquire_escrow_commit_in_shard(
+                &mut state,
+                owner,
+                pid,
+                key,
+                expected_non_escrow_epoch,
+                schema_gen,
+            ) {
+                return Ok(cached);
+            }
+        }
+
+        self.contended.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let wait_started_us = now_unix_micros();
+        let statement_deadline = bounds.statement_deadline;
+        let _wait_event = crate::session::scoped::SessionScopedState::enter_current_wait("Lock", "tuple");
+        crate::runtime_offload::off_worker(|| {
+            let mut state = shard.state.lock();
+            state.waiters.push(RowWaiter {
+                owner,
+                pid,
+                key,
+                table_name: table.to_string(),
+                row_id,
+                mode: RowLockMode::Update,
+                wait_start_us: wait_started_us,
+                escrow_commit: true,
+            });
+            let mut last_recorded_blocker: Option<u64> = None;
+            let outcome = loop {
+                if let EscrowCommitTry::Acquired(cached) = Self::try_acquire_escrow_commit_in_shard(
+                    &mut state,
+                    owner,
+                    pid,
+                    key,
+                    expected_non_escrow_epoch,
+                    schema_gen,
+                ) {
+                    break Ok(cached);
+                }
+                let blocker = match state.rows.get(&key) {
+                    Some(LockHolders::Exclusive { owner: h, .. }) if *h != owner => Some(*h),
+                    Some(LockHolders::Shared(list)) => list.iter().map(|&(h, _)| h).find(|&h| h != owner),
+                    Some(LockHolders::Escrow(esc)) => esc.commit_holder.map(|(h, _)| h).filter(|&h| h != owner),
+                    _ => None,
+                };
+                let Some(first_blocker) = blocker else {
+                    continue;
+                };
+                if self.held_by_this_thread(first_blocker) {
+                    break Err(Error::row_held_by_this_threads_transaction(table, row_id));
+                }
+                if let Some(scoped) = crate::session_scoped_state_tls() {
+                    if scoped.is_terminated() {
+                        let _ = crate::session_take_cancel_request();
+                        break Err(Error::query_execution(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE));
+                    }
+                }
+                if crate::session_take_cancel_request() {
+                    break Err(Error::query_cancelled(format!(
+                        "canceling statement due to user request while waiting for an escrow commit on a row of table {table}"
+                    )));
+                }
+                let waited = started.elapsed();
+                if waited >= bounds.lock_timeout {
+                    break Err(Error::row_lock_timeout(table, row_id, waited));
+                }
+                if waited >= Duration::from_millis(2) && last_recorded_blocker != Some(first_blocker) {
+                    if self.closes_cycle(owner, first_blocker) {
+                        self.deadlocks.fetch_add(1, Ordering::Relaxed);
+                        break Err(Error::deadlock(format!(
+                            "detected deadlock waiting for escrow commit on row {row_id} of table {table}"
+                        )));
+                    }
+                    last_recorded_blocker = Some(first_blocker);
+                }
+                let mut tick = WAIT_TICK.min(bounds.lock_timeout.saturating_sub(waited));
+                if let Some(deadline) = statement_deadline {
+                    tick = tick.min(deadline.saturating_duration_since(Instant::now()));
+                }
+                state.waiting += 1;
+                let _ = shard.released.wait_for(&mut state, tick);
+                state.waiting = state.waiting.saturating_sub(1);
+            };
+            if let Some(pos) = state.waiters.iter().position(|w| w.owner == owner && w.key == key) {
+                state.waiters.swap_remove(pos);
+            }
+            if outcome.is_err() && state.waiting > 0 {
+                shard.released.notify_all();
+            }
+            drop(state);
+            if last_recorded_blocker.is_some() {
+                self.waits_for.lock().remove(&owner);
+            }
+            outcome
+        })
+    }
+
+    /// Settle an escrow commit after its `WriteBatch` either succeeded or aborted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_escrow_commit(
+        &self,
+        owner: u64,
+        key: RowKey,
+        pos_added: i128,
+        neg_added: i128,
+        committed_update: Option<(u64, u64, usize, bool, i64, crate::Tuple, Vec<u8>)>,
+    ) {
+        let shard = self.shard(key);
+        let mut state = shard.state.lock();
+        let mut remove_entry = false;
+        let mut invalidate_cache = false;
+        let mut update_cache: Option<CachedEscrowRow> = None;
+
+        if let Some(LockHolders::Escrow(esc)) = state.rows.get_mut(&key) {
+            if esc.commit_holder.is_some_and(|(h, _)| h == owner) {
+                esc.commit_holder = None;
+            }
+            if let Some(pos) = esc.claims.iter().position(|&(h, _)| h == owner) {
+                esc.claims.swap_remove(pos);
+            }
+            esc.sum_pos_claims = (esc.sum_pos_claims - pos_added).max(0);
+            esc.sum_neg_claims = (esc.sum_neg_claims - neg_added).min(0);
+            if let Some((non_escrow_epoch, schema_gen, col_idx, is_int4, new_val, tuple, raw_bytes)) = committed_update
+            {
+                esc.committed_val = new_val;
+                update_cache = Some(CachedEscrowRow {
+                    non_escrow_epoch,
+                    schema_gen,
+                    col_idx,
+                    is_int4,
+                    committed_val: new_val,
+                    tuple,
+                    raw_bytes,
+                });
+            } else {
+                invalidate_cache = true;
+            }
+            if esc.claims.is_empty() && esc.commit_holder.is_none() {
+                remove_entry = true;
+            }
+        }
+
+        if let Some(cached) = update_cache {
+            if state.escrow_cache.len() >= ESCROW_SHARD_CACHE_CAP && !state.escrow_cache.contains_key(&key) {
+                state.escrow_cache.clear();
+            }
+            state.escrow_cache.insert(key, cached);
+        } else if invalidate_cache {
+            state.escrow_cache.remove(&key);
+        }
+
+        if remove_entry {
+            state.rows.remove(&key);
+        }
+        if state.waiting > 0 {
+            if !remove_entry && state.waiters.iter().all(|w| w.escrow_commit && w.key == key) {
+                shard.released.notify_one();
+            } else {
+                shard.released.notify_all();
+            }
+        }
     }
 }
 

@@ -438,7 +438,9 @@ mod txn_control_classifier_tests {
 
 use super::auth::{AuthManager, AuthMethod, ScramAuthState, ScramProofError};
 use super::catalog::PgCatalog;
-use super::messages::{AuthenticationMessage, BackendMessage, FieldDescription, FrontendMessage, TransactionStatus};
+use super::messages::{
+    AuthenticationMessage, BackendMessage, BackendMessageType, FieldDescription, FrontendMessage, TransactionStatus,
+};
 use super::prepared::PreparedStatementManager;
 use super::ssl::SecureConnection;
 use super::timeouts::{format_guc_duration_ms, ConnectionTimeouts, SessionActivity, GUC_DURATION_UNITS_HINT};
@@ -3330,8 +3332,7 @@ where
                 self.emit_pending_session_notices().await?;
                 self.transaction_status = TransactionStatus::InTransaction;
             }
-            self.send_command_complete("BEGIN").await?;
-            self.send_ready_for_query().await?;
+            self.send_command_complete_and_ready("BEGIN").await?;
             return Ok(());
         } else if starts_with_icase(trimmed, "MERGE ") && EmbeddedDatabase::is_branch_binding_statement(trimmed) {
             let session_id = self.session_id;
@@ -3853,8 +3854,7 @@ where
             } else if self.transaction_status == TransactionStatus::Failed {
                 self.rollback_failed_transaction_for_recovery()?;
                 self.transaction_status = TransactionStatus::Idle;
-                self.send_command_complete("ROLLBACK").await?;
-                self.send_ready_for_query().await?;
+                self.send_command_complete_and_ready("ROLLBACK").await?;
                 return Ok(());
             } else {
                 self.send_message(BackendMessage::NoticeResponse {
@@ -3883,8 +3883,7 @@ where
                 TransactionStatus::Idle
             };
             // PostgreSQL reports `END` with the COMMIT tag.
-            self.send_command_complete("COMMIT").await?;
-            self.send_ready_for_query().await?;
+            self.send_command_complete_and_ready("COMMIT").await?;
             return Ok(());
         } else if let Some(TxnControl::Rollback { chain }) = txn_control {
             // `ROLLBACK`, and its synonym `ABORT`. Handle rollback even if no
@@ -3917,8 +3916,7 @@ where
                 TransactionStatus::Idle
             };
             // PostgreSQL reports `ABORT` with the ROLLBACK tag.
-            self.send_command_complete("ROLLBACK").await?;
-            self.send_ready_for_query().await?;
+            self.send_command_complete_and_ready("ROLLBACK").await?;
             return Ok(());
         } else if let Some(target) = Self::parse_discard_target(trimmed) {
             // Item 5: DISCARD resets session state without a reconnect, so a
@@ -5856,6 +5854,36 @@ where
         }
         self.send_message(BackendMessage::CommandComplete { tag: tag.to_string() })
             .await
+    }
+
+    pub(super) async fn send_command_complete_and_ready(&mut self, tag: &str) -> Result<()> {
+        if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
+            return Err(Error::transaction(unconfirmed));
+        }
+        if !self.suppress_ready_for_query
+            && !crate::session::scoped::statement_notices_pending()
+            && (self.transaction_status != TransactionStatus::Idle || self.notify_mailbox.is_none())
+        {
+            let frame_len = 4usize.saturating_add(tag.len()).saturating_add(1);
+            if let Ok(frame_len_i32) = i32::try_from(frame_len) {
+                self.write_buf.clear();
+                self.write_buf.put_u8(BackendMessageType::CommandComplete as u8);
+                self.write_buf.put_i32(frame_len_i32);
+                self.write_buf.extend_from_slice(tag.as_bytes());
+                self.write_buf.put_u8(0);
+                self.encode_changed_shard_parameter_status();
+                self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                self.write_buf.put_i32(5);
+                self.write_buf.put_u8(self.transaction_status as u8);
+                self.stream
+                    .write_all(&self.write_buf)
+                    .await
+                    .map_err(|e| Error::network(format!("Failed to send message: {}", e)))?;
+                return self.flush().await;
+            }
+        }
+        self.send_command_complete(tag).await?;
+        self.send_ready_for_query().await
     }
 
     /// Send error response (ErrorResponse only, no trailing ReadyForQuery)
@@ -8439,7 +8467,10 @@ pub fn sqlstate_for_error(error: &Error) -> &'static str {
                 sqlstate::INTEGRITY_CONSTRAINT_VIOLATION // 23000
             }
         }
-        Error::SqlParse(_) => sqlstate::SYNTAX_ERROR,            // 42601
+        Error::SqlParse(_) => sqlstate::SYNTAX_ERROR, // 42601
+        Error::TypeConversion(message) if message.contains("out of range") => {
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE // 22003
+        }
         Error::TypeConversion(_) => sqlstate::DATATYPE_MISMATCH, // 42804
         // Typed write-write conflict (pessimistic row-lock timeout,
         // storage/lock_manager.rs): a retriable serialization failure, like the
@@ -8741,6 +8772,9 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
     if lower.starts_with("division by zero") {
         return sqlstate::DIVISION_BY_ZERO; // 22012
+    }
+    if lower.contains("integer out of range") || lower.contains("arithmetic overflow") {
+        return sqlstate::NUMERIC_VALUE_OUT_OF_RANGE; // 22003
     }
     let not_found = lower.contains("not found") || lower.contains("does not exist") || lower.contains("doesn't exist");
 

@@ -16,6 +16,7 @@ use dashmap::DashMap;
 use parking_lot::{Condvar, Mutex};
 use rand::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{trace, warn};
@@ -224,7 +225,7 @@ impl LockState {
 #[derive(Debug)]
 pub struct LockGuard {
     /// Unique identifier for this lock
-    pub lock_id: String,
+    pub lock_id: Arc<str>,
     /// Transaction holding this lock
     pub transaction_id: u64,
     /// Reference to lock manager for release on drop
@@ -251,12 +252,12 @@ impl Drop for LockGuard {
 impl Clone for LockGuard {
     fn clone(&self) -> Self {
         if let Some(ref mgr) = self.lock_manager {
-            if let Some(mut state) = mgr.locks.get_mut(&self.lock_id) {
+            if let Some(mut state) = mgr.locks.get_mut(&*self.lock_id) {
                 state.duplicate_acquisition(self.transaction_id);
             }
         }
         Self {
-            lock_id: self.lock_id.clone(),
+            lock_id: Arc::clone(&self.lock_id),
             transaction_id: self.transaction_id,
             lock_manager: self.lock_manager.clone(),
         }
@@ -265,7 +266,7 @@ impl Clone for LockGuard {
 
 impl LockGuard {
     /// Create a new lock guard
-    fn new(lock_id: String, transaction_id: u64, lock_manager: Arc<LockManager>) -> Self {
+    fn new(lock_id: Arc<str>, transaction_id: u64, lock_manager: Arc<LockManager>) -> Self {
         Self {
             lock_id,
             transaction_id,
@@ -274,9 +275,9 @@ impl LockGuard {
     }
 
     /// Create a dummy lock guard (for tests or internal use)
-    pub fn dummy(lock_id: String, transaction_id: u64) -> Self {
+    pub fn dummy(lock_id: impl Into<Arc<str>>, transaction_id: u64) -> Self {
         Self {
-            lock_id,
+            lock_id: lock_id.into(),
             transaction_id,
             lock_manager: None,
         }
@@ -382,9 +383,11 @@ const LOCK_WAIT_STRIPES: usize = 64;
 /// Supports automatic deadlock detection and resolution with configurable timeouts.
 pub struct LockManager {
     /// Map of resource -> lock state (lock-free concurrent access)
-    locks: Arc<DashMap<String, LockState>>,
+    locks: Arc<DashMap<Arc<str>, LockState>>,
     /// Wait-for graph: transaction -> transactions it's waiting for
     wait_graph: Arc<DashMap<u64, Vec<u64>>>,
+    /// Number of transactions currently recorded in `wait_graph` (fast-path skip when 0)
+    active_waiters: Arc<AtomicUsize>,
     /// Striped condition variables waking lock waiters immediately on release
     wait_stripes: Arc<[(Mutex<u64>, Condvar); LOCK_WAIT_STRIPES]>,
     /// Lock acquisition timeout in milliseconds
@@ -416,6 +419,7 @@ impl LockManager {
         Self {
             locks: Arc::new(DashMap::new()),
             wait_graph: Arc::new(DashMap::new()),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
             wait_stripes,
             timeout_ms,
             retry_policy,
@@ -613,6 +617,37 @@ impl LockManager {
         })
     }
 
+    #[inline]
+    fn remove_from_wait_graph(&self, transaction_id: u64) {
+        if self.active_waiters.load(Ordering::Acquire) != 0 && self.wait_graph.remove(&transaction_id).is_some() {
+            self.active_waiters.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Update wait-for graph on conflict (without self-edges so a contended
+    /// upgrade does not trigger a false `txn -> txn` deadlock cycle).
+    #[inline]
+    fn try_acquire_in_state(
+        lock_state: &mut LockState,
+        transaction_id: u64,
+        lock_type: LockType,
+    ) -> std::result::Result<(), Vec<u64>> {
+        if lock_state.can_acquire(transaction_id, lock_type) {
+            lock_state.add_holder(transaction_id, lock_type);
+            lock_state.remove_waiter(transaction_id);
+            Ok(())
+        } else {
+            lock_state.add_waiter(transaction_id, lock_type);
+            let holders = lock_state
+                .holders
+                .iter()
+                .copied()
+                .filter(|holder| *holder != transaction_id)
+                .collect();
+            Err(holders)
+        }
+    }
+
     /// Try to acquire a lock without blocking
     ///
     /// Returns immediately with success or failure.
@@ -622,43 +657,26 @@ impl LockManager {
         transaction_id: u64,
         lock_type: LockType,
     ) -> Result<LockGuard> {
-        let mut lock_state = self.locks.entry(resource.to_string()).or_insert_with(LockState::new);
+        let key_arc: Arc<str> = Arc::from(resource);
+        let outcome = {
+            let mut entry = self.locks.entry(Arc::clone(&key_arc)).or_insert_with(LockState::new);
+            Self::try_acquire_in_state(&mut entry, transaction_id, lock_type)
+        };
 
-        // Check if we can acquire the lock
-        if lock_state.can_acquire(transaction_id, lock_type) {
-            // Acquire the lock
-            lock_state.add_holder(transaction_id, lock_type);
-
-            // Remove from waiters if present
-            lock_state.remove_waiter(transaction_id);
-
-            // Remove from wait graph
-            self.wait_graph.remove(&transaction_id);
-
-            Ok(LockGuard::new(resource.to_string(), transaction_id, Arc::clone(self)))
-        } else {
-            // Cannot acquire - add to waiters and update wait graph
-            lock_state.add_waiter(transaction_id, lock_type);
-
-            // Update wait-for graph: this transaction waits for all current
-            // holders OTHER than itself. A self-edge is never a wait — nothing
-            // it holds will be released by anyone but itself — but the DFS in
-            // `has_cycle` cannot tell the two apart and reports `txn -> txn` as
-            // a deadlock. The only way to reach this arm while already holding
-            // the lock is a contended Read -> Write upgrade, and there the real
-            // waiting is on the OTHER readers, which is what stays in the graph.
-            let holders: Vec<u64> = lock_state
-                .holders
-                .iter()
-                .copied()
-                .filter(|holder| *holder != transaction_id)
-                .collect();
-            self.wait_graph.insert(transaction_id, holders);
-
-            Err(Error::transaction(format!(
-                "Lock conflict on resource '{}': transaction {} waiting for {:?}",
-                resource, transaction_id, lock_type
-            )))
+        match outcome {
+            Ok(()) => {
+                self.remove_from_wait_graph(transaction_id);
+                Ok(LockGuard::new(key_arc, transaction_id, Arc::clone(self)))
+            }
+            Err(holders) => {
+                if self.wait_graph.insert(transaction_id, holders).is_none() {
+                    self.active_waiters.fetch_add(1, Ordering::AcqRel);
+                }
+                Err(Error::transaction(format!(
+                    "Lock conflict on resource '{}': transaction {} waiting for {:?}",
+                    resource, transaction_id, lock_type
+                )))
+            }
         }
     }
 
@@ -703,7 +721,7 @@ impl LockManager {
         }
 
         // Remove from wait graph
-        self.wait_graph.remove(&transaction_id);
+        self.remove_from_wait_graph(transaction_id);
 
         if notify_waiters {
             self.notify_waiters_for(resource);
@@ -824,15 +842,15 @@ impl LockManager {
     /// once. Only the ordinary guard-drop path decrements one at a time.
     fn cleanup_transaction(&self, transaction_id: u64) {
         // Remove from wait graph
-        self.wait_graph.remove(&transaction_id);
+        self.remove_from_wait_graph(transaction_id);
 
         // Remove from all lock states
-        let keys: Vec<String> = self.locks.iter().map(|entry| entry.key().clone()).collect();
+        let keys: Vec<Arc<str>> = self.locks.iter().map(|entry| Arc::clone(entry.key())).collect();
         let mut notify_keys = Vec::new();
 
         for key in keys {
             let mut released_with_waiters = false;
-            if let Some(mut lock_state) = self.locks.get_mut(&key) {
+            if let Some(mut lock_state) = self.locks.get_mut(&*key) {
                 let was_holder = lock_state.holders.contains(&transaction_id);
                 lock_state.remove_holder(transaction_id);
                 lock_state.remove_waiter(transaction_id);
@@ -841,7 +859,7 @@ impl LockManager {
                 // Clean up empty lock entries
                 if lock_state.holders.is_empty() && lock_state.waiters.is_empty() {
                     drop(lock_state);
-                    self.locks.remove(&key);
+                    self.locks.remove(&*key);
                 }
             }
             if released_with_waiters {
@@ -934,6 +952,7 @@ impl Clone for LockManager {
         Self {
             locks: Arc::clone(&self.locks),
             wait_graph: Arc::clone(&self.wait_graph),
+            active_waiters: Arc::clone(&self.active_waiters),
             wait_stripes: Arc::clone(&self.wait_stripes),
             timeout_ms: self.timeout_ms,
             retry_policy: self.retry_policy,

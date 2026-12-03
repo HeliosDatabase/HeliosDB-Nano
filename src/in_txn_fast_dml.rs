@@ -551,6 +551,109 @@ impl EmbeddedDatabase {
             .map(|res| res.map(|(rows, _)| rows))
     }
 
+    fn try_escrow_param_update(
+        &self,
+        spec: &crate::FastParamUpdateSpec,
+        row_id: u64,
+        pk_ref: &Value,
+        params: &[Value],
+        txn: &storage::Transaction,
+    ) -> Option<Result<u64>> {
+        let esc = spec.escrow_arith.as_ref()?;
+        if txn.records_dirty_history()
+            || txn.has_write_set_or_insert_for_row(&spec.table_name, row_id)
+            || self
+                .storage
+                .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
+        {
+            return None;
+        }
+        let row_locks = self.storage.row_locks();
+        if row_locks.is_read_after_write_table(&spec.table_name)
+            && !txn.has_savepoints()
+            && !txn.has_staged_delta_for_row(&spec.table_name, row_id)
+            && !row_locks.is_row_locked_by_other(&spec.table_name, row_id, txn.transaction_id())
+        {
+            return None;
+        }
+        let delta_val = match Self::fast_eval_param_expr(&esc.delta_expr, params)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if matches!(delta_val, Value::Null) {
+            return None;
+        }
+        let raw_delta = match delta_val {
+            Value::Int2(v) => i64::from(v),
+            Value::Int4(v) => i64::from(v),
+            Value::Int8(v) => v,
+            _ => return None,
+        };
+        let delta = if esc.negate {
+            raw_delta.checked_neg()?
+        } else {
+            raw_delta
+        };
+        let schema_gen = self.storage.schema_generation();
+        let outcome = match row_locks.try_claim_escrow(
+            txn.transaction_id(),
+            &spec.table_name,
+            row_id,
+            esc.col_idx,
+            esc.is_int4,
+            delta,
+            schema_gen,
+            || {
+                let Some((row, raw)) =
+                    self.storage
+                        .get_row_by_id_for_write_with_raw(&spec.table_name, row_id, &spec.schema)?
+                else {
+                    return Ok(None);
+                };
+                if !Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, pk_ref) {
+                    return Ok(Some((row, raw, None)));
+                }
+                let maybe_val = match row.values.get(esc.col_idx) {
+                    Some(Value::Int4(v)) if esc.is_int4 => Some(i64::from(*v)),
+                    Some(Value::Int8(v)) if !esc.is_int4 => Some(*v),
+                    _ => None,
+                };
+                Ok(Some((row, raw, maybe_val)))
+            },
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => return Some(Err(e)),
+        };
+        match outcome {
+            storage::row_locks::EscrowClaimOutcome::Claimed { pos_added, neg_added } => {
+                let delta_rec = storage::StagedEscrowDelta {
+                    table_name: spec.table_name.clone(),
+                    schema: Arc::clone(&spec.schema),
+                    row_id,
+                    col_idx: esc.col_idx,
+                    is_int4: esc.is_int4,
+                    delta,
+                    pos_added,
+                    neg_added,
+                    schema_gen,
+                };
+                if let Err(e) = txn.stage_escrow_delta(delta_rec) {
+                    row_locks.release_escrow_claim(
+                        txn.transaction_id(),
+                        storage::row_locks::RowKey::new(&spec.table_name, row_id),
+                        pos_added,
+                        neg_added,
+                        true,
+                    );
+                    return Some(Err(e));
+                }
+                Some(Ok(1))
+            }
+            storage::row_locks::EscrowClaimOutcome::RowMissing => Some(Ok(0)),
+            storage::row_locks::EscrowClaimOutcome::Fallback => None,
+        }
+    }
+
     /// Fast `READ COMMITTED` in-transaction PK `UPDATE` (`BEGIN; UPDATE ... WHERE pk = $1; ...`).
     /// Acquires `txn.lock_row` *before* reading the row so contended hot rows (`pgbench_branches`)
     /// read storage only once under the lock, and checks `txn.staged_row_state` first in `O(1)`.
@@ -561,8 +664,7 @@ impl EmbeddedDatabase {
         params: &[Value],
         txn: &storage::Transaction,
     ) -> Option<Result<u64>> {
-        if txn.has_savepoints()
-            || txn.validates_writes()
+        if txn.validates_writes()
             || txn.serializable_txn().is_some()
             || txn.is_read_only_mode()
             || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
@@ -618,6 +720,15 @@ impl EmbeddedDatabase {
         };
         if row_id == 0 || txn.is_row_masked_by_ddl(&spec.table_name, row_id) {
             return None;
+        }
+        if let Some(res) = self.try_escrow_param_update(&spec, row_id, pk_ref, params, txn) {
+            return Some(res);
+        }
+        if txn.has_savepoints() {
+            return None;
+        }
+        if let Err(e) = txn.promote_escrow_for_row(&spec.table_name, row_id) {
+            return Some(Err(e));
         }
 
         // Probe `txn`'s own write-set / insert-log before taking a row lock so
@@ -703,6 +814,7 @@ impl EmbeddedDatabase {
                 &assignment.col_name,
                 assignment.col_idx,
                 &existing_row,
+                params,
             ) {
                 match val_res {
                     Ok(v) => v,

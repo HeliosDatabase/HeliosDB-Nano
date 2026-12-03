@@ -10,6 +10,7 @@ use super::dirty_tracker::DirtyTracker;
 use super::lock_manager::{LockGuard, LockManager, LockType};
 use super::tde;
 use super::time_travel::SnapshotManager;
+use super::wal::WalOperationRef;
 use super::write_gate::WriteGate;
 use super::{Key, Snapshot, SnapshotId, WalOperation, WriteAheadLog};
 use crate::crypto::KeyManager;
@@ -461,6 +462,52 @@ pub struct Transaction {
     rc_snapshot_stale: AtomicBool,
     /// O(1) decoded cache of the most recent staged tuple (`2-Stmt RaW` avoids bincode::deserialize).
     last_staged_tuple: parking_lot::Mutex<Option<(Vec<u8>, crate::Tuple)>>,
+    /// Uncommitted commutative arithmetic claims held via O'Neil's Escrow method.
+    staged_deltas: parking_lot::Mutex<Vec<StagedEscrowDelta>>,
+    /// Lock-free fast-path indicator mirroring `!self.staged_deltas.lock().is_empty()`.
+    has_staged_deltas: AtomicBool,
+    stmt_deltas_mark: AtomicUsize,
+    /// Escrow deltas materialized at commit time awaiting settlement after WAL/WriteBatch finish.
+    escrow_commits: parking_lot::Mutex<Vec<MaterializedEscrowCommit>>,
+    /// Tables modified by non-escrow writes in this transaction (bumps `non_escrow_epochs`).
+    non_escrow_tables: parking_lot::Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StagedEscrowDelta {
+    pub table_name: String,
+    pub schema: Arc<crate::Schema>,
+    pub row_id: u64,
+    pub col_idx: usize,
+    pub is_int4: bool,
+    pub delta: i64,
+    pub pos_added: i128,
+    pub neg_added: i128,
+    pub schema_gen: u64,
+}
+
+#[derive(Clone, Debug)]
+struct MaterializedEscrowCommit {
+    key: super::row_locks::RowKey,
+    pos_added: i128,
+    neg_added: i128,
+    expected_non_escrow_epoch: u64,
+    schema_gen: u64,
+    col_idx: usize,
+    is_int4: bool,
+    new_val: i64,
+    new_tuple: crate::Tuple,
+    new_raw: Vec<u8>,
+}
+
+fn escrow_data_key(table_name: &str, row_id: u64) -> Key {
+    let mut key = Vec::with_capacity(6 + table_name.len() + 20);
+    key.extend_from_slice(b"data:");
+    key.extend_from_slice(table_name.as_bytes());
+    key.push(b':');
+    let mut itoa_buf = itoa::Buffer::new();
+    key.extend_from_slice(itoa_buf.format(row_id).as_bytes());
+    key
 }
 
 thread_local! {
@@ -612,6 +659,7 @@ impl Drop for Transaction {
         // Spec R5.4: the rows this transaction locked, unless a `RowLockHold` keeps
         // them for its caller's undo.
         if Arc::strong_count(&self.held_rows) == 1 {
+            self.release_all_escrow_state();
             self.release_row_locks();
         }
         if self.bound_to_thread.load(Ordering::Acquire) {
@@ -1238,6 +1286,7 @@ pub struct TransactionSavepointSnapshot {
     /// Spec R5.4 (review F9): how many rows the transaction held locked
     /// ([`Transaction::release_row_locks_after_savepoint`]).
     row_locks_len: usize,
+    staged_deltas_len: usize,
     noted_shard_writes: Option<crate::shard::guard::NotedShardWrites>,
 }
 
@@ -1364,6 +1413,11 @@ impl Transaction {
             noted_shard_writes: parking_lot::Mutex::new(None),
             rc_snapshot_stale: AtomicBool::new(false),
             last_staged_tuple: parking_lot::Mutex::new(None),
+            staged_deltas: parking_lot::Mutex::new(Vec::new()),
+            has_staged_deltas: AtomicBool::new(false),
+            stmt_deltas_mark: AtomicUsize::new(0),
+            escrow_commits: parking_lot::Mutex::new(Vec::new()),
+            non_escrow_tables: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -1674,6 +1728,7 @@ impl Transaction {
         let Some(set) = &self.row_locks else {
             return Ok(false);
         };
+        self.promote_escrow_for_row(table, row_id)?;
         let acquired = set
             .locks
             .lock(self.transaction_id, table, row_id, set.table_locks.row_lock_bounds())?;
@@ -1725,6 +1780,9 @@ impl Transaction {
         let Some(set) = &self.row_locks else {
             return Ok(true);
         };
+        if branch_level.is_none() {
+            self.promote_escrow_for_row(table, row_id)?;
+        }
         let key = match branch_level {
             Some(level) => super::row_locks::RowKey::on_level(level, table, row_id),
             None => super::row_locks::RowKey::new(table, row_id),
@@ -1863,6 +1921,24 @@ impl Transaction {
         let Some(set) = &self.row_locks else {
             return;
         };
+        let escrow_commits = std::mem::take(&mut *self.escrow_commits.lock());
+        for mc in escrow_commits {
+            set.locks.finish_escrow_commit(
+                self.transaction_id,
+                mc.key,
+                mc.pos_added,
+                mc.neg_added,
+                Some((
+                    mc.expected_non_escrow_epoch,
+                    mc.schema_gen,
+                    mc.col_idx,
+                    mc.is_int4,
+                    mc.new_val,
+                    mc.new_tuple,
+                    mc.new_raw,
+                )),
+            );
+        }
         let keys = std::mem::take(&mut *self.held_rows.lock());
         if !keys.is_empty() {
             set.locks.unlock_all(self.transaction_id, &keys);
@@ -1883,11 +1959,12 @@ impl Transaction {
     fn fresh_commit_timestamp(&self) -> Option<u64> {
         // Not for a transaction that cannot commit: `commit_with_timestamp` refuses it
         // before it would end an announcement made here.
-        if !self.is_active() || (self.held_rows.lock().is_empty() && !self.has_staged_row_writes()) {
+        let no_held_rows = self.held_rows.lock().is_empty() && self.escrow_commits.lock().is_empty();
+        if !self.is_active() || (no_held_rows && !self.has_staged_row_writes()) {
             return None;
         }
         let set = self.row_locks.as_ref()?;
-        let hold_empty = self.held_rows.lock().is_empty();
+        let hold_empty = self.held_rows.lock().is_empty() && self.escrow_commits.lock().is_empty();
         let (ts, ()) = set.clock.allocate_with(|ts| {
             if hold_empty {
                 self.announce_insert_commit(ts);
@@ -2353,6 +2430,11 @@ impl Transaction {
             noted_shard_writes: parking_lot::Mutex::new(None),
             rc_snapshot_stale: AtomicBool::new(false),
             last_staged_tuple: parking_lot::Mutex::new(None),
+            staged_deltas: parking_lot::Mutex::new(Vec::new()),
+            has_staged_deltas: AtomicBool::new(false),
+            stmt_deltas_mark: AtomicUsize::new(0),
+            escrow_commits: parking_lot::Mutex::new(Vec::new()),
+            non_escrow_tables: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -2420,8 +2502,13 @@ impl Transaction {
             match self.isolation_level {
                 IsolationLevel::RepeatableRead | IsolationLevel::Serializable => {
                     // Acquire read lock to prevent non-repeatable reads
-                    let key_str = String::from_utf8_lossy(key).to_string();
-                    let lock_guard = lock_mgr.acquire_lock(&key_str, self.transaction_id, LockType::Read)?;
+                    let lock_guard = match std::str::from_utf8(key) {
+                        Ok(key_str) => lock_mgr.acquire_lock(key_str, self.transaction_id, LockType::Read)?,
+                        Err(_) => {
+                            let key_str = String::from_utf8_lossy(key);
+                            lock_mgr.acquire_lock(&key_str, self.transaction_id, LockType::Read)?
+                        }
+                    };
 
                     // Store lock guard for automatic release on commit/rollback
                     self.acquired_locks.write().push(lock_guard);
@@ -2464,7 +2551,9 @@ impl Transaction {
                     return Ok(StagedValue::Put(logged_value.clone()));
                 }
             }
-            return Ok(StagedValue::Nothing);
+            drop(log);
+            let deltas_cap = self.stmt_deltas_mark.load(Ordering::Acquire);
+            return self.read_escrow_staged_value(key, Some(deltas_cap));
         }
 
         // Lock-free write set lookup using DashMap
@@ -2481,7 +2570,7 @@ impl Transaction {
             }
         }
 
-        Ok(StagedValue::Nothing)
+        self.read_escrow_staged_value(key, None)
     }
 
     /// Read a versioned value at the transaction's snapshot timestamp
@@ -2633,6 +2722,13 @@ impl Transaction {
         self.enroll_staged_key(&key)?;
         self.invalidate_last_staged_tuple(&key);
         self.record_stmt_shadow(&key);
+        if self.has_staged_deltas.load(Ordering::Acquire) {
+            if let Some((_, table, row_id)) =
+                parse_txn_row_key(&key).filter(|(lvl, _, _)| *lvl == super::table_locks::MAIN_LEVEL)
+            {
+                self.promote_escrow_for_row(table, row_id)?;
+            }
+        }
 
         if let Some(table) = key.strip_prefix(b"counter:") {
             let table = std::str::from_utf8(table).map_err(|_| Error::storage("invalid row counter table name"))?;
@@ -2643,8 +2739,13 @@ impl Transaction {
 
         // Acquire write lock (all isolation levels require write locks)
         if let Some(ref lock_mgr) = self.lock_manager {
-            let key_str = String::from_utf8_lossy(&key).to_string();
-            let lock_guard = lock_mgr.acquire_lock(&key_str, self.transaction_id, LockType::Write)?;
+            let lock_guard = match std::str::from_utf8(&key) {
+                Ok(key_str) => lock_mgr.acquire_lock(key_str, self.transaction_id, LockType::Write)?,
+                Err(_) => {
+                    let key_str = String::from_utf8_lossy(&key);
+                    lock_mgr.acquire_lock(&key_str, self.transaction_id, LockType::Write)?
+                }
+            };
 
             // Store lock guard for automatic release on commit/rollback
             self.acquired_locks.write().push(lock_guard);
@@ -2685,9 +2786,10 @@ impl Transaction {
 
     /// Stage a fast INSERT data row without the per-row DashMap overhead.
     ///
-    /// This is used only for embedded explicit-transaction fast INSERT paths.
-    /// Session transactions still use `put()` so lock and dirty tracking remain
-    /// unchanged.
+    /// Newly allocated engine `row_id`s are never shared with pre-existing rows,
+    /// so session transactions (when no savepoint is active and history-level
+    /// dirty tracking is disabled) stage directly into `insert_log` without a
+    /// redundant `LockManager` acquisition or per-row `DashMap` entry.
     pub fn put_insert_fast(&self, key: Key, value: Vec<u8>) -> Result<()> {
         let state_value = self.state.load(Ordering::Acquire);
         let state = TransactionState::from_u8(state_value);
@@ -2698,12 +2800,21 @@ impl Transaction {
             return Err(Error::read_only_sql_transaction("write"));
         }
 
-        if self.lock_manager.is_some() || self.dirty_tracker.is_some() {
+        if key.starts_with(b"counter:")
+            || key.starts_with(b"dict:")
+            || self.has_savepoints()
+            || self
+                .dirty_tracker
+                .as_ref()
+                .is_some_and(|tracker| tracker.records_history())
+        {
             return self.put(key, value);
         }
 
-        if key.starts_with(b"counter:") || key.starts_with(b"dict:") {
-            return self.put(key, value);
+        if let Some(ref tracker) = self.dirty_tracker {
+            if key.starts_with(b"data:") {
+                tracker.mark_dirty_fast();
+            }
         }
 
         self.enroll_staged_key(&key)?;
@@ -2752,6 +2863,12 @@ impl Transaction {
             }
             self.written_tables.insert(table_name.to_string());
         }
+        {
+            let mut ne = self.non_escrow_tables.lock();
+            if !ne.iter().any(|t| t == table_name) {
+                ne.push(table_name.to_string());
+            }
+        }
 
         let mut stages = self.row_counter_stages.write();
         if let Some(current) = stages.get_mut(table_name) {
@@ -2782,6 +2899,13 @@ impl Transaction {
         self.enroll_staged_key(&key)?;
         self.invalidate_last_staged_tuple(&key);
         self.record_stmt_shadow(&key);
+        if self.has_staged_deltas.load(Ordering::Acquire) {
+            if let Some((_, table, row_id)) =
+                parse_txn_row_key(&key).filter(|(lvl, _, _)| *lvl == super::table_locks::MAIN_LEVEL)
+            {
+                self.promote_escrow_for_row(table, row_id)?;
+            }
+        }
 
         // R2.3: attribute the staged tombstone to its table (see `written_tables`).
         self.note_written_key(&key, StagedKey::Tombstone)?;
@@ -3266,7 +3390,7 @@ impl Transaction {
 
         // Iterate over DashMap entries
         let mut touches_columnar = false;
-        let has_held_row_locks = !self.held_rows.lock().is_empty();
+        let has_held_row_locks = !self.held_rows.lock().is_empty() || !self.escrow_commits.lock().is_empty();
         let has_pre_images = !self.pre_images.is_empty();
         for entry in self.write_set.iter() {
             let (key, value) = (entry.key(), entry.value());
@@ -3421,39 +3545,31 @@ impl Transaction {
         // over a later committed value. Explicit replay is a separate API.
         // Build the plan before the columnar stats guard; publication and ACK
         // occur after the data write and after inner storage guards release.
-        let mut wal_plan: Option<(Arc<RwLock<WriteAheadLog>>, Vec<WalOperation>, bool)> =
-            self.wal.as_ref().map(|wal| {
-                let ops = Self::collect_logical_wal_ops(
-                    &self.insert_log.read(),
-                    &self.write_set,
-                    &self.row_counter_stages.read(),
-                );
-                (Arc::clone(wal), ops, self.logical_wal_sync)
-            });
+        let mut wal_target: Option<Arc<RwLock<WriteAheadLog>>> = self.wal.as_ref().map(Arc::clone);
+        let mut derive_dml_wal = wal_target.is_some();
+        let mut wal_sync_flag = if derive_dml_wal { self.logical_wal_sync } else { false };
         // Spec R5.4: an autocommit statement whose staged rows were not logged as
         // they were staged (`log_staged_writes_at_commit`).
-        if wal_plan.is_none() && self.derive_wal_at_commit.load(Ordering::Acquire) {
+        if wal_target.is_none() && self.derive_wal_at_commit.load(Ordering::Acquire) {
             if let Some(wal) = &self.statement_wal {
-                let ops = Self::collect_logical_wal_ops(
-                    &self.insert_log.read(),
-                    &self.write_set,
-                    &self.row_counter_stages.read(),
-                );
-                if !ops.is_empty() {
-                    wal_plan = Some((Arc::clone(wal), ops, self.derive_wal_sync.load(Ordering::Acquire)));
+                if write_count > 0 {
+                    wal_target = Some(Arc::clone(wal));
+                    derive_dml_wal = true;
+                    wal_sync_flag = self.derive_wal_sync.load(Ordering::Acquire);
                 }
             }
         }
+        let mut captured_wal_ops: Vec<WalOperation> = Vec::new();
         if let Some(wal) = &self.statement_wal {
             if let Some((captured, wants_sync)) = wal.read().take_statement_capture(self.transaction_id) {
                 if !captured.is_empty() {
-                    match &mut wal_plan {
-                        Some((_, ops, sync)) => {
-                            ops.extend(captured);
-                            *sync |= wants_sync;
-                        }
-                        None => wal_plan = Some((Arc::clone(wal), captured, wants_sync)),
+                    if wal_target.is_none() {
+                        wal_target = Some(Arc::clone(wal));
+                        wal_sync_flag = wants_sync;
+                    } else {
+                        wal_sync_flag |= wants_sync;
                     }
+                    captured_wal_ops = captured;
                 }
             }
         }
@@ -3461,27 +3577,16 @@ impl Transaction {
         // commit (`log_on_commit`), after everything above — a TRUNCATE's
         // entry after the row deletes it staged.
         let on_commit = std::mem::take(&mut *self.commit_wal_ops.write());
-        if !on_commit.is_empty() {
-            match &mut wal_plan {
-                Some((_, ops, _)) => ops.extend(on_commit),
-                None => {
-                    if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
-                        wal_plan = Some((Arc::clone(wal), on_commit, self.logical_wal_sync));
-                    }
-                }
+        if !on_commit.is_empty() && wal_target.is_none() {
+            if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
+                wal_target = Some(Arc::clone(wal));
+                wal_sync_flag = self.logical_wal_sync;
             }
         }
-        if !ddl_wal_ops.is_empty() {
-            match &mut wal_plan {
-                Some((_, ops, _)) => {
-                    ddl_wal_ops.append(ops);
-                    *ops = ddl_wal_ops;
-                }
-                None => {
-                    if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
-                        wal_plan = Some((Arc::clone(wal), ddl_wal_ops, self.logical_wal_sync));
-                    }
-                }
+        if !ddl_wal_ops.is_empty() && wal_target.is_none() {
+            if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
+                wal_target = Some(Arc::clone(wal));
+                wal_sync_flag = self.logical_wal_sync;
             }
         }
 
@@ -3562,22 +3667,54 @@ impl Transaction {
         // sequential: the group fsync covers every byte written before it.
         let group_fsync = self.sync_commit && self.rocksdb_wal_enabled && self.group_committer.is_some();
 
-        // Stage the logical WAL entries into the commit batch (reserving their LSNs).
+        // Stage the logical WAL entries into the commit batch (reserving their LSNs)
+        // directly from borrowed staged buffers without per-entry Vec/String clones.
         let mut staged_wal = None;
         let mut wal_force_sync = false;
-        if let Some((wal, ops, sync)) = wal_plan {
-            if !ops.is_empty() {
+        if let Some(wal) = wal_target {
+            let insert_log_guard = derive_dml_wal.then(|| self.insert_log.read());
+            let counters_guard = derive_dml_wal.then(|| self.row_counter_stages.read());
+            let dml_count = match (&insert_log_guard, &counters_guard) {
+                (Some(insert_log), Some(counters)) => {
+                    Self::count_logical_wal_ops(insert_log, &self.write_set, counters)
+                }
+                _ => 0,
+            };
+            let op_count = ddl_wal_ops.len() + dml_count + captured_wal_ops.len() + on_commit.len();
+            if op_count > 0 {
                 let wal_guard = wal.read();
-                match wal_guard.stage(ops, &mut batch) {
+                let staged_res = wal_guard.stage_streaming(
+                    op_count,
+                    |push| {
+                        for op in &ddl_wal_ops {
+                            push(WalOperationRef::Owned(op))?;
+                        }
+                        if let (Some(insert_log), Some(counters)) = (&insert_log_guard, &counters_guard) {
+                            Self::stream_logical_wal_ops(insert_log, &self.write_set, counters, push)?;
+                        }
+                        for op in &captured_wal_ops {
+                            push(WalOperationRef::Owned(op))?;
+                        }
+                        for op in &on_commit {
+                            push(WalOperationRef::Owned(op))?;
+                        }
+                        Ok(())
+                    },
+                    &mut batch,
+                );
+                match staged_res {
                     Ok(Some(staged)) => {
-                        wal_force_sync = sync;
+                        wal_force_sync = wal_sync_flag;
                         staged_wal = Some((Arc::clone(&wal), staged));
                     }
                     Ok(None) => {}
                     Err(e) => {
                         drop(wal_guard);
+                        drop(insert_log_guard);
+                        drop(counters_guard);
                         self.retire_announcement(commit_ts);
                         self.acquired_locks.write().clear();
+                        self.release_all_escrow_state();
                         self.state.store(TransactionState::Aborted.to_u8(), Ordering::Release);
                         warn!(
                             txn_id = self.transaction_id,
@@ -3935,6 +4072,8 @@ impl Transaction {
                         .then(|| self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade))
                         .flatten();
                 let insert_log_guard = small_smfi_engine.as_ref().map(|_| self.insert_log.read());
+                let has_escrow_commits = !self.escrow_commits.lock().is_empty();
+                let non_escrow_guard = has_escrow_commits.then(|| self.non_escrow_tables.lock());
                 for table in self.written_tables.iter() {
                     let maintained = match (&small_smfi_engine, &insert_log_guard) {
                         (Some(engine), Some(log)) if engine.implicit_smfi().has_table(table.key()) => {
@@ -3942,7 +4081,16 @@ impl Transaction {
                         }
                         _ => false,
                     };
-                    if maintained {
+                    let escrow_only = non_escrow_guard
+                        .as_ref()
+                        .is_some_and(|ne| !ne.iter().any(|t| t == table.key()));
+                    if escrow_only {
+                        if maintained {
+                            set.locks.note_rows_changed_escrow_smfi_tracked(table.key());
+                        } else {
+                            set.locks.note_rows_changed_escrow_only(table.key());
+                        }
+                    } else if maintained {
                         set.locks.note_rows_changed_smfi_tracked(table.key());
                     } else {
                         set.locks.note_rows_changed(table.key());
@@ -3952,9 +4100,6 @@ impl Transaction {
             for (level, table) in &branch_tables {
                 set.locks.note_rows_changed_on_level(*level, table);
             }
-        }
-        if result.is_ok() {
-            self.release_row_locks();
         }
 
         if let Some((wal, staged)) = staged_wal {
@@ -4000,7 +4145,12 @@ impl Transaction {
                 hook();
             }
         }
+        // Release LockManager guards BEFORE waking RowLocks waiters, after
+        // WAL publication, serializable write-log publication, and commit barrier retire.
         self.acquired_locks.write().clear();
+        if result.is_ok() {
+            self.release_row_locks();
+        }
 
         // Register the snapshot so it's visible to future queries. Not when it wrote
         // nothing and a newer snapshot exists: it would take the newest SCN for an
@@ -4024,6 +4174,7 @@ impl Transaction {
                 error = %e,
                 "Transaction commit failed, aborting"
             );
+            self.release_all_escrow_state();
             self.state.store(TransactionState::Aborted.to_u8(), Ordering::Release);
             Error::transaction(format!("Commit failed: {}", e))
         })?;
@@ -4148,13 +4299,36 @@ impl Transaction {
     /// them would notice. Closing that needs operation-kind tagging at the
     /// statement call sites — a follow-up layered on top of this fix, not a
     /// replacement for it.
-    fn collect_logical_wal_ops(
+    fn count_logical_wal_ops(
         insert_log: &[(Key, Vec<u8>)],
         write_set: &DashMap<Key, Option<Vec<u8>>>,
         row_counter_stages: &std::collections::HashMap<String, u64>,
-    ) -> Vec<WalOperation> {
+    ) -> usize {
         let write_set_has_entries = !write_set.is_empty();
-        let mut ops = Vec::with_capacity(insert_log.len() + write_set.len() + row_counter_stages.len());
+        let mut count = row_counter_stages.len();
+        for (key, _) in insert_log {
+            if write_set_has_entries && write_set.contains_key(key) {
+                continue;
+            }
+            if Self::parse_data_key_table_str(key).is_some() {
+                count += 1;
+            }
+        }
+        for entry in write_set.iter() {
+            if Self::parse_data_key_table_str(entry.key()).is_some() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn stream_logical_wal_ops<'a>(
+        insert_log: &'a [(Key, Vec<u8>)],
+        write_set: &'a DashMap<Key, Option<Vec<u8>>>,
+        row_counter_stages: &'a std::collections::HashMap<String, u64>,
+        push: &mut dyn FnMut(WalOperationRef<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let write_set_has_entries = !write_set.is_empty();
 
         for (key, val) in insert_log {
             // Same dedup as the data-batch loop: a key that was fast-inserted
@@ -4163,47 +4337,47 @@ impl Transaction {
             if write_set_has_entries && write_set.contains_key(key) {
                 continue;
             }
-            if let Some(table) = Self::parse_data_key_table(key) {
-                ops.push(WalOperation::Insert {
+            if let Some(table) = Self::parse_data_key_table_str(key) {
+                push(WalOperationRef::Insert {
                     table,
-                    key: key.clone(),
-                    tuple: val.clone(),
-                });
+                    key: key.as_slice(),
+                    tuple: val.as_slice(),
+                })?;
             }
         }
 
         for entry in write_set.iter() {
             let (key, value) = (entry.key(), entry.value());
-            let Some(table) = Self::parse_data_key_table(key) else {
+            let Some(table) = Self::parse_data_key_table_str(key) else {
                 continue;
             };
             match value {
-                Some(val) => ops.push(WalOperation::Update {
+                Some(val) => push(WalOperationRef::Update {
                     table,
-                    key: key.clone(),
-                    tuple: val.clone(),
-                }),
-                None => ops.push(WalOperation::Delete {
+                    key: key.as_slice(),
+                    tuple: val.as_slice(),
+                })?,
+                None => push(WalOperationRef::Delete {
                     table,
-                    key: key.clone(),
-                }),
+                    key: key.as_slice(),
+                })?,
             }
         }
 
         for (table_name, row_id) in row_counter_stages {
-            ops.push(WalOperation::UpdateCounter {
-                table_name: table_name.clone(),
+            push(WalOperationRef::UpdateCounter {
+                table_name: table_name.as_str(),
                 new_value: *row_id,
-            });
+            })?;
         }
 
-        ops
+        Ok(())
     }
 
-    /// Parse a `data:{table}:{row_id}` key into its table name. Returns `None`
-    /// for every other key shape (branch, counter, columnar, meta, …) — see
-    /// `collect_logical_wal_ops` for why that is exactly the wanted filter.
-    fn parse_data_key_table(key: &[u8]) -> Option<String> {
+    /// Parse a `data:{table}:{row_id}` key into its borrowed table name. Returns
+    /// `None` for every other key shape (branch, counter, columnar, meta, …).
+    #[inline]
+    fn parse_data_key_table_str(key: &[u8]) -> Option<&str> {
         let rest = key.strip_prefix(b"data:".as_slice())?;
         let text = std::str::from_utf8(rest).ok()?;
         let pos = text.rfind(':')?;
@@ -4211,7 +4385,7 @@ impl Transaction {
         if row_id.is_empty() || !row_id.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        Some(text[..pos].to_string())
+        Some(&text[..pos])
     }
 
     /// Abort a commit that has already announced itself in flight.
@@ -4228,6 +4402,7 @@ impl Transaction {
     fn abort_partial_commit(&self, commit_ts: u64, err: Error) -> Error {
         self.retire_announcement(commit_ts);
         self.acquired_locks.write().clear();
+        self.release_all_escrow_state();
         self.state.store(TransactionState::Aborted.to_u8(), Ordering::Release);
         err
     }
@@ -4522,6 +4697,7 @@ impl Transaction {
     /// v3.1.0: Enhanced with lock release and dirty tracker integration
     #[track_caller]
     pub fn commit(self) -> Result<()> {
+        self.materialize_all_escrow_for_commit()?;
         // Spec R5.4: above the rows' earlier writers when it locked any.
         let ts = self
             .fresh_commit_timestamp()
@@ -4535,6 +4711,7 @@ impl Transaction {
         attempt: &super::write_outcome::WriteAttempt,
         settle: impl FnOnce(&Transaction, super::write_outcome::WriteOutcome, bool),
     ) -> Result<()> {
+        self.materialize_all_escrow_for_commit()?;
         let ts = self
             .fresh_commit_timestamp()
             .unwrap_or_else(|| self.snapshot_ts.load(Ordering::Acquire));
@@ -4582,6 +4759,7 @@ impl Transaction {
         // Release all acquired locks (RAII will handle this automatically when guards are dropped)
         // Explicitly clear the lock vector to trigger drops
         self.acquired_locks.write().clear();
+        self.release_all_escrow_state();
 
         // Clear write set (DashMap handles concurrency)
         self.write_set.clear();
@@ -4719,6 +4897,10 @@ impl Transaction {
     /// every table (the staged write could affect anything, so every read in
     /// this transaction must stay on the write-set-merging slow path).
     fn note_written_key(&self, key: &[u8], staged: StagedKey) -> Result<()> {
+        self.note_written_key_with_mode(key, staged, false)
+    }
+
+    fn note_written_key_with_mode(&self, key: &[u8], staged: StagedKey, is_escrow_commit: bool) -> Result<()> {
         // sprinter 6bc4a4040eb7 (phase B2): a branch's row image or tombstone.
         // A branch write NEVER touches the process-wide ART (W2.0 — the shared
         // indexes describe main only), so it must not arm the census: an open
@@ -4762,6 +4944,12 @@ impl Transaction {
                             gate.note_table_write(table);
                         }
                         self.written_tables.insert(table.to_string());
+                    }
+                    if !is_escrow_commit {
+                        let mut ne = self.non_escrow_tables.lock();
+                        if !ne.iter().any(|t| t == table) {
+                            ne.push(table.to_string());
+                        }
                     }
                     // A tombstone REMOVES the row's index entries, which is the
                     // only thing that can make a probe MISS for a still-committed
@@ -4930,6 +5118,7 @@ impl Transaction {
             fk_check_timing: self.fk_check_timing.load(Ordering::Acquire),
             named_fk_check_timing: self.named_fk_check_timing.lock().clone(),
             row_locks_len: self.held_rows.lock().len(),
+            staged_deltas_len: self.staged_deltas.lock().len(),
             noted_shard_writes: self.noted_shard_writes.lock().clone(),
         }
     }
@@ -5035,6 +5224,7 @@ impl Transaction {
         // it on next use, and the key claims taken after the savepoint are
         // released — another writer may take those keys now, as on main.
         *self.last_staged_tuple.lock() = None;
+        self.restore_staged_deltas_to(snapshot.staged_deltas_len);
         self.branch_staged.lock().rewound();
         self.branch_claims.lock().truncate(snapshot.branch_claims_len);
         self.commit_wal_ops.write().truncate(snapshot.commit_wal_ops_len);
@@ -5256,7 +5446,12 @@ impl Transaction {
             && self.serializable_txn.lock().is_none()
             && self.deferred_parent_fk_checks.lock().is_empty()
             && super::replication_wait::barrier(&self.db).is_none()
-            && self.write_set.len().saturating_add(self.insert_log.read().len()) <= 16
+            && self
+                .write_set
+                .len()
+                .saturating_add(self.insert_log.read().len())
+                .saturating_add(self.staged_deltas.lock().len())
+                <= 16
     }
 
     pub fn set_serializable_registry(&mut self, registry: Arc<super::serializable::SerializableRegistry>) {
@@ -5268,7 +5463,9 @@ impl Transaction {
     }
 
     pub fn has_any_writes(&self) -> bool {
-        !self.write_set.is_empty() || !self.insert_log.read().is_empty()
+        !self.write_set.is_empty()
+            || !self.insert_log.read().is_empty()
+            || self.has_staged_deltas.load(Ordering::Acquire)
     }
 
     /// True if `insert_log` holds at least one staged `data:{table_name}:` insert.
@@ -5322,7 +5519,565 @@ impl Transaction {
                 return Ok(Some(Some(tuple)));
             }
         }
+        drop(log);
+        if self.has_staged_deltas.load(Ordering::Acquire) {
+            if let Some((col_idx, is_int4, net_delta, _schema)) =
+                self.net_staged_delta_for_row_up_to(table_name, row_id, None)
+            {
+                if let Some(set) = &self.row_locks {
+                    set.locks.mark_read_after_write_table(table_name);
+                }
+                if let Some(raw) = self.read_raw_decoded(&key)? {
+                    let mut tuple: crate::Tuple = bincode::deserialize(&raw)
+                        .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+                    let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
+                    tuple.row_id = Some(row_id);
+                    return Ok(Some(Some(tuple)));
+                }
+            }
+        }
         Ok(None)
+    }
+
+    /// True if `dirty_tracker` records row-level history (`write_set` mode required).
+    #[inline]
+    pub(crate) fn records_dirty_history(&self) -> bool {
+        self.dirty_tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.records_history())
+    }
+
+    /// True if this transaction already has a write-set or insert-log entry for `(table_name, row_id)`.
+    #[inline]
+    pub(crate) fn has_write_set_or_insert_for_row(&self, table_name: &str, row_id: u64) -> bool {
+        let key = escrow_data_key(table_name, row_id);
+        if self.write_set.contains_key(&key) {
+            return true;
+        }
+        let log = self.insert_log.read();
+        !log.is_empty() && log.iter().any(|(k, _)| k == &key)
+    }
+
+    /// True if this transaction currently holds an uncommitted escrow delta for `(table_name, row_id)`.
+    #[inline]
+    pub(crate) fn has_staged_delta_for_row(&self, table_name: &str, row_id: u64) -> bool {
+        self.has_staged_deltas.load(Ordering::Acquire)
+            && self
+                .staged_deltas
+                .lock()
+                .iter()
+                .any(|d| d.row_id == row_id && d.table_name == table_name)
+    }
+
+    /// Append a commutative arithmetic claim under O'Neil's Escrow protocol.
+    pub(crate) fn stage_escrow_delta(&self, delta: StagedEscrowDelta) -> Result<()> {
+        let state = TransactionState::from_u8(self.state.load(Ordering::Acquire));
+        if state != TransactionState::Active {
+            return Err(Error::transaction("Transaction is not active"));
+        }
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return Err(Error::read_only_sql_transaction("write"));
+        }
+        self.ensure_staged_table_shared(&delta.table_name)?;
+        if let Some(ref tracker) = self.dirty_tracker {
+            tracker.mark_dirty_fast();
+        }
+        if let Some(gate) = &self.write_census {
+            gate.note_write();
+            if !self.written_tables.contains(&delta.table_name) {
+                gate.note_table_write(&delta.table_name);
+                self.written_tables.insert(delta.table_name.clone());
+            }
+        } else if !self.written_tables.contains(&delta.table_name) {
+            self.written_tables.insert(delta.table_name.clone());
+        }
+        self.staged_deltas.lock().push(delta);
+        self.has_staged_deltas.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn restore_staged_deltas_to(&self, target_len: usize) {
+        let mut deltas = self.staged_deltas.lock();
+        if deltas.len() <= target_len {
+            self.has_staged_deltas.store(!deltas.is_empty(), Ordering::Release);
+            return;
+        }
+        let popped = deltas.split_off(target_len);
+        self.has_staged_deltas.store(!deltas.is_empty(), Ordering::Release);
+        if let Some(set) = &self.row_locks {
+            for d in popped {
+                let remove_owner = !deltas
+                    .iter()
+                    .any(|kept| kept.row_id == d.row_id && kept.table_name == d.table_name);
+                set.locks.release_escrow_claim(
+                    self.transaction_id,
+                    super::row_locks::RowKey::new(&d.table_name, d.row_id),
+                    d.pos_added,
+                    d.neg_added,
+                    remove_owner,
+                );
+            }
+        }
+    }
+
+    /// Release all held escrow claims and unsettled commit slots (idempotent).
+    fn release_all_escrow_state(&self) {
+        let deltas = {
+            let mut guard = self.staged_deltas.lock();
+            self.has_staged_deltas.store(false, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        let commits = std::mem::take(&mut *self.escrow_commits.lock());
+        let Some(set) = &self.row_locks else {
+            return;
+        };
+        for d in deltas {
+            set.locks.release_escrow_claim(
+                self.transaction_id,
+                super::row_locks::RowKey::new(&d.table_name, d.row_id),
+                d.pos_added,
+                d.neg_added,
+                true,
+            );
+        }
+        for mc in commits {
+            set.locks
+                .finish_escrow_commit(self.transaction_id, mc.key, mc.pos_added, mc.neg_added, None);
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn net_staged_delta_for_row_up_to(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        cap: Option<usize>,
+    ) -> Option<(usize, bool, i128, Arc<crate::Schema>)> {
+        let deltas = self.staged_deltas.lock();
+        let slice = match cap {
+            Some(c) => deltas.get(..c.min(deltas.len())).unwrap_or_default(),
+            None => deltas.as_slice(),
+        };
+        let mut net: i128 = 0;
+        let mut meta: Option<(usize, bool, Arc<crate::Schema>)> = None;
+        for d in slice {
+            if d.row_id == row_id && d.table_name == table_name {
+                net += i128::from(d.delta);
+                if meta.is_none() {
+                    meta = Some((d.col_idx, d.is_int4, Arc::clone(&d.schema)));
+                }
+            }
+        }
+        meta.map(|(col_idx, is_int4, schema)| (col_idx, is_int4, net, schema))
+    }
+
+    fn apply_delta_to_tuple(tuple: &mut crate::Tuple, col_idx: usize, is_int4: bool, net_delta: i128) -> Result<i64> {
+        let slot = tuple
+            .values
+            .get_mut(col_idx)
+            .ok_or_else(|| Error::storage("escrow column index out of bounds"))?;
+        match slot {
+            crate::Value::Null => Err(Error::storage("escrow target column is null")),
+            crate::Value::Int4(v) if is_int4 => {
+                let next = i128::from(*v)
+                    .checked_add(net_delta)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| Error::sql_state("22003", "integer out of range"))?;
+                *v = next;
+                Ok(i64::from(next))
+            }
+            crate::Value::Int8(v) if !is_int4 => {
+                let next = i128::from(*v)
+                    .checked_add(net_delta)
+                    .and_then(|n| i64::try_from(n).ok())
+                    .ok_or_else(|| Error::sql_state("22003", "integer out of range"))?;
+                *v = next;
+                Ok(next)
+            }
+            _ => Err(Error::storage("escrow target column type mismatch")),
+        }
+    }
+
+    fn read_escrow_staged_value(&self, key: &Key, cap: Option<usize>) -> Result<StagedValue> {
+        if !self.has_staged_deltas.load(Ordering::Acquire) {
+            return Ok(StagedValue::Nothing);
+        }
+        let Some((lvl, table, row_id)) = parse_txn_row_key(key) else {
+            return Ok(StagedValue::Nothing);
+        };
+        if lvl != super::table_locks::MAIN_LEVEL || self.is_row_masked_by_ddl(table, row_id) {
+            return Ok(StagedValue::Nothing);
+        }
+        let Some((col_idx, is_int4, net_delta, _schema)) = self.net_staged_delta_for_row_up_to(table, row_id, cap)
+        else {
+            return Ok(StagedValue::Nothing);
+        };
+        if let Some(set) = &self.row_locks {
+            set.locks.mark_read_after_write_table(table);
+        }
+        let Some(raw) = self.read_raw_decoded(key)? else {
+            return Ok(StagedValue::Nothing);
+        };
+        let mut tuple: crate::Tuple = bincode::deserialize(&raw)
+            .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+        let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
+        let encoded = bincode::serialize(&tuple)
+            .map_err(|e| Error::storage(format!("Failed to serialize escrow overlay tuple: {e}")))?;
+        Ok(StagedValue::Put(encoded))
+    }
+
+    /// Upgrade any escrow claims on `(table_name, row_id)` into a regular exclusive `RowLock` + `write_set` entry.
+    pub(crate) fn promote_escrow_for_row(&self, table_name: &str, row_id: u64) -> Result<()> {
+        if !self.has_staged_deltas.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let matching_schema = {
+            let deltas = self.staged_deltas.lock();
+            deltas
+                .iter()
+                .find(|d| d.row_id == row_id && d.table_name == table_name)
+                .map(|d| Arc::clone(&d.schema))
+        };
+        let Some(schema) = matching_schema else {
+            return Ok(());
+        };
+        let Some(set) = &self.row_locks else {
+            return Ok(());
+        };
+        let _ = set.locks.lock(
+            self.transaction_id,
+            table_name,
+            row_id,
+            set.table_locks.row_lock_bounds(),
+        )?;
+
+        let key = escrow_data_key(table_name, row_id);
+        let loaded = if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+            engine.get_row_by_id_for_write_with_raw(table_name, row_id, &schema)?
+        } else {
+            match self.read_raw_decoded(&key)? {
+                Some(raw) => {
+                    let mut tuple: Tuple = bincode::deserialize(&raw)
+                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                    tuple.row_id = Some(row_id);
+                    Some((tuple, raw))
+                }
+                None => None,
+            }
+        };
+
+        let mut deltas = self.staged_deltas.lock();
+        let mut total_delta: i128 = 0;
+        let mut col_info: Option<(usize, bool)> = None;
+        for d in deltas
+            .iter()
+            .filter(|d| d.row_id == row_id && d.table_name == table_name)
+        {
+            total_delta += i128::from(d.delta);
+            col_info = Some((d.col_idx, d.is_int4));
+        }
+
+        let row_key = super::row_locks::RowKey::new(table_name, row_id);
+        let Some((base_tuple, raw_pre)) = loaded else {
+            let mut sp_stack = self.savepoints.write();
+            let first_pre_sp = sp_stack
+                .iter()
+                .filter(|sp| {
+                    let cap = sp.snapshot.staged_deltas_len.min(deltas.len());
+                    deltas
+                        .get(..cap)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|d| d.row_id == row_id && d.table_name == table_name)
+                })
+                .map(|sp| sp.snapshot.row_locks_len)
+                .min();
+            {
+                let mut held = self.held_rows.lock();
+                if let Some(pos) = first_pre_sp {
+                    let insert_idx = pos.min(held.len());
+                    held.insert(insert_idx, row_key);
+                } else {
+                    held.push(row_key);
+                }
+            }
+            for sp in sp_stack.iter_mut() {
+                let cap = sp.snapshot.staged_deltas_len.min(deltas.len());
+                let count_before = deltas
+                    .get(..cap)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|d| d.row_id == row_id && d.table_name == table_name)
+                    .count();
+                if count_before > 0 {
+                    sp.snapshot.row_locks_len += 1;
+                }
+                sp.snapshot.staged_deltas_len = cap.saturating_sub(count_before);
+            }
+            deltas.retain(|d| !(d.row_id == row_id && d.table_name == table_name));
+            self.has_staged_deltas.store(!deltas.is_empty(), Ordering::Release);
+            return Ok(());
+        };
+
+        let (col_idx, is_int4) = col_info.ok_or_else(|| Error::storage("missing escrow delta metadata"))?;
+        if self.key_manager.is_none() {
+            self.record_pre_image_if_absent(key.clone(), raw_pre);
+        }
+
+        let mut final_tuple = base_tuple.clone();
+        final_tuple.row_id = None;
+        final_tuple.branch_id = None;
+        let _ = Self::apply_delta_to_tuple(&mut final_tuple, col_idx, is_int4, total_delta)?;
+        let final_bytes =
+            bincode::serialize(&final_tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+
+        {
+            let mut sp_stack = self.savepoints.write();
+            let mut first_pre_sp: Option<usize> = None;
+            let mut promoted_sp_counts = Vec::with_capacity(sp_stack.len());
+            for sp in sp_stack.iter_mut() {
+                let cap = sp.snapshot.staged_deltas_len.min(deltas.len());
+                let pre_slice = deltas.get(..cap).unwrap_or_default();
+                let mut count_before = 0usize;
+                let mut delta_before: i128 = 0;
+                for d in pre_slice
+                    .iter()
+                    .filter(|d| d.row_id == row_id && d.table_name == table_name)
+                {
+                    count_before += 1;
+                    delta_before += i128::from(d.delta);
+                }
+                if count_before > 0 {
+                    first_pre_sp =
+                        Some(first_pre_sp.map_or(sp.snapshot.row_locks_len, |m| m.min(sp.snapshot.row_locks_len)));
+                    let mut sp_tuple = base_tuple.clone();
+                    sp_tuple.row_id = None;
+                    sp_tuple.branch_id = None;
+                    let _ = Self::apply_delta_to_tuple(&mut sp_tuple, col_idx, is_int4, delta_before)?;
+                    let sp_bytes = bincode::serialize(&sp_tuple)
+                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+                    if let Some((_, val)) = sp.snapshot.write_set.iter_mut().find(|(k, _)| k == &key) {
+                        *val = Some(sp_bytes);
+                    } else {
+                        sp.snapshot.write_set.push((key.clone(), Some(sp_bytes)));
+                    }
+                }
+                sp.snapshot.staged_deltas_len = cap.saturating_sub(count_before);
+                promoted_sp_counts.push(count_before > 0);
+            }
+            {
+                let mut held = self.held_rows.lock();
+                if let Some(pos) = first_pre_sp {
+                    let insert_idx = pos.min(held.len());
+                    held.insert(insert_idx, row_key);
+                } else {
+                    held.push(row_key);
+                }
+            }
+            for (sp, had_pre) in sp_stack.iter_mut().zip(promoted_sp_counts) {
+                if had_pre {
+                    sp.snapshot.row_locks_len += 1;
+                }
+            }
+        }
+
+        deltas.retain(|d| !(d.row_id == row_id && d.table_name == table_name));
+        self.has_staged_deltas.store(!deltas.is_empty(), Ordering::Release);
+        drop(deltas);
+
+        self.put_with_tuple(key, final_bytes, final_tuple)
+    }
+
+    fn put_escrow_committed_row(&self, key: Key, value: Vec<u8>) -> Result<()> {
+        let state = TransactionState::from_u8(self.state.load(Ordering::Acquire));
+        if state != TransactionState::Active {
+            return Err(Error::transaction("Transaction is not active"));
+        }
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return Err(Error::read_only_sql_transaction("write"));
+        }
+        self.enroll_staged_key(&key)?;
+        self.invalidate_last_staged_tuple(&key);
+        if let Some(ref lock_mgr) = self.lock_manager {
+            let lock_guard = match std::str::from_utf8(&key) {
+                Ok(key_str) => lock_mgr.acquire_lock(key_str, self.transaction_id, LockType::Write)?,
+                Err(_) => {
+                    let key_str = String::from_utf8_lossy(&key);
+                    lock_mgr.acquire_lock(&key_str, self.transaction_id, LockType::Write)?
+                }
+            };
+            self.acquired_locks.write().push(lock_guard);
+        }
+        if let Some(ref tracker) = self.dirty_tracker {
+            tracker.mark_dirty_fast();
+        }
+        self.note_written_key_with_mode(&key, StagedKey::Value, true)?;
+        let key_len = key.len();
+        let added = key_len + value.len();
+        let replaced = self
+            .write_set
+            .insert(key, Some(value))
+            .map_or(0, |old| key_len + old.map_or(0, |old| old.len()));
+        self.note_staged_bytes(added, replaced)
+    }
+
+    /// Materialize all staged O'Neil Escrow deltas into regular `write_set` entries
+    /// before taking `commit_ts` and building the commit `WriteBatch`.
+    pub(crate) fn materialize_all_escrow_for_commit(&self) -> Result<()> {
+        if !self.has_staged_deltas.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut raw_deltas = {
+            let mut guard = self.staged_deltas.lock();
+            self.has_staged_deltas.store(false, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        if raw_deltas.is_empty() {
+            return Ok(());
+        }
+        raw_deltas.sort_by(|a, b| (a.table_name.as_str(), a.row_id).cmp(&(b.table_name.as_str(), b.row_id)));
+
+        struct CoalescedEscrow {
+            table_name: String,
+            schema: Arc<crate::Schema>,
+            row_id: u64,
+            col_idx: usize,
+            is_int4: bool,
+            net_delta: i128,
+            pos_added: i128,
+            neg_added: i128,
+            schema_gen: u64,
+        }
+
+        let mut coalesced: Vec<CoalescedEscrow> = Vec::with_capacity(raw_deltas.len());
+        for d in raw_deltas {
+            if let Some(last) = coalesced
+                .last_mut()
+                .filter(|c| c.row_id == d.row_id && c.table_name == d.table_name)
+            {
+                last.net_delta += i128::from(d.delta);
+                last.pos_added += d.pos_added;
+                last.neg_added += d.neg_added;
+                last.schema = d.schema;
+                last.schema_gen = d.schema_gen;
+            } else {
+                coalesced.push(CoalescedEscrow {
+                    table_name: d.table_name,
+                    schema: d.schema,
+                    row_id: d.row_id,
+                    col_idx: d.col_idx,
+                    is_int4: d.is_int4,
+                    net_delta: i128::from(d.delta),
+                    pos_added: d.pos_added,
+                    neg_added: d.neg_added,
+                    schema_gen: d.schema_gen,
+                });
+            }
+        }
+
+        let Some(set) = &self.row_locks else {
+            return Err(Error::storage("row locks unavailable for escrow commit"));
+        };
+        let engine_opt = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade);
+        let bounds = set.table_locks.row_lock_bounds();
+        let mut iter = coalesced.into_iter();
+        while let Some(item) = iter.next() {
+            let row_key = super::row_locks::RowKey::new(&item.table_name, item.row_id);
+            let expected_epoch = set.locks.non_escrow_table_epoch(&item.table_name);
+            let cached = match set.locks.acquire_escrow_commit(
+                self.transaction_id,
+                row_key,
+                &item.table_name,
+                item.row_id,
+                expected_epoch,
+                item.schema_gen,
+                bounds,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    set.locks
+                        .release_escrow_claim(self.transaction_id, row_key, item.pos_added, item.neg_added, true);
+                    for rem in iter {
+                        set.locks.release_escrow_claim(
+                            self.transaction_id,
+                            super::row_locks::RowKey::new(&rem.table_name, rem.row_id),
+                            rem.pos_added,
+                            rem.neg_added,
+                            true,
+                        );
+                    }
+                    self.release_all_escrow_state();
+                    return Err(e);
+                }
+            };
+
+            let step_res: Result<()> = (|| {
+                let data_key = escrow_data_key(&item.table_name, item.row_id);
+                let loaded = if let Some((cached_tuple, cached_raw)) = cached.filter(|_| self.key_manager.is_none()) {
+                    Some((cached_tuple, cached_raw))
+                } else if let Some(ref engine) = engine_opt {
+                    engine.get_row_by_id_for_write_with_raw(&item.table_name, item.row_id, &item.schema)?
+                } else {
+                    match self.read_raw_decoded(&data_key)? {
+                        Some(raw) => {
+                            let tuple: crate::Tuple = bincode::deserialize(&raw)
+                                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                            Some((tuple, raw))
+                        }
+                        None => None,
+                    }
+                };
+
+                let Some((mut tuple, raw_pre)) = loaded else {
+                    set.locks
+                        .finish_escrow_commit(self.transaction_id, row_key, item.pos_added, item.neg_added, None);
+                    return Ok(());
+                };
+
+                let smfi_tracked = engine_opt
+                    .as_ref()
+                    .is_some_and(|e| e.implicit_smfi().has_table(&item.table_name));
+                if (self.versioning_enabled || smfi_tracked) && self.key_manager.is_none() {
+                    self.record_pre_image_if_absent(data_key.clone(), raw_pre);
+                }
+                let new_val = Self::apply_delta_to_tuple(&mut tuple, item.col_idx, item.is_int4, item.net_delta)?;
+                tuple.row_id = None;
+                tuple.branch_id = None;
+                let new_raw = bincode::serialize(&tuple)
+                    .map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+                self.put_escrow_committed_row(data_key, new_raw.clone())?;
+                self.escrow_commits.lock().push(MaterializedEscrowCommit {
+                    key: row_key,
+                    pos_added: item.pos_added,
+                    neg_added: item.neg_added,
+                    expected_non_escrow_epoch: expected_epoch,
+                    schema_gen: item.schema_gen,
+                    col_idx: item.col_idx,
+                    is_int4: item.is_int4,
+                    new_val,
+                    new_tuple: tuple,
+                    new_raw,
+                });
+                Ok(())
+            })();
+
+            if let Err(e) = step_res {
+                set.locks
+                    .finish_escrow_commit(self.transaction_id, row_key, item.pos_added, item.neg_added, None);
+                for rem in iter {
+                    set.locks.release_escrow_claim(
+                        self.transaction_id,
+                        super::row_locks::RowKey::new(&rem.table_name, rem.row_id),
+                        rem.pos_added,
+                        rem.neg_added,
+                        true,
+                    );
+                }
+                self.release_all_escrow_state();
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     pub fn serializable_txn(&self) -> Option<Arc<super::serializable::SerializableTxn>> {
@@ -5418,6 +6173,8 @@ impl Transaction {
             self.stmt_shadow.lock().clear();
             let mark = self.insert_log.read().len();
             self.stmt_insert_log_mark.store(mark, Ordering::Release);
+            let deltas_mark = self.staged_deltas.lock().len();
+            self.stmt_deltas_mark.store(deltas_mark, Ordering::Release);
             StatementView {
                 txn: self,
                 armed_by_this: true,
@@ -5537,6 +6294,20 @@ impl Transaction {
                                 tuples.remove(i);
                             }
                         }
+                    } else if self.has_staged_deltas.load(Ordering::Acquire) {
+                        let deltas_cap = self.stmt_deltas_mark.load(Ordering::Acquire);
+                        if let Some((col_idx, is_int4, net_delta, _)) =
+                            self.net_staged_delta_for_row_up_to(table_name, row_id, Some(deltas_cap))
+                        {
+                            if let Some(set) = &self.row_locks {
+                                set.locks.mark_read_after_write_table(table_name);
+                            }
+                            if let Some(slot) = tuples.get_mut(i) {
+                                pad(slot);
+                                let _ = Self::apply_delta_to_tuple(slot, col_idx, is_int4, net_delta)?;
+                            }
+                        }
+                        i += 1;
                     } else {
                         i += 1;
                     }
@@ -5642,6 +6413,19 @@ impl Transaction {
                             // Don't increment i
                         }
                     }
+                } else if self.has_staged_deltas.load(Ordering::Acquire) {
+                    if let Some((col_idx, is_int4, net_delta, _)) =
+                        self.net_staged_delta_for_row_up_to(table_name, row_id, None)
+                    {
+                        if let Some(set) = &self.row_locks {
+                            set.locks.mark_read_after_write_table(table_name);
+                        }
+                        if let Some(slot) = tuples.get_mut(i) {
+                            pad(slot);
+                            let _ = Self::apply_delta_to_tuple(slot, col_idx, is_int4, net_delta)?;
+                        }
+                    }
+                    i += 1;
                 } else {
                     i += 1;
                 }

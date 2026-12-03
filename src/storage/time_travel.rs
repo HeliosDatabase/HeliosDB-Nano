@@ -414,7 +414,7 @@ pub struct StagedVersion {
 }
 
 /// Snapshot metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SnapshotMetadata {
     /// Snapshot timestamp (also serves as snapshot ID)
     pub timestamp: u64,
@@ -683,10 +683,11 @@ pub struct SnapshotManager {
     /// entry goes: a load that read the record before a change and lands after it is
     /// refused.
     table_layouts_epoch: AtomicU64,
-    /// Sharded hot-row hint recording `(table_name, row_id)` pairs whose newest
+    /// Sharded hot-row hint recording `(table_id, row_id)` pairs whose newest
     /// stored `v_idx:` entry is known to be a materialized (non-elided) version,
     /// avoiding repeated RocksDB `v_idx:` prefix seeks on hot `UPDATE`/`DELETE`s.
-    hot_materialized_versions: Vec<Mutex<LruCache<(String, u64), ()>>>,
+    hot_version_tables: RwLock<std::collections::HashMap<String, u32>>,
+    hot_materialized_versions: Vec<Mutex<LruCache<(u32, u64), ()>>>,
 }
 
 /// Snapshot cache configuration
@@ -763,6 +764,7 @@ impl SnapshotManager {
             evicted: EvictedSnapshots::default(),
             table_layouts: dashmap::DashMap::new(),
             table_layouts_epoch: AtomicU64::new(0),
+            hot_version_tables: RwLock::new(std::collections::HashMap::new()),
             hot_materialized_versions: Self::new_hot_version_shards(),
         }
     }
@@ -804,6 +806,7 @@ impl SnapshotManager {
             evicted: EvictedSnapshots::default(),
             table_layouts: dashmap::DashMap::new(),
             table_layouts_epoch: AtomicU64::new(0),
+            hot_version_tables: RwLock::new(std::collections::HashMap::new()),
             hot_materialized_versions: Self::new_hot_version_shards(),
         }
     }
@@ -836,47 +839,78 @@ impl SnapshotManager {
             evicted: EvictedSnapshots::default(),
             table_layouts: dashmap::DashMap::new(),
             table_layouts_epoch: AtomicU64::new(0),
+            hot_version_tables: RwLock::new(std::collections::HashMap::new()),
             hot_materialized_versions: Self::new_hot_version_shards(),
         }
     }
 
-    fn new_hot_version_shards() -> Vec<Mutex<LruCache<(String, u64), ()>>> {
-        let cap = NonZeroUsize::new(2048).unwrap_or(NonZeroUsize::MIN);
-        (0..16).map(|_| Mutex::new(LruCache::new(cap))).collect()
+    fn new_hot_version_shards() -> Vec<Mutex<LruCache<(u32, u64), ()>>> {
+        (0..16).map(|_| Mutex::new(LruCache::unbounded())).collect()
     }
 
     #[inline]
-    fn hot_version_shard_idx(table_name: &str, row_id: u64) -> usize {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        table_name.hash(&mut h);
-        row_id.hash(&mut h);
-        (h.finish() as usize) & 15
+    fn hot_version_table_id(&self, table_name: &str) -> Option<u32> {
+        self.hot_version_tables.read().get(table_name).copied()
+    }
+
+    #[inline]
+    fn get_or_intern_hot_version_table_id(&self, table_name: &str) -> u32 {
+        if let Some(id) = self.hot_version_tables.read().get(table_name).copied() {
+            return id;
+        }
+        let mut map = self.hot_version_tables.write();
+        if let Some(id) = map.get(table_name).copied() {
+            return id;
+        }
+        let id = (map.len() as u32).saturating_add(1);
+        map.insert(table_name.to_string(), id);
+        id
+    }
+
+    #[inline]
+    fn hot_version_shard_idx(table_id: u32, row_id: u64) -> usize {
+        ((table_id as usize)
+            .wrapping_mul(0x9e37_79b9)
+            .wrapping_add((row_id ^ (row_id >> 32)) as usize))
+            & 15
     }
 
     #[inline]
     fn has_hot_materialized_version(&self, table_name: &str, row_id: u64) -> bool {
-        let idx = Self::hot_version_shard_idx(table_name, row_id);
+        let Some(table_id) = self.hot_version_table_id(table_name) else {
+            return false;
+        };
+        let idx = Self::hot_version_shard_idx(table_id, row_id);
         let Some(shard) = self.hot_materialized_versions.get(idx) else {
             return false;
         };
         let mut guard = shard.lock();
-        guard.get(&(table_name.to_string(), row_id)).is_some()
+        guard.get(&(table_id, row_id)).is_some()
     }
 
     #[inline]
     pub(crate) fn note_hot_materialized_version(&self, table_name: &str, row_id: u64) {
-        let idx = Self::hot_version_shard_idx(table_name, row_id);
+        const HOT_VERSION_SHARD_CAP: usize = 65_536;
+        let table_id = self.get_or_intern_hot_version_table_id(table_name);
+        let idx = Self::hot_version_shard_idx(table_id, row_id);
         if let Some(shard) = self.hot_materialized_versions.get(idx) {
-            shard.lock().put((table_name.to_string(), row_id), ());
+            let key = (table_id, row_id);
+            let mut guard = shard.lock();
+            if guard.len() >= HOT_VERSION_SHARD_CAP && !guard.contains(&key) {
+                guard.pop_lru();
+            }
+            guard.put(key, ());
         }
     }
 
     #[inline]
     pub(crate) fn clear_hot_materialized_version(&self, table_name: &str, row_id: u64) {
-        let idx = Self::hot_version_shard_idx(table_name, row_id);
+        let Some(table_id) = self.hot_version_table_id(table_name) else {
+            return;
+        };
+        let idx = Self::hot_version_shard_idx(table_id, row_id);
         if let Some(shard) = self.hot_materialized_versions.get(idx) {
-            shard.lock().pop(&(table_name.to_string(), row_id));
+            shard.lock().pop(&(table_id, row_id));
         }
     }
 
@@ -3011,7 +3045,8 @@ impl SnapshotManager {
     /// Spec R5.4 (F1.5): the batch carrying a staged `snapshot:` record was written:
     /// `AS OF` resolves to it from now on, as after [`Self::register_snapshot`].
     pub(crate) fn publish_staged_snapshot(&self, metadata: SnapshotMetadata) {
-        let held = self.publish_snapshot_metadata(metadata);
+        self.newest_snapshot_ts.fetch_max(metadata.timestamp, Ordering::AcqRel);
+        let held = self.registry.write().publish(metadata);
         if self.gc_config.auto_gc_enabled {
             if let Err(e) = self.gc_if_needed(held) {
                 tracing::warn!("snapshot GC failed: {}", e);
@@ -3127,9 +3162,30 @@ impl SnapshotManager {
     }
 
     fn put_snapshot_record_only(batch: &mut WriteBatch, metadata: &SnapshotMetadata) -> Result<()> {
-        let value =
-            bincode::serialize(metadata).map_err(|e| Error::storage(format!("Failed to serialize metadata: {e}")))?;
-        batch.put(format!("snapshot:{}", metadata.timestamp).as_bytes(), value);
+        let mut key_buf = [0u8; 32];
+        let mut ts_buf = itoa::Buffer::new();
+        let ts_bytes = ts_buf.format(metadata.timestamp).as_bytes();
+        let key_len = 9 + ts_bytes.len();
+        {
+            let key_dst = key_buf
+                .get_mut(..key_len)
+                .ok_or_else(|| Error::storage("Snapshot timestamp key exceeded stack buffer".to_string()))?;
+            let (prefix_dst, ts_dst) = key_dst.split_at_mut(9);
+            prefix_dst.copy_from_slice(b"snapshot:");
+            ts_dst.copy_from_slice(ts_bytes);
+        }
+        let mut val_buf = [0u8; 64];
+        let mut cursor = std::io::Cursor::new(&mut val_buf[..]);
+        bincode::serialize_into(&mut cursor, metadata)
+            .map_err(|e| Error::storage(format!("Failed to serialize metadata: {e}")))?;
+        let val_len = cursor.position() as usize;
+        let key_slice = key_buf
+            .get(..key_len)
+            .ok_or_else(|| Error::storage("Snapshot key length invalid".to_string()))?;
+        let val_slice = val_buf
+            .get(..val_len)
+            .ok_or_else(|| Error::storage("Snapshot metadata exceeded stack buffer".to_string()))?;
+        batch.put(key_slice, val_slice);
         Ok(())
     }
 
