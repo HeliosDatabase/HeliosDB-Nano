@@ -12,7 +12,7 @@
 
 **One self-contained binary (about 53 MB on Linux x86_64, a 20 MB download): SQL + vector search + full-text search, speaking the PostgreSQL and MySQL wire protocols. Embed it as a Rust library or run it as a server.**
 
-[Quickstart](#60-second-quickstart) · [What's New in 5.0](#whats-new-in-v50) · [Interactive REPL Demos](#interactive-repl-demos) · [Benchmarks](#benchmarks-v500-vs-postgresql-184) · [Pagination](#pagination--constant-time-at-any-depth) · [Branching](#git-like-branching--fork-test-discard-sandboxes) · [Shard Node](docs/guides/shard-node.md) · [Install](#install) · [Release Notes](docs/release-notes/v5.0.0.md)
+[Quickstart](#60-second-quickstart) · [What's New in 5.0](#whats-new-in-v50) · [Benchmarks](#benchmarks-v500-vs-postgresql-184) · [Pagination](#pagination--constant-time-at-any-depth) · [Branching](#git-like-branching--fork-test-discard-sandboxes) · [Shard Node](docs/guides/shard-node.md) · [Install](#install) · [Release Notes](docs/release-notes/v5.0.0.md)
 
 ## What's New in v5.0
 
@@ -20,106 +20,6 @@
 - **Constant-Time `O(1)` / `O(log N)` Infinite-Depth Pagination:** Indexed `LIMIT … OFFSET` and row-constructor tuple keysets `(created_at, id) < ($1, $2)` now execute in **17.5–26.3 µs** at `depth = 9,000` (`0.92×–1.13×` depth-0 cost — **57.9× to 470.3× faster** than pre-5.0).
 - **1-Node & 16,384-Slot Sharded Deployments (`heliosdb-nano shard`):** Verified with official `pgbench` both standalone and across a 3-shard cluster behind [`HeliosProxy`](https://github.com/HeliosDatabase/HeliosDB-Proxy) (**50,000 qps** `-S`, **9,465 tps** co-located OLTP, **2,815 tps** 3-shard fan-out `tpcb-like`).
 - **SQL:2023 & PostgreSQL 18 Surface + Storage Modes:** Native `uuidv7()`, `JSON_TABLE` (`NESTED PATH`), `MERGE INTO … RETURNING`, Pipe SQL (`|>`), `STORAGE COLUMNAR` / `DICTIONARY` / `CAS`, live `EXPLAIN (STORAGE)` telemetry, and full `GRANT`/`REVOKE` role enforcement.
-
-## Interactive REPL Demos
-
-Recorded live from `heliosdb-nano repl` (`--memory` / `--pipe`) — raw Asciicast v2 sessions and SQL transcripts live in [`docs/assets/demos/`](docs/assets/demos/).
-
-### 1. SQL:2023 `JSON_TABLE`, PG 18 `uuidv7()`, `MERGE` & `RETURNING`
-![SQL:2023 JSON, uuidv7(), MERGE & RETURNING](docs/assets/demos/01-quickstart-sql-pg18.gif)
-
-<details>
-<summary>View exact SQL &amp; Asciicast recording (<code>01-quickstart-sql-pg18.cast</code>)</summary>
-
-Download / replay locally: `asciinema play docs/assets/demos/01-quickstart-sql-pg18.cast`
-
-```sql
-CREATE TABLE orders (id UUID DEFAULT uuidv7() PRIMARY KEY, acct TEXT, meta JSONB, amt INT);
-INSERT INTO orders (acct, meta, amt) VALUES
-  ('Ada', '{"tier":"pro","reg":"eu"}', 120),
-  ('Lin', '{"tier":"team","reg":"us"}', 450);
-MERGE INTO orders AS o
-USING (SELECT 'Ada' AS acct, 220 AS amt) AS s ON o.acct = s.acct
-WHEN MATCHED THEN UPDATE SET amt = s.amt
-WHEN NOT MATCHED THEN INSERT (acct, amt) VALUES (s.acct, s.amt);
-SELECT left(id::text, 18) || '..' AS id, acct, JSON_VALUE(meta, '$.tier') AS tier, amt
-FROM orders ORDER BY amt DESC;
-SELECT jt.id, jt.tag FROM JSON_TABLE(
-  '[{"id":1,"tags":["oltp","acid"]},{"id":2,"tags":["vector"]}]'::jsonb, '$[*]'
-  COLUMNS (id INT PATH '$.id', NESTED PATH '$.tags[*]' COLUMNS (tag TEXT PATH '$'))
-) AS jt ORDER BY jt.id, jt.tag;
-```
-
-</details>
-
-### 2. Pipe SQL (`|>`), HNSW Vectors & BM25 Full-Text Search
-![Pipe SQL (|>), HNSW Vectors & BM25 Full-Text Search](docs/assets/demos/02-pipe-sql-vectors-hybrid.gif)
-
-<details>
-<summary>View exact SQL &amp; Asciicast recording (<code>02-pipe-sql-vectors-hybrid.cast</code>)</summary>
-
-Download / replay locally: `asciinema play docs/assets/demos/02-pipe-sql-vectors-hybrid.cast`
-
-```sql
-CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, body TEXT, emb VECTOR(3));
-CREATE INDEX docs_hnsw ON docs USING hnsw (emb vector_l2_ops);
-INSERT INTO docs VALUES
-  (1, 'Adaptive Group Commit', 'oltp durable storage', '[0.1, 0.2, 0.9]'),
-  (2, 'Constant Depth Keyset', 'pagination sql index', '[0.2, 0.8, 0.2]'),
-  (3, 'Pipe SQL Transforms', 'analytics sql pipe', '[0.8, 0.2, 0.1]');
-FROM docs
-|> WHERE id >= 1
-|> EXTEND round((emb <-> '[0.1, 0.2, 0.9]') * 100) / 100 AS dist
-|> ORDER BY dist ASC
-|> SELECT id, title, dist
-|> LIMIT 3;
-SELECT id, title, round(ts_rank(to_tsvector(title || ' ' || body), websearch_to_tsquery('sql index')) * 1000) / 1000 AS score
-FROM docs WHERE to_tsvector(title || ' ' || body) @@ websearch_to_tsquery('sql')
-ORDER BY score DESC;
-```
-
-</details>
-
-### 3. Git-Like Branching, Storage Modes & `EXPLAIN (STORAGE)`
-![Git-Like Branching, Storage Modes & EXPLAIN (STORAGE)](docs/assets/demos/03-branches-time-travel-storage.gif)
-
-<details>
-<summary>View exact SQL &amp; Asciicast recording (<code>03-branches-time-travel-storage.cast</code>)</summary>
-
-Download / replay locally: `asciinema play docs/assets/demos/03-branches-time-travel-storage.cast`
-
-```sql
-CREATE TABLE telemetry (id INT PRIMARY KEY, grp TEXT STORAGE DICTIONARY, reading INT STORAGE COLUMNAR);
-INSERT INTO telemetry VALUES (1, 'edge-eu', 42), (2, 'edge-us', 87), (3, 'edge-eu', 91);
-CREATE BRANCH staging FROM main WITH (label = 'pr-check', expires_in = '2h');
-USE BRANCH staging;
-UPDATE telemetry SET reading = 999 WHERE id = 2;
-SELECT id, grp, reading FROM telemetry ORDER BY id;
-USE BRANCH main;
-SELECT id, grp, reading FROM telemetry ORDER BY id;
-EXPLAIN (STORAGE) SELECT grp, SUM(reading) FROM telemetry GROUP BY grp;
-```
-
-</details>
-
-### 4. Constant-Time Infinite-Depth Pagination & Prepared OLTP
-![Constant-Time Infinite-Depth Pagination & Prepared OLTP](docs/assets/demos/04-adaptive-oltp-pagination.gif)
-
-<details>
-<summary>View exact SQL &amp; Asciicast recording (<code>04-adaptive-oltp-pagination.cast</code>)</summary>
-
-Download / replay locally: `asciinema play docs/assets/demos/04-adaptive-oltp-pagination.cast`
-
-```sql
-CREATE TABLE events (id BIGINT PRIMARY KEY, ts BIGINT NOT NULL, kind TEXT NOT NULL);
-INSERT INTO events SELECT g, 1700000000 + g, CASE WHEN g % 2 = 0 THEN 'click' ELSE 'view' END FROM generate_series(1, 10000) g;
-SELECT id, ts, kind FROM events WHERE id > 10 ORDER BY id ASC LIMIT 5;
-SELECT id, ts, kind FROM events WHERE id > 9000 ORDER BY id ASC LIMIT 5;
-PREPARE get_evt (BIGINT) AS SELECT id, ts, kind FROM events WHERE id = $1;
-EXECUTE get_evt(9001);
-```
-
-</details>
 
 ## 60-second quickstart
 

@@ -20,8 +20,8 @@ Complete benchmarks vs pre-5.0 and PostgreSQL 18.4: [`docs/benchmarks/RELEASE_5_
   Added `heliosdb-nano shard` CLI subcommands (`src/cli/shard.rs`, `tests/shard_cli.rs`). Official `pgbench` across a 3-shard Nano v5.0.0 cluster behind `HeliosProxy` reaches **50,000 qps** (`-S`, `c=64`), **9,465 tps** (co-located OLTP, `c=64`), and **2,815 tps** (3-shard fan-out `tpcb-like`, `-M simple`).
 - **Pre-5.0 & v5.0.0 feature completion:**
   Pipe SQL (`|>`) wired natively in `src/sql/parser.rs`, SQL:2023 `JSON_TABLE` (`NESTED PATH`) & PG 18 `uuidv7()`, live columnar/dictionary/CAS telemetry in `EXPLAIN (STORAGE)`, logical WAL emission across explicit `COMMIT` on in-memory stores & immediate RocksDB WAL flushes for concurrent read-only handles, and fast-update type casting (`Timestamptz` offsets & `Vector`).
-- **Interactive REPL demo carousel & marketing README overhaul:**
-  Recorded four paced Asciicast v2 sessions and GIFs (`docs/assets/demos/`) directly from `heliosdb-nano repl`, alongside complete 57-metric PG-Wire (`56/57 > 1.00x` PG 18.4; Wire `pg35` geomean `310.11 us`, `5.57x` PG, `1.52x` faster than pre-5.0) and Embedded `pg35` (`35/35` faster than PG 18.4) tables.
+- **Marketing README & release benchmark suite:**
+  Updated `README.md` for `v5.0.0` (preserving header artwork), alongside complete 57-metric PG-Wire (`56/57 > 1.00x` PG 18.4; Wire `pg35` geomean `310.11 us`, `5.57x` PG, `1.52x` faster than pre-5.0) and Embedded `pg35` (`35/35` faster than PG 18.4) benchmark tables.
 
 ### Fixed & Hardened
 
