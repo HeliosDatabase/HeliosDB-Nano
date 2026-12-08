@@ -99,10 +99,34 @@ pub const ADMIN_SHUTDOWN_MESSAGE: &str = "terminating connection due to administ
 /// Maximum statement text length stored in [`SessionScopedState::current_query`].
 const ACTIVITY_QUERY_MAX_BYTES: usize = 1024;
 
+#[inline]
 fn now_unix_micros() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+        .map_or(0, |d| {
+            i64::try_from(d.as_secs())
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000)
+                .saturating_add(i64::from(d.subsec_micros()))
+        })
+}
+
+#[inline]
+fn now_unix_micros_fast() -> i64 {
+    thread_local! {
+        static CACHED_NOW_US: std::cell::Cell<(u8, i64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    CACHED_NOW_US.with(|cell| {
+        let (rem, ts) = cell.get();
+        if rem > 0 && ts > 0 {
+            cell.set((rem - 1, ts));
+            ts
+        } else {
+            let fresh = now_unix_micros();
+            cell.set((15, fresh));
+            fresh
+        }
+    })
 }
 
 /// Sentinel stored in [`SessionScopedState::lastval`] for "no `nextval` has run
@@ -195,6 +219,8 @@ pub fn live_backends() -> &'static DashMap<i32, Weak<SessionScopedState>> {
     BACKENDS.get_or_init(DashMap::new)
 }
 
+static EVER_TERMINATED_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn terminated_session_ids() -> &'static dashmap::DashSet<(u64, u64)> {
     static TERMINATED: std::sync::OnceLock<dashmap::DashSet<(u64, u64)>> = std::sync::OnceLock::new();
     TERMINATED.get_or_init(dashmap::DashSet::new)
@@ -202,11 +228,15 @@ fn terminated_session_ids() -> &'static dashmap::DashSet<(u64, u64)> {
 
 /// Record that `(engine_instance, session_id)` was administratively terminated (`57P01`).
 pub fn mark_session_terminated_id(engine_instance: u64, session_id: u64) {
+    EVER_TERMINATED_SESSION.store(true, std::sync::atomic::Ordering::SeqCst);
     terminated_session_ids().insert((engine_instance, session_id));
 }
 
 /// True if `(engine_instance, session_id)` was administratively terminated (`57P01`).
 pub fn is_session_terminated_id(engine_instance: u64, session_id: u64) -> bool {
+    if !EVER_TERMINATED_SESSION.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     terminated_session_ids().contains(&(engine_instance, session_id))
 }
 
@@ -273,14 +303,20 @@ pub struct StatementActivityGuard {
 
 impl Drop for StatementActivityGuard {
     fn drop(&mut self) {
-        if self.outermost {
-            let prev = self.state.active_depth.fetch_sub(1, Ordering::AcqRel);
-            if prev <= 1 {
-                self.state.state_change_us.store(now_unix_micros(), Ordering::Relaxed);
-            }
-        } else {
-            self.state.active_depth.fetch_sub(1, Ordering::Relaxed);
-        }
+        self.state.finish_statement_at(self.outermost, None);
+    }
+}
+
+/// Borrowed RAII guard marking a statement as active on a [`SessionScopedState`] without `Arc::clone`.
+pub struct BorrowedStatementActivityGuard<'a> {
+    state: &'a SessionScopedState,
+    outermost: bool,
+    start_us: i64,
+}
+
+impl Drop for BorrowedStatementActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.state.finish_statement_at(self.outermost, Some(self.start_us));
     }
 }
 
@@ -495,6 +531,9 @@ pub struct SessionScopedState {
     /// block and disarmed by [`Self::end_transaction`]. `None` = no `SET LOCAL`
     /// is in effect.
     application_name_saved: parking_lot::Mutex<Option<String>>,
+    /// Lock-free mirror indicating either `application_name_saved` or
+    /// `gucs_saved` holds an armed `SET LOCAL` restore entry.
+    has_local_txn_overrides: AtomicBool,
     /// The login identity (`pg_stat_activity.usename`), republished by
     /// `Session::set_login` after authentication.
     username: parking_lot::RwLock<String>,
@@ -660,7 +699,13 @@ pub struct SessionScopedState {
     /// Unix microseconds of the last backend state transition.
     state_change_us: AtomicI64,
     /// Current or most recent SQL statement text (truncated to `ACTIVITY_QUERY_MAX_BYTES`).
-    current_query: parking_lot::RwLock<String>,
+    current_query: parking_lot::Mutex<String>,
+    /// Prepared statement id corresponding to `current_query` (`0` = non-prepared / empty).
+    last_query_stmt_id: AtomicU64,
+    /// Lock-free direct-mapped prepared statement id cache avoiding `prepared_query_ring.read()`.
+    prepared_stmt_id_slots: [AtomicU64; 8],
+    /// Per-session ring of prepared statement SQL strings for lock-free activity tracking.
+    prepared_query_ring: parking_lot::RwLock<Vec<(u64, Arc<str>)>>,
     /// Active wait event `(wait_event_type, wait_event)`.
     wait_event: parking_lot::RwLock<Option<(&'static str, &'static str)>>,
     /// Unix microseconds when the current wait began (`0` = not waiting).
@@ -683,8 +728,22 @@ pub struct SessionScopedState {
     allow_foreign_slots: AtomicBool,
     /// Superuser reference-table broadcast toggle (`hdb.reference_broadcast`).
     reference_broadcast: AtomicBool,
+    /// Lazy NOTIFY txn tracking: `0 = not in txn`, `1 = in txn (unarmed)`, `2 = hub().txn_begin` armed.
+    notify_txn_state: AtomicU8,
     /// Stashed structured MySQL shard error `(errno, sqlstate, formatted_msg)` for `HD001`..`HD003`.
     last_mysql_shard_error: parking_lot::Mutex<Option<(u16, &'static str, String)>>,
+    /// Fast-path query count pending flush into `Session::stats.queries_executed`.
+    fast_queries_executed: AtomicU64,
+    /// Fast-path marker indicating a query ran inside the active explicit transaction.
+    fast_txn_query_started: AtomicBool,
+    /// Atomic mirror indicating whether `login_identity_mirror` is populated.
+    has_login_identity: AtomicBool,
+    /// Pre-interned login identity mirrored from `Session::set_login` for lock-free fast-path reads.
+    login_identity_mirror: parking_lot::RwLock<Option<Arc<str>>>,
+    /// Lock-free durability override (`0` = inherit, `1` = off, `2` = on).
+    durability_override_code: AtomicU8,
+    /// Lock-free login superuser classification (`0` = none, `1` = reserved non-PUBLIC role, `2` = named role/operator).
+    login_superuser_code: AtomicU8,
 }
 
 #[derive(Default)]
@@ -737,6 +796,7 @@ impl SessionScopedState {
             lastval: AtomicI64::new(LASTVAL_UNDEFINED),
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
+            has_local_txn_overrides: AtomicBool::new(false),
             username: parking_lot::RwLock::new(String::new()),
             origin: parking_lot::RwLock::new(None),
             client_addr: parking_lot::RwLock::new(None),
@@ -775,7 +835,10 @@ impl SessionScopedState {
             xact_start_us: AtomicI64::new(0),
             query_start_us: AtomicI64::new(0),
             state_change_us: AtomicI64::new(now_us),
-            current_query: parking_lot::RwLock::new(String::new()),
+            current_query: parking_lot::Mutex::new(String::new()),
+            last_query_stmt_id: AtomicU64::new(0),
+            prepared_stmt_id_slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            prepared_query_ring: parking_lot::RwLock::new(Vec::new()),
             wait_event: parking_lot::RwLock::new(None),
             wait_start_us: AtomicI64::new(0),
             terminated: AtomicBool::new(false),
@@ -787,7 +850,14 @@ impl SessionScopedState {
             expected_authority_epoch: AtomicU64::new(0),
             allow_foreign_slots: AtomicBool::new(false),
             reference_broadcast: AtomicBool::new(false),
+            notify_txn_state: AtomicU8::new(0),
             last_mysql_shard_error: parking_lot::Mutex::new(None),
+            fast_queries_executed: AtomicU64::new(0),
+            fast_txn_query_started: AtomicBool::new(false),
+            has_login_identity: AtomicBool::new(false),
+            login_identity_mirror: parking_lot::RwLock::new(None),
+            durability_override_code: AtomicU8::new(0),
+            login_superuser_code: AtomicU8::new(0),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
         state
@@ -814,6 +884,7 @@ impl SessionScopedState {
             lastval: AtomicI64::new(LASTVAL_UNDEFINED),
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
+            has_local_txn_overrides: AtomicBool::new(false),
             username: parking_lot::RwLock::new(String::new()),
             // An HTTP request or an MCP call: never an administrator's session.
             origin: parking_lot::RwLock::new(Some(crate::admin::SessionOrigin::request())),
@@ -853,7 +924,10 @@ impl SessionScopedState {
             xact_start_us: AtomicI64::new(0),
             query_start_us: AtomicI64::new(0),
             state_change_us: AtomicI64::new(now_us),
-            current_query: parking_lot::RwLock::new(String::new()),
+            current_query: parking_lot::Mutex::new(String::new()),
+            last_query_stmt_id: AtomicU64::new(0),
+            prepared_stmt_id_slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            prepared_query_ring: parking_lot::RwLock::new(Vec::new()),
             wait_event: parking_lot::RwLock::new(None),
             wait_start_us: AtomicI64::new(0),
             terminated: AtomicBool::new(false),
@@ -865,7 +939,14 @@ impl SessionScopedState {
             expected_authority_epoch: AtomicU64::new(0),
             allow_foreign_slots: AtomicBool::new(false),
             reference_broadcast: AtomicBool::new(false),
+            notify_txn_state: AtomicU8::new(0),
             last_mysql_shard_error: parking_lot::Mutex::new(None),
+            fast_queries_executed: AtomicU64::new(0),
+            fast_txn_query_started: AtomicBool::new(false),
+            has_login_identity: AtomicBool::new(false),
+            login_identity_mirror: parking_lot::RwLock::new(None),
+            durability_override_code: AtomicU8::new(0),
+            login_superuser_code: AtomicU8::new(0),
         })
     }
 
@@ -924,7 +1005,7 @@ impl SessionScopedState {
     /// Spec R5.1: has a cancel request arrived for the statement running? Taken: it
     /// ends that statement and no other.
     pub(crate) fn take_cancel_request(&self) -> bool {
-        self.cancel_requested.swap(false, Ordering::AcqRel)
+        self.cancel_requested.load(Ordering::Acquire) && self.cancel_requested.swap(false, Ordering::AcqRel)
     }
 
     /// Spec R5.1: this session's `lock_timeout` in milliseconds, or `None` when it has
@@ -1070,6 +1151,7 @@ impl SessionScopedState {
                 let previous = self.gucs.read().get(name).cloned();
                 slot.insert(name.to_string(), previous);
             }
+            self.has_local_txn_overrides.store(true, Ordering::Release);
         }
         self.set_guc(name, value);
     }
@@ -1096,12 +1178,14 @@ impl SessionScopedState {
         }
         *self.gucs_saved.lock() = None;
         *self.application_name_saved.lock() = None;
+        self.has_local_txn_overrides.store(false, Ordering::Release);
         if !self.application_name.read().is_empty() {
             self.application_name.write().clear();
         }
         let init = self.initial_isolation_code.load(Ordering::Relaxed);
         self.default_isolation_code.store(init, Ordering::Relaxed);
         self.default_read_only.store(false, Ordering::Relaxed);
+        self.durability_override_code.store(0, Ordering::Release);
         self.reset_wire_format();
     }
 
@@ -1291,6 +1375,7 @@ impl SessionScopedState {
         if saved.is_none() {
             *saved = Some(self.application_name.read().clone());
         }
+        self.has_local_txn_overrides.store(true, Ordering::Release);
         drop(saved);
         self.set_application_name(value);
     }
@@ -1298,23 +1383,27 @@ impl SessionScopedState {
     /// End of a transaction block — COMMIT *and* ROLLBACK alike. PostgreSQL
     /// reverts a `SET LOCAL` in both cases, so this is called from both.
     ///
-    /// A no-op (two uncontended mutex probes) when no `SET LOCAL` is armed,
-    /// which is every transaction in practice.
+    /// A single atomic load+swap when no `SET LOCAL` is armed, which is every
+    /// transaction in practice.
     pub fn end_transaction(&self) {
-        let restore = self.application_name_saved.lock().take();
-        if let Some(previous) = restore {
-            let mut slot = self.application_name.write();
-            *slot = previous;
-        }
-        // sprinter a3077a3f68d8: the generic GUC overlay reverts on the same
-        // boundary and for the same reason — PostgreSQL reverts `SET LOCAL` on
-        // COMMIT *and* ROLLBACK alike, and both callers already reach here.
-        let restore_gucs = self.gucs_saved.lock().take();
-        if let Some(previous) = restore_gucs {
-            for (name, value) in previous {
-                match value {
-                    Some(v) => self.set_guc(&name, v),
-                    None => self.reset_guc(&name),
+        if self.has_local_txn_overrides.load(Ordering::Acquire)
+            && self.has_local_txn_overrides.swap(false, Ordering::AcqRel)
+        {
+            let restore = self.application_name_saved.lock().take();
+            if let Some(previous) = restore {
+                let mut slot = self.application_name.write();
+                *slot = previous;
+            }
+            // sprinter a3077a3f68d8: the generic GUC overlay reverts on the same
+            // boundary and for the same reason — PostgreSQL reverts `SET LOCAL` on
+            // COMMIT *and* ROLLBACK alike, and both callers already reach here.
+            let restore_gucs = self.gucs_saved.lock().take();
+            if let Some(previous) = restore_gucs {
+                for (name, value) in previous {
+                    match value {
+                        Some(v) => self.set_guc(&name, v),
+                        None => self.reset_guc(&name),
+                    }
                 }
             }
         }
@@ -1650,27 +1739,195 @@ impl SessionScopedState {
             .map_or_else(|| "main".to_string(), |binding| binding.name.clone())
     }
 
-    /// Mark a statement as actively executing on this backend.
-    pub fn begin_statement(self: &Arc<Self>, sql: &str) -> StatementActivityGuard {
+    #[inline]
+    fn begin_statement_inner(&self, sql: &str, stmt_id: u64) -> (bool, i64) {
         let prev = self.active_depth.fetch_add(1, Ordering::AcqRel);
         let outermost = prev == 0;
         if outermost {
-            let trimmed = sql.trim();
-            if !trimmed.is_empty() {
-                let truncated = truncate_on_char_boundary(trimmed, ACTIVITY_QUERY_MAX_BYTES);
-                if self.current_query.read().as_str() != truncated {
-                    let mut q = self.current_query.write();
-                    q.clear();
-                    q.push_str(truncated);
-                }
+            if stmt_id != 0 && self.last_query_stmt_id.load(Ordering::Relaxed) == stmt_id {
+                let now_us = now_unix_micros_fast();
+                self.query_start_us.store(now_us, Ordering::Relaxed);
+                self.state_change_us.store(now_us, Ordering::Relaxed);
+                return (true, now_us);
             }
             let now_us = now_unix_micros();
+            if stmt_id != 0 {
+                let slot_idx = (stmt_id as usize) & 7;
+                let slot_hit = self
+                    .prepared_stmt_id_slots
+                    .get(slot_idx)
+                    .is_some_and(|slot| slot.load(Ordering::Acquire) == stmt_id);
+                if slot_hit || self.prepared_query_ring.read().iter().any(|&(id, _)| id == stmt_id) {
+                    if !slot_hit {
+                        if let Some(id_slot) = self.prepared_stmt_id_slots.get(slot_idx) {
+                            id_slot.store(stmt_id, Ordering::Release);
+                        }
+                    }
+                    self.last_query_stmt_id.store(stmt_id, Ordering::Release);
+                    self.query_start_us.store(now_us, Ordering::Relaxed);
+                    self.state_change_us.store(now_us, Ordering::Relaxed);
+                    return (true, now_us);
+                }
+                let trimmed = sql.trim();
+                if !trimmed.is_empty() {
+                    let truncated = truncate_on_char_boundary(trimmed, ACTIVITY_QUERY_MAX_BYTES);
+                    let entry = (stmt_id, Arc::<str>::from(truncated));
+                    let mut ring = self.prepared_query_ring.write();
+                    if ring.len() >= 16 {
+                        let idx = (stmt_id as usize) & 15;
+                        if let Some(slot) = ring.get_mut(idx) {
+                            let old_id = slot.0;
+                            if old_id != stmt_id {
+                                if let Some(id_slot) = self.prepared_stmt_id_slots.get((old_id as usize) & 7) {
+                                    let _ = id_slot.compare_exchange(old_id, 0, Ordering::AcqRel, Ordering::Relaxed);
+                                }
+                            }
+                            *slot = entry;
+                        }
+                    } else {
+                        ring.push(entry);
+                    }
+                    if let Some(id_slot) = self.prepared_stmt_id_slots.get(slot_idx) {
+                        id_slot.store(stmt_id, Ordering::Release);
+                    }
+                    drop(ring);
+                    self.last_query_stmt_id.store(stmt_id, Ordering::Release);
+                } else {
+                    self.last_query_stmt_id.store(0, Ordering::Release);
+                }
+            } else {
+                let trimmed = sql.trim();
+                if !trimmed.is_empty() {
+                    let truncated = truncate_on_char_boundary(trimmed, ACTIVITY_QUERY_MAX_BYTES);
+                    let mut q = self.current_query.lock();
+                    if q.as_str() != truncated {
+                        q.clear();
+                        q.push_str(truncated);
+                    }
+                }
+                self.last_query_stmt_id.store(0, Ordering::Release);
+            }
             self.query_start_us.store(now_us, Ordering::Relaxed);
             self.state_change_us.store(now_us, Ordering::Relaxed);
+            return (true, now_us);
         }
+        (false, 0)
+    }
+
+    #[inline]
+    fn finish_statement_at(&self, outermost: bool, fixed_ts: Option<i64>) {
+        if outermost {
+            let prev = self.active_depth.fetch_sub(1, Ordering::AcqRel);
+            if prev <= 1 {
+                self.state_change_us
+                    .store(fixed_ts.unwrap_or_else(now_unix_micros), Ordering::Relaxed);
+            }
+        } else {
+            self.active_depth.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Mark a statement as actively executing on this backend.
+    pub fn begin_statement(self: &Arc<Self>, sql: &str) -> StatementActivityGuard {
+        let (outermost, _) = self.begin_statement_inner(sql, 0);
         StatementActivityGuard {
             state: Arc::clone(self),
             outermost,
+        }
+    }
+
+    /// Mark a statement as actively executing on this backend without cloning the `Arc`.
+    #[inline]
+    pub fn begin_statement_borrowed(&self, sql: &str) -> BorrowedStatementActivityGuard<'_> {
+        let (outermost, start_us) = self.begin_statement_inner(sql, 0);
+        BorrowedStatementActivityGuard {
+            state: self,
+            outermost,
+            start_us,
+        }
+    }
+
+    /// Mark a prepared statement as actively executing on this backend, skipping
+    /// `current_query` mutex/string updates when `stmt_id` matches the previous query.
+    #[inline]
+    pub fn begin_statement_prepared(&self, stmt_id: u64, sql: &str) -> BorrowedStatementActivityGuard<'_> {
+        let (outermost, start_us) = self.begin_statement_inner(sql, stmt_id);
+        BorrowedStatementActivityGuard {
+            state: self,
+            outermost,
+            start_us,
+        }
+    }
+
+    #[inline]
+    pub fn note_fast_query_executed(&self) {
+        self.fast_queries_executed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn take_fast_queries_executed(&self) -> u64 {
+        self.fast_queries_executed.swap(0, Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn mark_fast_txn_query_started(&self) {
+        self.fast_txn_query_started.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clear_fast_txn_query_started(&self) {
+        self.fast_txn_query_started.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_fast_txn_query_started(&self) -> bool {
+        self.fast_txn_query_started.load(Ordering::Acquire)
+    }
+
+    pub fn set_login_identity_mirror(&self, identity: Option<Arc<str>>) {
+        let has = identity.is_some();
+        let code = match identity.as_deref() {
+            None => 0,
+            Some(name) if name != crate::privileges::catalog::PUBLIC && crate::storage::is_reserved_role_name(name) => {
+                1
+            }
+            Some(_) => 2,
+        };
+        *self.login_identity_mirror.write() = identity;
+        self.has_login_identity.store(has, Ordering::Release);
+        self.login_superuser_code.store(code, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn login_superuser_code(&self) -> u8 {
+        self.login_superuser_code.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn login_identity_arc(&self) -> Option<Arc<str>> {
+        if !self.has_login_identity.load(Ordering::Acquire) {
+            return None;
+        }
+        self.login_identity_mirror.read().clone()
+    }
+
+    #[inline]
+    pub fn set_durability_override(&self, sync: Option<bool>, fast_autocommit: bool) {
+        let code = match sync {
+            Some(false) => 1,
+            Some(true) => 2,
+            None if fast_autocommit => 1,
+            None => 0,
+        };
+        self.durability_override_code.store(code, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn durability_override(&self) -> Option<bool> {
+        match self.durability_override_code.load(Ordering::Acquire) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
         }
     }
 
@@ -1684,23 +1941,68 @@ impl SessionScopedState {
             1
         };
         let prev = self.in_txn_state.swap(next_state, Ordering::AcqRel);
+        let now_us = (prev != next_state).then(now_unix_micros);
         if next_state == 0 {
             self.xact_start_us.store(0, Ordering::Relaxed);
             self.backend_xid.store(0, Ordering::Relaxed);
         } else {
-            if prev == 0 {
-                let now_us = now_unix_micros();
+            if let (0, Some(ts)) = (prev, now_us) {
                 let _ = self
                     .xact_start_us
-                    .compare_exchange(0, now_us, Ordering::Relaxed, Ordering::Relaxed);
+                    .compare_exchange(0, ts, Ordering::Relaxed, Ordering::Relaxed);
             }
             if let Some(id) = xid {
                 self.backend_xid.store(id, Ordering::Relaxed);
             }
         }
-        if prev != next_state {
-            self.state_change_us.store(now_unix_micros(), Ordering::Relaxed);
+        if let Some(ts) = now_us {
+            self.state_change_us.store(ts, Ordering::Relaxed);
         }
+    }
+
+    /// Arm/disarm lazy `notify::hub()` transaction tracking when an explicit transaction begins/ends.
+    #[inline]
+    pub(crate) fn set_notify_in_txn(&self, active: bool) {
+        if active {
+            if self.notify_txn_state.load(Ordering::Relaxed) == 0 {
+                self.notify_txn_state.store(1, Ordering::Release);
+            }
+        } else {
+            self.notify_txn_state.store(0, Ordering::Release);
+        }
+    }
+
+    /// Lazily invoke `notify::hub().txn_begin` on first `LISTEN`/`NOTIFY`/`pg_notify` in a transaction.
+    #[inline]
+    pub(crate) fn ensure_notify_txn_armed(&self) {
+        if self.notify_txn_state.load(Ordering::Acquire) == 1
+            && self
+                .notify_txn_state
+                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            crate::notify::hub().txn_begin(self.backend_pid);
+        }
+    }
+
+    /// True if `notify::hub().txn_begin` has been armed for the active transaction.
+    #[inline]
+    pub(crate) fn is_notify_txn_armed(&self) -> bool {
+        self.notify_txn_state.load(Ordering::Acquire) == 2
+    }
+
+    /// Clear lazy NOTIFY transaction state at transaction end, returning `true` if `txn_begin` was armed.
+    #[inline]
+    pub(crate) fn take_notify_txn_armed(&self) -> bool {
+        let prev = self.notify_txn_state.load(Ordering::Acquire);
+        if prev == 0 {
+            return false;
+        }
+        if prev == 1 {
+            self.notify_txn_state.store(0, Ordering::Release);
+            return false;
+        }
+        self.notify_txn_state.swap(0, Ordering::AcqRel) == 2
     }
 
     /// Record that this backend is waiting on an event (`("Lock", "relation" | "tuple" | "advisory")`).
@@ -1780,10 +2082,20 @@ impl SessionScopedState {
         let wait_us = self.wait_start_us.load(Ordering::Relaxed);
         let wait_pair = *self.wait_event.read();
         let xid = self.backend_xid.load(Ordering::Relaxed);
-        let query_text = {
-            let q = self.current_query.read();
+        let sid = self.last_query_stmt_id.load(Ordering::Acquire);
+        let query_text = if sid != 0 {
+            self.prepared_query_ring
+                .read()
+                .iter()
+                .find(|&&(id, _)| id == sid)
+                .map(|(_, text)| text.to_string())
+        } else {
+            None
+        }
+        .or_else(|| {
+            let q = self.current_query.lock();
             (!q.is_empty()).then(|| q.clone())
-        };
+        });
         BackendSnapshot {
             pid: self.backend_pid,
             database_name: self.database_name.read().clone(),

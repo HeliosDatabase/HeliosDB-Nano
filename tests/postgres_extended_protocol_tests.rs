@@ -23,6 +23,8 @@ fn test_prepared_statement_manager() {
     let stmt = PreparedStatement {
         name: "test_select".to_string(),
         query: "SELECT * FROM users WHERE id = $1".to_string(),
+        normalized_sql: None,
+        normalized_params: Vec::new(),
         param_types: vec![23], // INT4
         result_schema: None,
         cached_plan: None,
@@ -87,6 +89,8 @@ fn test_capacity_limits() {
         let stmt = PreparedStatement {
             name: format!("stmt{}", i),
             query: "SELECT 1".to_string(),
+            normalized_sql: None,
+            normalized_params: Vec::new(),
             param_types: vec![],
             result_schema: None,
             cached_plan: None,
@@ -102,6 +106,8 @@ fn test_capacity_limits() {
     let stmt = PreparedStatement {
         name: "stmt3".to_string(),
         query: "SELECT 1".to_string(),
+        normalized_sql: None,
+        normalized_params: Vec::new(),
         param_types: vec![],
         result_schema: None,
         cached_plan: None,
@@ -293,6 +299,8 @@ fn test_clear_all() {
         let stmt = PreparedStatement {
             name: format!("stmt{}", i),
             query: "SELECT 1".to_string(),
+            normalized_sql: None,
+            normalized_params: Vec::new(),
             param_types: vec![],
             result_schema: None,
             cached_plan: None,
@@ -371,6 +379,8 @@ fn test_unnamed_statement_and_portal() {
     let stmt = PreparedStatement {
         name: String::new(),
         query: "SELECT $1".to_string(),
+        normalized_sql: None,
+        normalized_params: Vec::new(),
         param_types: vec![23],
         result_schema: None,
         cached_plan: None,

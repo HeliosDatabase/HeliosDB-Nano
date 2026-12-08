@@ -14,6 +14,7 @@
 //!    `INSERT`, and small non-fsync `COMMIT`s on the async worker under
 //!    `WorkerWrite` instead of bouncing every statement across `spawn_blocking`.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -38,10 +39,17 @@ type EngineProjCache = DashMap<String, Arc<CachedProjectedPkSelect>>;
 
 static PROJ_PK_SELECT_CACHE: std::sync::OnceLock<DashMap<u64, Arc<EngineProjCache>>> = std::sync::OnceLock::new();
 
-type LastProjSelectSlot = (u64, (u64, u64), String, Arc<CachedProjectedPkSelect>);
+struct TlsProjSelectSlot {
+    engine_id: u64,
+    stamp: (u64, u64),
+    stmt_id: u64,
+    rhs_range: (usize, usize),
+    template_key: String,
+    entry: Rc<CachedProjectedPkSelect>,
+}
 
 thread_local! {
-    static LAST_PROJ_PK_SELECT: std::cell::RefCell<Option<LastProjSelectSlot>> = const { std::cell::RefCell::new(None) };
+    static LAST_PROJ_PK_SELECT: std::cell::RefCell<Vec<TlsProjSelectSlot>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn proj_select_cache_for_engine(engine_id: u64) -> Arc<EngineProjCache> {
@@ -212,19 +220,64 @@ impl EmbeddedDatabase {
         Some((template_key, rhs))
     }
 
-    fn resolve_cached_pk_select<'a>(&self, sql: &'a str) -> Option<Result<(Arc<CachedProjectedPkSelect>, &'a str)>> {
-        let (template_key, rhs) = Self::split_pk_select_template_and_rhs(sql)?;
+    fn resolve_cached_pk_select<'a>(
+        &self,
+        sql: &'a str,
+        stmt_id: u64,
+    ) -> Option<Result<(Rc<CachedProjectedPkSelect>, &'a str)>> {
         let engine_id = self.storage.instance_id();
         let current_stamp = (self.wire_plan_epoch(), self.storage.schema_generation());
 
-        if let Some(tls_hit) = LAST_PROJ_PK_SELECT.with(|cell| {
-            let borrow = cell.borrow();
-            let (id, stamp, ref key, ref entry) = *borrow.as_ref()?;
-            if id == engine_id && stamp == current_stamp && key == template_key && entry.select.layout.is_current() {
-                Some(Arc::clone(entry))
-            } else {
-                None
+        if stmt_id != 0 {
+            if let Some((tls_hit, rhs_range)) = LAST_PROJ_PK_SELECT.with(|cell| {
+                let mut entries = cell.borrow_mut();
+                let pos = entries.iter().position(|s| {
+                    s.stmt_id == stmt_id
+                        && s.engine_id == engine_id
+                        && s.stamp == current_stamp
+                        && s.entry.select.layout.is_current()
+                })?;
+                if pos != 0 {
+                    entries.swap(0, pos);
+                }
+                entries.first().map(|s| (Rc::clone(&s.entry), s.rhs_range))
+            }) {
+                if let Some(rhs) = sql.get(rhs_range.0..rhs_range.1) {
+                    if self
+                        .tenant_manager
+                        .should_apply_rls(&tls_hit.select.table_name, "SELECT")
+                        || self.shard_declines_fast_read(&tls_hit.select.table_name)
+                    {
+                        return None;
+                    }
+                    tls_hit.select.layout.record();
+                    return Some(Ok((tls_hit, rhs)));
+                }
             }
+        }
+
+        let (template_key, rhs) = Self::split_pk_select_template_and_rhs(sql)?;
+        let rhs_off = (rhs.as_ptr() as usize).saturating_sub(sql.as_ptr() as usize);
+        let rhs_range = (rhs_off, rhs_off.saturating_add(rhs.len()));
+
+        if let Some(tls_hit) = LAST_PROJ_PK_SELECT.with(|cell| {
+            let mut entries = cell.borrow_mut();
+            let pos = entries.iter().position(|s| {
+                s.engine_id == engine_id
+                    && s.stamp == current_stamp
+                    && s.template_key == template_key
+                    && s.entry.select.layout.is_current()
+            })?;
+            if let Some(slot) = entries.get_mut(pos) {
+                if stmt_id != 0 {
+                    slot.stmt_id = stmt_id;
+                    slot.rhs_range = rhs_range;
+                }
+            }
+            if pos != 0 {
+                entries.swap(0, pos);
+            }
+            entries.first().map(|s| Rc::clone(&s.entry))
         }) {
             if self
                 .tenant_manager
@@ -237,6 +290,42 @@ impl EmbeddedDatabase {
             return Some(Ok((tls_hit, rhs)));
         }
 
+        let clone_private_entry = |src: &CachedProjectedPkSelect| -> Rc<CachedProjectedPkSelect> {
+            let mut sel = (*src.select).clone();
+            sel.schema = Arc::new((*sel.schema).clone());
+            Rc::new(CachedProjectedPkSelect {
+                select: Arc::new(sel),
+                output_indices: src.output_indices.clone(),
+                decode_columns: src.decode_columns.clone(),
+                output_schema: Arc::new((*src.output_schema).clone()),
+                stamp: src.stamp,
+            })
+        };
+
+        let store_tls_entry = |private_entry: &Rc<CachedProjectedPkSelect>| {
+            LAST_PROJ_PK_SELECT.with(|cell| {
+                let mut entries = cell.borrow_mut();
+                entries.retain(|s| {
+                    !(s.engine_id == engine_id
+                        && (s.template_key == template_key || (stmt_id != 0 && s.stmt_id == stmt_id)))
+                });
+                if entries.len() >= 4 {
+                    entries.pop();
+                }
+                entries.insert(
+                    0,
+                    TlsProjSelectSlot {
+                        engine_id,
+                        stamp: current_stamp,
+                        stmt_id,
+                        rhs_range,
+                        template_key: template_key.to_string(),
+                        entry: Rc::clone(private_entry),
+                    },
+                );
+            });
+        };
+
         let cache = proj_select_cache_for_engine(engine_id);
         if let Some(hit) = cache.get(template_key) {
             if hit.stamp == current_stamp && hit.select.layout.is_current() {
@@ -246,16 +335,9 @@ impl EmbeddedDatabase {
                     return None;
                 }
                 hit.select.layout.record();
-                let arc_entry = Arc::clone(hit.value());
-                LAST_PROJ_PK_SELECT.with(|cell| {
-                    *cell.borrow_mut() = Some((
-                        engine_id,
-                        current_stamp,
-                        template_key.to_string(),
-                        Arc::clone(&arc_entry),
-                    ));
-                });
-                return Some(Ok((arc_entry, rhs)));
+                let private_entry = clone_private_entry(hit.value());
+                store_tls_entry(&private_entry);
+                return Some(Ok((private_entry, rhs)));
             }
         }
 
@@ -263,14 +345,16 @@ impl EmbeddedDatabase {
         if parsed_rhs != rhs {
             return None;
         }
-        match self.storage.mv_catalog().view_exists(table_name) {
-            Ok(true) | Err(_) => return None,
-            Ok(false) => {}
-        }
         let spec = match self.fast_select_spec(table_name, pk_col)? {
             Ok(s) => s,
             Err(e) => return Some(Err(e)),
         };
+        if !matches!(
+            self.storage.cached_table_kind(table_name),
+            Ok(storage::TableKind::Table)
+        ) {
+            return None;
+        }
 
         let (output_indices, decode_columns, output_schema) = match cols_opt {
             None => (None, None, Arc::clone(&spec.schema)),
@@ -304,44 +388,49 @@ impl EmbeddedDatabase {
             cache.clear();
         }
         cache.insert(template_key.to_string(), Arc::clone(&entry));
-        LAST_PROJ_PK_SELECT.with(|cell| {
-            *cell.borrow_mut() = Some((engine_id, current_stamp, template_key.to_string(), Arc::clone(&entry)));
-        });
-        Some(Ok((entry, rhs)))
+        let private_entry = clone_private_entry(&entry);
+        store_tls_entry(&private_entry);
+        Some(Ok((private_entry, rhs)))
     }
 
     #[inline]
-    fn project_pk_select_tuple(row: Tuple, output_indices: Option<&[usize]>) -> Option<Tuple> {
+    fn project_pk_select_into(row: Tuple, output_indices: Option<&[usize]>, out_vals: &mut Vec<Value>) -> bool {
         let Some(indices) = output_indices else {
-            return Some(row);
+            *out_vals = row.values;
+            return true;
         };
-        let mut vals = Vec::with_capacity(indices.len());
+        out_vals.clear();
+        out_vals.reserve(indices.len());
         for &idx in indices {
-            vals.push(row.values.get(idx)?.clone());
+            let Some(v) = row.values.get(idx) else {
+                out_vals.clear();
+                return false;
+            };
+            out_vals.push(v.clone());
         }
-        Some(Tuple {
-            values: vals,
-            row_id: row.row_id,
-            branch_id: row.branch_id,
-        })
+        true
     }
 
-    /// Cached autocommit PK point-select with partial column decode (skips decoding
-    /// unprojected wide columns like `filler CHAR(84)` on `RowCache` misses).
-    pub(crate) fn try_cached_pk_select_autocommit(
+    #[allow(clippy::too_many_arguments)]
+    fn try_cached_pk_select_autocommit_inner(
         &self,
         sql: &str,
         params: Option<&[Value]>,
-    ) -> Option<Result<(Vec<Tuple>, Arc<Schema>)>> {
+        stmt_id: u64,
+        caller_has_temp_tables: bool,
+        out_vals: &mut Vec<Value>,
+        mut out_schema: Option<&mut Option<Arc<Schema>>>,
+        mut out_row_id: Option<&mut Option<u64>>,
+    ) -> Option<Result<bool>> {
         if self.in_transaction()
             || self.storage.is_branch_active()
             || self.current_schema_is_set()
             || self.has_effective_tenant_context()
-            || crate::sql::temp_tables::caller_holds_temp_tables()
+            || caller_has_temp_tables
         {
             return None;
         }
-        let (cached, rhs) = match self.resolve_cached_pk_select(sql)? {
+        let (cached, rhs) = match self.resolve_cached_pk_select(sql, stmt_id)? {
             Ok(c) => c,
             Err(e) => return Some(Err(e)),
         };
@@ -357,17 +446,24 @@ impl EmbeddedDatabase {
             return None;
         }
 
-        let key = storage::ArtIndexManager::encode_key_from_values(std::iter::once(&pk_value));
-        let Some(row_id) = self.storage.art_indexes().pk_index_lookup(&spec.table_name, &key) else {
+        let Some(row_id) = self
+            .storage
+            .art_indexes()
+            .pk_index_lookup_value(&spec.table_name, &pk_value)
+        else {
             return if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
-                Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))))
+                out_vals.clear();
+                if let Some(s) = out_schema.as_deref_mut() {
+                    *s = Some(Arc::clone(&cached.output_schema));
+                }
+                Some(Ok(false))
             } else {
                 None
             };
         };
 
         if let Some(ref out_indices) = cached.output_indices {
-            if let Some(projected) = self.storage.implicit_smfi().try_project_pk_row(
+            if self.storage.implicit_smfi().try_project_pk_row_into(
                 &self.storage,
                 &spec.table_name,
                 &spec.schema,
@@ -375,8 +471,42 @@ impl EmbeddedDatabase {
                 spec.pk_col_idx,
                 &pk_value,
                 out_indices,
+                out_vals,
             ) {
-                return Some(Ok((vec![projected], Arc::clone(&cached.output_schema))));
+                if let Some(s) = out_schema.as_deref_mut() {
+                    *s = Some(Arc::clone(&cached.output_schema));
+                }
+                if let Some(rid) = out_row_id.as_deref_mut() {
+                    *rid = Some(row_id);
+                }
+                return Some(Ok(true));
+            }
+            if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
+                if let Some(proj_res) = self.storage.row_locks().peek_escrow_committed_projected(
+                    &spec.table_name,
+                    row_id,
+                    self.storage.schema_generation(),
+                    spec.pk_col_idx,
+                    out_indices,
+                    out_vals,
+                ) {
+                    match proj_res {
+                        Ok(pk_col_val) => {
+                            if !Self::fast_value_matches_probed_pk(&pk_col_val, &pk_value) {
+                                out_vals.clear();
+                                return None;
+                            }
+                            if let Some(s) = out_schema.as_deref_mut() {
+                                *s = Some(Arc::clone(&cached.output_schema));
+                            }
+                            if let Some(rid) = out_row_id.as_deref_mut() {
+                                *rid = None;
+                            }
+                            return Some(Ok(true));
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
             }
         }
 
@@ -395,7 +525,11 @@ impl EmbeddedDatabase {
             Ok(Some(r)) => r,
             Ok(None) => {
                 return if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
-                    Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))))
+                    out_vals.clear();
+                    if let Some(s) = out_schema.as_deref_mut() {
+                        *s = Some(Arc::clone(&cached.output_schema));
+                    }
+                    Some(Ok(false))
                 } else {
                     None
                 };
@@ -414,19 +548,87 @@ impl EmbeddedDatabase {
                 out_indices,
             );
         }
-        let projected = Self::project_pk_select_tuple(row, cached.output_indices.as_deref())?;
-        Some(Ok((vec![projected], Arc::clone(&cached.output_schema))))
+        let fetched_rid = row.row_id;
+        if !Self::project_pk_select_into(row, cached.output_indices.as_deref(), out_vals) {
+            return None;
+        }
+        if let Some(s) = out_schema.as_deref_mut() {
+            *s = Some(Arc::clone(&cached.output_schema));
+        }
+        if let Some(rid) = out_row_id.as_deref_mut() {
+            *rid = fetched_rid;
+        }
+        Some(Ok(true))
     }
 
-    /// Fast `READ COMMITTED` in-transaction PK point `SELECT` returning `(rows, schema)`,
-    /// supporting both literal (`params = None`) and parameterized (`params = Some(...)`)
-    /// forms with `O(1)` own-write overlay (`txn.staged_row_state` consulted *before* RocksDB).
-    pub(crate) fn try_session_txn_fast_select_with_schema(
+    /// Cached autocommit PK point-select writing directly into `out_vals` (zero `Vec<Tuple>` / `Arc<Schema>` clones).
+    pub(crate) fn try_cached_pk_select_autocommit_into(
+        &self,
+        sql: &str,
+        params: &[Value],
+        stmt_id: u64,
+        caller_has_temp_tables: bool,
+        out_vals: &mut Vec<Value>,
+    ) -> Option<Result<bool>> {
+        self.try_cached_pk_select_autocommit_inner(
+            sql,
+            Some(params),
+            stmt_id,
+            caller_has_temp_tables,
+            out_vals,
+            None,
+            None,
+        )
+    }
+
+    /// Cached autocommit PK point-select with partial column decode (skips decoding
+    /// unprojected wide columns like `filler CHAR(84)` on `RowCache` misses).
+    pub(crate) fn try_cached_pk_select_autocommit(
         &self,
         sql: &str,
         params: Option<&[Value]>,
-        txn: &storage::Transaction,
     ) -> Option<Result<(Vec<Tuple>, Arc<Schema>)>> {
+        let mut out_vals = Vec::new();
+        let mut schema_opt = None;
+        let mut row_id_opt = None;
+        let res = self.try_cached_pk_select_autocommit_inner(
+            sql,
+            params,
+            0,
+            crate::sql::temp_tables::caller_holds_temp_tables(),
+            &mut out_vals,
+            Some(&mut schema_opt),
+            Some(&mut row_id_opt),
+        )?;
+        Some(res.and_then(|has_row| {
+            let schema = schema_opt.ok_or_else(|| Error::storage("Missing cached PK select schema"))?;
+            if has_row {
+                Ok((
+                    vec![Tuple {
+                        values: out_vals,
+                        row_id: row_id_opt,
+                        branch_id: None,
+                    }],
+                    schema,
+                ))
+            } else {
+                Ok((Vec::new(), schema))
+            }
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_session_txn_fast_select_inner(
+        &self,
+        sql: &str,
+        params: Option<&[Value]>,
+        stmt_id: u64,
+        txn: &storage::Transaction,
+        caller_has_temp_tables: bool,
+        out_vals: &mut Vec<Value>,
+        mut out_schema: Option<&mut Option<Arc<Schema>>>,
+        mut out_row_id: Option<&mut Option<u64>>,
+    ) -> Option<Result<bool>> {
         if txn.validates_writes()
             || txn.serializable_txn().is_some()
             || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
@@ -434,11 +636,11 @@ impl EmbeddedDatabase {
             || self.storage.is_branch_active()
             || self.has_effective_tenant_context()
             || self.current_schema_is_set()
-            || crate::sql::temp_tables::caller_holds_temp_tables()
+            || caller_has_temp_tables
         {
             return None;
         }
-        let (cached, rhs) = match self.resolve_cached_pk_select(sql)? {
+        let (cached, rhs) = match self.resolve_cached_pk_select(sql, stmt_id)? {
             Ok(c) => c,
             Err(e) => return Some(Err(e)),
         };
@@ -454,13 +656,20 @@ impl EmbeddedDatabase {
             return None;
         }
 
-        let key = storage::ArtIndexManager::encode_key_from_values(std::iter::once(&pk_value));
-        let Some(row_id) = self.storage.art_indexes().pk_index_lookup(&spec.table_name, &key) else {
+        let Some(row_id) = self
+            .storage
+            .art_indexes()
+            .pk_index_lookup_value(&spec.table_name, &pk_value)
+        else {
             if !self
                 .storage
                 .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
             {
-                return Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))));
+                out_vals.clear();
+                if let Some(s) = out_schema.as_deref_mut() {
+                    *s = Some(Arc::clone(&cached.output_schema));
+                }
+                return Some(Ok(false));
             }
             return None;
         };
@@ -468,9 +677,165 @@ impl EmbeddedDatabase {
             return None;
         }
 
-        // O(1) Read-after-Write overlay: check `txn`'s own write-set & insert-log FIRST!
+        // O(1) Read-after-Write overlay: check escrow deltas FIRST when untouched by write_set/insert_log
+        // so single-row `UPDATE t SET c = c + $1; SELECT c FROM t` stays in RAM with zero RocksDB I/O.
+        if txn.has_staged_deltas() && !txn.has_write_set_or_insert_for_row(&spec.table_name, row_id) {
+            if let Some((delta_col_idx, is_int4, net_delta, _)) =
+                txn.net_staged_delta_for_row_up_to(&spec.table_name, row_id, None)
+            {
+                let schema_gen = self.storage.schema_generation();
+                if let Some(ref out_indices) = cached.output_indices {
+                    if let Some(proj_res) = self.storage.row_locks().peek_escrow_cached_projected(
+                        &spec.table_name,
+                        row_id,
+                        schema_gen,
+                        spec.pk_col_idx,
+                        delta_col_idx,
+                        is_int4,
+                        net_delta,
+                        out_indices,
+                        out_vals,
+                    ) {
+                        match proj_res {
+                            Ok(pk_col_val) => {
+                                if !Self::fast_value_matches_probed_pk(&pk_col_val, &pk_value) {
+                                    out_vals.clear();
+                                    return None;
+                                }
+                                if let Some(s) = out_schema.as_deref_mut() {
+                                    *s = Some(Arc::clone(&cached.output_schema));
+                                }
+                                if let Some(rid) = out_row_id.as_deref_mut() {
+                                    *rid = None;
+                                }
+                                return Some(Ok(true));
+                            }
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                    out_vals.clear();
+                    if self.storage.implicit_smfi().try_project_pk_row_into(
+                        &self.storage,
+                        &spec.table_name,
+                        &spec.schema,
+                        row_id,
+                        spec.pk_col_idx,
+                        &pk_value,
+                        out_indices,
+                        out_vals,
+                    ) {
+                        let mut mismatch = false;
+                        for (slot, &col_idx) in out_vals.iter_mut().zip(out_indices.iter()) {
+                            if col_idx == delta_col_idx {
+                                match (&*slot, is_int4) {
+                                    (Value::Int4(v), true) => {
+                                        match storage::row_locks::apply_escrow_delta_checked(
+                                            i64::from(*v),
+                                            true,
+                                            net_delta,
+                                        ) {
+                                            Ok(new_v) => {
+                                                let Ok(i32_v) = i32::try_from(new_v) else {
+                                                    mismatch = true;
+                                                    break;
+                                                };
+                                                *slot = Value::Int4(i32_v);
+                                            }
+                                            Err(e) => return Some(Err(e)),
+                                        }
+                                    }
+                                    (Value::Int8(v), false) => {
+                                        match storage::row_locks::apply_escrow_delta_checked(*v, false, net_delta) {
+                                            Ok(new_v) => *slot = Value::Int8(new_v),
+                                            Err(e) => return Some(Err(e)),
+                                        }
+                                    }
+                                    _ => {
+                                        mismatch = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if mismatch {
+                            out_vals.clear();
+                            return None;
+                        }
+                        if let Some(s) = out_schema.as_deref_mut() {
+                            *s = Some(Arc::clone(&cached.output_schema));
+                        }
+                        if let Some(rid) = out_row_id.as_deref_mut() {
+                            *rid = None;
+                        }
+                        return Some(Ok(true));
+                    }
+                }
+                if let Some(mut row) =
+                    self.storage
+                        .row_locks()
+                        .peek_escrow_cached_tuple(&spec.table_name, row_id, schema_gen)
+                {
+                    if let Err(e) =
+                        storage::Transaction::apply_delta_to_tuple(&mut row, delta_col_idx, is_int4, net_delta)
+                    {
+                        return Some(Err(e));
+                    }
+                    if !Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, &pk_value) {
+                        return None;
+                    }
+                    let rid_val = row.row_id;
+                    if !Self::project_pk_select_into(row, cached.output_indices.as_deref(), out_vals) {
+                        return None;
+                    }
+                    if let Some(s) = out_schema.as_deref_mut() {
+                        *s = Some(Arc::clone(&cached.output_schema));
+                    }
+                    if let Some(rid) = out_row_id.as_deref_mut() {
+                        *rid = rid_val;
+                    }
+                    return Some(Ok(true));
+                }
+                let mut row = match self.storage.get_row_by_id(&spec.table_name, row_id, &spec.schema) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        out_vals.clear();
+                        if let Some(s) = out_schema.as_deref_mut() {
+                            *s = Some(Arc::clone(&cached.output_schema));
+                        }
+                        return Some(Ok(false));
+                    }
+                    Err(e) => return Some(Err(e)),
+                };
+                if let Err(e) = storage::Transaction::apply_delta_to_tuple(&mut row, delta_col_idx, is_int4, net_delta)
+                {
+                    return Some(Err(e));
+                }
+                if !Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, &pk_value) {
+                    return None;
+                }
+                let rid_val = row.row_id;
+                if !Self::project_pk_select_into(row, cached.output_indices.as_deref(), out_vals) {
+                    return None;
+                }
+                if let Some(s) = out_schema.as_deref_mut() {
+                    *s = Some(Arc::clone(&cached.output_schema));
+                }
+                if let Some(rid) = out_row_id.as_deref_mut() {
+                    *rid = rid_val;
+                }
+                return Some(Ok(true));
+            }
+        }
+
+        // Check `txn`'s own write-set & insert-log FIRST!
         match txn.staged_row_state(&spec.table_name, row_id) {
-            Ok(Some(None)) => return Some(Ok((Vec::new(), Arc::clone(&cached.output_schema)))),
+            Ok(Some(None)) => {
+                out_vals.clear();
+                if let Some(s) = out_schema.as_deref_mut() {
+                    *s = Some(Arc::clone(&cached.output_schema));
+                }
+                return Some(Ok(false));
+            }
             Ok(Some(Some(mut own_row))) => {
                 let width = spec.schema.columns.len();
                 if own_row.values.len() != width {
@@ -481,15 +846,24 @@ impl EmbeddedDatabase {
                 if !Self::fast_row_matches_probed_pk(&own_row, spec.pk_col_idx, &pk_value) {
                     return None;
                 }
-                let projected = Self::project_pk_select_tuple(own_row, cached.output_indices.as_deref())?;
-                return Some(Ok((vec![projected], Arc::clone(&cached.output_schema))));
+                let rid_val = own_row.row_id;
+                if !Self::project_pk_select_into(own_row, cached.output_indices.as_deref(), out_vals) {
+                    return None;
+                }
+                if let Some(s) = out_schema.as_deref_mut() {
+                    *s = Some(Arc::clone(&cached.output_schema));
+                }
+                if let Some(rid) = out_row_id.as_deref_mut() {
+                    *rid = rid_val;
+                }
+                return Some(Ok(true));
             }
             Ok(None) => {}
             Err(e) => return Some(Err(e)),
         }
 
         if let Some(ref out_indices) = cached.output_indices {
-            if let Some(projected) = self.storage.implicit_smfi().try_project_pk_row(
+            if self.storage.implicit_smfi().try_project_pk_row_into(
                 &self.storage,
                 &spec.table_name,
                 &spec.schema,
@@ -497,8 +871,42 @@ impl EmbeddedDatabase {
                 spec.pk_col_idx,
                 &pk_value,
                 out_indices,
+                out_vals,
             ) {
-                return Some(Ok((vec![projected], Arc::clone(&cached.output_schema))));
+                if let Some(s) = out_schema.as_deref_mut() {
+                    *s = Some(Arc::clone(&cached.output_schema));
+                }
+                if let Some(rid) = out_row_id.as_deref_mut() {
+                    *rid = Some(row_id);
+                }
+                return Some(Ok(true));
+            }
+            if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
+                if let Some(proj_res) = self.storage.row_locks().peek_escrow_committed_projected(
+                    &spec.table_name,
+                    row_id,
+                    self.storage.schema_generation(),
+                    spec.pk_col_idx,
+                    out_indices,
+                    out_vals,
+                ) {
+                    match proj_res {
+                        Ok(pk_col_val) => {
+                            if !Self::fast_value_matches_probed_pk(&pk_col_val, &pk_value) {
+                                out_vals.clear();
+                                return None;
+                            }
+                            if let Some(s) = out_schema.as_deref_mut() {
+                                *s = Some(Arc::clone(&cached.output_schema));
+                            }
+                            if let Some(rid) = out_row_id.as_deref_mut() {
+                                *rid = None;
+                            }
+                            return Some(Ok(true));
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
             }
         }
 
@@ -517,7 +925,11 @@ impl EmbeddedDatabase {
                     .storage
                     .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
                 {
-                    return Some(Ok((Vec::new(), Arc::clone(&cached.output_schema))));
+                    out_vals.clear();
+                    if let Some(s) = out_schema.as_deref_mut() {
+                        *s = Some(Arc::clone(&cached.output_schema));
+                    }
+                    return Some(Ok(false));
                 }
                 return None;
             }
@@ -535,8 +947,79 @@ impl EmbeddedDatabase {
                 out_indices,
             );
         }
-        let projected = Self::project_pk_select_tuple(row, cached.output_indices.as_deref())?;
-        Some(Ok((vec![projected], Arc::clone(&cached.output_schema))))
+        let rid_val = row.row_id;
+        if !Self::project_pk_select_into(row, cached.output_indices.as_deref(), out_vals) {
+            return None;
+        }
+        if let Some(s) = out_schema.as_deref_mut() {
+            *s = Some(Arc::clone(&cached.output_schema));
+        }
+        if let Some(rid) = out_row_id.as_deref_mut() {
+            *rid = rid_val;
+        }
+        Some(Ok(true))
+    }
+
+    /// Zero-allocation in-transaction `READ COMMITTED` PK point `SELECT` writing directly into `out_vals`.
+    #[inline]
+    pub(crate) fn try_session_txn_fast_select_into(
+        &self,
+        sql: &str,
+        params: &[Value],
+        stmt_id: u64,
+        txn: &storage::Transaction,
+        caller_has_temp_tables: bool,
+        out_vals: &mut Vec<Value>,
+    ) -> Option<Result<bool>> {
+        self.try_session_txn_fast_select_inner(
+            sql,
+            Some(params),
+            stmt_id,
+            txn,
+            caller_has_temp_tables,
+            out_vals,
+            None,
+            None,
+        )
+    }
+
+    /// Fast `READ COMMITTED` in-transaction PK point `SELECT` returning `(rows, schema)`,
+    /// supporting both literal (`params = None`) and parameterized (`params = Some(...)`)
+    /// forms with `O(1)` own-write overlay (`txn.staged_row_state` consulted *before* RocksDB).
+    pub(crate) fn try_session_txn_fast_select_with_schema(
+        &self,
+        sql: &str,
+        params: Option<&[Value]>,
+        txn: &storage::Transaction,
+    ) -> Option<Result<(Vec<Tuple>, Arc<Schema>)>> {
+        let mut out_vals = Vec::new();
+        let mut schema_opt = None;
+        let mut row_id_opt = None;
+        let res = self.try_session_txn_fast_select_inner(
+            sql,
+            params,
+            0,
+            txn,
+            crate::sql::temp_tables::caller_holds_temp_tables(),
+            &mut out_vals,
+            Some(&mut schema_opt),
+            Some(&mut row_id_opt),
+        )?;
+        Some(res.and_then(|has_row| {
+            let schema = schema_opt.ok_or_else(|| Error::storage("Missing cached in-txn PK select schema"))?;
+            if has_row {
+                Ok((
+                    vec![Tuple {
+                        values: out_vals,
+                        row_id: row_id_opt,
+                        branch_id: None,
+                    }],
+                    schema,
+                ))
+            } else {
+                Ok((Vec::new(), schema))
+            }
+        }))
     }
 
     /// Fast `READ COMMITTED` in-transaction PK point `SELECT` with parameters.
@@ -560,7 +1043,8 @@ impl EmbeddedDatabase {
         txn: &storage::Transaction,
     ) -> Option<Result<u64>> {
         let esc = spec.escrow_arith.as_ref()?;
-        if txn.records_dirty_history()
+        if (!esc.affected_manual_indexes.is_empty() && storage::ddl_journal::current_non_empty().is_some())
+            || txn.records_dirty_history()
             || txn.has_write_set_or_insert_for_row(&spec.table_name, row_id)
             || self
                 .storage
@@ -569,13 +1053,6 @@ impl EmbeddedDatabase {
             return None;
         }
         let row_locks = self.storage.row_locks();
-        if row_locks.is_read_after_write_table(&spec.table_name)
-            && !txn.has_savepoints()
-            && !txn.has_staged_delta_for_row(&spec.table_name, row_id)
-            && !row_locks.is_row_locked_by_other(&spec.table_name, row_id, txn.transaction_id())
-        {
-            return None;
-        }
         let delta_val = match Self::fast_eval_param_expr(&esc.delta_expr, params)? {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
@@ -604,21 +1081,18 @@ impl EmbeddedDatabase {
             delta,
             schema_gen,
             || {
-                let Some((row, raw)) =
-                    self.storage
-                        .get_row_by_id_for_write_with_raw(&spec.table_name, row_id, &spec.schema)?
+                let Some((tup_opt, raw, maybe_val, val_off)) = self.storage.load_row_for_escrow_scalar(
+                    &spec.table_name,
+                    row_id,
+                    &spec.schema,
+                    Some((spec.pk_col_idx, pk_ref)),
+                    esc.col_idx,
+                    esc.is_int4,
+                )?
                 else {
                     return Ok(None);
                 };
-                if !Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, pk_ref) {
-                    return Ok(Some((row, raw, None)));
-                }
-                let maybe_val = match row.values.get(esc.col_idx) {
-                    Some(Value::Int4(v)) if esc.is_int4 => Some(i64::from(*v)),
-                    Some(Value::Int8(v)) if !esc.is_int4 => Some(*v),
-                    _ => None,
-                };
-                Ok(Some((row, raw, maybe_val)))
+                Ok(Some((tup_opt, raw, maybe_val, val_off)))
             },
         ) {
             Ok(outcome) => outcome,
@@ -636,6 +1110,7 @@ impl EmbeddedDatabase {
                     pos_added,
                     neg_added,
                     schema_gen,
+                    affected_manual_indexes: Arc::clone(&esc.affected_manual_indexes),
                 };
                 if let Err(e) = txn.stage_escrow_delta(delta_rec) {
                     row_locks.release_escrow_claim(
@@ -652,6 +1127,44 @@ impl EmbeddedDatabase {
             storage::row_locks::EscrowClaimOutcome::RowMissing => Some(Ok(0)),
             storage::row_locks::EscrowClaimOutcome::Fallback => None,
         }
+    }
+
+    /// Fast `READ COMMITTED` in-transaction PK `UPDATE` using a pre-cached spec (no `LogicalPlan`).
+    pub(crate) fn try_session_txn_fast_update_params_cached(
+        &self,
+        sql: &str,
+        params: &[Value],
+        txn: &storage::Transaction,
+    ) -> Option<Result<u64>> {
+        if txn.validates_writes()
+            || txn.serializable_txn().is_some()
+            || txn.is_read_only_mode()
+            || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
+            || txn.is_on_branch()
+            || self.storage.is_branch_active()
+            || self.has_effective_tenant_context()
+            || self.shared_sql_cache_bypassed()
+        {
+            return None;
+        }
+        let gen_before = self.storage.schema_generation();
+        let spec = self.cached_fast_param_update_spec(sql)?;
+        if self.tenant_manager.should_apply_rls(&spec.table_name, "UPDATE")
+            || self.trigger_registry.has_triggers_for_table(&spec.table_name)
+            || self.partition_is_parent(&spec.table_name)
+            || self.shard_declines_fast_write(&spec.table_name)
+        {
+            return None;
+        }
+        let _bound_locks = txn.bind_table_locks();
+        let Ok(_locks) = self.storage.lock_main_table_for_write(&spec.table_name) else {
+            return None;
+        };
+        if self.storage.schema_generation() != gen_before {
+            return None;
+        }
+        self.storage.refresh_snapshot_after_locks(txn);
+        self.try_session_txn_fast_update_with_spec(&spec, params, txn)
     }
 
     /// Fast `READ COMMITTED` in-transaction PK `UPDATE` (`BEGIN; UPDATE ... WHERE pk = $1; ...`).
@@ -698,6 +1211,15 @@ impl EmbeddedDatabase {
             Err(e) => return Some(Err(e)),
         };
 
+        self.try_session_txn_fast_update_with_spec(&spec, params, txn)
+    }
+
+    fn try_session_txn_fast_update_with_spec(
+        &self,
+        spec: &crate::FastParamUpdateSpec,
+        params: &[Value],
+        txn: &storage::Transaction,
+    ) -> Option<Result<u64>> {
         let pk_value = match Self::fast_pk_value_from_expr_cow(&spec.pk_expr, &spec.pk_data_type, params) {
             Some(Ok(v)) => v,
             Some(Err(e)) => return Some(Err(e)),
@@ -708,8 +1230,11 @@ impl EmbeddedDatabase {
             return None;
         }
 
-        let pk_key = storage::ArtIndexManager::encode_key_from_values(std::iter::once(pk_ref));
-        let Some(row_id) = self.storage.art_indexes().pk_index_lookup(&spec.table_name, &pk_key) else {
+        let Some(row_id) = self
+            .storage
+            .art_indexes()
+            .pk_index_lookup_value(&spec.table_name, pk_ref)
+        else {
             if !self
                 .storage
                 .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
@@ -872,8 +1397,16 @@ impl EmbeddedDatabase {
             }
             let new_tuple = Tuple::new(new_values);
             Some(
-                self.stage_upsert_update(txn, &spec.table_name, &spec.schema, row_id, &existing_row, &new_tuple)
-                    .map(|()| 1),
+                self.stage_upsert_update_with_lock_mode(
+                    txn,
+                    &spec.table_name,
+                    &spec.schema,
+                    row_id,
+                    &existing_row,
+                    &new_tuple,
+                    true,
+                )
+                .map(|()| 1),
             )
         } else {
             let mut new_tuple = existing_row;
@@ -889,7 +1422,7 @@ impl EmbeddedDatabase {
                 Ok(b) => b,
                 Err(e) => return Some(Err(Error::storage(format!("Failed to serialize tuple: {e}")))),
             };
-            Some(txn.put_with_tuple(key, serialized, new_tuple).map(|()| 1))
+            Some(txn.put_row_locked_with_tuple(key, serialized, new_tuple).map(|()| 1))
         }
     }
 }

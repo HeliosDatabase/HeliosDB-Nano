@@ -119,18 +119,30 @@ pub const LAYOUT_PREFIXES: &[&[u8]] = &[
     b"bmeta:",
 ];
 
-/// One table name's epoch.
+/// One table name's epoch, cache-line aligned so `ArcInner` refcount updates never
+/// false-share with concurrent `value` loads.
+#[repr(C, align(64))]
 #[derive(Debug)]
 pub struct EpochSlot {
     value: AtomicU64,
     table: Box<str>,
+    is_branch: bool,
 }
 
 impl EpochSlot {
-    fn new(table: &str) -> Self {
+    fn new_main(table: &str) -> Self {
         Self {
             value: AtomicU64::new(0),
             table: table.into(),
+            is_branch: false,
+        }
+    }
+
+    fn new_branch(table: &str) -> Self {
+        Self {
+            value: AtomicU64::new(0),
+            table: table.into(),
+            is_branch: true,
         }
     }
 
@@ -198,7 +210,7 @@ impl LayoutEpochs {
         Some(Arc::clone(
             self.slots
                 .entry(table.to_string())
-                .or_insert_with(|| Arc::new(EpochSlot::new(table)))
+                .or_insert_with(|| Arc::new(EpochSlot::new_main(table)))
                 .value(),
         ))
     }
@@ -216,7 +228,7 @@ impl LayoutEpochs {
             match known.upgrade() {
                 Some(slot) => (slot, false),
                 None => {
-                    let slot = Arc::new(EpochSlot::new(table));
+                    let slot = Arc::new(EpochSlot::new_branch(table));
                     *known = Arc::downgrade(&slot);
                     (slot, true)
                 }
@@ -238,7 +250,7 @@ impl LayoutEpochs {
     fn branch_wide_slot(&self) -> Arc<EpochSlot> {
         Arc::clone(
             self.branch_wide
-                .get_or_init(|| Arc::new(EpochSlot::new("branch catalog"))),
+                .get_or_init(|| Arc::new(EpochSlot::new_branch("branch catalog"))),
         )
     }
 
@@ -720,7 +732,10 @@ impl Recorded {
     }
 
     fn rerecord(&mut self, slot: &Arc<EpochSlot>) {
-        let value = slot.load();
+        self.rerecord_with_value(slot, slot.load());
+    }
+
+    fn rerecord_with_value(&mut self, slot: &Arc<EpochSlot>, value: u64) {
         match self.entries.iter_mut().find(|(known, _)| Arc::ptr_eq(known, slot)) {
             Some(entry) => entry.1 = value,
             None => self.entries.push((Arc::clone(slot), value)),
@@ -743,6 +758,9 @@ impl Recorded {
 struct State {
     /// Statement scopes open on this thread (the outermost owns the read set).
     depth: u32,
+    /// Single-slot MRU cache for the thread's most recent permanent main-table epoch,
+    /// disjoint from [`Self::statement`] when `hot_main_slot` is populated.
+    hot_main_slot: Option<(Arc<EpochSlot>, Option<u64>)>,
     statement: Recorded,
     /// A table whose epoch was seen with two values inside the statement.
     moved: Option<String>,
@@ -760,6 +778,71 @@ struct State {
 }
 
 impl State {
+    #[inline]
+    fn record_statement(&mut self, slot: &Arc<EpochSlot>, value: u64) -> bool {
+        if let Some((ref cached_slot, ref mut cached_val)) = self.hot_main_slot {
+            if Arc::ptr_eq(cached_slot, slot) {
+                return match cached_val {
+                    Some(first) => *first == value,
+                    None => {
+                        *cached_val = Some(value);
+                        true
+                    }
+                };
+            }
+            if cached_val.is_none() && self.statement.entries.is_empty() && !slot.is_branch {
+                self.hot_main_slot = Some((Arc::clone(slot), Some(value)));
+                return true;
+            }
+        } else if self.statement.entries.is_empty() && !slot.is_branch {
+            self.hot_main_slot = Some((Arc::clone(slot), Some(value)));
+            return true;
+        }
+        self.statement.record(slot, value)
+    }
+
+    #[inline]
+    fn statement_knows(&self, slot: &Arc<EpochSlot>) -> bool {
+        if let Some((ref cached_slot, Some(_))) = self.hot_main_slot {
+            if Arc::ptr_eq(cached_slot, slot) {
+                return true;
+            }
+        }
+        self.statement.knows(slot)
+    }
+
+    #[inline]
+    fn rerecord_statement(&mut self, slot: &Arc<EpochSlot>) {
+        let value = slot.load();
+        if let Some((ref cached_slot, ref mut cached_val)) = self.hot_main_slot {
+            if Arc::ptr_eq(cached_slot, slot) {
+                *cached_val = Some(value);
+                return;
+            }
+            if cached_val.is_none() && self.statement.entries.is_empty() && !slot.is_branch {
+                self.hot_main_slot = Some((Arc::clone(slot), Some(value)));
+                return;
+            }
+        } else if self.statement.entries.is_empty() && !slot.is_branch {
+            self.hot_main_slot = Some((Arc::clone(slot), Some(value)));
+            return;
+        }
+        self.statement.rerecord_with_value(slot, value);
+    }
+
+    #[inline]
+    fn first_invalid_statement(&self) -> Option<&str> {
+        if let Some((ref slot, Some(value))) = self.hot_main_slot {
+            if !self.own.iter().any(|mine| Arc::ptr_eq(mine, slot)) && (!settled(value) || slot.load() != value) {
+                return Some(slot.table());
+            }
+        }
+        if self.statement.entries.is_empty() {
+            return None;
+        }
+        self.statement.first_invalid(&self.own)
+    }
+
     fn record(&mut self, slot: &Arc<EpochSlot>, value: u64) {
         if self.own.iter().any(|own| Arc::ptr_eq(own, slot)) {
             if !self.looked_up_in_flight.iter().any(|known| Arc::ptr_eq(known, slot)) {
@@ -767,7 +850,7 @@ impl State {
             }
             return;
         }
-        if self.depth > 0 && !self.statement.record(slot, value) && self.moved.is_none() {
+        if self.depth > 0 && !self.record_statement(slot, value) && self.moved.is_none() {
             self.moved = Some(slot.table().to_string());
         }
         for collector in &mut self.collectors {
@@ -783,7 +866,7 @@ impl State {
         }
         self.forget_lookup_in_flight(slot);
         if self.depth > 0 {
-            self.statement.rerecord(slot);
+            self.rerecord_statement(slot);
         }
         for collector in &mut self.collectors {
             collector.rerecord(slot);
@@ -802,8 +885,8 @@ impl State {
             return;
         }
         let looked_up = self.forget_lookup_in_flight(slot);
-        if self.depth > 0 && (looked_up || self.statement.knows(slot)) {
-            self.statement.rerecord(slot);
+        if self.depth > 0 && (looked_up || self.statement_knows(slot)) {
+            self.rerecord_statement(slot);
         }
         for collector in &mut self.collectors {
             if looked_up || collector.knows(slot) {
@@ -829,8 +912,15 @@ impl State {
     }
 
     fn reset_statement(&mut self) {
-        self.statement.entries.clear();
-        self.looked_up_in_flight.clear();
+        if let Some((_, ref mut cached_val)) = self.hot_main_slot {
+            *cached_val = None;
+        }
+        if !self.statement.entries.is_empty() {
+            self.statement.entries.clear();
+        }
+        if !self.looked_up_in_flight.is_empty() {
+            self.looked_up_in_flight.clear();
+        }
         self.moved = None;
         self.no_retry = None;
         self.durable = false;
@@ -840,7 +930,7 @@ impl State {
         if let Some(table) = &self.moved {
             return Err(layout_changed(table));
         }
-        match self.statement.first_invalid(&self.own) {
+        match self.first_invalid_statement() {
             Some(table) => Err(layout_changed(table)),
             None => Ok(()),
         }

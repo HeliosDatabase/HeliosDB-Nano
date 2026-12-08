@@ -19,6 +19,7 @@ use crate::{Error, Result, Tuple};
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use rocksdb::{WriteOptions, DB};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, trace, warn};
@@ -173,26 +174,32 @@ pub struct Transaction {
     transaction_id: u64,
     /// Snapshot manager for versioned reads
     snapshot_manager: Arc<SnapshotManager>,
-    /// Write set (buffered writes) - uses DashMap for lock-free concurrent access
-    write_set: Arc<DashMap<Key, Option<Vec<u8>>>>,
+    /// Write set (buffered writes) - lazily initializes DashMap only when non-escrow writes occur
+    write_set: LazyWriteSet,
+    /// Lock-free flag recording whether `write_set` has any entries so read-only /
+    /// escrow-only / insert_log-only transactions skip scanning `DashMap` shards.
+    write_set_nonempty: AtomicBool,
     /// Pre-update committed `data:` images captured during in-transaction row-locked reads,
     /// avoiding a duplicate RocksDB read during `stage_row_pre_history_with_image` at commit.
-    pre_images: DashMap<Key, Vec<u8>>,
+    pre_images: OnceLock<DashMap<Key, Vec<u8>>>,
     /// Append-only data-row inserts staged by SQL fast paths.
     ///
     /// Large explicit-transaction INSERT loops are single-writer in the embedded
     /// API and do not need per-row DashMap hashing. Updates/deletes still go to
     /// `write_set`; if both contain the same key, `write_set` is the final value.
-    insert_log: Arc<RwLock<Vec<(Key, Vec<u8>)>>>,
+    insert_log: RwLock<Vec<(Key, Vec<u8>)>>,
     /// Which in-flight ledger this transaction's commit timestamp was announced in
     /// (`ANNOUNCED_*`), so that every exit of the commit retires it there.
     announced: AtomicU8,
+    /// Ring sequence returned by `begin_commit_with_seq` / `begin_insert_commit_with_seq`
+    /// (`u64::MAX` when absent) for `O(1)` cross-thread completion.
+    announced_seq: AtomicU64,
     /// Latest row-counter values staged by fast transactional inserts.
     ///
     /// Only the final counter value per table needs to be persisted at commit,
     /// so keeping it out of `write_set` avoids a redundant DashMap overwrite on
     /// every inserted row in large explicit transactions.
-    row_counter_stages: Arc<RwLock<std::collections::HashMap<String, u64>>>,
+    row_counter_stages: RwLock<std::collections::HashMap<String, u64>>,
     /// R2.3: tables touched by this transaction's staged writes (parsed from
     /// `data:{table}:{row_id}` keys in `put`/`put_insert_fast`/`delete`, plus
     /// `stage_row_counter` tables). Lets the executor answer
@@ -217,7 +224,7 @@ pub struct Transaction {
     /// Lock manager for concurrency control
     lock_manager: Option<Arc<LockManager>>,
     /// Acquired locks (RAII guards for automatic release)
-    acquired_locks: Arc<RwLock<Vec<LockGuard>>>,
+    acquired_locks: RwLock<Vec<LockGuard>>,
     /// Dirty tracker for dump operations
     dirty_tracker: Option<Arc<DirtyTracker>>,
     /// Whether to emit MVCC version-history keys (`v:` / `v_idx:`) at commit.
@@ -249,6 +256,7 @@ pub struct Transaction {
     /// durability for these rows comes from this commit's own RocksDB batch,
     /// and the nosync arm still broadcasts.
     logical_wal_sync: bool,
+    dml_logical_wal_enabled: bool,
     /// Log used ONLY to write the operations an autocommit statement buffered in its
     /// statement-capture frame, atomically with this transaction's data. Distinct from
     /// `wal`, which also derives operations from the write set (double-logging hazard).
@@ -313,23 +321,23 @@ pub struct Transaction {
     /// taking the snapshot read path for these tables). Branch commits carry
     /// `bdata:` keys that never enter `written_tables`, so this branch-blind
     /// map only records main-branch tables.
-    write_watermarks: Option<Arc<DashMap<String, u64>>>,
+    write_watermarks: Option<Arc<DashMap<String, AtomicU64>>>,
     /// Write-write conflict registry (R0.2). When present, commits record
     /// their write-set keys; when `conflict_validation` is also set, commit
     /// aborts with a serialization failure if any key was committed after
     /// this transaction's snapshot (first-committer-wins).
     conflict_registry: Option<Arc<WriteConflictRegistry>>,
     conflict_validation: bool,
+    validating_registration: Option<super::conflict::ValidatingTxnRegistration>,
     /// Spec R5.5: tables whose history this transaction cut itself (its own `ALTER
     /// TABLE … RENAME TO` gave them their name): its reads of them at its older
     /// snapshot are not refused ([`Self::note_own_history_cut`]).
     own_history_cuts: parking_lot::Mutex<Vec<String>>,
-    /// R4.3: id of this transaction's version-GC snapshot pin in the
-    /// conflict registry. EVERY transaction with a registry pins its
-    /// snapshot (ReadCommitted session transactions also scan at their
-    /// snapshot via `scan_table_at_transaction_snapshot`), so the version GC never
+    /// R4.3: persistent version-GC pin slot `(pin_id, snapshot_ts_slot)` in
+    /// the conflict registry (`u64::MAX` while idle in recycled pool). EVERY
+    /// transaction with a registry pins its snapshot so the version GC never
     /// reclaims a version an open transaction may still read.
-    gc_pin_id: Option<u64>,
+    gc_pin_slot: Option<(u64, Arc<AtomicU64>)>,
     /// TDE key manager, mirroring `StorageEngine::key_manager`.
     ///
     /// This type holds a raw `Arc<DB>` and applies its commit `WriteBatch`
@@ -397,6 +405,7 @@ pub struct Transaction {
     /// cached committed overlays — BEFORE the claims below are released.
     /// ROLLBACK TO SAVEPOINT rewinds it (`rollback_to_savepoint`).
     branch_staged: parking_lot::Mutex<super::BranchStagedWrites>,
+    branch_staged_touched: AtomicBool,
     /// sprinter 6bc4a4040eb7 (phase B2): the PRIMARY KEY / UNIQUE keys this
     /// transaction has claimed on a BRANCH (`super::BranchKeyClaim`). A
     /// branch's rows are in no ART index, so a key a branch transaction has
@@ -442,6 +451,8 @@ pub struct Transaction {
     serializable_registry: Option<Arc<super::serializable::SerializableRegistry>>,
     /// Per-transaction serializable read-set / repeatable-read snapshot pin.
     serializable_txn: parking_lot::Mutex<Option<Arc<super::serializable::SerializableTxn>>>,
+    /// Lock-free mirror of `serializable_txn.is_some()` for hot-path RC checks.
+    has_serializable_txn: AtomicBool,
     /// True when this transaction is `READ ONLY` (`SQLSTATE 25006` on writes).
     read_only_mode: AtomicBool,
     /// Command-id statement snapshot flag (`StatementView`).
@@ -471,6 +482,9 @@ pub struct Transaction {
     escrow_commits: parking_lot::Mutex<Vec<MaterializedEscrowCommit>>,
     /// Tables modified by non-escrow writes in this transaction (bumps `non_escrow_epochs`).
     non_escrow_tables: parking_lot::Mutex<Vec<String>>,
+    /// True when this transaction staged or deferred logical WAL entries during commit
+    /// (meaning `WriteAheadLog` already reserved & published its LSN).
+    had_commit_wal: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -484,10 +498,13 @@ pub struct StagedEscrowDelta {
     pub pos_added: i128,
     pub neg_added: i128,
     pub schema_gen: u64,
+    pub affected_manual_indexes: Arc<[String]>,
 }
 
 #[derive(Clone, Debug)]
 struct MaterializedEscrowCommit {
+    table_name: String,
+    row_id: u64,
     key: super::row_locks::RowKey,
     pos_added: i128,
     neg_added: i128,
@@ -495,12 +512,44 @@ struct MaterializedEscrowCommit {
     schema_gen: u64,
     col_idx: usize,
     is_int4: bool,
+    old_val: Option<i64>,
     new_val: i64,
-    new_tuple: crate::Tuple,
-    new_raw: Vec<u8>,
+    new_tuple: Arc<crate::Tuple>,
+    new_raw: Arc<Vec<u8>>,
+    raw_val_offset: Option<usize>,
 }
 
-fn escrow_data_key(table_name: &str, row_id: u64) -> Key {
+struct CommitPostGateCtx {
+    commit_start: Option<std::time::Instant>,
+    write_count: usize,
+    wrote: bool,
+    write_set_has_entries: bool,
+    has_inserts: bool,
+    writes_dictionaries: bool,
+    has_pre_images: bool,
+    has_held_row_locks: bool,
+    has_materialized_escrow: bool,
+    cohort_escrow_is_some: bool,
+    deferred_escrow_tables: Vec<String>,
+    staged_wal: Option<(Arc<RwLock<WriteAheadLog>>, super::wal::StagedWal)>,
+    staged_snapshot: Option<super::time_travel::SnapshotMetadata>,
+    handed_snapshot_to_gate: bool,
+    pending_commit_events: Vec<super::commit_bus::CommittedRowEvent>,
+    group_fsync: bool,
+}
+
+enum CommitPrepareOutcome {
+    PendingAsync {
+        pending: super::write_gate::PendingCombineFollower,
+        ctx: CommitPostGateCtx,
+    },
+    Ready {
+        result: Result<()>,
+        ctx: CommitPostGateCtx,
+    },
+}
+
+pub fn escrow_data_key(table_name: &str, row_id: u64) -> Key {
     let mut key = Vec::with_capacity(6 + table_name.len() + 20);
     key.extend_from_slice(b"data:");
     key.extend_from_slice(table_name.as_bytes());
@@ -590,6 +639,57 @@ struct RowLockSet {
     clock: Arc<super::LogicalClock>,
 }
 
+pub struct CoalescedEscrowItem {
+    pub table_name: String,
+    pub schema: Arc<crate::Schema>,
+    pub row_id: u64,
+    pub col_idx: usize,
+    pub is_int4: bool,
+    pub net_delta: i128,
+    pub pos_added: i128,
+    pub neg_added: i128,
+    pub schema_gen: u64,
+    pub affected_manual_indexes: Arc<[String]>,
+}
+
+pub struct CohortEscrowTicket {
+    pub txn_id: u64,
+    pub commit_ts: u64,
+    pub versioning_enabled: bool,
+    pub derive_dml_wal: bool,
+    pub wal: Option<Arc<RwLock<WriteAheadLog>>>,
+    pub locks: Arc<super::row_locks::RowLocks>,
+    pub table_locks: Arc<super::table_locks::TableLocks>,
+    pub snapshot_manager: Arc<SnapshotManager>,
+    pub engine: Arc<super::engine::StorageEngine>,
+    pub items: Vec<CoalescedEscrowItem>,
+    settled: bool,
+}
+
+impl CohortEscrowTicket {
+    #[inline]
+    pub(crate) fn mark_settled(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for CohortEscrowTicket {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        for item in &self.items {
+            self.locks.release_escrow_claim(
+                self.txn_id,
+                super::row_locks::RowKey::new(&item.table_name, item.row_id),
+                item.pos_added,
+                item.neg_added,
+                true,
+            );
+        }
+    }
+}
+
 /// Spec R5.4: a transaction's row locks, kept past the transaction for a caller that
 /// replays its eager index undo after a rollback or a failed commit: a waiter must
 /// not change the row before the index says again what the row says. Lets them go
@@ -618,13 +718,14 @@ impl Drop for Transaction {
                 registry.deregister_txn(self.transaction_id);
             }
         }
+        let _ = self.validating_registration.take();
         if let Some(journal) = self.ddl_journal.get() {
             if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
                 journal.abort(&engine);
             }
         }
         // R4.3: release the version-GC pin on every exit path.
-        if let Some(pin_id) = self.gc_pin_id.take() {
+        if let Some((pin_id, _)) = self.gc_pin_slot.take() {
             if let Some(registry) = &self.conflict_registry {
                 registry.unpin_snapshot(pin_id);
             }
@@ -632,8 +733,14 @@ impl Drop for Transaction {
         // A dropped/aborted direct executor statement has no surviving write
         // set. Rebuild its derived state from what is ACTUALLY stored (which
         // also handles an uncertain failed write) before its census/locks go.
-        self.write_set.clear();
-        self.pre_images.clear();
+        if self.write_set_nonempty.swap(false, Ordering::AcqRel) {
+            self.write_set.clear();
+        }
+        if let Some(m) = self.pre_images.get() {
+            if !m.is_empty() {
+                m.clear();
+            }
+        }
         self.insert_log.write().clear();
         self.row_counter_stages.write().clear();
         self.reconcile_rollback_actions_from(0);
@@ -725,52 +832,244 @@ impl Drop for Transaction {
 /// however many rows it stages, and releases exactly what it took in its
 /// `Drop`. Table entries are never removed (the number of tables is bounded,
 /// and removal would race with concurrent arming for no benefit).
+static NEXT_WRITE_CENSUS_ID: AtomicU64 = AtomicU64::new(1);
+const TLS_WRITE_CENSUS_SLOTS: usize = 8;
+const TLS_WRITE_CENSUS_MAX_NAME: usize = 31;
+
+struct TlsCensusEntry {
+    census_id: u64,
+    name_len: u8,
+    name_inline: [u8; TLS_WRITE_CENSUS_MAX_NAME],
+    counts: Arc<TableWriteCensus>,
+}
+
+const NONE_TLS_CENSUS_ENTRY: Option<TlsCensusEntry> = None;
+
+struct TlsWriteCensusCache {
+    entries: [Option<TlsCensusEntry>; TLS_WRITE_CENSUS_SLOTS],
+    next_slot: usize,
+}
+
+impl TlsWriteCensusCache {
+    const fn new() -> Self {
+        Self {
+            entries: [NONE_TLS_CENSUS_ENTRY; TLS_WRITE_CENSUS_SLOTS],
+            next_slot: 0,
+        }
+    }
+
+    #[inline]
+    fn find(&self, census_id: u64, table: &[u8]) -> Option<&Arc<TableWriteCensus>> {
+        self.entries.iter().find_map(|slot| {
+            let entry = slot.as_ref()?;
+            if entry.census_id == census_id
+                && usize::from(entry.name_len) == table.len()
+                && entry.name_inline.get(..table.len()) == Some(table)
+            {
+                Some(&entry.counts)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn insert(&mut self, census_id: u64, table: &[u8], counts: Arc<TableWriteCensus>) {
+        if table.len() > TLS_WRITE_CENSUS_MAX_NAME {
+            return;
+        }
+        let mut name_inline = [0_u8; TLS_WRITE_CENSUS_MAX_NAME];
+        if let Some(dst) = name_inline.get_mut(..table.len()) {
+            dst.copy_from_slice(table);
+        } else {
+            return;
+        }
+        let idx = self.next_slot % TLS_WRITE_CENSUS_SLOTS;
+        self.next_slot = self.next_slot.wrapping_add(1);
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = Some(TlsCensusEntry {
+                census_id,
+                name_len: table.len() as u8,
+                name_inline,
+                counts,
+            });
+        }
+    }
+}
+
+thread_local! {
+    static TLS_WRITE_CENSUS_CACHE: RefCell<TlsWriteCensusCache> =
+        const { RefCell::new(TlsWriteCensusCache::new()) };
+}
+
+const CENSUS_STRIPES: usize = 8;
+static NEXT_CENSUS_GATE_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(align(64))]
 #[derive(Debug, Default)]
+struct OpenCensusStripe(AtomicUsize);
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct TableWriteStripe {
+    writes: AtomicUsize,
+    generation: AtomicU64,
+}
+
+#[derive(Debug)]
 pub struct UncommittedWriteCensus {
-    open: AtomicUsize,
-    /// Changes before cardinality membership is armed or released, closing
-    /// a complete writer lifetime between two otherwise idle census probes.
-    cardinality_generation: AtomicU64,
-    tables: DashMap<String, TableWriteCensus>,
+    census_id: u64,
+    open_stripes: [OpenCensusStripe; CENSUS_STRIPES],
+    /// Count of active removal entries + unattributed writers. Pure `INSERT` and
+    /// non-index-removing `UPDATE` transactions never touch this cache line.
+    any_removals_or_unattributed: OpenCensusStripe,
+    /// Generation bumped on unattributed writer enter/leave.
+    unattributed_generation: AtomicU64,
+    tables: DashMap<String, Arc<TableWriteCensus>>,
     /// Transactions holding a staged key this census could not attribute to a
     /// table. Fail-closed: while non-zero, EVERY table reports both staged
     /// writes and staged removals.
     unattributed: AtomicUsize,
 }
 
+impl Default for UncommittedWriteCensus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Per-table half of an [`UncommittedWriteCensus`]. Counts TRANSACTIONS, not
 /// rows or keys.
+#[repr(align(64))]
 #[derive(Debug, Default)]
 struct TableWriteCensus {
-    /// Transactions holding any staged write for this table (cardinality gate).
-    writes: AtomicUsize,
+    /// Striped counters + generations of transactions holding any staged write for this table.
+    write_stripes: [TableWriteStripe; CENSUS_STRIPES],
     /// Transactions that have removed at least one index entry for this table
     /// (miss gate) — a staged `DELETE`, or an `UPDATE` that moved an indexed
     /// value.
-    removals: AtomicUsize,
+    removals: OpenCensusStripe,
     /// Transactions that removed a PRIMARY KEY entry for this table (`DELETE`,
     /// `TRUNCATE`, or PK-column `UPDATE`). Secondary-index updates do NOT
     /// set this, keeping concurrent PK fast paths unlocked.
-    pk_removals: AtomicUsize,
+    pk_removals: OpenCensusStripe,
 }
 
 impl UncommittedWriteCensus {
     /// A census with nothing staged.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            census_id: NEXT_WRITE_CENSUS_ID.fetch_add(1, Ordering::Relaxed),
+            open_stripes: std::array::from_fn(|_| OpenCensusStripe::default()),
+            any_removals_or_unattributed: OpenCensusStripe::default(),
+            unattributed_generation: AtomicU64::new(0),
+            tables: DashMap::new(),
+            unattributed: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn get_or_create_table_counts(&self, table: &str) -> Arc<TableWriteCensus> {
+        let table_bytes = table.as_bytes();
+        if table_bytes.len() <= TLS_WRITE_CENSUS_MAX_NAME {
+            if let Some(counts) = TLS_WRITE_CENSUS_CACHE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|cache| cache.find(self.census_id, table_bytes).map(Arc::clone))
+            }) {
+                return counts;
+            }
+            let counts = if let Some(entry) = self.tables.get(table) {
+                Arc::clone(entry.value())
+            } else {
+                let entry = self
+                    .tables
+                    .entry(table.to_string())
+                    .or_insert_with(|| Arc::new(TableWriteCensus::default()));
+                Arc::clone(entry.value())
+            };
+            let _ = TLS_WRITE_CENSUS_CACHE.try_with(|cell| {
+                if let Ok(mut cache) = cell.try_borrow_mut() {
+                    if cache.find(self.census_id, table_bytes).is_none() {
+                        cache.insert(self.census_id, table_bytes, Arc::clone(&counts));
+                    }
+                }
+            });
+            return counts;
+        }
+        if let Some(entry) = self.tables.get(table) {
+            Arc::clone(entry.value())
+        } else {
+            let entry = self
+                .tables
+                .entry(table.to_string())
+                .or_insert_with(|| Arc::new(TableWriteCensus::default()));
+            Arc::clone(entry.value())
+        }
+    }
+
+    #[inline]
+    fn with_table_counts<R>(&self, table: &str, create: bool, f: impl FnOnce(&TableWriteCensus) -> R) -> Option<R> {
+        let mut f = Some(f);
+        let table_bytes = table.as_bytes();
+        if table_bytes.len() <= TLS_WRITE_CENSUS_MAX_NAME {
+            let hit = TLS_WRITE_CENSUS_CACHE.with(|cell| {
+                cell.try_borrow().ok().and_then(|cache| {
+                    let counts = cache.find(self.census_id, table_bytes)?;
+                    f.take().map(|op| op(counts))
+                })
+            });
+            if let Some(res) = hit {
+                return Some(res);
+            }
+            let counts = if let Some(entry) = self.tables.get(table) {
+                Arc::clone(entry.value())
+            } else if create {
+                let entry = self
+                    .tables
+                    .entry(table.to_string())
+                    .or_insert_with(|| Arc::new(TableWriteCensus::default()));
+                Arc::clone(entry.value())
+            } else {
+                return None;
+            };
+            let res = f.take().map(|op| op(&counts));
+            let _ = TLS_WRITE_CENSUS_CACHE.try_with(|cell| {
+                if let Ok(mut cache) = cell.try_borrow_mut() {
+                    if cache.find(self.census_id, table_bytes).is_none() {
+                        cache.insert(self.census_id, table_bytes, counts);
+                    }
+                }
+            });
+            return res;
+        }
+        if let Some(entry) = self.tables.get(table) {
+            return f.take().map(|op| op(entry.value()));
+        }
+        if create {
+            let entry = self
+                .tables
+                .entry(table.to_string())
+                .or_insert_with(|| Arc::new(TableWriteCensus::default()));
+            return f.take().map(|op| op(entry.value()));
+        }
+        None
+    }
+
+    /// True when any transaction holds a staged index removal or unattributed write.
+    #[inline]
+    pub fn any_removals_or_unattributed(&self) -> bool {
+        self.any_removals_or_unattributed.0.load(Ordering::Acquire) > 0
     }
 
     /// True when at least one transaction is holding staged writes ANYWHERE.
-    /// ONE `Acquire` load — the idle fast-out every gated path starts with, and
-    /// the only thing an idle server ever pays.
     #[inline]
     pub fn any_uncommitted_writes(&self) -> bool {
-        self.open.load(Ordering::Acquire) > 0
+        self.open_stripes.iter().any(|s| s.0.load(Ordering::Acquire) > 0)
     }
 
     /// Number of transactions currently counted (diagnostics and tests).
     pub fn uncommitted_write_transactions(&self) -> usize {
-        self.open.load(Ordering::Acquire)
+        self.open_stripes.iter().map(|s| s.0.load(Ordering::Acquire)).sum()
     }
 
     /// Does any open transaction hold a staged write for `table`? Gate for the
@@ -779,20 +1078,23 @@ impl UncommittedWriteCensus {
         if self.unattributed.load(Ordering::Acquire) > 0 {
             return true;
         }
-        self.tables
-            .get(table)
-            .is_some_and(|counts| counts.writes.load(Ordering::Acquire) > 0)
+        self.with_table_counts(table, false, |counts| {
+            counts
+                .write_stripes
+                .iter()
+                .any(|s| s.writes.load(Ordering::Acquire) > 0)
+        })
+        .unwrap_or(false)
     }
 
     /// Has any open transaction REMOVED an index entry for `table`? Gate for
-    /// the miss-based fast paths. Call only after `any_uncommitted_writes`.
+    /// the miss-based fast paths. Call only after `any_removals_or_unattributed`.
     pub fn table_has_staged_index_removals(&self, table: &str) -> bool {
         if self.unattributed.load(Ordering::Acquire) > 0 {
             return true;
         }
-        self.tables
-            .get(table)
-            .is_some_and(|counts| counts.removals.load(Ordering::Acquire) > 0)
+        self.with_table_counts(table, false, |counts| counts.removals.0.load(Ordering::Acquire) > 0)
+            .unwrap_or(false)
     }
 
     /// Has any OTHER open transaction (excluding a caller whose own `own_removal` /
@@ -808,9 +1110,10 @@ impl UncommittedWriteCensus {
             return true;
         }
         let removal_floor = usize::from(own_removal);
-        self.tables
-            .get(table)
-            .is_some_and(|counts| counts.removals.load(Ordering::Acquire) > removal_floor)
+        self.with_table_counts(table, false, |counts| {
+            counts.removals.0.load(Ordering::Acquire) > removal_floor
+        })
+        .unwrap_or(false)
     }
 
     /// Has any OTHER open transaction (excluding a caller whose own PK removal /
@@ -826,81 +1129,104 @@ impl UncommittedWriteCensus {
             return true;
         }
         let removal_floor = usize::from(own_pk_removal);
-        self.tables
-            .get(table)
-            .is_some_and(|counts| counts.pk_removals.load(Ordering::Acquire) > removal_floor)
+        self.with_table_counts(table, false, |counts| {
+            counts.pk_removals.0.load(Ordering::Acquire) > removal_floor
+        })
+        .unwrap_or(false)
     }
 
-    fn enter(&self) {
-        self.open.fetch_add(1, Ordering::AcqRel);
+    fn enter(&self, stripe: usize) {
+        if let Some(slot) = self.open_stripes.get(stripe & (CENSUS_STRIPES - 1)) {
+            slot.0.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
-    fn leave(&self) {
-        Self::decrement(&self.open);
+    fn leave(&self, stripe: usize) {
+        if let Some(slot) = self.open_stripes.get(stripe & (CENSUS_STRIPES - 1)) {
+            Self::decrement(&slot.0);
+        }
     }
 
     fn enter_unattributed(&self) {
-        self.cardinality_generation.fetch_add(1, Ordering::AcqRel);
+        self.unattributed_generation.fetch_add(1, Ordering::AcqRel);
+        self.any_removals_or_unattributed.0.fetch_add(1, Ordering::AcqRel);
         self.unattributed.fetch_add(1, Ordering::AcqRel);
     }
 
     fn leave_unattributed(&self) {
-        self.cardinality_generation.fetch_add(1, Ordering::AcqRel);
+        self.unattributed_generation.fetch_add(1, Ordering::AcqRel);
         Self::decrement(&self.unattributed);
+        Self::decrement(&self.any_removals_or_unattributed.0);
+    }
+
+    fn enter_table_write_arc(&self, table: &str, stripe: usize) -> Arc<TableWriteCensus> {
+        let counts = self.get_or_create_table_counts(table);
+        self.enter_table_write_existing(&counts, stripe);
+        counts
+    }
+
+    #[inline]
+    fn enter_table_write_existing(&self, counts: &TableWriteCensus, stripe: usize) {
+        if let Some(st) = counts.write_stripes.get(stripe & (CENSUS_STRIPES - 1)) {
+            st.generation.fetch_add(1, Ordering::AcqRel);
+            st.writes.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     fn enter_table_write(&self, table: &str) {
-        self.cardinality_generation.fetch_add(1, Ordering::AcqRel);
-        self.tables
-            .entry(table.to_string())
-            .or_default()
-            .writes
-            .fetch_add(1, Ordering::AcqRel);
+        let _ = self.enter_table_write_arc(table, 0);
     }
 
-    fn leave_table_write(&self, table: &str) {
-        if let Some(counts) = self.tables.get(table) {
-            // Publish the epoch BEFORE clearing membership. A reader observing
-            // its absence must also observe this completed writer lifetime.
-            self.cardinality_generation.fetch_add(1, Ordering::AcqRel);
-            Self::decrement(&counts.writes);
+    fn leave_tables_written(&self, tables: &[String]) {
+        if tables.is_empty() {
+            return;
+        }
+        for table in tables {
+            let _ = self.with_table_counts(table, false, |counts| {
+                if let Some(st) = counts.write_stripes.first() {
+                    st.generation.fetch_add(1, Ordering::AcqRel);
+                    Self::decrement(&st.writes);
+                }
+            });
         }
     }
 
     fn enter_table_removal(&self, table: &str) {
-        self.tables
-            .entry(table.to_string())
-            .or_default()
-            .removals
-            .fetch_add(1, Ordering::AcqRel);
+        self.any_removals_or_unattributed.0.fetch_add(1, Ordering::AcqRel);
+        let _ = self.with_table_counts(table, true, |counts| {
+            counts.removals.0.fetch_add(1, Ordering::AcqRel);
+        });
     }
 
     fn leave_table_removal(&self, table: &str) {
-        if let Some(counts) = self.tables.get(table) {
-            Self::decrement(&counts.removals);
-        }
+        let _ = self.with_table_counts(table, false, |counts| {
+            Self::decrement(&counts.removals.0);
+        });
+        Self::decrement(&self.any_removals_or_unattributed.0);
     }
 
     fn enter_table_pk_removal(&self, table: &str) {
-        self.tables
-            .entry(table.to_string())
-            .or_default()
-            .pk_removals
-            .fetch_add(1, Ordering::AcqRel);
+        self.any_removals_or_unattributed.0.fetch_add(1, Ordering::AcqRel);
+        let _ = self.with_table_counts(table, true, |counts| {
+            counts.pk_removals.0.fetch_add(1, Ordering::AcqRel);
+        });
     }
 
     fn leave_table_pk_removal(&self, table: &str) {
-        if let Some(counts) = self.tables.get(table) {
-            Self::decrement(&counts.pk_removals);
-        }
+        let _ = self.with_table_counts(table, false, |counts| {
+            Self::decrement(&counts.pk_removals.0);
+        });
+        Self::decrement(&self.any_removals_or_unattributed.0);
     }
 
-    /// `fetch_update` rather than `fetch_sub` so an (edit-induced) unpaired
-    /// release can never wrap a counter to `usize::MAX` and disable a fast path
-    /// for the life of the process. `WriteCensusGate` guarantees pairing; this
-    /// caps the blast radius if a future edit breaks that guarantee.
+    /// Wait-free decrement (`fetch_sub` with underflow heal) instead of a CAS
+    /// retry loop across all writers.
+    #[inline]
     fn decrement(slot: &AtomicUsize) {
-        let _ = slot.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_sub(1)));
+        let prev = slot.fetch_sub(1, Ordering::AcqRel);
+        if prev == 0 {
+            slot.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Mark `tables` — or, with `every_table`, all of them — as having staged
@@ -924,10 +1250,19 @@ impl UncommittedWriteCensus {
         })
     }
 
-    /// Stamp an optimistic cardinality probe. Validate after the index read
-    /// AND after checking that its table still has no dirty index entries.
-    pub(crate) fn cardinality_generation(&self) -> u64 {
-        self.cardinality_generation.load(Ordering::Acquire)
+    /// Stamp an optimistic cardinality probe for `table`. Validate after the index read
+    /// AND after checking that `table` still has no staged writes.
+    pub(crate) fn cardinality_generation_for_table(&self, table: &str) -> u64 {
+        let base = self.unattributed_generation.load(Ordering::Acquire);
+        let tbl_gen = self
+            .with_table_counts(table, false, |counts| {
+                counts
+                    .write_stripes
+                    .iter()
+                    .fold(0u64, |acc, s| acc.wrapping_add(s.generation.load(Ordering::Acquire)))
+            })
+            .unwrap_or(0);
+        base.wrapping_add(tbl_gen)
     }
 
     /// An INSERT may add enforcing keys before its row reaches committed
@@ -944,7 +1279,7 @@ impl UncommittedWriteCensus {
     /// drops. See [`UncommittedWriteHold`].
     fn hold(self: &Arc<Self>, membership: CensusMembership) -> UncommittedWriteHold {
         if membership.counted {
-            self.enter();
+            self.enter(0);
         }
         if membership.unattributed {
             self.enter_unattributed();
@@ -1000,14 +1335,12 @@ impl Drop for UncommittedWriteHold {
         for table in &self.membership.tables_removed {
             self.census.leave_table_removal(table);
         }
-        for table in &self.membership.tables_written {
-            self.census.leave_table_write(table);
-        }
+        self.census.leave_tables_written(&self.membership.tables_written);
         if self.membership.unattributed {
             self.census.leave_unattributed();
         }
         if self.membership.counted {
-            self.census.leave();
+            self.census.leave(0);
         }
     }
 }
@@ -1018,37 +1351,155 @@ impl Drop for UncommittedWriteHold {
 /// keys, staged by the transaction's own statements, and every transaction —
 /// each autocommit statement's own included — allocated every shard of each map
 /// as it began. A few shards serve them.
-const TXN_MAP_SHARDS: usize = 4;
+const TXN_MAP_SHARDS: usize = 2;
 
-/// A transaction's own set of table names: a [`DashMap`] of [`TXN_MAP_SHARDS`]
-/// shards behind the part of `DashSet`'s interface the transaction uses.
 #[derive(Debug)]
-struct TxnSet(DashMap<String, ()>);
+struct LazyWriteSet(OnceLock<DashMap<Key, Option<Vec<u8>>>>);
+
+static EMPTY_WRITE_SET: OnceLock<DashMap<Key, Option<Vec<u8>>>> = OnceLock::new();
+
+enum LazyWriteSetIter<'a> {
+    Empty,
+    Active(dashmap::iter::Iter<'a, Key, Option<Vec<u8>>>),
+}
+
+impl<'a> Iterator for LazyWriteSetIter<'a> {
+    type Item = dashmap::mapref::multiple::RefMulti<'a, Key, Option<Vec<u8>>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Active(it) => it.next(),
+        }
+    }
+}
+
+enum LazyWriteSetIterMut<'a> {
+    Empty,
+    Active(dashmap::iter::IterMut<'a, Key, Option<Vec<u8>>>),
+}
+
+impl<'a> Iterator for LazyWriteSetIterMut<'a> {
+    type Item = dashmap::mapref::multiple::RefMutMulti<'a, Key, Option<Vec<u8>>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Active(it) => it.next(),
+        }
+    }
+}
+
+impl LazyWriteSet {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    #[inline]
+    fn get(&self, key: &[u8]) -> Option<dashmap::mapref::one::Ref<'_, Key, Option<Vec<u8>>>> {
+        self.0.get().and_then(|m| m.get(key))
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &[u8]) -> bool {
+        self.0.get().is_some_and(|m| m.contains_key(key))
+    }
+
+    #[inline]
+    #[allow(clippy::option_option)]
+    fn insert(&self, key: Key, value: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
+        self.0
+            .get_or_init(|| DashMap::with_shard_amount(TXN_MAP_SHARDS))
+            .insert(key, value)
+    }
+
+    #[inline]
+    fn remove(&self, key: &[u8]) -> Option<(Key, Option<Vec<u8>>)> {
+        self.0.get().and_then(|m| m.remove(key))
+    }
+
+    #[inline]
+    fn clear(&self) {
+        if let Some(m) = self.0.get() {
+            m.clear();
+        }
+    }
+
+    #[inline]
+    fn retain(&self, f: impl FnMut(&Key, &mut Option<Vec<u8>>) -> bool) {
+        if let Some(m) = self.0.get() {
+            m.retain(f);
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.get().is_none_or(DashMap::is_empty)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.get().map_or(0, DashMap::len)
+    }
+
+    #[inline]
+    fn iter(&self) -> LazyWriteSetIter<'_> {
+        match self.0.get() {
+            Some(m) => LazyWriteSetIter::Active(m.iter()),
+            None => LazyWriteSetIter::Empty,
+        }
+    }
+
+    #[inline]
+    fn iter_mut(&self) -> LazyWriteSetIterMut<'_> {
+        match self.0.get() {
+            Some(m) => LazyWriteSetIterMut::Active(m.iter_mut()),
+            None => LazyWriteSetIterMut::Empty,
+        }
+    }
+
+    #[inline]
+    fn as_dashmap(&self) -> &DashMap<Key, Option<Vec<u8>>> {
+        self.0
+            .get()
+            .unwrap_or_else(|| EMPTY_WRITE_SET.get_or_init(|| DashMap::with_shard_amount(TXN_MAP_SHARDS)))
+    }
+}
+
+/// A transaction's own set of table names: a lightweight lock-protected `Vec`
+/// that avoids eager multi-shard `DashMap` allocations per transaction.
+#[derive(Debug)]
+struct TxnSet(RwLock<Vec<String>>);
 
 impl TxnSet {
     fn new() -> Self {
-        Self(DashMap::with_shard_amount(TXN_MAP_SHARDS))
+        Self(RwLock::new(Vec::new()))
     }
 
     fn contains(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+        self.0.read().iter().any(|s| s == name)
     }
 
-    /// `true` when `name` was not in the set yet, as `DashSet::insert`.
+    /// `true` when `name` was not in the set yet.
     fn insert(&self, name: String) -> bool {
-        self.0.insert(name, ()).is_none()
+        let mut guard = self.0.write();
+        if guard.iter().any(|s| s == &name) {
+            return false;
+        }
+        guard.push(name);
+        true
     }
 
-    fn iter(&self) -> dashmap::iter::Iter<'_, String, ()> {
-        self.0.iter()
+    fn read_guard(&self) -> parking_lot::RwLockReadGuard<'_, Vec<String>> {
+        self.0.read()
     }
 
     fn clear(&self) {
-        self.0.clear();
+        self.0.write().clear();
     }
 
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.read().is_empty()
     }
 }
 
@@ -1066,17 +1517,27 @@ impl TxnSet {
 /// `false` for a value already present, atomically, so two threads staging the
 /// same table for the same transaction cannot both arm a counter.
 #[derive(Debug)]
+struct TableWriteHold {
+    name: String,
+    counts: Arc<TableWriteCensus>,
+    active: bool,
+}
+
+#[derive(Debug)]
 struct WriteCensusGate {
     census: Arc<UncommittedWriteCensus>,
+    stripe: usize,
     /// Only first enrollment is serialized. A ready flag/set entry is
     /// published after the shared census has become visible to readers.
     enrollment: Mutex<()>,
     /// Holds the global `open` slot.
     counted: AtomicBool,
+    /// True once this transaction armed any `tables_removed` or `tables_pk_removed` slot.
+    has_removals: AtomicBool,
     /// Holds the `unattributed` slot (a staged key with no attributable table).
     unattributed: AtomicBool,
-    /// Tables whose `writes` slot this transaction holds.
-    tables_written: TxnSet,
+    /// Tables whose `writes` slot this transaction holds (cached across recycled RC txns).
+    tables_written: RwLock<Vec<TableWriteHold>>,
     /// Tables whose `removals` slot this transaction holds.
     tables_removed: TxnSet,
     /// Tables whose PRIMARY KEY index had a key removed by this transaction.
@@ -1089,12 +1550,15 @@ struct WriteCensusGate {
 
 impl WriteCensusGate {
     fn new(census: Arc<UncommittedWriteCensus>) -> Self {
+        let stripe = NEXT_CENSUS_GATE_STRIPE.fetch_add(1, Ordering::Relaxed) & (CENSUS_STRIPES - 1);
         Self {
             census,
+            stripe,
             enrollment: Mutex::new(()),
             counted: AtomicBool::new(false),
+            has_removals: AtomicBool::new(false),
             unattributed: AtomicBool::new(false),
-            tables_written: TxnSet::new(),
+            tables_written: RwLock::new(Vec::new()),
             tables_removed: TxnSet::new(),
             tables_pk_removed: TxnSet::new(),
             removals_only: false,
@@ -1121,7 +1585,7 @@ impl WriteCensusGate {
 
     fn arm_counted_locked(&self) {
         if !self.counted.load(Ordering::Relaxed) {
-            self.census.enter();
+            self.census.enter(self.stripe);
             self.counted.store(true, Ordering::Release);
         }
     }
@@ -1140,16 +1604,27 @@ impl WriteCensusGate {
     fn arm_table_write(&self, table: &str) {
         #[cfg(test)]
         super::art_manager::test_at_cardinality_enrollment_attempt(table);
-        if self.tables_written.contains(table) {
+        if self.tables_written.read().iter().any(|h| h.active && h.name == table) {
             return;
         }
         let _enrollment = self.enrollment.lock();
-        if !self.tables_written.contains(table) {
-            #[cfg(test)]
-            super::art_manager::test_before_cardinality_enrollment(table);
-            self.arm_counted_locked();
-            self.census.enter_table_write(table);
-            self.tables_written.insert(table.to_string());
+        let mut tw = self.tables_written.write();
+        if tw.iter().any(|h| h.active && h.name == table) {
+            return;
+        }
+        #[cfg(test)]
+        super::art_manager::test_before_cardinality_enrollment(table);
+        self.arm_counted_locked();
+        if let Some(existing) = tw.iter_mut().find(|h| h.name == table) {
+            self.census.enter_table_write_existing(&existing.counts, self.stripe);
+            existing.active = true;
+        } else {
+            let counts = self.census.enter_table_write_arc(table, self.stripe);
+            tw.push(TableWriteHold {
+                name: table.to_string(),
+                counts,
+                active: true,
+            });
         }
     }
 
@@ -1165,12 +1640,13 @@ impl WriteCensusGate {
         if !self.tables_removed.contains(table) {
             self.census.enter_table_removal(table);
             self.tables_removed.insert(table.to_string());
+            self.has_removals.store(true, Ordering::Release);
         }
     }
 
     #[inline]
     fn has_table_removal(&self, table: &str) -> bool {
-        self.tables_removed.contains(table)
+        self.has_removals.load(Ordering::Acquire) && self.tables_removed.contains(table)
     }
 
     fn note_table_pk_removal(&self, table: &str) {
@@ -1182,12 +1658,13 @@ impl WriteCensusGate {
         if !self.tables_pk_removed.contains(table) {
             self.census.enter_table_pk_removal(table);
             self.tables_pk_removed.insert(table.to_string());
+            self.has_removals.store(true, Ordering::Release);
         }
     }
 
     #[inline]
     fn has_table_pk_removal(&self, table: &str) -> bool {
-        self.tables_pk_removed.contains(table)
+        self.has_removals.load(Ordering::Acquire) && self.tables_pk_removed.contains(table)
     }
 
     #[inline]
@@ -1216,31 +1693,59 @@ impl WriteCensusGate {
         CensusMembership {
             counted: self.counted.load(Ordering::Acquire),
             unattributed: self.unattributed.load(Ordering::Acquire),
-            tables_written: self.tables_written.iter().map(|t| t.key().clone()).collect(),
-            tables_removed: self.tables_removed.iter().map(|t| t.key().clone()).collect(),
-            tables_pk_removed: self.tables_pk_removed.iter().map(|t| t.key().clone()).collect(),
+            tables_written: self
+                .tables_written
+                .read()
+                .iter()
+                .filter(|h| h.active)
+                .map(|h| h.name.clone())
+                .collect(),
+            tables_removed: self.tables_removed.read_guard().clone(),
+            tables_pk_removed: self.tables_pk_removed.read_guard().clone(),
         }
     }
 
     /// Idempotent: leaves every slot exactly once, however this transaction ends.
     fn release(&self) {
-        for table in self.tables_pk_removed.iter() {
-            self.census.leave_table_pk_removal(table.key());
+        if !self.counted.load(Ordering::Acquire)
+            && !self.has_removals.load(Ordering::Acquire)
+            && !self.unattributed.load(Ordering::Acquire)
+        {
+            return;
         }
-        self.tables_pk_removed.clear();
-        for table in self.tables_removed.iter() {
-            self.census.leave_table_removal(table.key());
+        if self.has_removals.swap(false, Ordering::AcqRel) {
+            for table in self.tables_pk_removed.read_guard().iter() {
+                self.census.leave_table_pk_removal(table);
+            }
+            self.tables_pk_removed.clear();
+            for table in self.tables_removed.read_guard().iter() {
+                self.census.leave_table_removal(table);
+            }
+            self.tables_removed.clear();
         }
-        self.tables_removed.clear();
-        for table in self.tables_written.iter() {
-            self.census.leave_table_write(table.key());
+        {
+            let mut tw = self.tables_written.write();
+            if !tw.is_empty() {
+                let idx = self.stripe & (CENSUS_STRIPES - 1);
+                for hold in tw.iter_mut() {
+                    if hold.active {
+                        hold.active = false;
+                        if let Some(st) = hold.counts.write_stripes.get(idx) {
+                            st.generation.fetch_add(1, Ordering::AcqRel);
+                            UncommittedWriteCensus::decrement(&st.writes);
+                        }
+                    }
+                }
+                if tw.len() > 16 {
+                    tw.truncate(16);
+                }
+            }
         }
-        self.tables_written.clear();
-        if self.unattributed.swap(false, Ordering::AcqRel) {
+        if self.unattributed.load(Ordering::Acquire) && self.unattributed.swap(false, Ordering::AcqRel) {
             self.census.leave_unattributed();
         }
-        if self.counted.swap(false, Ordering::AcqRel) {
-            self.census.leave();
+        if self.counted.load(Ordering::Acquire) && self.counted.swap(false, Ordering::AcqRel) {
+            self.census.leave(self.stripe);
         }
     }
 }
@@ -1350,23 +1855,26 @@ impl Transaction {
             snapshot_generation: AtomicU64::new(0),
             transaction_id,
             snapshot_manager,
-            write_set: Arc::new(DashMap::with_shard_amount(TXN_MAP_SHARDS)),
-            pre_images: DashMap::with_shard_amount(TXN_MAP_SHARDS),
-            insert_log: Arc::new(RwLock::new(Vec::new())),
+            write_set: LazyWriteSet::new(),
+            write_set_nonempty: AtomicBool::new(false),
+            pre_images: OnceLock::new(),
+            insert_log: RwLock::new(Vec::new()),
             announced: AtomicU8::new(ANNOUNCED_NONE),
-            row_counter_stages: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            announced_seq: AtomicU64::new(u64::MAX),
+            row_counter_stages: RwLock::new(std::collections::HashMap::new()),
             written_tables: TxnSet::new(),
             has_unattributed_writes: AtomicBool::new(false),
             state: AtomicU8::new(TransactionState::Active.to_u8()),
             session_id: None,
             isolation_level: IsolationLevel::ReadCommitted,
             lock_manager: None,
-            acquired_locks: Arc::new(RwLock::new(Vec::new())),
+            acquired_locks: RwLock::new(Vec::new()),
             dirty_tracker: None,
             versioning_enabled: true,
             rocksdb_wal_enabled: true,
             wal: None,
             logical_wal_sync: false,
+            dml_logical_wal_enabled: true,
             statement_wal: None,
             commit_wal_ops: RwLock::new(Vec::new()),
             after_commit: parking_lot::Mutex::new(Vec::new()),
@@ -1382,8 +1890,9 @@ impl Transaction {
             write_watermarks: None,
             conflict_registry: None,
             conflict_validation: false,
+            validating_registration: None,
             own_history_cuts: parking_lot::Mutex::new(Vec::new()),
-            gc_pin_id: None,
+            gc_pin_slot: None,
             key_manager: None,
             sql_aborted: AtomicBool::new(false),
             branch_binding: parking_lot::Mutex::new(None),
@@ -1392,6 +1901,7 @@ impl Transaction {
             raw_table_locks: OnceLock::new(),
             savepoints: RwLock::new(Vec::new()),
             branch_staged: parking_lot::Mutex::new(super::BranchStagedWrites::default()),
+            branch_staged_touched: AtomicBool::new(false),
             branch_claims: parking_lot::Mutex::new(Vec::new()),
             row_locks: None,
             held_rows: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -1403,6 +1913,7 @@ impl Transaction {
             holds_index_keys: AtomicBool::new(false),
             serializable_registry: None,
             serializable_txn: parking_lot::Mutex::new(None),
+            has_serializable_txn: AtomicBool::new(false),
             read_only_mode: AtomicBool::new(false),
             stmt_view_active: AtomicBool::new(false),
             stmt_insert_log_mark: AtomicUsize::new(0),
@@ -1418,6 +1929,7 @@ impl Transaction {
             stmt_deltas_mark: AtomicUsize::new(0),
             escrow_commits: parking_lot::Mutex::new(Vec::new()),
             non_escrow_tables: parking_lot::Mutex::new(Vec::new()),
+            had_commit_wal: AtomicBool::new(false),
         })
     }
 
@@ -1467,6 +1979,7 @@ impl Transaction {
     /// may take the cached committed overlay's lock while holding this one,
     /// never the other way round.
     pub(crate) fn branch_staged(&self) -> parking_lot::MutexGuard<'_, super::BranchStagedWrites> {
+        self.branch_staged_touched.store(true, Ordering::Release);
         self.branch_staged.lock()
     }
 
@@ -1479,8 +1992,10 @@ impl Transaction {
     // The two `None`s are different answers ("nothing staged" vs "staged delete").
     #[allow(clippy::option_option)]
     pub(crate) fn staged(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        if let Some(entry) = self.write_set.get(key) {
-            return Some(entry.value().clone());
+        if self.write_set_nonempty.load(Ordering::Acquire) {
+            if let Some(entry) = self.write_set.get(key) {
+                return Some(entry.value().clone());
+            }
         }
         let insert_log = self.insert_log.read();
         insert_log
@@ -1498,10 +2013,12 @@ impl Transaction {
     pub(crate) fn staged_with_prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
         let mut out: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-        for entry in self.write_set.iter() {
-            if entry.key().starts_with(prefix) {
-                seen.insert(entry.key().clone());
-                out.push((entry.key().clone(), entry.value().clone()));
+        if self.write_set_nonempty.load(Ordering::Acquire) {
+            for entry in self.write_set.iter() {
+                if entry.key().starts_with(prefix) {
+                    seen.insert(entry.key().clone());
+                    out.push((entry.key().clone(), entry.value().clone()));
+                }
             }
         }
         let insert_log = self.insert_log.read();
@@ -1763,7 +2280,15 @@ impl Transaction {
     /// so `commit` does not have to re-read `data:` from RocksDB to materialize history.
     #[inline]
     pub(crate) fn record_pre_image_if_absent(&self, key: Key, raw: Vec<u8>) {
-        self.pre_images.entry(key).or_insert(raw);
+        self.pre_images
+            .get_or_init(|| DashMap::with_shard_amount(TXN_MAP_SHARDS))
+            .entry(key)
+            .or_insert(raw);
+    }
+
+    #[inline]
+    pub(crate) fn has_pre_image_for_key(&self, key: &[u8]) -> bool {
+        self.pre_images.get().is_some_and(|map| map.contains_key(key))
     }
 
     /// Acquire a `SELECT ... FOR UPDATE / FOR SHARE` row lock for this transaction under
@@ -1928,15 +2453,17 @@ impl Transaction {
                 mc.key,
                 mc.pos_added,
                 mc.neg_added,
-                Some((
-                    mc.expected_non_escrow_epoch,
-                    mc.schema_gen,
-                    mc.col_idx,
-                    mc.is_int4,
-                    mc.new_val,
-                    mc.new_tuple,
-                    mc.new_raw,
-                )),
+                Some(super::row_locks::CachedEscrowUpdate {
+                    non_escrow_epoch: mc.expected_non_escrow_epoch,
+                    schema_gen: mc.schema_gen,
+                    col_idx: mc.col_idx,
+                    is_int4: mc.is_int4,
+                    new_val: mc.new_val,
+                    hot_version_ready_epoch: None,
+                    tuple: Some(mc.new_tuple),
+                    raw_bytes: Some(mc.new_raw),
+                    raw_val_offset: mc.raw_val_offset,
+                }),
             );
         }
         let keys = std::mem::take(&mut *self.held_rows.lock());
@@ -1959,12 +2486,13 @@ impl Transaction {
     fn fresh_commit_timestamp(&self) -> Option<u64> {
         // Not for a transaction that cannot commit: `commit_with_timestamp` refuses it
         // before it would end an announcement made here.
-        let no_held_rows = self.held_rows.lock().is_empty() && self.escrow_commits.lock().is_empty();
+        let has_escrow = !self.escrow_commits.lock().is_empty() || self.has_staged_deltas.load(Ordering::Acquire);
+        let no_held_rows = self.held_rows.lock().is_empty() && !has_escrow;
         if !self.is_active() || (no_held_rows && !self.has_staged_row_writes()) {
             return None;
         }
         let set = self.row_locks.as_ref()?;
-        let hold_empty = self.held_rows.lock().is_empty() && self.escrow_commits.lock().is_empty();
+        let hold_empty = self.held_rows.lock().is_empty() && !has_escrow;
         let (ts, ()) = set.clock.allocate_with(|ts| {
             if hold_empty {
                 self.announce_insert_commit(ts);
@@ -1986,11 +2514,13 @@ impl Transaction {
         let Some(registry) = &self.conflict_registry else {
             return;
         };
-        if !self.write_set.is_empty() {
-            registry.begin_commit(commit_ts);
+        if self.write_set_nonempty.load(Ordering::Acquire) || self.has_staged_deltas.load(Ordering::Acquire) {
+            let seq = registry.begin_commit_with_seq(commit_ts);
+            self.announced_seq.store(seq, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_WRITES, Ordering::Release);
         } else if !self.insert_log.read().is_empty() {
-            registry.begin_insert_commit(commit_ts);
+            let seq = registry.begin_insert_commit_with_seq(commit_ts).unwrap_or(u64::MAX);
+            self.announced_seq.store(seq, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_INSERTS, Ordering::Release);
         }
     }
@@ -2007,7 +2537,8 @@ impl Transaction {
             return;
         };
         if self.has_staged_row_writes() {
-            registry.begin_insert_commit(commit_ts);
+            let seq = registry.begin_insert_commit_with_seq(commit_ts).unwrap_or(u64::MAX);
+            self.announced_seq.store(seq, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_INSERTS, Ordering::Release);
         }
     }
@@ -2017,9 +2548,11 @@ impl Transaction {
         let Some(registry) = &self.conflict_registry else {
             return;
         };
+        let seq = self.announced_seq.swap(u64::MAX, Ordering::Relaxed);
+        let seq_hint = (seq != u64::MAX).then_some(seq);
         match self.announced.swap(ANNOUNCED_NONE, Ordering::AcqRel) {
-            ANNOUNCED_WRITES => registry.end_commit(commit_ts),
-            ANNOUNCED_INSERTS => registry.end_insert_commit(commit_ts),
+            ANNOUNCED_WRITES => registry.end_commit_with_seq(commit_ts, seq_hint),
+            ANNOUNCED_INSERTS => registry.end_insert_commit_with_seq(commit_ts, seq_hint),
             _ => {}
         }
     }
@@ -2131,7 +2664,7 @@ impl Transaction {
     /// W2.5: attach the engine per-table committed-write watermark map so
     /// commit can raise each written table's watermark to the commit
     /// timestamp before the batch becomes visible (see field docs).
-    pub fn set_write_watermarks(&mut self, watermarks: Arc<DashMap<String, u64>>) {
+    pub fn set_write_watermarks(&mut self, watermarks: Arc<DashMap<String, AtomicU64>>) {
         self.write_watermarks = Some(watermarks);
     }
 
@@ -2171,6 +2704,10 @@ impl Transaction {
     pub fn set_wal(&mut self, wal: Option<Arc<RwLock<WriteAheadLog>>>, sync: bool) {
         self.wal = wal;
         self.logical_wal_sync = sync;
+    }
+
+    pub fn set_dml_logical_wal_enabled(&mut self, enabled: bool) {
+        self.dml_logical_wal_enabled = enabled;
     }
 
     /// Let this (autocommit) transaction carry the logical-WAL operations its statement
@@ -2367,23 +2904,26 @@ impl Transaction {
             snapshot_generation: AtomicU64::new(0),
             transaction_id,
             snapshot_manager,
-            write_set: Arc::new(DashMap::with_shard_amount(TXN_MAP_SHARDS)),
-            pre_images: DashMap::with_shard_amount(TXN_MAP_SHARDS),
-            insert_log: Arc::new(RwLock::new(Vec::new())),
+            write_set: LazyWriteSet::new(),
+            write_set_nonempty: AtomicBool::new(false),
+            pre_images: OnceLock::new(),
+            insert_log: RwLock::new(Vec::new()),
             announced: AtomicU8::new(ANNOUNCED_NONE),
-            row_counter_stages: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            announced_seq: AtomicU64::new(u64::MAX),
+            row_counter_stages: RwLock::new(std::collections::HashMap::new()),
             written_tables: TxnSet::new(),
             has_unattributed_writes: AtomicBool::new(false),
             state: AtomicU8::new(TransactionState::Active.to_u8()),
             session_id: Some(session_id),
             isolation_level,
             lock_manager: Some(lock_manager),
-            acquired_locks: Arc::new(RwLock::new(Vec::new())),
+            acquired_locks: RwLock::new(Vec::new()),
             dirty_tracker: Some(dirty_tracker),
             versioning_enabled: true,
             rocksdb_wal_enabled: true,
             wal: None,
             logical_wal_sync: false,
+            dml_logical_wal_enabled: true,
             statement_wal: None,
             commit_wal_ops: RwLock::new(Vec::new()),
             after_commit: parking_lot::Mutex::new(Vec::new()),
@@ -2399,8 +2939,9 @@ impl Transaction {
             write_watermarks: None,
             conflict_registry: None,
             conflict_validation: false,
+            validating_registration: None,
             own_history_cuts: parking_lot::Mutex::new(Vec::new()),
-            gc_pin_id: None,
+            gc_pin_slot: None,
             key_manager: None,
             sql_aborted: AtomicBool::new(false),
             branch_binding: parking_lot::Mutex::new(None),
@@ -2409,6 +2950,7 @@ impl Transaction {
             raw_table_locks: OnceLock::new(),
             savepoints: RwLock::new(Vec::new()),
             branch_staged: parking_lot::Mutex::new(super::BranchStagedWrites::default()),
+            branch_staged_touched: AtomicBool::new(false),
             branch_claims: parking_lot::Mutex::new(Vec::new()),
             row_locks: None,
             held_rows: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -2420,6 +2962,7 @@ impl Transaction {
             holds_index_keys: AtomicBool::new(false),
             serializable_registry: None,
             serializable_txn: parking_lot::Mutex::new(None),
+            has_serializable_txn: AtomicBool::new(false),
             read_only_mode: AtomicBool::new(false),
             stmt_view_active: AtomicBool::new(false),
             stmt_insert_log_mark: AtomicUsize::new(0),
@@ -2435,6 +2978,7 @@ impl Transaction {
             stmt_deltas_mark: AtomicUsize::new(0),
             escrow_commits: parking_lot::Mutex::new(Vec::new()),
             non_escrow_tables: parking_lot::Mutex::new(Vec::new()),
+            had_commit_wal: AtomicBool::new(false),
         })
     }
 
@@ -2537,11 +3081,13 @@ impl Transaction {
                     }
                 });
             }
-            if let Some(entry) = self.write_set.get(key) {
-                return Ok(match entry.value() {
-                    Some(value) => StagedValue::Put(value.clone()),
-                    None => StagedValue::Deleted,
-                });
+            if self.write_set_nonempty.load(Ordering::Acquire) {
+                if let Some(entry) = self.write_set.get(key) {
+                    return Ok(match entry.value() {
+                        Some(value) => StagedValue::Put(value.clone()),
+                        None => StagedValue::Deleted,
+                    });
+                }
             }
             let mark = self.stmt_insert_log_mark.load(Ordering::Acquire);
             let log = self.insert_log.read();
@@ -2557,11 +3103,13 @@ impl Transaction {
         }
 
         // Lock-free write set lookup using DashMap
-        if let Some(entry) = self.write_set.get(key) {
-            return Ok(match entry.value() {
-                Some(value) => StagedValue::Put(value.clone()),
-                None => StagedValue::Deleted,
-            });
+        if self.write_set_nonempty.load(Ordering::Acquire) {
+            if let Some(entry) = self.write_set.get(key) {
+                return Ok(match entry.value() {
+                    Some(value) => StagedValue::Put(value.clone()),
+                    None => StagedValue::Deleted,
+                });
+            }
         }
 
         for (logged_key, logged_value) in self.insert_log.read().iter().rev() {
@@ -2694,6 +3242,56 @@ impl Transaction {
         Ok(())
     }
 
+    /// Stage a data-row write along with its decoded `Tuple` when the caller
+    /// already holds the `RowLocks` exclusive lock for `(table, row_id)` under
+    /// `READ COMMITTED` with no savepoints or history-level dirty tracking,
+    /// avoiding redundant legacy `LockManager` string allocations and locking.
+    pub(crate) fn put_row_locked_with_tuple(&self, key: Key, value: Vec<u8>, tuple: crate::Tuple) -> Result<()> {
+        let can_skip_legacy_lock = self.row_locks.is_some()
+            && self.isolation_level == IsolationLevel::ReadCommitted
+            && !self.has_savepoints()
+            && !self
+                .dirty_tracker
+                .as_ref()
+                .is_some_and(|tracker| tracker.records_history())
+            && key.starts_with(b"data:")
+            && !key.starts_with(b"counter:");
+        if !can_skip_legacy_lock {
+            return self.put_with_tuple(key, value, tuple);
+        }
+        let state = TransactionState::from_u8(self.state.load(Ordering::Acquire));
+        if state != TransactionState::Active {
+            return Err(Error::transaction("Transaction is not active"));
+        }
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return Err(Error::read_only_sql_transaction("write"));
+        }
+        self.enroll_staged_key(&key)?;
+        let key_copy = key.clone();
+        self.record_stmt_shadow(&key);
+        if self.has_staged_deltas.load(Ordering::Acquire) {
+            if let Some((_, table, row_id)) =
+                parse_txn_row_key(&key).filter(|(lvl, _, _)| *lvl == super::table_locks::MAIN_LEVEL)
+            {
+                self.promote_escrow_for_row(table, row_id)?;
+            }
+        }
+        if let Some(ref tracker) = self.dirty_tracker {
+            tracker.mark_dirty_fast();
+        }
+        self.note_written_key(&key, StagedKey::Value)?;
+        let key_len = key.len();
+        let added = key_len + value.len();
+        self.write_set_nonempty.store(true, Ordering::Release);
+        let replaced = self
+            .write_set
+            .insert(key, Some(value))
+            .map_or(0, |old| key_len + old.map_or(0, |old| old.len()));
+        self.note_staged_bytes(added, replaced)?;
+        *self.last_staged_tuple.lock() = Some((key_copy, tuple));
+        Ok(())
+    }
+
     #[inline]
     fn invalidate_last_staged_tuple(&self, key: &[u8]) {
         let mut guard = self.last_staged_tuple.lock();
@@ -2775,6 +3373,7 @@ impl Transaction {
         // Lock-free write_set insert using DashMap
         let key_len = key.len();
         let added = key_len + value.len();
+        self.write_set_nonempty.store(true, Ordering::Release);
         let replaced = self
             .write_set
             .insert(key, Some(value))
@@ -2912,6 +3511,7 @@ impl Transaction {
 
         // Lock-free write_set insert (tombstone) using DashMap
         let key_len = key.len();
+        self.write_set_nonempty.store(true, Ordering::Release);
         let replaced = self
             .write_set
             .insert(key, None)
@@ -3001,10 +3601,14 @@ impl Transaction {
                 other = other.saturating_add(bytes);
             }
         };
-        for entry in self.write_set.iter() {
-            count(entry.key(), entry.value().as_ref().map_or(0, Vec::len));
-        }
-        let overridden = !self.write_set.is_empty();
+        let overridden = if self.write_set_nonempty.load(Ordering::Acquire) {
+            for entry in self.write_set.iter() {
+                count(entry.key(), entry.value().as_ref().map_or(0, Vec::len));
+            }
+            !self.write_set.is_empty()
+        } else {
+            false
+        };
         for (key, value) in self.insert_log.read().iter() {
             if overridden && self.write_set.contains_key(key) {
                 continue;
@@ -3082,7 +3686,7 @@ impl Transaction {
     /// writer-lock detector names whoever committed, not the write in here.
     #[track_caller]
     pub fn commit_with_timestamp(self, commit_ts: u64) -> Result<()> {
-        self.commit_with_timestamp_inner(commit_ts, None, &mut |_, _, _| {})
+        self.commit_with_timestamp_inner(commit_ts, None, None, &mut |_, _, _| {})
     }
 
     #[track_caller]
@@ -3091,7 +3695,7 @@ impl Transaction {
         commit_ts: u64,
         attempt: &super::write_outcome::WriteAttempt,
     ) -> Result<()> {
-        self.commit_with_timestamp_inner(commit_ts, Some(attempt), &mut |_, _, _| {})
+        self.commit_with_timestamp_inner(commit_ts, Some(attempt), None, &mut |_, _, _| {})
     }
 
     /// Settle eager indexes before this transaction's end-actions, key claims,
@@ -3105,14 +3709,151 @@ impl Transaction {
         attempt: &super::write_outcome::WriteAttempt,
         settle: impl FnOnce(&Transaction, super::write_outcome::WriteOutcome, bool),
     ) -> Result<()> {
+        self.commit_with_timestamp_settled_by_ref(commit_ts, attempt, settle)
+    }
+
+    #[track_caller]
+    pub(crate) fn commit_with_timestamp_settled_by_ref(
+        &self,
+        commit_ts: u64,
+        attempt: &super::write_outcome::WriteAttempt,
+        settle: impl FnOnce(&Transaction, super::write_outcome::WriteOutcome, bool),
+    ) -> Result<()> {
         let mut settle = Some(settle);
-        let result = self.commit_with_timestamp_inner(commit_ts, Some(attempt), &mut |txn, outcome, succeeded| {
-            if let Some(settle) = settle.take() {
-                settle(txn, outcome, succeeded);
-            }
-        });
+        let result =
+            self.commit_with_timestamp_inner(commit_ts, Some(attempt), None, &mut |txn, outcome, succeeded| {
+                if let Some(settle) = settle.take() {
+                    settle(txn, outcome, succeeded);
+                }
+            });
         if let Some(settle) = settle.take() {
-            settle(&self, attempt.outcome(), result.is_ok());
+            settle(self, attempt.outcome(), result.is_ok());
+        }
+        result
+    }
+
+    pub(crate) async fn commit_with_timestamp_settled_async(
+        &self,
+        commit_ts: u64,
+        attempt: &super::write_outcome::WriteAttempt,
+        settle: impl FnOnce(&Transaction, super::write_outcome::WriteOutcome, bool),
+    ) -> Result<()> {
+        self.commit_with_timestamp_settled_async_with_engine(commit_ts, attempt, None, settle)
+            .await
+    }
+
+    pub(crate) async fn commit_with_timestamp_settled_async_with_engine(
+        &self,
+        commit_ts: u64,
+        attempt: &super::write_outcome::WriteAttempt,
+        engine_hint: Option<&Arc<super::engine::StorageEngine>>,
+        settle: impl FnOnce(&Transaction, super::write_outcome::WriteOutcome, bool),
+    ) -> Result<()> {
+        let mut settle = Some(settle);
+        if self.vector_rows.get().is_some() || !self.is_async_session_commit() {
+            let result = self.commit_with_timestamp_inner(
+                commit_ts,
+                Some(attempt),
+                engine_hint,
+                &mut |txn, outcome, succeeded| {
+                    if let Some(settle) = settle.take() {
+                        settle(txn, outcome, succeeded);
+                    }
+                },
+            );
+            if let Some(settle) = settle.take() {
+                settle(self, attempt.outcome(), result.is_ok());
+            }
+            return result;
+        }
+        let prepared = {
+            let _on_worker = crate::runtime_offload::WorkerWrite::enter();
+            let mut no_vector = None;
+            self.prepare_commit_and_write(commit_ts, Some(attempt), true, engine_hint, &mut no_vector)
+        };
+        let post_gate = match prepared {
+            Ok(CommitPrepareOutcome::PendingAsync { pending, ctx }) => {
+                let commit_start = ctx.commit_start;
+                let write_count = ctx.write_count;
+                let gate_res = pending.wait_async(Some(attempt)).await;
+                self.finish_commit_after_gate(
+                    commit_ts,
+                    Some(attempt),
+                    gate_res,
+                    ctx,
+                    None,
+                    engine_hint,
+                    true,
+                    &mut |txn, outcome, succeeded| {
+                        if let Some(settle) = settle.take() {
+                            settle(txn, outcome, succeeded);
+                        }
+                    },
+                )
+                .map(|deferred| (deferred, commit_start, write_count))
+            }
+            Ok(CommitPrepareOutcome::Ready { result, ctx }) => {
+                let commit_start = ctx.commit_start;
+                let write_count = ctx.write_count;
+                self.finish_commit_after_gate(
+                    commit_ts,
+                    Some(attempt),
+                    result,
+                    ctx,
+                    None,
+                    engine_hint,
+                    true,
+                    &mut |txn, outcome, succeeded| {
+                        if let Some(settle) = settle.take() {
+                            settle(txn, outcome, succeeded);
+                        }
+                    },
+                )
+                .map(|deferred| (deferred, commit_start, write_count))
+            }
+            Err(e) => Err(e),
+        };
+        let result = match post_gate {
+            Ok((Some((mut publication_error, replication_barrier, wal_sync_seq)), commit_start, write_count)) => {
+                let fsync_res = if let Some(committer) = &self.group_committer {
+                    committer
+                        .wait_durable_async_at_seq(Arc::clone(&self.db), wal_sync_seq)
+                        .await
+                        .map_err(|e| {
+                            warn!(
+                                txn_id = self.transaction_id,
+                                error = %e,
+                                "Group WAL fsync failed; commit applied but not durable"
+                            );
+                            publication_error.take().unwrap_or_else(|| {
+                                Error::transaction(format!("Commit failed: WAL group fsync failed: {}", e))
+                            })
+                        })
+                } else {
+                    Ok(())
+                };
+                match fsync_res {
+                    Ok(()) => {
+                        if let Some(error) = publication_error {
+                            Err(error)
+                        } else {
+                            self.finish_replication_wait_and_log(
+                                commit_ts,
+                                write_count,
+                                commit_start,
+                                replication_barrier,
+                            );
+                            Ok(())
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Ok((None, _, _)) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Some(settle) = settle.take() {
+            settle(self, attempt.outcome(), result.is_ok());
         }
         result
     }
@@ -3122,15 +3863,42 @@ impl Transaction {
         &self,
         commit_ts: u64,
         attempt: Option<&super::write_outcome::WriteAttempt>,
+        engine_hint: Option<&Arc<super::engine::StorageEngine>>,
         settle: &mut dyn FnMut(&Transaction, super::write_outcome::WriteOutcome, bool),
     ) -> Result<()> {
-        // A raw/public commit has no outer observer. Vector publication still
-        // needs a stack proof to preserve handles after a known cap refusal.
-        let vector_attempt = self
-            .vector_rows
-            .get()
+        let mut vector_plan = self.vector_rows.get().map(|context| context.plan());
+        let vector_attempt = vector_plan
+            .as_ref()
             .map(|_| super::write_outcome::WriteAttempt::default());
         let attempt = attempt.or(vector_attempt.as_ref());
+        match self.prepare_commit_and_write(commit_ts, attempt, false, engine_hint, &mut vector_plan)? {
+            CommitPrepareOutcome::Ready { result, ctx } => self
+                .finish_commit_after_gate(
+                    commit_ts,
+                    attempt,
+                    result,
+                    ctx,
+                    vector_plan.as_mut(),
+                    engine_hint,
+                    false,
+                    settle,
+                )
+                .map(|_| ()),
+            CommitPrepareOutcome::PendingAsync { .. } => {
+                Err(Error::internal("unexpected pending async follower in sync commit"))
+            }
+        }
+    }
+
+    #[track_caller]
+    fn prepare_commit_and_write(
+        &self,
+        commit_ts: u64,
+        attempt: Option<&super::write_outcome::WriteAttempt>,
+        allow_async_follower: bool,
+        engine_hint: Option<&Arc<super::engine::StorageEngine>>,
+        vector_plan: &mut Option<super::vector_row::VectorRowPlan>,
+    ) -> Result<CommitPrepareOutcome> {
         // Spec R5.1: this commit's write is made on behalf of the owner holding the
         // table locks, whichever thread runs it. They are released when the
         // transaction drops, after the write.
@@ -3146,18 +3914,70 @@ impl Transaction {
             // refusal precedes every write, but must retire that announcement.
             return Err(self.abort_partial_commit(commit_ts, error));
         }
+        let upgraded_engine;
+        let engine_ref: Option<&Arc<super::engine::StorageEngine>> = match engine_hint {
+            Some(e) => Some(e),
+            None => {
+                upgraded_engine = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade);
+                upgraded_engine.as_ref()
+            }
+        };
         if let Some(journal) = self.ddl_journal.get().filter(|j| !j.is_empty()) {
-            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
-                if let Err(error) = journal.validate(&engine) {
+            if let Some(engine) = engine_ref {
+                if let Err(error) = journal.validate(engine) {
                     return Err(self.abort_partial_commit(commit_ts, error));
                 }
             }
         }
-        let commit_start = std::time::Instant::now();
-        let insert_count = self.insert_log.read().len();
+        let commit_start =
+            if tracing::enabled!(tracing::Level::DEBUG) || self.has_serializable_txn.load(Ordering::Relaxed) {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+        let mut insert_sidecars: Vec<(Key, Vec<u8>)> = Vec::new();
+        let (insert_count, small_plain_inserts) = {
+            let insert_log = self.insert_log.read();
+            let count = insert_log.len();
+            if count == 0 {
+                (0, true)
+            } else {
+                let mut all_data = count <= 4;
+                let check_vec = self.versioning_enabled || self.vector_rows.get().is_some();
+                for (key, value) in insert_log.iter() {
+                    if all_data && !key.starts_with(b"data:") {
+                        all_data = false;
+                    }
+                    let is_sc = key.starts_with(b"dict:")
+                        || (check_vec
+                            && (key.starts_with(b"col:")
+                                || key.starts_with(b"cas:")
+                                || key.starts_with(b"meta:table:")
+                                || key.starts_with(b"meta:attmissing:")));
+                    if is_sc {
+                        insert_sidecars.push((key.clone(), value.clone()));
+                    }
+                }
+                (count, all_data)
+            }
+        };
         let row_counter_count = self.row_counter_stages.read().len();
-        let write_count = self.write_set.len() + insert_count + row_counter_count;
-        let lock_count = self.acquired_locks.read().len();
+        let escrow_count = if self.has_staged_deltas.load(Ordering::Acquire) {
+            self.staged_deltas.lock().len()
+        } else {
+            0
+        };
+        let write_set_count = if self.write_set_nonempty.load(Ordering::Acquire) {
+            self.write_set.len()
+        } else {
+            0
+        };
+        let write_count = write_set_count + insert_count + row_counter_count + escrow_count;
+        let lock_count = if tracing::enabled!(tracing::Level::TRACE) {
+            self.acquired_locks.read().len()
+        } else {
+            0
+        };
 
         trace!(
             txn_id = self.transaction_id,
@@ -3185,53 +4005,55 @@ impl Transaction {
 
         // Step (C): Serializable commit-time backward validation (Phase Delta) inside
         // the ordered commit window, before first-committer-wins write-set publication.
-        if let Some(ser) = self.serializable_txn() {
-            if ser.is_serializable() && !ser.is_read_only() {
-                if ser.has_reads() {
-                    if let Some(registry) = &self.conflict_registry {
-                        let timeout = self
+        if self.has_serializable_txn.load(Ordering::Acquire) {
+            if let Some(ser) = self.serializable_txn() {
+                if ser.is_serializable() && !ser.is_read_only() {
+                    if ser.has_reads() {
+                        if let Some(registry) = &self.conflict_registry {
+                            let timeout = self
+                                .table_locks
+                                .as_ref()
+                                .or_else(|| self.raw_table_locks.get())
+                                .map_or(std::time::Duration::from_secs(30), |tl| tl.locks().timeout());
+                            if registry
+                                .wait_applied_at_or_below(commit_ts.saturating_sub(1), timeout)
+                                .is_err()
+                            {
+                                ser.registry().stats().note_failure("order_wait_timeout", None);
+                                let err = Error::SerializationFailure {
+                                    kind: crate::error::SerializationKind::ReadWriteDependency,
+                                    reason: "order_wait_timeout",
+                                    table: None,
+                                    key: None,
+                                };
+                                return Err(self.abort_partial_commit(commit_ts, err));
+                            }
+                        }
+                        let tl_ref = self
                             .table_locks
                             .as_ref()
                             .or_else(|| self.raw_table_locks.get())
-                            .map_or(std::time::Duration::from_secs(30), |tl| tl.locks().timeout());
-                        if registry
-                            .wait_applied_at_or_below(commit_ts.saturating_sub(1), timeout)
-                            .is_err()
-                        {
-                            ser.registry().stats().note_failure("order_wait_timeout", None);
-                            let err = Error::SerializationFailure {
-                                kind: crate::error::SerializationKind::ReadWriteDependency,
-                                reason: "order_wait_timeout",
-                                table: None,
-                                key: None,
-                            };
+                            .map(|tl| tl.locks());
+                        let owner_lock_id = tl_ref.and_then(|tl| tl.current_owner_id());
+                        if let Err(err) = super::serializable::validate::delta_validate_with_reader(
+                            tl_ref,
+                            &ser,
+                            commit_ts,
+                            owner_lock_id,
+                            &|tbl, rid, ts| self.snapshot_manager.read_row_tuple_at_snapshot(tbl, rid, ts),
+                        ) {
                             return Err(self.abort_partial_commit(commit_ts, err));
                         }
+                        ser.registry()
+                            .stats()
+                            .serializable_commits_validated
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        ser.registry()
+                            .stats()
+                            .serializable_commits_read_only
+                            .fetch_add(1, Ordering::Relaxed);
                     }
-                    let tl_ref = self
-                        .table_locks
-                        .as_ref()
-                        .or_else(|| self.raw_table_locks.get())
-                        .map(|tl| tl.locks());
-                    let owner_lock_id = tl_ref.and_then(|tl| tl.current_owner_id());
-                    if let Err(err) = super::serializable::validate::delta_validate_with_reader(
-                        tl_ref,
-                        &ser,
-                        commit_ts,
-                        owner_lock_id,
-                        &|tbl, rid, ts| self.snapshot_manager.read_row_tuple_at_snapshot(tbl, rid, ts),
-                    ) {
-                        return Err(self.abort_partial_commit(commit_ts, err));
-                    }
-                    ser.registry()
-                        .stats()
-                        .serializable_commits_validated
-                        .fetch_add(1, Ordering::Relaxed);
-                } else {
-                    ser.registry()
-                        .stats()
-                        .serializable_commits_read_only
-                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -3241,40 +4063,45 @@ impl Transaction {
         // committers. Runs before the batch is built; insert_log rows use
         // never-reused engine row ids and skip the registry by design.
         if let Some(registry) = &self.conflict_registry {
-            if let Err((key, committed_ts)) = registry.validate_and_record(
-                &self.write_set,
-                self.conflict_validation,
-                self.snapshot_ts.load(Ordering::Acquire),
-                commit_ts,
-            ) {
-                self.retire_announcement(commit_ts);
-                self.acquired_locks.write().clear();
-                self.write_set.clear();
-                self.pre_images.clear();
-                self.insert_log.write().clear();
-                self.row_counter_stages.write().clear();
-                self.state.store(TransactionState::Aborted.to_u8(), Ordering::Release);
-                warn!(
-                    txn_id = self.transaction_id,
-                    snapshot_ts = self.snapshot_ts.load(Ordering::Acquire),
-                    committed_ts = committed_ts,
-                    "Commit aborted: write-write conflict"
-                );
-                let parsed = parse_txn_row_key(&key);
-                let table_opt = parsed.map(|(_, t, _)| t.to_string());
-                let key_opt = Some(match parsed {
-                    Some((_, _, r)) => format!("row {r}"),
-                    None => String::from_utf8_lossy(&key).into_owned(),
-                });
-                if let Some(ser_reg) = &self.serializable_registry {
-                    ser_reg.stats().note_failure("ww_commit", table_opt.as_deref());
+            if self.conflict_validation || registry.has_validating_transactions() {
+                if let Err((key, committed_ts)) = registry.validate_and_record(
+                    self.write_set.as_dashmap(),
+                    self.conflict_validation,
+                    self.snapshot_ts.load(Ordering::Acquire),
+                    commit_ts,
+                ) {
+                    self.retire_announcement(commit_ts);
+                    self.acquired_locks.write().clear();
+                    self.write_set.clear();
+                    self.write_set_nonempty.store(false, Ordering::Release);
+                    if let Some(pre_images) = self.pre_images.get() {
+                        pre_images.clear();
+                    }
+                    self.insert_log.write().clear();
+                    self.row_counter_stages.write().clear();
+                    self.state.store(TransactionState::Aborted.to_u8(), Ordering::Release);
+                    warn!(
+                        txn_id = self.transaction_id,
+                        snapshot_ts = self.snapshot_ts.load(Ordering::Acquire),
+                        committed_ts = committed_ts,
+                        "Commit aborted: write-write conflict"
+                    );
+                    let parsed = parse_txn_row_key(&key);
+                    let table_opt = parsed.map(|(_, t, _)| t.to_string());
+                    let key_opt = Some(match parsed {
+                        Some((_, _, r)) => format!("row {r}"),
+                        None => String::from_utf8_lossy(&key).into_owned(),
+                    });
+                    if let Some(ser_reg) = &self.serializable_registry {
+                        ser_reg.stats().note_failure("ww_commit", table_opt.as_deref());
+                    }
+                    return Err(Error::SerializationFailure {
+                        kind: crate::error::SerializationKind::ConcurrentUpdate,
+                        reason: "ww_commit",
+                        table: table_opt,
+                        key: key_opt,
+                    });
                 }
-                return Err(Error::SerializationFailure {
-                    kind: crate::error::SerializationKind::ConcurrentUpdate,
-                    reason: "ww_commit",
-                    table: table_opt,
-                    key: key_opt,
-                });
             }
         }
         if write_count > 0 {
@@ -3282,49 +4109,42 @@ impl Transaction {
         }
 
         let reverse_ts = u64::MAX - commit_ts;
-        let commit_ts_text = if self.versioning_enabled {
-            let mut buf = itoa::Buffer::new();
-            buf.format(commit_ts).to_owned()
+        let mut commit_ts_itoa = itoa::Buffer::new();
+        let commit_ts_slice: &[u8] = if self.versioning_enabled {
+            commit_ts_itoa.format(commit_ts).as_bytes()
         } else {
-            String::new()
+            b""
         };
-        let reverse_ts_text = if self.versioning_enabled {
-            let mut buf = itoa::Buffer::new();
-            let digits = buf.format(reverse_ts);
-            let mut padded = String::with_capacity(20);
-            for _ in digits.len()..20 {
-                padded.push('0');
+        let mut reverse_ts_padded = [b'0'; 20];
+        let reverse_ts_slice: &[u8] = if self.versioning_enabled {
+            let mut rev_itoa = itoa::Buffer::new();
+            let digits = rev_itoa.format(reverse_ts).as_bytes();
+            let start = 20usize.saturating_sub(digits.len());
+            if let Some(dst) = reverse_ts_padded.get_mut(start..20) {
+                dst.copy_from_slice(digits);
             }
-            padded.push_str(digits);
-            padded
+            &reverse_ts_padded
         } else {
-            String::new()
+            b""
         };
         let commit_ts_bytes = commit_ts.to_be_bytes();
 
-        // Apply write set atomically using RocksDB batch
-        let mut batch = rocksdb::WriteBatch::default();
+        // Apply write set atomically using RocksDB batch (materialized lazily when eager keys are written)
+        let mut batch_opt: Option<rocksdb::WriteBatch> = None;
         let mut ddl_wal_ops = Vec::new();
         if let Some(journal) = self.ddl_journal.get().filter(|j| !j.is_empty()) {
             if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
-                match journal.prepare_commit(&engine, commit_ts, &mut batch) {
+                let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
+                match journal.prepare_commit(&engine, commit_ts, batch) {
                     Ok(ops) => ddl_wal_ops = ops,
                     Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
                 }
             }
         }
-        let write_set_has_entries = !self.write_set.is_empty();
-        // New versions may elide their image, but every overwrite/delete must
-        // preserve an unversioned row's pre-image as well as COPY/elided history.
         let elide = self.versioning_enabled && self.snapshot_manager.elide_latest_version();
-        let mut version_key_buf = Vec::with_capacity(128);
-        let mut version_index_key_buf = Vec::with_capacity(128);
+        let mut version_key_buf = Vec::new();
+        let mut version_index_key_buf = Vec::new();
 
-        // Only sidecars are copied, for versioned commits or authoritative
-        // vector row images (which also work with time travel disabled). A decoder
-        // invoked while iterating a DashMap data entry must not re-enter that
-        // map's shard to find a pending column batch. Plain SQL rows remain
-        // borrowed; the overlay is consulted only for actual physical refs.
         let mut history_sidecars = std::collections::HashMap::new();
         {
             let is_sidecar = |key: &[u8]| {
@@ -3335,14 +4155,15 @@ impl Transaction {
                             || key.starts_with(b"meta:table:")
                             || key.starts_with(b"meta:attmissing:")))
             };
-            for (key, value) in self.insert_log.read().iter().filter(|(key, _)| is_sidecar(key)) {
-                history_sidecars.insert(key.clone(), Some(value.clone()));
+            for (key, value) in insert_sidecars {
+                history_sidecars.insert(key, Some(value));
             }
-            for entry in self.write_set.iter().filter(|entry| is_sidecar(entry.key())) {
-                history_sidecars.insert(entry.key().clone(), entry.value().clone());
+            if self.write_set_nonempty.load(Ordering::Acquire) {
+                for entry in self.write_set.iter().filter(|entry| is_sidecar(entry.key())) {
+                    history_sidecars.insert(entry.key().clone(), entry.value().clone());
+                }
             }
         }
-        let mut vector_plan = self.vector_rows.get().map(|context| context.plan());
         let pending_history = |key: &[u8]| history_sidecars.get(key).cloned();
         let pending_history: Option<&super::time_travel::PendingHistoryRead<'_>> =
             (!history_sidecars.is_empty()).then_some(&pending_history);
@@ -3350,19 +4171,203 @@ impl Transaction {
         // stats. Decode remains unlocked for the gate's old-row freeze hook.
         let writes_dictionaries = history_sidecars.keys().any(|key| key.starts_with(b"dict:"));
 
-        {
+        let mut wal_target: Option<Arc<RwLock<WriteAheadLog>>> = self.wal.as_ref().map(Arc::clone);
+        let skip_dml_wal_lsn = wal_target.is_some() && !self.dml_logical_wal_enabled;
+        let mut derive_dml_wal = wal_target.is_some() && self.dml_logical_wal_enabled;
+        let mut wal_sync_flag = if derive_dml_wal { self.logical_wal_sync } else { false };
+        if wal_target.is_none() && self.derive_wal_at_commit.load(Ordering::Acquire) {
+            if let Some(wal) = &self.statement_wal {
+                if write_count > 0 {
+                    wal_target = Some(Arc::clone(wal));
+                    derive_dml_wal = true;
+                    wal_sync_flag = self.derive_wal_sync.load(Ordering::Acquire);
+                }
+            }
+        }
+        let mut captured_wal_ops: Vec<WalOperation> = Vec::new();
+        if super::wal::statement_capture::has_active_frames() {
+            if let Some(wal) = &self.statement_wal {
+                if let Some((captured, wants_sync)) = wal.read().take_statement_capture(self.transaction_id) {
+                    if !captured.is_empty() {
+                        if wal_target.is_none() {
+                            wal_target = Some(Arc::clone(wal));
+                            wal_sync_flag = wants_sync;
+                        } else {
+                            wal_sync_flag |= wants_sync;
+                        }
+                        captured_wal_ops = captured;
+                    }
+                }
+            }
+        }
+        let on_commit = if self.commit_wal_ops.read().is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *self.commit_wal_ops.write())
+        };
+        if !on_commit.is_empty() && wal_target.is_none() {
+            if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
+                wal_target = Some(Arc::clone(wal));
+                wal_sync_flag = self.logical_wal_sync;
+            }
+        }
+        if !ddl_wal_ops.is_empty() && wal_target.is_none() {
+            if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
+                wal_target = Some(Arc::clone(wal));
+                wal_sync_flag = self.logical_wal_sync;
+            }
+        }
+
+        let noted_shard = if self.gate.shard_state().is_some_and(|st| st.is_sharded_node()) {
+            self.noted_shard_writes.lock().clone()
+        } else {
+            None
+        };
+        let has_shard_writes = noted_shard.is_some();
+        let has_shard_ref_writes = noted_shard.as_ref().is_some_and(|n| !n.reference_tables.is_empty());
+        let shard_blocks_combiner = has_shard_writes
+            && (has_shard_ref_writes
+                || self.gate.shard_dirty_active()
+                || self.gate.shard_state().is_some_and(|st| {
+                    st.verify_write_groups.load(Ordering::Relaxed)
+                        || noted_shard.as_ref().is_some_and(|n| {
+                            let v = st.map.load();
+                            v.version == 0 || !v.confirmed || v.generation != n.first_generation
+                        })
+                }));
+        let group_fsync_pre = self.sync_commit && self.rocksdb_wal_enabled && self.group_committer.is_some();
+        let needs_sync_write_pre = (self.sync_commit && !group_fsync_pre) || wal_sync_flag;
+        let had_staged_deltas = self.has_staged_deltas.load(Ordering::Acquire);
+        let (mut cohort_escrow_ticket, deferred_escrow_tables) = if had_staged_deltas {
+            let touches_columnar_pre = self.write_set_nonempty.load(Ordering::Acquire)
+                && self.write_set.iter().any(|entry| {
+                    let k = entry.key();
+                    k.starts_with(b"col:")
+                        || k.starts_with(b"colz:")
+                        || k.starts_with(b"colp:")
+                        || k.starts_with(b"colpm:")
+                });
+            let can_defer_now = self.can_defer_escrow_to_combiner_with_engine(engine_ref)
+                && ddl_wal_ops.is_empty()
+                && captured_wal_ops.is_empty()
+                && on_commit.is_empty()
+                && !needs_sync_write_pre
+                && !writes_dictionaries
+                && vector_plan.is_none()
+                && !touches_columnar_pre
+                && !shard_blocks_combiner
+                && self.ddl_journal.get().is_none_or(|j| j.is_empty());
+            if can_defer_now {
+                match self.drain_escrow_to_cohort_ticket(
+                    commit_ts,
+                    derive_dml_wal,
+                    wal_target.as_ref().map(Arc::clone),
+                    engine_ref,
+                ) {
+                    Some((ticket, tables)) => (Some(ticket), tables),
+                    None => (None, Vec::new()),
+                }
+            } else {
+                if let Err(error) = self.materialize_all_escrow_for_commit() {
+                    return Err(self.abort_partial_commit(commit_ts, error));
+                }
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
+        let cohort_escrow_is_some = cohort_escrow_ticket.is_some();
+        let has_materialized_escrow =
+            had_staged_deltas && !cohort_escrow_is_some && !self.escrow_commits.lock().is_empty();
+        let write_set_has_entries = self.write_set_nonempty.load(Ordering::Acquire);
+        let mut all_staged_keys_are_data = true;
+        let unattributed_writes = self.has_unattributed_writes.load(Ordering::Acquire);
+
+        let mv_or_rt_active = engine_ref.is_some_and(|engine| {
+            let check_mv = engine.should_track_mv_deltas();
+            let check_rt = engine.commit_bus().has_any_listeners();
+            if !check_mv && !check_rt {
+                return false;
+            }
+            let unattr = unattributed_writes;
+            let tables_guard = (!unattr).then(|| self.written_tables.read_guard());
+            (check_mv
+                && (unattr
+                    || tables_guard
+                        .as_ref()
+                        .is_some_and(|g| g.iter().any(|t| engine.should_track_mv_deltas_for_table(t)))))
+                || (check_rt
+                    && (unattr
+                        || tables_guard
+                            .as_ref()
+                            .is_some_and(|g| g.iter().any(|t| engine.commit_bus().has_table_subscribers(t)))))
+        });
+        let mut cached_no_non_deferred_smfi: Option<bool> = None;
+        let mut check_no_non_deferred_smfi = || -> bool {
+            if let Some(cached) = cached_no_non_deferred_smfi {
+                return cached;
+            }
+            let ok = engine_ref.is_none_or(|e| {
+                let non_escrow = self.non_escrow_tables.lock();
+                if non_escrow.is_empty()
+                    && !has_materialized_escrow
+                    && cohort_escrow_is_some
+                    && !write_set_has_entries
+                    && insert_count == 0
+                    && !unattributed_writes
+                {
+                    return true;
+                }
+                !self.written_tables.read_guard().iter().any(|t| {
+                    let only_deferred_escrow =
+                        deferred_escrow_tables.iter().any(|dt| dt == t) && !non_escrow.iter().any(|ne| ne == t);
+                    !only_deferred_escrow && e.implicit_smfi().has_table(t)
+                })
+            });
+            cached_no_non_deferred_smfi = Some(ok);
+            ok
+        };
+        let can_defer_batch_to_combiner = allow_async_follower
+            && !write_set_has_entries
+            && small_plain_inserts
+            && cohort_escrow_is_some
+            && self.key_manager.is_none()
+            && !crate::write_volume::enabled()
+            && self.gate.can_accept_cohort_escrow()
+            && self.rocksdb_wal_enabled
+            && !needs_sync_write_pre
+            && !writes_dictionaries
+            && history_sidecars.is_empty()
+            && ddl_wal_ops.is_empty()
+            && captured_wal_ops.is_empty()
+            && on_commit.is_empty()
+            && vector_plan.is_none()
+            && !mv_or_rt_active
+            && !self.is_on_branch()
+            && !unattributed_writes
+            && !shard_blocks_combiner
+            && !has_materialized_escrow
+            && self.ddl_journal.get().is_none_or(|j| j.is_empty())
+            && self.serializable_registry.as_ref().is_none_or(|r| !r.should_publish())
+            && check_no_non_deferred_smfi();
+
+        if !can_defer_batch_to_combiner && insert_count > 0 {
+            let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
             let insert_log = self.insert_log.read();
             for (key, val) in insert_log.iter() {
                 if write_set_has_entries && self.write_set.contains_key(key) {
                     continue;
                 }
-                if let Some(plan) = &mut vector_plan {
-                    if let Err(error) = plan.stage(key, Some(val.as_slice()), pending_history, &mut batch) {
+                if all_staged_keys_are_data && !key.starts_with(b"data:") {
+                    all_staged_keys_are_data = false;
+                }
+                if let Some(plan) = vector_plan.as_mut() {
+                    if let Err(error) = plan.stage(key, Some(val.as_slice()), pending_history, batch) {
                         return Err(self.abort_partial_commit(commit_ts, error));
                     }
                 }
                 if let Err(e) = Self::put_versioned_batch(
-                    &mut batch,
+                    batch,
                     self.key_manager.as_deref(),
                     &self.snapshot_manager,
                     pending_history,
@@ -3370,8 +4375,8 @@ impl Transaction {
                     val,
                     self.versioning_enabled,
                     elide,
-                    commit_ts_text.as_bytes(),
-                    reverse_ts_text.as_bytes(),
+                    commit_ts_slice,
+                    reverse_ts_slice,
                     &commit_ts_bytes,
                     &mut version_key_buf,
                     &mut version_index_key_buf,
@@ -3390,134 +4395,157 @@ impl Transaction {
 
         // Iterate over DashMap entries
         let mut touches_columnar = false;
-        let has_held_row_locks = !self.held_rows.lock().is_empty() || !self.escrow_commits.lock().is_empty();
-        let has_pre_images = !self.pre_images.is_empty();
-        for entry in self.write_set.iter() {
-            let (key, value) = (entry.key(), entry.value());
-            // R3.1/R3.3: columnar batches stage zone-stats (`colz:`) and
-            // live-row presence (`colp:`) sidecars alongside the batch.
-            // Applying them under the zone-stats write lock (below) keeps
-            // lazy stats/presence backfill from racing this commit.
-            if !touches_columnar
-                && (key.starts_with(b"col:")
-                    || key.starts_with(b"colz:")
-                    || key.starts_with(b"colp:")
-                    || key.starts_with(b"colpm:"))
-            {
-                touches_columnar = true;
-            }
-            let is_overwrite = has_held_row_locks || (has_pre_images && self.pre_images.contains_key(key));
-            // Preserve history in the SAME batch before replacing a main row.
-            // A bulk-loaded/older row may have no version yet: without its
-            // pre-image, the first transaction update makes it disappear from
-            // every earlier snapshot. The helper also materializes COPY and
-            // elided versions. Errors must retire the in-flight commit.
-            if self.versioning_enabled {
-                if let Some(rest) = key.strip_prefix(b"data:".as_slice()) {
-                    if let Ok(text) = std::str::from_utf8(rest) {
-                        if let Some((table, row)) = text.rsplit_once(':') {
-                            if let Ok(row_id) = row.parse::<u64>() {
-                                let cached_pre = if has_pre_images { self.pre_images.get(key) } else { None };
-                                let pre_slice = cached_pre.as_deref().map(Vec::as_slice);
-                                if let Err(error) = self
-                                    .snapshot_manager
-                                    .stage_row_pre_history_with_image(&mut batch, table, row_id, commit_ts, pre_slice)
-                                {
-                                    return Err(self.abort_partial_commit(commit_ts, error));
-                                }
-                            }
-                        }
-                    }
+        let has_held_row_locks = !self.held_rows.lock().is_empty() || has_materialized_escrow;
+        let pre_images_map = self.pre_images.get();
+        let has_pre_images = pre_images_map.is_some_and(|m| !m.is_empty());
+        if write_set_has_entries {
+            let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
+            for entry in self.write_set.iter() {
+                let (key, value) = (entry.key(), entry.value());
+                if all_staged_keys_are_data && !key.starts_with(b"data:") {
+                    all_staged_keys_are_data = false;
                 }
-            }
-            if let Some(plan) = &mut vector_plan {
-                if let Err(error) = plan.stage(key, value.as_deref(), pending_history, &mut batch) {
-                    return Err(self.abort_partial_commit(commit_ts, error));
+                // R3.1/R3.3: columnar batches stage zone-stats (`colz:`) and
+                // live-row presence (`colp:`) sidecars alongside the batch.
+                // Applying them under the zone-stats write lock (below) keeps
+                // lazy stats/presence backfill from racing this commit.
+                if !touches_columnar
+                    && (key.starts_with(b"col:")
+                        || key.starts_with(b"colz:")
+                        || key.starts_with(b"colp:")
+                        || key.starts_with(b"colpm:"))
+                {
+                    touches_columnar = true;
                 }
-            }
-            match value {
-                Some(val) => {
-                    if let Err(e) = Self::put_versioned_batch(
-                        &mut batch,
-                        self.key_manager.as_deref(),
-                        &self.snapshot_manager,
-                        pending_history,
-                        key,
-                        val,
-                        self.versioning_enabled,
-                        elide && !is_overwrite,
-                        commit_ts_text.as_bytes(),
-                        reverse_ts_text.as_bytes(),
-                        &commit_ts_bytes,
-                        &mut version_key_buf,
-                        &mut version_index_key_buf,
-                    ) {
-                        // See the insert_log loop: abort, never write in the clear.
-                        return Err(self.abort_partial_commit(commit_ts, e));
-                    }
-                }
-                None => {
-                    batch.delete(key);
+                let is_overwrite =
+                    has_held_row_locks || (has_pre_images && pre_images_map.is_some_and(|m| m.contains_key(key)));
+                // Preserve history in the SAME batch before replacing a main row.
+                // A bulk-loaded/older row may have no version yet: without its
+                // pre-image, the first transaction update makes it disappear from
+                // every earlier snapshot. The helper also materializes COPY and
+                // elided versions. Errors must retire the in-flight commit.
+                if self.versioning_enabled {
                     if let Some(rest) = key.strip_prefix(b"data:".as_slice()) {
                         if let Ok(text) = std::str::from_utf8(rest) {
                             if let Some((table, row)) = text.rsplit_once(':') {
                                 if let Ok(row_id) = row.parse::<u64>() {
-                                    self.snapshot_manager.clear_hot_materialized_version(table, row_id);
+                                    let cached_pre = if has_pre_images {
+                                        pre_images_map.and_then(|m| m.get(key))
+                                    } else {
+                                        None
+                                    };
+                                    let pre_slice = cached_pre.as_deref().map(Vec::as_slice);
+                                    if let Err(error) = self
+                                        .snapshot_manager
+                                        .stage_row_pre_history_with_image(batch, table, row_id, commit_ts, pre_slice)
+                                    {
+                                        return Err(self.abort_partial_commit(commit_ts, error));
+                                    }
                                 }
                             }
                         }
                     }
-                    // Sprinter 6bc4a4040eb7 (B4): when the row went. In the same
-                    // batch: `AS OF` a time before this returns the row, and an
-                    // `AS OF` branch anchored there too.
-                    if self.versioning_enabled {
-                        Self::put_delete_event_batch(
-                            &mut batch,
-                            key,
-                            commit_ts,
-                            reverse_ts_text.as_bytes(),
-                            &mut version_index_key_buf,
-                        );
+                }
+                if let Some(plan) = vector_plan.as_mut() {
+                    if let Err(error) = plan.stage(key, value.as_deref(), pending_history, batch) {
+                        return Err(self.abort_partial_commit(commit_ts, error));
                     }
-                    // W3.2: buffered DELETE tombstone (`data:` key bytes).
-                    if crate::write_volume::enabled() {
-                        crate::write_volume::add_row();
-                        crate::write_volume::add(crate::write_volume::Category::Data, key.len() as u64);
+                }
+                match value {
+                    Some(val) => {
+                        if let Err(e) = Self::put_versioned_batch(
+                            batch,
+                            self.key_manager.as_deref(),
+                            &self.snapshot_manager,
+                            pending_history,
+                            key,
+                            val,
+                            self.versioning_enabled,
+                            elide && !is_overwrite,
+                            commit_ts_slice,
+                            reverse_ts_slice,
+                            &commit_ts_bytes,
+                            &mut version_key_buf,
+                            &mut version_index_key_buf,
+                        ) {
+                            // See the insert_log loop: abort, never write in the clear.
+                            return Err(self.abort_partial_commit(commit_ts, e));
+                        }
+                    }
+                    None => {
+                        batch.delete(key);
+                        if let Some(rest) = key.strip_prefix(b"data:".as_slice()) {
+                            if let Ok(text) = std::str::from_utf8(rest) {
+                                if let Some((table, row)) = text.rsplit_once(':') {
+                                    if let Ok(row_id) = row.parse::<u64>() {
+                                        self.snapshot_manager.clear_hot_materialized_version(table, row_id);
+                                    }
+                                }
+                            }
+                        }
+                        // Sprinter 6bc4a4040eb7 (B4): when the row went. In the same
+                        // batch: `AS OF` a time before this returns the row, and an
+                        // `AS OF` branch anchored there too.
+                        if self.versioning_enabled {
+                            Self::put_delete_event_batch(
+                                batch,
+                                key,
+                                commit_ts,
+                                reverse_ts_slice,
+                                &mut version_index_key_buf,
+                            );
+                        }
+                        // W3.2: buffered DELETE tombstone (`data:` key bytes).
+                        if crate::write_volume::enabled() {
+                            crate::write_volume::add_row();
+                            crate::write_volume::add(crate::write_volume::Category::Data, key.len() as u64);
+                        }
                     }
                 }
             }
         }
 
-        let pending_commit_events = if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
-            if engine.should_track_mv_deltas() || engine.commit_bus().has_any_listeners() {
+        let (pending_commit_events, wrote_deltas) = if let Some(engine) = engine_ref {
+            let unattr = self.has_unattributed_writes.load(Ordering::Acquire);
+            let any_table_mv = engine.should_track_mv_deltas()
+                && (unattr
+                    || self
+                        .written_tables
+                        .read_guard()
+                        .iter()
+                        .any(|t| engine.should_track_mv_deltas_for_table(t)));
+            let any_table_rt = engine.commit_bus().has_any_listeners()
+                && (unattr
+                    || self
+                        .written_tables
+                        .read_guard()
+                        .iter()
+                        .any(|t| engine.commit_bus().has_table_subscribers(t)));
+            if any_table_mv || any_table_rt {
+                let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
                 match engine.prepare_txn_commit_notifications_and_deltas(
                     &self.insert_log.read(),
-                    &self.write_set,
-                    &mut batch,
+                    self.write_set.as_dashmap(),
+                    batch,
                 ) {
-                    Ok(events) => events,
+                    Ok(events) => (events, any_table_mv),
                     Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
                 }
             } else {
-                Vec::new()
+                (Vec::new(), false)
             }
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
 
         // W2.5: raise the committed-write watermark for every table this
-        // transaction wrote to `commit_ts` BEFORE the batch is applied.
-        if let Some(watermarks) = &self.write_watermarks {
-            for table in self.written_tables.iter() {
-                let table_str = table.key().as_str();
-                if let Some(mut occupied) = watermarks.get_mut(table_str) {
-                    if commit_ts > *occupied.value() {
-                        *occupied.value_mut() = commit_ts;
-                    }
-                } else {
-                    watermarks.insert(table.key().clone(), commit_ts);
-                }
-            }
+        // transaction wrote to `commit_ts` BEFORE the batch is visible.
+        // Deferred pure-CF0 combiner commits deduplicate and raise watermarks
+        // on the combiner thread immediately before applying the cohort batch.
+        let defer_watermarks_to_combiner =
+            can_defer_batch_to_combiner && allow_async_follower && self.write_watermarks.is_some();
+        if !defer_watermarks_to_combiner {
+            self.raise_write_watermarks_for_written_tables(commit_ts);
         }
 
         // Normalize staged row counters before building logical WAL entries
@@ -3525,7 +4553,10 @@ impl Transaction {
         // engine's atomic high-water map, this is lock-free and `counter_lock`
         // is deferred into `WriteGate` right around the final write/cohort.
         let has_counter_stages = !self.row_counter_stages.read().is_empty();
-        if has_counter_stages && self.gate.has_counter_values() {
+        if has_counter_stages
+            && !(can_defer_batch_to_combiner && (!derive_dml_wal || !wal_sync_flag))
+            && self.gate.has_counter_values()
+        {
             for (table, staged) in self.row_counter_stages.write().iter_mut() {
                 if let Some(current) = self.gate.raise_counter_high_water(table, *staged) {
                     *staged = current;
@@ -3545,50 +4576,8 @@ impl Transaction {
         // over a later committed value. Explicit replay is a separate API.
         // Build the plan before the columnar stats guard; publication and ACK
         // occur after the data write and after inner storage guards release.
-        let mut wal_target: Option<Arc<RwLock<WriteAheadLog>>> = self.wal.as_ref().map(Arc::clone);
-        let mut derive_dml_wal = wal_target.is_some();
-        let mut wal_sync_flag = if derive_dml_wal { self.logical_wal_sync } else { false };
-        // Spec R5.4: an autocommit statement whose staged rows were not logged as
-        // they were staged (`log_staged_writes_at_commit`).
-        if wal_target.is_none() && self.derive_wal_at_commit.load(Ordering::Acquire) {
-            if let Some(wal) = &self.statement_wal {
-                if write_count > 0 {
-                    wal_target = Some(Arc::clone(wal));
-                    derive_dml_wal = true;
-                    wal_sync_flag = self.derive_wal_sync.load(Ordering::Acquire);
-                }
-            }
-        }
-        let mut captured_wal_ops: Vec<WalOperation> = Vec::new();
-        if let Some(wal) = &self.statement_wal {
-            if let Some((captured, wants_sync)) = wal.read().take_statement_capture(self.transaction_id) {
-                if !captured.is_empty() {
-                    if wal_target.is_none() {
-                        wal_target = Some(Arc::clone(wal));
-                        wal_sync_flag = wants_sync;
-                    } else {
-                        wal_sync_flag |= wants_sync;
-                    }
-                    captured_wal_ops = captured;
-                }
-            }
-        }
-        // Spec R1 §4: the operations a statement asked to be logged with the
-        // commit (`log_on_commit`), after everything above — a TRUNCATE's
-        // entry after the row deletes it staged.
-        let on_commit = std::mem::take(&mut *self.commit_wal_ops.write());
-        if !on_commit.is_empty() && wal_target.is_none() {
-            if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
-                wal_target = Some(Arc::clone(wal));
-                wal_sync_flag = self.logical_wal_sync;
-            }
-        }
-        if !ddl_wal_ops.is_empty() && wal_target.is_none() {
-            if let Some(wal) = self.wal.as_ref().or(self.statement_wal.as_ref()) {
-                wal_target = Some(Arc::clone(wal));
-                wal_sync_flag = self.logical_wal_sync;
-            }
-        }
+        // (`wal_target`, `derive_dml_wal`, `wal_sync_flag`, `captured_wal_ops`, `on_commit`
+        // were resolved earlier before escrow deferral.)
 
         // R3.1: exclude zone-stats backfill while columnar batches + their
         // stats sidecars are applied (no-op guard for non-columnar commits).
@@ -3647,9 +4636,10 @@ impl Transaction {
                         pending_presence_keys.push(entry.key().clone());
                     }
                 }
+                let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
                 if let Err(error) = super::columnar::ColumnarStore::stage_complete_presence_for_transaction(
                     &self.db,
-                    &mut batch,
+                    batch,
                     &table,
                     &changes,
                     &pending_presence_keys,
@@ -3659,73 +4649,58 @@ impl Transaction {
             }
         }
 
-        // R1.3 phase 2: a durable commit with a group committer writes its
-        // batch UNSYNCED here and pays durability via ONE cohort-wide
-        // `flush_wal(true)` below — after the commit is applied, visible,
-        // and its locks are released, so the fsync wait never convoys the
-        // snapshot barrier or row-lock contenders. RocksDB's WAL is
-        // sequential: the group fsync covers every byte written before it.
         let group_fsync = self.sync_commit && self.rocksdb_wal_enabled && self.group_committer.is_some();
 
         // Stage the logical WAL entries into the commit batch (reserving their LSNs)
         // directly from borrowed staged buffers without per-entry Vec/String clones.
+        let defer_dml_wal = wal_target.is_some()
+            && allow_async_follower
+            && derive_dml_wal
+            && !wal_sync_flag
+            && self.rocksdb_wal_enabled
+            && self.gate.has_counter_values()
+            && self.key_manager.is_none()
+            && all_staged_keys_are_data
+            && !touches_columnar
+            && !writes_dictionaries
+            && !wrote_deltas
+            && history_sidecars.is_empty()
+            && ddl_wal_ops.is_empty()
+            && captured_wal_ops.is_empty()
+            && on_commit.is_empty()
+            && vector_plan.is_none()
+            && !self.is_on_branch()
+            && !unattributed_writes
+            && !shard_blocks_combiner
+            && !has_materialized_escrow
+            && self.ddl_journal.get().is_none_or(|j| j.is_empty())
+            && self.serializable_registry.as_ref().is_none_or(|r| !r.should_publish())
+            && (batch_opt.as_ref().is_some_and(|b| !b.is_empty())
+                || (can_defer_batch_to_combiner && insert_count > 0)
+                || has_counter_stages
+                || cohort_escrow_is_some)
+            && check_no_non_deferred_smfi();
+        self.had_commit_wal.store(false, Ordering::Relaxed);
         let mut staged_wal = None;
         let mut wal_force_sync = false;
-        if let Some(wal) = wal_target {
-            let insert_log_guard = derive_dml_wal.then(|| self.insert_log.read());
-            let counters_guard = derive_dml_wal.then(|| self.row_counter_stages.read());
-            let dml_count = match (&insert_log_guard, &counters_guard) {
-                (Some(insert_log), Some(counters)) => {
-                    Self::count_logical_wal_ops(insert_log, &self.write_set, counters)
-                }
-                _ => 0,
-            };
-            let op_count = ddl_wal_ops.len() + dml_count + captured_wal_ops.len() + on_commit.len();
-            if op_count > 0 {
-                let wal_guard = wal.read();
-                let staged_res = wal_guard.stage_streaming(
-                    op_count,
-                    |push| {
-                        for op in &ddl_wal_ops {
-                            push(WalOperationRef::Owned(op))?;
-                        }
-                        if let (Some(insert_log), Some(counters)) = (&insert_log_guard, &counters_guard) {
-                            Self::stream_logical_wal_ops(insert_log, &self.write_set, counters, push)?;
-                        }
-                        for op in &captured_wal_ops {
-                            push(WalOperationRef::Owned(op))?;
-                        }
-                        for op in &on_commit {
-                            push(WalOperationRef::Owned(op))?;
-                        }
-                        Ok(())
-                    },
-                    &mut batch,
-                );
-                match staged_res {
+        if !defer_dml_wal {
+            if let Some(ref wal) = wal_target {
+                match self.stage_commit_wal_into_batch_opt(
+                    wal,
+                    derive_dml_wal,
+                    write_set_has_entries,
+                    &ddl_wal_ops,
+                    &captured_wal_ops,
+                    &on_commit,
+                    &mut batch_opt,
+                ) {
                     Ok(Some(staged)) => {
                         wal_force_sync = wal_sync_flag;
-                        staged_wal = Some((Arc::clone(&wal), staged));
+                        staged_wal = Some((Arc::clone(wal), staged));
+                        self.had_commit_wal.store(true, Ordering::Relaxed);
                     }
                     Ok(None) => {}
-                    Err(e) => {
-                        drop(wal_guard);
-                        drop(insert_log_guard);
-                        drop(counters_guard);
-                        self.retire_announcement(commit_ts);
-                        self.acquired_locks.write().clear();
-                        self.release_all_escrow_state();
-                        self.state.store(TransactionState::Aborted.to_u8(), Ordering::Release);
-                        warn!(
-                            txn_id = self.transaction_id,
-                            error = %e,
-                            "Commit aborted: logical WAL staging failed"
-                        );
-                        return Err(Error::transaction(format!(
-                            "Commit failed: logical WAL staging failed: {}",
-                            e
-                        )));
-                    }
+                    Err(e) => return Err(self.abort_staged_wal_commit(commit_ts, e)),
                 }
             }
         }
@@ -3733,11 +4708,20 @@ impl Transaction {
         // Spec R5.4 (F1.5): the `snapshot:` record `AS OF` resolves this commit by
         // rides the commit's own group (it was a write group of its own after it).
         // A commit that writes nothing registers it as before, below.
-        let staged_snapshot = if batch.is_empty() && !has_counter_stages {
-            None
+        let (mut staged_snapshot, defer_snapshot_write) = if can_defer_batch_to_combiner {
+            (
+                Some(self.snapshot_manager.allocate_snapshot_only(commit_ts, None)),
+                true,
+            )
+        } else if batch_opt.as_ref().is_none_or(rocksdb::WriteBatch::is_empty)
+            && !has_counter_stages
+            && !cohort_escrow_is_some
+        {
+            (None, false)
         } else {
-            match self.snapshot_manager.stage_snapshot_record(&mut batch, commit_ts, None) {
-                Ok(metadata) => Some(metadata),
+            let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
+            match self.snapshot_manager.stage_snapshot_record(batch, commit_ts, None) {
+                Ok(metadata) => (Some(metadata), false),
                 Err(e) => {
                     if let Some((wal, staged)) = staged_wal.take() {
                         wal.read().abandon_staged(staged);
@@ -3747,31 +4731,33 @@ impl Transaction {
             }
         };
 
-        let noted_shard = self.noted_shard_writes.lock().clone();
-        let has_shard_writes = noted_shard.is_some();
-        let _shard_map_guard = match crate::shard::guard::before_commit(
-            self.db.as_ref(),
-            self.gate.shard_state().map(Arc::as_ref),
-            noted_shard.as_ref(),
-            &mut batch,
-        ) {
-            Ok(guard) => guard,
-            Err(e) => {
-                if let Some((wal, staged)) = staged_wal.take() {
-                    wal.read().abandon_staged(staged);
+        let _shard_map_guard = if has_shard_writes {
+            let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
+            match crate::shard::guard::before_commit(
+                self.db.as_ref(),
+                self.gate.shard_state().map(Arc::as_ref),
+                noted_shard.as_ref(),
+                batch,
+            ) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    if let Some((wal, staged)) = staged_wal.take() {
+                        wal.read().abandon_staged(staged);
+                    }
+                    return Err(self.abort_partial_commit(commit_ts, e));
                 }
-                return Err(self.abort_partial_commit(commit_ts, e));
             }
+        } else {
+            None
         };
 
-        let wrote = !batch.is_empty() || has_counter_stages;
-        if let Some(plan) = &mut vector_plan {
+        let wrote = batch_opt.as_ref().is_some_and(|b| !b.is_empty())
+            || can_defer_batch_to_combiner
+            || has_counter_stages
+            || cohort_escrow_is_some;
+        if let Some(plan) = vector_plan.as_mut() {
             plan.write_call_started();
         }
-        let _declared_write = self
-            .serializable_registry
-            .as_ref()
-            .map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
         let wal_last_lsn = staged_wal.as_ref().and_then(|(_, staged)| staged.highest_lsn());
         let needs_sync_write = (self.sync_commit && !group_fsync) || wal_force_sync;
         let can_combine = self.gate.has_counter_values()
@@ -3780,16 +4766,35 @@ impl Transaction {
             && self.key_manager.is_none()
             && !touches_columnar
             && !writes_dictionaries
-            && !has_shard_writes
+            && !shard_blocks_combiner
+            && !has_materialized_escrow
             && self.ddl_journal.get().is_none_or(|j| j.is_empty());
 
-        let result = if !wrote {
-            if self.rocksdb_wal_enabled && needs_sync_write && self.gate.is_open() {
-                self.db.flush_wal(true).map_err(Error::from)
-            } else {
-                Ok(())
-            }
-        } else if can_combine {
+        let mut handed_snapshot_to_gate = false;
+        macro_rules! post_ctx {
+            ($sw:expr, $ss:expr, $h:expr) => {
+                CommitPostGateCtx {
+                    commit_start,
+                    write_count,
+                    wrote,
+                    write_set_has_entries,
+                    has_inserts: insert_count > 0,
+                    writes_dictionaries,
+                    has_pre_images,
+                    has_held_row_locks,
+                    has_materialized_escrow,
+                    cohort_escrow_is_some,
+                    deferred_escrow_tables,
+                    staged_wal: $sw,
+                    staged_snapshot: $ss,
+                    handed_snapshot_to_gate: $h,
+                    pending_commit_events,
+                    group_fsync,
+                }
+            };
+        }
+
+        if wrote && (can_combine || cohort_escrow_is_some) {
             let counter_stages: Vec<(String, u64)> = if has_counter_stages {
                 self.row_counter_stages
                     .read()
@@ -3799,8 +4804,245 @@ impl Transaction {
             } else {
                 Vec::new()
             };
-            self.gate
-                .write_with_counter_stages(&self.db, batch, counter_stages, wal_last_lsn, attempt)
+            let gate_snapshot = if defer_snapshot_write {
+                staged_snapshot
+                    .take()
+                    .map(|meta| (Arc::clone(&self.snapshot_manager), meta))
+            } else {
+                None
+            };
+            handed_snapshot_to_gate = gate_snapshot.is_some();
+            let trusted_cf0_dml = can_combine
+                && all_staged_keys_are_data
+                && !wrote_deltas
+                && history_sidecars.is_empty()
+                && ddl_wal_ops.is_empty()
+                && captured_wal_ops.is_empty()
+                && on_commit.is_empty()
+                && vector_plan.is_none()
+                && !self.is_on_branch()
+                && !self.has_unattributed_writes.load(Ordering::Acquire);
+
+            if allow_async_follower
+                && trusted_cf0_dml
+                && _columnar_stats_guard.is_none()
+                && dictionary_guard.is_none()
+                && !shard_blocks_combiner
+            {
+                let expected_shard_gen = noted_shard.as_ref().map(|n| n.first_generation);
+                drop(_shard_map_guard);
+                let moved_wal = staged_wal.take();
+                let deferred_inserts = (can_defer_batch_to_combiner && insert_count > 0).then(|| {
+                    let mut lg = self.insert_log.write();
+                    let mut rows = Vec::with_capacity(lg.len());
+                    rows.append(&mut *lg);
+                    super::write_gate::DeferredPlainInserts {
+                        commit_ts,
+                        versioning_enabled: self.versioning_enabled,
+                        elide,
+                        rows,
+                    }
+                });
+                let deferred_wal = if defer_dml_wal {
+                    if cohort_escrow_is_some && insert_count == 0 && !write_set_has_entries && !has_counter_stages {
+                        if wal_target.is_some() {
+                            self.had_commit_wal.store(true, Ordering::Relaxed);
+                        }
+                        None
+                    } else if can_defer_batch_to_combiner {
+                        wal_target.take().map(|wal| {
+                            self.had_commit_wal.store(true, Ordering::Relaxed);
+                            super::write_gate::DeferredDmlWal {
+                                wal,
+                                inserts: Vec::new(),
+                                write_ops: Vec::new(),
+                                emit_counters: has_counter_stages,
+                                skip_only: false,
+                            }
+                        })
+                    } else {
+                        wal_target.take().map(|wal| {
+                            self.had_commit_wal.store(true, Ordering::Relaxed);
+                            let raw_inserts = {
+                                let mut lg = self.insert_log.write();
+                                let mut out = Vec::with_capacity(lg.len());
+                                out.append(&mut *lg);
+                                out
+                            };
+                            let (inserts, write_ops) = if write_set_has_entries {
+                                let filtered = raw_inserts
+                                    .into_iter()
+                                    .filter(|(k, _)| !self.write_set.contains_key(k))
+                                    .collect();
+                                let ops = self
+                                    .write_set
+                                    .iter()
+                                    .map(|entry| (entry.key().clone(), entry.value().clone()))
+                                    .collect();
+                                (filtered, ops)
+                            } else {
+                                (raw_inserts, Vec::new())
+                            };
+                            super::write_gate::DeferredDmlWal {
+                                wal,
+                                inserts,
+                                write_ops,
+                                emit_counters: has_counter_stages,
+                                skip_only: false,
+                            }
+                        })
+                    }
+                } else if skip_dml_wal_lsn && moved_wal.is_none() {
+                    wal_target.take().map(|wal| {
+                        self.had_commit_wal.store(true, Ordering::Relaxed);
+                        super::write_gate::DeferredDmlWal {
+                            wal,
+                            inserts: Vec::new(),
+                            write_ops: Vec::new(),
+                            emit_counters: false,
+                            skip_only: true,
+                        }
+                    })
+                } else {
+                    None
+                };
+                let deferred_watermarks = (can_defer_batch_to_combiner && defer_watermarks_to_combiner)
+                    .then(|| self.write_watermarks.as_ref().map(|wm| (Arc::clone(wm), commit_ts)))
+                    .flatten();
+                let res = {
+                    let _declared_write = self
+                        .serializable_registry
+                        .as_ref()
+                        .map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
+                    self.gate.try_enqueue_or_apply_combiner(
+                        &self.db,
+                        batch_opt,
+                        counter_stages,
+                        wal_last_lsn,
+                        moved_wal,
+                        deferred_wal,
+                        deferred_inserts,
+                        cohort_escrow_ticket.take(),
+                        gate_snapshot,
+                        defer_snapshot_write,
+                        deferred_watermarks,
+                        trusted_cf0_dml,
+                        expected_shard_gen,
+                        self.sync_commit,
+                        attempt,
+                    )
+                };
+                let ctx = post_ctx!(None, staged_snapshot.take(), handed_snapshot_to_gate);
+                return Ok(match res {
+                    Ok(Some(pending)) => CommitPrepareOutcome::PendingAsync { pending, ctx },
+                    Ok(None) => CommitPrepareOutcome::Ready { result: Ok(()), ctx },
+                    Err(e) => CommitPrepareOutcome::Ready { result: Err(e), ctx },
+                });
+            }
+
+            if defer_watermarks_to_combiner {
+                self.raise_write_watermarks_for_written_tables(commit_ts);
+            }
+            if can_defer_batch_to_combiner {
+                let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
+                if insert_count > 0 {
+                    let insert_log = self.insert_log.read();
+                    for (key, val) in insert_log.iter() {
+                        Self::put_plain_inline_insert_to_batch(
+                            batch,
+                            Some(&self.snapshot_manager),
+                            key,
+                            val,
+                            self.versioning_enabled,
+                            elide,
+                            commit_ts_slice,
+                            reverse_ts_slice,
+                            &commit_ts_bytes,
+                            &mut version_key_buf,
+                            &mut version_index_key_buf,
+                        );
+                    }
+                }
+                if defer_snapshot_write {
+                    if let Some((ref mgr, ref meta)) = gate_snapshot {
+                        if let Err(e) = mgr.write_staged_snapshot_to_batch(batch, meta) {
+                            drop(gate_snapshot);
+                            drop(cohort_escrow_ticket);
+                            return Err(self.abort_partial_commit(commit_ts, e));
+                        }
+                    }
+                }
+            }
+
+            let mut wal_last_lsn = wal_last_lsn;
+            if defer_dml_wal && staged_wal.is_none() {
+                if let Some(ref wal) = wal_target {
+                    match self.stage_commit_wal_into_batch_opt(
+                        wal,
+                        derive_dml_wal,
+                        write_set_has_entries,
+                        &ddl_wal_ops,
+                        &captured_wal_ops,
+                        &on_commit,
+                        &mut batch_opt,
+                    ) {
+                        Ok(Some(staged)) => {
+                            wal_last_lsn = staged.highest_lsn();
+                            staged_wal = Some((Arc::clone(wal), staged));
+                            self.had_commit_wal.store(true, Ordering::Relaxed);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            drop(gate_snapshot);
+                            drop(cohort_escrow_ticket);
+                            return Err(self.abort_staged_wal_commit(commit_ts, e));
+                        }
+                    }
+                }
+            }
+
+            drop(_shard_map_guard);
+            let _declared_write = self
+                .serializable_registry
+                .as_ref()
+                .map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
+            let batch = batch_opt.unwrap_or_default();
+            let result = self.gate.write_with_counter_stages_and_escrow(
+                &self.db,
+                batch,
+                counter_stages,
+                wal_last_lsn,
+                staged_wal.take(),
+                cohort_escrow_ticket.take(),
+                gate_snapshot,
+                trusted_cf0_dml,
+                attempt,
+            );
+            drop(_declared_write);
+            drop(_columnar_stats_guard);
+            if writes_dictionaries {
+                self.snapshot_manager.forget_committed_dictionaries();
+            }
+            drop(dictionary_guard);
+            return Ok(CommitPrepareOutcome::Ready {
+                result,
+                ctx: post_ctx!(staged_wal, staged_snapshot, handed_snapshot_to_gate),
+            });
+        }
+
+        if wrote && defer_watermarks_to_combiner {
+            self.raise_write_watermarks_for_written_tables(commit_ts);
+        }
+        let _declared_write = self
+            .serializable_registry
+            .as_ref()
+            .map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
+        let result = if !wrote {
+            if self.rocksdb_wal_enabled && needs_sync_write && self.gate.is_open() {
+                self.db.flush_wal(true).map_err(Error::from)
+            } else {
+                Ok(())
+            }
         } else {
             let counter_locks: Vec<_> = if has_counter_stages {
                 let mut counter_tables: Vec<_> = self.row_counter_stages.read().keys().cloned().collect();
@@ -3841,6 +5083,7 @@ impl Transaction {
                     };
                     *staged = current;
                 }
+                let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
                 for (table_name, row_id) in self.row_counter_stages.read().iter() {
                     let key = format!("counter:{}", table_name);
                     let value = match bincode::serialize(row_id) {
@@ -3865,10 +5108,12 @@ impl Transaction {
                     batch.put(key.as_bytes(), stored.as_ref());
                 }
             }
+            let batch = batch_opt.unwrap_or_default();
             if self.rocksdb_wal_enabled {
                 if needs_sync_write {
                     let mut write_opts = WriteOptions::default();
                     write_opts.set_sync(true);
+                    write_opts.set_memtable_insert_hint_per_batch(true);
                     match attempt {
                         Some(attempt) => self.gate.write_observed(&self.db, batch, Some(&write_opts), attempt),
                         None => self.gate.write(&self.db, batch, Some(&write_opts)),
@@ -3883,20 +5128,194 @@ impl Transaction {
                 let mut write_opts = WriteOptions::default();
                 write_opts.set_sync(false);
                 write_opts.disable_wal(true);
+                write_opts.set_memtable_insert_hint_per_batch(true);
                 match attempt {
                     Some(attempt) => self.gate.write_observed(&self.db, batch, Some(&write_opts), attempt),
                     None => self.gate.write(&self.db, batch, Some(&write_opts)),
                 }
             }
         };
+        drop(_declared_write);
         drop(_shard_map_guard);
+        // Publish (or abandon) the staged logical WAL entries now that the data write
+        // has definitively succeeded or failed; the zone-stats lock is released first
+        // because the sync-mode ACK wait below must not hold it.
+        drop(_columnar_stats_guard);
+        // After dropping stats (the inverse order deadlocks a direct dictionary
+        // writer waiting for stats), and before end_commit/publication/ACKs.
+        // Forget after an error too, because the group may have reached RocksDB.
+        if writes_dictionaries {
+            self.snapshot_manager.forget_committed_dictionaries();
+        }
+        drop(dictionary_guard);
+        Ok(CommitPrepareOutcome::Ready {
+            result,
+            ctx: post_ctx!(staged_wal, staged_snapshot, handed_snapshot_to_gate),
+        })
+    }
+
+    fn raise_write_watermarks_for_written_tables(&self, commit_ts: u64) {
+        if let Some(watermarks) = &self.write_watermarks {
+            for table in self.written_tables.read_guard().iter() {
+                let table_str = table.as_str();
+                if let Some(occupied) = watermarks.get(table_str) {
+                    if occupied.value().load(Ordering::Relaxed) < commit_ts {
+                        occupied.value().fetch_max(commit_ts, Ordering::AcqRel);
+                    }
+                } else {
+                    watermarks
+                        .entry(table.clone())
+                        .or_insert_with(|| AtomicU64::new(0))
+                        .fetch_max(commit_ts, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_commit_wal_into_batch_opt(
+        &self,
+        wal: &Arc<RwLock<WriteAheadLog>>,
+        derive_dml_wal: bool,
+        write_set_has_entries: bool,
+        ddl_wal_ops: &[WalOperation],
+        captured_wal_ops: &[WalOperation],
+        on_commit: &[WalOperation],
+        batch_opt: &mut Option<rocksdb::WriteBatch>,
+    ) -> Result<Option<super::wal::StagedWal>> {
+        let insert_log_guard = derive_dml_wal.then(|| self.insert_log.read());
+        let counters_guard = derive_dml_wal.then(|| self.row_counter_stages.read());
+        let dml_count = match (&insert_log_guard, &counters_guard) {
+            (Some(insert_log), Some(counters)) => {
+                Self::count_logical_wal_ops(insert_log, self.write_set.as_dashmap(), write_set_has_entries, counters)
+            }
+            _ => 0,
+        };
+        let op_count = ddl_wal_ops.len() + dml_count + captured_wal_ops.len() + on_commit.len();
+        if op_count == 0 {
+            return Ok(None);
+        }
+        let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
+        let wal_guard = wal.read();
+        wal_guard.stage_streaming(
+            op_count,
+            |push| {
+                for op in ddl_wal_ops {
+                    push(WalOperationRef::Owned(op))?;
+                }
+                if let (Some(insert_log), Some(counters)) = (&insert_log_guard, &counters_guard) {
+                    Self::stream_logical_wal_ops(
+                        insert_log,
+                        self.write_set.as_dashmap(),
+                        write_set_has_entries,
+                        counters,
+                        push,
+                    )?;
+                }
+                for op in captured_wal_ops {
+                    push(WalOperationRef::Owned(op))?;
+                }
+                for op in on_commit {
+                    push(WalOperationRef::Owned(op))?;
+                }
+                Ok(())
+            },
+            batch,
+        )
+    }
+
+    fn abort_staged_wal_commit(&self, commit_ts: u64, error: Error) -> Error {
+        self.retire_announcement(commit_ts);
+        self.acquired_locks.write().clear();
+        self.release_all_escrow_state();
+        self.state.store(TransactionState::Aborted.to_u8(), Ordering::Release);
+        warn!(
+            txn_id = self.transaction_id,
+            error = %error,
+            "Commit aborted: logical WAL staging failed"
+        );
+        Error::transaction(format!("Commit failed: logical WAL staging failed: {}", error))
+    }
+
+    fn finish_replication_wait_and_log(
+        &self,
+        commit_ts: u64,
+        write_count: usize,
+        commit_start: Option<std::time::Instant>,
+        replication_barrier: Option<u64>,
+    ) {
+        if replication_barrier.is_some() {
+            if let Some(locks) = &self.table_locks {
+                locks.release_for_replication_wait();
+            }
+            if let Some(locks) = self.raw_table_locks.get() {
+                locks.release_for_replication_wait();
+            }
+        }
+        if !super::table_locks::defer_replication_wait(replication_barrier)
+            && !super::table_locks::defer_commit_replication_wait(replication_barrier)
+        {
+            WriteAheadLog::wait_replicated_sequence(replication_barrier);
+        }
+
+        if let Some(start) = commit_start {
+            debug!(
+                txn_id = self.transaction_id,
+                session_id = ?self.session_id,
+                commit_ts = commit_ts,
+                write_count = write_count,
+                duration_us = start.elapsed().as_micros() as u64,
+                "Transaction committed successfully"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[track_caller]
+    fn finish_commit_after_gate(
+        &self,
+        commit_ts: u64,
+        attempt: Option<&super::write_outcome::WriteAttempt>,
+        result: Result<()>,
+        ctx: CommitPostGateCtx,
+        mut vector_plan: Option<&mut super::vector_row::VectorRowPlan>,
+        engine_hint: Option<&Arc<super::engine::StorageEngine>>,
+        defer_group_fsync: bool,
+        settle: &mut dyn FnMut(&Transaction, super::write_outcome::WriteOutcome, bool),
+    ) -> Result<Option<(Option<Error>, Option<u64>, u64)>> {
+        let upgraded_engine;
+        let engine_ref: Option<&Arc<super::engine::StorageEngine>> = match engine_hint {
+            Some(e) => Some(e),
+            None => {
+                upgraded_engine = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade);
+                upgraded_engine.as_ref()
+            }
+        };
+        let CommitPostGateCtx {
+            commit_start,
+            write_count,
+            wrote,
+            write_set_has_entries,
+            has_inserts,
+            writes_dictionaries: _,
+            has_pre_images,
+            has_held_row_locks,
+            has_materialized_escrow,
+            cohort_escrow_is_some,
+            deferred_escrow_tables,
+            staged_wal,
+            staged_snapshot,
+            handed_snapshot_to_gate,
+            pending_commit_events,
+            group_fsync,
+        } = ctx;
 
         if result.is_ok() && wrote {
             #[cfg(feature = "internal-tests")]
             if let Some(hook) = NEXT_AFTER_NATIVE_TRANSACTION_WRITE.with(|next| next.borrow_mut().take()) {
                 hook();
             }
-            if let Some(plan) = &vector_plan {
+            if let Some(plan) = vector_plan.as_deref() {
                 plan.after_write_crash_point();
             }
         }
@@ -3918,18 +5337,12 @@ impl Transaction {
         } else {
             None
         };
+        let wal_sync_seq = if group_fsync && wrote && result.is_ok() {
+            self.db.latest_sequence_number()
+        } else {
+            0
+        };
 
-        // Publish (or abandon) the staged logical WAL entries now that the data write
-        // has definitively succeeded or failed; the zone-stats lock is released first
-        // because the sync-mode ACK wait below must not hold it.
-        drop(_columnar_stats_guard);
-        // After dropping stats (the inverse order deadlocks a direct dictionary
-        // writer waiting for stats), and before end_commit/publication/ACKs.
-        // Forget after an error too, because the group may have reached RocksDB.
-        if writes_dictionaries {
-            self.snapshot_manager.forget_committed_dictionaries();
-        }
-        drop(dictionary_guard);
         if result.is_err() {
             if let Some(attempt) = attempt {
                 settle(self, attempt.outcome(), false);
@@ -3939,12 +5352,13 @@ impl Transaction {
         // A write may have landed even when its fsync reports an error.
         // Invalidate historical lookup cache generations before readers pass
         // the commit barrier, just as the current-row cache is invalidated.
-        if wrote {
-            for table in self.written_tables.iter() {
-                self.snapshot_manager.invalidate_cached_versions(table.key());
+        if wrote && self.snapshot_manager.is_snapshot_cache_armed() {
+            for table in self.written_tables.read_guard().iter() {
+                self.snapshot_manager.invalidate_cached_versions(table);
             }
         }
 
+        let pre_images_map = has_pre_images.then(|| self.pre_images.get()).flatten();
         // Stale-row-cache fence: written rows must leave the row cache
         // BEFORE end_commit lifts the snapshot barrier, or a fresh snapshot
         // could pass the barrier and the UPDATE arm's PK point-lookup would
@@ -3955,7 +5369,7 @@ impl Transaction {
         // fence is wired (`has_row_cache`), so this is the only invalidation
         // pass on the hot path; the table name is borrowed straight out of
         // the key to avoid `written_data_keys`'s per-row String allocation.
-        if !self.write_set.is_empty() {
+        if write_set_has_entries {
             for entry in self.write_set.iter() {
                 if let Some(rest) = entry.key().strip_prefix(b"data:".as_slice()) {
                     if let Ok(text) = std::str::from_utf8(rest) {
@@ -3969,8 +5383,10 @@ impl Transaction {
                                     if wrote
                                         && self.versioning_enabled
                                         && entry.value().is_some()
-                                        && (has_held_row_locks
-                                            || (has_pre_images && self.pre_images.contains_key(entry.key())))
+                                        && (!self.snapshot_manager.elide_latest_version()
+                                            || has_held_row_locks
+                                            || (has_pre_images
+                                                && pre_images_map.is_some_and(|m| m.contains_key(entry.key()))))
                                     {
                                         self.snapshot_manager.note_hot_materialized_version(table_slice, row_id);
                                     }
@@ -3984,6 +5400,28 @@ impl Transaction {
                 }
             }
         }
+        if result.is_ok()
+            && wrote
+            && has_inserts
+            && self.versioning_enabled
+            && !self.snapshot_manager.elide_latest_version()
+        {
+            let insert_log = self.insert_log.read();
+            for (key, _) in insert_log.iter() {
+                if write_set_has_entries && self.write_set.contains_key(key) {
+                    continue;
+                }
+                if let Some(rest) = key.strip_prefix(b"data:".as_slice()) {
+                    if let Ok(text) = std::str::from_utf8(rest) {
+                        if let Some((table_slice, rid_str)) = text.rsplit_once(':') {
+                            if let Ok(row_id) = rid_str.parse::<u64>() {
+                                self.snapshot_manager.note_hot_materialized_version(table_slice, row_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Success publication and attempted-write cache fences share one queue.
         // A failed write may have applied; its fences still precede end_commit.
@@ -3991,7 +5429,7 @@ impl Transaction {
         // if a graph publisher fails. Collect that error, complete the native-OK
         // queue, then settle/fence before releasing the snapshot barrier.
         let mut publication_error = if result.is_ok() {
-            vector_plan.as_ref().and_then(|plan| plan.publish().err())
+            vector_plan.as_deref().and_then(|plan| plan.publish().err())
         } else {
             None
         };
@@ -4004,17 +5442,17 @@ impl Transaction {
             }
         }
         if let Some(journal) = self.ddl_journal.get() {
-            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
-                journal.settle_commit(&engine, result.is_ok());
+            if let Some(engine) = engine_ref {
+                journal.settle_commit(engine, result.is_ok());
             }
         }
         if result.is_ok() && !pending_commit_events.is_empty() {
-            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+            if let Some(engine) = engine_ref {
                 engine.commit_bus().publish(&pending_commit_events);
             }
         }
 
-        if let Some(plan) = &mut vector_plan {
+        if let Some(plan) = vector_plan.as_deref_mut() {
             plan.settle(
                 attempt.map_or(super::write_outcome::WriteOutcome::NotWritten, |attempt| {
                     attempt.outcome()
@@ -4045,18 +5483,27 @@ impl Transaction {
         // A failed commit only invalidates (B2 fix pass): an error here can
         // come after the batch was applied (a failed fsync), and a cached
         // overlay must never be trusted past a write it did not see.
-        let staged = std::mem::take(&mut *self.branch_staged.lock());
-        // Spec R5.4 (review F5): the branch tables this commit wrote, whose change
-        // epochs move with main's below.
-        let branch_tables = if self.row_locks.is_some() {
-            staged.touched_tables()
+        let (staged, branch_tables) = if self.branch_staged_touched.load(Ordering::Acquire)
+            && self.branch_staged_touched.swap(false, Ordering::AcqRel)
+        {
+            let staged = std::mem::take(&mut *self.branch_staged.lock());
+            // Spec R5.4 (review F5): the branch tables this commit wrote, whose change
+            // epochs move with main's below.
+            let tables = if self.row_locks.is_some() {
+                staged.touched_tables()
+            } else {
+                Vec::new()
+            };
+            (Some(staged), tables)
         } else {
-            Vec::new()
+            (None, Vec::new())
         };
-        if result.is_ok() {
-            staged.publish();
-        } else {
-            staged.invalidate();
+        if let Some(staged) = staged {
+            if result.is_ok() {
+                staged.publish();
+            } else {
+                staged.invalidate();
+            }
         }
 
         // Spec R5.4 (P12): the rows this commit changed are visible: move their
@@ -4066,34 +5513,104 @@ impl Transaction {
         // write may have reached RocksDB. A failed commit keeps its rows locked for
         // its caller's index undo (`RowLockHold`, else `Drop`).
         if let Some(set) = &self.row_locks {
-            if !self.written_tables.is_empty() {
-                let small_smfi_engine =
-                    (!self.is_on_branch() && self.key_manager.is_none() && result.is_ok() && write_count <= 64)
-                        .then(|| self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade))
-                        .flatten();
-                let insert_log_guard = small_smfi_engine.as_ref().map(|_| self.insert_log.read());
-                let has_escrow_commits = !self.escrow_commits.lock().is_empty();
-                let non_escrow_guard = has_escrow_commits.then(|| self.non_escrow_tables.lock());
-                for table in self.written_tables.iter() {
-                    let maintained = match (&small_smfi_engine, &insert_log_guard) {
-                        (Some(engine), Some(log)) if engine.implicit_smfi().has_table(table.key()) => {
-                            engine.apply_small_txn_to_smfi(table.key(), log, &self.write_set, &self.pre_images)
-                        }
-                        _ => false,
-                    };
-                    let escrow_only = non_escrow_guard
-                        .as_ref()
-                        .is_some_and(|ne| !ne.iter().any(|t| t == table.key()));
-                    if escrow_only {
-                        if maintained {
-                            set.locks.note_rows_changed_escrow_smfi_tracked(table.key());
+            let skip_deferred_only_epochs = result.is_ok()
+                && cohort_escrow_is_some
+                && !write_set_has_entries
+                && !has_inserts
+                && !has_materialized_escrow
+                && branch_tables.is_empty()
+                && !self.has_unattributed_writes.load(Ordering::Acquire)
+                && self.non_escrow_tables.lock().is_empty();
+            if !skip_deferred_only_epochs {
+                let written_tables_guard = self.written_tables.read_guard();
+                if !written_tables_guard.is_empty() {
+                    let small_smfi_engine =
+                        if !self.is_on_branch() && self.key_manager.is_none() && result.is_ok() && write_count <= 64 {
+                            engine_ref
                         } else {
-                            set.locks.note_rows_changed_escrow_only(table.key());
+                            None
+                        };
+                    let has_escrow_commits = has_materialized_escrow || cohort_escrow_is_some;
+                    let non_escrow_guard = has_escrow_commits.then(|| self.non_escrow_tables.lock());
+                    let escrow_guard =
+                        (has_materialized_escrow && small_smfi_engine.is_some()).then(|| self.escrow_commits.lock());
+                    for table in written_tables_guard.iter() {
+                        let is_non_escrow = non_escrow_guard
+                            .as_ref()
+                            .is_some_and(|ne| ne.iter().any(|t| t == table));
+                        if result.is_ok() && deferred_escrow_tables.iter().any(|dt| dt == table) && !is_non_escrow {
+                            continue;
                         }
-                    } else if maintained {
-                        set.locks.note_rows_changed_smfi_tracked(table.key());
-                    } else {
-                        set.locks.note_rows_changed(table.key());
+                        let escrow_only = has_escrow_commits && !is_non_escrow;
+                        let maintained = if escrow_only && has_materialized_escrow {
+                            if let (Some(engine), Some(esc_guard)) = (small_smfi_engine, escrow_guard.as_ref()) {
+                                if engine.implicit_smfi().has_table(table) {
+                                    let mut any_mc = false;
+                                    let mut all_ok = true;
+                                    for mc in esc_guard.iter().filter(|mc| mc.table_name == *table) {
+                                        any_mc = true;
+                                        let ok = mc.old_val.is_some_and(|old_v| {
+                                            engine.implicit_smfi().on_fast_scalar_int_mutation(
+                                                engine, table, mc.row_id, mc.col_idx, mc.is_int4, old_v, mc.new_val,
+                                            )
+                                        });
+                                        if !ok {
+                                            engine.implicit_smfi().invalidate_table(table);
+                                            all_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    any_mc && all_ok
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            let mut m = match small_smfi_engine {
+                                Some(engine) if engine.implicit_smfi().has_table(table) => {
+                                    let log = self.insert_log.read();
+                                    engine.apply_small_txn_to_smfi(
+                                        table,
+                                        &log,
+                                        self.write_set.as_dashmap(),
+                                        self.pre_images.get(),
+                                    )
+                                }
+                                _ => false,
+                            };
+                            if m && has_materialized_escrow {
+                                if let (Some(engine), Some(esc_guard)) = (small_smfi_engine, escrow_guard.as_ref()) {
+                                    if engine.implicit_smfi().has_table(table) {
+                                        for mc in esc_guard.iter().filter(|mc| mc.table_name == *table) {
+                                            let ok = mc.old_val.is_some_and(|old_v| {
+                                                engine.implicit_smfi().on_fast_scalar_int_mutation(
+                                                    engine, table, mc.row_id, mc.col_idx, mc.is_int4, old_v, mc.new_val,
+                                                )
+                                            });
+                                            if !ok {
+                                                engine.implicit_smfi().invalidate_table(table);
+                                                m = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            m
+                        };
+                        if escrow_only {
+                            if maintained {
+                                set.locks.note_rows_changed_escrow_smfi_tracked(table);
+                            } else {
+                                set.locks.note_rows_changed_escrow_only(table);
+                            }
+                        } else if maintained {
+                            set.locks.note_rows_changed_smfi_tracked(table);
+                        } else {
+                            set.locks.note_rows_changed(table);
+                        }
                     }
                 }
             }
@@ -4120,16 +5637,32 @@ impl Transaction {
                 let stamp = ser_reg.make_stamp(commit_ts);
                 self.publish_committed_rows_to_write_log(ser_reg, &stamp);
             }
-            if self
-                .serializable_txn
-                .lock()
-                .as_ref()
-                .is_some_and(|s| s.is_serializable() && !s.is_read_only())
+            if self.has_serializable_txn.load(Ordering::Acquire)
+                && self
+                    .serializable_txn
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|s| s.is_serializable() && !s.is_read_only())
             {
-                ser_reg
-                    .stats()
-                    .validation_window_micros
-                    .record(commit_start.elapsed().as_micros() as u64);
+                if let Some(start) = commit_start {
+                    ser_reg
+                        .stats()
+                        .validation_window_micros
+                        .record(start.elapsed().as_micros() as u64);
+                }
+            }
+        }
+
+        // Register the snapshot so it's visible to future queries before lifting the commit barrier.
+        // Not when it wrote nothing and a newer snapshot exists: it would take the newest SCN for an
+        // older state (sprinter 6bc4a4040eb7).
+        if result.is_ok() {
+            match staged_snapshot {
+                Some(metadata) => self.snapshot_manager.publish_staged_snapshot(metadata),
+                None if !handed_snapshot_to_gate && !self.snapshot_manager.has_snapshot_after(commit_ts) => {
+                    let _ = self.snapshot_manager.register_snapshot(commit_ts);
+                }
+                None => {}
             }
         }
 
@@ -4147,25 +5680,11 @@ impl Transaction {
         }
         // Release LockManager guards BEFORE waking RowLocks waiters, after
         // WAL publication, serializable write-log publication, and commit barrier retire.
-        self.acquired_locks.write().clear();
-        if result.is_ok() {
-            self.release_row_locks();
+        if !self.acquired_locks.read().is_empty() {
+            self.acquired_locks.write().clear();
         }
-
-        // Register the snapshot so it's visible to future queries. Not when it wrote
-        // nothing and a newer snapshot exists: it would take the newest SCN for an
-        // older state. A statement that commits inside itself ends that way: MERGE
-        // BRANCH lands its tables in commits of their own, then its implicit
-        // transaction ends at the timestamp it began with, and `AS OF SCN` of the
-        // newest SCN read the rows from before the merge (sprinter 6bc4a4040eb7).
-        if result.is_ok() {
-            match staged_snapshot {
-                Some(metadata) => self.snapshot_manager.publish_staged_snapshot(metadata),
-                None if !self.snapshot_manager.has_snapshot_after(commit_ts) => {
-                    let _ = self.snapshot_manager.register_snapshot(commit_ts);
-                }
-                None => {}
-            }
+        if result.is_ok() && (has_held_row_locks || has_materialized_escrow) {
+            self.release_row_locks();
         }
 
         result.map_err(|e| {
@@ -4191,10 +5710,13 @@ impl Transaction {
                 .take()
                 .unwrap_or_else(|| Error::transaction("injected durability failure after the commit applied")));
         }
+        if defer_group_fsync && group_fsync && self.group_committer.is_some() {
+            return Ok(Some((publication_error, replication_barrier, wal_sync_seq)));
+        }
         if group_fsync {
             if let Some(committer) = &self.group_committer {
                 committer
-                    .wait_durable(|| self.db.flush_wal(true).map_err(|e| e.to_string()))
+                    .wait_durable_at_seq(wal_sync_seq, || self.db.flush_wal(true).map_err(|e| e.to_string()))
                     .map_err(|e| {
                         warn!(
                             txn_id = self.transaction_id,
@@ -4224,30 +5746,134 @@ impl Transaction {
         // Spec R5.1: nor does anybody wait for a standby behind a table lock. This
         // commit is applied and durable, so its transaction lets go now; an autocommit
         // TRUNCATE, whose statement scope holds the table, waits when the scope let go.
-        if replication_barrier.is_some() {
-            if let Some(locks) = &self.table_locks {
-                locks.release_for_replication_wait();
-            }
-            if let Some(locks) = self.raw_table_locks.get() {
-                locks.release_for_replication_wait();
-            }
-        }
-        if !super::table_locks::defer_replication_wait(replication_barrier)
-            && !super::table_locks::defer_commit_replication_wait(replication_barrier)
+        self.finish_replication_wait_and_log(commit_ts, write_count, commit_start, replication_barrier);
+
+        Ok(None)
+    }
+
+    pub(crate) fn try_recycle_after_clean_rc_commit(&mut self) -> bool {
+        if self.isolation_level != IsolationLevel::ReadCommitted
+            || self.conflict_validation
+            || self.validating_registration.is_some()
+            || self
+                .ddl_journal
+                .get()
+                .is_some_and(|j| !j.is_empty() || Arc::strong_count(j) != 1)
+            || self.vector_rows.get().is_some()
+            || self.raw_table_locks.get().is_some()
+            || self.sql_aborted.load(Ordering::Relaxed)
+            || self.bound_to_thread.load(Ordering::Relaxed)
+            || self.branch_binding.get_mut().is_some()
+            || self.serializable_txn.get_mut().is_some()
+            || Arc::strong_count(&self.held_rows) != 1
+            || self.write_census.as_ref().is_some_and(|g| g.removals_only)
         {
-            WriteAheadLog::wait_replicated_sequence(replication_barrier);
+            return false;
         }
+        let _ = self.ddl_journal.take();
+        if let Some((_, ref slot)) = self.gc_pin_slot {
+            slot.store(u64::MAX, Ordering::Release);
+        }
+        self.statement_scoped = false;
+        if self.write_set_nonempty.swap(false, Ordering::AcqRel) {
+            self.write_set.clear();
+        }
+        if let Some(m) = self.pre_images.get() {
+            if !m.is_empty() {
+                m.clear();
+            }
+        }
+        self.insert_log.get_mut().clear();
+        self.row_counter_stages.get_mut().clear();
+        self.written_tables.clear();
+        if !self.rollback_actions.get_mut().is_empty() {
+            self.reconcile_rollback_actions_from(0);
+        }
+        for action in std::mem::take(self.end_actions.get_mut()) {
+            action();
+        }
+        if let Some(gate) = &self.write_census {
+            gate.release();
+        }
+        if !self.staged_deltas.get_mut().is_empty() || !self.escrow_commits.get_mut().is_empty() {
+            self.release_all_escrow_state();
+        }
+        if !self.escrow_commits.get_mut().is_empty()
+            || Arc::get_mut(&mut self.held_rows).is_none_or(|m| !m.get_mut().is_empty())
+        {
+            self.release_row_locks();
+        }
+        if let Some(tl) = &mut self.table_locks {
+            tl.reset_for_reuse();
+        }
+        self.acquired_locks.get_mut().clear();
+        self.commit_wal_ops.get_mut().clear();
+        self.after_commit.get_mut().clear();
+        self.deferred_parent_fk_checks.get_mut().clear();
+        self.fk_check_timing.store(0, Ordering::Relaxed);
+        self.named_fk_check_timing.get_mut().clear();
+        self.own_history_cuts.get_mut().clear();
+        self.savepoints.get_mut().clear();
+        if *self.branch_staged_touched.get_mut() {
+            *self.branch_staged.get_mut() = super::BranchStagedWrites::default();
+            *self.branch_staged_touched.get_mut() = false;
+        }
+        self.branch_claims.get_mut().clear();
+        self.staged_bytes.store(0, Ordering::Relaxed);
+        self.holds_index_keys.store(false, Ordering::Relaxed);
+        self.stmt_view_active.store(false, Ordering::Relaxed);
+        self.stmt_insert_log_mark.store(0, Ordering::Relaxed);
+        self.stmt_shadow.get_mut().clear();
+        self.ddl_row_masks.get_mut().clear();
+        *self.noted_shard_writes.get_mut() = None;
+        *self.last_staged_tuple.get_mut() = None;
+        self.staged_deltas.get_mut().clear();
+        self.has_staged_deltas.store(false, Ordering::Relaxed);
+        self.stmt_deltas_mark.store(0, Ordering::Relaxed);
+        self.escrow_commits.get_mut().clear();
+        self.non_escrow_tables.get_mut().clear();
+        self.has_unattributed_writes.store(false, Ordering::Relaxed);
+        self.statement_wal = None;
+        self.derive_wal_at_commit.store(false, Ordering::Relaxed);
+        self.derive_wal_sync.store(false, Ordering::Relaxed);
+        self.had_commit_wal.store(false, Ordering::Relaxed);
+        true
+    }
 
-        debug!(
-            txn_id = self.transaction_id,
-            session_id = ?self.session_id,
-            commit_ts = commit_ts,
-            write_count = write_count,
-            duration_us = commit_start.elapsed().as_micros() as u64,
-            "Transaction committed successfully"
-        );
-
-        Ok(())
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reinit_recycled_rc(
+        &mut self,
+        snapshot_id: SnapshotId,
+        snapshot_generation: u64,
+        versioning_enabled: bool,
+        rocksdb_wal_enabled: bool,
+        sync_commit: bool,
+        read_only: bool,
+        logical_wal_per_statement: bool,
+    ) {
+        self.transaction_id = TXN_COUNTER.fetch_add(1, Ordering::SeqCst);
+        self.snapshot = Snapshot::new(snapshot_id);
+        self.snapshot_ts.store(snapshot_id, Ordering::Relaxed);
+        self.snapshot_generation.store(snapshot_generation, Ordering::Relaxed);
+        self.rc_snapshot_stale.store(true, Ordering::Relaxed);
+        self.announced.store(ANNOUNCED_NONE, Ordering::Relaxed);
+        self.announced_seq.store(u64::MAX, Ordering::Relaxed);
+        self.state.store(TransactionState::Active.to_u8(), Ordering::Release);
+        self.sql_aborted.store(false, Ordering::Relaxed);
+        self.versioning_enabled = versioning_enabled;
+        self.rocksdb_wal_enabled = rocksdb_wal_enabled;
+        self.sync_commit = sync_commit;
+        self.logical_wal_sync = logical_wal_per_statement;
+        self.has_serializable_txn.store(false, Ordering::Relaxed);
+        self.read_only_mode.store(read_only, Ordering::Relaxed);
+        if let Some(registry) = &self.conflict_registry {
+            if let Some((_, ref slot)) = self.gc_pin_slot {
+                slot.store(snapshot_id, Ordering::SeqCst);
+            } else {
+                self.gc_pin_slot = Some(registry.pin_snapshot_slot(snapshot_id));
+            }
+            registry.snapshot_barrier(snapshot_id);
+        }
     }
 
     /// Build this commit's logical-WAL operations (ROADMAP_V5.md §1.8) from
@@ -4302,9 +5928,9 @@ impl Transaction {
     fn count_logical_wal_ops(
         insert_log: &[(Key, Vec<u8>)],
         write_set: &DashMap<Key, Option<Vec<u8>>>,
+        write_set_has_entries: bool,
         row_counter_stages: &std::collections::HashMap<String, u64>,
     ) -> usize {
-        let write_set_has_entries = !write_set.is_empty();
         let mut count = row_counter_stages.len();
         for (key, _) in insert_log {
             if write_set_has_entries && write_set.contains_key(key) {
@@ -4314,9 +5940,11 @@ impl Transaction {
                 count += 1;
             }
         }
-        for entry in write_set.iter() {
-            if Self::parse_data_key_table_str(entry.key()).is_some() {
-                count += 1;
+        if write_set_has_entries {
+            for entry in write_set.iter() {
+                if Self::parse_data_key_table_str(entry.key()).is_some() {
+                    count += 1;
+                }
             }
         }
         count
@@ -4325,11 +5953,10 @@ impl Transaction {
     fn stream_logical_wal_ops<'a>(
         insert_log: &'a [(Key, Vec<u8>)],
         write_set: &'a DashMap<Key, Option<Vec<u8>>>,
+        write_set_has_entries: bool,
         row_counter_stages: &'a std::collections::HashMap<String, u64>,
         push: &mut dyn FnMut(WalOperationRef<'_>) -> Result<()>,
     ) -> Result<()> {
-        let write_set_has_entries = !write_set.is_empty();
-
         for (key, val) in insert_log {
             // Same dedup as the data-batch loop: a key that was fast-inserted
             // and then updated in the same transaction must emit one final
@@ -4346,21 +5973,23 @@ impl Transaction {
             }
         }
 
-        for entry in write_set.iter() {
-            let (key, value) = (entry.key(), entry.value());
-            let Some(table) = Self::parse_data_key_table_str(key) else {
-                continue;
-            };
-            match value {
-                Some(val) => push(WalOperationRef::Update {
-                    table,
-                    key: key.as_slice(),
-                    tuple: val.as_slice(),
-                })?,
-                None => push(WalOperationRef::Delete {
-                    table,
-                    key: key.as_slice(),
-                })?,
+        if write_set_has_entries {
+            for entry in write_set.iter() {
+                let (key, value) = (entry.key(), entry.value());
+                let Some(table) = Self::parse_data_key_table_str(key) else {
+                    continue;
+                };
+                match value {
+                    Some(val) => push(WalOperationRef::Update {
+                        table,
+                        key: key.as_slice(),
+                        tuple: val.as_slice(),
+                    })?,
+                    None => push(WalOperationRef::Delete {
+                        table,
+                        key: key.as_slice(),
+                    })?,
+                }
             }
         }
 
@@ -4419,6 +6048,48 @@ impl Transaction {
     /// `key_manager` is `None` on the default configuration, in which case
     /// `seal_row_value` returns the caller's slice borrowed and `batch.put` is
     /// byte-for-byte the call this function made before it could fail at all.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn put_plain_inline_insert_to_batch(
+        batch: &mut rocksdb::WriteBatch,
+        snapshots: Option<&SnapshotManager>,
+        key: &[u8],
+        val: &[u8],
+        versioning_enabled: bool,
+        elide: bool,
+        commit_ts_text: &[u8],
+        reverse_ts_text: &[u8],
+        commit_ts_bytes: &[u8; 8],
+        version_key_buf: &mut Vec<u8>,
+        version_index_key_buf: &mut Vec<u8>,
+    ) {
+        batch.put(key, val);
+        let parsed_main_row = key
+            .strip_prefix(b"data:")
+            .and_then(|rest| std::str::from_utf8(rest).ok())
+            .and_then(|text| text.rsplit_once(':'))
+            .and_then(|(table, row)| row.parse::<u64>().ok().map(|rid| (table, rid)));
+        if versioning_enabled {
+            if elide {
+                if let (Some(sm), Some((table, row))) = (snapshots, parsed_main_row) {
+                    sm.clear_hot_materialized_version(table, row);
+                }
+            }
+            Self::put_version_index_batch(
+                batch,
+                key,
+                val,
+                elide,
+                commit_ts_text,
+                reverse_ts_text,
+                commit_ts_bytes,
+                version_key_buf,
+                version_index_key_buf,
+            );
+        } else if let (Some(sm), Some((table, row))) = (snapshots, parsed_main_row) {
+            sm.clear_hot_materialized_version(table, row);
+        }
+    }
+
     fn put_versioned_batch(
         batch: &mut rocksdb::WriteBatch,
         key_manager: Option<&KeyManager>,
@@ -4500,7 +6171,7 @@ impl Transaction {
 
     /// `val` is the sealed LOGICAL row image. It may share data:'s stored bytes
     /// only when the data row is already logical, which is also the elision gate.
-    fn put_version_index_batch(
+    pub(super) fn put_version_index_batch(
         batch: &mut rocksdb::WriteBatch,
         key: &[u8],
         val: &[u8],
@@ -4697,7 +6368,9 @@ impl Transaction {
     /// v3.1.0: Enhanced with lock release and dirty tracker integration
     #[track_caller]
     pub fn commit(self) -> Result<()> {
-        self.materialize_all_escrow_for_commit()?;
+        if !self.can_defer_escrow_to_combiner() {
+            self.materialize_all_escrow_for_commit()?;
+        }
         // Spec R5.4: above the rows' earlier writers when it locked any.
         let ts = self
             .fresh_commit_timestamp()
@@ -4711,7 +6384,9 @@ impl Transaction {
         attempt: &super::write_outcome::WriteAttempt,
         settle: impl FnOnce(&Transaction, super::write_outcome::WriteOutcome, bool),
     ) -> Result<()> {
-        self.materialize_all_escrow_for_commit()?;
+        if !self.can_defer_escrow_to_combiner() {
+            self.materialize_all_escrow_for_commit()?;
+        }
         let ts = self
             .fresh_commit_timestamp()
             .unwrap_or_else(|| self.snapshot_ts.load(Ordering::Acquire));
@@ -4726,7 +6401,11 @@ impl Transaction {
     /// v3.1.0: Enhanced with lock release
     pub fn rollback(self) -> Result<()> {
         let write_count = self.write_set.len() + self.insert_log.read().len();
-        let lock_count = self.acquired_locks.read().len();
+        let lock_count = if tracing::enabled!(tracing::Level::DEBUG) {
+            self.acquired_locks.read().len()
+        } else {
+            0
+        };
 
         debug!(
             txn_id = self.transaction_id,
@@ -4762,8 +6441,14 @@ impl Transaction {
         self.release_all_escrow_state();
 
         // Clear write set (DashMap handles concurrency)
-        self.write_set.clear();
-        self.pre_images.clear();
+        if self.write_set_nonempty.swap(false, Ordering::AcqRel) {
+            self.write_set.clear();
+        }
+        if let Some(m) = self.pre_images.get() {
+            if !m.is_empty() {
+                m.clear();
+            }
+        }
         self.insert_log.write().clear();
         self.row_counter_stages.write().clear();
 
@@ -4799,7 +6484,15 @@ impl Transaction {
     /// Applies the snapshot barrier: this transaction's snapshot timestamp
     /// must not cover commits whose writes have not been applied yet, or
     /// its reads would be stale while validating clean.
+    pub fn set_validating_registration(&mut self, reg: super::conflict::ValidatingTxnRegistration) {
+        self.validating_registration = Some(reg);
+    }
+
     pub fn set_conflict_registry(&mut self, registry: Arc<WriteConflictRegistry>, validate: bool) {
+        if validate && self.validating_registration.is_none() {
+            self.validating_registration =
+                Some(super::conflict::ValidatingTxnRegistration::enter(Arc::clone(&registry)));
+        }
         let snapshot_ts = self.snapshot_ts.load(Ordering::Acquire);
         // A validating transaction keeps this snapshot across statements: it waits
         // for INSERT-only commits too.
@@ -4814,7 +6507,12 @@ impl Transaction {
         // R4.3: pin this snapshot against MVCC version GC regardless of
         // isolation level — snapshot scans (`scan_table_at_transaction_snapshot`) read
         // version history for every transaction kind. Released in Drop.
-        self.gc_pin_id = Some(registry.pin_snapshot(snapshot_ts));
+        if let Some(old_reg) = &self.conflict_registry {
+            if let Some((old_id, _)) = self.gc_pin_slot.take() {
+                old_reg.unpin_snapshot(old_id);
+            }
+        }
+        self.gc_pin_slot = Some(registry.pin_snapshot_slot(snapshot_ts));
         self.conflict_registry = Some(registry);
         self.conflict_validation = validate;
     }
@@ -4830,7 +6528,10 @@ impl Transaction {
     /// True when the commit stages a row write (write set or `insert_log`) that a
     /// snapshot must wait for: [`Self::announce_commit`] announces it.
     fn has_staged_row_writes(&self) -> bool {
-        self.conflict_registry.is_some() && (!self.write_set.is_empty() || !self.insert_log.read().is_empty())
+        self.conflict_registry.is_some()
+            && (!self.write_set.is_empty()
+                || !self.insert_log.read().is_empty()
+                || self.has_staged_deltas.load(Ordering::Acquire))
     }
 
     /// (table, row_id) pairs written through the write set, parsed from
@@ -5192,12 +6893,16 @@ impl Transaction {
         let snapshot_keys: std::collections::HashSet<&Key> = snapshot.write_set.iter().map(|(k, _)| k).collect();
 
         // Remove keys that were added after the savepoint
-        let current_keys: Vec<Key> = self.write_set.iter().map(|entry| entry.key().clone()).collect();
-
-        for key in &current_keys {
-            if !snapshot_keys.contains(key) {
-                self.write_set.remove(key);
-                self.pre_images.remove(key);
+        if self.write_set_nonempty.load(Ordering::Acquire) {
+            let current_keys: Vec<Key> = self.write_set.iter().map(|entry| entry.key().clone()).collect();
+            let pre_images = self.pre_images.get();
+            for key in &current_keys {
+                if !snapshot_keys.contains(key) {
+                    self.write_set.remove(key);
+                    if let Some(map) = pre_images {
+                        map.remove(key);
+                    }
+                }
             }
         }
 
@@ -5205,6 +6910,8 @@ impl Transaction {
         for (key, value) in &snapshot.write_set {
             self.write_set.insert(key.clone(), value.clone());
         }
+        self.write_set_nonempty
+            .store(!self.write_set.is_empty(), Ordering::Release);
 
         if let Some(saved_log) = &snapshot.insert_log_copy {
             *self.insert_log.write() = saved_log.clone();
@@ -5330,6 +7037,8 @@ impl Transaction {
         self.copy_insert_log_for_savepoints();
         let prefix = format!("data:{}:", table_name).into_bytes();
         self.write_set.retain(|key, _| !key.starts_with(&prefix));
+        self.write_set_nonempty
+            .store(!self.write_set.is_empty(), Ordering::Release);
         self.insert_log.write().retain(|(key, _)| !key.starts_with(&prefix));
         self.row_counter_stages.write().remove(table_name);
     }
@@ -5436,22 +7145,45 @@ impl Transaction {
     /// no branch overlay, no sync standby wait, no serializable read-set validation)
     /// that can safely execute inside `runtime_offload::WorkerWrite`.
     pub(crate) fn is_bounded_worker_commit(&self) -> bool {
-        !self.sync_commit
-            && !self.logical_wal_sync
+        !self.sync_commit && self.is_bounded_commit_shape()
+    }
+
+    #[inline]
+    pub(crate) fn had_commit_wal_activity(&self) -> bool {
+        self.had_commit_wal.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_async_session_commit(&self) -> bool {
+        (!self.sync_commit || (self.rocksdb_wal_enabled && self.group_committer.is_some()))
+            && self.is_bounded_commit_shape()
+    }
+
+    fn is_bounded_commit_shape(&self) -> bool {
+        !self.logical_wal_sync
             && !self.derive_wal_sync.load(Ordering::Relaxed)
             && self.rocksdb_wal_enabled
             && !self.is_sql_aborted()
             && !self.is_on_branch()
             && self.ddl_journal.get().is_none_or(|j| j.is_empty())
-            && self.serializable_txn.lock().is_none()
+            && !self.has_serializable_txn.load(Ordering::Acquire)
             && self.deferred_parent_fk_checks.lock().is_empty()
             && super::replication_wait::barrier(&self.db).is_none()
-            && self
-                .write_set
-                .len()
-                .saturating_add(self.insert_log.read().len())
-                .saturating_add(self.staged_deltas.lock().len())
-                <= 16
+            && {
+                let ws_len = if self.write_set_nonempty.load(Ordering::Acquire) {
+                    self.write_set.len()
+                } else {
+                    0
+                };
+                let delta_len = if self.has_staged_deltas.load(Ordering::Acquire) {
+                    self.staged_deltas.lock().len()
+                } else {
+                    0
+                };
+                ws_len
+                    .saturating_add(self.insert_log.read().len())
+                    .saturating_add(delta_len)
+                    <= 16
+            }
     }
 
     pub fn set_serializable_registry(&mut self, registry: Arc<super::serializable::SerializableRegistry>) {
@@ -5459,11 +7191,12 @@ impl Transaction {
     }
 
     pub fn attach_serializable(&self, ser: Option<Arc<super::serializable::SerializableTxn>>) {
+        self.has_serializable_txn.store(ser.is_some(), Ordering::Release);
         *self.serializable_txn.lock() = ser;
     }
 
     pub fn has_any_writes(&self) -> bool {
-        !self.write_set.is_empty()
+        self.write_set_nonempty.load(Ordering::Acquire)
             || !self.insert_log.read().is_empty()
             || self.has_staged_deltas.load(Ordering::Acquire)
     }
@@ -5499,16 +7232,18 @@ impl Transaction {
                 }
             }
         }
-        if let Some(entry) = self.write_set.get(&key) {
-            return match entry.value() {
-                Some(bytes) => {
-                    let mut tuple: crate::Tuple = bincode::deserialize(bytes)
-                        .map_err(|e| Error::storage(format!("Failed to deserialize staged tuple: {e}")))?;
-                    tuple.row_id = Some(row_id);
-                    Ok(Some(Some(tuple)))
-                }
-                None => Ok(Some(None)),
-            };
+        if self.write_set_nonempty.load(Ordering::Acquire) {
+            if let Some(entry) = self.write_set.get(&key) {
+                return match entry.value() {
+                    Some(bytes) => {
+                        let mut tuple: crate::Tuple = bincode::deserialize(bytes)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize staged tuple: {e}")))?;
+                        tuple.row_id = Some(row_id);
+                        Ok(Some(Some(tuple)))
+                    }
+                    None => Ok(Some(None)),
+                };
+            }
         }
         let log = self.insert_log.read();
         if !log.is_empty() {
@@ -5521,15 +7256,23 @@ impl Transaction {
         }
         drop(log);
         if self.has_staged_deltas.load(Ordering::Acquire) {
-            if let Some((col_idx, is_int4, net_delta, _schema)) =
+            if let Some((col_idx, is_int4, net_delta, schema)) =
                 self.net_staged_delta_for_row_up_to(table_name, row_id, None)
             {
-                if let Some(set) = &self.row_locks {
-                    set.locks.mark_read_after_write_table(table_name);
+                let schema_gen = self.snapshot_generation();
+                if let Some(mut tuple) = self
+                    .row_locks
+                    .as_ref()
+                    .and_then(|set| set.locks.peek_escrow_cached_tuple(table_name, row_id, schema_gen))
+                {
+                    let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
+                    tuple.row_id = Some(row_id);
+                    return Ok(Some(Some(tuple)));
                 }
                 if let Some(raw) = self.read_raw_decoded(&key)? {
                     let mut tuple: crate::Tuple = bincode::deserialize(&raw)
                         .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+                    self.shape_escrow_tuple_if_possible(table_name, &schema, &mut tuple)?;
                     let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
                     tuple.row_id = Some(row_id);
                     return Ok(Some(Some(tuple)));
@@ -5537,6 +7280,21 @@ impl Transaction {
             }
         }
         Ok(None)
+    }
+
+    #[inline]
+    fn shape_escrow_tuple_if_possible(
+        &self,
+        table_name: &str,
+        schema: &crate::Schema,
+        tuple: &mut crate::Tuple,
+    ) -> Result<()> {
+        if tuple.values.len() != schema.columns.len() {
+            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                engine.shape_row(table_name, schema.columns.len(), tuple)?;
+            }
+        }
+        Ok(())
     }
 
     /// True if `dirty_tracker` records row-level history (`write_set` mode required).
@@ -5550,11 +7308,15 @@ impl Transaction {
     /// True if this transaction already has a write-set or insert-log entry for `(table_name, row_id)`.
     #[inline]
     pub(crate) fn has_write_set_or_insert_for_row(&self, table_name: &str, row_id: u64) -> bool {
+        let ws = self.write_set_nonempty.load(Ordering::Acquire);
+        let log = self.insert_log.read();
+        if !ws && log.is_empty() {
+            return false;
+        }
         let key = escrow_data_key(table_name, row_id);
-        if self.write_set.contains_key(&key) {
+        if ws && self.write_set.contains_key(&key) {
             return true;
         }
-        let log = self.insert_log.read();
         !log.is_empty() && log.iter().any(|(k, _)| k == &key)
     }
 
@@ -5646,8 +7408,13 @@ impl Transaction {
         }
     }
 
+    #[inline]
+    pub(crate) fn has_staged_deltas(&self) -> bool {
+        self.has_staged_deltas.load(Ordering::Acquire)
+    }
+
     #[allow(clippy::type_complexity)]
-    fn net_staged_delta_for_row_up_to(
+    pub(crate) fn net_staged_delta_for_row_up_to(
         &self,
         table_name: &str,
         row_id: u64,
@@ -5671,7 +7438,12 @@ impl Transaction {
         meta.map(|(col_idx, is_int4, schema)| (col_idx, is_int4, net, schema))
     }
 
-    fn apply_delta_to_tuple(tuple: &mut crate::Tuple, col_idx: usize, is_int4: bool, net_delta: i128) -> Result<i64> {
+    pub(crate) fn apply_delta_to_tuple(
+        tuple: &mut crate::Tuple,
+        col_idx: usize,
+        is_int4: bool,
+        net_delta: i128,
+    ) -> Result<i64> {
         let slot = tuple
             .values
             .get_mut(col_idx)
@@ -5708,7 +7480,7 @@ impl Transaction {
         if lvl != super::table_locks::MAIN_LEVEL || self.is_row_masked_by_ddl(table, row_id) {
             return Ok(StagedValue::Nothing);
         }
-        let Some((col_idx, is_int4, net_delta, _schema)) = self.net_staged_delta_for_row_up_to(table, row_id, cap)
+        let Some((col_idx, is_int4, net_delta, schema)) = self.net_staged_delta_for_row_up_to(table, row_id, cap)
         else {
             return Ok(StagedValue::Nothing);
         };
@@ -5720,6 +7492,7 @@ impl Transaction {
         };
         let mut tuple: crate::Tuple = bincode::deserialize(&raw)
             .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+        self.shape_escrow_tuple_if_possible(table, &schema, &mut tuple)?;
         let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
         let encoded = bincode::serialize(&tuple)
             .map_err(|e| Error::storage(format!("Failed to serialize escrow overlay tuple: {e}")))?;
@@ -5759,6 +7532,7 @@ impl Transaction {
                 Some(raw) => {
                     let mut tuple: Tuple = bincode::deserialize(&raw)
                         .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                    self.shape_escrow_tuple_if_possible(table_name, &schema, &mut tuple)?;
                     tuple.row_id = Some(row_id);
                     Some((tuple, raw))
                 }
@@ -5914,6 +7688,7 @@ impl Transaction {
         self.note_written_key_with_mode(&key, StagedKey::Value, true)?;
         let key_len = key.len();
         let added = key_len + value.len();
+        self.write_set_nonempty.store(true, Ordering::Release);
         let replaced = self
             .write_set
             .insert(key, Some(value))
@@ -5923,37 +7698,25 @@ impl Transaction {
 
     /// Materialize all staged O'Neil Escrow deltas into regular `write_set` entries
     /// before taking `commit_ts` and building the commit `WriteBatch`.
-    pub(crate) fn materialize_all_escrow_for_commit(&self) -> Result<()> {
-        if !self.has_staged_deltas.load(Ordering::Acquire) {
-            return Ok(());
-        }
+    fn take_coalesced_escrow_items(&self) -> Vec<CoalescedEscrowItem> {
         let mut raw_deltas = {
             let mut guard = self.staged_deltas.lock();
+            if guard.is_empty() {
+                self.has_staged_deltas.store(false, Ordering::Release);
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(guard.len());
+            out.append(&mut *guard);
             self.has_staged_deltas.store(false, Ordering::Release);
-            std::mem::take(&mut *guard)
+            out
         };
-        if raw_deltas.is_empty() {
-            return Ok(());
-        }
         raw_deltas.sort_by(|a, b| (a.table_name.as_str(), a.row_id).cmp(&(b.table_name.as_str(), b.row_id)));
 
-        struct CoalescedEscrow {
-            table_name: String,
-            schema: Arc<crate::Schema>,
-            row_id: u64,
-            col_idx: usize,
-            is_int4: bool,
-            net_delta: i128,
-            pos_added: i128,
-            neg_added: i128,
-            schema_gen: u64,
-        }
-
-        let mut coalesced: Vec<CoalescedEscrow> = Vec::with_capacity(raw_deltas.len());
+        let mut coalesced: Vec<CoalescedEscrowItem> = Vec::with_capacity(raw_deltas.len());
         for d in raw_deltas {
             if let Some(last) = coalesced
                 .last_mut()
-                .filter(|c| c.row_id == d.row_id && c.table_name == d.table_name)
+                .filter(|last| last.row_id == d.row_id && last.table_name == d.table_name)
             {
                 last.net_delta += i128::from(d.delta);
                 last.pos_added += d.pos_added;
@@ -5961,7 +7724,7 @@ impl Transaction {
                 last.schema = d.schema;
                 last.schema_gen = d.schema_gen;
             } else {
-                coalesced.push(CoalescedEscrow {
+                coalesced.push(CoalescedEscrowItem {
                     table_name: d.table_name,
                     schema: d.schema,
                     row_id: d.row_id,
@@ -5971,8 +7734,126 @@ impl Transaction {
                     pos_added: d.pos_added,
                     neg_added: d.neg_added,
                     schema_gen: d.schema_gen,
+                    affected_manual_indexes: d.affected_manual_indexes,
                 });
             }
+        }
+        coalesced
+    }
+
+    pub(crate) fn can_defer_escrow_to_combiner(&self) -> bool {
+        self.can_defer_escrow_to_combiner_with_engine(None)
+    }
+
+    pub(crate) fn can_defer_escrow_to_combiner_with_engine(
+        &self,
+        engine_hint: Option<&Arc<super::engine::StorageEngine>>,
+    ) -> bool {
+        if !self.has_staged_deltas.load(Ordering::Acquire) {
+            return false;
+        }
+        let group_fsync = self.sync_commit && self.rocksdb_wal_enabled && self.group_committer.is_some();
+        let shard_blocks_escrow = self.gate.shard_state().is_some_and(|st| {
+            st.is_sharded_node() && {
+                let guard = self.noted_shard_writes.lock();
+                guard.as_ref().is_some_and(|n| {
+                    !n.reference_tables.is_empty()
+                        || self.gate.shard_dirty_active()
+                        || st.verify_write_groups.load(Ordering::Relaxed)
+                        || {
+                            let v = st.map.load();
+                            v.version == 0 || !v.confirmed || v.generation != n.first_generation
+                        }
+                })
+            }
+        });
+        if (self.sync_commit && !group_fsync)
+            || self.logical_wal_sync
+            || self.derive_wal_sync.load(Ordering::Acquire)
+            || !self.rocksdb_wal_enabled
+            || self.key_manager.is_some()
+            || self.conflict_validation
+            || self.has_serializable_txn.load(Ordering::Acquire)
+            || self
+                .conflict_registry
+                .as_ref()
+                .is_some_and(|r| r.has_validating_transactions())
+            || self.ddl_journal.get().is_some_and(|j| !j.is_empty())
+            || shard_blocks_escrow
+            || self.row_locks.is_none()
+            || !self.gate.can_accept_cohort_escrow()
+        {
+            return false;
+        }
+        let upgraded;
+        let engine = match engine_hint {
+            Some(e) => e,
+            None => {
+                let Some(e) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) else {
+                    return false;
+                };
+                upgraded = e;
+                &upgraded
+            }
+        };
+        let has_mv = engine.should_track_mv_deltas();
+        let has_rt = engine.commit_bus().has_any_listeners();
+        if !has_mv && !has_rt {
+            return true;
+        }
+        !self.staged_deltas.lock().iter().any(|d| {
+            (has_mv && engine.should_track_mv_deltas_for_table(&d.table_name))
+                || (has_rt && engine.commit_bus().has_table_subscribers(&d.table_name))
+        })
+    }
+
+    fn drain_escrow_to_cohort_ticket(
+        &self,
+        commit_ts: u64,
+        derive_dml_wal: bool,
+        wal: Option<Arc<RwLock<WriteAheadLog>>>,
+        engine_hint: Option<&Arc<super::engine::StorageEngine>>,
+    ) -> Option<(CohortEscrowTicket, Vec<String>)> {
+        let row_locks = self.row_locks.as_ref()?;
+        let engine = match engine_hint {
+            Some(e) => Arc::clone(e),
+            None => self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade)?,
+        };
+        let items = self.take_coalesced_escrow_items();
+        if items.is_empty() {
+            return None;
+        }
+        let mut tables: Vec<String> = Vec::with_capacity(items.len().min(4));
+        for i in &items {
+            if !tables.iter().any(|t| t == &i.table_name) {
+                tables.push(i.table_name.clone());
+            }
+        }
+        Some((
+            CohortEscrowTicket {
+                txn_id: self.transaction_id,
+                commit_ts,
+                versioning_enabled: self.versioning_enabled,
+                derive_dml_wal,
+                wal,
+                locks: Arc::clone(&row_locks.locks),
+                table_locks: Arc::clone(&row_locks.table_locks),
+                snapshot_manager: Arc::clone(&self.snapshot_manager),
+                engine,
+                items,
+                settled: false,
+            },
+            tables,
+        ))
+    }
+
+    pub(crate) fn materialize_all_escrow_for_commit(&self) -> Result<()> {
+        if !self.has_staged_deltas.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let coalesced = self.take_coalesced_escrow_items();
+        if coalesced.is_empty() {
+            return Ok(());
         }
 
         let Some(set) = &self.row_locks else {
@@ -6013,15 +7894,28 @@ impl Transaction {
 
             let step_res: Result<()> = (|| {
                 let data_key = escrow_data_key(&item.table_name, item.row_id);
-                let loaded = if let Some((cached_tuple, cached_raw)) = cached.filter(|_| self.key_manager.is_none()) {
-                    Some((cached_tuple, cached_raw))
+                let loaded = if let Some(cached) = cached.filter(|_| self.key_manager.is_none()) {
+                    let mut t = match cached.tuple {
+                        Some(tup) => (*tup).clone(),
+                        None => bincode::deserialize::<crate::Tuple>(&cached.raw_bytes)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?,
+                    };
+                    if let Some(slot) = t.values.get_mut(cached.col_idx) {
+                        *slot = if cached.is_int4 {
+                            crate::Value::Int4(cached.committed_val as i32)
+                        } else {
+                            crate::Value::Int8(cached.committed_val)
+                        };
+                    }
+                    Some((t, (*cached.raw_bytes).clone()))
                 } else if let Some(ref engine) = engine_opt {
                     engine.get_row_by_id_for_write_with_raw(&item.table_name, item.row_id, &item.schema)?
                 } else {
                     match self.read_raw_decoded(&data_key)? {
                         Some(raw) => {
-                            let tuple: crate::Tuple = bincode::deserialize(&raw)
+                            let mut tuple: crate::Tuple = bincode::deserialize(&raw)
                                 .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                            self.shape_escrow_tuple_if_possible(&item.table_name, &item.schema, &mut tuple)?;
                             Some((tuple, raw))
                         }
                         None => None,
@@ -6037,16 +7931,58 @@ impl Transaction {
                 let smfi_tracked = engine_opt
                     .as_ref()
                     .is_some_and(|e| e.implicit_smfi().has_table(&item.table_name));
-                if (self.versioning_enabled || smfi_tracked) && self.key_manager.is_none() {
+                let has_non_escrow_for_table = self.non_escrow_tables.lock().iter().any(|t| t == &item.table_name);
+                if (self.versioning_enabled || (smfi_tracked && has_non_escrow_for_table)) && self.key_manager.is_none()
+                {
                     self.record_pre_image_if_absent(data_key.clone(), raw_pre);
                 }
+                let old_col_val = if item.affected_manual_indexes.is_empty() {
+                    None
+                } else {
+                    tuple.values.get(item.col_idx).cloned()
+                };
+                let old_scalar_val = if smfi_tracked || !item.affected_manual_indexes.is_empty() {
+                    match old_col_val.as_ref().or_else(|| tuple.values.get(item.col_idx)) {
+                        Some(crate::Value::Int2(v)) => Some(i64::from(*v)),
+                        Some(crate::Value::Int4(v)) => Some(i64::from(*v)),
+                        Some(crate::Value::Int8(v)) => Some(*v),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let new_val = Self::apply_delta_to_tuple(&mut tuple, item.col_idx, item.is_int4, item.net_delta)?;
                 tuple.row_id = None;
                 tuple.branch_id = None;
                 let new_raw = bincode::serialize(&tuple)
                     .map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+                let raw_val_offset =
+                    super::row_locks::compute_bincode_numeric_offset(&new_raw, &tuple, item.col_idx, item.is_int4);
                 self.put_escrow_committed_row(data_key, new_raw.clone())?;
+                if !item.affected_manual_indexes.is_empty() {
+                    if let (Some(ref engine), Some(ref old_v)) = (&engine_opt, &old_col_val) {
+                        let new_v = if item.is_int4 {
+                            crate::Value::Int4(new_val as i32)
+                        } else {
+                            crate::Value::Int8(new_val)
+                        };
+                        if let Err(e) = engine.art_indexes().update_manual_single_col_indexes(
+                            &item.affected_manual_indexes,
+                            old_v,
+                            &new_v,
+                            item.row_id,
+                        ) {
+                            super::engine::StorageEngine::note_index_maintenance_failure(
+                                &item.table_name,
+                                item.row_id,
+                                &e,
+                            );
+                        }
+                    }
+                }
                 self.escrow_commits.lock().push(MaterializedEscrowCommit {
+                    table_name: item.table_name.clone(),
+                    row_id: item.row_id,
                     key: row_key,
                     pos_added: item.pos_added,
                     neg_added: item.neg_added,
@@ -6054,9 +7990,11 @@ impl Transaction {
                     schema_gen: item.schema_gen,
                     col_idx: item.col_idx,
                     is_int4: item.is_int4,
+                    old_val: old_scalar_val,
                     new_val,
-                    new_tuple: tuple,
-                    new_raw,
+                    new_tuple: Arc::new(tuple),
+                    new_raw: Arc::new(new_raw),
+                    raw_val_offset,
                 });
                 Ok(())
             })();
@@ -6081,6 +8019,9 @@ impl Transaction {
     }
 
     pub fn serializable_txn(&self) -> Option<Arc<super::serializable::SerializableTxn>> {
+        if !self.has_serializable_txn.load(Ordering::Acquire) {
+            return None;
+        }
         self.serializable_txn.lock().clone()
     }
 
@@ -6454,7 +8395,7 @@ impl Transaction {
             }
         }
 
-        let write_set_has_entries = !self.write_set.is_empty();
+        let write_set_has_entries = self.write_set_nonempty.load(Ordering::Acquire);
         for (key, data) in self.insert_log.read().iter() {
             if write_set_has_entries && self.write_set.contains_key(key) {
                 continue;

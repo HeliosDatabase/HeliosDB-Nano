@@ -589,24 +589,254 @@ pub(super) mod ha_online;
 #[cfg(unix)]
 pub use admin_gate::handle_connection_admin;
 
+/// Internal non-blocking read/direct-write capability abstracted behind [`WireStreamIo`].
+trait DirectSocketOps: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    fn try_read_direct(&mut self, dst: &mut BytesMut) -> std::io::Result<Option<usize>>;
+    async fn direct_read_buf(&mut self, dst: &mut BytesMut) -> std::io::Result<usize>;
+    fn try_write_direct(&mut self, frame: &[u8]) -> std::io::Result<Option<usize>>;
+    #[inline]
+    fn raw_tcp_fd(&self) -> Option<i32> {
+        None
+    }
+}
+
+#[inline]
+fn map_try_read_result(res: std::io::Result<usize>) -> std::io::Result<Option<usize>> {
+    match res {
+        Ok(n) => Ok(Some(n)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[inline]
+fn map_try_write_result(res: std::io::Result<usize>) -> std::io::Result<Option<usize>> {
+    match res {
+        Ok(n) => Ok(Some(n)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl DirectSocketOps for TcpStream {
+    #[inline]
+    fn try_read_direct(&mut self, dst: &mut BytesMut) -> std::io::Result<Option<usize>> {
+        map_try_read_result(self.try_read_buf(dst))
+    }
+
+    #[inline]
+    async fn direct_read_buf(&mut self, dst: &mut BytesMut) -> std::io::Result<usize> {
+        loop {
+            match self.try_read_buf(dst) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.readable().await?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[inline]
+    fn try_write_direct(&mut self, frame: &[u8]) -> std::io::Result<Option<usize>> {
+        map_try_write_result(self.try_write(frame))
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn raw_tcp_fd(&self) -> Option<i32> {
+        Some(std::os::fd::AsRawFd::as_raw_fd(self))
+    }
+}
+
+#[cfg(unix)]
+impl DirectSocketOps for UnixStream {
+    #[inline]
+    fn try_read_direct(&mut self, dst: &mut BytesMut) -> std::io::Result<Option<usize>> {
+        map_try_read_result(self.try_read_buf(dst))
+    }
+
+    #[inline]
+    async fn direct_read_buf(&mut self, dst: &mut BytesMut) -> std::io::Result<usize> {
+        loop {
+            match self.try_read_buf(dst) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.readable().await?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[inline]
+    fn try_write_direct(&mut self, frame: &[u8]) -> std::io::Result<Option<usize>> {
+        map_try_write_result(self.try_write(frame))
+    }
+}
+
+impl DirectSocketOps for SecureConnection<TcpStream> {
+    #[inline]
+    fn try_read_direct(&mut self, dst: &mut BytesMut) -> std::io::Result<Option<usize>> {
+        match self {
+            Self::Plain(tcp) => tcp.try_read_direct(dst),
+            Self::Tls(_) => Ok(None),
+        }
+    }
+
+    #[inline]
+    async fn direct_read_buf(&mut self, dst: &mut BytesMut) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.direct_read_buf(dst).await,
+            Self::Tls(_) => tokio::io::AsyncReadExt::read_buf(self, dst).await,
+        }
+    }
+
+    #[inline]
+    fn try_write_direct(&mut self, frame: &[u8]) -> std::io::Result<Option<usize>> {
+        match self {
+            Self::Plain(tcp) => tcp.try_write_direct(frame),
+            Self::Tls(_) => Ok(None),
+        }
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn raw_tcp_fd(&self) -> Option<i32> {
+        match self {
+            Self::Plain(tcp) => Some(std::os::fd::AsRawFd::as_raw_fd(tcp)),
+            Self::Tls(tls) => Some(std::os::fd::AsRawFd::as_raw_fd(tls.get_ref().0)),
+        }
+    }
+}
+
+impl DirectSocketOps for tokio::io::DuplexStream {
+    #[inline]
+    fn try_read_direct(&mut self, _dst: &mut BytesMut) -> std::io::Result<Option<usize>> {
+        Ok(None)
+    }
+
+    #[inline]
+    async fn direct_read_buf(&mut self, dst: &mut BytesMut) -> std::io::Result<usize> {
+        tokio::io::AsyncReadExt::read_buf(self, dst).await
+    }
+
+    #[inline]
+    fn try_write_direct(&mut self, _frame: &[u8]) -> std::io::Result<Option<usize>> {
+        Ok(None)
+    }
+}
+
+async fn write_direct_or_async<D: DirectSocketOps>(sock: &mut D, frame: &[u8]) -> std::io::Result<()> {
+    if frame.is_empty() {
+        return Ok(());
+    }
+    let written = match sock.try_write_direct(frame)? {
+        Some(n) if n >= frame.len() => return Ok(()),
+        Some(n) => n,
+        None => 0,
+    };
+    if let Some(rem) = frame.get(written..) {
+        AsyncWriteExt::write_all(sock, rem).await?;
+    }
+    AsyncWriteExt::flush(sock).await
+}
+
+/// Opportunistic non-blocking read + unbuffered single-frame response write on wire streams.
+#[doc(hidden)]
+#[allow(async_fn_in_trait)]
+pub trait WireStreamIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    fn try_read_nonblocking(&mut self, dst: &mut BytesMut) -> std::io::Result<Option<usize>>;
+
+    async fn read_into_buf(&mut self, dst: &mut BytesMut) -> std::io::Result<usize>;
+
+    async fn write_frame_and_flush(&mut self, frame: &[u8]) -> std::io::Result<()>;
+
+    #[inline]
+    fn raw_tcp_fd(&self) -> Option<i32> {
+        None
+    }
+}
+
+macro_rules! impl_wire_stream_io_direct {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl WireStreamIo for $ty {
+                #[inline]
+                fn try_read_nonblocking(&mut self, dst: &mut BytesMut) -> std::io::Result<Option<usize>> {
+                    self.try_read_direct(dst)
+                }
+
+                #[inline]
+                async fn read_into_buf(&mut self, dst: &mut BytesMut) -> std::io::Result<usize> {
+                    self.direct_read_buf(dst).await
+                }
+
+                #[inline]
+                async fn write_frame_and_flush(&mut self, frame: &[u8]) -> std::io::Result<()> {
+                    write_direct_or_async(self, frame).await
+                }
+
+                #[inline]
+                fn raw_tcp_fd(&self) -> Option<i32> {
+                    DirectSocketOps::raw_tcp_fd(self)
+                }
+            }
+
+            impl WireStreamIo for BufWriter<$ty> {
+                #[inline]
+                fn try_read_nonblocking(&mut self, dst: &mut BytesMut) -> std::io::Result<Option<usize>> {
+                    self.get_mut().try_read_direct(dst)
+                }
+
+                #[inline]
+                async fn read_into_buf(&mut self, dst: &mut BytesMut) -> std::io::Result<usize> {
+                    self.get_mut().direct_read_buf(dst).await
+                }
+
+                #[inline]
+                async fn write_frame_and_flush(&mut self, frame: &[u8]) -> std::io::Result<()> {
+                    if !self.buffer().is_empty() {
+                        AsyncWriteExt::write_all(self, frame).await?;
+                        return AsyncWriteExt::flush(self).await;
+                    }
+                    write_direct_or_async(self.get_mut(), frame).await
+                }
+
+                #[inline]
+                fn raw_tcp_fd(&self) -> Option<i32> {
+                    DirectSocketOps::raw_tcp_fd(self.get_ref())
+                }
+            }
+        )+
+    };
+}
+
+impl_wire_stream_io_direct!(TcpStream, SecureConnection<TcpStream>, tokio::io::DuplexStream);
+#[cfg(unix)]
+impl_wire_stream_io_direct!(UnixStream);
+
 /// PostgreSQL connection handler
 ///
 /// Uses `BufWriter` to batch all write_all() calls into a single TCP packet,
 /// flushed once at the end of each response cycle (ReadyForQuery). Combined
 /// with TCP_NODELAY on the socket, this minimizes both syscalls and latency.
 pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
-    stream: S,
+    pub(super) stream: S,
     pub(super) database: Arc<EmbeddedDatabase>,
+    pub(super) session_handles: Option<crate::WireSessionHandles>,
     auth_manager: Arc<AuthManager>,
     pub(super) catalog: PgCatalog,
     pub(super) prepared_statements: PreparedStatementManager,
     pub(super) local_wire_cache: super::result_cache::LocalWireCache,
-    authenticated: bool,
+    pub(super) authenticated: bool,
     pub(super) transaction_status: TransactionStatus,
     buffer: BytesMut,
     username: Option<String>,
     scram_state: Option<ScramAuthState>,
-    write_buf: BytesMut,
+    pub(super) write_buf: BytesMut,
     /// When `true`, `send_ready_for_query()` is a no-op. Used by
     /// multi-statement simple query dispatch to emit a single trailing
     /// ReadyForQuery after the whole `;`-separated batch.
@@ -636,7 +866,7 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     pub(super) awaiting_sync_after_error: bool,
     /// GH#40: this connection's LISTEN mailbox (`crate::notify`), drained
     /// before each ReadyForQuery outside a transaction block and while idle.
-    notify_mailbox: Option<Arc<crate::notify::Mailbox>>,
+    pub(super) notify_mailbox: Option<Arc<crate::notify::Mailbox>>,
     /// Last reported `(role_code, authority_epoch, writable, shard_map_version)` for async
     /// `ParameterStatus` updates before `ReadyForQuery` (`None` until startup completes).
     last_reported_shard_status: Option<(u8, u64, bool, u64)>,
@@ -681,7 +911,7 @@ pub struct PgConnectionHandler<S = BufWriter<TcpStream>> {
     /// termination, or its own close after answering `pg_promote` — sent once
     /// its current message cycle is over (at the next ReadyForQuery), or at
     /// the deadline if the cycle does not end by then.
-    terminating: Option<PendingTermination>,
+    pub(super) terminating: Option<PendingTermination>,
     /// The listener this connection arrived on and how it logged in
     /// (`crate::admin`): what decides whether it may administer the server.
     admin: crate::admin::SessionOrigin,
@@ -771,7 +1001,7 @@ async fn wait_for_notification(mailbox: Option<&crate::notify::Mailbox>) {
 async fn next_backend_terminate(watch: &mut Option<tokio::sync::watch::Receiver<bool>>) -> bool {
     match watch {
         Some(rx) => {
-            if *rx.borrow_and_update() {
+            if rx.has_changed().unwrap_or(false) && *rx.borrow_and_update() {
                 return true;
             }
             match rx.changed().await {
@@ -793,10 +1023,47 @@ async fn sleep_until_owed(deadline: Option<tokio::time::Instant>) {
     }
 }
 
+/// Pre-decoded state for a fused `[Close('S')] + Parse + Describe('S') + Sync` pipeline.
+pub(super) struct FusedParseDescSyncData {
+    pub(super) close_stmt: Option<String>,
+    pub(super) statement_name: String,
+    pub(super) query: String,
+    pub(super) param_types: Vec<i32>,
+}
+
+/// Pre-decoded state for a zero-alloc fused `Bind("", stmt, ...) + Execute("", 0) + Sync` pipeline.
+pub(super) struct FusedBindExecSyncData {
+    pub(super) statement: Arc<super::prepared::PreparedStatement>,
+    pub(super) default_text_wire_plan: Option<Arc<super::prepared::WirePlan>>,
+    pub(super) default_binary_wire_plan: Option<Arc<super::prepared::WirePlan>>,
+    pub(super) exec_meta: super::prepared::PreparedExecMeta,
+    pub(super) decode_error: Option<Error>,
+    pub(super) include_portal_describe: bool,
+}
+
 /// GH#28: result of one deadlined wait for the next frontend message.
 pub(super) enum ReadOutcome {
     /// A complete message arrived.
     Message(FrontendMessage),
+    /// A complete `[Close('S')] + Parse + Describe('S') + Sync` pipeline arrived.
+    FusedParseDescSync(FusedParseDescSyncData),
+    /// A complete `Bind("", stmt, ...) + Execute("", 0) + Sync` pipeline arrived.
+    FusedBindExecSync(FusedBindExecSyncData),
+    /// A complete standalone simple-query `BEGIN` (`true`) or `COMMIT` (`false`).
+    FastSimpleTxn(bool),
+    /// A complete `[Close('S')] +` simple-query session GUC (`SET` or `RESET`).
+    FastSimpleGuc {
+        close_stmt: Option<String>,
+        is_set: bool,
+        sql: String,
+    },
+    /// A complete `[Close('S')] +` simple-query plain session GUC already applied inline.
+    FastSimpleGucApplied {
+        close_stmt: Option<String>,
+        tag: &'static str,
+    },
+    /// A complete `Close('S', stmt) + Sync` pipeline.
+    FastCloseSync(String),
     /// The peer closed the connection.
     Eof,
     /// An idle deadline expired before ANY byte of the next message arrived.
@@ -839,6 +1106,7 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
             let ip = addr.ip().to_string();
             let _ = database.set_session_client_address(session_id, Some(&ip), i32::from(addr.port()));
         }
+        let session_handles = database.session_handles(session_id);
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
             admin: crate::admin::SessionOrigin::tcp(false),
@@ -846,6 +1114,7 @@ impl PgConnectionHandler<BufWriter<TcpStream>> {
             database_name: "heliosdb".to_string(),
             stream: BufWriter::with_capacity(32 * 1024, stream),
             database: database.clone(),
+            session_handles,
             auth_manager,
             catalog: PgCatalog::with_database(database),
             prepared_statements: PreparedStatementManager::new(),
@@ -883,6 +1152,7 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
             .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
         let _ = database.set_session_client_address(session_id, None, -1);
+        let session_handles = database.session_handles(session_id);
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
             admin: crate::admin::SessionOrigin::new(crate::admin::Listener::Unix),
@@ -890,6 +1160,7 @@ impl PgConnectionHandler<BufWriter<UnixStream>> {
             database_name: "heliosdb".to_string(),
             stream: BufWriter::with_capacity(32 * 1024, stream),
             database: database.clone(),
+            session_handles,
             auth_manager,
             catalog: PgCatalog::with_database(database),
             prepared_statements: PreparedStatementManager::new(),
@@ -990,6 +1261,7 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
         let session_id = database
             .create_network_session("pg_wire")
             .expect("wire session creation is infallible");
+        let session_handles = database.session_handles(session_id);
         let policy = ConnectionPolicy::embedded_default(&database);
         Self {
             admin: crate::admin::SessionOrigin::tcp(matches!(stream, SecureConnection::Tls(_))),
@@ -997,6 +1269,7 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
             database_name: "heliosdb".to_string(),
             stream: BufWriter::with_capacity(32 * 1024, stream),
             database: database.clone(),
+            session_handles,
             auth_manager,
             catalog: PgCatalog::with_database(database),
             prepared_statements: PreparedStatementManager::new(),
@@ -1028,13 +1301,17 @@ impl PgConnectionHandler<BufWriter<SecureConnection<TcpStream>>> {
 
 impl<S> PgConnectionHandler<S>
 where
-    S: AsyncReadExt + AsyncWriteExt + Unpin,
+    S: WireStreamIo,
 {
     /// Test-only constructor over an arbitrary stream, pre-authenticated.
     /// Used by the in-crate wire tests (`wire_tests.rs`) — fields are
     /// private, so tests outside this module need a builder.
     #[cfg(test)]
     pub(super) fn new_for_tests(database: Arc<EmbeddedDatabase>, stream: S) -> Self {
+        let session_id = database
+            .create_wire_session("pg_wire_test")
+            .expect("wire session creation is infallible");
+        let session_handles = database.session_handles(session_id);
         let mut handler = Self {
             admin: crate::admin::SessionOrigin::tcp(false),
             peer_addr: None,
@@ -1047,10 +1324,9 @@ where
             session_ticket: None,
             cancel_requested: None,
             terminating: None,
-            session_id: database
-                .create_wire_session("pg_wire_test")
-                .expect("wire session creation is infallible"),
+            session_id,
             database: Arc::clone(&database),
+            session_handles,
             auth_manager: Arc::new(AuthManager::new(AuthMethod::Trust)),
             catalog: PgCatalog::with_database(database),
             prepared_statements: PreparedStatementManager::new(),
@@ -1205,6 +1481,13 @@ where
     /// closed; PostgreSQL `_exit(1)`s) and returns `Ok`, so the caller drops
     /// the handler → `Drop` → `destroy_session` → the listener's permit.
     pub async fn handle(&mut self) -> Result<()> {
+        self.handle_with_shard_ticket(None).await
+    }
+
+    pub(super) async fn handle_with_shard_ticket(
+        &mut self,
+        shard_ticket: Option<super::server::ShardAffinityTicket>,
+    ) -> Result<()> {
         tracing::info!("New PostgreSQL connection");
 
         let auth_deadline = self.policy.auth_deadline.or_else(|| {
@@ -1225,7 +1508,7 @@ where
             None => self.startup().await?,
         }
 
-        let result = self.run_message_loop().await;
+        let result = self.run_message_loop(shard_ticket).await;
         let outcome = match &result {
             Ok(()) => "ok",
             Err(e) => sqlstate_for_error(e),
@@ -1311,7 +1594,7 @@ where
     /// `idle_in_transaction_session_timeout` inside one); statement execution
     /// is never bounded. Expiry sends PostgreSQL's FATAL (57P05 / 25P03) under
     /// a bound and closes — the `Drop` impl rolls back and releases the slot.
-    async fn run_message_loop(&mut self) -> Result<()> {
+    async fn run_message_loop(&mut self, mut shard_ticket: Option<super::server::ShardAffinityTicket>) -> Result<()> {
         use crate::network::protocol::sqlstate;
 
         tracing::debug!("Entering main message loop");
@@ -1343,9 +1626,14 @@ where
         if let Some(ticket) = &self.session_ticket {
             ticket.established(self.database.session_backend_pid(self.session_id).ok());
         }
-        if self.notify_mailbox.is_none() {
-            self.attach_notify_mailbox();
+        if backend_terminated.as_mut().is_some_and(|rx| *rx.borrow_and_update()) {
+            backend_terminated = None;
+            self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
         }
+        let mut sync_read_streak: u8 = 0;
+        let mut cycle_start_status = self.transaction_status;
+        let mut cycle_had_work = false;
+        let mut cycle_had_rollback = false;
         loop {
             if let Some(watch) = terminations.as_mut() {
                 if watch.has_changed().unwrap_or(false) {
@@ -1353,7 +1641,10 @@ where
                     self.note_termination(&terminate);
                 }
             }
-            if backend_terminated.as_mut().is_some_and(|rx| *rx.borrow_and_update()) {
+            if backend_terminated
+                .as_mut()
+                .is_some_and(|rx| rx.has_changed().unwrap_or(false) && *rx.borrow_and_update())
+            {
                 backend_terminated = None;
                 self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
             }
@@ -1382,38 +1673,249 @@ where
             if idle_listener.is_some() && self.write_pending_notifications().await? {
                 self.flush().await?;
             }
+            let mut pre_parsed = if !self.buffer.is_empty() {
+                self.parse_next_read_outcome(true).transpose()
+            } else {
+                None
+            };
+            if pre_parsed.is_none()
+                && !at_ready_for_query
+                && self.terminating.is_none()
+                && idle_listener.is_none()
+                && sync_read_streak < 8
+            {
+                self.buffer.reserve(4096);
+                match self.stream.try_read_nonblocking(&mut self.buffer) {
+                    Ok(Some(0)) => {
+                        sync_read_streak = 0;
+                        pre_parsed = Some(Ok(ReadOutcome::Eof));
+                    }
+                    Ok(Some(_)) => {
+                        pre_parsed = self.parse_next_read_outcome(true).transpose();
+                        if pre_parsed.is_some() {
+                            sync_read_streak = sync_read_streak.saturating_add(1);
+                        } else {
+                            sync_read_streak = 0;
+                        }
+                    }
+                    Ok(None) => {
+                        sync_read_streak = 0;
+                    }
+                    Err(e) => {
+                        sync_read_streak = 0;
+                        pre_parsed = Some(Err(Error::network(format!("Read error: {e}"))));
+                    }
+                }
+            } else if pre_parsed.is_some() {
+                if sync_read_streak >= 8 {
+                    sync_read_streak = 0;
+                }
+            } else {
+                sync_read_streak = 0;
+            }
             // `read_message_deadlined` is cancel-safe (module documentation
             // of that function): a dropped read consumed nothing.
-            let outcome = tokio::select! {
-                biased;
-                terminated = next_backend_terminate(&mut backend_terminated) => {
-                    if terminated {
-                        backend_terminated = None;
+            let outcome = match pre_parsed {
+                Some(ready) => ready,
+                None => {
+                    sync_read_streak = 0;
+                    tokio::select! {
+                        biased;
+                        outcome = self.read_message_deadlined(activity) => outcome,
+                        terminated = next_backend_terminate(&mut backend_terminated) => {
+                            if terminated {
+                                backend_terminated = None;
+                                self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+                            }
+                            continue;
+                        }
+                        terminate = next_termination(&mut terminations) => {
+                            match terminate {
+                                Some(terminate) => self.note_termination(&terminate),
+                                // The registry is process-global and never dropped;
+                                // a closed watch only stops the watching.
+                                None => terminations = None,
+                            }
+                            continue;
+                        }
+                        () = sleep_until_owed(owed_by) => continue,
+                        () = wait_for_notification(idle_listener.as_deref()) => continue,
+                    }
+                }
+            };
+            if let Some(st) = shard_ticket.as_mut() {
+                st.on_message_received(self.stream.raw_tcp_fd());
+            }
+            match outcome {
+                Ok(ReadOutcome::FastSimpleTxn(is_begin)) => {
+                    if !self.prepared_statements.has_suspended_portal() {
+                        if let Some(cancel) = &self.cancel_requested {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    at_ready_for_query = true;
+                    self.statement_error_reported = false;
+                    self.execute_fast_simple_txn(is_begin).await?;
+                    if !is_begin {
+                        if self.transaction_status == TransactionStatus::Idle && !self.statement_error_reported {
+                            self.database.storage.stats().increment_commit();
+                        } else if self.transaction_status == TransactionStatus::Idle || self.statement_error_reported {
+                            self.database.storage.stats().increment_rollback();
+                        }
+                    }
+                    cycle_start_status = self.transaction_status;
+                    cycle_had_work = false;
+                    cycle_had_rollback = false;
+                    self.statement_error_reported = false;
+                    continue;
+                }
+                Ok(guc @ (ReadOutcome::FastSimpleGuc { .. } | ReadOutcome::FastSimpleGucApplied { .. })) => {
+                    if !self.prepared_statements.has_suspended_portal() {
+                        if let Some(cancel) = &self.cancel_requested {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    at_ready_for_query = true;
+                    self.statement_error_reported = false;
+                    match guc {
+                        ReadOutcome::FastSimpleGucApplied { close_stmt, tag } => {
+                            let had_close = close_stmt.is_some();
+                            if let Some(old_name) = close_stmt {
+                                let _ = self.prepared_statements.remove_statement(&old_name);
+                            }
+                            self.send_command_complete_and_ready_with_close(tag, had_close).await?;
+                        }
+                        ReadOutcome::FastSimpleGuc {
+                            close_stmt,
+                            is_set,
+                            sql,
+                        } => {
+                            let had_close = close_stmt.is_some();
+                            if let Some(old_name) = close_stmt {
+                                let _ = self.prepared_statements.remove_statement(&old_name);
+                            }
+                            self.execute_fast_simple_guc(had_close, is_set, sql).await?;
+                        }
+                        _ => {}
+                    }
+                    if self.transaction_status == TransactionStatus::Idle {
+                        if self.statement_error_reported {
+                            self.database.storage.stats().increment_rollback();
+                        } else {
+                            self.database.storage.stats().increment_commit();
+                        }
+                    }
+                    cycle_start_status = self.transaction_status;
+                    cycle_had_work = false;
+                    cycle_had_rollback = false;
+                    self.statement_error_reported = false;
+                    if backend_terminated
+                        .as_mut()
+                        .is_some_and(|rx| rx.has_changed().unwrap_or(false) && *rx.borrow_and_update())
+                    {
                         self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
                     }
-                    continue;
-                }
-                terminate = next_termination(&mut terminations) => {
-                    match terminate {
-                        Some(terminate) => self.note_termination(&terminate),
-                        // The registry is process-global and never dropped;
-                        // a closed watch only stops the watching.
-                        None => terminations = None,
+                    if self.terminating.is_some() && at_ready_for_query {
+                        self.send_owed_termination().await;
+                        break;
                     }
                     continue;
                 }
-                () = sleep_until_owed(owed_by) => continue,
-                () = wait_for_notification(idle_listener.as_deref()) => continue,
-                outcome = self.read_message_deadlined(activity) => outcome,
-            };
-            match outcome {
+                Ok(ReadOutcome::FastCloseSync(stmt_name)) => {
+                    if !self.prepared_statements.has_suspended_portal() {
+                        if let Some(cancel) = &self.cancel_requested {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    at_ready_for_query = true;
+                    let _ = self.prepared_statements.remove_statement(&stmt_name);
+                    self.write_buf.clear();
+                    self.write_buf.extend_from_slice(b"3\x00\x00\x00\x04");
+                    self.encode_pending_notifications_into_write_buf();
+                    self.encode_changed_shard_parameter_status();
+                    self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                    self.write_buf.put_i32(5);
+                    self.write_buf.put_u8(self.transaction_status as u8);
+                    self.stream
+                        .write_all(&self.write_buf)
+                        .await
+                        .map_err(|e| Error::network(format!("Failed to send message: {}", e)))?;
+                    let next_frame_complete = self.buffer.get(1..5).is_some_and(|lb| {
+                        let nlen = i32::from_be_bytes([
+                            *lb.first().unwrap_or(&0),
+                            *lb.get(1).unwrap_or(&0),
+                            *lb.get(2).unwrap_or(&0),
+                            *lb.get(3).unwrap_or(&0),
+                        ]);
+                        nlen >= 4
+                            && 1usize
+                                .checked_add(nlen as usize)
+                                .is_some_and(|need| self.buffer.len() >= need)
+                    });
+                    if !next_frame_complete {
+                        self.flush().await?;
+                    }
+                    if backend_terminated
+                        .as_mut()
+                        .is_some_and(|rx| rx.has_changed().unwrap_or(false) && *rx.borrow_and_update())
+                    {
+                        self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+                    }
+                    if self.terminating.is_some() && at_ready_for_query {
+                        self.send_owed_termination().await;
+                        break;
+                    }
+                    continue;
+                }
+                Ok(ReadOutcome::FusedParseDescSync(fused)) => {
+                    if !self.prepared_statements.has_suspended_portal() {
+                        if let Some(cancel) = &self.cancel_requested {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    at_ready_for_query = true;
+                    self.execute_fused_parse_describe_sync(fused).await?;
+                    if backend_terminated
+                        .as_mut()
+                        .is_some_and(|rx| rx.has_changed().unwrap_or(false) && *rx.borrow_and_update())
+                    {
+                        self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+                    }
+                    if self.terminating.is_some() && at_ready_for_query {
+                        self.send_owed_termination().await;
+                        break;
+                    }
+                    continue;
+                }
+                Ok(ReadOutcome::FusedBindExecSync(fused)) => {
+                    if !self.prepared_statements.has_suspended_portal() {
+                        if let Some(cancel) = &self.cancel_requested {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    at_ready_for_query = true;
+                    self.execute_fused_bind_exec_sync(fused).await?;
+                    continue;
+                }
                 Ok(ReadOutcome::Message(msg)) => {
                     tracing::debug!("Received message: {:?}", msg);
                     let keep_cancel_for_suspended_portal = matches!(msg, FrontendMessage::Execute { .. })
                         && self.prepared_statements.has_suspended_portal();
                     if !keep_cancel_for_suspended_portal {
                         if let Some(cancel) = &self.cancel_requested {
-                            cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                     // Only the six messages that legitimately precede a `Sync`
@@ -1424,6 +1926,151 @@ where
                     // stays bounded. Listing the pipelining half explicitly,
                     // rather than the idle half, keeps an unexpected message
                     // from silently buying a peer an unbounded wait.
+                    const EXEC_UNNAMED_ALL_AND_SYNC: &[u8; 15] =
+                        b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00S\x00\x00\x00\x04";
+                    const DESC_PORTAL_EXEC_UNNAMED_AND_SYNC: &[u8; 22] =
+                        b"D\x00\x00\x00\x06P\x00E\x00\x00\x00\x09\x00\x00\x00\x00\x00S\x00\x00\x00\x04";
+                    let matched_fused_suffix = if self.buffer.starts_with(EXEC_UNNAMED_ALL_AND_SYNC) {
+                        Some((EXEC_UNNAMED_ALL_AND_SYNC.len(), false))
+                    } else if self.buffer.starts_with(DESC_PORTAL_EXEC_UNNAMED_AND_SYNC) {
+                        Some((DESC_PORTAL_EXEC_UNNAMED_AND_SYNC.len(), true))
+                    } else {
+                        None
+                    };
+                    if !self.awaiting_sync_after_error
+                        && self.authenticated
+                        && self.terminating.is_none()
+                        && crate::audit::sink::active().is_none()
+                        && matches!(
+                            &msg,
+                            FrontendMessage::Bind {
+                                portal_name,
+                                statement_name,
+                                ..
+                            } if portal_name.is_empty() && self.can_fuse_unnamed_bind_execute_sync(statement_name)
+                        )
+                        && matched_fused_suffix.is_some()
+                    {
+                        if let Some((suffix_len, include_portal_describe)) = matched_fused_suffix {
+                            let _ = self.buffer.split_to(suffix_len);
+                            at_ready_for_query = true;
+                            self.statement_error_reported = false;
+                            if let FrontendMessage::Bind {
+                                portal_name,
+                                statement_name,
+                                param_formats,
+                                params,
+                                result_formats,
+                            } = msg
+                            {
+                                self.handle_fused_bind_execute_sync(
+                                    portal_name,
+                                    statement_name,
+                                    param_formats,
+                                    params,
+                                    result_formats,
+                                    include_portal_describe,
+                                )
+                                .await?;
+                            }
+                            if self.transaction_status == TransactionStatus::Idle {
+                                if self.statement_error_reported || cycle_start_status == TransactionStatus::Failed {
+                                    self.database.storage.stats().increment_rollback();
+                                } else {
+                                    self.database.storage.stats().increment_commit();
+                                }
+                            }
+                            cycle_start_status = self.transaction_status;
+                            cycle_had_work = false;
+                            cycle_had_rollback = false;
+                            self.statement_error_reported = false;
+                        }
+                        if backend_terminated
+                            .as_mut()
+                            .is_some_and(|rx| rx.has_changed().unwrap_or(false) && *rx.borrow_and_update())
+                        {
+                            self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
+                        }
+                        if self.terminating.is_some() && at_ready_for_query {
+                            self.send_owed_termination().await;
+                            break;
+                        }
+                        continue;
+                    }
+                    if !self.awaiting_sync_after_error
+                        && self.authenticated
+                        && self.terminating.is_none()
+                        && crate::audit::sink::active().is_none()
+                        && !self.implicit_transaction
+                        && self.transaction_status != TransactionStatus::Failed
+                        && !crate::session::scoped::statement_notices_pending()
+                        && !self.session_is_read_only()
+                    {
+                        if let FrontendMessage::Query { ref query } = msg {
+                            let trimmed_q = query.trim();
+                            let trimmed_no_semi = trimmed_q.strip_suffix(';').unwrap_or(trimmed_q).trim_end();
+                            let fast_txn = if trimmed_no_semi.eq_ignore_ascii_case("BEGIN") {
+                                Some(true)
+                            } else if trimmed_no_semi.eq_ignore_ascii_case("COMMIT")
+                                || trimmed_no_semi.eq_ignore_ascii_case("END")
+                            {
+                                Some(false)
+                            } else {
+                                None
+                            };
+                            match fast_txn {
+                                Some(true) if self.transaction_status == TransactionStatus::Idle => {
+                                    at_ready_for_query = true;
+                                    self.execute_fast_simple_txn(true).await?;
+                                    if backend_terminated
+                                        .as_mut()
+                                        .is_some_and(|rx| rx.has_changed().unwrap_or(false) && *rx.borrow_and_update())
+                                    {
+                                        self.owe_termination(
+                                            crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string(),
+                                        );
+                                    }
+                                    if self.terminating.is_some() && at_ready_for_query {
+                                        self.send_owed_termination().await;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Some(false) if self.transaction_status == TransactionStatus::InTransaction => {
+                                    at_ready_for_query = true;
+                                    self.statement_error_reported = false;
+                                    self.execute_fast_simple_txn(false).await?;
+                                    if self.transaction_status == TransactionStatus::Idle
+                                        && !self.statement_error_reported
+                                    {
+                                        self.database.storage.stats().increment_commit();
+                                    } else if self.transaction_status == TransactionStatus::Idle
+                                        || self.statement_error_reported
+                                    {
+                                        self.database.storage.stats().increment_rollback();
+                                    }
+                                    cycle_start_status = self.transaction_status;
+                                    cycle_had_work = false;
+                                    cycle_had_rollback = false;
+                                    self.statement_error_reported = false;
+                                    if backend_terminated
+                                        .as_mut()
+                                        .is_some_and(|rx| rx.has_changed().unwrap_or(false) && *rx.borrow_and_update())
+                                    {
+                                        self.owe_termination(
+                                            crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string(),
+                                        );
+                                    }
+                                    if self.terminating.is_some() && at_ready_for_query {
+                                        self.send_owed_termination().await;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     at_ready_for_query = !matches!(
                         msg,
                         FrontendMessage::Parse { .. }
@@ -1433,13 +2080,54 @@ where
                             | FrontendMessage::Close { .. }
                             | FrontendMessage::Flush
                     );
+                    match &msg {
+                        FrontendMessage::Query { query } => {
+                            cycle_had_work = true;
+                            self.statement_error_reported = false;
+                            let trimmed = query.trim_start();
+                            cycle_had_rollback = trimmed.len() >= 8
+                                && trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("ROLLBACK"));
+                        }
+                        FrontendMessage::Execute { .. } => {
+                            cycle_had_work = true;
+                        }
+                        _ => {}
+                    }
                     if self.awaiting_sync_after_error {
                         self.handle_message_while_awaiting_sync(msg).await?;
+                        if at_ready_for_query {
+                            if self.transaction_status == TransactionStatus::Idle && cycle_had_work {
+                                self.database.storage.stats().increment_rollback();
+                            }
+                            cycle_start_status = self.transaction_status;
+                            cycle_had_work = false;
+                            cycle_had_rollback = false;
+                            self.statement_error_reported = false;
+                        }
                         continue;
                     }
 
                     self.dispatch_message(msg).await?;
-                    if backend_terminated.as_mut().is_some_and(|rx| *rx.borrow_and_update()) {
+                    if at_ready_for_query {
+                        if self.transaction_status == TransactionStatus::Idle && cycle_had_work {
+                            if self.statement_error_reported
+                                || cycle_had_rollback
+                                || cycle_start_status == TransactionStatus::Failed
+                            {
+                                self.database.storage.stats().increment_rollback();
+                            } else {
+                                self.database.storage.stats().increment_commit();
+                            }
+                        }
+                        cycle_start_status = self.transaction_status;
+                        cycle_had_work = false;
+                        cycle_had_rollback = false;
+                        self.statement_error_reported = false;
+                    }
+                    if backend_terminated
+                        .as_mut()
+                        .is_some_and(|rx| rx.has_changed().unwrap_or(false) && *rx.borrow_and_update())
+                    {
                         self.owe_termination(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE.to_string());
                     }
                     if self.terminating.is_some() && at_ready_for_query {
@@ -1505,7 +2193,7 @@ where
     /// standby (every posture), and (spec P5.1 §11.E) on a primary a promoted
     /// standby fenced — the posture's fence, or the engine's write gate,
     /// which a fenced directory's open fences with no posture to say so.
-    fn session_is_read_only(&self) -> bool {
+    pub(super) fn session_is_read_only(&self) -> bool {
         crate::standby_posture::in_recovery(Some(self.database.storage.as_ref()))
             || crate::standby_posture::is_fenced()
             || self.database.storage.write_gate().is_fenced()
@@ -1587,7 +2275,15 @@ where
             Portal(String),
         }
         let err_sql = match &msg {
-            FrontendMessage::Query { query } | FrontendMessage::Parse { query, .. } => LazyErrSql::Owned(query.clone()),
+            FrontendMessage::Query { query } => {
+                let q = query.trim();
+                if q.eq_ignore_ascii_case("BEGIN") || q.eq_ignore_ascii_case("COMMIT") {
+                    LazyErrSql::None
+                } else {
+                    LazyErrSql::Owned(query.clone())
+                }
+            }
+            FrontendMessage::Parse { query, .. } => LazyErrSql::Owned(query.clone()),
             FrontendMessage::Execute { portal_name, .. } => LazyErrSql::Portal(portal_name.clone()),
             _ => LazyErrSql::None,
         };
@@ -2233,12 +2929,676 @@ where
     /// deadline) and the COPY drain loop (a multi-GB `COPY FROM STDIN` on a
     /// slow uplink is executing, not idle).
     async fn read_message(&mut self) -> Result<Option<FrontendMessage>> {
-        match self.read_message_deadlined(SessionActivity::Busy).await? {
+        match self.read_message_deadlined_inner(SessionActivity::Busy, false).await? {
             ReadOutcome::Message(msg) => Ok(Some(msg)),
-            // `Busy` never arms a deadline, so `Expired` is unreachable by
-            // construction; treat it as a close rather than panic.
-            ReadOutcome::Eof | ReadOutcome::Expired(_) => Ok(None),
+            // `Busy` + `allow_fused = false` never returns `Expired`, `FastSimpleTxn`, or `FusedBindExecSync`.
+            ReadOutcome::FusedBindExecSync(_)
+            | ReadOutcome::FusedParseDescSync(_)
+            | ReadOutcome::FastSimpleTxn(_)
+            | ReadOutcome::FastSimpleGuc { .. }
+            | ReadOutcome::FastSimpleGucApplied { .. }
+            | ReadOutcome::FastCloseSync(_)
+            | ReadOutcome::Eof
+            | ReadOutcome::Expired(_) => Ok(None),
         }
+    }
+
+    #[inline]
+    fn take_wire_slice<'a>(input: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let head = input.get(..len)?;
+        *input = input.get(len..)?;
+        Some(head)
+    }
+
+    #[inline]
+    fn take_wire_i16(input: &mut &[u8]) -> Option<i16> {
+        let b = Self::take_wire_slice(input, 2)?;
+        Some(i16::from_be_bytes([*b.first()?, *b.get(1)?]))
+    }
+
+    #[inline]
+    fn take_wire_i32(input: &mut &[u8]) -> Option<i32> {
+        let b = Self::take_wire_slice(input, 4)?;
+        Some(i32::from_be_bytes([*b.first()?, *b.get(1)?, *b.get(2)?, *b.get(3)?]))
+    }
+
+    fn try_take_fused_bind_execute_sync(&mut self) -> Option<FusedBindExecSyncData> {
+        const EXEC_UNNAMED_ALL_AND_SYNC: &[u8; 15] = b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00S\x00\x00\x00\x04";
+        const DESC_PORTAL_EXEC_UNNAMED_AND_SYNC: &[u8; 22] =
+            b"D\x00\x00\x00\x06P\x00E\x00\x00\x00\x09\x00\x00\x00\x00\x00S\x00\x00\x00\x04";
+        if self.awaiting_sync_after_error
+            || !self.authenticated
+            || self.terminating.is_some()
+            || self.transaction_failed()
+            || crate::audit::sink::active().is_some()
+        {
+            return None;
+        }
+        let buf = self.buffer.as_ref();
+        if buf.first() != Some(&b'B') || buf.get(5) != Some(&0) {
+            return None;
+        }
+        let len_bytes = buf.get(1..5)?;
+        let bind_len = i32::from_be_bytes([
+            *len_bytes.first()?,
+            *len_bytes.get(1)?,
+            *len_bytes.get(2)?,
+            *len_bytes.get(3)?,
+        ]);
+        if bind_len < 4 {
+            return None;
+        }
+        let bind_total = 1usize.checked_add(bind_len as usize)?;
+        let (total_pipeline_len, include_portal_describe) = if let Some(end) = bind_total
+            .checked_add(EXEC_UNNAMED_ALL_AND_SYNC.len())
+            .filter(|&end| buf.get(bind_total..end) == Some(EXEC_UNNAMED_ALL_AND_SYNC.as_slice()))
+        {
+            (end, false)
+        } else {
+            let end = bind_total
+                .checked_add(DESC_PORTAL_EXEC_UNNAMED_AND_SYNC.len())
+                .filter(|&end| buf.get(bind_total..end) == Some(DESC_PORTAL_EXEC_UNNAMED_AND_SYNC.as_slice()))?;
+            (end, true)
+        };
+        let bind_body = buf.get(6..bind_total)?;
+        let stmt_end = bind_body.iter().position(|&b| b == 0)?;
+        let stmt_name = std::str::from_utf8(bind_body.get(..stmt_end)?).ok()?;
+        let (statement, exec_meta) = self.prepared_statements.get_stored_meta_and_stmt(stmt_name)?;
+        let allow_txn = exec_meta.fast_txn_kind != 0 && !self.implicit_transaction && !self.session_is_read_only();
+        if (!exec_meta.is_pure_dml_or_query && !exec_meta.is_fast_show_param && !allow_txn)
+            || exec_meta.is_sql_std
+            || exec_meta.is_dml_returning
+            || exec_meta.is_plain_explain
+            || statement.is_catalog != Some(false)
+        {
+            return None;
+        }
+
+        let mut cursor = bind_body.get(stmt_end + 1..)?;
+        let num_formats = Self::take_wire_i16(&mut cursor)?;
+        if num_formats < 0 {
+            return None;
+        }
+        let num_formats_usize = num_formats as usize;
+        let fmt_bytes = Self::take_wire_slice(&mut cursor, num_formats_usize.checked_mul(2)?)?;
+        let num_params = Self::take_wire_i16(&mut cursor)?;
+        if num_params < 0 {
+            return None;
+        }
+        let param_count = num_params as usize;
+        if (exec_meta.is_fast_show_param || exec_meta.fast_txn_kind != 0) && param_count != 0 {
+            return None;
+        }
+        let expected_param_count = if !statement.normalized_params.is_empty() {
+            Some(0)
+        } else if !statement.param_types.is_empty() {
+            Some(statement.param_types.len())
+        } else {
+            None
+        };
+        if expected_param_count.is_some_and(|exp| param_count != 0 && param_count != exp) {
+            return None;
+        }
+        if num_formats_usize != 0 && num_formats_usize != 1 && num_formats_usize != param_count {
+            return None;
+        }
+
+        let params_cursor_start = cursor;
+        for _ in 0..param_count {
+            let param_len = Self::take_wire_i32(&mut cursor)?;
+            if param_len == -1 {
+                continue;
+            }
+            if param_len < 0 {
+                return None;
+            }
+            let _ = Self::take_wire_slice(&mut cursor, param_len as usize)?;
+        }
+        let num_result_formats = Self::take_wire_i16(&mut cursor)?;
+        if num_result_formats < 0 {
+            return None;
+        }
+        let res_fmt_bytes = Self::take_wire_slice(&mut cursor, (num_result_formats as usize).checked_mul(2)?)?;
+        if !cursor.is_empty() {
+            return None;
+        }
+
+        let (default_text_wire_plan, default_binary_wire_plan) = if exec_meta.is_row_returning
+            && (exec_meta.single_col_int_kind == 0 || include_portal_describe || res_fmt_bytes.len() > 2)
+        {
+            let want_text = res_fmt_bytes.is_empty() || res_fmt_bytes == b"\x00\x00" || res_fmt_bytes.len() > 2;
+            let want_binary = res_fmt_bytes == b"\x00\x01" || res_fmt_bytes.len() > 2;
+            self.prepared_statements
+                .get_wire_plans_selective(stmt_name, want_text, want_binary)
+        } else {
+            (None, None)
+        };
+
+        self.prepared_statements.fused_result_formats_scratch.clear();
+        for &[b0, b1] in res_fmt_bytes.as_chunks::<2>().0 {
+            self.prepared_statements
+                .fused_result_formats_scratch
+                .push(i16::from_be_bytes([b0, b1]));
+        }
+
+        let single_fmt = if num_formats_usize == 1 {
+            fmt_bytes
+                .first()
+                .zip(fmt_bytes.get(1))
+                .map(|(&b0, &b1)| i16::from_be_bytes([b0, b1]))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut pcur = params_cursor_start;
+        let mut decode_error = None;
+        let decoded = &mut self.prepared_statements.decoded_params_scratch;
+        decoded.clear();
+        if param_count > 0 {
+            if decoded.capacity() < param_count {
+                decoded.reserve(param_count - decoded.len());
+            }
+            for i in 0..param_count {
+                let param_len = Self::take_wire_i32(&mut pcur)?;
+                if param_len == -1 {
+                    decoded.push(crate::Value::Null);
+                    continue;
+                }
+                let data = Self::take_wire_slice(&mut pcur, param_len as usize)?;
+                let format = match num_formats_usize {
+                    0 => 0,
+                    1 => single_fmt,
+                    _ => fmt_bytes
+                        .get(i * 2..i * 2 + 2)
+                        .and_then(|s| s.first().zip(s.get(1)).map(|(&b0, &b1)| i16::from_be_bytes([b0, b1])))
+                        .unwrap_or(0),
+                };
+                let type_oid = statement.param_types.get(i).copied().unwrap_or(25);
+                match super::prepared::decode_parameter(data, format, type_oid) {
+                    Ok(val) => decoded.push(val),
+                    Err(e) => {
+                        decode_error = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+
+        bytes::Buf::advance(&mut self.buffer, total_pipeline_len);
+        Some(FusedBindExecSyncData {
+            statement,
+            default_text_wire_plan,
+            default_binary_wire_plan,
+            exec_meta,
+            decode_error,
+            include_portal_describe,
+        })
+    }
+
+    async fn execute_fast_simple_txn(&mut self, is_begin: bool) -> Result<()> {
+        if is_begin {
+            self.rollback_failed_transaction_for_recovery()?;
+            if let Err(e) = self.begin_fast_session_txn() {
+                self.send_error_for_query(&e, false).await?;
+            } else {
+                self.emit_pending_session_notices().await?;
+                self.transaction_status = TransactionStatus::InTransaction;
+                self.send_command_complete_and_ready("BEGIN").await?;
+            }
+            return Ok(());
+        }
+        let commit_res = if crate::storage::replication_wait::sync_wait_active() {
+            crate::storage::replication_wait::report_scope(async {
+                if let Err(e) = self.commit_fast_session_txn().await {
+                    if !self.database.session_in_transaction(self.session_id) {
+                        self.transaction_status = TransactionStatus::Idle;
+                    }
+                    return Err(e);
+                }
+                self.transaction_status = TransactionStatus::Idle;
+                self.send_command_complete_and_ready("COMMIT").await
+            })
+            .await
+        } else {
+            match self.commit_fast_session_txn().await {
+                Ok(()) => {
+                    self.transaction_status = TransactionStatus::Idle;
+                    self.send_command_complete_and_ready("COMMIT").await
+                }
+                Err(e) => {
+                    if !self.database.session_in_transaction(self.session_id) {
+                        self.transaction_status = TransactionStatus::Idle;
+                    }
+                    Err(e)
+                }
+            }
+        };
+        if let Err(e) = commit_res {
+            self.send_error_for_query(&e, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn execute_fast_simple_guc(&mut self, had_close: bool, is_set: bool, sql: String) -> Result<()> {
+        let scoped = self.session_handles.as_ref().map(|h| h.1.as_ref());
+        if let Some(res) = self
+            .database
+            .try_fast_plain_session_guc_scoped(self.session_id, scoped, &sql)
+        {
+            return match res {
+                Ok(tag) => self.send_command_complete_and_ready_with_close(tag, had_close).await,
+                Err(e) => {
+                    if had_close {
+                        self.send_message(BackendMessage::CloseComplete).await?;
+                    }
+                    self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                        .await
+                }
+            };
+        }
+        match self.database.try_handle_session_guc(self.session_id, &sql) {
+            Ok(Some(_)) => {
+                self.send_command_complete_and_ready_with_close(if is_set { "SET" } else { "RESET" }, had_close)
+                    .await
+            }
+            Ok(None) => {
+                if had_close {
+                    self.send_message(BackendMessage::CloseComplete).await?;
+                }
+                self.handle_single_query_unaudited(&sql).await
+            }
+            Err(e) => {
+                if had_close {
+                    self.send_message(BackendMessage::CloseComplete).await?;
+                }
+                self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                    .await
+            }
+        }
+    }
+
+    #[inline]
+    fn can_fast_simple_query(&self) -> bool {
+        if self.awaiting_sync_after_error
+            || !self.authenticated
+            || self.terminating.is_some()
+            || crate::audit::sink::active().is_some()
+            || self.implicit_transaction
+            || self.suppress_ready_for_query
+            || self.transaction_status == TransactionStatus::Failed
+            || crate::session::scoped::statement_notices_pending()
+            || self.session_is_read_only()
+        {
+            return false;
+        }
+        #[cfg(feature = "ha-tier1")]
+        if crate::standby_posture::is_fenced()
+            || crate::standby_posture::is_promoting()
+            || crate::standby_posture::placeholder_session_termination(self.database.storage.as_ref()).is_some()
+            || crate::replication::ha_state::ha_state().forwarding_disabled()
+        {
+            return false;
+        }
+        true
+    }
+
+    fn try_take_fast_simple_txn(&mut self) -> Option<bool> {
+        if !self.can_fast_simple_query() {
+            return None;
+        }
+        let buf = self.buffer.as_ref();
+        if buf.first() != Some(&b'Q') || buf.len() < 9 {
+            return None;
+        }
+        let len_bytes = buf.get(1..5)?;
+        let len = i32::from_be_bytes([
+            *len_bytes.first()?,
+            *len_bytes.get(1)?,
+            *len_bytes.get(2)?,
+            *len_bytes.get(3)?,
+        ]);
+        if !(8..=20).contains(&len) {
+            return None;
+        }
+        let total = 1usize.checked_add(len as usize)?;
+        let payload = buf.get(5..total)?;
+        let text = payload.strip_suffix(b"\0")?;
+        if text.contains(&0) {
+            return None;
+        }
+        let mut trimmed = text;
+        while let Some((&b, rest)) = trimmed.split_first() {
+            if b.is_ascii_whitespace() {
+                trimmed = rest;
+            } else {
+                break;
+            }
+        }
+        while let Some((&b, rest)) = trimmed.split_last() {
+            if b.is_ascii_whitespace() {
+                trimmed = rest;
+            } else {
+                break;
+            }
+        }
+        if let Some(stripped) = trimmed.strip_suffix(b";") {
+            trimmed = stripped;
+            while let Some((&b, rest)) = trimmed.split_last() {
+                if b.is_ascii_whitespace() {
+                    trimmed = rest;
+                } else {
+                    break;
+                }
+            }
+        }
+        if trimmed.contains(&b';') {
+            return None;
+        }
+        let is_begin = if trimmed.eq_ignore_ascii_case(b"BEGIN") {
+            if self.transaction_status != TransactionStatus::Idle {
+                return None;
+            }
+            true
+        } else if trimmed.eq_ignore_ascii_case(b"COMMIT") || trimmed.eq_ignore_ascii_case(b"END") {
+            if self.transaction_status != TransactionStatus::InTransaction {
+                return None;
+            }
+            false
+        } else {
+            return None;
+        };
+        bytes::Buf::advance(&mut self.buffer, total);
+        Some(is_begin)
+    }
+
+    fn try_take_fused_parse_describe_sync(&mut self) -> Option<FusedParseDescSyncData> {
+        const SYNC_FRAME: &[u8; 5] = b"S\x00\x00\x00\x04";
+        if self.awaiting_sync_after_error
+            || !self.authenticated
+            || self.terminating.is_some()
+            || self.transaction_failed()
+            || self.suppress_ready_for_query
+            || crate::session::scoped::statement_notices_pending()
+            || crate::audit::sink::active().is_some()
+        {
+            return None;
+        }
+        let buf = self.buffer.as_ref();
+        let mut offset = 0usize;
+        let close_stmt = if buf.first() == Some(&b'C') {
+            let len_bytes = buf.get(1..5)?;
+            let clen = i32::from_be_bytes([
+                *len_bytes.first()?,
+                *len_bytes.get(1)?,
+                *len_bytes.get(2)?,
+                *len_bytes.get(3)?,
+            ]);
+            if clen < 6 || buf.get(5) != Some(&b'S') {
+                return None;
+            }
+            let ctotal = 1usize.checked_add(clen as usize)?;
+            let cname_bytes = buf.get(6..ctotal)?.strip_suffix(b"\0")?;
+            if cname_bytes.contains(&0) {
+                return None;
+            }
+            let cname = std::str::from_utf8(cname_bytes).ok()?.to_string();
+            offset = ctotal;
+            Some(cname)
+        } else if buf.first() == Some(&b'P') {
+            None
+        } else {
+            return None;
+        };
+
+        let pbuf = buf.get(offset..)?;
+        if pbuf.first() != Some(&b'P') {
+            return None;
+        }
+        let plen_bytes = pbuf.get(1..5)?;
+        let plen = i32::from_be_bytes([
+            *plen_bytes.first()?,
+            *plen_bytes.get(1)?,
+            *plen_bytes.get(2)?,
+            *plen_bytes.get(3)?,
+        ]);
+        if plen < 4 {
+            return None;
+        }
+        let ptotal = 1usize.checked_add(plen as usize)?;
+        let mut pcur = pbuf.get(5..ptotal)?;
+        let stmt_end = pcur.iter().position(|&b| b == 0)?;
+        let stmt_slice = pcur.get(..stmt_end)?;
+        let statement_name = std::str::from_utf8(stmt_slice).ok()?.to_string();
+        pcur = pcur.get(stmt_end + 1..)?;
+        let q_end = pcur.iter().position(|&b| b == 0)?;
+        let query = std::str::from_utf8(pcur.get(..q_end)?).ok()?.to_string();
+        pcur = pcur.get(q_end + 1..)?;
+        let num_params = Self::take_wire_i16(&mut pcur)?;
+        if num_params < 0 {
+            return None;
+        }
+        let expected_oid_bytes = (num_params as usize).checked_mul(4)?;
+        if pcur.len() != expected_oid_bytes {
+            return None;
+        }
+        let mut param_types = Vec::with_capacity(num_params as usize);
+        for _ in 0..num_params {
+            param_types.push(Self::take_wire_i32(&mut pcur)?);
+        }
+        offset = offset.checked_add(ptotal)?;
+
+        let dbuf = buf.get(offset..)?;
+        if dbuf.first() != Some(&b'D') {
+            return None;
+        }
+        let dlen_bytes = dbuf.get(1..5)?;
+        let dlen = i32::from_be_bytes([
+            *dlen_bytes.first()?,
+            *dlen_bytes.get(1)?,
+            *dlen_bytes.get(2)?,
+            *dlen_bytes.get(3)?,
+        ]);
+        if dlen < 6 || dbuf.get(5) != Some(&b'S') {
+            return None;
+        }
+        let dtotal = 1usize.checked_add(dlen as usize)?;
+        let dname_bytes = dbuf.get(6..dtotal)?.strip_suffix(b"\0")?;
+        if dname_bytes != stmt_slice {
+            return None;
+        }
+        offset = offset.checked_add(dtotal)?;
+
+        let sync_end = offset.checked_add(SYNC_FRAME.len())?;
+        if buf.get(offset..sync_end)? != SYNC_FRAME {
+            return None;
+        }
+        bytes::Buf::advance(&mut self.buffer, sync_end);
+        Some(FusedParseDescSyncData {
+            close_stmt,
+            statement_name,
+            query,
+            param_types,
+        })
+    }
+
+    fn try_take_fast_close_sync(&mut self) -> Option<String> {
+        const SYNC_FRAME: &[u8; 5] = b"S\x00\x00\x00\x04";
+        if !self.can_fast_simple_query() {
+            return None;
+        }
+        let buf = self.buffer.as_ref();
+        if buf.first() != Some(&b'C') || buf.len() < 12 {
+            return None;
+        }
+        let len_bytes = buf.get(1..5)?;
+        let clen = i32::from_be_bytes([
+            *len_bytes.first()?,
+            *len_bytes.get(1)?,
+            *len_bytes.get(2)?,
+            *len_bytes.get(3)?,
+        ]);
+        if clen < 6 || buf.get(5) != Some(&b'S') {
+            return None;
+        }
+        let ctotal = 1usize.checked_add(clen as usize)?;
+        let sync_end = ctotal.checked_add(SYNC_FRAME.len())?;
+        if buf.get(ctotal..sync_end)? != SYNC_FRAME {
+            return None;
+        }
+        let cname_bytes = buf.get(6..ctotal)?.strip_suffix(b"\0")?;
+        if cname_bytes.contains(&0) {
+            return None;
+        }
+        let cname = std::str::from_utf8(cname_bytes).ok()?.to_string();
+        bytes::Buf::advance(&mut self.buffer, sync_end);
+        Some(cname)
+    }
+
+    fn try_take_fast_simple_guc(&mut self) -> Option<ReadOutcome> {
+        if !self.can_fast_simple_query() {
+            return None;
+        }
+        let buf = self.buffer.as_ref();
+        let mut offset = 0usize;
+        let close_stmt = if buf.first() == Some(&b'C') {
+            let len_bytes = buf.get(1..5)?;
+            let clen = i32::from_be_bytes([
+                *len_bytes.first()?,
+                *len_bytes.get(1)?,
+                *len_bytes.get(2)?,
+                *len_bytes.get(3)?,
+            ]);
+            if clen < 6 || buf.get(5) != Some(&b'S') {
+                return None;
+            }
+            let ctotal = 1usize.checked_add(clen as usize)?;
+            let cname_bytes = buf.get(6..ctotal)?.strip_suffix(b"\0")?;
+            if cname_bytes.contains(&0) {
+                return None;
+            }
+            let cname = std::str::from_utf8(cname_bytes).ok()?.to_string();
+            offset = ctotal;
+            Some(cname)
+        } else {
+            None
+        };
+        let qbuf = buf.get(offset..)?;
+        if qbuf.first() != Some(&b'Q') || qbuf.len() < 11 {
+            return None;
+        }
+        let len_bytes = qbuf.get(1..5)?;
+        let len = i32::from_be_bytes([
+            *len_bytes.first()?,
+            *len_bytes.get(1)?,
+            *len_bytes.get(2)?,
+            *len_bytes.get(3)?,
+        ]);
+        if !(10..=128).contains(&len) {
+            return None;
+        }
+        let qtotal = 1usize.checked_add(len as usize)?;
+        let payload = qbuf.get(5..qtotal)?;
+        let text_bytes = payload.strip_suffix(b"\0")?;
+        if text_bytes.contains(&0) {
+            return None;
+        }
+        let raw_str = std::str::from_utf8(text_bytes).ok()?;
+        let trimmed = raw_str.trim().trim_end_matches(';').trim();
+        if trimmed.contains(';') || trimmed.contains("--") || trimmed.contains("/*") {
+            return None;
+        }
+        let advance_len = offset.checked_add(qtotal)?;
+        if matches!(trimmed.as_bytes().first().copied(), Some(b'S' | b's' | b'R' | b'r')) {
+            let scoped = self.session_handles.as_ref().map(|h| h.1.as_ref());
+            match self
+                .database
+                .try_fast_plain_session_guc_scoped(self.session_id, scoped, trimmed)
+            {
+                Some(Ok(tag)) => {
+                    bytes::Buf::advance(&mut self.buffer, advance_len);
+                    return Some(ReadOutcome::FastSimpleGucApplied { close_stmt, tag });
+                }
+                Some(Err(_)) => return None,
+                None => {}
+            }
+        }
+        let is_set = if starts_with_icase(trimmed, "SET ") {
+            if starts_with_icase(trimmed, "SET TRANSACTION")
+                || starts_with_icase(trimmed, "SET SESSION")
+                || starts_with_icase(trimmed, "SET ROLE")
+                || starts_with_icase(trimmed, "SET LOCAL")
+                || EmbeddedDatabase::is_branch_binding_statement(trimmed)
+                || !matches!(EmbeddedDatabase::parse_synchronous_commit_statement(trimmed), Ok(None))
+                || !matches!(
+                    EmbeddedDatabase::parse_helios_fast_autocommit_statement(trimmed),
+                    Ok(None)
+                )
+                || EmbeddedDatabase::is_search_path_statement(trimmed)
+                || EmbeddedDatabase::is_session_isolation_guc_statement(trimmed)
+            {
+                return None;
+            }
+            true
+        } else if starts_with_icase(trimmed, "RESET ") {
+            let tail = trimmed.get(6..).unwrap_or("").trim();
+            if starts_with_icase(trimmed, "RESET ALL")
+                || starts_with_icase(trimmed, "RESET ROLE")
+                || starts_with_icase(trimmed, "RESET SESSION")
+                || tail.eq_ignore_ascii_case("synchronous_commit")
+                || tail.eq_ignore_ascii_case("helios.fast_autocommit")
+                || EmbeddedDatabase::is_branch_binding_statement(trimmed)
+                || EmbeddedDatabase::is_search_path_statement(trimmed)
+                || EmbeddedDatabase::is_session_isolation_guc_statement(trimmed)
+            {
+                return None;
+            }
+            false
+        } else {
+            return None;
+        };
+        if !EmbeddedDatabase::is_session_guc_statement(trimmed)
+            || super::wire_format::is_wire_format_guc_statement(trimmed)
+            || EmbeddedDatabase::is_application_name_statement(trimmed)
+            || EmbeddedDatabase::is_timeout_guc_statement(trimmed)
+            || Self::readonly_shard_param_set_error(trimmed).is_some()
+        {
+            return None;
+        }
+        let sql = trimmed.to_string();
+        bytes::Buf::advance(&mut self.buffer, advance_len);
+        Some(ReadOutcome::FastSimpleGuc {
+            close_stmt,
+            is_set,
+            sql,
+        })
+    }
+
+    fn parse_next_read_outcome(&mut self, allow_fused: bool) -> Result<Option<ReadOutcome>> {
+        if allow_fused {
+            if let Some(fused) = self.try_take_fused_bind_execute_sync() {
+                return Ok(Some(ReadOutcome::FusedBindExecSync(fused)));
+            }
+            if let Some(fused) = self.try_take_fused_parse_describe_sync() {
+                return Ok(Some(ReadOutcome::FusedParseDescSync(fused)));
+            }
+            if let Some(stmt_name) = self.try_take_fast_close_sync() {
+                return Ok(Some(ReadOutcome::FastCloseSync(stmt_name)));
+            }
+            if let Some(is_begin) = self.try_take_fast_simple_txn() {
+                return Ok(Some(ReadOutcome::FastSimpleTxn(is_begin)));
+            }
+            if let Some(guc) = self.try_take_fast_simple_guc() {
+                return Ok(Some(guc));
+            }
+        }
+        if let Some(msg) = FrontendMessage::parse(&mut self.buffer)? {
+            return Ok(Some(ReadOutcome::Message(msg)));
+        }
+        Ok(None)
+    }
+
+    async fn read_message_deadlined(&mut self, activity: SessionActivity) -> Result<ReadOutcome> {
+        self.read_message_deadlined_inner(activity, true).await
     }
 
     /// GH#28: read the next frontend message, bounding ONLY the wait for its
@@ -2258,12 +3618,18 @@ where
     /// no deadline is armed and the path is the bare `stream.read().await`.
     // SAFETY: temp_buf[..n] slice is bounded by n from stream.read() which is <= temp_buf.len().
     #[allow(clippy::indexing_slicing)]
-    async fn read_message_deadlined(&mut self, activity: SessionActivity) -> Result<ReadOutcome> {
+    async fn read_message_deadlined_inner(
+        &mut self,
+        activity: SessionActivity,
+        allow_fused: bool,
+    ) -> Result<ReadOutcome> {
         // Try to parse existing buffer first
-        tracing::trace!("read_message: Checking buffer, len={}", self.buffer.len());
-        if let Some(msg) = FrontendMessage::parse(&mut self.buffer)? {
-            tracing::trace!("read_message: Parsed message from existing buffer");
-            return Ok(ReadOutcome::Message(msg));
+        if !self.buffer.is_empty() {
+            tracing::trace!("read_message: Checking buffer, len={}", self.buffer.len());
+            if let Some(outcome) = self.parse_next_read_outcome(allow_fused)? {
+                tracing::trace!("read_message: Parsed message from existing buffer");
+                return Ok(outcome);
+            }
         }
 
         // Armed ONLY while nothing of the next message has arrived. A
@@ -2282,12 +3648,7 @@ where
             self.buffer.reserve(4096);
             let read = match deadline {
                 Some((timer, at)) => {
-                    match tokio::time::timeout_at(
-                        at,
-                        tokio::io::AsyncReadExt::read_buf(&mut self.stream, &mut self.buffer),
-                    )
-                    .await
-                    {
+                    match tokio::time::timeout_at(at, self.stream.read_into_buf(&mut self.buffer)).await {
                         Ok(read) => read,
                         Err(_elapsed) => {
                             tracing::debug!("read_message: {:?} deadline expired while {:?}", timer, activity);
@@ -2295,7 +3656,7 @@ where
                         }
                     }
                 }
-                None => tokio::io::AsyncReadExt::read_buf(&mut self.stream, &mut self.buffer).await,
+                None => self.stream.read_into_buf(&mut self.buffer).await,
             };
             match read {
                 Ok(0) => {
@@ -2306,9 +3667,9 @@ where
                     tracing::trace!("read_message: Read {} bytes", n);
                     // FIRST BYTE DISARMS: the client is talking.
                     deadline = None;
-                    if let Some(msg) = FrontendMessage::parse(&mut self.buffer)? {
+                    if let Some(outcome) = self.parse_next_read_outcome(allow_fused)? {
                         tracing::trace!("read_message: Successfully parsed message after read");
-                        return Ok(ReadOutcome::Message(msg));
+                        return Ok(outcome);
                     }
                     tracing::trace!("read_message: Insufficient data for complete message, continuing");
                 }
@@ -2332,6 +3693,56 @@ where
     pub(super) async fn handle_message(&mut self, msg: FrontendMessage) -> Result<()> {
         if self.authenticated {
             match msg {
+                FrontendMessage::Query { query } => {
+                    if crate::audit::sink::active().is_none()
+                        && !self.implicit_transaction
+                        && self.transaction_status != TransactionStatus::Failed
+                        && !self.session_is_read_only()
+                    {
+                        let trimmed = pg_skip_leading_comments(&query).trim().trim_end_matches(';').trim_end();
+                        if !trimmed.contains(';') {
+                            if self.transaction_status == TransactionStatus::Idle
+                                && trimmed.eq_ignore_ascii_case("BEGIN")
+                            {
+                                self.rollback_failed_transaction_for_recovery()?;
+                                if let Err(e) = self.begin_fast_session_txn() {
+                                    return self.send_error_for_query(&e, false).await;
+                                }
+                                self.emit_pending_session_notices().await?;
+                                self.transaction_status = TransactionStatus::InTransaction;
+                                return self.send_command_complete_and_ready("BEGIN").await;
+                            }
+                            if self.transaction_status == TransactionStatus::InTransaction
+                                && (trimmed.eq_ignore_ascii_case("COMMIT") || trimmed.eq_ignore_ascii_case("END"))
+                            {
+                                let commit_res = if crate::storage::replication_wait::sync_wait_active() {
+                                    crate::storage::replication_wait::report_scope(async {
+                                        if let Err(e) = self.commit_fast_session_txn().await {
+                                            if !self.database.session_in_transaction(self.session_id) {
+                                                self.transaction_status = TransactionStatus::Idle;
+                                            }
+                                            return Err(e);
+                                        }
+                                        self.transaction_status = TransactionStatus::Idle;
+                                        self.send_command_complete_and_ready("COMMIT").await
+                                    })
+                                    .await
+                                } else {
+                                    if let Err(e) = self.commit_fast_session_txn().await {
+                                        if !self.database.session_in_transaction(self.session_id) {
+                                            self.transaction_status = TransactionStatus::Idle;
+                                        }
+                                        return Err(e);
+                                    }
+                                    self.transaction_status = TransactionStatus::Idle;
+                                    self.send_command_complete_and_ready("COMMIT").await
+                                };
+                                return commit_res;
+                            }
+                        }
+                    }
+                    return Box::pin(self.handle_message_inner(FrontendMessage::Query { query })).await;
+                }
                 FrontendMessage::Bind {
                     portal_name,
                     statement_name,
@@ -2427,6 +3838,9 @@ where
     /// (CommandComplete / RowDescription+DataRow / etc.); a **single**
     /// ReadyForQuery terminates the whole batch.
     async fn handle_query(&mut self, query: &str) -> Result<()> {
+        if !query.as_bytes().contains(&b';') {
+            return self.handle_single_query(query).await;
+        }
         let statements = pg_split_sql_respecting_quotes(query);
         if statements.len() <= 1 {
             return self.handle_single_query(query).await;
@@ -3127,10 +4541,11 @@ where
         self.catalog = PgCatalog::with_database(Arc::clone(&placeholder));
         self.local_wire_cache.clear();
         let engine = placeholder.storage.instance_id();
+        self.session_handles = placeholder.session_handles(self.session_id);
         self.database = placeholder;
         self.transaction_status = TransactionStatus::Idle;
         self.implicit_transaction = false;
-        self.attach_notify_mailbox();
+        self.notify_mailbox = None;
         self.publish_origin();
         // Spec P5.2 §8.A: the store is let go of (both handles above were
         // replaced): the promotion stops counting this session as a holder.
@@ -3228,8 +4643,57 @@ where
         // here, once, for classification and execution alike; a statement that
         // is only comments becomes empty and is answered EmptyQueryResponse.
         let query = pg_skip_leading_comments(query);
+        self.maybe_attach_notify_mailbox_for_sql(query);
         if self.reject_guarded_standby_statement(query, false).await? {
             return Ok(());
+        }
+        if self.transaction_status != TransactionStatus::Failed {
+            let trimmed_semi = query.trim().trim_end_matches(';').trim_end();
+            if !self.implicit_transaction
+                && self.transaction_status == TransactionStatus::Idle
+                && trimmed_semi.eq_ignore_ascii_case("BEGIN")
+            {
+                self.rollback_failed_transaction_for_recovery()?;
+                if let Err(e) = self.begin_fast_session_txn() {
+                    return self.send_error_for_query(&e, false).await;
+                }
+                self.emit_pending_session_notices().await?;
+                self.transaction_status = TransactionStatus::InTransaction;
+                return self.send_command_complete_and_ready("BEGIN").await;
+            }
+            if self.transaction_status == TransactionStatus::InTransaction
+                && (trimmed_semi.eq_ignore_ascii_case("COMMIT") || trimmed_semi.eq_ignore_ascii_case("END"))
+            {
+                if let Err(e) = self.commit_fast_session_txn().await {
+                    if !self.database.session_in_transaction(self.session_id) {
+                        self.transaction_status = TransactionStatus::Idle;
+                    }
+                    return Err(e);
+                }
+                self.transaction_status = TransactionStatus::Idle;
+                return self.send_command_complete_and_ready("COMMIT").await;
+            }
+        }
+        if self.transaction_status != TransactionStatus::Failed
+            && matches!(query.as_bytes().first().copied(), Some(b'S' | b's' | b'R' | b'r'))
+        {
+            let scoped = self.session_handles.as_ref().map(|h| h.1.as_ref());
+            if let Some(res) = self
+                .database
+                .try_fast_plain_session_guc_scoped(self.session_id, scoped, query)
+            {
+                match res {
+                    Ok(tag) => return self.send_command_complete_and_ready(tag).await,
+                    Err(e) => {
+                        self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if let Some(fast_res) = self.try_handle_simple_fast_query(query).await {
+            return fast_res;
         }
         // Spec P5.2 §2: answered by this session, never the evaluator.
         if let Some(call) = parse_pg_promote(query) {
@@ -3535,10 +4999,22 @@ where
                 // session-less funnel, whose per-statement backend is the HANDLE's,
                 // so the write would land on a slot shared by every embedded and
                 // REST caller instead of on this connection.
-                if let Err(e) = self.database.try_handle_session_guc(self.session_id, trimmed) {
-                    self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
-                        .await?;
-                    return Ok(());
+                match self.database.try_handle_session_guc(self.session_id, trimmed) {
+                    Ok(Some(_))
+                        if !super::wire_format::is_wire_format_guc_statement(trimmed)
+                            && !EmbeddedDatabase::is_application_name_statement(trimmed)
+                            && !EmbeddedDatabase::is_timeout_guc_statement(trimmed)
+                            && Self::readonly_shard_param_set_error(trimmed).is_none() =>
+                    {
+                        self.send_command_complete_and_ready("SET").await?;
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                            .await?;
+                        return Ok(());
+                    }
                 }
             } else if EmbeddedDatabase::is_fk_setting_statement(trimmed) {
                 // The remaining FK knobs (`fk_validation`, `foreign_key_checks`)
@@ -3628,19 +5104,23 @@ where
             self.send_reset_parameter_statuses_and_complete("RESET").await?;
             self.send_ready_for_query().await?;
             return Ok(());
-        } else if starts_with_icase(trimmed, "RESET ")
-            && matches!(
-                trimmed[6..]
-                    .trim()
-                    .trim_end_matches(';')
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "role" | "session authorization" | "session_authorization"
-            )
-        {
+        } else if starts_with_icase(trimmed, "RESET ") && {
+            let mut words = trimmed
+                .get(6..)
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(';')
+                .split_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some(w1), None, None) => {
+                    w1.eq_ignore_ascii_case("role") || w1.eq_ignore_ascii_case("session_authorization")
+                }
+                (Some(w1), Some(w2), None) => {
+                    w1.eq_ignore_ascii_case("session") && w2.eq_ignore_ascii_case("authorization")
+                }
+                _ => false,
+            }
+        } {
             // `RESET ROLE` / `RESET SESSION AUTHORIZATION`: back to the role
             // this session authenticated as.
             if let Err(e) = self.database.execute_for_session(self.session_id, trimmed) {
@@ -3747,8 +5227,7 @@ where
                     .await?;
                 return Ok(());
             }
-            self.send_command_complete("RESET").await?;
-            self.send_ready_for_query().await?;
+            self.send_command_complete_and_ready("RESET").await?;
             return Ok(());
         } else if starts_with_icase(trimmed, "RESET ") && EmbeddedDatabase::is_timeout_guc_statement(trimmed) {
             // GH#28: RESET idle_session_timeout / idle_in_transaction_session_timeout
@@ -4492,7 +5971,7 @@ where
     /// Send query results: ONE wire plan (`codec::wire_plan`) feeds both the
     /// RowDescription and every DataRow, so the advertised type and the
     /// encoded text form of each column come from the same premise (GH#23).
-    async fn send_query_result(&mut self, schema: &Schema, rows: &[Tuple]) -> Result<()> {
+    pub(super) async fn send_query_result(&mut self, schema: &Schema, rows: &[Tuple]) -> Result<()> {
         let tag = format!("SELECT {}", rows.len());
         self.send_query_result_tagged(schema, rows, &tag).await
     }
@@ -5343,7 +6822,7 @@ where
     /// form only where a declared type changes it — today the `timestamptz`
     /// zone suffix; every other arm is the value's natural rendering.
     #[allow(clippy::indexing_slicing)] // length_pos and count_pos are set by us, always valid
-    fn encode_data_row_direct(&mut self, tuple: &Tuple, plan: &[super::codec::ColumnCodec]) {
+    pub(super) fn encode_data_row_direct(&mut self, tuple: &Tuple, plan: &[super::codec::ColumnCodec]) {
         self.write_buf.put_u8(b'D');
 
         // Reserve space for message length (4 bytes) — will be backpatched
@@ -5519,6 +6998,16 @@ where
             .map_err(|e| Error::network(format!("Failed to flush stream: {}", e)))
     }
 
+    /// Write `self.write_buf` directly via [`WireStreamIo`] (skipping `BufWriter` copy
+    /// and syscall flush when non-blocking `try_write` drains the entire frame).
+    #[inline]
+    pub(super) async fn write_buf_and_flush(&mut self) -> Result<()> {
+        self.stream
+            .write_frame_and_flush(&self.write_buf)
+            .await
+            .map_err(|e| Error::network(format!("Failed to send message: {e}")))
+    }
+
     /// Send authentication OK
     async fn send_auth_ok(&mut self) -> Result<()> {
         self.send_message(BackendMessage::Authentication(AuthenticationMessage::Ok))
@@ -5661,7 +7150,7 @@ where
         Ok(())
     }
 
-    async fn send_ready_for_query(&mut self) -> Result<()> {
+    pub(super) async fn send_ready_for_query(&mut self) -> Result<()> {
         // Multi-statement simple query mode: suppress intra-batch
         // ReadyForQuery so the client sees exactly one at the end.
         if self.suppress_ready_for_query {
@@ -5679,11 +7168,7 @@ where
             status: self.transaction_status,
         }
         .encode(&mut self.write_buf);
-        self.stream
-            .write_all(&self.write_buf)
-            .await
-            .map_err(|e| Error::network(format!("Failed to send message: {}", e)))?;
-        self.flush().await
+        self.write_buf_and_flush().await
     }
 
     fn readonly_shard_param_set_error(trimmed: &str) -> Option<String> {
@@ -5721,12 +7206,22 @@ where
         Ok(())
     }
 
-    fn encode_changed_shard_parameter_status(&mut self) {
+    pub(super) fn encode_changed_shard_parameter_status(&mut self) {
+        thread_local! {
+            static REFRESH_TICK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
         let Some((prev_role, prev_epoch, prev_writable, prev_map_ver)) = self.last_reported_shard_status else {
             return;
         };
         let st = self.database.storage.shard_state();
-        st.refresh_if_stale(&self.database.storage);
+        let should_refresh = REFRESH_TICK.with(|c| {
+            let next = c.get().wrapping_add(1) & 63;
+            c.set(next);
+            next == 1
+        });
+        if should_refresh {
+            st.refresh_if_stale(&self.database.storage);
+        }
         let cur_role = st.role_code.load(std::sync::atomic::Ordering::Acquire);
         let cur_epoch = st.authority_epoch.load(std::sync::atomic::Ordering::Acquire);
         let cur_writable = st.writable.load(std::sync::atomic::Ordering::Acquire);
@@ -5789,6 +7284,20 @@ where
             .and_then(|pid| crate::notify::hub().mailbox(pid));
     }
 
+    #[inline]
+    pub(super) fn maybe_attach_notify_mailbox_for_sql(&mut self, sql: &str) {
+        if self.notify_mailbox.is_some() {
+            return;
+        }
+        let b = sql.as_bytes();
+        if b.windows(6).any(|w| w.eq_ignore_ascii_case(b"listen"))
+            || b.windows(4).any(|w| w.eq_ignore_ascii_case(b"call"))
+            || b.windows(2).any(|w| w.eq_ignore_ascii_case(b"do"))
+        {
+            self.attach_notify_mailbox();
+        }
+    }
+
     /// GH#40: write every notification waiting for this connection as a
     /// NotificationResponse — outside a transaction block only. One atomic
     /// load when nothing is waiting. Does not flush; says whether it wrote.
@@ -5812,6 +7321,26 @@ where
         Ok(wrote)
     }
 
+    /// Encode any waiting LISTEN notifications into `self.write_buf` when outside
+    /// a transaction block (single atomic load when empty).
+    pub(super) fn encode_pending_notifications_into_write_buf(&mut self) {
+        if self.transaction_status != TransactionStatus::Idle {
+            return;
+        }
+        let Some(mailbox) = self.notify_mailbox.as_ref() else {
+            return;
+        };
+        let pending = mailbox.take();
+        for notification in pending {
+            BackendMessage::NotificationResponse {
+                process_id: notification.sender_pid,
+                channel: notification.channel,
+                payload: notification.payload,
+            }
+            .encode(&mut self.write_buf);
+        }
+    }
+
     /// Send command complete
     /// Drain any notices the engine queued for this session and emit them to the
     /// client as `NoticeResponse`.
@@ -5822,7 +7351,31 @@ where
     /// snapshot isolation is told so, naming write skew, rather than being left
     /// to believe it got serializability. Without this drain the warning reaches
     /// only the server log — i.e. everyone except the person who asked.
+    #[inline]
+    pub(super) fn begin_fast_session_txn(&self) -> Result<()> {
+        match &self.session_handles {
+            Some(handles) => self
+                .database
+                .begin_transaction_for_session_with_handles(self.session_id, handles),
+            None => self.database.begin_transaction_for_session(self.session_id),
+        }
+    }
+
+    pub(super) async fn commit_fast_session_txn(&self) -> Result<()> {
+        match &self.session_handles {
+            Some(handles) => {
+                self.database
+                    .commit_transaction_for_session_with_handles_async(self.session_id, handles)
+                    .await
+            }
+            None => self.database.commit_transaction_for_session(self.session_id),
+        }
+    }
+
     pub(super) async fn emit_pending_session_notices(&mut self) -> Result<()> {
+        if !self.database.has_session_notices(self.session_id) {
+            return Ok(());
+        }
         for notice in self.database.take_session_notices(self.session_id) {
             self.send_message(BackendMessage::NoticeResponse {
                 severity: notice.severity,
@@ -5857,33 +7410,80 @@ where
     }
 
     pub(super) async fn send_command_complete_and_ready(&mut self, tag: &str) -> Result<()> {
+        self.send_command_complete_and_ready_with_close(tag, false).await
+    }
+
+    /// Encode an optional `CloseComplete`, `CommandComplete(tag)`, and `ReadyForQuery`
+    /// into a single flushed frame on the connection writer.
+    pub(super) async fn send_command_complete_and_ready_with_close(
+        &mut self,
+        tag: &str,
+        had_close: bool,
+    ) -> Result<()> {
         if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
             return Err(Error::transaction(unconfirmed));
         }
-        if !self.suppress_ready_for_query
-            && !crate::session::scoped::statement_notices_pending()
-            && (self.transaction_status != TransactionStatus::Idle || self.notify_mailbox.is_none())
-        {
+        if !self.suppress_ready_for_query && !crate::session::scoped::statement_notices_pending() {
             let frame_len = 4usize.saturating_add(tag.len()).saturating_add(1);
             if let Ok(frame_len_i32) = i32::try_from(frame_len) {
                 self.write_buf.clear();
+                if had_close {
+                    self.write_buf.extend_from_slice(b"3\x00\x00\x00\x04");
+                }
                 self.write_buf.put_u8(BackendMessageType::CommandComplete as u8);
                 self.write_buf.put_i32(frame_len_i32);
                 self.write_buf.extend_from_slice(tag.as_bytes());
                 self.write_buf.put_u8(0);
+                self.encode_pending_notifications_into_write_buf();
                 self.encode_changed_shard_parameter_status();
                 self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
                 self.write_buf.put_i32(5);
                 self.write_buf.put_u8(self.transaction_status as u8);
+                return self.write_buf_and_flush().await;
+            }
+        }
+        if had_close {
+            self.send_message(BackendMessage::CloseComplete).await?;
+        }
+        self.send_command_complete(tag).await?;
+        self.send_ready_for_query().await
+    }
+
+    /// Encode a single 1-column text `DataRow` + `CommandComplete` directly into
+    /// `write_buf` in one write (used by extended `SHOW <param>`).
+    pub(super) async fn send_single_text_row_and_complete(&mut self, value: &str, tag: &str) -> Result<()> {
+        if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
+            return Err(Error::transaction(unconfirmed));
+        }
+        let val_bytes = value.as_bytes();
+        if let (Ok(val_len), Ok(row_len), Ok(cmd_len)) = (
+            i32::try_from(val_bytes.len()),
+            i32::try_from(10usize.saturating_add(val_bytes.len())),
+            i32::try_from(4usize.saturating_add(tag.len()).saturating_add(1)),
+        ) {
+            if !crate::session::scoped::statement_notices_pending() {
+                self.write_buf.clear();
+                self.write_buf.put_u8(b'D');
+                self.write_buf.put_i32(row_len);
+                self.write_buf.put_i16(1);
+                self.write_buf.put_i32(val_len);
+                self.write_buf.extend_from_slice(val_bytes);
+                self.write_buf.put_u8(BackendMessageType::CommandComplete as u8);
+                self.write_buf.put_i32(cmd_len);
+                self.write_buf.extend_from_slice(tag.as_bytes());
+                self.write_buf.put_u8(0);
                 self.stream
                     .write_all(&self.write_buf)
                     .await
                     .map_err(|e| Error::network(format!("Failed to send message: {}", e)))?;
-                return self.flush().await;
+                return Ok(());
             }
         }
-        self.send_command_complete(tag).await?;
-        self.send_ready_for_query().await
+        let schema = Schema::new(vec![crate::Column::new("value", crate::DataType::Text)]);
+        let rows = [Tuple::new(vec![Value::String(value.to_string())])];
+        let plan = super::codec::wire_plan(&schema, &[]);
+        self.send_data_rows_with_formats(&rows, &plan).await?;
+        self.send_command_complete(tag).await
     }
 
     /// Send error response (ErrorResponse only, no trailing ReadyForQuery)
@@ -5981,7 +7581,7 @@ where
         self.send_error_for_query_with_sql(error, wait_for_sync, None).await
     }
 
-    async fn send_error_for_query_with_sql(
+    pub(super) async fn send_error_for_query_with_sql(
         &mut self,
         error: &Error,
         wait_for_sync: bool,
@@ -6061,19 +7661,24 @@ where
     /// Atomically consume any pending cancellation signal (`CancelRequest` or
     /// `SELECT pg_cancel_backend(pid)`) for this connection.
     pub(super) fn take_cancel_flag(&self) -> bool {
-        let local_cancelled = self
-            .cancel_requested
-            .as_ref()
-            .is_some_and(|f| f.swap(false, std::sync::atomic::Ordering::AcqRel));
-        let session_cancelled = self
-            .database
-            .session_manager
-            .get_session(self.session_id)
-            .is_ok_and(|s| s.read().scoped.take_cancel_request());
+        let local_cancelled = self.cancel_requested.as_ref().is_some_and(|f| {
+            f.load(std::sync::atomic::Ordering::Acquire) && f.swap(false, std::sync::atomic::Ordering::AcqRel)
+        });
+        let session_cancelled = if let Some(handles) = &self.session_handles {
+            handles.1.take_cancel_request()
+        } else {
+            self.database
+                .session_manager
+                .get_session(self.session_id)
+                .is_ok_and(|s| s.read().scoped.take_cancel_request())
+        };
         local_cancelled || session_cancelled
     }
 
     pub(super) fn session_wire_format(&self) -> crate::session::scoped::WireFormatSettings {
+        if let Some(handles) = &self.session_handles {
+            return handles.1.wire_format();
+        }
         self.database
             .session_manager
             .get_session(self.session_id)
@@ -6083,6 +7688,9 @@ where
     }
 
     pub(super) fn session_wire_format_if_nondefault(&self) -> Option<crate::session::scoped::WireFormatSettings> {
+        if let Some(handles) = &self.session_handles {
+            return handles.1.wire_format_if_nondefault();
+        }
         self.database
             .session_manager
             .get_session(self.session_id)
@@ -6135,9 +7743,14 @@ where
                 return Ok((param_lower, val));
             }
         }
-        let wf = self.session_wire_format();
-        if let Some(ans) = super::wire_format::show_wire_format_guc(&param_lower, &wf) {
-            return Ok(ans);
+        if matches!(
+            param_lower.as_str(),
+            "datestyle" | "timezone" | "intervalstyle" | "client_encoding"
+        ) {
+            let wf = self.session_wire_format();
+            if let Some(ans) = super::wire_format::show_wire_format_guc(&param_lower, &wf) {
+                return Ok(ans);
+            }
         }
         self.resolve_session_show_parameter(param_clean)
     }
@@ -6148,7 +7761,7 @@ where
         }
     }
 
-    fn rollback_failed_transaction_for_recovery(&mut self) -> Result<()> {
+    pub(super) fn rollback_failed_transaction_for_recovery(&mut self) -> Result<()> {
         if self.transaction_status == TransactionStatus::Failed {
             if self.database.session_in_transaction(self.session_id) {
                 self.database.rollback_transaction_for_session(self.session_id)?;
@@ -6594,18 +8207,25 @@ where
                         return Ok((lower, val));
                     }
                 }
-                match Self::resolve_show_parameter(param) {
-                    Ok(pair) => return Ok(pair),
-                    Err(unknown) => match self
-                        .database
-                        .session_show_guc(self.session_id, &lower)
-                        // v07.2: a server-level name (`shared_buffers`, ...) the
-                        // embedded path always answered, and the wire gave 42704.
-                        .or_else(|| self.database.server_show_value(&lower))
-                    {
-                        Some(value) => value,
-                        None => return Err(unknown),
-                    },
+                let canonical = match lower.as_str() {
+                    "transaction isolation level" => "transaction_isolation",
+                    "time zone" => "timezone",
+                    other => other,
+                };
+                if let Some(value) = crate::sql::params::fixed_value(canonical) {
+                    return Ok((lower, value));
+                }
+                if lower == "search_path" {
+                    return Ok((lower, "\"$user\", public".to_string()));
+                }
+                let guc_val = match self.session_handles.as_ref() {
+                    Some(handles) => self.database.session_show_guc_with_scoped(&handles.1, &lower),
+                    None => self.database.session_show_guc(self.session_id, &lower),
+                }
+                .or_else(|| self.database.server_show_value(&lower));
+                match guc_val {
+                    Some(value) => value,
+                    None => return Self::resolve_show_parameter(param),
                 }
             }
         };
@@ -6800,7 +8420,7 @@ where
         match target {
             DeallocateTarget::All => {
                 self.prepared_statements.clear_named_statements()?;
-                self.database.execute_for_session(self.session_id, "DEALLOCATE ALL")?;
+                self.database.deallocate_sql_for_session(self.session_id, None)?;
                 Ok("DEALLOCATE ALL")
             }
             DeallocateTarget::Bare(name) | DeallocateTarget::Quoted(name) => {
@@ -6824,13 +8444,18 @@ where
                 for spelling in &spellings {
                     // The engine keys SQL `PREPARE` names by their spelling in
                     // the statement (quotes included), so ask it the same way.
-                    let sql = if is_bare {
-                        format!("DEALLOCATE {spelling}")
+                    let key_name;
+                    let target_name = if is_bare {
+                        spelling.as_str()
                     } else {
-                        format!("DEALLOCATE \"{}\"", spelling.replace('"', "\"\""))
+                        key_name = format!("\"{}\"", spelling.replace('"', "\"\""));
+                        key_name.as_str()
                     };
-                    match self.database.execute_for_session(self.session_id, &sql) {
-                        Ok(_) => {
+                    match self
+                        .database
+                        .deallocate_sql_for_session(self.session_id, Some(target_name))
+                    {
+                        Ok(()) => {
                             engine_removed = true;
                             break;
                         }
@@ -7070,7 +8695,7 @@ pub(super) fn tuple_to_pg_values(tuple: &Tuple) -> Vec<Option<Vec<u8>>> {
 /// value is widened to the advertised width, and a value the declared type
 /// cannot represent is an error (22P03 on the wire) — never bytes of another
 /// width, never a one-cell downgrade to text.
-fn estimate_raw_tuple_bytes(tuple: &Tuple) -> usize {
+pub(super) fn estimate_raw_tuple_bytes(tuple: &Tuple) -> usize {
     tuple.values.iter().fold(6usize, |acc, v| match v {
         Value::String(s) => acc.saturating_add(4).saturating_add(s.len()),
         Value::Bytes(b) => acc.saturating_add(4).saturating_add(b.len()),
@@ -9675,6 +11300,10 @@ mod failed_transaction_state_tests {
 
     fn test_handler(db: Arc<EmbeddedDatabase>) -> (PgConnectionHandler<DuplexStream>, DuplexStream) {
         let (stream, client) = tokio::io::duplex(4096);
+        let session_id = db
+            .create_wire_session("pg_wire_test")
+            .expect("wire session creation is infallible");
+        let session_handles = db.session_handles(session_id);
         (
             PgConnectionHandler {
                 admin: crate::admin::SessionOrigin::tcp(false),
@@ -9688,10 +11317,9 @@ mod failed_transaction_state_tests {
                 session_ticket: None,
                 cancel_requested: None,
                 terminating: None,
-                session_id: db
-                    .create_wire_session("pg_wire_test")
-                    .expect("wire session creation is infallible"),
+                session_id,
                 database: db.clone(),
+                session_handles,
                 auth_manager: Arc::new(AuthManager::new(AuthMethod::Trust)),
                 catalog: PgCatalog::with_database(db),
                 prepared_statements: PreparedStatementManager::new(),
@@ -9829,6 +11457,10 @@ mod show_branches_wire_tests {
 
     fn test_handler(db: Arc<EmbeddedDatabase>) -> (PgConnectionHandler<DuplexStream>, DuplexStream) {
         let (stream, client) = tokio::io::duplex(4096);
+        let session_id = db
+            .create_wire_session("pg_wire_test")
+            .expect("wire session creation is infallible");
+        let session_handles = db.session_handles(session_id);
         (
             PgConnectionHandler {
                 admin: crate::admin::SessionOrigin::tcp(false),
@@ -9842,10 +11474,9 @@ mod show_branches_wire_tests {
                 session_ticket: None,
                 cancel_requested: None,
                 terminating: None,
-                session_id: db
-                    .create_wire_session("pg_wire_test")
-                    .expect("wire session creation is infallible"),
+                session_id,
                 database: db.clone(),
+                session_handles,
                 auth_manager: Arc::new(AuthManager::new(AuthMethod::Trust)),
                 catalog: PgCatalog::with_database(db),
                 prepared_statements: PreparedStatementManager::new(),
@@ -10496,6 +12127,10 @@ mod md5_auth_wire_tests {
         auth: AuthManager,
     ) -> (PgConnectionHandler<DuplexStream>, DuplexStream) {
         let (stream, client) = tokio::io::duplex(4096);
+        let session_id = db
+            .create_wire_session("pg_wire_test")
+            .expect("wire session creation is infallible");
+        let session_handles = db.session_handles(session_id);
         (
             PgConnectionHandler {
                 admin: crate::admin::SessionOrigin::tcp(false),
@@ -10509,10 +12144,9 @@ mod md5_auth_wire_tests {
                 session_ticket: None,
                 cancel_requested: None,
                 terminating: None,
-                session_id: db
-                    .create_wire_session("pg_wire_test")
-                    .expect("wire session creation is infallible"),
+                session_id,
                 database: db.clone(),
+                session_handles,
                 auth_manager: Arc::new(auth),
                 catalog: PgCatalog::with_database(db),
                 prepared_statements: PreparedStatementManager::new(),

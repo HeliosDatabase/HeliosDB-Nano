@@ -15310,3 +15310,27 @@ async fn as_of_timestamp_parameter_is_described_as_timestamptz() {
         .collect();
     assert_eq!(oids, vec![1184, 23]);
 }
+
+/// Adversarial fix (Slice 10A/10B): literal-normalized SELECT queries have 0 client
+/// parameters and must reject non-empty Bind parameter arrays instead of silently discarding them.
+#[tokio::test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+async fn normalized_select_bind_rejects_unexpected_parameters() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE norm_bind_t (id INT PRIMARY KEY, v INT)")
+        .expect("create");
+    db.execute("INSERT INTO norm_bind_t VALUES (42, 7)").expect("insert");
+    let (mut handler, _client) = test_handler(db);
+    handler
+        .handle_parse_extended("nb".into(), "SELECT v FROM norm_bind_t WHERE id = 42".into(), vec![])
+        .await
+        .expect("parse normalized select");
+    let err = handler
+        .handle_bind_extended("".into(), "nb".into(), vec![0], vec![Some(b"99".to_vec())], vec![])
+        .await
+        .expect_err("binding 1 param to 0-param normalized query must error");
+    assert!(
+        err.to_string().contains("Parameter count mismatch: expected 0, got 1"),
+        "unexpected error message: {err}"
+    );
+}

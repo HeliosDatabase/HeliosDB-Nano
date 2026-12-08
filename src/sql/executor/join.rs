@@ -7,7 +7,19 @@
 use super::{Executor, PhysicalOperator, TimeoutContext};
 use crate::{Error, Result, Schema, Tuple};
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+#[inline]
+fn inlj_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var("HELIOS_INLJ_OFF").is_ok())
+}
+
+#[inline]
+fn hashjoin_build_right_forced() -> bool {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| std::env::var("HELIOS_HASHJOIN_BUILD_RIGHT").is_ok())
+}
 
 /// Nested loop join operator
 ///
@@ -2684,40 +2696,54 @@ pub(super) fn handle_join(
         )));
     }
 
-    let left_rows = estimate_hash_join_rows(executor, left);
-    let right_rows = estimate_hash_join_rows(executor, right);
+    let mut left_rows_opt: Option<Option<usize>> = None;
+    let mut right_rows_opt: Option<Option<usize>> = None;
+
+    if let Some(condition) = on {
+        let is_equi = extract_equi_columns(condition).is_some();
+        if is_equi
+            && matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left)
+            && is_plain_scan_like(right)
+        {
+            let probe_rows = estimate_index_nested_loop_probe_rows(executor, left);
+            let fast_inlj = probe_rows.is_some_and(|l| !inlj_disabled() && l <= 128);
+            let try_inlj = if fast_inlj {
+                true
+            } else {
+                let lr = *left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
+                let rr = *right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
+                should_try_index_nested_loop_join(probe_rows.or(lr), rr)
+            };
+            if try_inlj {
+                if let Some(join_op) = try_index_nested_loop_join(executor, left, right, join_type, condition)? {
+                    return Ok(join_op);
+                }
+            }
+        }
+        if is_equi && matches!(join_type, crate::sql::JoinType::Inner) && is_plain_scan_like(left) {
+            let lr = *left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
+            let rr = *right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
+            let inlj_right_rows = estimate_index_nested_loop_probe_rows(executor, right).or(rr);
+            let allow_commuted = should_try_index_nested_loop_join(inlj_right_rows, lr)
+                || (scan_is_materialized_cte(executor, right) && inlj_right_rows.is_some_and(|r| r <= 256));
+            if allow_commuted {
+                if let Some(join_op) =
+                    try_commuted_inner_index_nested_loop_join(executor, left, right, join_type, condition)?
+                {
+                    return Ok(join_op);
+                }
+            }
+        }
+    }
+
+    let left_rows = *left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
+    let right_rows = *right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
     // Diagnostic kill switch for A/B perf runs. Build left only when it is
     // much smaller; otherwise keep the left side as the probe stream, which is
     // faster for common filtered one-to-many joins.
     let build_left_for_inner = matches!(join_type, crate::sql::JoinType::Inner)
-        && std::env::var("HELIOS_HASHJOIN_BUILD_RIGHT").is_err()
+        && !hashjoin_build_right_forced()
         && should_build_left_for_inner(left_rows, right_rows);
-
-    if let Some(condition) = on {
-        let inlj_left_rows = if matches!(join_type, crate::sql::JoinType::Inner) {
-            estimate_index_nested_loop_probe_rows(executor, left).or(left_rows)
-        } else {
-            left_rows
-        };
-        // GH#29 (c7, n3): gate on what the index nested loop can actually
-        // EXECUTE, not on the syntax split. It probes ONE indexed column
-        // equality and has nowhere to apply a second term, so the whole ON
-        // condition must be that one plain `Column = Column` equality —
-        // `extract_equi_columns` is precisely that test, and it is the test
-        // `try_index_nested_loop_join` applies internally. Candidate 6 gated
-        // on `residual_part.is_none()`, i.e. "every term is an `=`", and so
-        // dispatched every compound all-equality ON into a call that could
-        // only decline it.
-        if extract_equi_columns(condition).is_some()
-            && matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left)
-            && should_try_index_nested_loop_join(inlj_left_rows, right_rows)
-            && is_plain_scan_like(right)
-        {
-            if let Some(join_op) = try_index_nested_loop_join(executor, left, right, join_type, condition)? {
-                return Ok(join_op);
-            }
-        }
-    }
 
     let left_op = executor.plan_to_operator(left)?;
     let right_op = executor.plan_to_operator(right)?;
@@ -2857,7 +2883,7 @@ pub(super) fn handle_projected_join(
     else {
         return Ok(None);
     };
-    if *lateral || !matches!(join_type, crate::sql::JoinType::Inner) {
+    if *lateral || !matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left) {
         return Ok(None);
     }
 
@@ -2880,30 +2906,68 @@ pub(super) fn handle_projected_join(
         }
     }
 
-    let left_rows = estimate_hash_join_rows(executor, left);
-    let right_rows = estimate_hash_join_rows(executor, right);
-    let build_left_for_inner =
-        std::env::var("HELIOS_HASHJOIN_BUILD_RIGHT").is_err() && should_build_left_for_inner(left_rows, right_rows);
+    let mut left_rows_opt: Option<Option<usize>> = None;
+    let mut right_rows_opt: Option<Option<usize>> = None;
 
-    let inlj_left_rows = estimate_index_nested_loop_probe_rows(executor, left).or(left_rows);
-    if inlj_condition
-        && post_join_predicate.is_none()
-        && should_try_index_nested_loop_join(inlj_left_rows, right_rows)
-        && is_plain_scan_like(right)
-    {
-        if let Some(join_op) = try_index_nested_loop_join(executor, left, right, join_type, condition)? {
-            let timeout_ctx = executor.timeout_ctx();
-            let project_op = super::project::ProjectOperator::new(
-                join_op,
-                exprs.to_vec(),
-                aliases.to_vec(),
-                false,
-                executor.parameters().to_vec(),
-            )
-            .with_timeout(timeout_ctx);
-            return Ok(Some(Box::new(project_op)));
+    if inlj_condition && post_join_predicate.is_none() && is_plain_scan_like(right) {
+        let probe_rows = estimate_index_nested_loop_probe_rows(executor, left);
+        let fast_inlj = probe_rows.is_some_and(|l| !inlj_disabled() && l <= 128);
+        let try_inlj = if fast_inlj {
+            true
+        } else {
+            let lr = *left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
+            let rr = *right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
+            should_try_index_nested_loop_join(probe_rows.or(lr), rr)
+        };
+        if try_inlj {
+            if let Some(join_op) = try_index_nested_loop_join_with_projection(
+                executor,
+                left,
+                right,
+                join_type,
+                condition,
+                Some((exprs, aliases)),
+            )? {
+                return Ok(Some(join_op));
+            }
         }
     }
+    if inlj_condition
+        && post_join_predicate.is_none()
+        && matches!(join_type, crate::sql::JoinType::Inner)
+        && is_plain_scan_like(left)
+    {
+        let lr = *left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
+        let rr = *right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
+        let inlj_right_rows = estimate_index_nested_loop_probe_rows(executor, right).or(rr);
+        let allow_commuted = should_try_index_nested_loop_join(inlj_right_rows, lr)
+            || (scan_is_materialized_cte(executor, right) && inlj_right_rows.is_some_and(|r| r <= 256));
+        if allow_commuted {
+            if let Some(join_op) =
+                try_commuted_inner_index_nested_loop_join(executor, left, right, join_type, condition)?
+            {
+                let timeout_ctx = executor.timeout_ctx();
+                let project_op = super::project::ProjectOperator::new(
+                    join_op,
+                    exprs.to_vec(),
+                    aliases.to_vec(),
+                    false,
+                    executor.parameters().to_vec(),
+                )
+                .with_timeout(timeout_ctx);
+                return Ok(Some(Box::new(project_op)));
+            }
+        }
+    }
+    if !matches!(join_type, crate::sql::JoinType::Inner) {
+        return Ok(None);
+    }
+
+    let left_rows = *left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
+    let right_rows = *right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
+    let build_left_for_inner = matches!(join_type, crate::sql::JoinType::Inner)
+        && !hashjoin_build_right_forced()
+        && should_build_left_for_inner(left_rows, right_rows);
 
     let compact_plans = equi_part
         .as_ref()
@@ -3010,16 +3074,47 @@ pub(super) fn handle_projected_join(
 
     let equi = equi.ok_or_else(|| Error::query_execution("projected hash join planned with no key"))?;
 
-    let mut projection = Vec::with_capacity(exprs.len());
+    let mut direct_projection = Some(Vec::with_capacity(exprs.len()));
     for expr in exprs {
-        let crate::sql::LogicalExpr::Column { table, name } = expr else {
-            return Ok(None);
-        };
-        let Some(idx) = combined_schema.get_qualified_column_index(table.as_deref(), name) else {
-            return Ok(None);
-        };
-        projection.push(idx);
+        if let crate::sql::LogicalExpr::Column { table, name } = expr {
+            if let Some(idx) = combined_schema.get_qualified_column_index(table.as_deref(), name) {
+                if let Some(ref mut proj) = direct_projection {
+                    proj.push(idx);
+                }
+                continue;
+            }
+        }
+        direct_projection = None;
+        break;
     }
+
+    let Some(projection) = direct_projection else {
+        let join_op: Box<dyn PhysicalOperator> = Box::new(HashJoinOperator::new_with_keys(
+            left_op,
+            right_op,
+            crate::sql::JoinType::Inner,
+            Some(equi),
+            None,
+            executor.parameters().to_vec(),
+            PreboundJoinKeys {
+                direct_key_indices,
+                bound_key_pairs,
+                keys_cover_condition: true,
+            },
+            build_side,
+            memory_limit,
+            timeout_ctx.clone(),
+        )?);
+        let project_op = super::project::ProjectOperator::new(
+            join_op,
+            exprs.to_vec(),
+            aliases.to_vec(),
+            false,
+            executor.parameters().to_vec(),
+        )
+        .with_timeout(timeout_ctx);
+        return Ok(Some(Box::new(project_op)));
+    };
 
     use crate::sql::TypeInference;
     let output_schema = Arc::new(Schema {
@@ -3051,11 +3146,20 @@ pub(super) fn handle_projected_join(
 
 fn estimate_hash_join_rows(executor: &Executor<'_>, plan: &crate::sql::LogicalPlan) -> Option<usize> {
     match plan {
-        crate::sql::LogicalPlan::Scan { table_name, .. } => executor.storage()?.count_table_rows(table_name).ok(),
+        crate::sql::LogicalPlan::Scan { table_name, .. } => {
+            if let Some(cte) = executor.get_cte(table_name) {
+                return Some(cte.tuples.len());
+            }
+            executor.storage()?.count_table_rows(table_name).ok()
+        }
         crate::sql::LogicalPlan::FilteredScan {
             table_name, predicate, ..
         } => {
-            let rows = executor.storage()?.count_table_rows(table_name).ok()?;
+            let rows = if let Some(cte) = executor.get_cte(table_name) {
+                cte.tuples.len()
+            } else {
+                executor.storage()?.count_table_rows(table_name).ok()?
+            };
             if predicate.is_some() {
                 Some(estimate_filtered_rows(rows))
             } else {
@@ -3116,7 +3220,7 @@ fn estimate_index_nested_loop_probe_rows(executor: &Executor<'_>, plan: &crate::
             join_type,
             on: Some(condition),
             lateral: false,
-        } if matches!(join_type, crate::sql::JoinType::Inner) => {
+        } if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left) => {
             let left_rows = estimate_index_nested_loop_probe_rows(executor, left)?;
             if left_rows > 128 || !is_plain_scan_like(right) || !right_join_key_has_index(executor, right, condition) {
                 return None;
@@ -3124,6 +3228,177 @@ fn estimate_index_nested_loop_probe_rows(executor: &Executor<'_>, plan: &crate::
             Some(left_rows.saturating_mul(8).min(128))
         }
         _ => None,
+    }
+}
+
+/// Worker-execution safety predicate for `[Project over] Join` chains whose
+/// root predicate is an equality on an indexed column and every right leg is
+/// a plain ART-indexed lookup scan. Mirrors [`try_index_nested_loop_join`].
+pub(crate) fn plan_is_bounded_inlj_chain(
+    storage: &crate::storage::StorageEngine,
+    plan: &crate::sql::LogicalPlan,
+    params: &[crate::Value],
+    bounded_leaf_rows: usize,
+    allows_table_read: impl Fn(&str) -> bool + Copy,
+    depth: usize,
+) -> bool {
+    if inlj_disabled() || depth > 4 || storage.is_branch_active() {
+        return false;
+    }
+    let pred_hits_sole_pk = |table_name: &str, schema: &Schema, predicate: &crate::sql::LogicalExpr| -> bool {
+        let crate::sql::LogicalExpr::BinaryExpr {
+            left,
+            op: crate::sql::BinaryOperator::Eq,
+            right,
+        } = predicate
+        else {
+            return false;
+        };
+        let (col_name, val_expr) = match (left.as_ref(), right.as_ref()) {
+            (crate::sql::LogicalExpr::Column { name, .. }, val) => (name, val),
+            (val, crate::sql::LogicalExpr::Column { name, .. }) => (name, val),
+            _ => return false,
+        };
+        let is_bound = match val_expr {
+            crate::sql::LogicalExpr::Literal(v) => !matches!(v, crate::Value::Null | crate::Value::Numeric(_)),
+            crate::sql::LogicalExpr::Parameter { index } => index
+                .checked_sub(1)
+                .and_then(|i| params.get(i))
+                .is_some_and(|v| !matches!(v, crate::Value::Null | crate::Value::Numeric(_))),
+            _ => false,
+        };
+        if !is_bound {
+            return false;
+        }
+        let pk_count = schema.columns.iter().filter(|c| c.primary_key).count();
+        pk_count == 1
+            && schema
+                .columns
+                .iter()
+                .any(|c| c.primary_key && c.name.eq_ignore_ascii_case(col_name))
+            && storage.art_indexes().find_column_index(table_name, col_name).is_some()
+    };
+    match plan {
+        crate::sql::LogicalPlan::Project {
+            input,
+            exprs,
+            distinct: false,
+            distinct_on: None,
+            ..
+        } if exprs.iter().all(|e| {
+            matches!(
+                e,
+                crate::sql::LogicalExpr::Column { .. }
+                    | crate::sql::LogicalExpr::BoundColumn { .. }
+                    | crate::sql::LogicalExpr::Literal(_)
+                    | crate::sql::LogicalExpr::Wildcard
+                    | crate::sql::LogicalExpr::Parameter { .. }
+            )
+        }) =>
+        {
+            plan_is_bounded_inlj_chain(storage, input, params, bounded_leaf_rows, allows_table_read, depth)
+        }
+        crate::sql::LogicalPlan::Join {
+            left,
+            right,
+            join_type: crate::sql::JoinType::Inner | crate::sql::JoinType::Left,
+            on: Some(condition),
+            lateral: false,
+        } => {
+            if !is_plain_scan_like(right) {
+                return false;
+            }
+            let Some((right_table, right_alias, right_schema)) = extract_scan_info(right) else {
+                return false;
+            };
+            if !allows_table_read(&right_table) {
+                return false;
+            }
+            let Some((left_col, right_col)) = extract_equi_columns(condition) else {
+                return false;
+            };
+            let right_join_col = if column_matches_table(&right_col, &right_table, right_alias.as_deref()) {
+                right_col.1
+            } else if column_matches_table(&left_col, &right_table, right_alias.as_deref()) {
+                left_col.1
+            } else {
+                return false;
+            };
+            if storage
+                .art_indexes()
+                .find_column_index(&right_table, &right_join_col)
+                .is_none()
+            {
+                return false;
+            }
+            let right_col_is_pk = right_schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&right_join_col))
+                .is_some_and(|c| c.primary_key);
+            if !right_col_is_pk
+                && storage
+                    .art_indexes()
+                    .pk_index_len(&right_table)
+                    .is_none_or(|n| n > 10_000)
+                && !storage.count_table_rows(&right_table).is_ok_and(|n| n <= 10_000)
+            {
+                return false;
+            }
+            plan_is_bounded_inlj_chain(storage, left, params, bounded_leaf_rows, allows_table_read, depth + 1)
+        }
+        crate::sql::LogicalPlan::Filter { input, predicate } if depth > 0 => {
+            let crate::sql::LogicalPlan::Scan {
+                table_name,
+                schema,
+                as_of: None,
+                ..
+            } = input.as_ref()
+            else {
+                return false;
+            };
+            if !allows_table_read(table_name) {
+                return false;
+            }
+            if bounded_leaf_rows >= 1 && pred_hits_sole_pk(table_name, schema, predicate) {
+                return true;
+            }
+            let Some((index, value)) =
+                super::scan::indexed_equality_lookup(storage, table_name, schema, predicate, params)
+            else {
+                return false;
+            };
+            if matches!(value, crate::Value::Null | crate::Value::Numeric(_)) {
+                return false;
+            }
+            let key = crate::storage::art_manager::ArtIndexManager::encode_key_from_values(std::iter::once(&value));
+            storage.art_indexes().index_get_all(&index, &key).len() <= bounded_leaf_rows
+        }
+        crate::sql::LogicalPlan::FilteredScan {
+            table_name,
+            schema,
+            predicate: Some(predicate),
+            as_of: None,
+            ..
+        } if depth > 0 => {
+            if !allows_table_read(table_name) {
+                return false;
+            }
+            if bounded_leaf_rows >= 1 && pred_hits_sole_pk(table_name, schema, predicate) {
+                return true;
+            }
+            let Some((index, value)) =
+                super::scan::indexed_equality_lookup(storage, table_name, schema, predicate, params)
+            else {
+                return false;
+            };
+            if matches!(value, crate::Value::Null | crate::Value::Numeric(_)) {
+                return false;
+            }
+            let key = crate::storage::art_manager::ArtIndexManager::encode_key_from_values(std::iter::once(&value));
+            storage.art_indexes().index_get_all(&index, &key).len() <= bounded_leaf_rows
+        }
+        _ => false,
     }
 }
 
@@ -3186,6 +3461,9 @@ fn indexed_equality_rows(
     }
     let storage = executor.storage()?;
     let index = storage.art_indexes().find_column_index(table_name, name)?;
+    if column.primary_key && schema.columns.iter().filter(|c| c.primary_key).count() == 1 {
+        return Some(1);
+    }
     let key = ArtIndexManager::encode_key_from_values(std::iter::once(value));
     Some(storage.art_indexes().index_get_all(&index, &key).len().max(1))
 }
@@ -3302,7 +3580,7 @@ fn should_build_left_for_inner(left_rows: Option<usize>, right_rows: Option<usiz
 }
 
 fn should_try_index_nested_loop_join(left_rows: Option<usize>, right_rows: Option<usize>) -> bool {
-    if std::env::var("HELIOS_INLJ_OFF").is_ok() {
+    if inlj_disabled() {
         return false;
     }
     match (left_rows, right_rows) {
@@ -3312,20 +3590,73 @@ fn should_try_index_nested_loop_join(left_rows: Option<usize>, right_rows: Optio
     }
 }
 
-fn is_plain_scan_like(plan: &crate::sql::LogicalPlan) -> bool {
-    match plan {
-        crate::sql::LogicalPlan::Scan { .. } => true,
-        // GH#29 (c2): a projection stamped with a derived-table alias is a
-        // range entry of its own, not a plain scan — its output must keep the
-        // projection AND the alias tag, which the index-nested-loop path
-        // (which reads the base scan directly) would drop.
-        crate::sql::LogicalPlan::Project {
-            input,
-            source_alias: None,
-            ..
-        } => is_plain_scan_like(input),
-        _ => false,
+#[derive(Clone, Copy)]
+enum InljProjSlot {
+    Left(usize),
+    Right(usize),
+}
+
+fn resolve_inlj_projection(
+    exprs: &[crate::sql::LogicalExpr],
+    aliases: &[String],
+    left_schema: &Schema,
+    right_output_schema: &Schema,
+    right_projection: Option<&[usize]>,
+) -> Option<(Vec<InljProjSlot>, Arc<Schema>)> {
+    if exprs.len() != aliases.len() {
+        return None;
     }
+    let mut slots = Vec::with_capacity(exprs.len());
+    let mut cols = Vec::with_capacity(exprs.len());
+    for (expr, alias) in exprs.iter().zip(aliases.iter()) {
+        let crate::sql::LogicalExpr::Column { table: qual, name } = expr else {
+            return None;
+        };
+        let l_idx = find_column_index(left_schema, qual.as_deref(), name);
+        let r_out_idx = find_column_index(right_output_schema, qual.as_deref(), name);
+        match (l_idx, r_out_idx) {
+            (Some(l), None) => {
+                let col = left_schema.columns.get(l)?;
+                slots.push(InljProjSlot::Left(l));
+                cols.push(crate::Column {
+                    name: alias.clone(),
+                    data_type: col.data_type.clone(),
+                    nullable: true,
+                    primary_key: false,
+                    source_table: None,
+                    source_table_name: None,
+                    default_expr: None,
+                    unique: false,
+                    storage_mode: crate::ColumnStorageMode::Default,
+                });
+            }
+            (None, Some(ro)) => {
+                let raw_r = match right_projection {
+                    Some(indices) => *indices.get(ro)?,
+                    None => ro,
+                };
+                let col = right_output_schema.columns.get(ro)?;
+                slots.push(InljProjSlot::Right(raw_r));
+                cols.push(crate::Column {
+                    name: alias.clone(),
+                    data_type: col.data_type.clone(),
+                    nullable: true,
+                    primary_key: false,
+                    source_table: None,
+                    source_table_name: None,
+                    default_expr: None,
+                    unique: false,
+                    storage_mode: crate::ColumnStorageMode::Default,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some((slots, Arc::new(Schema { columns: cols })))
+}
+
+fn is_plain_scan_like(plan: &crate::sql::LogicalPlan) -> bool {
+    matches!(plan, crate::sql::LogicalPlan::Scan { as_of: None, .. })
 }
 
 fn estimate_filtered_rows(rows: usize) -> usize {
@@ -3342,10 +3673,29 @@ fn try_index_nested_loop_join(
     join_type: &crate::sql::JoinType,
     condition: &crate::sql::LogicalExpr,
 ) -> Result<Option<Box<dyn PhysicalOperator>>> {
+    try_index_nested_loop_join_with_projection(executor, left, right, join_type, condition, None)
+}
+
+fn try_index_nested_loop_join_with_projection(
+    executor: &mut Executor,
+    left: &crate::sql::LogicalPlan,
+    right: &crate::sql::LogicalPlan,
+    join_type: &crate::sql::JoinType,
+    condition: &crate::sql::LogicalExpr,
+    output_projection: Option<(&[crate::sql::LogicalExpr], &[String])>,
+) -> Result<Option<Box<dyn PhysicalOperator>>> {
     use crate::storage::art_manager::ArtIndexManager;
 
     // Phase 1: Check eligibility (immutable borrow of executor/storage)
-    let (right_table, right_schema, right_output_schema, index_name, left_join_col, right_join_col_type) = {
+    let (
+        right_table,
+        right_schema,
+        right_projection,
+        right_output_schema,
+        index_name,
+        left_join_col,
+        right_join_col_type,
+    ) = {
         let storage = match executor.storage() {
             Some(s) => s,
             None => return Ok(None),
@@ -3359,19 +3709,31 @@ fn try_index_nested_loop_join(
             return Ok(None);
         }
 
-        // Extract the right table name and schema from a plain right scan.
+        // Extract the right table name, schema, and optional column projection from a plain right scan.
         // Callers exclude filtered right inputs because this helper probes
         // ART row IDs directly and would otherwise bypass the right predicate.
-        let (right_table, right_alias, right_schema) = match extract_scan_info(right) {
+        let (right_table, right_alias, right_schema, right_projection) = match extract_scan_info_with_projection(right)
+        {
             Some(info) => info,
             None => return Ok(None),
         };
+        if let Some(ref cols) = right_projection {
+            if cols.iter().any(|&i| i >= right_schema.columns.len()) {
+                return Ok(None);
+            }
+        }
         let right_source_name = right_alias.as_deref().unwrap_or(right_table.as_str());
-        let right_output_schema = Arc::new(super::scan::schema_with_source(
-            right_schema.as_ref(),
-            right_source_name,
-            &right_table,
-        ));
+        let full_right_output_schema =
+            super::scan::schema_with_source(right_schema.as_ref(), right_source_name, &right_table);
+        let right_output_schema = match &right_projection {
+            Some(indices) => Arc::new(Schema {
+                columns: indices
+                    .iter()
+                    .filter_map(|&i| full_right_output_schema.columns.get(i).cloned())
+                    .collect(),
+            }),
+            None => Arc::new(full_right_output_schema),
+        };
 
         // Extract equi-join column pair from condition (simple case: single equality)
         let (left_col, right_col) = match extract_equi_columns(condition) {
@@ -3413,6 +3775,7 @@ fn try_index_nested_loop_join(
         (
             right_table,
             right_schema,
+            right_projection,
             right_output_schema,
             index_name,
             left_join_col,
@@ -3453,15 +3816,34 @@ fn try_index_nested_loop_join(
         _ => return Ok(None),
     }
 
-    // Build output schema (left + right)
-    let mut output_columns = left_schema.columns.clone();
-    output_columns.extend(right_output_schema.columns.clone());
-    let output_schema = Arc::new(Schema {
-        columns: output_columns,
-    });
-
-    let right_col_count = right_schema.columns.len();
+    // Build output schema (fused projected slots when available, else full left + right).
     let is_left_join = matches!(join_type, crate::sql::JoinType::Left);
+    let fused_proj = output_projection.and_then(|(exprs, aliases)| {
+        resolve_inlj_projection(
+            exprs,
+            aliases,
+            &left_schema,
+            &right_output_schema,
+            right_projection.as_deref(),
+        )
+    });
+    let output_schema = if let Some((_, ref proj_schema)) = fused_proj {
+        Arc::clone(proj_schema)
+    } else {
+        let mut output_columns = left_schema.columns.clone();
+        for col in &right_output_schema.columns {
+            let mut c = col.clone();
+            if is_left_join {
+                c.nullable = true;
+            }
+            output_columns.push(c);
+        }
+        Arc::new(Schema {
+            columns: output_columns,
+        })
+    };
+
+    let right_col_count = right_output_schema.columns.len();
 
     // Phase 3: Execute INLJ (immutable borrow of executor/storage again)
     let storage = executor
@@ -3469,51 +3851,263 @@ fn try_index_nested_loop_join(
         .ok_or_else(|| Error::query_execution("Storage unavailable for INLJ"))?;
 
     let mut result_tuples = Vec::new();
+    let emit_left_only = |out: &mut Vec<Tuple>, left_tuple: &Tuple| {
+        let vals = if let Some((ref slots, _)) = fused_proj {
+            let mut v = Vec::with_capacity(slots.len());
+            for slot in slots {
+                match *slot {
+                    InljProjSlot::Left(idx) => {
+                        v.push(left_tuple.values.get(idx).cloned().unwrap_or(crate::Value::Null));
+                    }
+                    InljProjSlot::Right(_) => v.push(crate::Value::Null),
+                }
+            }
+            v
+        } else {
+            let mut v = left_tuple.values.clone();
+            v.resize(v.len() + right_col_count, crate::Value::Null);
+            v
+        };
+        out.push(Tuple {
+            values: vals,
+            row_id: None,
+            branch_id: None,
+        });
+    };
 
     while let Some(left_tuple) = left_op.next()? {
         // Extract join key value from left tuple
-        let key_value = match left_tuple.values.get(left_key_idx) {
-            Some(v) if !matches!(v, crate::Value::Null) => v.clone(),
-            _ => {
-                if is_left_join {
-                    let mut combined_values = left_tuple.values.clone();
-                    combined_values.resize(combined_values.len() + right_col_count, crate::Value::Null);
-                    result_tuples.push(Tuple {
-                        values: combined_values,
-                        row_id: None,
-                        branch_id: None,
-                    });
-                }
-                continue;
+        let Some(key_value) = left_tuple
+            .values
+            .get(left_key_idx)
+            .filter(|v| !matches!(v, crate::Value::Null))
+        else {
+            if is_left_join {
+                emit_left_only(&mut result_tuples, &left_tuple);
             }
+            continue;
         };
 
         // Encode the key for ART lookup
-        let encoded_key = ArtIndexManager::encode_key(&[key_value]);
+        let encoded_key = ArtIndexManager::encode_key_from_values(std::iter::once(key_value));
 
         // Look up all matching row_ids from the ART index
         let matching_row_ids = storage.art_indexes().index_get_all(&index_name, &encoded_key);
 
         if matching_row_ids.is_empty() {
             if is_left_join {
-                let mut combined_values = left_tuple.values.clone();
-                combined_values.resize(combined_values.len() + right_col_count, crate::Value::Null);
+                emit_left_only(&mut result_tuples, &left_tuple);
+            }
+            continue;
+        }
+
+        // Fetch each matching right row and combine. Use the Arc variant: we
+        // only borrow the right row here to copy its projected values into the
+        // combined tuple, so a cache hit/fill avoids deep-copying full rows.
+        let mut emitted_right = false;
+        for row_id in matching_row_ids {
+            if let Some(right_tuple) = storage.get_row_by_id_arc(&right_table, row_id, &right_schema)? {
+                emitted_right = true;
+                let combined_values = if let Some((ref slots, _)) = fused_proj {
+                    let mut v = Vec::with_capacity(slots.len());
+                    for slot in slots {
+                        match *slot {
+                            InljProjSlot::Left(idx) => {
+                                v.push(left_tuple.values.get(idx).cloned().unwrap_or(crate::Value::Null));
+                            }
+                            InljProjSlot::Right(idx) => {
+                                v.push(right_tuple.values.get(idx).cloned().unwrap_or(crate::Value::Null));
+                            }
+                        }
+                    }
+                    v
+                } else {
+                    let mut v = Vec::with_capacity(left_tuple.values.len() + right_col_count);
+                    v.extend_from_slice(&left_tuple.values);
+                    if let Some(ref cols) = right_projection {
+                        for &idx in cols {
+                            v.push(right_tuple.values.get(idx).cloned().unwrap_or(crate::Value::Null));
+                        }
+                    } else {
+                        v.extend_from_slice(&right_tuple.values);
+                    }
+                    v
+                };
                 result_tuples.push(Tuple {
                     values: combined_values,
                     row_id: None,
                     branch_id: None,
                 });
             }
-            continue;
         }
+        if !emitted_right && is_left_join {
+            emit_left_only(&mut result_tuples, &left_tuple);
+        }
+    }
 
-        // Fetch each matching right row and combine. Use the Arc variant: we
-        // only borrow the right row here to copy its values into the combined
-        // tuple, so a cache hit/fill avoids deep-copying the whole row.
+    let op: Box<dyn PhysicalOperator> = Box::new(super::MaterializedOperator::new(result_tuples, output_schema));
+    if fused_proj.is_none() {
+        if let Some((exprs, aliases)) = output_projection {
+            let timeout_ctx = executor.timeout_ctx();
+            return Ok(Some(Box::new(
+                super::project::ProjectOperator::new(
+                    op,
+                    exprs.to_vec(),
+                    aliases.to_vec(),
+                    false,
+                    executor.parameters().to_vec(),
+                )
+                .with_timeout(timeout_ctx),
+            )));
+        }
+    }
+    Ok(Some(op))
+}
+
+fn scan_is_materialized_cte(executor: &Executor<'_>, plan: &crate::sql::LogicalPlan) -> bool {
+    match plan {
+        crate::sql::LogicalPlan::Scan { table_name, .. } => executor.get_cte(table_name).is_some(),
+        crate::sql::LogicalPlan::Filter { input, .. } | crate::sql::LogicalPlan::Project { input, .. } => {
+            scan_is_materialized_cte(executor, input)
+        }
+        _ => false,
+    }
+}
+
+/// Inner-join variant of `try_index_nested_loop_join` where `left` is the plain
+/// indexed base scan (`extract_scan_info_with_projection(left)`) and `right` is a bounded stream
+/// (such as a small materialized CTE), preserving SQL column order (`left ++ right`).
+fn try_commuted_inner_index_nested_loop_join(
+    executor: &mut Executor,
+    left: &crate::sql::LogicalPlan,
+    right: &crate::sql::LogicalPlan,
+    join_type: &crate::sql::JoinType,
+    condition: &crate::sql::LogicalExpr,
+) -> Result<Option<Box<dyn PhysicalOperator>>> {
+    use crate::storage::art_manager::ArtIndexManager;
+
+    if !matches!(join_type, crate::sql::JoinType::Inner) {
+        return Ok(None);
+    }
+
+    let (
+        left_table,
+        left_alias,
+        left_schema,
+        left_projection,
+        left_output_schema,
+        index_name,
+        right_join_col,
+        left_join_col_type,
+    ) = {
+        let Some(storage) = executor.storage() else {
+            return Ok(None);
+        };
+        if storage.is_branch_active() {
+            return Ok(None);
+        }
+        let Some((left_table, left_alias, left_schema, left_projection)) = extract_scan_info_with_projection(left)
+        else {
+            return Ok(None);
+        };
+        if let Some(ref cols) = left_projection {
+            if cols.iter().any(|&i| i >= left_schema.columns.len()) {
+                return Ok(None);
+            }
+        }
+        let left_source_name = left_alias.as_deref().unwrap_or(left_table.as_str());
+        let full_left_output_schema =
+            super::scan::schema_with_source(left_schema.as_ref(), left_source_name, &left_table);
+        let left_output_schema = match &left_projection {
+            Some(indices) => Arc::new(Schema {
+                columns: indices
+                    .iter()
+                    .filter_map(|&i| full_left_output_schema.columns.get(i).cloned())
+                    .collect(),
+            }),
+            None => Arc::new(full_left_output_schema),
+        };
+        let Some((left_col, right_col)) = extract_equi_columns(condition) else {
+            return Ok(None);
+        };
+        let (left_join_col, right_join_col) = if column_matches_table(&left_col, &left_table, left_alias.as_deref()) {
+            (left_col.1, right_col)
+        } else if column_matches_table(&right_col, &left_table, left_alias.as_deref()) {
+            (right_col.1, left_col)
+        } else {
+            return Ok(None);
+        };
+        let Some(index_name) = storage.art_indexes().find_column_index(&left_table, &left_join_col) else {
+            return Ok(None);
+        };
+        let left_join_col_type = left_schema
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&left_join_col))
+            .map(|c| c.data_type.clone());
+        (
+            left_table,
+            left_alias,
+            left_schema,
+            left_projection,
+            left_output_schema,
+            index_name,
+            right_join_col,
+            left_join_col_type,
+        )
+    };
+
+    if executor.txn_forces_slow_reads_for_table(&left_table) {
+        return Ok(None);
+    }
+
+    let mut right_op = executor.plan_to_operator(right)?;
+    let right_schema = right_op.schema();
+    if let Some(ref qual) = right_join_col.0 {
+        if qual.eq_ignore_ascii_case(&left_table) || left_alias.as_deref().is_some_and(|a| qual.eq_ignore_ascii_case(a))
+        {
+            return Ok(None);
+        }
+    }
+    let Some(right_key_idx) = find_column_index(&right_schema, right_join_col.0.as_deref(), &right_join_col.1) else {
+        return Ok(None);
+    };
+    match (
+        right_schema.columns.get(right_key_idx).map(|c| &c.data_type),
+        left_join_col_type.as_ref(),
+    ) {
+        (Some(rt), Some(lt)) if rt == lt => {}
+        _ => return Ok(None),
+    }
+
+    let mut output_columns = left_output_schema.columns.clone();
+    output_columns.extend(right_schema.columns.iter().cloned());
+    let output_schema = Arc::new(Schema {
+        columns: output_columns,
+    });
+    let left_col_count = left_output_schema.columns.len();
+
+    let storage = executor
+        .storage()
+        .ok_or_else(|| Error::query_execution("Storage unavailable for commuted INLJ"))?;
+    let mut result_tuples = Vec::new();
+    while let Some(right_tuple) = right_op.next()? {
+        let key_value = match right_tuple.values.get(right_key_idx) {
+            Some(v) if !matches!(v, crate::Value::Null) => v.clone(),
+            _ => continue,
+        };
+        let encoded_key = ArtIndexManager::encode_key(&[key_value]);
+        let matching_row_ids = storage.art_indexes().index_get_all(&index_name, &encoded_key);
         for row_id in matching_row_ids {
-            if let Some(right_tuple) = storage.get_row_by_id_arc(&right_table, row_id, &right_schema)? {
-                let mut combined_values = Vec::with_capacity(left_tuple.values.len() + right_tuple.values.len());
-                combined_values.extend_from_slice(&left_tuple.values);
+            if let Some(left_tuple) = storage.get_row_by_id_arc(&left_table, row_id, &left_schema)? {
+                let mut combined_values = Vec::with_capacity(left_col_count + right_tuple.values.len());
+                if let Some(ref cols) = left_projection {
+                    for &idx in cols {
+                        combined_values.push(left_tuple.values.get(idx).cloned().unwrap_or(crate::Value::Null));
+                    }
+                } else {
+                    combined_values.extend_from_slice(&left_tuple.values);
+                }
                 combined_values.extend_from_slice(&right_tuple.values);
                 result_tuples.push(Tuple {
                     values: combined_values,
@@ -3530,6 +4124,22 @@ fn try_index_nested_loop_join(
     ))))
 }
 
+/// Extract table name, alias, full schema, and projection from a plain `Scan` plan node.
+fn extract_scan_info_with_projection(
+    plan: &crate::sql::LogicalPlan,
+) -> Option<(String, Option<String>, Arc<Schema>, Option<Vec<usize>>)> {
+    match plan {
+        crate::sql::LogicalPlan::Scan {
+            table_name,
+            alias,
+            schema,
+            projection,
+            as_of: None,
+        } => Some((table_name.clone(), alias.clone(), schema.clone(), projection.clone())),
+        _ => None,
+    }
+}
+
 /// Extract table name, alias, and schema from a Scan or Filter(Scan) plan node
 fn extract_scan_info(plan: &crate::sql::LogicalPlan) -> Option<(String, Option<String>, Arc<Schema>)> {
     match plan {
@@ -3537,25 +4147,10 @@ fn extract_scan_info(plan: &crate::sql::LogicalPlan) -> Option<(String, Option<S
             table_name,
             alias,
             schema,
-            as_of,
+            as_of: None,
             ..
-        } => {
-            // A time-travel scan must not be probed through the live index:
-            // `JOIN t AS OF …` would read the current rows of `t`.
-            if as_of.is_some() {
-                None
-            } else {
-                Some((table_name.clone(), alias.clone(), schema.clone()))
-            }
-        }
+        } => Some((table_name.clone(), alias.clone(), schema.clone())),
         crate::sql::LogicalPlan::Filter { input, .. } => extract_scan_info(input),
-        // GH#29 (c2): see `is_plain_scan_like` — never see through a stamped
-        // derived-table projection.
-        crate::sql::LogicalPlan::Project {
-            input,
-            source_alias: None,
-            ..
-        } => extract_scan_info(input),
         _ => None,
     }
 }

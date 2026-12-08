@@ -4,6 +4,7 @@ pub mod admin;
 pub mod audit;
 pub mod dump;
 pub mod restore;
+pub mod shard;
 
 pub use dump::{verify_dump_file, DumpCommand};
 pub use restore::RestoreCommand;

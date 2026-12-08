@@ -3264,7 +3264,12 @@ impl<'a> Catalog<'a> {
             })?;
         } else {
             self.stage_prefix_delete(&format!("data:{}:", table_name), ddl.batch_mut())?;
-            self.stage_history_purge_intent(table_name, ddl.batch_mut())?;
+            if !self.storage.in_wal_replay() {
+                let _history = Self::history_purge_lock(table_name);
+                if self.has_table_version_history(table_name)? {
+                    self.stage_history_purge_intent(table_name, ddl.batch_mut())?;
+                }
+            }
         }
 
         ddl.log(super::WalOperation::DropTable {
@@ -3433,9 +3438,38 @@ impl<'a> Catalog<'a> {
         //
         // The same holds for every other family below. `trigger:` and
         // `trigger_rowmut:` do not collide: they diverge at byte 7.
+        {
+            let mut trig_iter = self
+                .storage
+                .db
+                .raw_iterator_opt(Self::bounded_upper_read_options(b"trigger~"));
+            for prefix in [
+                format!("trigger:{}:", table_name),
+                format!("trigger_rowmut:{}:", table_name),
+            ] {
+                let pbytes = prefix.as_bytes();
+                trig_iter.seek(pbytes);
+                while trig_iter.valid() {
+                    let Some(key) = trig_iter.key() else {
+                        break;
+                    };
+                    if !key.starts_with(pbytes) {
+                        break;
+                    }
+                    batch.delete(key);
+                    trig_iter.next();
+                }
+                if let Err(e) = trig_iter.status() {
+                    tracing::warn!(
+                        "DROP TABLE '{}': failed to scan the '{}' records: {}",
+                        table_name,
+                        prefix,
+                        e
+                    );
+                }
+            }
+        }
         for prefix in [
-            format!("trigger:{}:", table_name),
-            format!("trigger_rowmut:{}:", table_name),
             format!("dict:{}:", table_name),
             format!("meta:col_storage:{}:", table_name),
             Self::attmissing_prefix(table_name),
@@ -3828,21 +3862,79 @@ impl<'a> Catalog<'a> {
     /// bounded at the prefix's end: a table usually has no key under most of
     /// the families a DROP clears, and an unbounded walk then stepped over the
     /// deleted keys of every table dropped before it (pg35 `DROP TABLE`: 6x).
+    /// Total-order `ReadOptions` bounded at `upper_bound` so related prefix families
+    /// without intervening tombstones can share a single `DBRawIterator`.
+    pub(super) fn bounded_upper_read_options(upper_bound: &[u8]) -> rocksdb::ReadOptions {
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.set_total_order_seek(true);
+        opts.set_iterate_upper_bound(upper_bound.to_vec());
+        opts
+    }
+
+    fn has_table_version_history(&self, table_name: &str) -> Result<bool> {
+        if self
+            .storage
+            .db
+            .get_pinned(Self::history_purge_key(table_name))
+            .map_err(|e| Error::storage(format!("Get failed: {}", e)))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let mut iter = self
+            .storage
+            .db
+            .raw_iterator_opt(Self::bounded_upper_read_options(b"vn"));
+        for prefix in [
+            format!("v:{}:", table_name),
+            format!("v_idx:{}:", table_name),
+            format!("vmeta:{}:", table_name),
+        ] {
+            let prefix_bytes = prefix.as_bytes();
+            iter.seek(prefix_bytes);
+            while iter.valid() {
+                let Some(key) = iter.key() else {
+                    break;
+                };
+                let Some(rest) = key.strip_prefix(prefix_bytes) else {
+                    break;
+                };
+                let mut parts = rest.split(|byte| *byte == b':');
+                let shaped = parts.next().is_some_and(|part| part.iter().all(u8::is_ascii_digit))
+                    && parts.next().is_some_and(|part| part.iter().all(u8::is_ascii_digit))
+                    && parts.next().is_none();
+                if shaped {
+                    return Ok(true);
+                }
+                iter.next();
+            }
+            iter.status()
+                .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+        }
+        Ok(false)
+    }
+
     fn stage_prefix_delete(&self, prefix: &str, batch: &mut rocksdb::WriteBatch) -> Result<usize> {
         let prefix_bytes = prefix.as_bytes();
-        let iter = self.storage.db.iterator_opt(
-            rocksdb::IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(prefix_bytes),
-        );
-        let mut count = 0;
-        for item in iter {
-            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+        let mut iter = self
+            .storage
+            .db
+            .raw_iterator_opt(super::time_travel::bounded_read_options(prefix_bytes));
+        iter.seek(prefix_bytes);
+        let mut count = 0usize;
+        while iter.valid() {
+            let Some(key) = iter.key() else {
+                break;
+            };
             if !key.starts_with(prefix_bytes) {
                 break;
             }
             batch.delete(key);
             count += 1;
+            iter.next();
         }
+        iter.status()
+            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
         Ok(count)
     }
 

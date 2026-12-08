@@ -94,7 +94,7 @@
 //! resolves a namespace with a live engine, so opening a database can never
 //! silently turn its sequences volatile.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -265,7 +265,8 @@ thread_local! {
     /// funnel, then `Executor::execute` nested inside it), and the second one
     /// must not pay a registry lock. `0` is the engine-less namespace — never a
     /// real engine address.
-    static CURRENT_NS: RefCell<Option<(EngineId, Arc<SeqNamespace>)>> = const { RefCell::new(None) };
+    static CURRENT_ENGINE_ID: Cell<Option<EngineId>> = const { Cell::new(None) };
+    static LAST_ENGINE_NS: RefCell<Option<(EngineId, Arc<SeqNamespace>)>> = const { RefCell::new(None) };
 }
 
 fn namespaces() -> &'static Mutex<Vec<(EngineId, Arc<SeqNamespace>)>> {
@@ -309,12 +310,26 @@ fn namespace_for_id(id: Option<EngineId>) -> Arc<SeqNamespace> {
 
 /// The namespace every entry point below works against: the one [`EngineScope`]
 /// installed for this statement, else the registry fallback. Reading the
-/// thread-local costs a `RefCell` borrow and an `Arc` clone and does NOT take
-/// the registry lock — that lookup happens once per statement, in `enter`.
+/// thread-local costs a `Cell` load and a thread-local [`LAST_ENGINE_NS`] hit
+/// and does NOT take the registry lock or modify shared atomic refcounts unless
+/// sequence operations actually execute.
 fn namespace() -> Arc<SeqNamespace> {
-    match CURRENT_NS.with(|c| c.borrow().as_ref().map(|(_, ns)| Arc::clone(ns))) {
-        Some(ns) => ns,
+    match CURRENT_ENGINE_ID.with(Cell::get) {
         None => namespace_for_id(None),
+        Some(0) => volatile_namespace(),
+        Some(id) => {
+            if let Some(hit) = LAST_ENGINE_NS.with(|c| match c.borrow().as_ref() {
+                Some((k, ns)) if *k == id && ns.is_live() => Some(Arc::clone(ns)),
+                _ => None,
+            }) {
+                return hit;
+            }
+            let ns = namespace_for_id(Some(id));
+            if ns.is_live() {
+                LAST_ENGINE_NS.with(|c| *c.borrow_mut() = Some((id, Arc::clone(&ns))));
+            }
+            ns
+        }
     }
 }
 
@@ -325,21 +340,51 @@ fn namespace() -> Arc<SeqNamespace> {
 /// other standby probes in the storage-less evaluator read their physical
 /// sequence from.
 pub(crate) fn current_engine() -> Option<Arc<StorageEngine>> {
-    CURRENT_NS.with(|c| c.borrow().as_ref().and_then(|(_, ns)| ns.engine()))
+    let id = CURRENT_ENGINE_ID.with(Cell::get).filter(|&id| id != 0)?;
+    if let Some(eng) = LAST_ENGINE_NS.with(|c| match c.borrow().as_ref() {
+        Some((k, ns)) if *k == id => ns.engine(),
+        _ => None,
+    }) {
+        return Some(eng);
+    }
+    let guard = namespaces().lock();
+    guard
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == id)
+        .and_then(|(_, ns)| ns.engine())
 }
 
 /// The actual storage engine identity bound by EngineScope, independently of
 /// the legacy sequence namespace fallback for an unregistered raw engine.
 /// The engine-less test namespace (ID zero) carries no SQL storage owner.
 pub(crate) fn current_engine_id() -> Option<u64> {
-    CURRENT_NS.with(|scope| scope.borrow().as_ref().map(|(id, _)| *id).filter(|id| *id != 0))
+    CURRENT_ENGINE_ID.with(|scope| scope.get().filter(|&id| id != 0))
 }
 
 /// The namespace owned by `engine`, for callers that hold the engine outright
 /// (the CREATE/ALTER/DROP SEQUENCE executor arms, [`warm_load`]) and therefore
 /// need not depend on an [`EngineScope`] being installed at all.
 fn namespace_of(engine: &StorageEngine) -> Arc<SeqNamespace> {
-    namespace_for_id(Some(engine.instance_id()))
+    let id = engine.instance_id();
+    if let Some(hit) = LAST_ENGINE_NS.with(|c| match c.borrow().as_ref() {
+        Some((k, ns)) if *k == id && ns.is_live() => Some(Arc::clone(ns)),
+        _ => None,
+    }) {
+        return hit;
+    }
+    let guard = namespaces().lock();
+    if let Some((_, ns)) = guard.iter().rev().find(|(k, ns)| *k == id && ns.is_live()) {
+        let cloned = Arc::clone(ns);
+        drop(guard);
+        LAST_ENGINE_NS.with(|c| *c.borrow_mut() = Some((id, Arc::clone(&cloned))));
+        return cloned;
+    }
+    if let Some((_, ns)) = guard.iter().rev().find(|(_, ns)| ns.is_live()) {
+        return Arc::clone(ns);
+    }
+    drop(guard);
+    volatile_namespace()
 }
 
 /// Publishes "the statement on this thread is running against THIS database"
@@ -356,29 +401,15 @@ fn namespace_of(engine: &StorageEngine) -> Arc<SeqNamespace> {
 /// does: the guard is not `Send`, so no `async fn` can carry one across a yield
 /// point and leave one database's namespace published on a worker thread it has
 /// since migrated off.
-pub struct EngineScope(Option<(EngineId, Arc<SeqNamespace>)>, PhantomData<*const ()>);
+pub struct EngineScope(Option<EngineId>, PhantomData<*const ()>);
 
 impl EngineScope {
     /// Enter `engine`'s sequence namespace for the duration of the returned
-    /// guard. The registry lookup happens at most ONCE per statement, so the hot
-    /// `nextval` path itself never touches the registry lock.
+    /// guard using a thread-local `EngineId` so non-sequence statements never
+    /// touch shared `Arc` refcounts.
     pub fn enter(engine: &StorageEngine) -> Self {
-        let id = engine.instance_id();
-        // Fast path: this database's scope is ALREADY the one installed on this
-        // thread. That is the normal case for the inner of the two installs
-        // every statement performs (the embedded funnel, then
-        // `Executor::execute` nested inside it), and for every nested
-        // re-entry — trigger bodies, `CALL`, SQL UDF bodies — against the same
-        // database. An integer compare instead of a registry lock.
-        let same = CURRENT_NS.with(|c| match c.borrow().as_ref() {
-            Some((k, ns)) if *k == id => Some((*k, Arc::clone(ns))),
-            _ => None,
-        });
-        let entry = match same {
-            Some(entry) => entry,
-            None => (id, namespace_of(engine)),
-        };
-        EngineScope(CURRENT_NS.with(|c| c.borrow_mut().replace(entry)), PhantomData)
+        let prev = CURRENT_ENGINE_ID.with(|c| c.replace(Some(engine.instance_id())));
+        EngineScope(prev, PhantomData)
     }
 
     /// Enter the engine-less (volatile) namespace. Test-only: it is what makes
@@ -387,17 +418,13 @@ impl EngineScope {
     /// would resolve the newest such database and try to persist into it.
     #[cfg(test)]
     fn volatile() -> Self {
-        EngineScope(
-            CURRENT_NS.with(|c| c.borrow_mut().replace((0, volatile_namespace()))),
-            PhantomData,
-        )
+        EngineScope(CURRENT_ENGINE_ID.with(|c| c.replace(Some(0))), PhantomData)
     }
 }
 
 impl Drop for EngineScope {
     fn drop(&mut self) {
-        let previous = self.0.take();
-        CURRENT_NS.with(|c| *c.borrow_mut() = previous);
+        CURRENT_ENGINE_ID.with(|c| c.set(self.0));
     }
 }
 

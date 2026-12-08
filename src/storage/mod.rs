@@ -121,6 +121,7 @@ pub mod content_addr;
 pub mod dictionary;
 // R3.4 typed columnar batch format v2 + vectorized kernels
 pub mod group_commit;
+pub mod redo_lgwr;
 pub mod typed_batch;
 pub mod typed_kernels;
 
@@ -167,7 +168,9 @@ pub use engine::{
     is_rocksdb_name, DirectBulkLoadResult, LogicalCatchup, StorageEngine, StorageStats, SynchronousCommitOverrideGuard,
     TableKind,
 };
-pub(crate) use engine::{ColumnarAggregateOp, ColumnarAggregateSpec};
+pub(crate) use engine::{
+    ColumnarAggregateOp, ColumnarAggregateSpec, SimpleIntHavingOp, SimpleIntHavingSpec, StackDataKey,
+};
 pub use gin_index::{GinIndex, GinIndexStats};
 pub use index_snapshot::{IndexOpenReport, IndexSnapshotPersistReport};
 pub use keyspace::{Classified, KeyClass};
@@ -186,6 +189,7 @@ pub use mv_incremental::{
 pub use mv_scheduler::{CpuMonitor, MVScheduler, Priority, RefreshTask, SchedulerConfig, SchedulerStats};
 pub use mv_system_views::{AutoRefreshStatus, CpuUsageInfo, MvSystemViews};
 pub use mvcc::{Snapshot, SnapshotId};
+pub use redo_lgwr::DirectRedoLgwr;
 pub use row_shape::data_row_arity_refusals;
 pub use statistics::{ColumnStatistics, StatisticsAnalyzer, StatisticsCache, TableStatistics};
 pub use stats::{DatabaseStats, GlobalStatsCollector, ReplicationRole, StatsSnapshot};

@@ -356,6 +356,9 @@ pub struct TriggerRowMutation {
 pub struct TriggerRegistry {
     /// In-memory trigger storage keyed by (table_name, trigger_name)
     triggers: Arc<RwLock<HashMap<(String, String), TriggerDefinition>>>,
+    /// `triggers.len()`, mirrored into an atomic so hot DML paths with no triggers
+    /// avoid taking `triggers.read()`.
+    trigger_count: Arc<AtomicUsize>,
     /// BEFORE-row NEW-mutation recipes keyed by (table_name, trigger_name).
     /// Loaded from the catalog at open and updated by CREATE/DROP TRIGGER.
     row_mutations: Arc<RwLock<HashMap<(String, String), TriggerRowMutation>>>,
@@ -406,6 +409,7 @@ impl TriggerRegistry {
     pub fn new() -> Self {
         Self {
             triggers: Arc::new(RwLock::new(HashMap::new())),
+            trigger_count: Arc::new(AtomicUsize::new(0)),
             row_mutations: Arc::new(RwLock::new(HashMap::new())),
             row_mutation_count: Arc::new(AtomicUsize::new(0)),
             exec_info: Arc::new(RwLock::new(HashMap::new())),
@@ -517,6 +521,7 @@ impl TriggerRegistry {
             .write()
             .map_err(|e| Error::Generic(format!("Failed to acquire write lock: {}", e)))?;
         triggers.insert(key, definition);
+        self.trigger_count.store(triggers.len(), AtomicOrdering::Release);
         drop(triggers);
         self.changed();
         Ok(())
@@ -704,6 +709,7 @@ impl TriggerRegistry {
         }
 
         triggers.insert(key, definition);
+        self.trigger_count.store(triggers.len(), AtomicOrdering::Release);
         drop(triggers);
         self.changed();
         Ok(())
@@ -728,6 +734,7 @@ impl TriggerRegistry {
             .map_err(|e| Error::Generic(format!("Failed to acquire write lock: {}", e)))?;
 
         let removed = triggers.remove(&key).is_some();
+        self.trigger_count.store(triggers.len(), AtomicOrdering::Release);
         drop(triggers);
         // What the trigger runs goes with its definition.
         if let Ok(mut exec) = self.exec_info.write() {
@@ -749,6 +756,9 @@ impl TriggerRegistry {
     ///
     /// Returns the trigger definition if found, None otherwise
     pub fn get_trigger(&self, table_name: &str, trigger_name: &str) -> Result<Option<TriggerDefinition>> {
+        if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(None);
+        }
         let key = (table_name.to_string(), trigger_name.to_string());
 
         let triggers = self
@@ -769,6 +779,9 @@ impl TriggerRegistry {
     ///
     /// Check if any triggers exist for a table (cheap check, no cloning)
     pub fn has_triggers_for_table(&self, table_name: &str) -> bool {
+        if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
+            return false;
+        }
         if let Ok(triggers) = self.triggers.read() {
             triggers.values().any(|t| t.table_name == table_name)
         } else {
@@ -778,6 +791,9 @@ impl TriggerRegistry {
 
     /// Vector of all trigger definitions for the table
     pub fn get_triggers_for_table(&self, table_name: &str) -> Result<Vec<TriggerDefinition>> {
+        if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(Vec::new());
+        }
         let triggers = self
             .triggers
             .read()
@@ -807,6 +823,9 @@ impl TriggerRegistry {
         event: &TriggerEvent,
         timing: &TriggerTiming,
     ) -> Result<Vec<TriggerDefinition>> {
+        if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(Vec::new());
+        }
         let triggers = self
             .triggers
             .read()
@@ -890,6 +909,9 @@ impl TriggerRegistry {
     ///
     /// Vector of all trigger definitions
     pub fn list_all_triggers(&self) -> Result<Vec<TriggerDefinition>> {
+        if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(Vec::new());
+        }
         let triggers = self
             .triggers
             .read()
@@ -909,6 +931,9 @@ impl TriggerRegistry {
     ///
     /// Returns true if the trigger exists
     pub fn trigger_exists(&self, table_name: &str, trigger_name: &str) -> Result<bool> {
+        if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(false);
+        }
         let key = (table_name.to_string(), trigger_name.to_string());
 
         let triggers = self
@@ -931,6 +956,12 @@ impl TriggerRegistry {
     ///
     /// Number of triggers dropped
     pub fn drop_table_triggers(&self, table_name: &str) -> Result<usize> {
+        if self.trigger_count.load(AtomicOrdering::Acquire) == 0
+            && self.row_mutation_count.load(AtomicOrdering::Acquire) == 0
+            && self.exec_count.load(AtomicOrdering::Acquire) == 0
+        {
+            return Ok(0);
+        }
         let mut triggers = self
             .triggers
             .write()
@@ -946,6 +977,7 @@ impl TriggerRegistry {
         for key in keys_to_remove {
             triggers.remove(&key);
         }
+        self.trigger_count.store(triggers.len(), AtomicOrdering::Release);
         drop(triggers);
 
         // The BEFORE-row rewrite recipes are keyed identically and MUST go with
@@ -990,6 +1022,7 @@ impl TriggerRegistry {
                 triggers.insert((new_table.to_string(), key.1), definition);
             }
         }
+        self.trigger_count.store(triggers.len(), AtomicOrdering::Release);
         drop(triggers);
 
         if let Ok(mut mutations) = self.row_mutations.write() {
@@ -1032,6 +1065,7 @@ impl TriggerRegistry {
             .write()
             .map_err(|e| Error::Generic(format!("Failed to acquire write lock: {}", e)))?;
         triggers.clear();
+        self.trigger_count.store(0, AtomicOrdering::Release);
         Ok(())
     }
 

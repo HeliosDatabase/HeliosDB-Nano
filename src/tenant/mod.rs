@@ -1457,6 +1457,12 @@ impl TenantManager {
         }
     }
 
+    /// Returns `true` when any RLS policy or owner-rights view is active in this database.
+    #[inline]
+    pub fn has_rls(&self) -> bool {
+        self.rls.active()
+    }
+
     /// Is the session on this thread a role that policies can apply to, in a
     /// database that has row-level security, or can any statement hold a view
     /// that is read with its owner's rights? `false` in two atomic loads when

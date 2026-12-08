@@ -135,6 +135,9 @@ pub fn type_name_of_oid(oid: i32) -> String {
 /// PostgreSQL prints an array of them: `{bigint,text}`. `rest` is the
 /// statement after the word `PREPARE`.
 fn header_parameter_types(rest: &str) -> Option<String> {
+    if !rest.contains('(') {
+        return Some("{}".to_string());
+    }
     let toks = sql_scan::tokens(rest);
     if !toks.get(1)?.is_punct(rest, '(') {
         return Some("{}".to_string());
@@ -147,6 +150,11 @@ fn header_parameter_types(rest: &str) -> Option<String> {
         .filter(|one| !one.is_empty())
         .collect();
     Some(format!("{{{}}}", types.join(",")))
+}
+
+/// Parses `PREPARE name [(types)] AS ...` header parameter type list for `pg_prepared_statements`.
+pub fn header_parameter_types_fast(rest: &str) -> Option<String> {
+    header_parameter_types(rest)
 }
 
 /// Is this `PREPARE name …` (and not `PREPARE TRANSACTION`)?
@@ -277,6 +285,18 @@ impl EmbeddedDatabase {
         let backend = self.session_cursor_scope(session_id)?.backend_pid();
         let key = (backend, name);
         let source = self.prepared_statement_sql.read().get(&key).cloned();
+        if let Some(fast) =
+            crate::lock_census::pl_rwlock_read(crate::lock_census::Site::StatementRegistry, &self.prepared_fast_selects)
+                .get(&key)
+        {
+            if fast.select.layout.is_current() {
+                return Ok(SqlExecuteShape {
+                    reads: true,
+                    schema: Arc::clone(&fast.select.schema),
+                    source,
+                });
+            }
+        }
         let kept = self.prepared_statements.read().get(&key).cloned();
         let plan = match (kept, &source) {
             (Some(plan), _) => plan,

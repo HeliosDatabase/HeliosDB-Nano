@@ -23,6 +23,37 @@ use crate::{Error, Result, Schema, Tuple, Value};
 
 thread_local! {
     static IMPORT_OR_DROP_PERMIT_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static PINNED_CHECKED_SHARD_GEN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// RAII thread-local pin recording the shard-map generation validated before a
+/// single-row fast write entered [`WriteGate`], without holding `map_lock.read()`
+/// across combiner queue waits.
+pub(crate) struct CheckedShardGenerationGuard {
+    prev: Option<u64>,
+}
+
+impl Drop for CheckedShardGenerationGuard {
+    fn drop(&mut self) {
+        PINNED_CHECKED_SHARD_GEN.with(|cell| cell.set(self.prev));
+    }
+}
+
+#[inline]
+pub(crate) fn pin_checked_generation(generation: u64) -> CheckedShardGenerationGuard {
+    let prev = PINNED_CHECKED_SHARD_GEN.with(|cell| cell.replace(Some(generation)));
+    CheckedShardGenerationGuard { prev }
+}
+
+#[inline]
+pub(crate) fn pinned_checked_generation() -> Option<u64> {
+    PINNED_CHECKED_SHARD_GEN.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn suspend_checked_generation() -> CheckedShardGenerationGuard {
+    let prev = PINNED_CHECKED_SHARD_GEN.with(|cell| cell.replace(None));
+    CheckedShardGenerationGuard { prev }
 }
 
 static SHARD_GUARD_CONSTRUCTIONS: AtomicU64 = AtomicU64::new(0);
@@ -193,6 +224,21 @@ pub fn slot_for_key_values(info: &ShardKeyInfo, values: &[Value]) -> Result<u16>
         datums.push(datum_for_column(val, col_type)?);
     }
     Ok(slot_of(&datums))
+}
+
+/// Resolve the canonical 14-bit shard slot when every shard-key column in `info`
+/// appears among `pk_pairs` (`(schema_col_idx, &Value)`). Returns `None` if any
+/// shard-key column is absent from `pk_pairs` so the caller declines to the planner.
+pub fn slot_from_pk_pairs(info: &ShardKeyInfo, pk_pairs: &[(usize, &Value)]) -> Option<Result<u16>> {
+    let mut datums: Vec<KeyDatum> = Vec::with_capacity(info.key_indices.len());
+    for (&col_idx, col_type) in info.key_indices.iter().zip(&info.key_types) {
+        let &(_, val) = pk_pairs.iter().find(|&&(idx, _)| idx == col_idx)?;
+        match datum_for_column(val, col_type) {
+            Ok(d) => datums.push(d),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    Some(Ok(slot_of(&datums)))
 }
 
 /// Per-statement write enforcement guard for sharded and reference tables.
@@ -507,6 +553,18 @@ pub fn bump_reference_version_direct(engine: &StorageEngine, root_table: &str) -
 pub fn verify_write_batch(engine: &StorageEngine, batch: &WriteBatch) -> Result<()> {
     let st = engine.shard_state();
     if !st.is_sharded_node() || !st.verify_write_groups.load(Ordering::Relaxed) || is_import_or_drop_permit_active() {
+        return Ok(());
+    }
+    verify_write_batch_slots(engine, batch)
+}
+
+/// Unconditional slot ownership verifier for sharded write batches: decodes
+/// every `data:{table}:{row}` `Put` in `batch` belonging to a sharded table and
+/// fails with `XX000` (`"shard guard bypassed"`) if its slot is not writable
+/// and no [`ImportOrDropPermit`] is active.
+pub(crate) fn verify_write_batch_slots(engine: &StorageEngine, batch: &WriteBatch) -> Result<()> {
+    let st = engine.shard_state();
+    if !st.is_sharded_node() || is_import_or_drop_permit_active() {
         return Ok(());
     }
     struct PutCollector(Vec<(Box<[u8]>, Box<[u8]>)>);

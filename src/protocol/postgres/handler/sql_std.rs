@@ -3,13 +3,12 @@
 //! cursor statements (`DECLARE … CURSOR`, `FETCH`, `MOVE`, `CLOSE`), and on
 //! the simple protocol SQL `PREPARE` and `EXECUTE`.
 
-use super::PgConnectionHandler;
+use super::{PgConnectionHandler, WireStreamIo};
 use crate::protocol::postgres::messages::BackendMessage;
 use crate::protocol::postgres::prepared::{Portal, PortalState, PreparedStatement};
 use crate::{Result, Value};
-use tokio::io::{AsyncRead, AsyncWrite};
 
-impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
+impl<S: WireStreamIo> PgConnectionHandler<S> {
     /// Is this a statement this module answers on the simple protocol?
     pub(super) fn is_sql_std_statement(query: &str) -> bool {
         crate::merge_into::is_merge_into(query) || crate::cursor::is_cursor_statement(query)
@@ -62,8 +61,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         let db = std::sync::Arc::clone(&self.database);
         let sid = self.session_id;
         if crate::sql_prepared::is_sql_prepare(query) {
-            super::run_guarded(|| db.execute_for_session(sid, query))?;
+            super::run_guarded(|| db.prepare_sql_for_session(sid, query))?;
             self.send_command_complete("PREPARE").await?;
+            return self.send_ready_for_query().await;
+        }
+        if let Some((schema, rows)) = super::run_guarded(|| db.try_fast_sql_execute_for_session(sid, query))? {
+            if !schema.columns.is_empty() {
+                let plan = crate::protocol::postgres::codec::wire_plan(&schema, &[]);
+                let fields = crate::protocol::postgres::codec::field_descriptions(&schema, &plan);
+                self.send_message(BackendMessage::RowDescription { fields }).await?;
+                self.send_data_rows_direct(&rows, &plan).await?;
+            }
+            let tag = format!("SELECT {}", rows.len());
+            self.send_command_complete(&tag).await?;
             return self.send_ready_for_query().await;
         }
         let shape = super::run_guarded(|| db.sql_execute_shape_for_session(sid, query))?;
@@ -166,6 +176,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         Ok(Some(PreparedStatement {
             name: name.to_string(),
             query: query.to_string(),
+            normalized_sql: None,
+            normalized_params: Vec::new(),
             param_types,
             result_schema,
             cached_plan: None,
@@ -179,6 +191,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 // The shape is this statement's own; the generic re-derivation
                 // has no grammar for it.
                 synthesised: true,
+                described_verified: false,
             },
         }))
     }

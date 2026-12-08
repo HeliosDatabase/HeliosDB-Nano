@@ -231,6 +231,33 @@ pub(crate) fn with_caller_transaction<R>(
     }
 }
 
+/// Same as [`with_caller_transaction`], except it binds `txn`'s DDL journal only when
+/// one has already been initialized and is non-empty, avoiding lazy `OnceLock` allocation
+/// on pure PK `SELECT`/`UPDATE`/`INSERT` fast paths so `READ COMMITTED` session transactions
+/// remain zero-allocation recyclable.
+pub(crate) fn with_caller_transaction_existing_ddl<R>(
+    engine_id: u64,
+    txn: Option<&crate::storage::Transaction>,
+    body: impl FnOnce() -> R,
+) -> R {
+    let previous = CALLER_OWNER.with(|owner| owner.get());
+    if txn.is_none() && !previous.is_some_and(|(_, borrowed)| borrowed) {
+        return body();
+    }
+    CALLER_OWNER.with(|owner| owner.set(Some((engine_id, txn.is_some()))));
+    let _owner = CallerOwnerGuard(previous);
+    let _ddl_guard = txn
+        .filter(|t| !t.is_statement_scoped())
+        .and_then(crate::storage::Transaction::existing_ddl_journal)
+        .filter(|j| !j.is_empty())
+        .cloned()
+        .map(crate::storage::ddl_journal::bind);
+    match txn {
+        Some(txn) => CALLER_TRANSACTION.set(txn, body),
+        None => body(),
+    }
+}
+
 /// Borrow only within this synchronous call; the returned SQL values are owned.
 pub(crate) fn with_matching_caller_transaction<R>(
     engine_id: u64,

@@ -9,7 +9,6 @@ use crate::replication::online_ops::{
 };
 use crate::{Column, DataType, Result, Schema, Tuple, Value};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub fn statement_result_schema(stmt: &OnlineHaStatement) -> Schema {
     match stmt {
@@ -67,7 +66,7 @@ pub fn statement_result_schema(stmt: &OnlineHaStatement) -> Schema {
 
 impl<S> PgConnectionHandler<S>
 where
-    S: AsyncReadExt + AsyncWriteExt + Unpin,
+    S: super::WireStreamIo,
 {
     pub(crate) async fn answer_online_ha(
         &mut self,

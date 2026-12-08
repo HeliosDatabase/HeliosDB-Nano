@@ -3092,3 +3092,665 @@ fn wave9_escrow_time_travel_as_of_and_wal_replay() {
     assert_eq!(r1[0].values[0], Value::Int4(125));
     assert_eq!(r2[0].values[0], Value::Int4(115));
 }
+
+#[test]
+fn wave10_escrow_interleaved_multirow_and_add_column_default() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE esc_m (id INT PRIMARY KEY, bal INT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO esc_m VALUES (1, 100), (2, 200)").unwrap();
+
+    let sid = db
+        .create_session("esc_interleave", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.begin_transaction_for_session(sid).unwrap();
+    assert_eq!(
+        db.execute_params_for_session(
+            sid,
+            "UPDATE esc_m SET bal = bal + $1 WHERE id = $2",
+            &[Value::Int4(10), Value::Int4(1)],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.execute_params_for_session(
+            sid,
+            "UPDATE esc_m SET bal = bal + $1 WHERE id = $2",
+            &[Value::Int4(20), Value::Int4(2)],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.execute_params_for_session(
+            sid,
+            "UPDATE esc_m SET bal = bal + $1 WHERE id = $2",
+            &[Value::Int4(30), Value::Int4(1)],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.execute_params_for_session(
+            sid,
+            "UPDATE esc_m SET bal = bal + $1 WHERE id = $2",
+            &[Value::Int4(5), Value::Int4(2)],
+        )
+        .unwrap(),
+        1
+    );
+    db.commit_transaction_for_session(sid).unwrap();
+    db.destroy_session(sid).unwrap();
+
+    let rows = db.query("SELECT id, bal FROM esc_m ORDER BY id", &[]).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].values[1], Value::Int4(140));
+    assert_eq!(rows[1].values[1], Value::Int4(225));
+
+    // Escrow delta after ALTER TABLE ADD COLUMN DEFAULT on pre-existing narrow rows.
+    db.execute("CREATE TABLE esc_alter (id INT PRIMARY KEY, base INT)")
+        .unwrap();
+    db.execute("INSERT INTO esc_alter VALUES (1, 10)").unwrap();
+    db.execute("ALTER TABLE esc_alter ADD COLUMN bonus INT DEFAULT 50")
+        .unwrap();
+
+    let sid2 = db
+        .create_session("esc_alter_s", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.begin_transaction_for_session(sid2).unwrap();
+    assert_eq!(
+        db.execute_params_for_session(
+            sid2,
+            "UPDATE esc_alter SET bonus = bonus + $1 WHERE id = $2",
+            &[Value::Int4(7), Value::Int4(1)],
+        )
+        .unwrap(),
+        1
+    );
+    let in_txn = db
+        .query_params_for_session(sid2, "SELECT bonus FROM esc_alter WHERE id = $1", &[Value::Int4(1)])
+        .unwrap();
+    assert_eq!(in_txn[0].values[0], Value::Int4(57));
+    db.commit_transaction_for_session(sid2).unwrap();
+    db.destroy_session(sid2).unwrap();
+
+    let after = db.query("SELECT bonus FROM esc_alter WHERE id = 1", &[]).unwrap();
+    assert_eq!(after[0].values[0], Value::Int4(57));
+}
+
+#[test]
+fn wave10_cohort_escrow_c32_preserves_exact_sum_and_as_of_scn() {
+    use heliosdb_nano::session::IsolationLevel;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    cfg.storage.memory_only = false;
+    cfg.storage.time_travel_enabled = true;
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+    db.execute("CREATE TABLE cohort_branch (bid INT PRIMARY KEY, bbalance BIGINT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE TABLE cohort_acct (aid INT PRIMARY KEY, abalance BIGINT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO cohort_branch VALUES (1, 1000000)").unwrap();
+    for aid in 1..=64_i32 {
+        db.execute_params("INSERT INTO cohort_acct VALUES ($1, 1000)", &[Value::Int4(aid)])
+            .unwrap();
+    }
+    let before_scn = db.storage.snapshot_manager().current_scn().saturating_sub(1);
+
+    const THREADS: usize = 32;
+    const TXNS_PER_THREAD: usize = 50;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mid_barrier = Arc::new(Barrier::new(THREADS));
+    let expected_delta = Arc::new(AtomicI64::new(0));
+    let mid_samples = Arc::new(parking_lot::Mutex::new(Vec::<(u64, i64)>::new()));
+
+    let mut handles = Vec::with_capacity(THREADS);
+    for t_idx in 0..THREADS {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        let mid_barrier = Arc::clone(&mid_barrier);
+        let expected_delta = Arc::clone(&expected_delta);
+        let mid_samples = Arc::clone(&mid_samples);
+        handles.push(thread::spawn(move || {
+            let sid = db
+                .create_session(&format!("cohort_w_{t_idx}"), IsolationLevel::ReadCommitted)
+                .unwrap();
+            db.execute_in_session(sid, "SET synchronous_commit = off").unwrap();
+            barrier.wait();
+
+            let mut local_sum = 0_i64;
+            for iter in 0..TXNS_PER_THREAD {
+                let aid = ((t_idx * 7 + iter * 13) % 64 + 1) as i32;
+                let delta = if (t_idx + iter) % 2 == 0 { 11_i64 } else { -3_i64 };
+
+                db.begin_transaction_for_session(sid).unwrap();
+                assert_eq!(
+                    db.execute_params_for_session(
+                        sid,
+                        "UPDATE cohort_acct SET abalance = abalance + $1 WHERE aid = $2",
+                        &[Value::Int8(delta), Value::Int4(aid)],
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    db.execute_params_for_session(
+                        sid,
+                        "UPDATE cohort_branch SET bbalance = bbalance + $1 WHERE bid = $2",
+                        &[Value::Int8(delta), Value::Int4(1)],
+                    )
+                    .unwrap(),
+                    1
+                );
+                db.commit_transaction_for_session(sid).unwrap();
+                local_sum += delta;
+
+                if iter == TXNS_PER_THREAD / 2 {
+                    // Quiesce in-flight commits so current_scn() - 1 is published
+                    // in snapshot_manager before sampling AS OF SCN.
+                    mid_barrier.wait();
+                    if t_idx == 0 {
+                        let scn = db.storage.snapshot_manager().current_scn().saturating_sub(1);
+                        let row = db
+                            .query(
+                                &format!("SELECT bbalance FROM cohort_branch AS OF SCN {scn} WHERE bid = 1"),
+                                &[],
+                            )
+                            .unwrap();
+                        let val = match row[0].values[0] {
+                            Value::Int8(v) => v,
+                            Value::Int4(v) => i64::from(v),
+                            ref other => panic!("unexpected value: {other:?}"),
+                        };
+                        mid_samples.lock().push((scn, val));
+                    }
+                    mid_barrier.wait();
+                }
+            }
+            expected_delta.fetch_add(local_sum, Ordering::Relaxed);
+            db.destroy_session(sid).unwrap();
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let delta = expected_delta.load(Ordering::Relaxed);
+    let final_b = db.query("SELECT SUM(bbalance) FROM cohort_branch", &[]).unwrap();
+    let final_a = db.query("SELECT SUM(abalance) FROM cohort_acct", &[]).unwrap();
+    let get_num = |v: &Value| match v {
+        Value::Int8(x) => *x,
+        Value::Int4(x) => i64::from(*x),
+        Value::Float8(x) => *x as i64,
+        other => panic!("unexpected sum value: {other:?}"),
+    };
+    assert_eq!(get_num(&final_b[0].values[0]), 1_000_000 + delta);
+    assert_eq!(get_num(&final_a[0].values[0]), 64_000 + delta);
+
+    let pre = db
+        .query(
+            &format!("SELECT bbalance FROM cohort_branch AS OF SCN {before_scn} WHERE bid = 1"),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(get_num(&pre[0].values[0]), 1_000_000);
+
+    // Every sampled intermediate SCN must still replay the exact same balance post-run.
+    for (scn, val) in mid_samples.lock().iter().copied() {
+        let replayed = db
+            .query(
+                &format!("SELECT bbalance FROM cohort_branch AS OF SCN {scn} WHERE bid = 1"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            get_num(&replayed[0].values[0]),
+            val,
+            "AS OF SCN {scn} drifted after later cohort folds"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pgwire_official_pgbench_end_extended_and_simple_literals() {
+    use bytes::{BufMut, BytesMut};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    fn wire_msg(msg_type: u8, body: &[u8]) -> Vec<u8> {
+        let mut buf = BytesMut::with_capacity(5 + body.len());
+        buf.put_u8(msg_type);
+        buf.put_i32((4 + body.len()) as i32);
+        buf.extend_from_slice(body);
+        buf.to_vec()
+    }
+
+    fn parse_frame(stmt: &str, sql: &str, oids: &[i32]) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.extend_from_slice(stmt.as_bytes());
+        body.put_u8(0);
+        body.extend_from_slice(sql.as_bytes());
+        body.put_u8(0);
+        body.put_i16(oids.len() as i16);
+        for &oid in oids {
+            body.put_i32(oid);
+        }
+        wire_msg(b'P', &body)
+    }
+
+    fn bind_text_frame(stmt: &str, params: &[&str]) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_u8(0); // unnamed portal
+        body.extend_from_slice(stmt.as_bytes());
+        body.put_u8(0);
+        body.put_i16(0); // text param formats
+        body.put_i16(params.len() as i16);
+        for p in params {
+            body.put_i32(p.len() as i32);
+            body.extend_from_slice(p.as_bytes());
+        }
+        body.put_i16(0); // text result formats
+        wire_msg(b'B', &body)
+    }
+
+    async fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).await.unwrap();
+        (hdr[0], body)
+    }
+
+    async fn read_until_ready(stream: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        loop {
+            let m = read_frame(stream).await;
+            let done = m.0 == b'Z';
+            out.push(m);
+            if done {
+                return out;
+            }
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+    let port = serve_pg(Arc::clone(&db)).await;
+
+    let (client, conn) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=postgres dbname=heliosdb"),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    client
+        .batch_execute(
+            "CREATE TABLE pg_b_acct (aid INT PRIMARY KEY, bid INT NOT NULL, abalance INT NOT NULL, filler CHAR(84));
+             CREATE TABLE pg_b_branch (bid INT PRIMARY KEY, bbalance INT NOT NULL, filler CHAR(88));
+             CREATE TABLE pg_b_hist (tid INT, bid INT, aid INT, delta INT, mtime TIMESTAMP);
+             INSERT INTO pg_b_branch VALUES (1, 500, '');
+             INSERT INTO pg_b_acct VALUES (42, 1, 100, ''), (7, 1, 200, '');
+             CREATE TABLE post_copy_acct (aid INT NOT NULL, abalance INT NOT NULL);
+             INSERT INTO post_copy_acct VALUES (1, 10), (2, 20), (3, 30);
+             ALTER TABLE post_copy_acct ADD PRIMARY KEY (aid);",
+        )
+        .await
+        .unwrap();
+
+    // Post-ADD PRIMARY KEY point select & escrow update must engage cleanly.
+    client
+        .batch_execute("BEGIN; UPDATE post_copy_acct SET abalance = abalance + 25 WHERE aid = 3; END;")
+        .await
+        .unwrap();
+    let post_pk_val: i32 = client
+        .query_one("SELECT abalance FROM post_copy_acct WHERE aid = 3", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(post_pk_val, 55);
+
+    // SimpleQuery SELECT 1 + literal BEGIN/UPDATE/SELECT/INSERT/END + ROLLBACK.
+    let s1 = client.simple_query("SELECT 1").await.unwrap();
+    assert!(matches!(
+        s1.first(),
+        Some(tokio_postgres::SimpleQueryMessage::RowDescription(_))
+    ));
+    let r1 = s1
+        .iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
+            _ => None,
+        })
+        .expect("expected Row for SELECT 1");
+    assert_eq!(r1.get(0), Some("1"));
+
+    let b_msgs = client.simple_query("BEGIN;").await.unwrap();
+    assert!(matches!(
+        b_msgs.last(),
+        Some(tokio_postgres::SimpleQueryMessage::CommandComplete(0))
+    ));
+    client
+        .simple_query("UPDATE pg_b_acct SET abalance = abalance + -15 WHERE aid = 42;")
+        .await
+        .unwrap();
+    let in_txn_msgs = client
+        .simple_query("SELECT abalance FROM pg_b_acct WHERE aid = 42;")
+        .await
+        .unwrap();
+    assert!(matches!(
+        in_txn_msgs.first(),
+        Some(tokio_postgres::SimpleQueryMessage::RowDescription(_))
+    ));
+    let in_txn_row = in_txn_msgs
+        .iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
+            _ => None,
+        })
+        .expect("expected Row for in-txn literal SELECT");
+    assert_eq!(in_txn_row.get(0), Some("85"));
+    client
+        .simple_query("INSERT INTO pg_b_hist (tid, bid, aid, delta, mtime) VALUES (1, 1, 42, -15, CURRENT_TIMESTAMP);")
+        .await
+        .unwrap();
+    client.simple_query("END;").await.unwrap();
+
+    let after_end: i32 = client
+        .query_one("SELECT abalance FROM pg_b_acct WHERE aid = 42", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(after_end, 85);
+
+    // Literal UPDATE followed by ROLLBACK must discard delta cleanly.
+    client.simple_query("BEGIN;").await.unwrap();
+    client
+        .simple_query("UPDATE pg_b_acct SET abalance = abalance + 99 WHERE aid = 42;")
+        .await
+        .unwrap();
+    client.simple_query("ROLLBACK;").await.unwrap();
+    let after_rb: i32 = client
+        .query_one("SELECT abalance FROM pg_b_acct WHERE aid = 42", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(after_rb, 85);
+
+    // Raw libpq `-M extended` frames: Parse("", sql) + Bind + Describe('P', "") + Execute + Sync
+    let mut raw = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut startup = BytesMut::new();
+    startup.put_i32(0);
+    startup.put_i32(196_608);
+    startup.extend_from_slice(b"user\0postgres\0database\0heliosdb\0\0");
+    let total_len = startup.len() as i32;
+    startup[0..4].copy_from_slice(&total_len.to_be_bytes());
+    raw.write_all(&startup).await.unwrap();
+    let auth_msgs = read_until_ready(&mut raw).await;
+    assert!(auth_msgs.iter().any(|(t, _)| *t == b'Z'));
+
+    let desc_p = wire_msg(b'D', b"P\0");
+    let exec_0 = wire_msg(b'E', b"\0\0\0\0\0");
+    let sync = wire_msg(b'S', b"");
+
+    // 1) BEGIN; via libpq extended pipeline
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&parse_frame("", "BEGIN;", &[]));
+    pkt.extend_from_slice(&bind_text_frame("", &[]));
+    pkt.extend_from_slice(&desc_p);
+    pkt.extend_from_slice(&exec_0);
+    pkt.extend_from_slice(&sync);
+    raw.write_all(&pkt).await.unwrap();
+    let m_begin = read_until_ready(&mut raw).await;
+    let tags: Vec<u8> = m_begin.iter().map(|(t, _)| *t).collect();
+    assert_eq!(tags, vec![b'1', b'2', b'n', b'C', b'Z']);
+    assert_eq!(m_begin[3].1, b"BEGIN\0");
+    assert_eq!(m_begin[4].1, vec![b'T']);
+
+    // 2) UPDATE via libpq extended pipeline
+    pkt.clear();
+    pkt.extend_from_slice(&parse_frame(
+        "",
+        "UPDATE pg_b_acct SET abalance = abalance + $1 WHERE aid = $2;",
+        &[23, 23],
+    ));
+    pkt.extend_from_slice(&bind_text_frame("", &["25", "42"]));
+    pkt.extend_from_slice(&desc_p);
+    pkt.extend_from_slice(&exec_0);
+    pkt.extend_from_slice(&sync);
+    raw.write_all(&pkt).await.unwrap();
+    let m_upd = read_until_ready(&mut raw).await;
+    assert_eq!(
+        m_upd.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+        vec![b'1', b'2', b'n', b'C', b'Z']
+    );
+    assert_eq!(m_upd[3].1, b"UPDATE 1\0");
+
+    // 3) SELECT twice (hits unnamed parse cache + RowDescription via Describe('P'))
+    for _ in 0..2 {
+        pkt.clear();
+        pkt.extend_from_slice(&parse_frame(
+            "",
+            "SELECT abalance FROM pg_b_acct WHERE aid = $1;",
+            &[23],
+        ));
+        pkt.extend_from_slice(&bind_text_frame("", &["42"]));
+        pkt.extend_from_slice(&desc_p);
+        pkt.extend_from_slice(&exec_0);
+        pkt.extend_from_slice(&sync);
+        raw.write_all(&pkt).await.unwrap();
+        let m_sel = read_until_ready(&mut raw).await;
+        assert_eq!(
+            m_sel.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            vec![b'1', b'2', b'T', b'D', b'C', b'Z']
+        );
+        assert!(m_sel[3].1.ends_with(b"110"));
+    }
+
+    // 4) END; via libpq extended pipeline must return COMMIT command tag & Idle 'I'
+    pkt.clear();
+    pkt.extend_from_slice(&parse_frame("", "END;", &[]));
+    pkt.extend_from_slice(&bind_text_frame("", &[]));
+    pkt.extend_from_slice(&desc_p);
+    pkt.extend_from_slice(&exec_0);
+    pkt.extend_from_slice(&sync);
+    raw.write_all(&pkt).await.unwrap();
+    let m_end = read_until_ready(&mut raw).await;
+    assert_eq!(
+        m_end.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+        vec![b'1', b'2', b'n', b'C', b'Z']
+    );
+    assert_eq!(m_end[3].1, b"COMMIT\0");
+    assert_eq!(m_end[4].1, vec![b'I']);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn pgwire_simple_literal_concurrent_end_conserves_balance() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+    let port = serve_pg(Arc::clone(&db)).await;
+
+    let (admin, admin_conn) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=postgres dbname=heliosdb"),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = admin_conn.await;
+    });
+    admin
+        .batch_execute(
+            "CREATE TABLE s_branches (bid INT PRIMARY KEY, bbalance INT NOT NULL);
+             CREATE TABLE s_accounts (aid INT PRIMARY KEY, bid INT NOT NULL, abalance INT NOT NULL);
+             CREATE TABLE s_history (tid INT, bid INT, aid INT, delta INT, mtime TIMESTAMP);
+             INSERT INTO s_branches VALUES (1, 10000);",
+        )
+        .await
+        .unwrap();
+    for aid in 1..=100_i32 {
+        admin
+            .execute("INSERT INTO s_accounts VALUES ($1, 1, 1000)", &[&aid])
+            .await
+            .unwrap();
+    }
+
+    let net_delta = Arc::new(AtomicI64::new(0));
+    let mut handles = Vec::new();
+    for wid in 0..16_usize {
+        let d_acc = Arc::clone(&net_delta);
+        handles.push(tokio::spawn(async move {
+            let (client, conn) = tokio_postgres::connect(
+                &format!("host=127.0.0.1 port={port} user=postgres dbname=heliosdb"),
+                tokio_postgres::NoTls,
+            )
+            .await
+            .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut local_delta = 0_i64;
+            for step in 0..20_usize {
+                let aid = ((wid * 17 + step * 7) % 100) + 1;
+                let delta = if (wid + step) % 2 == 0 { 13_i64 } else { -5_i64 };
+                client.simple_query("BEGIN;").await.unwrap();
+                client
+                    .simple_query(&format!(
+                        "UPDATE s_accounts SET abalance = abalance + {delta} WHERE aid = {aid};"
+                    ))
+                    .await
+                    .unwrap();
+                let rows = client
+                    .simple_query(&format!("SELECT abalance FROM s_accounts WHERE aid = {aid};"))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    rows.first(),
+                    Some(tokio_postgres::SimpleQueryMessage::RowDescription(_))
+                ));
+                assert!(rows
+                    .iter()
+                    .any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_))));
+                client
+                    .simple_query(&format!(
+                        "UPDATE s_branches SET bbalance = bbalance + {delta} WHERE bid = 1;"
+                    ))
+                    .await
+                    .unwrap();
+                client
+                    .simple_query(&format!(
+                        "INSERT INTO s_history (tid, bid, aid, delta, mtime) VALUES (1, 1, {aid}, {delta}, CURRENT_TIMESTAMP);"
+                    ))
+                    .await
+                    .unwrap();
+                client.simple_query("END;").await.unwrap();
+                local_delta += delta;
+            }
+            d_acc.fetch_add(local_delta, Ordering::Relaxed);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let expected_delta = net_delta.load(Ordering::Relaxed);
+    let b_row = admin
+        .query_one("SELECT bbalance FROM s_branches WHERE bid = 1", &[])
+        .await
+        .unwrap();
+    let b_val: i32 = b_row.get(0);
+    assert_eq!(i64::from(b_val), 10_000 + expected_delta);
+    let a_sum: i64 = admin
+        .query_one("SELECT SUM(abalance) FROM s_accounts", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(a_sum, 100_000 + expected_delta);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smfi_sees_materialized_sync_on_escrow_commit_in_range_topk_and_pk_select() {
+    use std::fmt::Write as _;
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+    let port = serve_pg(Arc::clone(&db)).await;
+
+    let (client, conn) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=postgres dbname=heliosdb"),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    client
+        .batch_execute(
+            "CREATE TABLE esc_smfi (id INT PRIMARY KEY, bal BIGINT NOT NULL);
+             CREATE TABLE esc_log (id INT);",
+        )
+        .await
+        .unwrap();
+
+    let mut sql = String::from("INSERT INTO esc_smfi VALUES ");
+    for id in 1..=5_000_i64 {
+        if id > 1 {
+            sql.push(',');
+        }
+        let _ = write!(sql, "({id}, {})", id * 10);
+    }
+    client.batch_execute(&sql).await.unwrap();
+
+    let pk_stmt = client.prepare("SELECT bal FROM esc_smfi WHERE id = $1").await.unwrap();
+    for id in 1..=32_i32 {
+        let bal: i64 = client.query_one(&pk_stmt, &[&id]).await.unwrap().get(0);
+        assert_eq!(bal, i64::from(id) * 10);
+    }
+
+    let topk_stmt = client
+        .prepare("SELECT id, bal FROM esc_smfi WHERE id BETWEEN $1 AND $2 ORDER BY bal DESC NULLS LAST LIMIT 1")
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let row = client.query_one(&topk_stmt, &[&1_i32, &100_i32]).await.unwrap();
+        let top_id: i32 = row.get(0);
+        let top_bal: i64 = row.get(1);
+        assert_eq!((top_id, top_bal), (100, 1000));
+    }
+
+    client.batch_execute("SET synchronous_commit = on").await.unwrap();
+    client.simple_query("BEGIN").await.unwrap();
+    client
+        .execute(
+            "UPDATE esc_smfi SET bal = bal + $1 WHERE id = $2",
+            &[&500_000_i64, &42_i32],
+        )
+        .await
+        .unwrap();
+    client
+        .execute("INSERT INTO esc_log VALUES ($1)", &[&1_i32])
+        .await
+        .unwrap();
+    client.simple_query("COMMIT").await.unwrap();
+    client.batch_execute("SET synchronous_commit = off").await.unwrap();
+
+    let updated_bal: i64 = client.query_one(&pk_stmt, &[&42_i32]).await.unwrap().get(0);
+    assert_eq!(updated_bal, 500_420);
+
+    let top_after = client.query_one(&topk_stmt, &[&1_i32, &100_i32]).await.unwrap();
+    let winner_id: i32 = top_after.get(0);
+    let winner_bal: i64 = top_after.get(1);
+    assert_eq!((winner_id, winner_bal), (42, 500_420));
+}

@@ -322,3 +322,100 @@ fn synchronous_commit_embedded_session_api() {
     drop(db);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn pipe_sql_and_all_pagination_shapes_respect_mutations() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, created_at INT, label TEXT)")
+        .unwrap();
+    db.execute("BEGIN").unwrap();
+    for i in 0..200 {
+        db.execute(&format!("INSERT INTO p VALUES ({i}, {}, 'lbl_{i}')", 1_000_000 + i))
+            .unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+
+    // Pipe SQL works directly through EmbeddedDatabase & session execution (no REPL wrapper needed).
+    let pipe_sql =
+        "FROM p |> WHERE id >= 190 |> EXTEND created_at - 1000000 AS seq |> ORDER BY seq DESC |> SELECT id, seq |> LIMIT 3";
+    let sid = db.create_wire_session("pipe").unwrap();
+    let (pipe_rows, pipe_cols) = db.query_with_columns_for_session(sid, pipe_sql).unwrap();
+    assert_eq!(pipe_cols, vec!["id".to_string(), "seq".to_string()]);
+    assert_eq!(pipe_rows.len(), 3);
+    assert_eq!(pipe_rows[0].values[0], Value::Int4(199));
+    assert_eq!(pipe_rows[2].values[0], Value::Int4(197));
+    db.destroy_session(sid).unwrap();
+    let emb_pipe_rows = db.query(pipe_sql, &[]).unwrap();
+    assert_eq!(emb_pipe_rows.len(), 3);
+    assert_eq!(emb_pipe_rows[0].values[0], Value::Int4(199));
+
+    // All 5 pagination shapes (at shallow + deep offsets).
+    for offset in [0i64, 50, 150] {
+        let s1 = db
+            .query(&format!("SELECT id FROM p LIMIT 5 OFFSET {offset}"), &[])
+            .unwrap();
+        assert_eq!(s1.len(), 5);
+
+        let s2 = db
+            .query(&format!("SELECT id FROM p ORDER BY id LIMIT 5 OFFSET {offset}"), &[])
+            .unwrap();
+        assert_eq!(s2[0].values[0], Value::Int4(offset as i32));
+        assert_eq!(s2[4].values[0], Value::Int4((offset + 4) as i32));
+
+        let s3 = db
+            .query(
+                &format!("SELECT id FROM p ORDER BY created_at DESC, id DESC LIMIT 5 OFFSET {offset}"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(s3[0].values[0], Value::Int4((199 - offset) as i32));
+
+        let s4 = db
+            .query(
+                &format!("SELECT id FROM p WHERE id > {offset} ORDER BY id LIMIT 5"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(s4[0].values[0], Value::Int4((offset + 1) as i32));
+
+        let s5 = db
+            .query(
+                &format!(
+                    "SELECT id FROM p WHERE (created_at, id) > ({}, {offset}) ORDER BY created_at, id LIMIT 5",
+                    1_000_000 + offset
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(s5[0].values[0], Value::Int4((offset + 1) as i32));
+    }
+
+    // Mutate rows and verify OrderPermCache / DenseIntRowMap invalidates cleanly.
+    db.execute("UPDATE p SET created_at = 2000500 WHERE id = 5").unwrap();
+    let after_update = db
+        .query(
+            "SELECT id FROM p ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 0",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(after_update[0].values[0], Value::Int4(5));
+
+    db.execute("DELETE FROM p WHERE id = 5").unwrap();
+    let after_delete = db
+        .query(
+            "SELECT id FROM p ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 0",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(after_delete[0].values[0], Value::Int4(199));
+
+    // Nullable values fall back cleanly to NULL ordering without mis-sorting.
+    db.execute("INSERT INTO p VALUES (200, NULL, 'null_row')").unwrap();
+    let with_null = db
+        .query(
+            "SELECT id FROM p ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 0",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(with_null[0].values[0], Value::Int4(200));
+}

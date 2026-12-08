@@ -75,6 +75,11 @@ pub fn build_command() -> Command {
             }
             g = g.subcommand(v);
         }
+        if group == "shard" {
+            for sub in crate::cli::shard::cluster_subcommands() {
+                g = g.subcommand(sub);
+            }
+        }
         root = root.subcommand(g);
     }
     root
@@ -184,6 +189,11 @@ pub fn run(args: &[String]) -> i32 {
     let Some((verb, vm)) = gm.subcommand() else {
         return EXIT_USAGE;
     };
+    if group == "shard" {
+        if let Some(code) = crate::cli::shard::try_run_cluster_verb(verb, vm) {
+            return code;
+        }
+    }
     let Some(cmd) = commands::find(group, verb) else {
         return EXIT_USAGE;
     };

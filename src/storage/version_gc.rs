@@ -847,37 +847,66 @@ impl VersionGc {
     /// Sprinter 6bc4a4040eb7 (B4): when the newest event of the row of `prefix`
     /// (`v:{table}:{row_id}:`) at or below `horizon` is its delete, its events at or
     /// below the horizon, newest first. `None` for any other row: one seek.
-    fn deleted_row_events(&self, prefix: &[u8], horizon: u64) -> Result<Option<Vec<Vec<u8>>>> {
-        let Some(row) = prefix.get(2..) else {
-            return Ok(None);
+    fn probe_row_index(&self, v_prefix: &[u8], horizon: u64, max_older_idx: usize) -> Result<RowIndexProbe> {
+        let Some(row) = v_prefix.get(2..) else {
+            return Ok(RowIndexProbe::Unindexed);
         };
         let mut index_prefix = Vec::with_capacity(row.len() + 6);
         index_prefix.extend_from_slice(b"v_idx:");
         index_prefix.extend_from_slice(row);
         let mut seek = index_prefix.clone();
         seek.extend_from_slice(format!("{:020}", u64::MAX - horizon).as_bytes());
-        let iter = self.db.iterator_opt(
+        let mut iter = self.db.iterator_opt(
             rocksdb::IteratorMode::From(&seek, rocksdb::Direction::Forward),
             super::time_travel::bounded_read_options(&index_prefix),
         );
-        let mut events: Vec<Vec<u8>> = Vec::new();
+        let Some(first) = iter.next() else {
+            return Ok(RowIndexProbe::Unindexed);
+        };
+        let (first_key, first_val) = first.map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
+        if !first_key.starts_with(&index_prefix) {
+            return Ok(RowIndexProbe::Unindexed);
+        }
+        if super::time_travel::is_delete_event(&first_val) {
+            let mut events = vec![first_key.to_vec()];
+            for item in iter {
+                let (key, _val) = item.map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
+                if !key.starts_with(&index_prefix) {
+                    break;
+                }
+                events.push(key.to_vec());
+            }
+            return Ok(RowIndexProbe::DeletedRow { events });
+        }
+        let Some(keep_indexed) = first_key
+            .get(index_prefix.len()..)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|rev| u64::MAX - rev)
+        else {
+            return Ok(RowIndexProbe::Unindexed);
+        };
+        let mut older_index_keys = Vec::new();
         for item in iter {
-            let (key, value) = item.map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
+            let (key, _val) = item.map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
             if !key.starts_with(&index_prefix) {
                 break;
             }
-            if events.is_empty() && !super::time_travel::is_delete_event(&value) {
-                return Ok(None);
+            older_index_keys.push(key.to_vec());
+            if older_index_keys.len() >= max_older_idx {
+                break;
             }
-            events.push(key.to_vec());
         }
-        Ok((!events.is_empty()).then_some(events))
+        Ok(RowIndexProbe::Live {
+            keep_indexed,
+            older_index_keys,
+        })
     }
 
     /// Scan the `v:` keyspace from the cursor and delete, per row, every
     /// version strictly older than the newest version at-or-below
-    /// `horizon` (plus its `v_idx:` twin). Bounded by
-    /// `max_versions_per_cycle` deletions / a scan budget.
+    /// `horizon` (plus any superseded `v_idx:` twin). Bounded both across
+    /// and within hot rows by `max_versions_per_cycle` / `scan_budget`.
     fn collect_below(&self, horizon: u64) -> Result<VersionGcCycleStats> {
         // Spec R5.1, the detector's allow-list: this deletes history below every
         // pinned snapshot, never a row and never a version a reader or a DDL's rewrite
@@ -893,8 +922,6 @@ impl VersionGc {
         // total_order_seek: the column family uses a fixed 5-byte prefix
         // extractor; a cross-prefix scan over the whole `v:` range needs
         // total-order iteration.
-        // Bounded at the end of `v:` (sprinter 6bc4a4040eb7, B4 fix pass): the pass
-        // ends where the family does, not after the deleted keys past it.
         let iter = self.db.iterator_opt(
             rocksdb::IteratorMode::From(&start_key, rocksdb::Direction::Forward),
             super::time_travel::bounded_read_options(b"v:"),
@@ -902,11 +929,11 @@ impl VersionGc {
 
         let mut batch = WriteBatch::default();
         let mut batch_keys = 0usize;
-        // Current row group: full `v:{table}:{row_id}:` prefix + its parsed
-        // version timestamps. A row's versions are contiguous (identical
-        // prefix) even though decimal timestamps don't sort numerically.
         let mut group_prefix: Vec<u8> = Vec::new();
-        let mut group_versions: Vec<u64> = Vec::new();
+        let mut probe = RowIndexProbe::Unindexed;
+        // Streaming running max `(ts, v_key)` at-or-below `horizon` for the
+        // active group; an empty `v_key` marks `keep_indexed` (never deleted).
+        let mut anchor: Option<(u64, Vec<u8>)> = None;
         let mut next_cursor: Option<Vec<u8>> = None;
         let mut finished_pass = true;
 
@@ -920,99 +947,21 @@ impl VersionGc {
             Ok(())
         };
 
-        let index_key_for = |prefix: &[u8], ts: u64| -> Vec<u8> {
-            // v_idx:{table}:{row}:{(MAX-ts):020}
-            let mut ikey = Vec::with_capacity(prefix.len() + 26);
-            ikey.extend_from_slice(b"v_idx:");
-            ikey.extend_from_slice(&prefix[2..]);
-            ikey.extend_from_slice(format!("{:020}", u64::MAX - ts).as_bytes());
-            ikey
-        };
-
-        let process_group_fn = |prefix: &[u8],
-                                versions: &mut Vec<u64>,
-                                batch: &mut WriteBatch,
-                                batch_keys: &mut usize,
-                                stats: &mut VersionGcCycleStats|
+        let delete_events = |probe: &mut RowIndexProbe,
+                             batch: &mut WriteBatch,
+                             batch_keys: &mut usize,
+                             stats: &mut VersionGcCycleStats|
          -> Result<()> {
-            // Sprinter 6bc4a4040eb7 (B4): the newest event at or below the horizon
-            // is the row's delete: nothing can read any of it at or above the
-            // horizon. Every version and event at or below it goes, that event too.
-            if let Some(events) = self.deleted_row_events(prefix, horizon)? {
-                for ts in versions.iter().copied().filter(|ts| *ts <= horizon) {
-                    let mut vkey = Vec::with_capacity(prefix.len() + 20);
-                    vkey.extend_from_slice(prefix);
-                    vkey.extend_from_slice(ts.to_string().as_bytes());
-                    batch.delete(&vkey);
-                    stats.versions_deleted += 1;
-                    *batch_keys += 1;
-                }
-                for event in events {
+            if let RowIndexProbe::DeletedRow { ref mut events } = probe {
+                for event in events.drain(..) {
                     batch.delete(&event);
                     stats.index_entries_deleted += 1;
                     *batch_keys += 1;
-                }
-                if *batch_keys >= DELETE_BATCH_KEYS {
-                    flush(batch, batch_keys, &self.db, &self.gate)?;
-                }
-                versions.clear();
-                return Ok(());
-            }
-            if versions.len() > 1 {
-                if let Some(keep) = versions.iter().copied().filter(|ts| *ts <= horizon).max() {
-                    // C15 interaction: the autocommit UPDATE/DELETE paths
-                    // write `v:` versions WITHOUT `v_idx:` entries, and
-                    // `read_at_snapshot` resolves through `v_idx:` only.
-                    // If the newest version <= horizon is un-indexed, also
-                    // keep the newest INDEXED version <= horizon so indexed
-                    // reads at t >= horizon return exactly what they did
-                    // before GC. One bloom-backed point lookup per kept
-                    // version; a walk only when the newest is un-indexed.
-                    let mut keep_indexed: Option<u64> = None;
-                    let keep_has_index = self
-                        .db
-                        .get(index_key_for(prefix, keep))
-                        .map_err(|e| Error::storage(format!("version-gc index probe: {}", e)))?
-                        .is_some();
-                    if !keep_has_index {
-                        let mut candidates: Vec<u64> = versions
-                            .iter()
-                            .copied()
-                            .filter(|ts| *ts <= horizon && *ts != keep)
-                            .collect();
-                        candidates.sort_unstable_by(|a, b| b.cmp(a)); // newest first
-                        for ts in candidates {
-                            let indexed = self
-                                .db
-                                .get(index_key_for(prefix, ts))
-                                .map_err(|e| Error::storage(format!("version-gc index probe: {}", e)))?
-                                .is_some();
-                            if indexed {
-                                keep_indexed = Some(ts);
-                                break;
-                            }
-                        }
-                    }
-
-                    for ts in versions.iter().copied() {
-                        if ts <= horizon && ts != keep && Some(ts) != keep_indexed {
-                            // v:{table}:{row}:{ts}
-                            let mut vkey = Vec::with_capacity(prefix.len() + 20);
-                            vkey.extend_from_slice(prefix);
-                            vkey.extend_from_slice(ts.to_string().as_bytes());
-                            batch.delete(&vkey);
-                            batch.delete(index_key_for(prefix, ts));
-                            stats.versions_deleted += 1;
-                            stats.index_entries_deleted += 1;
-                            *batch_keys += 2;
-                        }
-                    }
                     if *batch_keys >= DELETE_BATCH_KEYS {
                         flush(batch, batch_keys, &self.db, &self.gate)?;
                     }
                 }
             }
-            versions.clear();
             Ok(())
         };
 
@@ -1027,43 +976,93 @@ impl VersionGc {
             let Some(last_colon) = key.iter().rposition(|b| *b == b':') else {
                 continue;
             };
-            let prefix = &key[..=last_colon];
-            let Some(ts) = std::str::from_utf8(&key[last_colon + 1..])
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-            else {
+            let (Some(prefix), Some(ts_bytes)) = (key.get(..=last_colon), key.get(last_colon + 1..)) else {
+                continue;
+            };
+            let Some(ts) = std::str::from_utf8(ts_bytes).ok().and_then(|s| s.parse::<u64>().ok()) else {
                 continue; // never touch keys we can't parse
             };
 
             if prefix != group_prefix.as_slice() {
-                process_group_fn(
-                    &group_prefix,
-                    &mut group_versions,
-                    &mut batch,
-                    &mut batch_keys,
-                    &mut stats,
-                )?;
-                // Bound checks happen at group boundaries so a row's chain
-                // is always evaluated as a whole.
+                if !group_prefix.is_empty() {
+                    // The previous group finished cleanly: safe to drop its delete markers.
+                    delete_events(&mut probe, &mut batch, &mut batch_keys, &mut stats)?;
+                }
                 if stats.versions_deleted >= max_deletes as u64 || stats.keys_scanned >= scan_budget as u64 {
+                    group_prefix.clear();
+                    probe = RowIndexProbe::Unindexed;
                     next_cursor = Some(key.to_vec());
                     finished_pass = false;
                     break;
                 }
                 group_prefix = prefix.to_vec();
+                probe = self.probe_row_index(&group_prefix, horizon, max_deletes)?;
+                anchor = match &probe {
+                    RowIndexProbe::Live { keep_indexed, .. } => Some((*keep_indexed, Vec::new())),
+                    RowIndexProbe::Unindexed | RowIndexProbe::DeletedRow { .. } => None,
+                };
+                if let RowIndexProbe::Live {
+                    ref mut older_index_keys,
+                    ..
+                } = probe
+                {
+                    for idx_key in older_index_keys.drain(..) {
+                        batch.delete(&idx_key);
+                        stats.index_entries_deleted += 1;
+                        batch_keys += 1;
+                        if batch_keys >= DELETE_BATCH_KEYS {
+                            flush(&mut batch, &mut batch_keys, &self.db, &self.gate)?;
+                        }
+                    }
+                }
+            } else if stats.versions_deleted >= max_deletes as u64 || stats.keys_scanned >= scan_budget as u64 {
+                // Mid-row budget break: leave `DeletedRow` events intact for the
+                // next bounded cycle to finish deleting the remaining `v:` keys.
+                next_cursor = Some(key.to_vec());
+                finished_pass = false;
+                break;
             }
-            group_versions.push(ts);
+
             stats.keys_scanned += 1;
+            if ts <= horizon {
+                match &probe {
+                    RowIndexProbe::DeletedRow { .. } => {
+                        batch.delete(&key);
+                        stats.versions_deleted += 1;
+                        batch_keys += 1;
+                    }
+                    RowIndexProbe::Unindexed | RowIndexProbe::Live { .. } => match &mut anchor {
+                        None => {
+                            anchor = Some((ts, key.to_vec()));
+                        }
+                        Some((anc_ts, anc_key)) if ts > *anc_ts => {
+                            if !anc_key.is_empty() {
+                                batch.delete(anc_key.as_slice());
+                                stats.versions_deleted += 1;
+                                batch_keys += 1;
+                            }
+                            *anc_ts = ts;
+                            anc_key.clear();
+                            anc_key.extend_from_slice(&key);
+                        }
+                        Some((anc_ts, anc_key)) if anc_key.is_empty() && ts == *anc_ts => {
+                            // `ts == keep_indexed`; retained via `keep_indexed` above.
+                        }
+                        Some(_) => {
+                            batch.delete(&key);
+                            stats.versions_deleted += 1;
+                            batch_keys += 1;
+                        }
+                    },
+                }
+                if batch_keys >= DELETE_BATCH_KEYS {
+                    flush(&mut batch, &mut batch_keys, &self.db, &self.gate)?;
+                }
+            }
         }
 
-        if finished_pass {
-            process_group_fn(
-                &group_prefix,
-                &mut group_versions,
-                &mut batch,
-                &mut batch_keys,
-                &mut stats,
-            )?;
+        if finished_pass && !group_prefix.is_empty() {
+            delete_events(&mut probe, &mut batch, &mut batch_keys, &mut stats)?;
         }
         flush(&mut batch, &mut batch_keys, &self.db, &self.gate)?;
 
@@ -1071,6 +1070,17 @@ impl VersionGc {
         stats.finished_pass = finished_pass;
         Ok(stats)
     }
+}
+
+enum RowIndexProbe {
+    Unindexed,
+    DeletedRow {
+        events: Vec<Vec<u8>>,
+    },
+    Live {
+        keep_indexed: u64,
+        older_index_keys: Vec<Vec<u8>>,
+    },
 }
 
 /// Count `v:` / `v_idx:` keys and their approximate byte footprint.
@@ -1293,5 +1303,113 @@ impl VersionGcWorker {
 impl Drop for VersionGcWorker {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn test_gc(dir: &std::path::Path, max_versions_per_cycle: usize) -> VersionGc {
+        let db = Arc::new(DB::open_default(dir).unwrap());
+        let gate = WriteGate::open();
+        let snapshot_manager = Arc::new(SnapshotManager::new(Arc::clone(&db), Arc::clone(&gate)));
+        let conflict_registry = Arc::new(WriteConflictRegistry::new());
+        let timestamp = Arc::new(crate::storage::LogicalClock::new(100_000));
+        let config = VersionGcConfig {
+            max_versions_per_cycle,
+            data_dir: Some(dir.to_path_buf()),
+            ..VersionGcConfig::default()
+        };
+        VersionGc::new(db, gate, snapshot_manager, conflict_registry, timestamp, config)
+    }
+
+    #[test]
+    fn collect_below_bounds_80k_unindexed_hot_row_and_converges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gc = test_gc(tmp.path(), 4_000);
+
+        let mut batch = WriteBatch::default();
+        for ts in 1..=80_000u64 {
+            let key = format!("v:bench:1:{ts}");
+            batch.put(key.as_bytes(), ts.to_le_bytes());
+            if ts % 10_000 == 0 {
+                gc.db.write(std::mem::take(&mut batch)).unwrap();
+            }
+        }
+        gc.db.write(batch).unwrap();
+
+        let started = std::time::Instant::now();
+        let first = gc.collect_below(75_000).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(first.versions_deleted <= 4_000);
+        assert!(first.versions_deleted > 0);
+        assert_eq!(
+            first.index_entries_deleted, 0,
+            "C15 unindexed row emits no v_idx tombstones"
+        );
+        assert!(!first.finished_pass);
+
+        for _ in 0..32 {
+            let st = gc.collect_below(75_000).unwrap();
+            assert_eq!(st.index_entries_deleted, 0);
+            if st.finished_pass {
+                break;
+            }
+        }
+        // Final clean pass from start of `v:` merges any per-slice anchors.
+        let final_pass = gc.collect_below(75_000).unwrap();
+        assert!(final_pass.finished_pass);
+
+        let mut remaining: Vec<u64> = Vec::new();
+        for item in gc.db.iterator_opt(
+            rocksdb::IteratorMode::From(b"v:bench:1:", rocksdb::Direction::Forward),
+            super::super::time_travel::bounded_read_options(b"v:bench:1:"),
+        ) {
+            let (k, _) = item.unwrap();
+            let s = std::str::from_utf8(&k).unwrap();
+            remaining.push(s.rsplit(':').next().unwrap().parse().unwrap());
+        }
+        remaining.sort_unstable();
+        let mut expected: Vec<u64> = vec![75_000];
+        expected.extend(75_001..=80_000u64);
+        assert_eq!(remaining, expected);
+    }
+
+    #[test]
+    fn collect_below_preserves_keep_and_keep_indexed_and_purges_old_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gc = test_gc(tmp.path(), 50_000);
+
+        let mut batch = WriteBatch::default();
+        // v: for ts = 10 (indexed), 20 (unindexed), 30 (indexed), 40 (unindexed), 50 (> horizon)
+        for ts in [10u64, 20, 30, 40, 50] {
+            batch.put(format!("v:t:7:{ts}").as_bytes(), ts.to_le_bytes());
+        }
+        for ts in [10u64, 30] {
+            let rev = u64::MAX - ts;
+            batch.put(format!("v_idx:t:7:{rev:020}").as_bytes(), [0u8; 8]);
+        }
+        gc.db.write(batch).unwrap();
+
+        let stats = gc.collect_below(45).unwrap();
+        assert!(stats.finished_pass);
+        assert_eq!(stats.versions_deleted, 2, "ts=10 and ts=20 deleted");
+        assert_eq!(stats.index_entries_deleted, 1, "only old indexed ts=10 deleted");
+
+        assert!(gc.db.get(b"v:t:7:10").unwrap().is_none());
+        assert!(gc.db.get(b"v:t:7:20").unwrap().is_none());
+        assert!(gc.db.get(b"v:t:7:30").unwrap().is_some(), "keep_indexed preserved");
+        assert!(gc.db.get(b"v:t:7:40").unwrap().is_some(), "newest <= horizon preserved");
+        assert!(gc.db.get(b"v:t:7:50").unwrap().is_some(), "> horizon preserved");
+        assert!(
+            gc.db.get(format!("v_idx:t:7:{:020}", u64::MAX - 10)).unwrap().is_none(),
+            "old index entry deleted"
+        );
+        assert!(
+            gc.db.get(format!("v_idx:t:7:{:020}", u64::MAX - 30)).unwrap().is_some(),
+            "keep_indexed index entry preserved"
+        );
     }
 }

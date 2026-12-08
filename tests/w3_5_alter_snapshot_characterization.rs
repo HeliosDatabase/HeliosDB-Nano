@@ -366,7 +366,9 @@ fn a_branch_keeps_a_column_main_drops() {
 /// one).
 #[test]
 fn wider_than_catalog_version_truncates() {
-    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    let mut config = Config::in_memory();
+    config.storage.snapshot_schema_evolution = SnapshotSchemaEvolution::NullPad;
+    let db = EmbeddedDatabase::with_config(config).unwrap();
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, c INTEGER)")
         .unwrap();
     db.execute("INSERT INTO t (id, v, c) VALUES (1, 100, 9)").unwrap();

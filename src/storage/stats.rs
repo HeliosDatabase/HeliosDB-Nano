@@ -10,16 +10,32 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+
+const STAT_STRIPES: usize = 16;
+static NEXT_STAT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_STAT_STRIPE: usize = NEXT_STAT_STRIPE.fetch_add(1, Ordering::Relaxed) & (STAT_STRIPES - 1);
+}
+
+#[inline]
+fn current_stat_stripe() -> usize {
+    THREAD_STAT_STRIPE.with(|s| *s)
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct AlignedStatCounter(AtomicU64);
 
 /// Database-wide statistics
 #[derive(Debug)]
 pub struct DatabaseStats {
-    /// Number of committed transactions
-    xact_commit: AtomicU64,
-    /// Number of rolled back transactions
-    xact_rollback: AtomicU64,
+    /// Striped committed transaction counter (zero cross-core cache-line contention)
+    xact_commit_stripes: [AlignedStatCounter; STAT_STRIPES],
+    /// Striped rolled back transaction counter
+    xact_rollback_stripes: [AlignedStatCounter; STAT_STRIPES],
     /// Number of blocks read from disk
     blks_read: AtomicU64,
     /// Number of blocks found in cache
@@ -40,8 +56,8 @@ impl DatabaseStats {
     /// Create new statistics tracker
     pub fn new() -> Self {
         Self {
-            xact_commit: AtomicU64::new(0),
-            xact_rollback: AtomicU64::new(0),
+            xact_commit_stripes: std::array::from_fn(|_| AlignedStatCounter::default()),
+            xact_rollback_stripes: std::array::from_fn(|_| AlignedStatCounter::default()),
             blks_read: AtomicU64::new(0),
             blks_hit: AtomicU64::new(0),
             tup_returned: AtomicU64::new(0),
@@ -53,13 +69,21 @@ impl DatabaseStats {
     }
 
     /// Increment transaction commit counter
+    #[inline]
     pub fn increment_commit(&self) {
-        self.xact_commit.fetch_add(1, Ordering::Relaxed);
+        let idx = current_stat_stripe();
+        if let Some(stripe) = self.xact_commit_stripes.get(idx) {
+            stripe.0.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Increment transaction rollback counter
+    #[inline]
     pub fn increment_rollback(&self) {
-        self.xact_rollback.fetch_add(1, Ordering::Relaxed);
+        let idx = current_stat_stripe();
+        if let Some(stripe) = self.xact_rollback_stripes.get(idx) {
+            stripe.0.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Increment block read counter
@@ -99,12 +123,18 @@ impl DatabaseStats {
 
     /// Get transaction commit count
     pub fn get_commit_count(&self) -> u64 {
-        self.xact_commit.load(Ordering::Relaxed)
+        self.xact_commit_stripes
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Get transaction rollback count
     pub fn get_rollback_count(&self) -> u64 {
-        self.xact_rollback.load(Ordering::Relaxed)
+        self.xact_rollback_stripes
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Get blocks read count
@@ -159,8 +189,12 @@ impl DatabaseStats {
 
     /// Reset all statistics
     pub fn reset(&self) {
-        self.xact_commit.store(0, Ordering::Relaxed);
-        self.xact_rollback.store(0, Ordering::Relaxed);
+        for s in &self.xact_commit_stripes {
+            s.0.store(0, Ordering::Relaxed);
+        }
+        for s in &self.xact_rollback_stripes {
+            s.0.store(0, Ordering::Relaxed);
+        }
         self.blks_read.store(0, Ordering::Relaxed);
         self.blks_hit.store(0, Ordering::Relaxed);
         self.tup_returned.store(0, Ordering::Relaxed);

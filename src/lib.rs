@@ -534,6 +534,12 @@ fn convert_logical_referential_action(
 /// through the slot's RwLock, which only same-session work ever contends.
 type SessionTxnSlot = std::sync::Arc<parking_lot::RwLock<Option<storage::Transaction>>>;
 
+pub(crate) type WireSessionHandles = (
+    std::sync::Arc<parking_lot::RwLock<session::Session>>,
+    std::sync::Arc<crate::session::scoped::SessionScopedState>,
+    SessionTxnSlot,
+);
+
 /// Number of slots in the R-A1 cache-admission filter (`cache_admits`). Power
 /// of two so the slot index is a mask, not a modulo. 1024 slots track enough
 /// distinct hot query shapes that a real working set admits promptly while a
@@ -1132,6 +1138,11 @@ struct SessionStatementGuard<'a> {
 /// statement runs.
 pub(crate) fn session_scoped_state_tls() -> Option<std::sync::Arc<crate::session::scoped::SessionScopedState>> {
     SESSION_SCOPED_STATE.with(|c| c.borrow().clone())
+}
+
+#[inline]
+pub(crate) fn session_backend_pid_tls() -> i32 {
+    SESSION_SCOPED_STATE.with(|c| c.borrow().as_ref().map_or(0, |s| s.backend_pid()))
 }
 
 /// sprinter a3077a3f68d8: this session's `SET bulk_load_mode` override, if any.
@@ -1887,6 +1898,10 @@ pub struct EmbeddedDatabase {
     /// result can never be installed across the event that invalidated it. One
     /// `fetch_add` per invalidation, two loads per cached read.
     result_cache_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Set whenever a reader snapshots `result_cache_epoch()`. In steady-state
+    /// OLTP DML workloads without cached queries, stays `false` so
+    /// `invalidate_result_cache` avoids an `AtomicU64::fetch_add` cache-line bounce.
+    result_cache_epoch_observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// `StorageEngine::schema_generation` as of the last result-cache read.
     ///
     /// Every cache invalidation hook in this struct fires on mutations that go
@@ -1914,6 +1929,7 @@ pub struct EmbeddedDatabase {
     /// single-principal workload keeps the same cache admission behavior;
     /// each hit also checks the entry's local and storage generations.
     hot_result_cache_entry: std::sync::Arc<parking_lot::RwLock<Option<(String, std::sync::Arc<CachedRows>)>>>,
+    hot_result_cache_present: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Fingerprint of the most recent literal fast PK lookup. Used to avoid
     /// filling the result cache with one-off point lookups while still caching
     /// repeated hot-key queries after the second consecutive hit.
@@ -1997,6 +2013,9 @@ pub struct EmbeddedDatabase {
     /// the global `art_undo_log` would let an unrelated global ROLLBACK
     /// un-index committed session rows (latent pre-R0.1 bug).
     session_art_undo: std::sync::Arc<dashmap::DashMap<crate::session::SessionId, Vec<ArtUndoOp>>>,
+    /// Lock-free count of populated `session_art_undo` entries so clean commits
+    /// and rollbacks skip hashing/locking DashMap shards when empty.
+    session_art_undo_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Count of open session transactions. `DashMap::is_empty()` sweeps every
     /// shard lock (~128 on a 32-core host, ~1-2us) and sits on the per-statement
     /// fast-path gates; this atomic keeps those gates to one load.
@@ -2011,6 +2030,9 @@ pub struct EmbeddedDatabase {
     /// [`Self::MAX_PENDING_SESSION_NOTICES`] so an undrained queue can never
     /// grow without bound.
     session_notices: std::sync::Arc<dashmap::DashMap<crate::session::SessionId, Vec<SessionNotice>>>,
+    /// Lock-free count of non-empty `session_notices` queues so fast wire paths
+    /// skip hashing `session_notices` when no notices are pending anywhere.
+    session_notices_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Session-level FK validation mode used by embedded and protocol paths.
     fk_validation_mode: std::sync::Arc<parking_lot::RwLock<FkValidationMode>>,
     /// Source trusted for FK validation hints. Engine remains default.
@@ -2409,11 +2431,13 @@ struct FastParamInsertColumn {
     expr: sql::LogicalExpr,
 }
 
+#[derive(Clone)]
 struct FastParamInsertSpec {
     table_name: String,
     schema: std::sync::Arc<Schema>,
     columns: Vec<FastParamInsertColumn>,
     all_columns_explicit_no_default: bool,
+    plain_unindexed_art_epoch: Option<u64>,
 }
 
 enum CopyBatchRows<'a> {
@@ -2453,6 +2477,7 @@ struct FastLiteralInsertSpec {
     constraints: Option<std::sync::Arc<sql::TableConstraints>>,
 }
 
+#[derive(Clone)]
 struct FastParamUpdateAssignment {
     col_idx: usize,
     col_name: String,
@@ -2488,13 +2513,16 @@ enum FastPkRow {
     Failed(Error),
 }
 
+#[derive(Clone)]
 pub(crate) struct EscrowArithSpec {
     pub col_idx: usize,
     pub is_int4: bool,
     pub negate: bool,
     pub delta_expr: sql::LogicalExpr,
+    pub affected_manual_indexes: std::sync::Arc<[String]>,
 }
 
+#[derive(Clone)]
 struct FastParamUpdateSpec {
     table_name: String,
     schema: std::sync::Arc<Schema>,
@@ -2523,28 +2551,43 @@ struct FastParamDeleteSpec {
     pk_only_delete: bool,
 }
 
+pub(crate) enum FastShardTarget {
+    Bypass,
+    Sharded(std::sync::Arc<storage::shard_catalog::ShardKeyInfo>),
+}
+
+struct FastUpdateSetTarget {
+    col_idx: usize,
+    col_name: String,
+    data_type: DataType,
+    nullable: bool,
+}
+
 struct FastLiteralUpdateSpec {
     table_name: String,
     schema: std::sync::Arc<Schema>,
-    pk_data_type: DataType,
-    /// Position of the (sole) PRIMARY KEY column in `schema` — see
-    /// [`FastParamDeleteSpec::pk_col_idx`].
-    pk_col_idx: usize,
-    set_col_idx: usize,
-    set_col_name: String,
-    set_data_type: DataType,
-    set_nullable: bool,
+    /// Canonical primary-key columns in primary-key ART index order.
+    pk_cols_in_index_order: Vec<(usize, DataType)>,
+    /// Permutation mapping `where_preds[i]` -> index inside `pk_cols_in_index_order`.
+    where_to_pk_pos: Vec<usize>,
+    assignments: Vec<FastUpdateSetTarget>,
     assignment_affects_indexes: bool,
 }
 
+/// What [`EmbeddedDatabase::fast_literal_insert_shape`] read from the text of
+/// a single-row literal `INSERT`.
+struct FastLiteralInsertShape<'a> {
+    table_name: &'a str,
+    columns: Option<Vec<&'a str>>,
+    values_str: &'a str,
+}
+
 /// What [`EmbeddedDatabase::fast_literal_update_shape`] read from the text of
-/// a one-assignment primary-key `UPDATE`.
+/// a primary-key `UPDATE`.
 struct FastLiteralUpdateShape<'a> {
     table_name: &'a str,
-    set_col: &'a str,
-    set_val_str: &'a str,
-    pk_col: &'a str,
-    pk_val_str: &'a str,
+    assignments: Vec<(&'a str, &'a str)>,
+    pk_preds: Vec<(&'a str, &'a str)>,
 }
 
 struct FastLiteralDeleteSpec {
@@ -2697,6 +2740,7 @@ struct InsertSelectGate<'a> {
     empty_tuple: Tuple,
 }
 
+#[derive(Clone)]
 struct FastSelectSpec {
     table_name: String,
     pk_col: String,
@@ -2904,6 +2948,18 @@ pub(crate) const SET_LOCAL_TIMEOUT_GUC_UNSUPPORTED: &str = "SET LOCAL is not sup
 /// perfectly healthy connection that hit its own rate limit could be evicted
 /// from the pool. Owned here, by the emitters, so wording and code cannot drift.
 pub(crate) const TENANT_QUOTA_EXCEEDED_MARKER: &str = "quota exceeded";
+
+type TlsParamInsertEntry = ((u64, u64, u64), String, std::sync::Arc<FastParamInsertSpec>);
+thread_local! {
+    static TLS_FAST_PARAM_INSERT: std::cell::RefCell<Vec<TlsParamInsertEntry>> =
+        std::cell::RefCell::new(Vec::with_capacity(8));
+}
+
+type TlsParamUpdateEntry = ((u64, u64, u64), String, std::sync::Arc<FastParamUpdateSpec>);
+thread_local! {
+    static TLS_FAST_PARAM_UPDATE: std::cell::RefCell<Vec<TlsParamUpdateEntry>> =
+        std::cell::RefCell::new(Vec::with_capacity(8));
+}
 
 impl EmbeddedDatabase {
     #[allow(clippy::expect_used)] // Safety: cache size is a non-zero compile-time constant.
@@ -3693,6 +3749,167 @@ impl EmbeddedDatabase {
         .map(Some)
     }
 
+    /// Zero-allocation fast path for plain session GUC `SET <ident> = <val>` / `RESET <ident>`
+    /// statements (e.g., `SET work_mem = '8192'`, `RESET work_mem`), avoiding double `sqlparser`
+    /// invocations while delegating all side-effecting GUCs (`work_mem`/`timezone`/timeouts/etc.)
+    /// to the full handler.
+    pub(crate) fn try_fast_plain_session_guc(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+    ) -> Option<Result<&'static str>> {
+        self.try_fast_plain_session_guc_scoped(session_id, None, sql)
+    }
+
+    pub(crate) fn try_fast_plain_session_guc_scoped(
+        &self,
+        session_id: crate::session::SessionId,
+        scoped_opt: Option<&crate::session::scoped::SessionScopedState>,
+        sql: &str,
+    ) -> Option<Result<&'static str>> {
+        let trimmed = sql.trim();
+        let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+        if trimmed.len() < 7 || trimmed.contains("--") || trimmed.contains("/*") {
+            return None;
+        }
+        let is_excluded = |name: &str| {
+            name.starts_with("shard")
+                || matches!(
+                    name,
+                    "client_encoding"
+                        | "datestyle"
+                        | "timezone"
+                        | "intervalstyle"
+                        | "application_name"
+                        | "search_path"
+                        | "synchronous_commit"
+                        | "statement_timeout"
+                        | "query_timeout"
+                        | "lock_timeout"
+                        | "lock_timeout_ms"
+                        | "idle_in_transaction_session_timeout"
+                        | "idle_session_timeout"
+                        | "authentication_timeout"
+                        | "transaction_isolation"
+                        | "default_transaction_isolation"
+                        | "transaction_read_only"
+                        | "default_transaction_read_only"
+                        | "role"
+                        | "session_authorization"
+                        | "fk_validation"
+                        | "foreign_key_checks"
+                        | "bulk_load_mode"
+                )
+        };
+        let lower_ident = |raw: &str, buf: &mut [u8; 64]| -> Option<usize> {
+            let b = raw.as_bytes();
+            if b.is_empty() || b.len() > buf.len() {
+                return None;
+            }
+            for (i, &ch) in b.iter().enumerate() {
+                if !(ch.is_ascii_alphanumeric() || ch == b'_') {
+                    return None;
+                }
+                if let Some(dst) = buf.get_mut(i) {
+                    *dst = ch.to_ascii_lowercase();
+                }
+            }
+            Some(b.len())
+        };
+
+        let mut name_buf = [0u8; 64];
+        if let Some(rest) = strip_prefix_icase(trimmed, "RESET ") {
+            let raw_name = rest.trim();
+            let n = lower_ident(raw_name, &mut name_buf)?;
+            let name = std::str::from_utf8(name_buf.get(..n)?).ok()?;
+            if name == "all" || is_excluded(name) {
+                return None;
+            }
+            let canon_name = sql::REGISTERED_PARAMETERS
+                .iter()
+                .copied()
+                .find(|&candidate| candidate == name && sql::is_user_settable(candidate))?;
+            if let Some(scoped) = scoped_opt {
+                scoped.reset_guc(canon_name);
+            } else {
+                let session_lock = match self.session_manager.get_session(session_id) {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e)),
+                };
+                let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+                scoped.reset_guc(canon_name);
+            }
+            return Some(Ok("RESET"));
+        }
+
+        let rest = strip_prefix_icase(trimmed, "SET ")?.trim_start();
+        if starts_with_icase(rest, "LOCAL ")
+            || starts_with_icase(rest, "SESSION ")
+            || starts_with_icase(rest, "TRANSACTION")
+            || starts_with_icase(rest, "CONSTRAINTS")
+            || starts_with_icase(rest, "ROLE ")
+            || starts_with_icase(rest, "TIME ")
+        {
+            return None;
+        }
+        let eq_pos = rest.find('=')?;
+        let raw_name = rest.get(..eq_pos)?.trim();
+        let raw_val = rest.get(eq_pos + 1..)?.trim();
+        if raw_val.is_empty() || raw_val.contains('"') {
+            return None;
+        }
+        let val = if let Some(inner) = raw_val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            if inner.contains('\'') {
+                return None;
+            }
+            inner
+        } else if raw_val.contains('\'') || raw_val.contains(char::is_whitespace) {
+            return None;
+        } else {
+            raw_val
+        };
+        if val.is_empty() {
+            return None;
+        }
+        let n = lower_ident(raw_name, &mut name_buf)?;
+        let name = std::str::from_utf8(name_buf.get(..n)?).ok()?;
+        if is_excluded(name) {
+            return None;
+        }
+        let canon_name = sql::REGISTERED_PARAMETERS
+            .iter()
+            .copied()
+            .find(|&candidate| candidate == name && sql::is_user_settable(candidate))?;
+        if val.eq_ignore_ascii_case("default") {
+            if let Some(scoped) = scoped_opt {
+                scoped.reset_guc(canon_name);
+            } else {
+                let session_lock = match self.session_manager.get_session(session_id) {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e)),
+                };
+                let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+                scoped.reset_guc(canon_name);
+            }
+            return Some(Ok("SET"));
+        }
+        let parsed = sql::parse_setting_value(val);
+        if let Err(e) = sql::SessionSettings::validate(canon_name, &parsed) {
+            return Some(Err(e));
+        }
+        if let Some(scoped) = scoped_opt {
+            scoped.set_guc(canon_name, parsed);
+        } else {
+            let session_lock = match self.session_manager.get_session(session_id) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+            scoped.set_guc(canon_name, parsed);
+        }
+        Some(Ok("SET"))
+    }
+
     // ---- sprinter 6bc4a4040eb7 (phase B1): the per-session branch binding ----
 
     /// Classify `sql` as a branch-binding statement — `USE [DATABASE] BRANCH x`
@@ -4082,6 +4299,16 @@ impl EmbeddedDatabase {
         let value = self
             .session_guc_value(session_id, name)
             .or_else(|| self.session_settings.get(name))?;
+        Some(sql::render_value(&value))
+    }
+
+    pub(crate) fn session_show_guc_with_scoped(
+        &self,
+        scoped: &crate::session::scoped::SessionScopedState,
+        name: &str,
+    ) -> Option<String> {
+        let name = Self::show_guc_name(name)?;
+        let value = scoped.guc(name).or_else(|| self.session_settings.get(name))?;
         Some(sql::render_value(&value))
     }
 
@@ -4563,6 +4790,111 @@ impl EmbeddedDatabase {
             .map(|handled| handled.map(|(_, rows, schema)| (rows, schema)))
     }
 
+    pub(crate) fn prepare_sql_for_session(&self, session_id: crate::session::SessionId, sql: &str) -> Result<()> {
+        if self.session_has_open_transaction(session_id)
+            || self.in_transaction()
+            || self.session_on_branch(session_id)
+            || self.session_schema_active(session_id)
+            || self.session_holds_temp_tables(session_id)
+            || self.has_effective_tenant_context()
+        {
+            return self.execute_for_session(session_id, sql).map(|_| ());
+        }
+        let _standby = self.admit_on_physical_standby(sql)?;
+        let _qps = self.charge_tenant_query_for_session(session_id)?;
+        let _guard = self.session_statement_guard(session_id, sql)?;
+        self.privilege_precheck_on_search_path(session_id, sql)?;
+        let (handled, _branch_scope) = self.branch_statement_gate(sql, false)?;
+        if handled.is_some() {
+            return Ok(());
+        }
+        let fast_handled =
+            self.run_layout_statement(false, || self.try_handle_prepared_statement_sql_fast_with_schema(sql))?;
+        if fast_handled.is_some() {
+            return Ok(());
+        }
+        self.execute_for_session(session_id, sql).map(|_| ())
+    }
+
+    pub(crate) fn try_fast_sql_execute_for_session(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+    ) -> Result<Option<(std::sync::Arc<Schema>, Vec<Tuple>)>> {
+        if self.session_has_open_transaction(session_id)
+            || self.in_transaction()
+            || self.session_on_branch(session_id)
+            || self.session_schema_active(session_id)
+            || self.session_holds_temp_tables(session_id)
+            || self.has_effective_tenant_context()
+        {
+            return Ok(None);
+        }
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let Some(rest) = strip_prefix_icase(trimmed, "EXECUTE ") else {
+            return Ok(None);
+        };
+        let Some((name, params)) = Self::split_fast_execute(rest) else {
+            return Ok(None);
+        };
+        let backend = self.session_cursor_scope(session_id)?.backend_pid();
+        let key = (backend, name.clone());
+        let Some(spec) = lock_census::pl_rwlock_read(lock_census::Site::StatementRegistry, &self.prepared_fast_selects)
+            .get(&key)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if !spec.select.layout.is_current() || self.tenant_manager.should_apply_rls(&spec.select.table_name, "SELECT") {
+            return Ok(None);
+        }
+        let _standby = self.admit_on_physical_standby(sql)?;
+        let _qps = self.charge_tenant_query_for_session(session_id)?;
+        let _guard = self.session_statement_guard(session_id, sql)?;
+        self.privilege_precheck_on_search_path(session_id, sql)?;
+        let (handled, _branch_scope) = self.branch_statement_gate(sql, false)?;
+        if let Some((rows, schema)) = handled {
+            self.enforce_session_result_limits(session_id, &rows)?;
+            return Ok(Some((schema, rows)));
+        }
+        let Some(res) =
+            self.run_layout_statement(false, || Ok(self.try_fast_prepared_select_with_schema(&name, &params)))?
+        else {
+            return Ok(None);
+        };
+        let (rows, schema) = res?;
+        self.enforce_session_result_limits(session_id, &rows)?;
+        Ok(Some((schema, rows)))
+    }
+
+    pub(crate) fn deallocate_sql_for_session(
+        &self,
+        session_id: crate::session::SessionId,
+        target_name: Option<&str>,
+    ) -> Result<()> {
+        if self.session_has_open_transaction(session_id) {
+            let sql = match target_name {
+                None => "DEALLOCATE ALL".to_string(),
+                Some(name) => format!("DEALLOCATE {name}"),
+            };
+            return self.execute_for_session(session_id, &sql).map(|_| ());
+        }
+        let _qps = self.charge_tenant_query_for_session(session_id)?;
+        let _guard = self.session_statement_guard(session_id, "DEALLOCATE")?;
+        match target_name {
+            None => {
+                self.clear_prepared_statements_for_backend(self.prepared_statement_key("").0);
+                Ok(())
+            }
+            Some(name) => {
+                if !self.remove_prepared_statement_state(name) {
+                    return Err(Error::prepared_statement_missing(name));
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn try_handle_prepared_statement_sql_fast_with_schema(
         &self,
         sql: &str,
@@ -4800,21 +5132,14 @@ impl EmbeddedDatabase {
     }
 
     fn remove_prepared_statement_state(&self, name: &str) -> bool {
-        let removed_plan = self
-            .prepared_statements
-            .write()
-            .remove(&self.prepared_statement_key(name))
-            .is_some();
-        let removed_sql = self
-            .prepared_statement_sql
-            .write()
-            .remove(&self.prepared_statement_key(name))
-            .is_some();
-        let removed_fast = self
-            .prepared_fast_selects
-            .write()
-            .remove(&self.prepared_statement_key(name))
-            .is_some();
+        let key = self.prepared_statement_key(name);
+        let removed_plan = if self.prepared_statements.read().contains_key(&key) {
+            self.prepared_statements.write().remove(&key).is_some()
+        } else {
+            false
+        };
+        let removed_sql = self.prepared_statement_sql.write().remove(&key).is_some();
+        let removed_fast = self.prepared_fast_selects.write().remove(&key).is_some();
         self.note_sql_deallocated(name);
         removed_plan || removed_sql || removed_fast
     }
@@ -5591,8 +5916,16 @@ impl EmbeddedDatabase {
     /// refuses to publish if anything invalidated the cache in between.
     #[inline]
     pub(crate) fn result_cache_epoch(&self) -> ResultCacheEpoch {
+        if !self
+            .result_cache_epoch_observed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.result_cache_epoch_observed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let local = self.result_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
         ResultCacheEpoch {
-            local: self.result_cache_epoch.load(std::sync::atomic::Ordering::Acquire),
+            local,
             storage: self.storage.schema_generation(),
             generic_mutations: self.storage.generic_mutation_generation(),
         }
@@ -5697,7 +6030,12 @@ impl EmbeddedDatabase {
             epoch: cache_epoch,
         });
         self.result_cache.put(sql.to_string(), std::sync::Arc::clone(&cached));
-        *self.hot_result_cache_entry.write() = Some((sql.to_string(), cached));
+        {
+            let mut hot_guard = self.hot_result_cache_entry.write();
+            *hot_guard = Some((sql.to_string(), cached));
+            self.hot_result_cache_present
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.result_cache_nonempty
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -5723,7 +6061,12 @@ impl EmbeddedDatabase {
             return None;
         }
         let rows = std::sync::Arc::clone(&entry.rows);
-        *self.hot_result_cache_entry.write() = Some((sql.to_string(), entry));
+        {
+            let mut hot_guard = self.hot_result_cache_entry.write();
+            *hot_guard = Some((sql.to_string(), entry));
+            self.hot_result_cache_present
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         Some(rows)
     }
 
@@ -6104,6 +6447,24 @@ impl EmbeddedDatabase {
             Err(_) => txn.mark_sql_aborted(),
             Ok(_) if Self::is_rollback_to_savepoint(sql) => txn.clear_sql_aborted(),
             Ok(_) => {}
+        }
+        result
+    }
+
+    #[inline]
+    fn run_fast_verified_statement_in_transaction<T>(
+        &self,
+        txn: &storage::Transaction,
+        body: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _routine_engine = sql::sequences::EngineScope::enter(&self.storage);
+        let _bound_locks = txn.bind_existing_table_locks();
+        let result =
+            sql::udf_bridge::with_caller_transaction_existing_ddl(self.storage.instance_id(), Some(txn), || {
+                body().and_then(|value| storage::layout_epochs::validate_statement().map(|()| value))
+            });
+        if result.is_err() {
+            txn.mark_sql_aborted();
         }
         result
     }
@@ -7331,9 +7692,13 @@ impl EmbeddedDatabase {
         self.global_txn_owner
             .store(caller_thread_token(), std::sync::atomic::Ordering::Release);
         self.global_txn_active.store(true, std::sync::atomic::Ordering::Release);
-        crate::notify::hub().txn_begin(self.embedded_scoped.backend_pid());
-        self.constraints_all_deferred
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.embedded_scoped.set_notify_in_txn(true);
+        if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+                self.constraints_all_deferred
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         Ok(())
     }
 
@@ -7362,7 +7727,9 @@ impl EmbeddedDatabase {
     fn end_global_notifications(&self, commit: bool) {
         if !self.global_txn_active.load(std::sync::atomic::Ordering::Acquire) {
             self.embedded_scoped.cursors().at_transaction_end(commit);
-            crate::notify::hub().txn_end(self.embedded_scoped.backend_pid(), commit);
+            if self.embedded_scoped.take_notify_txn_armed() {
+                crate::notify::hub().txn_end(self.embedded_scoped.backend_pid(), commit);
+            }
         }
     }
 
@@ -7452,8 +7819,10 @@ impl EmbeddedDatabase {
                 self.invalidate_row_cache_for(&written);
             }
             self.clear_deferred_fk_checks();
-            self.constraints_all_deferred
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+                self.constraints_all_deferred
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             self.invalidate_result_cache();
             // A consumed transaction ends scoped state even if its write or
             // later durability wait failed. Only successful commits advance LSN.
@@ -7565,8 +7934,10 @@ impl EmbeddedDatabase {
             self.embedded_scoped.end_transaction();
             txn.rollback()?;
             self.clear_deferred_fk_checks();
-            self.constraints_all_deferred
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+                self.constraints_all_deferred
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(())
         } else {
             Err(Error::transaction("No active transaction to rollback"))
@@ -7633,9 +8004,14 @@ impl EmbeddedDatabase {
             ArtUndoOp::RemoveInserted { .. } | ArtUndoOp::VectorUndo(_) | ArtUndoOp::StagedRowsInIndex { .. } => {}
         }
         match txn.session_id() {
-            Some(session_id) => {
-                self.session_art_undo.entry(session_id).or_default().push(op);
-            }
+            Some(session_id) => match self.session_art_undo.entry(session_id) {
+                dashmap::mapref::entry::Entry::Occupied(mut entry) => entry.get_mut().push(op),
+                dashmap::mapref::entry::Entry::Vacant(entry) => {
+                    self.session_art_undo_count
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    entry.insert(vec![op]);
+                }
+            },
             None => match self.raii_art_undo.get_mut(&txn.transaction_id()) {
                 Some(mut slot) => slot.push(op),
                 None => self.art_undo_log.write().push(op),
@@ -7647,9 +8023,14 @@ impl EmbeddedDatabase {
     /// stack: a savepoint records a position in this log.
     fn push_art_undo_first(&self, txn: &storage::Transaction, op: ArtUndoOp) {
         match txn.session_id() {
-            Some(session_id) => {
-                self.session_art_undo.entry(session_id).or_default().insert(0, op);
-            }
+            Some(session_id) => match self.session_art_undo.entry(session_id) {
+                dashmap::mapref::entry::Entry::Occupied(mut entry) => entry.get_mut().insert(0, op),
+                dashmap::mapref::entry::Entry::Vacant(entry) => {
+                    self.session_art_undo_count
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    entry.insert(vec![op]);
+                }
+            },
             None => match self.raii_art_undo.get_mut(&txn.transaction_id()) {
                 Some(mut slot) => slot.insert(0, op),
                 None => self.art_undo_log.write().insert(0, op),
@@ -7810,7 +8191,11 @@ impl EmbeddedDatabase {
         let snapshot = txn.savepoint_snapshot();
         let art_undo_len = self.art_undo_len_for(txn);
         // GH#40: the NOTIFYs queued so far survive a ROLLBACK TO this savepoint.
-        let notify_len = crate::notify::current_pid().map_or(0, |pid| crate::notify::hub().pending_len(pid));
+        let notify_len = if crate::session_scoped_state_tls().is_some_and(|s| s.is_notify_txn_armed()) {
+            crate::notify::current_pid().map_or(0, |pid| crate::notify::hub().pending_len(pid))
+        } else {
+            0
+        };
         txn.push_savepoint(name.to_string(), snapshot, art_undo_len, notify_len);
     }
 
@@ -7837,8 +8222,10 @@ impl EmbeddedDatabase {
                     self.rollback_art_undo_to(txn, art_undo_len);
                 });
                 // GH#40: the NOTIFYs queued after the savepoint are dropped.
-                if let Some(pid) = crate::notify::current_pid() {
-                    crate::notify::hub().truncate_pending(pid, notify_len);
+                if crate::session_scoped_state_tls().is_some_and(|s| s.is_notify_txn_armed()) {
+                    if let Some(pid) = crate::notify::current_pid() {
+                        crate::notify::hub().truncate_pending(pid, notify_len);
+                    }
                 }
                 // Spec R5.4 (review F9): after the index undo.
                 txn.release_row_locks_after_savepoint(&snapshot);
@@ -7851,10 +8238,15 @@ impl EmbeddedDatabase {
     /// Drop a session's ART undo log, replaying it first on rollback
     /// (`replay=true`) or discarding it on commit (`replay=false`).
     fn finish_session_art_undo(&self, session_id: crate::session::SessionId, replay: bool) {
-        if self.session_art_undo.is_empty() {
+        if self.session_art_undo_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
+        if !self.session_art_undo.contains_key(&session_id) {
             return;
         }
         if let Some((_, entries)) = self.session_art_undo.remove(&session_id) {
+            self.session_art_undo_count
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             if replay {
                 self.replay_art_undo(entries);
             }
@@ -13971,6 +14363,10 @@ impl EmbeddedDatabase {
         );
         storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
         storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
+        let session_txn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        storage
+            .write_gate()
+            .install_session_txn_counter(std::sync::Arc::clone(&session_txn_count));
         Self {
             storage,
             config,
@@ -14028,10 +14424,12 @@ impl EmbeddedDatabase {
             ),
             result_cache_nonempty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             result_cache_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            result_cache_epoch_observed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             seen_schema_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
                 initial_schema_generation,
             )),
             hot_result_cache_entry: std::sync::Arc::new(parking_lot::RwLock::new(None)),
+            hot_result_cache_present: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_fast_select_fingerprint: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cache_admission: new_cache_admission(),
             fast_param_insert_cache: Self::new_fast_param_insert_cache(),
@@ -14047,10 +14445,12 @@ impl EmbeddedDatabase {
             query_profiler: std::sync::Arc::new(query_trace::QueryProfiler::new()),
             art_undo_log: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
             session_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
+            session_art_undo_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             raii_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
             open_raii_txns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            session_txn_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_txn_count,
             session_notices: std::sync::Arc::new(dashmap::DashMap::new()),
+            session_notices_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fk_validation_mode: std::sync::Arc::new(parking_lot::RwLock::new(
                 FkValidationMode::Enforced,
             )),
@@ -14150,6 +14550,10 @@ impl EmbeddedDatabase {
         );
         storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
         storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
+        let session_txn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        storage
+            .write_gate()
+            .install_session_txn_counter(std::sync::Arc::clone(&session_txn_count));
         Self {
             storage,
             config,
@@ -14207,10 +14611,12 @@ impl EmbeddedDatabase {
             ),
             result_cache_nonempty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             result_cache_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            result_cache_epoch_observed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             seen_schema_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
                 initial_schema_generation,
             )),
             hot_result_cache_entry: std::sync::Arc::new(parking_lot::RwLock::new(None)),
+            hot_result_cache_present: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_fast_select_fingerprint: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cache_admission: new_cache_admission(),
             fast_param_insert_cache: Self::new_fast_param_insert_cache(),
@@ -14226,10 +14632,12 @@ impl EmbeddedDatabase {
             query_profiler: std::sync::Arc::new(query_trace::QueryProfiler::new()),
             art_undo_log: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
             session_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
+            session_art_undo_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             raii_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
             open_raii_txns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            session_txn_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_txn_count,
             session_notices: std::sync::Arc::new(dashmap::DashMap::new()),
+            session_notices_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fk_validation_mode: std::sync::Arc::new(parking_lot::RwLock::new(
                 FkValidationMode::Enforced,
             )),
@@ -14495,6 +14903,10 @@ impl EmbeddedDatabase {
         );
         storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
         storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
+        let session_txn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        storage
+            .write_gate()
+            .install_session_txn_counter(std::sync::Arc::clone(&session_txn_count));
         Self {
             storage,
             config,
@@ -14542,8 +14954,10 @@ impl EmbeddedDatabase {
             ),
             result_cache_nonempty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             result_cache_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            result_cache_epoch_observed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             seen_schema_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(initial_schema_generation)),
             hot_result_cache_entry: std::sync::Arc::new(parking_lot::RwLock::new(None)),
+            hot_result_cache_present: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_fast_select_fingerprint: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cache_admission: new_cache_admission(),
             fast_param_insert_cache: Self::new_fast_param_insert_cache(),
@@ -14559,10 +14973,12 @@ impl EmbeddedDatabase {
             query_profiler: std::sync::Arc::new(query_trace::QueryProfiler::new()),
             art_undo_log: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
             session_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
+            session_art_undo_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             raii_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
             open_raii_txns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            session_txn_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_txn_count,
             session_notices: std::sync::Arc::new(dashmap::DashMap::new()),
+            session_notices_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fk_validation_mode: std::sync::Arc::new(parking_lot::RwLock::new(FkValidationMode::Enforced)),
             fk_validation_source: std::sync::Arc::new(parking_lot::RwLock::new(FkValidationSource::Engine)),
             deferred_fk_checks: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -15764,9 +16180,11 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        let table_name = Self::plan_insert_table(plan)?;
+        let shard_info = self.shard_fast_write_info(table_name)?;
         // Spec R5.1: before the spec, so it is read with no schema statement running.
-        let _locks = lock_main_table_or_return!(self, Self::plan_insert_table(plan)?);
-        let spec = match self.fast_param_insert_spec(sql, plan)? {
+        let _locks = lock_main_table_or_return!(self, table_name);
+        let spec = match self.fast_param_insert_spec(sql, plan, true)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
@@ -15774,11 +16192,31 @@ impl EmbeddedDatabase {
             Ok(tuple) => tuple,
             Err(e) => return Some(Err(e)),
         };
+        let checked_gen = if let FastShardTarget::Sharded(ref info) = shard_info {
+            if info.key_indices.iter().any(|&idx| {
+                spec.schema.columns.get(idx).is_some_and(|c| c.primary_key)
+                    && matches!(tuple.values.get(idx), Some(Value::Null) | None)
+            }) {
+                return None;
+            }
+            let slot = match crate::shard::guard::slot_for_tuple(info, &tuple) {
+                Ok(slot) => slot,
+                Err(e) => return Some(Err(e)),
+            };
+            match self.validate_shard_fast_write_slot(info, slot)? {
+                Ok(gen) => Some(gen),
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            None
+        };
 
-        let result = self
-            .storage
-            .insert_tuple_fast(&spec.table_name, tuple, &spec.schema)
-            .map(|_| 1);
+        let result = {
+            let _pin = checked_gen.map(crate::shard::guard::pin_checked_generation);
+            self.storage
+                .insert_tuple_fast(&spec.table_name, tuple, &spec.schema)
+                .map(|_| 1)
+        };
         if result.is_ok() {
             if let Err(e) = self.storage.durable_autocommit_barrier() {
                 return Some(Err(e));
@@ -15824,7 +16262,7 @@ impl EmbeddedDatabase {
         }
 
         let generation = self.storage.schema_generation();
-        let spec = match self.fast_param_insert_spec(sql, plan)? {
+        let spec = match self.fast_param_insert_spec(sql, plan, false)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
@@ -15873,7 +16311,7 @@ impl EmbeddedDatabase {
         }
 
         let generation = self.storage.schema_generation();
-        let spec = match self.fast_param_insert_spec(sql, plan)? {
+        let spec = match self.fast_param_insert_spec(sql, plan, false)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
@@ -16122,7 +16560,7 @@ impl EmbeddedDatabase {
         // `fast_literal_insert_spec` resolves the schema + column indices and
         // records the table's FK/CHECK metadata in `spec.constraints` (for an
         // unknown table/column it still bails → the generic path handles that).
-        let spec = match self.fast_literal_insert_spec(table_name, explicit_columns.as_deref(), None) {
+        let spec = match self.fast_literal_insert_spec(table_name, explicit_columns.as_deref(), None, false) {
             Some(Ok(spec)) => spec,
             Some(Err(e)) => return Ok(Err(e)),
             None => return Err(rows),
@@ -16551,6 +16989,324 @@ impl EmbeddedDatabase {
             )
     }
 
+    /// Resolve steady-state shard read metadata for `table_name`.
+    ///
+    /// - Returns `Some(FastShardTarget::Bypass)` on unsharded nodes (one atomic load) or for `Local` / `Reference` tables.
+    /// - Returns `Some(FastShardTarget::Sharded(info))` when the shard map is confirmed, steady-state
+    ///   (no active move slots), and neither import/drop permit nor `hdb.allow_foreign_slots` is active.
+    /// - Returns `None` to decline fast reads to the planner/executor.
+    #[inline]
+    pub(crate) fn shard_fast_read_info(&self, table_name: &str) -> Option<FastShardTarget> {
+        let st = self.storage.shard_state();
+        if !st.is_sharded_node() {
+            return Some(FastShardTarget::Bypass);
+        }
+        if crate::shard::guard::is_import_or_drop_permit_active() || crate::shard::pins::allow_foreign_slots_enabled() {
+            return None;
+        }
+        match storage::shard_catalog::table_shard_class(&self.storage, table_name).ok()? {
+            storage::shard_catalog::TableShardClass::Local | storage::shard_catalog::TableShardClass::Reference => {
+                Some(FastShardTarget::Bypass)
+            }
+            storage::shard_catalog::TableShardClass::Sharded(info) => {
+                let view = st.map.load();
+                (view.version > 0 && view.confirmed && !view.has_active_move_slots())
+                    .then_some(FastShardTarget::Sharded(info))
+            }
+        }
+    }
+
+    /// Resolve steady-state shard write metadata for `table_name`.
+    ///
+    /// - Returns `Some(FastShardTarget::Bypass)` on unsharded nodes or for `Local` tables.
+    /// - Returns `None` for `Reference` tables (always routed through `ShardGuard` for `HD003`/broadcast)
+    ///   and whenever import/drop permits, `hdb.allow_foreign_slots`, dirty tracking, write-group verification,
+    ///   or shard moves are active.
+    /// - Returns `Some(FastShardTarget::Sharded(info))` for steady-state `Sharded(info)` tables.
+    #[inline]
+    pub(crate) fn shard_fast_write_info(&self, table_name: &str) -> Option<FastShardTarget> {
+        let st = self.storage.shard_state();
+        if !st.is_sharded_node() {
+            return Some(FastShardTarget::Bypass);
+        }
+        if crate::shard::guard::is_import_or_drop_permit_active()
+            || crate::shard::pins::allow_foreign_slots_enabled()
+            || self.storage.gate().shard_dirty_active()
+            || st.verify_write_groups.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        match storage::shard_catalog::table_shard_class(&self.storage, table_name).ok()? {
+            storage::shard_catalog::TableShardClass::Local => Some(FastShardTarget::Bypass),
+            storage::shard_catalog::TableShardClass::Reference => None,
+            storage::shard_catalog::TableShardClass::Sharded(info) => {
+                let view = st.map.load();
+                (view.version > 0 && view.confirmed && !view.has_active_move_slots())
+                    .then_some(FastShardTarget::Sharded(info))
+            }
+        }
+    }
+
+    /// Validate that `slot` is writable in a steady-state confirmed shard map and return the checked
+    /// map generation (`Some(Ok(gen))`) to pin across [`WriteGate`], `Some(Err(e))` on `HD001` refusal,
+    /// or `None` to decline to the planner if shard state changed concurrently.
+    #[inline]
+    pub(crate) fn validate_shard_fast_write_slot(
+        &self,
+        info: &storage::shard_catalog::ShardKeyInfo,
+        slot: u16,
+    ) -> Option<Result<u64>> {
+        let st = self.storage.shard_state();
+        if crate::shard::guard::is_import_or_drop_permit_active()
+            || crate::shard::pins::allow_foreign_slots_enabled()
+            || self.storage.gate().shard_dirty_active()
+            || st.verify_write_groups.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let view = st.map.load();
+        if view.version == 0 || !view.confirmed || view.has_active_move_slots() {
+            return None;
+        }
+        match view.check_slot_writable(Some(&info.root), slot) {
+            Ok(()) => Some(Ok(view.generation)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    pub(crate) fn strip_fast_column_ident<'a>(raw: &'a str, expected_table: Option<&str>) -> Option<&'a str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+            return None;
+        }
+        let unquote = |part: &'a str| -> Option<&'a str> {
+            let p = part.trim();
+            if p.is_empty() {
+                return None;
+            }
+            if let Some(inner) = p.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                (!inner.is_empty()
+                    && !inner.contains('"')
+                    && !inner.contains(char::is_whitespace)
+                    && !inner.contains(['\'', '=', '<', '>', '!', ',', '(', ')', ';', '\\']))
+                .then_some(inner)
+            } else {
+                (!p.contains('"') && !p.contains(['\'', '=', '<', '>', '!', ',', '(', ')', ';', '\\'])).then_some(p)
+            }
+        };
+        if let Some((qual_raw, col_raw)) = trimmed.split_once('.') {
+            if col_raw.contains('.') {
+                return None;
+            }
+            let tbl = expected_table?;
+            let qual = unquote(qual_raw)?;
+            if !qual.eq_ignore_ascii_case(tbl) {
+                return None;
+            }
+            unquote(col_raw)
+        } else {
+            unquote(trimmed)
+        }
+    }
+
+    fn find_unquoted_eq(segment: &str) -> Option<usize> {
+        let bytes = segment.as_bytes();
+        let mut in_quote = false;
+        let mut eq_pos: Option<usize> = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = *bytes.get(i)?;
+            if b == b'\\' {
+                return None;
+            }
+            if in_quote {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_quote = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                in_quote = true;
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'(' | b')') {
+                return None;
+            }
+            if b == b'=' {
+                if eq_pos.is_some() {
+                    return None;
+                }
+                eq_pos = Some(i);
+            }
+            i += 1;
+        }
+        if in_quote {
+            return None;
+        }
+        eq_pos
+    }
+
+    fn parse_fast_eq_pair<'a>(segment: &'a str, expected_table: Option<&str>) -> Option<(&'a str, &'a str)> {
+        let eq_pos = Self::find_unquoted_eq(segment)?;
+        let lhs_raw = segment.get(..eq_pos)?.trim_end();
+        if lhs_raw.ends_with(['!', '<', '>', '=']) {
+            return None;
+        }
+        let col = Self::strip_fast_column_ident(lhs_raw, expected_table)?;
+        let rhs = segment.get(eq_pos + 1..)?.trim();
+        if rhs.is_empty() || rhs.starts_with('=') {
+            return None;
+        }
+        Some((col, rhs))
+    }
+
+    pub(crate) fn split_set_assignments(set_clause: &str) -> Option<Vec<(&str, &str)>> {
+        let bytes = set_clause.as_bytes();
+        let mut in_quote = false;
+        let mut seg_start = 0usize;
+        let mut out = Vec::with_capacity(4);
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = *bytes.get(i)?;
+            if b == b'\\' {
+                return None;
+            }
+            if in_quote {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_quote = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                in_quote = true;
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'(' | b')') {
+                return None;
+            }
+            if b == b',' {
+                let (col, rhs) = Self::parse_fast_eq_pair(set_clause.get(seg_start..i)?, None)?;
+                if out.iter().any(|&(c, _): &(&str, &str)| c.eq_ignore_ascii_case(col)) {
+                    return None;
+                }
+                out.push((col, rhs));
+                if out.len() > 4 {
+                    return None;
+                }
+                seg_start = i + 1;
+            }
+            i += 1;
+        }
+        if in_quote {
+            return None;
+        }
+        let (col, rhs) = Self::parse_fast_eq_pair(set_clause.get(seg_start..)?, None)?;
+        if out.iter().any(|&(c, _): &(&str, &str)| c.eq_ignore_ascii_case(col)) || out.len() >= 4 {
+            return None;
+        }
+        out.push((col, rhs));
+        Some(out)
+    }
+
+    pub(crate) fn split_where_and_equalities<'a>(
+        where_clause: &'a str,
+        expected_table: &str,
+    ) -> Option<Vec<(&'a str, &'a str)>> {
+        let trimmed = where_clause.trim();
+        let clean = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+        if clean.is_empty()
+            || Self::contains_sql_keyword(clean, b"OR")
+            || Self::contains_sql_keyword(clean, b"IN")
+            || Self::contains_sql_keyword(clean, b"BETWEEN")
+            || Self::contains_sql_keyword(clean, b"LIKE")
+            || Self::contains_sql_keyword(clean, b"ILIKE")
+            || Self::contains_sql_keyword(clean, b"IS")
+            || Self::contains_sql_keyword(clean, b"NOT")
+            || Self::contains_sql_keyword(clean, b"JOIN")
+            || Self::contains_sql_keyword(clean, b"ORDER")
+            || Self::contains_sql_keyword(clean, b"GROUP")
+            || Self::contains_sql_keyword(clean, b"LIMIT")
+            || Self::contains_sql_keyword(clean, b"OFFSET")
+            || Self::contains_sql_keyword(clean, b"HAVING")
+            || Self::contains_sql_keyword(clean, b"FOR")
+            || Self::contains_sql_keyword(clean, b"INTO")
+            || Self::contains_sql_keyword(clean, b"UNION")
+            || Self::contains_sql_keyword(clean, b"INTERSECT")
+            || Self::contains_sql_keyword(clean, b"EXCEPT")
+        {
+            return None;
+        }
+        let bytes = clean.as_bytes();
+        let mut in_quote = false;
+        let mut seg_start = 0usize;
+        let mut out = Vec::with_capacity(4);
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = *bytes.get(i)?;
+            if b == b'\\' {
+                return None;
+            }
+            if in_quote {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_quote = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                in_quote = true;
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'(' | b')') {
+                return None;
+            }
+            if i + 3 <= bytes.len()
+                && bytes.get(i..i + 3).is_some_and(|w| w.eq_ignore_ascii_case(b"AND"))
+                && (i == 0 || !bytes.get(i - 1).copied().is_some_and(Self::is_sql_ident_byte))
+                && (i + 3 == bytes.len() || !bytes.get(i + 3).copied().is_some_and(Self::is_sql_ident_byte))
+            {
+                let (col, rhs) = Self::parse_fast_eq_pair(clean.get(seg_start..i)?, Some(expected_table))?;
+                if out.iter().any(|&(c, _): &(&str, &str)| c.eq_ignore_ascii_case(col)) {
+                    return None;
+                }
+                out.push((col, rhs));
+                if out.len() >= 4 {
+                    return None;
+                }
+                seg_start = i + 3;
+                i += 3;
+                continue;
+            }
+            i += 1;
+        }
+        if in_quote {
+            return None;
+        }
+        let (col, rhs) = Self::parse_fast_eq_pair(clean.get(seg_start..)?, Some(expected_table))?;
+        if out.iter().any(|&(c, _): &(&str, &str)| c.eq_ignore_ascii_case(col)) {
+            return None;
+        }
+        out.push((col, rhs));
+        Some(out)
+    }
+
     pub(crate) fn take_session_mysql_shard_error(
         &self,
         session_id: crate::session::SessionId,
@@ -16565,8 +17321,14 @@ impl EmbeddedDatabase {
         table_name: &str,
         explicit_columns: Option<&[&str]>,
         value_count: Option<usize>,
+        allow_sharded: bool,
     ) -> Option<Result<std::sync::Arc<FastLiteralInsertSpec>>> {
-        if matches!(value_count, Some(0)) || self.shard_declines_fast_write(table_name) {
+        let shard_declined = if allow_sharded {
+            self.shard_fast_write_info(table_name).is_none()
+        } else {
+            self.shard_declines_fast_write(table_name)
+        };
+        if matches!(value_count, Some(0)) || shard_declined {
             return None;
         }
 
@@ -16692,17 +17454,98 @@ impl EmbeddedDatabase {
         Some(Ok(Tuple::new(tuple_values)))
     }
 
+    fn fast_param_insert_tls_get(stamp: (u64, u64, u64), sql: &str) -> Option<std::sync::Arc<FastParamInsertSpec>> {
+        TLS_FAST_PARAM_INSERT.with(|cell| {
+            let entries = cell.borrow();
+            entries
+                .iter()
+                .find(|(s, k, _)| *s == stamp && k == sql)
+                .map(|(_, _, spec)| std::sync::Arc::clone(spec))
+        })
+    }
+
+    fn fast_param_insert_tls_put(stamp: (u64, u64, u64), sql: &str, spec: &std::sync::Arc<FastParamInsertSpec>) {
+        let mut cloned = (**spec).clone();
+        cloned.schema = std::sync::Arc::new((*cloned.schema).clone());
+        let private_spec = std::sync::Arc::new(cloned);
+        TLS_FAST_PARAM_INSERT.with(|cell| {
+            let mut entries = cell.borrow_mut();
+            if let Some(existing) = entries.iter_mut().find(|(_, k, _)| k == sql) {
+                existing.0 = stamp;
+                existing.2 = private_spec;
+                return;
+            }
+            if entries.len() >= 8 {
+                entries.remove(0);
+            }
+            entries.push((stamp, sql.to_string(), private_spec));
+        });
+    }
+
+    fn fast_param_update_tls_get(stamp: (u64, u64, u64), sql: &str) -> Option<std::sync::Arc<FastParamUpdateSpec>> {
+        TLS_FAST_PARAM_UPDATE.with(|cell| {
+            let entries = cell.borrow();
+            entries
+                .iter()
+                .find(|(s, k, _)| *s == stamp && k == sql)
+                .map(|(_, _, spec)| std::sync::Arc::clone(spec))
+        })
+    }
+
+    fn fast_param_update_tls_put(stamp: (u64, u64, u64), sql: &str, spec: &std::sync::Arc<FastParamUpdateSpec>) {
+        let mut cloned = (**spec).clone();
+        cloned.schema = std::sync::Arc::new((*cloned.schema).clone());
+        if let Some(ref mut esc) = cloned.escrow_arith {
+            esc.affected_manual_indexes = std::sync::Arc::from(esc.affected_manual_indexes.as_ref().to_vec());
+        }
+        let private_spec = std::sync::Arc::new(cloned);
+        TLS_FAST_PARAM_UPDATE.with(|cell| {
+            let mut entries = cell.borrow_mut();
+            if let Some(existing) = entries.iter_mut().find(|(_, k, _)| k == sql) {
+                existing.0 = stamp;
+                existing.2 = private_spec;
+                return;
+            }
+            if entries.len() >= 8 {
+                entries.remove(0);
+            }
+            entries.push((stamp, sql.to_string(), private_spec));
+        });
+    }
+
+    fn cached_fast_param_insert_spec(&self, sql: &str) -> Option<std::sync::Arc<FastParamInsertSpec>> {
+        if self.shared_sql_cache_bypassed() {
+            return None;
+        }
+        let stamp = (
+            self.storage.instance_id(),
+            self.storage.schema_generation(),
+            self.wire_plan_epoch(),
+        );
+        if let Some(hit) = Self::fast_param_insert_tls_get(stamp, sql) {
+            return Some(hit);
+        }
+        let cache_key = format!("\0fast_param_insert\0{sql}");
+        let spec = self.fast_param_insert_cache.get(&cache_key)?;
+        Self::fast_param_insert_tls_put(stamp, sql, &spec);
+        Some(spec)
+    }
+
     fn fast_param_insert_spec(
         &self,
         sql: &str,
         plan: &sql::LogicalPlan,
+        allow_sharded: bool,
     ) -> Option<Result<std::sync::Arc<FastParamInsertSpec>>> {
-        type TlsInsertEntry = ((u64, u64, u64), String, std::sync::Arc<FastParamInsertSpec>);
-        thread_local! {
-            static TLS_FAST_PARAM_INSERT: std::cell::RefCell<Vec<TlsInsertEntry>> =
-                std::cell::RefCell::new(Vec::with_capacity(8));
+        let table_name = Self::plan_insert_table(plan)?;
+        let shard_declined = if allow_sharded {
+            self.shard_fast_write_info(table_name).is_none()
+        } else {
+            self.shard_declines_fast_write(table_name)
+        };
+        if shard_declined {
+            return None;
         }
-
         // The spec caches the plan's RESOLVED table name under the SQL text, which
         // is shared across sessions; under a non-`public` `search_path` the same
         // SQL maps to different schemas per session, so bypass the cache (build
@@ -16714,30 +17557,18 @@ impl EmbeddedDatabase {
             self.wire_plan_epoch(),
         );
         if !schema_active {
-            if let Some(hit) = TLS_FAST_PARAM_INSERT.with(|cell| {
-                let entries = cell.borrow();
-                entries
-                    .iter()
-                    .find(|(s, k, _)| *s == stamp && k == sql)
-                    .map(|(_, _, spec)| std::sync::Arc::clone(spec))
-            }) {
+            if let Some(hit) = Self::fast_param_insert_tls_get(stamp, sql) {
                 return Some(Ok(hit));
             }
             let cache_key = format!("\0fast_param_insert\0{sql}");
             if let Some(spec) = self.fast_param_insert_cache.get(&cache_key) {
-                TLS_FAST_PARAM_INSERT.with(|cell| {
-                    let mut entries = cell.borrow_mut();
-                    if entries.len() >= 8 {
-                        entries.remove(0);
-                    }
-                    entries.push((stamp, sql.to_string(), std::sync::Arc::clone(&spec)));
-                });
+                Self::fast_param_insert_tls_put(stamp, sql, &spec);
                 return Some(Ok(spec));
             }
         }
 
         let generation = self.storage.schema_generation();
-        let spec = match self.build_fast_param_insert_spec(plan)? {
+        let spec = match self.build_fast_param_insert_spec(plan, allow_sharded)? {
             Ok(spec) => std::sync::Arc::new(spec),
             Err(e) => return Some(Err(e)),
         };
@@ -16749,19 +17580,17 @@ impl EmbeddedDatabase {
                 self.fast_param_insert_cache.clear();
             } else {
                 let fresh_stamp = (self.storage.instance_id(), generation, self.wire_plan_epoch());
-                TLS_FAST_PARAM_INSERT.with(|cell| {
-                    let mut entries = cell.borrow_mut();
-                    if entries.len() >= 8 {
-                        entries.remove(0);
-                    }
-                    entries.push((fresh_stamp, sql.to_string(), std::sync::Arc::clone(&spec)));
-                });
+                Self::fast_param_insert_tls_put(fresh_stamp, sql, &spec);
             }
         }
         Some(Ok(spec))
     }
 
-    fn build_fast_param_insert_spec(&self, plan: &sql::LogicalPlan) -> Option<Result<FastParamInsertSpec>> {
+    fn build_fast_param_insert_spec(
+        &self,
+        plan: &sql::LogicalPlan,
+        allow_sharded: bool,
+    ) -> Option<Result<FastParamInsertSpec>> {
         let sql::LogicalPlan::Insert {
             table_name,
             columns,
@@ -16779,9 +17608,14 @@ impl EmbeddedDatabase {
         if self.tenant_manager.should_apply_rls(table_name, "INSERT") {
             return None;
         }
+        let shard_declined = if allow_sharded {
+            self.shard_fast_write_info(table_name).is_none()
+        } else {
+            self.shard_declines_fast_write(table_name)
+        };
         if self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
-            || self.shard_declines_fast_write(table_name)
+            || shard_declined
         {
             return None;
         }
@@ -16838,12 +17672,22 @@ impl EmbeddedDatabase {
         if !provided_columns.iter().all(|provided| *provided) {
             all_columns_explicit_no_default = false;
         }
+        let plain_unindexed_art_epoch = if !schema.columns.iter().any(|c| {
+            c.primary_key || c.unique || c.default_expr.is_some() || c.storage_mode != ColumnStorageMode::Default
+        }) && !self.storage.art_indexes().table_has_any_index(table_name)
+            && !self.vector_dml_gate(table_name)
+        {
+            Some(self.storage.art_indexes().registry_epoch())
+        } else {
+            None
+        };
 
         Some(Ok(FastParamInsertSpec {
             table_name: table_name.clone(),
             schema,
             columns: insert_columns,
             all_columns_explicit_no_default,
+            plain_unindexed_art_epoch,
         }))
     }
 
@@ -17295,15 +18139,33 @@ impl EmbeddedDatabase {
     /// The cached spec of a fast parameterized primary-key `UPDATE`, if `sql`
     /// has one.
     fn cached_fast_param_update_spec(&self, sql: &str) -> Option<std::sync::Arc<FastParamUpdateSpec>> {
+        let schema_active = self.shared_sql_cache_bypassed();
+        let stamp = (
+            self.storage.instance_id(),
+            self.storage.schema_generation(),
+            self.wire_plan_epoch(),
+        );
+        if !schema_active {
+            if let Some(hit) = Self::fast_param_update_tls_get(stamp, sql) {
+                return Some(hit);
+            }
+        }
         if let Some(spec) = self
             .hot_fast_param_update_spec
             .read()
             .as_ref()
             .and_then(|(cached_sql, spec)| (cached_sql == sql).then(|| std::sync::Arc::clone(spec)))
         {
+            if !schema_active {
+                Self::fast_param_update_tls_put(stamp, sql, &spec);
+            }
             return Some(spec);
         }
-        self.fast_param_update_cache.get(sql)
+        let spec = self.fast_param_update_cache.get(sql)?;
+        if !schema_active {
+            Self::fast_param_update_tls_put(stamp, sql, &spec);
+        }
+        Some(spec)
     }
 
     /// The cached spec of a fast parameterized primary-key `DELETE`, if `sql`
@@ -17423,47 +18285,92 @@ impl EmbeddedDatabase {
         if self.storage.has_uncommitted_index_removals_for_table(&spec.table_name) {
             return None;
         }
-        // Spec R5.4 (P12): the table's change epoch BEFORE the read, then the row's
-        // write lock, then the row again if anything changed since: the image this
-        // UPDATE computes from is the one committed when it holds the lock.
-        let epoch = self.storage.row_locks().table_epoch(&spec.table_name);
-        let existing_row =
-            match self
+        // Spec R5.4 (P12): lock target row first for non-Numeric/Null PKs so we read
+        // committed storage once under the row lock instead of suffering table_epoch
+        // false-sharing double-reads across 32 concurrent clients.
+        let (_row_lock, existing_row, raw_pre_image) = if !matches!(pk_value, Value::Numeric(_) | Value::Null) {
+            let Some(row_id) = self
                 .storage
-                .get_row_by_typed_pk_for_write_with_schema(&spec.table_name, pk_value, &spec.schema)
-            {
-                Ok(Some(row)) => row,
-                Ok(None) => return Some(Ok(0)),
+                .art_indexes()
+                .pk_index_lookup_value(&spec.table_name, pk_value)
+            else {
+                if self.storage.has_uncommitted_writes_for_table(&spec.table_name) {
+                    return None;
+                }
+                return Some(Ok(0));
+            };
+            if row_id == 0 {
+                return None;
+            }
+            let row_lock = match self.storage.lock_row_for_fast_write(&spec.table_name, row_id) {
+                Ok(guard) => guard,
                 Err(e) => return Some(Err(e)),
             };
-        // sprinter 79efe5ebda6e: the tuple IS in hand here, so hold the index to
-        // the read path's rule — the row it names must carry the key that was
-        // probed. `false` DECLINES to the planner; it never means "no such row".
-        if !Self::fast_row_matches_probed_pk(&existing_row, spec.pk_col_idx, pk_value) {
-            return None;
-        }
+            let (existing_row, raw_pre) =
+                match self
+                    .storage
+                    .get_row_by_id_for_write_with_raw(&spec.table_name, row_id, &spec.schema)
+                {
+                    Ok(Some((row, raw))) => (row, Some(raw)),
+                    Ok(None) => {
+                        if self
+                            .storage
+                            .art_indexes()
+                            .pk_index_lookup_value(&spec.table_name, pk_value)
+                            .is_some_and(|cur| cur != row_id)
+                        {
+                            return None;
+                        }
+                        return Some(Ok(0));
+                    }
+                    Err(e) => return Some(Err(e)),
+                };
+            if !Self::fast_row_matches_probed_pk(&existing_row, spec.pk_col_idx, pk_value) {
+                return None;
+            }
+            (row_lock, existing_row, raw_pre)
+        } else {
+            let epoch = self.storage.row_locks().table_epoch(&spec.table_name);
+            let existing_row =
+                match self
+                    .storage
+                    .get_row_by_typed_pk_for_write_with_schema(&spec.table_name, pk_value, &spec.schema)
+                {
+                    Ok(Some(row)) => row,
+                    Ok(None) => return Some(Ok(0)),
+                    Err(e) => return Some(Err(e)),
+                };
+            // sprinter 79efe5ebda6e: the tuple IS in hand here, so hold the index to
+            // the read path's rule — the row it names must carry the key that was
+            // probed. `false` DECLINES to the planner; it never means "no such row".
+            if !Self::fast_row_matches_probed_pk(&existing_row, spec.pk_col_idx, pk_value) {
+                return None;
+            }
+            let row_id = existing_row.row_id.unwrap_or(0);
+            if row_id == 0 {
+                return None;
+            }
+            let row_lock = match self.storage.lock_row_for_fast_write(&spec.table_name, row_id) {
+                Ok(guard) => guard,
+                Err(e) => return Some(Err(e)),
+            };
+            let existing_row = match self.reread_fast_pk_row(
+                &spec.table_name,
+                pk_value,
+                &spec.schema,
+                spec.pk_col_idx,
+                row_id,
+                epoch,
+                existing_row,
+            ) {
+                FastPkRow::Current(row) => row,
+                FastPkRow::Gone => return Some(Ok(0)),
+                FastPkRow::Decline => return None,
+                FastPkRow::Failed(e) => return Some(Err(e)),
+            };
+            (row_lock, existing_row, None)
+        };
         let row_id = existing_row.row_id.unwrap_or(0);
-        if row_id == 0 {
-            return None;
-        }
-        let _row_lock = match self.storage.lock_row_for_fast_write(&spec.table_name, row_id) {
-            Ok(guard) => guard,
-            Err(e) => return Some(Err(e)),
-        };
-        let existing_row = match self.reread_fast_pk_row(
-            &spec.table_name,
-            pk_value,
-            &spec.schema,
-            spec.pk_col_idx,
-            row_id,
-            epoch,
-            existing_row,
-        ) {
-            FastPkRow::Current(row) => row,
-            FastPkRow::Gone => return Some(Ok(0)),
-            FastPkRow::Decline => return None,
-            FastPkRow::Failed(e) => return Some(Err(e)),
-        };
 
         let mut evaluator: Option<sql::Evaluator> = None;
         let mut replacements = Vec::with_capacity(spec.assignments.len());
@@ -17544,16 +18451,19 @@ impl EmbeddedDatabase {
             new_tuple.row_id = None;
             new_tuple.branch_id = None;
             for (idx, value) in replacements {
-                new_tuple.values[idx] = value;
+                if let Some(slot) = new_tuple.values.get_mut(idx) {
+                    *slot = value;
+                }
             }
             // Spec R5.4 (F1.3): the logical-WAL entry rides the row's own write group
-            // (`StorageEngine::write_fast_row_change`).
-            self.storage.update_tuple_fast_no_index(
+            // (`StorageEngine::write_fast_row_change`), and caller already holds the table lock.
+            self.storage.update_tuple_fast_no_index_locked_with_raw(
                 &spec.table_name,
                 row_id,
                 new_tuple,
                 &spec.schema,
                 vector_old_tuple.as_ref(),
+                raw_pre_image.as_deref(),
             )
         };
         if result.is_ok() {
@@ -17727,12 +18637,6 @@ impl EmbeddedDatabase {
         selection: &Option<sql::LogicalExpr>,
         returning: &Option<Vec<sql::logical_plan::ReturningItem>>,
     ) -> Option<Result<std::sync::Arc<FastParamUpdateSpec>>> {
-        type TlsUpdateEntry = ((u64, u64, u64), String, std::sync::Arc<FastParamUpdateSpec>);
-        thread_local! {
-            static TLS_FAST_PARAM_UPDATE: std::cell::RefCell<Vec<TlsUpdateEntry>> =
-                std::cell::RefCell::new(Vec::with_capacity(8));
-        }
-
         if returning.is_some()
             || assignments.is_empty()
             || self.tenant_manager.should_apply_rls(table_name, "UPDATE")
@@ -17750,26 +18654,14 @@ impl EmbeddedDatabase {
             self.wire_plan_epoch(),
         );
         if !schema_active {
-            if let Some(hit) = TLS_FAST_PARAM_UPDATE.with(|cell| {
-                let entries = cell.borrow();
-                entries
-                    .iter()
-                    .find(|(s, k, _)| *s == stamp && k == sql)
-                    .map(|(_, _, spec)| std::sync::Arc::clone(spec))
-            }) {
+            if let Some(hit) = Self::fast_param_update_tls_get(stamp, sql) {
                 return Some(Ok(hit));
             }
         }
 
         if let Some(spec) = self.fast_param_update_cache.get(sql) {
             if !schema_active {
-                TLS_FAST_PARAM_UPDATE.with(|cell| {
-                    let mut entries = cell.borrow_mut();
-                    if entries.len() >= 8 {
-                        entries.remove(0);
-                    }
-                    entries.push((stamp, sql.to_string(), std::sync::Arc::clone(&spec)));
-                });
+                Self::fast_param_update_tls_put(stamp, sql, &spec);
             }
             return Some(Ok(spec));
         }
@@ -17784,13 +18676,7 @@ impl EmbeddedDatabase {
         *self.hot_fast_param_update_spec.write() = Some((sql.to_string(), std::sync::Arc::clone(&spec)));
         if !schema_active && self.storage.schema_generation() == generation {
             let fresh_stamp = (self.storage.instance_id(), generation, self.wire_plan_epoch());
-            TLS_FAST_PARAM_UPDATE.with(|cell| {
-                let mut entries = cell.borrow_mut();
-                if entries.len() >= 8 {
-                    entries.remove(0);
-                }
-                entries.push((fresh_stamp, sql.to_string(), std::sync::Arc::clone(&spec)));
-            });
+            Self::fast_param_update_tls_put(fresh_stamp, sql, &spec);
         }
         Some(Ok(spec))
     }
@@ -17866,11 +18752,20 @@ impl EmbeddedDatabase {
         // `fast_pk_expr_from_selection` has already refused anything but a SOLE
         // primary-key column, so the first `primary_key` column IS the probed one.
         let pk_col_idx = schema.columns.iter().position(|column| column.primary_key)?;
+        let manual_indexes = if assignments_affect_indexes && fast_assignments.len() == 1 {
+            fast_assignments.first().and_then(|a| {
+                self.storage
+                    .art_indexes()
+                    .single_col_manual_indexes_covering_all(table_name, &a.col_name)
+            })
+        } else {
+            Some(Vec::new())
+        };
         let escrow_arith = Self::build_escrow_arith_spec(
             table_name,
             &schema,
             &fast_assignments,
-            assignments_affect_indexes,
+            manual_indexes,
             self.vector_dml_gate(table_name),
         );
         Some(Ok(FastParamUpdateSpec {
@@ -17889,11 +18784,11 @@ impl EmbeddedDatabase {
         table_name: &str,
         schema: &Schema,
         assignments: &[FastParamUpdateAssignment],
-        assignments_affect_indexes: bool,
+        affected_manual_indexes: Option<Vec<String>>,
         vector_gated: bool,
     ) -> Option<EscrowArithSpec> {
+        let affected_manual_indexes = affected_manual_indexes?;
         if assignments.len() != 1
-            || assignments_affect_indexes
             || vector_gated
             || schema
                 .columns
@@ -17943,6 +18838,7 @@ impl EmbeddedDatabase {
             is_int4,
             negate,
             delta_expr,
+            affected_manual_indexes: std::sync::Arc::from(affected_manual_indexes),
         })
     }
 
@@ -18320,13 +19216,18 @@ impl EmbeddedDatabase {
         if prefix.eq_ignore_ascii_case(b"UPDATE") {
             Self::fast_literal_update_shape(sql)
                 .and_then(|shape| {
+                    let set_cols: Vec<&str> = shape.assignments.iter().map(|(c, _)| *c).collect();
+                    let pk_cols: Vec<&str> = shape.pk_preds.iter().map(|(c, _)| *c).collect();
                     self.fast_literal_update_cache.get(&Self::fast_literal_update_cache_key(
                         shape.table_name,
-                        shape.set_col,
-                        shape.pk_col,
+                        &set_cols,
+                        &pk_cols,
                     ))
                 })
-                .is_some_and(|spec| self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema))
+                .is_some_and(|spec| {
+                    self.shard_fast_write_info(&spec.table_name).is_some()
+                        && self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema)
+                })
         } else if prefix.eq_ignore_ascii_case(b"DELETE") {
             let fk_mode = self.session_fk_mode();
             let fk_source = *self.fk_validation_source.read();
@@ -18337,6 +19238,17 @@ impl EmbeddedDatabase {
                     ))
                 })
                 .is_some_and(|spec| self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema))
+        } else if prefix.eq_ignore_ascii_case(b"INSERT") {
+            Self::fast_literal_insert_shape(sql)
+                .and_then(|shape| {
+                    let key = Self::fast_literal_insert_cache_key(shape.table_name, shape.columns.as_deref());
+                    self.fast_literal_insert_cache.get(&key)
+                })
+                .is_some_and(|spec| {
+                    spec.constraints.is_none()
+                        && self.shard_fast_write_info(&spec.table_name).is_some()
+                        && self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema)
+                })
         } else {
             false
         }
@@ -18547,19 +19459,54 @@ impl EmbeddedDatabase {
     /// races this store, the cache has just been cleared anyway, so the worst case
     /// is one extra invalidation later — never a stale row.
     fn invalidate_result_cache(&self) {
-        // Bumped FIRST, and unconditionally — ahead of the `result_cache_nonempty`
-        // early-out below — so a reader that computed rows before this call can
-        // never publish them afterwards (see `result_cache_epoch`).
-        self.result_cache_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.seen_schema_generation
-            .store(self.storage.schema_generation(), std::sync::atomic::Ordering::Release);
-        if self.hot_result_cache_entry.read().is_some() {
-            *self.hot_result_cache_entry.write() = None;
+        self.invalidate_result_cache_inner(true);
+    }
+
+    #[inline]
+    fn invalidate_result_cache_after_seqcst_write(&self) {
+        self.invalidate_result_cache_inner(false);
+    }
+
+    fn invalidate_result_cache_inner(&self, need_fence: bool) {
+        // Bumped FIRST when any reader observed the epoch — ahead of the
+        // `result_cache_nonempty` early-out below — so a reader that computed
+        // rows before this call can never publish them afterwards (see `result_cache_epoch`).
+        if need_fence {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         }
-        if !self
-            .result_cache_nonempty
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        if self
+            .result_cache_epoch_observed
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .result_cache_epoch_observed
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.result_cache_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let cur_gen = self.storage.schema_generation();
+        if self.seen_schema_generation.load(std::sync::atomic::Ordering::Relaxed) != cur_gen {
+            self.seen_schema_generation
+                .store(cur_gen, std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(not(test))]
+        if self.hot_result_cache_present.load(std::sync::atomic::Ordering::Acquire) {
+            let mut guard = self.hot_result_cache_entry.write();
+            *guard = None;
+            self.hot_result_cache_present
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(test)]
+        if self.hot_result_cache_entry.read().is_some() {
+            let mut guard = self.hot_result_cache_entry.write();
+            *guard = None;
+            self.hot_result_cache_present
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        if !self.result_cache_nonempty.load(std::sync::atomic::Ordering::Acquire)
+            || !self
+                .result_cache_nonempty
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             return;
         }
@@ -19216,14 +20163,7 @@ impl EmbeddedDatabase {
     /// - No triggers defined for the table
     ///
     /// Returns `None` to fall through to the normal path for anything complex.
-    #[allow(clippy::indexing_slicing)] // validated indices
-    fn try_fast_insert(&self, sql: &str) -> Option<Result<u64>> {
-        // sprinter 6bc4a4040eb7 (B2): never on a branch — this path checks no
-        // constraint against the branch's rows (it enforced nothing at all on a
-        // branch before B2). A branch INSERT takes the plan arm, which does.
-        if self.storage.is_branch_active() {
-            return None;
-        }
+    fn fast_literal_insert_shape(sql: &str) -> Option<FastLiteralInsertShape<'_>> {
         let trimmed = sql.trim();
 
         // Quick prefix check (case-insensitive, avoid allocation)
@@ -19232,12 +20172,6 @@ impl EmbeddedDatabase {
         }
 
         // Bail on complex features without allocating an uppercased copy.
-        // Word-boundary + literal-aware (R1.2): a table named
-        // `default_settings` or a TEXT literal containing 'select' no longer
-        // bails. Real keyword uses still fall back gracefully even if missed
-        // here: INSERT…SELECT fails the `VALUES (` structural check,
-        // DEFAULT-in-VALUES fails `fast_parse_one_value`, and trailing
-        // RETURNING / ON CONFLICT fail the `after_values`-empty check.
         if Self::contains_sql_keyword(trimmed, b"RETURNING")
             || Self::contains_sql_keyword(trimmed, b"ON CONFLICT")
             || Self::contains_sql_keyword(trimmed, b"DEFAULT")
@@ -19246,19 +20180,13 @@ impl EmbeddedDatabase {
             return None;
         }
 
-        // Parse: INSERT INTO <table> (<col1>, <col2>, ...) VALUES (<val1>, <val2>, ...)
-        // Find "INTO " after INSERT
+        // Parse: INSERT INTO <table> [(col1, col2, ...)] VALUES (val1, val2, ...)
         let after_insert = trimmed.get(6..)?.trim_start();
         if !after_insert.as_bytes().get(..4)?.eq_ignore_ascii_case(b"INTO") {
             return None;
         }
         let after_into = after_insert.get(4..)?.trim_start();
 
-        // Extract table name (until '(' or whitespace). Strip
-        // surrounding double quotes so `INSERT INTO "workspaces" …`
-        // and `INSERT INTO workspaces …` both match the same schema
-        // entry — without this, quoted identifiers fell out of the
-        // fast path and routed to the normal path (part of B36).
         let table_end = after_into.find(|c: char| c == '(' || c.is_whitespace())?;
         let table_name = after_into.get(..table_end)?.trim().trim_matches('"');
         if table_name.is_empty() {
@@ -19266,13 +20194,11 @@ impl EmbeddedDatabase {
         }
         let rest = after_into.get(table_end..)?.trim_start();
 
-        // Extract optional column list: (<col1>, <col2>, ...). If omitted,
-        // VALUES map to the full schema order.
         let (columns, after_cols): (Option<Vec<&str>>, &str) = if rest.starts_with('(') {
             let col_end = rest.find(')')?;
             let col_list_str = rest.get(1..col_end)?;
-            let columns: Vec<&str> = col_list_str.split(',').map(|s| s.trim()).collect();
-            if columns.is_empty() || columns.iter().any(|c| c.is_empty()) {
+            let columns: Vec<&str> = col_list_str.split(',').map(|s| s.trim().trim_matches('"')).collect();
+            if columns.is_empty() || columns.iter().any(|c| c.is_empty() || c.contains('"')) {
                 return None;
             }
             (Some(columns), rest.get(col_end + 1..)?.trim_start())
@@ -19280,43 +20206,58 @@ impl EmbeddedDatabase {
             (None, rest)
         };
 
-        // Find VALUES keyword
         if after_cols.len() < 6 || !after_cols.as_bytes().get(..6)?.eq_ignore_ascii_case(b"VALUES") {
             return None;
         }
         let values_rest = after_cols.get(6..)?.trim_start();
 
-        // Extract values: (<val1>, <val2>, ...)
         if !values_rest.starts_with('(') {
             return None;
         }
-        // Find matching closing paren (handle nested strings with single quotes)
         let values_inner = values_rest.get(1..)?;
         let close_idx = Self::find_closing_paren(values_inner)?;
         let values_str = values_inner.get(..close_idx)?;
 
-        // Check nothing significant after the closing paren
         let after_values = values_inner.get(close_idx + 1..)?.trim();
         if !after_values.is_empty() && after_values != ";" {
             return None; // ON CONFLICT, RETURNING, or multi-row VALUES
         }
+
+        Some(FastLiteralInsertShape {
+            table_name,
+            columns,
+            values_str,
+        })
+    }
+
+    #[allow(clippy::indexing_slicing)] // validated indices
+    fn try_fast_insert(&self, sql: &str) -> Option<Result<u64>> {
+        // sprinter 6bc4a4040eb7 (B2): never on a branch — this path checks no
+        // constraint against the branch's rows (it enforced nothing at all on a
+        // branch before B2). A branch INSERT takes the plan arm, which does.
+        if self.storage.is_branch_active() {
+            return None;
+        }
+        let FastLiteralInsertShape {
+            table_name,
+            columns,
+            values_str,
+        } = Self::fast_literal_insert_shape(sql)?;
 
         // Check RLS — skip fast path if RLS is active
         if self.tenant_manager.should_apply_rls(table_name, "INSERT") {
             return None;
         }
 
-        // Check triggers — skip fast path if triggers exist
-        if self.trigger_registry.has_triggers_for_table(table_name)
-            || self.partition_is_parent(table_name)
-            || self.shard_declines_fast_write(table_name)
-        {
+        // Check triggers/partitions and steady-state shard ownership eligibility
+        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
             return None;
         }
+        let shard_info = self.shard_fast_write_info(table_name)?;
 
         // Spec R5.1: before the spec, so it is read with no schema statement running.
         let _locks = lock_main_table_or_return!(self, table_name);
-        let spec = match self.fast_literal_insert_spec(table_name, columns.as_deref(), None)? {
+        let spec = match self.fast_literal_insert_spec(table_name, columns.as_deref(), None, true)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
@@ -19330,8 +20271,28 @@ impl EmbeddedDatabase {
             Err(e) => return Some(Err(e)),
         };
 
+        let checked_gen = if let FastShardTarget::Sharded(ref info) = shard_info {
+            if info.key_indices.iter().any(|&idx| {
+                spec.schema.columns.get(idx).is_some_and(|c| c.primary_key)
+                    && matches!(tuple.values.get(idx), Some(Value::Null) | None)
+            }) {
+                return None;
+            }
+            let slot = match crate::shard::guard::slot_for_tuple(info, &tuple) {
+                Ok(slot) => slot,
+                Err(e) => return Some(Err(e)),
+            };
+            match self.validate_shard_fast_write_slot(info, slot)? {
+                Ok(gen) => Some(gen),
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            None
+        };
+
         // Fast INSERT (skip WAL fsync + snapshot versioning) — main only; a
         // branch declined at the top.
+        let _pin = checked_gen.map(crate::shard::guard::pin_checked_generation);
         Some(
             self.storage
                 .insert_tuple_fast(&spec.table_name, tuple, &spec.schema)
@@ -19419,7 +20380,7 @@ impl EmbeddedDatabase {
         let _locks = lock_main_table_or_return!(self, table_name);
 
         if let Some(values_str) = single_values {
-            let spec = match self.fast_literal_insert_spec(table_name, explicit_columns.as_deref(), None)? {
+            let spec = match self.fast_literal_insert_spec(table_name, explicit_columns.as_deref(), None, false)? {
                 Ok(spec) => spec,
                 Err(e) => return Some(Err(e)),
             };
@@ -19439,10 +20400,11 @@ impl EmbeddedDatabase {
         let value_groups = Self::fast_parse_value_groups(values_rest)?;
         let first_values = value_groups.first()?;
         let value_count = Self::fast_parse_value_count(first_values);
-        let spec = match self.fast_literal_insert_spec(table_name, explicit_columns.as_deref(), Some(value_count))? {
-            Ok(spec) => spec,
-            Err(e) => return Some(Err(e)),
-        };
+        let spec =
+            match self.fast_literal_insert_spec(table_name, explicit_columns.as_deref(), Some(value_count), false)? {
+                Ok(spec) => spec,
+                Err(e) => return Some(Err(e)),
+            };
         // W2.1: FK/CHECK validation is not performed on this literal path.
         if spec.constraints.is_some() {
             return None;
@@ -19850,9 +20812,9 @@ impl EmbeddedDatabase {
             return Err(e);
         }
         // Only register the ART rollback undo when the shared ART was actually
-        // mutated (main branch); on a branch it would try to remove an entry
-        // that was never inserted.
-        if !on_branch {
+        // mutated (main branch) and at least one index value was touched; indexless
+        // append tables (`pgbench_history`) avoid allocating undo entries altogether.
+        if !on_branch && !col_values.is_empty() {
             self.push_art_undo(
                 txn,
                 ArtUndoOp::RemoveInserted {
@@ -19875,26 +20837,41 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
-    fn fast_literal_update_cache_key(table_name: &str, set_col: &str, pk_col: &str) -> String {
-        format!("\0fast_literal_update\0{table_name}\0{set_col}\0{pk_col}")
+    fn fast_literal_update_cache_key(table_name: &str, set_cols: &[&str], pk_cols: &[&str]) -> String {
+        let mut key = String::with_capacity(64);
+        key.push_str("\0fast_literal_update\0");
+        key.push_str(table_name);
+        key.push('\0');
+        for col in set_cols {
+            key.push_str(col);
+            key.push('\x1f');
+        }
+        key.push('\0');
+        for col in pk_cols {
+            key.push_str(col);
+            key.push('\x1f');
+        }
+        key
     }
 
     fn fast_literal_update_spec(
         &self,
         table_name: &str,
-        set_col: &str,
-        pk_col: &str,
+        set_cols: &[&str],
+        pk_cols: &[&str],
     ) -> Option<Result<std::sync::Arc<FastLiteralUpdateSpec>>> {
-        if self.tenant_manager.should_apply_rls(table_name, "UPDATE")
+        if set_cols.is_empty()
+            || pk_cols.is_empty()
+            || self.tenant_manager.should_apply_rls(table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(table_name)
             || self.partition_is_parent(table_name)
-            || self.shard_declines_fast_write(table_name)
+            || self.shard_fast_write_info(table_name).is_none()
         {
             tracing::debug!(target: "helios::fastpath", reason = "lit-update-spec:rls-or-trigger", "fast-update bail");
             return None;
         }
 
-        let cache_key = Self::fast_literal_update_cache_key(table_name, set_col, pk_col);
+        let cache_key = Self::fast_literal_update_cache_key(table_name, set_cols, pk_cols);
         if let Some(spec) = self.fast_literal_update_cache.get(&cache_key) {
             return Some(Ok(spec));
         }
@@ -19905,33 +20882,77 @@ impl EmbeddedDatabase {
             Err(_) => return None,
         };
 
-        let pk_col_idx = schema.get_column_index(pk_col)?;
-        let pk_column = schema.get_column_at(pk_col_idx)?;
-        if !pk_column.primary_key {
-            return None;
-        }
-        // BUG F: composite PRIMARY KEY — a single prefix-column equality is not
-        // resolvable by the single-value PK index probe; only a sole primary-key
-        // column is fast-path eligible. Bail to the planner otherwise.
-        if !schema.has_single_column_pk() {
-            return None;
-        }
-        let pk_data_type = pk_column.data_type.clone();
+        let (pk_cols_in_index_order, where_to_pk_pos) = if pk_cols.len() == 1 {
+            let pk_col = *pk_cols.first()?;
+            if !schema.has_single_column_pk() {
+                return None;
+            }
+            let pk_col_idx = schema.get_column_index(pk_col)?;
+            let pk_column = schema.get_column_at(pk_col_idx)?;
+            if !pk_column.primary_key {
+                return None;
+            }
+            (vec![(pk_col_idx, pk_column.data_type.clone())], vec![0usize])
+        } else {
+            let pk_index_cols = self.storage.art_indexes().pk_index_columns(table_name)?;
+            if !(2..=4).contains(&pk_index_cols.len())
+                || pk_index_cols.len() != pk_cols.len()
+                || schema.columns.iter().filter(|c| c.primary_key).count() != pk_index_cols.len()
+            {
+                return None;
+            }
+            let mut pk_cols_in_index_order = Vec::with_capacity(pk_index_cols.len());
+            for pk_name in &pk_index_cols {
+                let idx = schema.get_column_index(pk_name)?;
+                let col = schema.get_column_at(idx)?;
+                if !col.primary_key {
+                    return None;
+                }
+                pk_cols_in_index_order.push((idx, col.data_type.clone()));
+            }
+            let mut where_to_pk_pos = Vec::with_capacity(pk_cols.len());
+            for &w_col in pk_cols {
+                let pos = pk_index_cols.iter().position(|c| c.eq_ignore_ascii_case(w_col))?;
+                if where_to_pk_pos.contains(&pos) {
+                    return None;
+                }
+                where_to_pk_pos.push(pos);
+            }
+            (pk_cols_in_index_order, where_to_pk_pos)
+        };
 
-        let set_col_idx = schema.get_column_index(set_col)?;
-        let set_column = schema.get_column_at(set_col_idx)?;
-        // See the param-update spec: the schema flag misses `CREATE UNIQUE
-        // INDEX` / `ALTER TABLE … ADD CONSTRAINT … UNIQUE`, so the index
-        // registry decides too.
-        if set_column.primary_key
-            || set_column.unique
-            || self.storage.art_indexes().column_in_unique_index(table_name, set_col)
-        {
-            tracing::debug!(target: "helios::fastpath", reason = "lit-update-spec:set-col-pk-or-unique", "fast-update bail");
-            return None;
+        let mut assignments = Vec::with_capacity(set_cols.len());
+        let mut assignment_columns = Vec::with_capacity(set_cols.len());
+        for &set_col in set_cols {
+            let set_col_idx = schema.get_column_index(set_col)?;
+            if assignments
+                .iter()
+                .any(|a: &FastUpdateSetTarget| a.col_idx == set_col_idx)
+            {
+                return None;
+            }
+            let set_column = schema.get_column_at(set_col_idx)?;
+            // See the param-update spec: the schema flag misses `CREATE UNIQUE
+            // INDEX` / `ALTER TABLE … ADD CONSTRAINT … UNIQUE`, so the index
+            // registry decides too.
+            if set_column.primary_key
+                || set_column.unique
+                || self
+                    .storage
+                    .art_indexes()
+                    .column_in_unique_index(table_name, &set_column.name)
+            {
+                tracing::debug!(target: "helios::fastpath", reason = "lit-update-spec:set-col-pk-or-unique", "fast-update bail");
+                return None;
+            }
+            assignments.push(FastUpdateSetTarget {
+                col_idx: set_col_idx,
+                col_name: set_column.name.clone(),
+                data_type: set_column.data_type.clone(),
+                nullable: set_column.nullable,
+            });
+            assignment_columns.push(set_column.name.clone());
         }
-        let set_data_type = set_column.data_type.clone();
-        let set_nullable = set_column.nullable;
 
         if self.storage.art_indexes().has_fk(table_name) {
             tracing::debug!(target: "helios::fastpath", reason = "lit-update-spec:has-fk", "fast-update bail");
@@ -19944,7 +20965,6 @@ impl EmbeddedDatabase {
             }
         }
 
-        let assignment_columns = [set_col.to_string()];
         let assignment_affects_indexes = self
             .storage
             .art_indexes()
@@ -19953,12 +20973,9 @@ impl EmbeddedDatabase {
         let spec = std::sync::Arc::new(FastLiteralUpdateSpec {
             table_name: table_name.to_string(),
             schema,
-            pk_data_type,
-            pk_col_idx,
-            set_col_idx,
-            set_col_name: set_col.to_string(),
-            set_data_type,
-            set_nullable,
+            pk_cols_in_index_order,
+            where_to_pk_pos,
+            assignments,
             assignment_affects_indexes,
         });
         self.fast_literal_update_cache
@@ -20085,13 +21102,13 @@ impl EmbeddedDatabase {
             return None;
         }
 
-        // Parse: UPDATE <table> SET <col> = <val> WHERE <pk_col> = <pk_val>
+        // Parse: UPDATE <table> SET <c1 = v1 [, ...]> WHERE <k1 = pk1 [AND ...]>
         let after_update = trimmed.get(6..)?.trim_start();
 
         // Extract table name (until whitespace)
         let table_end = after_update.find(|c: char| c.is_whitespace())?;
-        let table_name = after_update.get(..table_end)?.trim();
-        if table_name.is_empty() {
+        let table_name = after_update.get(..table_end)?.trim().trim_matches('"');
+        if table_name.is_empty() || table_name.contains('"') || table_name.contains('.') {
             return None;
         }
         let rest = after_update.get(table_end..)?.trim_start();
@@ -20102,9 +21119,7 @@ impl EmbeddedDatabase {
         }
         let after_set = rest.get(3..)?.trim_start();
 
-        // Find WHERE keyword (case-insensitive, word-bounded, outside string
-        // literals — `SET msg = 'tell me where' WHERE id = 1` splits at the
-        // real WHERE, not the one inside the literal).
+        // Find WHERE keyword outside string literals
         let where_pos = Self::find_sql_keyword(after_set, b"WHERE")?;
         if where_pos == 0 {
             return None; // Empty SET clause
@@ -20113,57 +21128,23 @@ impl EmbeddedDatabase {
         let set_clause = after_set.get(..where_pos)?.trim();
         let where_clause = after_set.get(where_pos + 5..)?.trim();
 
-        // Parse SET clause: col = value (single assignment only for fast path)
-        if set_clause.contains(',') {
-            tracing::debug!(target: "helios::fastpath", reason = "lit-update:multi-col-set", "fast-update bail");
-            return None; // Multiple columns — fall through
-        }
-        let eq_pos = set_clause.find('=')?;
-        let set_col = set_clause.get(..eq_pos)?.trim();
-        let set_val_str = set_clause.get(eq_pos + 1..)?.trim();
-        if set_col.is_empty() || set_val_str.is_empty() {
-            return None;
-        }
-
-        // Parse WHERE clause: pk_col = pk_value
-        // Strip trailing semicolon if present
-        let where_clause = where_clause.strip_suffix(';').unwrap_or(where_clause).trim();
-        // Bail on complex WHERE (AND, OR, etc.). Word-boundary + literal-aware
-        // (R1.2): `WHERE points = 5` (contains "in") and `WHERE order_id = 3`
-        // (contains "or") no longer bail; real AND/OR/IN/BETWEEN keywords do.
-        if Self::contains_sql_keyword(where_clause, b"AND")
-            || Self::contains_sql_keyword(where_clause, b"OR")
-            || Self::contains_sql_keyword(where_clause, b"IN")
-            || Self::contains_sql_keyword(where_clause, b"BETWEEN")
-        {
-            tracing::debug!(target: "helios::fastpath", reason = "lit-update:complex-where", "fast-update bail");
-            return None;
-        }
-        let weq_pos = where_clause.find('=')?;
-        let pk_col = where_clause.get(..weq_pos)?.trim();
-        let pk_val_str = where_clause.get(weq_pos + 1..)?.trim();
-        if pk_col.is_empty() || pk_val_str.is_empty() {
-            return None;
-        }
+        let assignments = Self::split_set_assignments(set_clause)?;
+        let pk_preds = Self::split_where_and_equalities(where_clause, table_name)?;
 
         Some(FastLiteralUpdateShape {
             table_name,
-            set_col,
-            set_val_str,
-            pk_col,
-            pk_val_str,
+            assignments,
+            pk_preds,
         })
     }
 
-    /// Fast path for simple UPDATE: `UPDATE table SET col = literal WHERE pk_col = literal`
+    /// Fast path for simple UPDATE: `UPDATE table SET c1 = v1 [, ...] WHERE k1 = p1 [AND ...]`
     /// Returns None to fall through to normal path for complex UPDATE statements.
     fn try_fast_update(&self, sql: &str) -> Option<Result<u64>> {
         let FastLiteralUpdateShape {
             table_name,
-            set_col,
-            set_val_str,
-            pk_col,
-            pk_val_str,
+            assignments,
+            pk_preds,
         } = Self::fast_literal_update_shape(sql)?;
 
         // Check branch — skip fast path on branches
@@ -20172,126 +21153,179 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        let shard_info = self.shard_fast_write_info(table_name)?;
+
         // Spec R5.1: before the spec and before the row it reads.
         let _locks = lock_main_table_or_return!(self, table_name);
-        let spec = match self.fast_literal_update_spec(table_name, set_col, pk_col)? {
+        let set_cols: Vec<&str> = assignments.iter().map(|(c, _)| *c).collect();
+        let pk_cols: Vec<&str> = pk_preds.iter().map(|(c, _)| *c).collect();
+        let spec = match self.fast_literal_update_spec(table_name, &set_cols, &pk_cols)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
 
-        // Parse PK value. The literal must consume the whole token — trailing
-        // text (e.g. `WHERE id = 5 LIMIT 1`) means the fast parser didn't
-        // understand the full clause and must fall back to the planner. So does
-        // a literal with no valid key for the PK column's type (GH#15).
-        let pk_value = Self::fast_parse_pk_probe_value(pk_val_str, &spec.pk_data_type)?;
-
-        // GH#29 (c4, F2): classify the SET value BEFORE touching the row. This
-        // path skips the parser, so it is the one UPDATE family that never
-        // ran the planner's plan-time column resolution; through candidate 3
-        // it looked the row up first and answered `Ok(0)` for a missing key —
-        // `UPDATE t SET v = nosuch WHERE id = 99`, or any key on an empty
-        // table — without ever looking at the value. A value that is neither
-        // a whole literal nor `<set column> <op> <number>` yields to the
-        // planner, which refuses an unknown column (42703) regardless of row
-        // count. A literal with trailing text (`SET x = 5 junk`) is not a
-        // literal either.
-        let literal_value = Self::fast_parse_one_value(set_val_str, &spec.set_data_type)
-            .and_then(|(val, rest)| rest.trim().is_empty().then_some(val));
-        if literal_value.is_none()
-            && !Self::fast_simple_expr_shape_supported(set_val_str, &spec.set_col_name, &spec.set_data_type)
-        {
-            tracing::debug!(target: "helios::fastpath", reason = "lit-update:set-expr-unsupported", "fast-update bail");
-            return None; // Complex expression — fall through to normal path
+        // Parse PK value(s) in canonical PK index order.
+        let mut ordered_pk_values = vec![Value::Null; spec.pk_cols_in_index_order.len()];
+        for ((_, pk_val_str), &pk_pos) in pk_preds.iter().zip(&spec.where_to_pk_pos) {
+            let (_, ref pk_data_type) = *spec.pk_cols_in_index_order.get(pk_pos)?;
+            let pk_value = Self::fast_parse_pk_probe_value(pk_val_str, pk_data_type)?;
+            if matches!(pk_value, Value::Null) {
+                return None;
+            }
+            if let Some(slot) = ordered_pk_values.get_mut(pk_pos) {
+                *slot = pk_value;
+            }
         }
 
-        // sprinter 79efe5ebda6e: the literal UPDATE family resolves its target
-        // from the same index-as-truth PK probe as the params one. See the guard
-        // in `try_execute_fast_update_param_spec` for why a staged index removal
-        // anywhere in this table makes both the HIT and the MISS untrustworthy,
-        // and why reading the tuple is not a repair on its own.
+        // Pre-classify every SET value/expression BEFORE shard validation or touching storage
+        // so unknown columns or bad expressions always fall back cleanly to the planner.
+        let mut preparse_literals = Vec::with_capacity(spec.assignments.len());
+        for (target, &(_, set_val_str)) in spec.assignments.iter().zip(&assignments) {
+            let mut literal_value = Self::fast_parse_one_value(set_val_str, &target.data_type)
+                .and_then(|(val, rest)| rest.trim().is_empty().then_some(val));
+            if let Some(val) = literal_value {
+                if Self::insert_value_needs_cast(&val, &target.data_type) {
+                    match Self::fast_cast_value(val, &target.data_type) {
+                        Ok(casted) => literal_value = Some(casted),
+                        Err(e) => return Some(Err(e)),
+                    }
+                } else {
+                    literal_value = Some(val);
+                }
+            }
+            if literal_value.is_none()
+                && !Self::fast_simple_expr_shape_supported(set_val_str, &target.col_name, &target.data_type)
+            {
+                tracing::debug!(target: "helios::fastpath", reason = "lit-update:set-expr-unsupported", "fast-update bail");
+                return None;
+            }
+            preparse_literals.push(literal_value);
+        }
+
+        // Validate shard write ownership BEFORE probing storage so even 0-row foreign UPDATEs fail with HD001.
+        let checked_shard_gen = if let FastShardTarget::Sharded(ref info) = shard_info {
+            if spec.assignments.iter().any(|t| info.key_indices.contains(&t.col_idx)) {
+                return None;
+            }
+            let mut pk_pairs = Vec::with_capacity(spec.pk_cols_in_index_order.len());
+            for ((col_idx, _), val) in spec.pk_cols_in_index_order.iter().zip(&ordered_pk_values) {
+                pk_pairs.push((*col_idx, val));
+            }
+            let slot = match crate::shard::guard::slot_from_pk_pairs(info, &pk_pairs)? {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            match self.validate_shard_fast_write_slot(info, slot)? {
+                Ok(gen) => Some(gen),
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            None
+        };
+
         if self.storage.has_uncommitted_index_removals_for_table(&spec.table_name) {
             return None;
         }
-        // Spec R5.4 (P12): as the params family's fast UPDATE: the epoch before the
-        // read, the row's lock after it, the row again if anything changed since.
         let epoch = self.storage.row_locks().table_epoch(&spec.table_name);
-        // Look up the existing row by PK (needed for both literal and expression SET)
-        let existing_row =
-            match self
-                .storage
-                .get_row_by_typed_pk_for_write_with_schema(&spec.table_name, &pk_value, &spec.schema)
-            {
-                Ok(Some(row)) => row,
-                Ok(None) => return Some(Ok(0)), // No matching row
-                Err(e) => return Some(Err(e)),
-            };
-        // sprinter 79efe5ebda6e: the index hit must be honest about the row it
-        // names (see the params-family arm).
-        if !Self::fast_row_matches_probed_pk(&existing_row, spec.pk_col_idx, &pk_value) {
-            return None;
+        let existing_res = if spec.pk_cols_in_index_order.len() == 1 {
+            let pk_val = ordered_pk_values.first()?;
+            self.storage
+                .get_row_by_typed_pk_for_write_with_schema(&spec.table_name, pk_val, &spec.schema)
+        } else {
+            self.storage.get_row_by_composite_pk_for_write_with_schema(
+                &spec.table_name,
+                &ordered_pk_values,
+                &spec.schema,
+            )
+        };
+        let existing_row = match existing_res {
+            Ok(Some(row)) => row,
+            Ok(None) => return Some(Ok(0)), // No matching row
+            Err(e) => return Some(Err(e)),
+        };
+
+        for ((col_idx, _), probe_val) in spec.pk_cols_in_index_order.iter().zip(&ordered_pk_values) {
+            if !Self::fast_row_matches_probed_pk(&existing_row, *col_idx, probe_val) {
+                return None;
+            }
         }
 
         let row_id = existing_row.row_id.unwrap_or(0);
         if row_id == 0 {
             tracing::debug!(target: "helios::fastpath", reason = "lit-update:no-row-id", "fast-update bail");
-            return None; // No row_id — can't do fast update
+            return None;
         }
         let _row_lock = match self.storage.lock_row_for_fast_write(&spec.table_name, row_id) {
             Ok(guard) => guard,
             Err(e) => return Some(Err(e)),
         };
-        let existing_row = match self.reread_fast_pk_row(
-            &spec.table_name,
-            &pk_value,
-            &spec.schema,
-            spec.pk_col_idx,
-            row_id,
-            epoch,
-            existing_row,
-        ) {
+        let reread = if let Some(pk_col_idx) = (spec.pk_cols_in_index_order.len() == 1)
+            .then(|| spec.pk_cols_in_index_order.first().map(|&(idx, _)| idx))
+            .flatten()
+        {
+            let pk_val = ordered_pk_values.first()?;
+            self.reread_fast_pk_row(
+                &spec.table_name,
+                pk_val,
+                &spec.schema,
+                pk_col_idx,
+                row_id,
+                epoch,
+                existing_row,
+            )
+        } else {
+            let pk_cols_idx: Vec<usize> = spec.pk_cols_in_index_order.iter().map(|(idx, _)| *idx).collect();
+            self.reread_fast_composite_pk_row(
+                &spec.table_name,
+                &ordered_pk_values,
+                &spec.schema,
+                &pk_cols_idx,
+                row_id,
+                epoch,
+                existing_row,
+            )
+        };
+        let existing_row = match reread {
             FastPkRow::Current(row) => row,
             FastPkRow::Gone => return Some(Ok(0)),
             FastPkRow::Decline => return None,
             FastPkRow::Failed(e) => return Some(Err(e)),
         };
 
-        // The literal, else the self-arithmetic over the existing row (an
-        // operand that does not fit the column's type still yields to the
-        // planner).
-        let new_value = if let Some(val) = literal_value {
-            val
-        } else if let Some(val) =
-            Self::fast_eval_simple_expr(set_val_str, &spec.set_col_name, spec.set_col_idx, &existing_row)
+        let mut evaluated_updates = Vec::with_capacity(spec.assignments.len());
+        for ((target, &(_, set_val_str)), literal_value) in
+            spec.assignments.iter().zip(&assignments).zip(preparse_literals)
         {
-            val
-        } else {
-            tracing::debug!(target: "helios::fastpath", reason = "lit-update:set-expr-unsupported", "fast-update bail");
-            return None; // Complex expression — fall through to normal path
-        };
-
-        // Check NOT NULL constraint
-        if !spec.set_nullable && matches!(new_value, Value::Null) {
-            return Some(Err(Error::constraint_violation(format!(
-                "Column '{}' cannot be null",
-                spec.set_col_name
-            ))));
-        }
-
-        if spec.set_col_idx >= existing_row.values.len() {
-            return None;
+            if target.col_idx >= existing_row.values.len() {
+                return None;
+            }
+            let new_value = if let Some(val) = literal_value {
+                val
+            } else if let Some(val) =
+                Self::fast_eval_simple_expr(set_val_str, &target.col_name, target.col_idx, &existing_row)
+            {
+                val
+            } else {
+                tracing::debug!(target: "helios::fastpath", reason = "lit-update:set-expr-unsupported", "fast-update bail");
+                return None;
+            };
+            if !target.nullable && matches!(new_value, Value::Null) {
+                return Some(Err(Error::constraint_violation(format!(
+                    "Column '{}' cannot be null",
+                    target.col_name
+                ))));
+            }
+            evaluated_updates.push((target.col_idx, new_value));
         }
 
         let result = if spec.assignment_affects_indexes {
             let mut new_values = existing_row.values.clone();
-            new_values[spec.set_col_idx] = new_value;
+            for (col_idx, new_val) in evaluated_updates {
+                let slot = new_values.get_mut(col_idx)?;
+                *slot = new_val;
+            }
             let new_tuple = Tuple::new(new_values);
-
-            // Preserve logical WAL / HA broadcast semantics only when strict
-            // logical WAL or HA replication needs the logical stream. In the
-            // standalone default, RocksDB's own WAL covers local recovery.
-            // Spec R5.4 (F1.3): the logical-WAL entry rides the row's own write group
-            // (`StorageEngine::write_fast_row_change`).
-
+            let _pin = checked_shard_gen.map(crate::shard::guard::pin_checked_generation);
             self.storage.update_tuple_fast_with_index_hint(
                 &spec.table_name,
                 row_id,
@@ -20301,8 +21335,6 @@ impl EmbeddedDatabase {
                 Some(true),
             )
         } else {
-            // R5.V1: keep the pre-update row for HNSW vector maintenance when
-            // the table has a vector index (one atomic load otherwise).
             let vector_old_tuple = if self.storage.vector_indexes().table_has_indexes(&spec.table_name)
                 || self.storage.implicit_smfi().has_table(&spec.table_name)
             {
@@ -20313,11 +21345,11 @@ impl EmbeddedDatabase {
             let mut new_tuple = existing_row;
             new_tuple.row_id = None;
             new_tuple.branch_id = None;
-            new_tuple.values[spec.set_col_idx] = new_value;
-
-            // Spec R5.4 (F1.3): the logical-WAL entry rides the row's own write group
-            // (`StorageEngine::write_fast_row_change`).
-
+            for (col_idx, new_val) in evaluated_updates {
+                let slot = new_tuple.values.get_mut(col_idx)?;
+                *slot = new_val;
+            }
+            let _pin = checked_shard_gen.map(crate::shard::guard::pin_checked_generation);
             self.storage.update_tuple_fast_no_index(
                 &spec.table_name,
                 row_id,
@@ -20634,7 +21666,29 @@ impl EmbeddedDatabase {
     }
 
     fn fast_select_spec(&self, table_name: &str, pk_col: &str) -> Option<Result<std::sync::Arc<FastSelectSpec>>> {
-        if self.tenant_manager.should_apply_rls(table_name, "SELECT") || self.shard_declines_fast_read(table_name) {
+        self.fast_select_spec_inner(table_name, pk_col, false)
+    }
+
+    pub(crate) fn fast_select_spec_for_point_read(
+        &self,
+        table_name: &str,
+        pk_col: &str,
+    ) -> Option<Result<std::sync::Arc<FastSelectSpec>>> {
+        self.fast_select_spec_inner(table_name, pk_col, true)
+    }
+
+    fn fast_select_spec_inner(
+        &self,
+        table_name: &str,
+        pk_col: &str,
+        allow_sharded: bool,
+    ) -> Option<Result<std::sync::Arc<FastSelectSpec>>> {
+        let shard_declined = if allow_sharded {
+            self.shard_fast_read_info(table_name).is_none()
+        } else {
+            self.shard_declines_fast_read(table_name)
+        };
+        if self.tenant_manager.should_apply_rls(table_name, "SELECT") || shard_declined {
             return None;
         }
 
@@ -20790,7 +21844,7 @@ impl EmbeddedDatabase {
             let pk_col = simple_where_clause.get(..eq_pos)?.trim().trim_matches('"');
             let pk_val_str = simple_where_clause.get(eq_pos + 1..)?.trim();
             if !pk_col.is_empty() && !pk_val_str.is_empty() {
-                let spec = match self.fast_select_spec(table_name, pk_col)? {
+                let spec = match self.fast_select_spec_for_point_read(table_name, pk_col)? {
                     Ok(spec) => spec,
                     Err(e) => return Some(Err(e)),
                 };
@@ -20822,7 +21876,7 @@ impl EmbeddedDatabase {
             return None;
         }
 
-        let spec = match self.fast_select_spec(table_name, pk_col)? {
+        let spec = match self.fast_select_spec_for_point_read(table_name, pk_col)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
@@ -20913,6 +21967,20 @@ impl EmbeddedDatabase {
         pre_image: &Tuple,
         updated: &Tuple,
     ) -> Result<()> {
+        self.stage_upsert_update_with_lock_mode(txn, table_name, schema, row_id, pre_image, updated, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_upsert_update_with_lock_mode(
+        &self,
+        txn: &storage::Transaction,
+        table_name: &str,
+        schema: &Schema,
+        row_id: u64,
+        pre_image: &Tuple,
+        updated: &Tuple,
+        row_already_locked: bool,
+    ) -> Result<()> {
         self.storage
             .stage_tuple_for_column_storage_in_transaction(table_name, row_id, updated, schema, txn)?;
         let key = self.storage.branch_aware_data_key(table_name, row_id);
@@ -20920,12 +21988,17 @@ impl EmbeddedDatabase {
         if self.storage.implicit_smfi().has_table(table_name)
             && self.storage.key_manager_ref().is_none()
             && !self.storage.is_branch_active()
+            && !txn.has_pre_image_for_key(&key)
         {
             if let Ok(raw_pre) = bincode::serialize(pre_image) {
                 txn.record_pre_image_if_absent(key.clone(), raw_pre);
             }
         }
-        txn.put_with_tuple(key, value, updated.clone())?;
+        if row_already_locked {
+            txn.put_row_locked_with_tuple(key, value, updated.clone())?;
+        } else {
+            txn.put_with_tuple(key, value, updated.clone())?;
+        }
         match self.storage.art_indexes().on_update_holding(
             table_name,
             row_id,
@@ -21184,6 +22257,39 @@ impl EmbeddedDatabase {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn reread_fast_composite_pk_row(
+        &self,
+        table_name: &str,
+        pk_values: &[Value],
+        schema: &Schema,
+        pk_col_indices: &[usize],
+        row_id: u64,
+        epoch: u64,
+        read: Tuple,
+    ) -> FastPkRow {
+        if !self.storage.row_locks().changed_since(table_name, epoch) {
+            return FastPkRow::Current(read);
+        }
+        match self
+            .storage
+            .get_row_by_composite_pk_for_write_with_schema(table_name, pk_values, schema)
+        {
+            Ok(Some(row))
+                if row.row_id == Some(row_id)
+                    && pk_col_indices
+                        .iter()
+                        .zip(pk_values)
+                        .all(|(&col_idx, probe)| Self::fast_row_matches_probed_pk(&row, col_idx, probe)) =>
+            {
+                FastPkRow::Current(row)
+            }
+            Ok(Some(_)) => FastPkRow::Decline,
+            Ok(None) => FastPkRow::Gone,
+            Err(e) => FastPkRow::Failed(e),
+        }
+    }
+
     /// Spec R5.4 (P12): the row a fast PK write read before it took the row's lock,
     /// checked once it holds it: still the row committed when nothing of the table
     /// changed since `epoch`; otherwise read again (`storage::row_locks`).
@@ -21246,10 +22352,7 @@ impl EmbeddedDatabase {
         }
     }
 
-    fn fast_row_matches_probed_pk(row: &Tuple, pk_col_idx: usize, probe: &Value) -> bool {
-        let Some(value) = row.values.get(pk_col_idx) else {
-            return false;
-        };
+    pub(crate) fn fast_value_matches_probed_pk(value: &Value, probe: &Value) -> bool {
         if value == probe {
             return true;
         }
@@ -21257,13 +22360,40 @@ impl EmbeddedDatabase {
             == storage::ArtIndexManager::encode_key(std::slice::from_ref(probe))
     }
 
-    /// `None` = this lookup declines (see `fast_lookup_miss_is_authoritative`);
-    /// `Some(Ok(rows))` = the answer, possibly an authoritative empty one.
-    fn fast_select_rows(&self, spec: &FastSelectSpec, pk_value: &Value) -> Option<Result<Vec<Tuple>>> {
-        let result = if self.config.storage.memory_only {
-            // In-memory hot-set workloads deliberately pre-warm the row cache.
-            // Disk-backed random point lookups keep no-cache-fill admission to
-            // avoid paying cache insert cost for one-off reads.
+    fn fast_row_matches_probed_pk(row: &Tuple, pk_col_idx: usize, probe: &Value) -> bool {
+        let Some(value) = row.values.get(pk_col_idx) else {
+            return false;
+        };
+        Self::fast_value_matches_probed_pk(value, probe)
+    }
+
+    #[inline]
+    fn fast_select_rows_with_cache_policy(
+        &self,
+        spec: &FastSelectSpec,
+        pk_value: &Value,
+        allow_cache_fill: bool,
+    ) -> Option<Result<Vec<Tuple>>> {
+        if self.storage.shard_state().is_sharded_node() {
+            let shard_info = self.shard_fast_read_info(&spec.table_name)?;
+            if let FastShardTarget::Sharded(info) = shard_info {
+                if info.key_indices.as_slice() != [spec.pk_col_idx] {
+                    return None;
+                }
+                let slot = match crate::shard::guard::slot_for_key_values(&info, std::slice::from_ref(pk_value)) {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e)),
+                };
+                let view = self.storage.shard_state().map.load();
+                if view.version == 0 || !view.confirmed || view.has_active_move_slots() {
+                    return None;
+                }
+                if let Err(e) = view.check_slot_served(Some(&info.root), slot) {
+                    return Some(Err(e));
+                }
+            }
+        }
+        let result = if allow_cache_fill {
             self.storage
                 .get_row_by_typed_pk_with_schema(&spec.table_name, pk_value, &spec.schema)
         } else {
@@ -21284,6 +22414,12 @@ impl EmbeddedDatabase {
             }
             Err(e) => Some(Err(e)),
         }
+    }
+
+    /// `None` = this lookup declines (see `fast_lookup_miss_is_authoritative`);
+    /// `Some(Ok(rows))` = the answer, possibly an authoritative empty one.
+    fn fast_select_rows(&self, spec: &FastSelectSpec, pk_value: &Value) -> Option<Result<Vec<Tuple>>> {
+        self.fast_select_rows_with_cache_policy(spec, pk_value, self.config.storage.memory_only)
     }
 
     /// `SELECT count(*) FROM t [WHERE pk …]` answered from the primary-key ART
@@ -21776,42 +22912,30 @@ impl EmbeddedDatabase {
         }
         let where_clause = rest.get(5..)?.trim_start();
         let simple_where_clause = where_clause.strip_suffix(';').unwrap_or(where_clause).trim();
-        if let Some(eq_pos) = simple_where_clause.find('=') {
-            let pk_col = simple_where_clause.get(..eq_pos)?.trim().trim_matches('"');
-            let pk_val_str = simple_where_clause.get(eq_pos + 1..)?.trim();
-            if !pk_col.is_empty() && !pk_val_str.is_empty() {
-                let spec = match self.fast_select_spec(table_name, pk_col)? {
-                    Ok(spec) => spec,
-                    Err(e) => return Some(Err(e)),
-                };
-                let pk_value = match Self::fast_param_or_literal_value(pk_val_str, params, &spec.pk_data_type) {
-                    Some(Ok(value)) => value,
-                    Some(Err(e)) => return Some(Err(e)),
-                    None => return None,
-                };
-                return match self
-                    .storage
-                    .get_row_by_typed_pk_with_schema(&spec.table_name, &pk_value, &spec.schema)
-                {
-                    // Same hit and miss rules as `fast_select_rows`.
-                    Ok(Some(row)) if Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, &pk_value) => {
-                        Some(Ok(vec![row]))
-                    }
-                    Ok(Some(_)) => None,
-                    Ok(None) => {
-                        if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
-                            Some(Ok(Vec::new()))
-                        } else {
-                            None
-                        }
-                    }
-                    Err(e) => Some(Err(e)),
-                };
+        if !Self::contains_sql_keyword(simple_where_clause, b"AND") {
+            if let Some(eq_pos) = simple_where_clause.find('=') {
+                let pk_col = simple_where_clause.get(..eq_pos)?.trim().trim_matches('"');
+                let pk_val_str = simple_where_clause.get(eq_pos + 1..)?.trim();
+                if !pk_col.is_empty() && !pk_val_str.is_empty() {
+                    let spec = match self.fast_select_spec_for_point_read(table_name, pk_col) {
+                        Some(Ok(spec)) => spec,
+                        Some(Err(e)) => return Some(Err(e)),
+                        None => return self.try_fast_projected_select_params(sql, params),
+                    };
+                    let pk_value = match Self::fast_param_or_literal_value(pk_val_str, params, &spec.pk_data_type) {
+                        Some(Ok(value)) => value,
+                        Some(Err(e)) => return Some(Err(e)),
+                        None => return None,
+                    };
+                    return self.fast_select_rows_with_cache_policy(&spec, &pk_value, true);
+                }
             }
         }
         // Word-boundary + literal-aware (R1.2); see fast_select_lookup.
-        if Self::contains_sql_keyword(where_clause, b"AND")
-            || Self::contains_sql_keyword(where_clause, b"OR")
+        if Self::contains_sql_keyword(where_clause, b"AND") {
+            return self.try_fast_projected_select_params(sql, params);
+        }
+        if Self::contains_sql_keyword(where_clause, b"OR")
             || Self::contains_sql_keyword(where_clause, b"JOIN")
             || Self::contains_sql_keyword(where_clause, b"ORDER")
             || Self::contains_sql_keyword(where_clause, b"GROUP")
@@ -21827,7 +22951,7 @@ impl EmbeddedDatabase {
         if pk_col.is_empty() || pk_val_str.is_empty() {
             return None;
         }
-        let spec = match self.fast_select_spec(table_name, pk_col)? {
+        let spec = match self.fast_select_spec_for_point_read(table_name, pk_col)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
@@ -21838,26 +22962,34 @@ impl EmbeddedDatabase {
             None => return None,
         };
 
-        match self
-            .storage
-            .get_row_by_typed_pk_with_schema(&spec.table_name, &pk_value, &spec.schema)
-        {
-            // Same hit and miss rules as `fast_select_rows`.
-            Ok(Some(row)) if Self::fast_row_matches_probed_pk(&row, spec.pk_col_idx, &pk_value) => Some(Ok(vec![row])),
-            Ok(Some(_)) => None,
-            Ok(None) => {
-                if self.fast_lookup_miss_is_authoritative(&spec.table_name) {
-                    Some(Ok(Vec::new()))
-                } else {
-                    None
-                }
-            }
-            Err(e) => Some(Err(e)),
-        }
+        self.fast_select_rows_with_cache_policy(&spec, &pk_value, true)
     }
 
     fn fast_param_or_literal_value(token: &str, params: &[Value], target_type: &DataType) -> Option<Result<Value>> {
-        let token = Self::strip_fast_postgres_type_cast(token.trim());
+        let trimmed = token.trim();
+        if let [b'$', d @ b'1'..=b'9'] = trimmed.as_bytes() {
+            let idx0 = usize::from(*d - b'1');
+            let mut value = match params.get(idx0) {
+                Some(value) => value.clone(),
+                None => {
+                    let index = idx0 + 1;
+                    return Some(Err(Error::query_execution(format!(
+                        "Parameter ${} not provided. Expected {} parameters, got {}",
+                        index,
+                        index,
+                        params.len()
+                    ))));
+                }
+            };
+            if Self::insert_value_needs_cast(&value, target_type) {
+                value = match Self::fast_cast_value(value, target_type) {
+                    Ok(value) => value,
+                    Err(e) => return Some(Err(e)),
+                };
+            }
+            return Some(Ok(value));
+        }
+        let token = Self::strip_fast_postgres_type_cast(trimmed);
         if let Some(index_str) = token.strip_prefix('$') {
             if !index_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -21929,55 +23061,64 @@ impl EmbeddedDatabase {
     /// can evaluate (GH#29 c5, m6): on a TEXT column `v + 1` passed the
     /// shape check, found no row and answered `Ok(0)` where PostgreSQL
     /// raises 42883 — the planner now refuses it regardless of row count.
-    fn fast_simple_expr_shape_supported(expr: &str, col_name: &str, set_data_type: &DataType) -> bool {
-        if !matches!(
-            set_data_type,
-            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Float4 | DataType::Float8
-        ) {
-            return false;
-        }
-        let Some(after_col) = expr.trim().strip_prefix(col_name) else {
-            return false;
+    fn parse_simple_arith_expr<'a>(expr: &'a str, col_name: &str) -> Option<(char, &'a str)> {
+        let trimmed = expr.trim();
+        let after_col = if trimmed
+            .get(..col_name.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(col_name))
+        {
+            trimmed.get(col_name.len()..)?
+        } else {
+            let inner = trimmed.strip_prefix('"')?;
+            if inner
+                .get(..col_name.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(col_name))
+            {
+                inner.get(col_name.len()..)?.strip_prefix('"')?
+            } else {
+                return None;
+            }
         };
+        if after_col
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| Self::is_sql_ident_byte(b))
+        {
+            return None;
+        }
         let after_col = after_col.trim_start();
-        let Some(op) = after_col.chars().next() else {
-            return false;
-        };
-        if !matches!(op, '+' | '-' | '*') {
-            return false;
-        }
-        let operand = after_col.get(op.len_utf8()..).map(str::trim).unwrap_or("");
-        !operand.is_empty() && operand.parse::<f64>().is_ok()
-    }
-
-    /// Evaluate simple expressions like `col + 0.01`, `col - 5`, `col * 2`, `col || 'suffix'`
-    /// Returns None for anything more complex.
-    fn fast_eval_simple_expr(expr: &str, col_name: &str, col_idx: usize, row: &Tuple) -> Option<Value> {
-        let expr = expr.trim();
-
-        // Check for pattern: col_name <op> literal
-        // The column name must appear at the start
-        if !expr.starts_with(col_name) {
-            return None;
-        }
-        let after_col = expr.get(col_name.len()..)?.trim_start();
-        if after_col.is_empty() {
-            return None;
-        }
-
-        // Get current value from the row
-        let current = row.values.get(col_idx)?;
-
-        // Determine operator
         let (op, operand_str) = if let Some(rest) = after_col.strip_prefix('+') {
             ('+', rest.trim())
         } else if let Some(rest) = after_col.strip_prefix('-') {
             ('-', rest.trim())
-        } else if let Some(rest) = after_col.strip_prefix('*') {
-            ('*', rest.trim())
         } else {
-            return None;
+            let rest = after_col.strip_prefix('*')?;
+            ('*', rest.trim())
         };
+        (!operand_str.is_empty()).then_some((op, operand_str))
+    }
+
+    fn fast_simple_expr_shape_supported(expr: &str, col_name: &str, set_data_type: &DataType) -> bool {
+        let Some((_op, operand)) = Self::parse_simple_arith_expr(expr, col_name) else {
+            return false;
+        };
+        match set_data_type {
+            DataType::Int2 => operand.parse::<i16>().is_ok(),
+            DataType::Int4 => operand.parse::<i32>().is_ok(),
+            DataType::Int8 => operand.parse::<i64>().is_ok(),
+            DataType::Float4 => operand.parse::<f32>().is_ok(),
+            DataType::Float8 => operand.parse::<f64>().is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Evaluate simple expressions like `col + 0.01`, `col - 5`, `col * 2`
+    /// Returns None for anything more complex.
+    fn fast_eval_simple_expr(expr: &str, col_name: &str, col_idx: usize, row: &Tuple) -> Option<Value> {
+        let (op, operand_str) = Self::parse_simple_arith_expr(expr, col_name)?;
+
+        // Get current value from the row
+        let current = row.values.get(col_idx)?;
 
         // Parse the operand as a number
         match (current, op) {
@@ -22619,6 +23760,37 @@ impl EmbeddedDatabase {
         }))
     }
 
+    /// True for pure read-only query plans that are safe to pass through
+    /// `cold_optimizer()` on the parameterized / extended-wire planning path.
+    /// Excludes DML (`Insert`/`Update`/`Delete`), `LockRows`, CTAS, and DDL
+    /// so DML index-probe and `FOR UPDATE` behavior remain untouched.
+    pub(crate) fn is_optimizable_read_plan(plan: &sql::LogicalPlan) -> bool {
+        match plan {
+            sql::LogicalPlan::Scan { .. }
+            | sql::LogicalPlan::FilteredScan { .. }
+            | sql::LogicalPlan::DualScan
+            | sql::LogicalPlan::SystemView { .. } => true,
+            sql::LogicalPlan::Filter { input, .. }
+            | sql::LogicalPlan::Project { input, .. }
+            | sql::LogicalPlan::Aggregate { input, .. }
+            | sql::LogicalPlan::Sort { input, .. }
+            | sql::LogicalPlan::Limit { input, .. } => Self::is_optimizable_read_plan(input),
+            sql::LogicalPlan::Join { left, right, .. }
+            | sql::LogicalPlan::Union { left, right, .. }
+            | sql::LogicalPlan::Intersect { left, right, .. }
+            | sql::LogicalPlan::Except { left, right, .. } => {
+                Self::is_optimizable_read_plan(left) && Self::is_optimizable_read_plan(right)
+            }
+            sql::LogicalPlan::With { ctes, query, .. } => {
+                Self::is_optimizable_read_plan(query)
+                    && ctes
+                        .iter()
+                        .all(|(_, cte_plan, _)| Self::is_optimizable_read_plan(cte_plan))
+            }
+            _ => false,
+        }
+    }
+
     /// Parse and plan a parameterized statement with a cache key that cannot
     /// collide with the non-parameterized `query()` plan cache entries.
     fn parameterized_plan_cached(&self, sql: &str) -> Result<std::sync::Arc<sql::LogicalPlan>> {
@@ -22628,6 +23800,14 @@ impl EmbeddedDatabase {
     /// [`Self::parameterized_plan_cached`], with the layout epochs the plan was built
     /// under (spec R5.6), for a prepared statement that pins it.
     fn parameterized_plan_stamped(&self, sql: &str) -> Result<StampedPlan> {
+        self.parameterized_plan_stamped_with_stmt(sql, None)
+    }
+
+    fn parameterized_plan_stamped_with_stmt(
+        &self,
+        sql: &str,
+        pre_parsed: Option<&sqlparser::ast::Statement>,
+    ) -> Result<StampedPlan> {
         // Under a non-`public` `search_path`, bare names resolve against a
         // per-session schema. The plan cache is keyed by SQL text only and
         // shared across every session, so a plan built for one schema must
@@ -22691,13 +23871,22 @@ impl EmbeddedDatabase {
             });
         }
         let plan_generation = self.storage.schema_generation();
-        let (statement, _) = self.parse_cached(sql)?;
+        let statement = match pre_parsed {
+            Some(stmt) => stmt.clone(),
+            None => self.parse_cached(sql)?.0,
+        };
         let catalog = self.storage.catalog();
         let planner = sql::Planner::with_catalog(&catalog)
             .with_sql(sql.to_string())
             .with_current_schema(self.current_schema())
             .with_search_path(self.current_search_path());
-        let plan = std::sync::Arc::new(planner.statement_to_plan(statement)?);
+        let raw_plan = planner.statement_to_plan(statement)?;
+        let optimized = if Self::is_optimizable_read_plan(&raw_plan) {
+            self.cold_optimizer().optimize_recursive(raw_plan)?
+        } else {
+            raw_plan
+        };
+        let plan = std::sync::Arc::new(optimized);
         let layout = collector.finish();
         // sprinter 1703dba8e82d: RE-READ the gate after planning, never only
         // before it. `CREATE TEMPORARY TABLE t` is the first statement of a
@@ -22836,6 +24025,9 @@ impl EmbeddedDatabase {
         {
             return false;
         }
+        if let sql::LogicalPlan::With { ctes, query, recursive } = plan {
+            return self.plan_is_bounded_small_with_read(ctes, query, *recursive);
+        }
         let plan = match plan {
             sql::LogicalPlan::Project {
                 input,
@@ -22858,6 +24050,48 @@ impl EmbeddedDatabase {
                 return self.plan_is_bounded_topk_read(input, params) || self.plan_is_bounded_smfi_limit_read(input);
             }
             return false;
+        }
+        if let sql::LogicalPlan::Aggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            having: None,
+        } = plan
+        {
+            if group_by.is_empty() && aggr_exprs.len() == 1 {
+                if let Some(sql::LogicalExpr::AggregateFunction {
+                    fun: sql::logical_plan::AggregateFunction::Count,
+                    distinct: false,
+                    args,
+                    ..
+                }) = aggr_exprs.first()
+                {
+                    if args.len() == 1
+                        && matches!(args.first(), Some(sql::LogicalExpr::Wildcard))
+                        && self.plan_is_bounded_smfi_scan_only(input)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if let sql::LogicalPlan::Join { .. } = plan {
+            return sql::executor::join::plan_is_bounded_inlj_chain(
+                &self.storage,
+                plan,
+                params,
+                Self::BOUNDED_INDEX_READ_ROWS,
+                |table_name| {
+                    !self.tenant_manager.should_apply_rls(table_name, "SELECT")
+                        && !self.storage.has_uncommitted_index_removals_for_table(table_name)
+                        && matches!(
+                            self.storage.cached_table_kind(table_name),
+                            Ok(storage::TableKind::Table)
+                        )
+                },
+                0,
+            );
         }
         let (table_name, schema, predicate) = match plan {
             sql::LogicalPlan::FilteredScan {
@@ -22970,7 +24204,7 @@ impl EmbeddedDatabase {
         }
     }
 
-    fn plan_is_bounded_smfi_limit_read(&self, input: &sql::LogicalPlan) -> bool {
+    fn plan_is_bounded_smfi_scan_only(&self, input: &sql::LogicalPlan) -> bool {
         let scan_node = match input {
             sql::LogicalPlan::Project {
                 input: inner,
@@ -23004,6 +24238,29 @@ impl EmbeddedDatabase {
                 .storage
                 .implicit_smfi()
                 .has_synced_table_state(&self.storage, table_name)
+    }
+
+    fn plan_is_bounded_smfi_limit_read(&self, input: &sql::LogicalPlan) -> bool {
+        fn strip_project(node: &sql::LogicalPlan) -> &sql::LogicalPlan {
+            match node {
+                sql::LogicalPlan::Project {
+                    input: inner,
+                    exprs,
+                    distinct: false,
+                    distinct_on: None,
+                    ..
+                } if exprs.iter().all(EmbeddedDatabase::is_plain_output_expr) => inner.as_ref(),
+                other => other,
+            }
+        }
+        let after_outer = strip_project(input);
+        let after_sort = match after_outer {
+            sql::LogicalPlan::Sort {
+                exprs, input: inner, ..
+            } if exprs.iter().all(Self::expr_is_bounded_without_sleep_or_subquery) => inner.as_ref(),
+            other => other,
+        };
+        self.plan_is_bounded_smfi_scan_only(after_sort)
     }
 
     fn plan_is_bounded_topk_read(&self, input: &sql::LogicalPlan, params: &[Value]) -> bool {
@@ -23163,6 +24420,223 @@ impl EmbeddedDatabase {
         self.plan_cache.epoch()
     }
 
+    fn expr_is_bounded_without_sleep_or_subquery(expr: &sql::LogicalExpr) -> bool {
+        use sql::LogicalExpr as E;
+        match expr {
+            E::Exists { .. } | E::ScalarSubquery { .. } | E::InSubquery { .. } => false,
+            E::ScalarFunction { fun, args } => {
+                !fun.to_ascii_lowercase().contains("sleep")
+                    && args.iter().all(Self::expr_is_bounded_without_sleep_or_subquery)
+            }
+            E::BinaryExpr { left, right, .. } => {
+                Self::expr_is_bounded_without_sleep_or_subquery(left)
+                    && Self::expr_is_bounded_without_sleep_or_subquery(right)
+            }
+            E::UnaryExpr { expr, .. } | E::IsNull { expr, .. } | E::Cast { expr, .. } | E::InSet { expr, .. } => {
+                Self::expr_is_bounded_without_sleep_or_subquery(expr)
+            }
+            E::Between { expr, low, high, .. } => {
+                Self::expr_is_bounded_without_sleep_or_subquery(expr)
+                    && Self::expr_is_bounded_without_sleep_or_subquery(low)
+                    && Self::expr_is_bounded_without_sleep_or_subquery(high)
+            }
+            E::InList { expr, list, .. } => {
+                Self::expr_is_bounded_without_sleep_or_subquery(expr)
+                    && list.iter().all(Self::expr_is_bounded_without_sleep_or_subquery)
+            }
+            E::AggregateFunction { args, .. } => args.iter().all(Self::expr_is_bounded_without_sleep_or_subquery),
+            E::Case {
+                expr,
+                when_then,
+                else_result,
+            } => {
+                expr.as_ref()
+                    .is_none_or(|e| Self::expr_is_bounded_without_sleep_or_subquery(e))
+                    && when_then.iter().all(|(w, t)| {
+                        Self::expr_is_bounded_without_sleep_or_subquery(w)
+                            && Self::expr_is_bounded_without_sleep_or_subquery(t)
+                    })
+                    && else_result
+                        .as_ref()
+                        .is_none_or(|e| Self::expr_is_bounded_without_sleep_or_subquery(e))
+            }
+            E::ArraySubscript { array, index } => {
+                Self::expr_is_bounded_without_sleep_or_subquery(array)
+                    && Self::expr_is_bounded_without_sleep_or_subquery(index)
+            }
+            E::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                args.iter().all(Self::expr_is_bounded_without_sleep_or_subquery)
+                    && partition_by.iter().all(Self::expr_is_bounded_without_sleep_or_subquery)
+                    && order_by
+                        .iter()
+                        .all(|(e, _)| Self::expr_is_bounded_without_sleep_or_subquery(e))
+            }
+            E::Tuple { items } => items.iter().all(Self::expr_is_bounded_without_sleep_or_subquery),
+            E::Column { .. }
+            | E::BoundColumn { .. }
+            | E::Literal(_)
+            | E::Parameter { .. }
+            | E::Wildcard
+            | E::DefaultValue
+            | E::NewRow { .. }
+            | E::OldRow { .. } => true,
+        }
+    }
+
+    fn plan_is_bounded_small_with_read(
+        &self,
+        ctes: &[(String, Box<sql::LogicalPlan>, Option<Vec<String>>)],
+        query: &sql::LogicalPlan,
+        recursive: bool,
+    ) -> bool {
+        if ctes.is_empty() || (recursive && ctes.len() != 1) {
+            return false;
+        }
+        let row_cap = if recursive { 256 } else { 2048 };
+        let cte_names: Vec<&str> = ctes.iter().map(|(n, _, _)| n.as_str()).collect();
+        let mut base_tables = 0usize;
+
+        fn walk(
+            db: &EmbeddedDatabase,
+            node: &sql::LogicalPlan,
+            cte_names: &[&str],
+            row_cap: usize,
+            base_tables: &mut usize,
+        ) -> bool {
+            use sql::LogicalPlan as P;
+            match node {
+                P::Scan {
+                    table_name,
+                    as_of: None,
+                    ..
+                } => {
+                    if cte_names.iter().any(|n| n.eq_ignore_ascii_case(table_name)) {
+                        return true;
+                    }
+                    *base_tables += 1;
+                    !db.tenant_manager.should_apply_rls(table_name, "SELECT")
+                        && !db.storage.has_uncommitted_writes_for_table(table_name)
+                        && matches!(db.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
+                        && db.storage.agg_row_count_hint(table_name).is_some_and(|n| n <= row_cap)
+                }
+                P::FilteredScan {
+                    table_name,
+                    predicate,
+                    as_of: None,
+                    ..
+                } => {
+                    if predicate
+                        .as_ref()
+                        .is_some_and(|e| !EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery(e))
+                    {
+                        return false;
+                    }
+                    if cte_names.iter().any(|n| n.eq_ignore_ascii_case(table_name)) {
+                        return true;
+                    }
+                    *base_tables += 1;
+                    !db.tenant_manager.should_apply_rls(table_name, "SELECT")
+                        && !db.storage.has_uncommitted_writes_for_table(table_name)
+                        && matches!(db.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
+                        && db.storage.agg_row_count_hint(table_name).is_some_and(|n| n <= row_cap)
+                }
+                P::DualScan => true,
+                P::Filter { input, predicate } => {
+                    EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery(predicate)
+                        && walk(db, input, cte_names, row_cap, base_tables)
+                }
+                P::Project {
+                    input,
+                    exprs,
+                    distinct_on,
+                    ..
+                } => {
+                    exprs
+                        .iter()
+                        .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                        && distinct_on.as_ref().is_none_or(|d| {
+                            d.iter()
+                                .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                        })
+                        && walk(db, input, cte_names, row_cap, base_tables)
+                }
+                P::Aggregate {
+                    input,
+                    group_by,
+                    aggr_exprs,
+                    having,
+                } => {
+                    group_by
+                        .iter()
+                        .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                        && aggr_exprs
+                            .iter()
+                            .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                        && having
+                            .as_ref()
+                            .is_none_or(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                        && walk(db, input, cte_names, row_cap, base_tables)
+                }
+                P::Sort { input, exprs, .. } => {
+                    exprs
+                        .iter()
+                        .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                        && walk(db, input, cte_names, row_cap, base_tables)
+                }
+                P::Limit { input, .. } => walk(db, input, cte_names, row_cap, base_tables),
+                P::Join { left, right, on, .. } => {
+                    on.as_ref()
+                        .is_none_or(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                        && walk(db, left, cte_names, row_cap, base_tables)
+                        && walk(db, right, cte_names, row_cap, base_tables)
+                }
+                P::Union { left, right, .. } | P::Intersect { left, right, .. } | P::Except { left, right, .. } => {
+                    walk(db, left, cte_names, row_cap, base_tables) && walk(db, right, cte_names, row_cap, base_tables)
+                }
+                _ => false,
+            }
+        }
+
+        for (_, cte_plan, _) in ctes {
+            if !walk(self, cte_plan, &cte_names, row_cap, &mut base_tables) {
+                return false;
+            }
+        }
+        walk(self, query, &cte_names, row_cap, &mut base_tables) && base_tables >= 1
+    }
+
+    pub(crate) fn try_cached_wire_parameterized_plan(&self, sql: &str) -> Option<(Schema, PinnedPlan, u64)> {
+        if self.shared_sql_cache_bypassed() {
+            return None;
+        }
+        let cache_key = format!("\0params\0{sql}");
+        let epoch = self.plan_cache.epoch();
+        let stamped = self.plan_cache.get_stamped(&cache_key)?;
+        if !stamped.layout.is_current() || !Self::is_optimizable_read_plan(&stamped.plan) {
+            return None;
+        }
+        let schema = {
+            let _engine_scope = sql::sequences::EngineScope::enter(&self.storage);
+            (*stamped.plan.schema()).clone()
+        };
+        if schema.columns.is_empty() {
+            return None;
+        }
+        Some((
+            schema,
+            PinnedPlan {
+                plan: stamped.plan,
+                layout: stamped.layout,
+            },
+            epoch,
+        ))
+    }
+
     /// Fetch (or build) the parameterized plan for `sql` together with the
     /// plan-cache epoch observed *before* the fetch — the pair a prepared
     /// statement needs to pin the plan and later detect invalidation.
@@ -23171,8 +24645,16 @@ impl EmbeddedDatabase {
     /// 3.37.3 index-probe behavior must not be bypassed). Spec R5.6: with the layout
     /// epochs the plan was built under, which the pin is checked against at every use.
     pub(crate) fn wire_parameterized_plan(&self, sql: &str) -> Result<(PinnedPlan, u64)> {
+        self.wire_parameterized_plan_with_stmt(sql, None)
+    }
+
+    pub(crate) fn wire_parameterized_plan_with_stmt(
+        &self,
+        sql: &str,
+        pre_parsed: Option<&sqlparser::ast::Statement>,
+    ) -> Result<(PinnedPlan, u64)> {
         let epoch = self.plan_cache.epoch();
-        let stamped = self.parameterized_plan_stamped(sql)?;
+        let stamped = self.parameterized_plan_stamped_with_stmt(sql, pre_parsed)?;
         Ok((
             PinnedPlan {
                 plan: stamped.plan,
@@ -28285,10 +29767,10 @@ impl EmbeddedDatabase {
                         crate::notify::hub().release(pid);
                         if let Some(txns) = txns.upgrade() {
                             if let Some((_, slot)) = txns.remove(&session_id) {
-                                if let Some(txn_count) = txn_count.upgrade() {
-                                    txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                                }
                                 if let Some(txn) = slot.write().take() {
+                                    if let Some(txn_count) = txn_count.upgrade() {
+                                        txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                                    }
                                     let _ = txn.rollback();
                                 }
                             }
@@ -28347,8 +29829,8 @@ impl EmbeddedDatabase {
         // slot's write lock waits out any statement still borrowing the
         // transaction before rolling it back.
         if let Some((_, slot)) = self.session_transactions.remove(&session_id) {
-            self.session_txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(txn) = slot.write().take() {
+                self.session_txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 // ORDER: undo the eager ART index mutations BEFORE dropping the
                 // transaction. Dropping it clears its slot in the
                 // uncommitted-write census, and a concurrent `COUNT(*)` that
@@ -28362,7 +29844,12 @@ impl EmbeddedDatabase {
         }
         self.finish_session_art_undo(session_id, true);
         // #103: a disconnected session's undelivered notices have nowhere to go.
-        self.session_notices.remove(&session_id);
+        if self.session_notices_count.load(std::sync::atomic::Ordering::Acquire) != 0
+            && self.session_notices.remove(&session_id).is_some()
+        {
+            self.session_notices_count
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
         // Spec 03: advisory locks are owned by the CONNECTION and die with it —
         // session-level and transaction-level alike. This is the ONE funnel every
         // disconnect reaches: the PG handler's `Drop` calls it, so a clean
@@ -28410,12 +29897,29 @@ impl EmbeddedDatabase {
     /// and the protocol handler flushes it with [`Self::take_session_notices`]
     /// after the statement completes.
     pub(crate) fn push_session_notice(&self, session_id: crate::session::SessionId, notice: SessionNotice) {
-        let mut entry = self.session_notices.entry(session_id).or_default();
-        let queue: &mut Vec<SessionNotice> = entry.value_mut();
-        if queue.len() >= Self::MAX_PENDING_SESSION_NOTICES {
-            queue.remove(0);
+        let queue_push = |queue: &mut Vec<SessionNotice>| {
+            if queue.len() >= Self::MAX_PENDING_SESSION_NOTICES {
+                queue.remove(0);
+            }
+            queue.push(notice);
+        };
+        match self.session_notices.entry(session_id) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => queue_push(entry.get_mut()),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                self.session_notices_count
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let mut queue = Vec::with_capacity(1);
+                queue_push(&mut queue);
+                entry.insert(queue);
+            }
         }
-        queue.push(notice);
+    }
+
+    /// True if `session_id` currently has any queued notices (lock-free `0` fast-out).
+    #[inline]
+    pub fn has_session_notices(&self, session_id: crate::session::SessionId) -> bool {
+        self.session_notices_count.load(std::sync::atomic::Ordering::Acquire) != 0
+            && self.session_notices.contains_key(&session_id)
     }
 
     /// Drain the notices queued for `session_id` (empty when there are none).
@@ -28424,10 +29928,35 @@ impl EmbeddedDatabase {
     /// `NoticeResponse` per entry, in order. Draining is destructive: a notice
     /// is delivered at most once.
     pub fn take_session_notices(&self, session_id: crate::session::SessionId) -> Vec<SessionNotice> {
-        self.session_notices
-            .remove(&session_id)
-            .map(|(_, notices)| notices)
-            .unwrap_or_default()
+        if self.session_notices_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        if !self.session_notices.contains_key(&session_id) {
+            return Vec::new();
+        }
+        if let Some((_, notices)) = self.session_notices.remove(&session_id) {
+            self.session_notices_count
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            notices
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Cacheable per-connection session handles (Session, SessionScopedState, persistent SessionTxnSlot).
+    pub(crate) fn session_handles(&self, session_id: crate::session::SessionId) -> Option<WireSessionHandles> {
+        let session_lock = self.session_manager.get_session(session_id).ok()?;
+        let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+        let slot = if let Some(entry) = self.session_transactions.get(&session_id) {
+            std::sync::Arc::clone(entry.value())
+        } else {
+            let slot = self
+                .session_transactions
+                .entry(session_id)
+                .or_insert_with(|| std::sync::Arc::new(parking_lot::RwLock::new(None)));
+            std::sync::Arc::clone(slot.value())
+        };
+        Some((session_lock, scoped, slot))
     }
 
     /// #103: answer a `SERIALIZABLE` request honestly.
@@ -28594,6 +30123,29 @@ impl EmbeddedDatabase {
         begin_modes: crate::session::isolation::TransactionModes,
     ) -> Result<()> {
         let session_lock = self.session_manager.get_session(session_id)?;
+        self.begin_transaction_for_session_with_lock(session_id, &session_lock, begin_modes, None)
+    }
+
+    pub(crate) fn begin_transaction_for_session_with_handles(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+    ) -> Result<()> {
+        self.begin_transaction_for_session_with_lock(
+            session_id,
+            &handles.0,
+            crate::session::isolation::TransactionModes::default(),
+            Some(&handles.2),
+        )
+    }
+
+    fn begin_transaction_for_session_with_lock(
+        &self,
+        session_id: crate::session::SessionId,
+        session_lock: &parking_lot::RwLock<session::Session>,
+        begin_modes: crate::session::isolation::TransactionModes,
+        slot_opt: Option<&SessionTxnSlot>,
+    ) -> Result<()> {
         let mut session = session_lock.write();
 
         if session.active_txn.is_some() {
@@ -28617,6 +30169,8 @@ impl EmbeddedDatabase {
         self.activate_serializable_log_for_level(effective_isolation, effective_read_only);
 
         let snapshot_generation = self.storage.schema_generation();
+        let val_reg = (effective_isolation != crate::session::IsolationLevel::ReadCommitted)
+            .then(|| storage::conflict::ValidatingTxnRegistration::enter(self.storage.conflict_registry()));
         let initial_snapshot_ts = if effective_isolation == crate::session::IsolationLevel::ReadCommitted {
             self.storage
                 .conflict_registry()
@@ -28624,53 +30178,104 @@ impl EmbeddedDatabase {
         } else {
             self.storage.next_timestamp()
         };
-        let mut txn = storage::Transaction::new_with_session(
-            self.storage.db.clone(),
-            std::sync::Arc::clone(self.storage.write_gate()),
-            initial_snapshot_ts,
-            self.storage.snapshot_manager_arc(),
-            session_id,
-            effective_isolation,
-            self.lock_manager.clone(),
-            self.dirty_tracker.clone(),
-        )?;
-        txn.set_snapshot_generation(snapshot_generation);
-        if effective_isolation == crate::session::IsolationLevel::ReadCommitted {
-            txn.mark_rc_snapshot_stale();
-        }
-        txn.set_key_manager(self.storage.key_manager_arc());
-        txn.capture_branch_binding(
-            session
-                .scoped
-                .branch_binding()
-                .filter(|binding| binding.engine_instance == self.storage.instance_id()),
-        );
-        txn.set_write_census(self.storage.write_census());
-        txn.set_table_locks(std::sync::Arc::clone(self.storage.table_locks()));
-        self.storage.attach_row_locks(&mut txn);
-        txn.set_versioning_enabled(self.storage.time_travel_enabled());
-        txn.set_rocksdb_wal_enabled(!self.storage.config().storage.memory_only);
-        txn.set_sync_commit(
-            session
-                .synchronous_commit
-                .unwrap_or(self.storage.config().storage.durable_commit)
-                && !self.storage.config().storage.memory_only,
-        );
-        txn.set_group_committer(self.storage.group_committer());
-        txn.set_row_cache(std::sync::Arc::clone(self.storage.row_cache()));
-        txn.set_write_watermarks(self.storage.write_watermarks_arc());
-        txn.set_vector_row_context(self.storage.vector_row_context());
-        txn.set_conflict_registry(
-            self.storage.conflict_registry(),
-            effective_isolation != crate::session::IsolationLevel::ReadCommitted,
-        );
-        txn.set_serializable_registry(std::sync::Arc::clone(self.storage.serializable_registry()));
-        txn.set_read_only_mode(effective_read_only);
-        self.attach_serializable_to_txn(&txn, effective_isolation, effective_read_only);
-        txn.set_wal(
-            self.storage.wal_arc(),
-            self.storage.config().storage.logical_wal_per_statement,
-        );
+        let branch_binding = session
+            .scoped
+            .branch_binding()
+            .filter(|binding| binding.engine_instance == self.storage.instance_id());
+        let versioning_enabled = self.storage.time_travel_enabled();
+        let rocksdb_wal_enabled = !self.storage.config().storage.memory_only;
+        let sync_commit = session
+            .synchronous_commit
+            .unwrap_or(self.storage.config().storage.durable_commit)
+            && !self.storage.config().storage.memory_only;
+        let logical_wal_per_statement = self.storage.config().storage.logical_wal_per_statement;
+        let dml_logical_wal = self.storage.txn_dml_requires_logical_wal();
+
+        let txn = if effective_isolation == crate::session::IsolationLevel::ReadCommitted && branch_binding.is_none() {
+            if let Some(mut recycled) = session.recycled_txn.0.take() {
+                recycled.reinit_recycled_rc(
+                    initial_snapshot_ts,
+                    snapshot_generation,
+                    versioning_enabled,
+                    rocksdb_wal_enabled,
+                    sync_commit,
+                    effective_read_only,
+                    logical_wal_per_statement,
+                );
+                recycled.set_dml_logical_wal_enabled(dml_logical_wal);
+                recycled
+            } else {
+                let mut txn = storage::Transaction::new_with_session(
+                    self.storage.db.clone(),
+                    std::sync::Arc::clone(self.storage.write_gate()),
+                    initial_snapshot_ts,
+                    self.storage.snapshot_manager_arc(),
+                    session_id,
+                    effective_isolation,
+                    self.lock_manager.clone(),
+                    self.dirty_tracker.clone(),
+                )?;
+                txn.set_snapshot_generation(snapshot_generation);
+                txn.mark_rc_snapshot_stale();
+                txn.set_key_manager(self.storage.key_manager_arc());
+                txn.set_write_census(self.storage.write_census());
+                txn.set_table_locks(std::sync::Arc::clone(self.storage.table_locks()));
+                self.storage.attach_row_locks(&mut txn);
+                txn.set_versioning_enabled(versioning_enabled);
+                txn.set_rocksdb_wal_enabled(rocksdb_wal_enabled);
+                txn.set_sync_commit(sync_commit);
+                txn.set_group_committer(self.storage.group_committer());
+                txn.set_row_cache(std::sync::Arc::clone(self.storage.row_cache()));
+                txn.set_write_watermarks(self.storage.write_watermarks_arc());
+                txn.set_vector_row_context(self.storage.vector_row_context());
+                txn.set_conflict_registry(self.storage.conflict_registry(), false);
+                txn.set_serializable_registry(std::sync::Arc::clone(self.storage.serializable_registry()));
+                txn.set_read_only_mode(effective_read_only);
+                txn.set_wal(self.storage.wal_arc(), logical_wal_per_statement);
+                txn.set_dml_logical_wal_enabled(dml_logical_wal);
+                txn
+            }
+        } else {
+            let mut txn = storage::Transaction::new_with_session(
+                self.storage.db.clone(),
+                std::sync::Arc::clone(self.storage.write_gate()),
+                initial_snapshot_ts,
+                self.storage.snapshot_manager_arc(),
+                session_id,
+                effective_isolation,
+                self.lock_manager.clone(),
+                self.dirty_tracker.clone(),
+            )?;
+            if let Some(reg) = val_reg {
+                txn.set_validating_registration(reg);
+            }
+            txn.set_snapshot_generation(snapshot_generation);
+            if effective_isolation == crate::session::IsolationLevel::ReadCommitted {
+                txn.mark_rc_snapshot_stale();
+            }
+            txn.set_key_manager(self.storage.key_manager_arc());
+            txn.capture_branch_binding(branch_binding);
+            txn.set_write_census(self.storage.write_census());
+            txn.set_table_locks(std::sync::Arc::clone(self.storage.table_locks()));
+            self.storage.attach_row_locks(&mut txn);
+            txn.set_versioning_enabled(versioning_enabled);
+            txn.set_rocksdb_wal_enabled(rocksdb_wal_enabled);
+            txn.set_sync_commit(sync_commit);
+            txn.set_group_committer(self.storage.group_committer());
+            txn.set_row_cache(std::sync::Arc::clone(self.storage.row_cache()));
+            txn.set_write_watermarks(self.storage.write_watermarks_arc());
+            txn.set_vector_row_context(self.storage.vector_row_context());
+            txn.set_conflict_registry(
+                self.storage.conflict_registry(),
+                effective_isolation != crate::session::IsolationLevel::ReadCommitted,
+            );
+            txn.set_serializable_registry(std::sync::Arc::clone(self.storage.serializable_registry()));
+            txn.set_read_only_mode(effective_read_only);
+            self.attach_serializable_to_txn(&txn, effective_isolation, effective_read_only);
+            txn.set_wal(self.storage.wal_arc(), logical_wal_per_statement);
+            txn.set_dml_logical_wal_enabled(dml_logical_wal);
+            txn
+        };
 
         let txn_id = txn.snapshot_id();
         let xid_i32 = i32::try_from(txn.transaction_id()).ok();
@@ -28679,6 +30284,7 @@ impl EmbeddedDatabase {
         session.txn_read_only = effective_read_only;
         session.txn_deferrable = resolved.deferrable;
         session.txn_query_started = false;
+        session.scoped.clear_fast_txn_query_started();
         session
             .scoped
             .set_active_isolation_mirror(effective_isolation, resolved.read_uncommitted);
@@ -28687,14 +30293,24 @@ impl EmbeddedDatabase {
         session.active_txn = Some(txn_id);
         session.stats.transactions_started += 1;
 
-        self.session_transactions
-            .insert(session_id, std::sync::Arc::new(parking_lot::RwLock::new(Some(txn))));
+        if let Some(slot) = slot_opt {
+            *slot.write() = Some(txn);
+        } else if let Some(slot) = self.session_transactions.get(&session_id) {
+            *slot.write() = Some(txn);
+        } else {
+            self.session_transactions
+                .insert(session_id, std::sync::Arc::new(parking_lot::RwLock::new(Some(txn))));
+        }
         self.session_txn_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
-        self.constraints_all_deferred
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+                self.constraints_all_deferred
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
-        crate::notify::hub().txn_begin(session.scoped.backend_pid());
+        session.scoped.set_notify_in_txn(true);
 
         Ok(())
     }
@@ -28736,12 +30352,21 @@ impl EmbeddedDatabase {
         }
     }
 
+    fn end_session_transaction_scoped_and_notify_ref(
+        scoped: &crate::session::scoped::SessionScopedState,
+        commit: bool,
+    ) {
+        scoped.end_transaction();
+        scoped.sync_transaction_state(false, false, None);
+        if scoped.take_notify_txn_armed() {
+            crate::notify::hub().txn_end(scoped.backend_pid(), commit);
+        }
+    }
+
     fn end_session_transaction_scoped_and_notify(&self, session_id: crate::session::SessionId, commit: bool) {
         if let Ok(session_lock) = self.session_manager.get_session(session_id) {
             let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
-            scoped.end_transaction();
-            scoped.sync_transaction_state(false, false, None);
-            crate::notify::hub().txn_end(scoped.backend_pid(), commit);
+            Self::end_session_transaction_scoped_and_notify_ref(&scoped, commit);
         }
     }
 
@@ -28764,18 +30389,266 @@ impl EmbeddedDatabase {
     /// GH#40: the end of a session's transaction block for its queued
     /// notifications — delivered on `commit`, dropped otherwise.
     fn end_session_notifications(&self, session_id: crate::session::SessionId, commit: bool) {
-        if let Ok(pid) = self.session_backend_pid(session_id) {
-            crate::notify::hub().txn_end(pid, commit);
+        if let Ok(session_lock) = self.session_manager.get_session(session_id) {
+            let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+            if scoped.take_notify_txn_armed() {
+                crate::notify::hub().txn_end(scoped.backend_pid(), commit);
+            }
         }
     }
 
     pub fn commit_transaction_for_session(&self, session_id: crate::session::SessionId) -> Result<()> {
+        let slot = self.session_txn_slot(session_id);
+        self.commit_transaction_for_session_with_parts(session_id, None, None, slot.as_ref())
+    }
+
+    fn finish_session_txn_outer_guards(
+        &self,
+        session_id: crate::session::SessionId,
+        scoped: &crate::session::scoped::SessionScopedState,
+        ok: bool,
+    ) {
+        Self::end_session_transaction_scoped_and_notify_ref(scoped, ok);
+        scoped.cursors().at_transaction_end(ok);
+        if advisory_lock::manager().has_transaction_locks() {
+            advisory_lock::manager().release_transaction(session_id);
+        }
+    }
+
+    fn apply_session_commit_abort_state(session: &mut session::Session) {
+        session.active_txn = None;
+        session.isolation_level = session.default_isolation;
+        session.txn_read_uncommitted = session.default_read_uncommitted;
+        session.txn_read_only = session.default_read_only;
+        session.txn_deferrable = session.default_deferrable;
+        session.txn_query_started = false;
+        session.scoped.clear_fast_txn_query_started();
+        session.stats.queries_executed += session.scoped.take_fast_queries_executed();
+        session.stats.transactions_aborted += 1;
+    }
+
+    fn apply_session_commit_ok_state(
+        session: &mut session::Session,
+        last_commit_ts: Option<u64>,
+        mut txn_to_recycle: Option<storage::Transaction>,
+    ) {
+        if let Some(ts) = last_commit_ts {
+            session.last_commit_ts = ts;
+        }
+        session.active_txn = None;
+        session.isolation_level = session.default_isolation;
+        session.txn_read_uncommitted = session.default_read_uncommitted;
+        session.txn_read_only = session.default_read_only;
+        session.txn_deferrable = session.default_deferrable;
+        session.txn_query_started = false;
+        session.scoped.clear_fast_txn_query_started();
+        session.stats.queries_executed += session.scoped.take_fast_queries_executed();
+        session.stats.transactions_committed += 1;
+        if let Some(mut txn) = txn_to_recycle.take() {
+            if session.recycled_txn.0.is_none() && txn.try_recycle_after_clean_rc_commit() {
+                session.recycled_txn.0 = Some(txn);
+            }
+        }
+    }
+
+    pub(crate) fn commit_transaction_for_session_with_handles(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+    ) -> Result<()> {
+        self.commit_transaction_for_session_with_parts(session_id, Some(&handles.0), Some(&handles.1), Some(&handles.2))
+    }
+
+    pub(crate) async fn commit_transaction_for_session_with_handles_async(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+    ) -> Result<()> {
+        if self.storage.is_branch_active() || self.deferred_fk_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            return self.commit_transaction_for_session_with_handles(session_id, handles);
+        }
+
+        let txn = {
+            let mut session = handles.0.write();
+            if session.active_txn.is_none() {
+                return Err(Error::transaction("Session has no active transaction to commit"));
+            }
+            let mut slot_guard = handles.2.write();
+            let Some(txn_ref) = slot_guard.as_ref() else {
+                drop(slot_guard);
+                self.finish_session_art_undo(session_id, false);
+                self.invalidate_result_cache();
+                Self::apply_session_commit_ok_state(&mut session, None, None);
+                drop(session);
+                self.finish_session_txn_outer_guards(session_id, &handles.1, true);
+                return Ok(());
+            };
+            if txn_ref.is_sql_aborted() {
+                drop(slot_guard);
+                drop(session);
+                let _ = self.rollback_transaction_for_session_inner(session_id);
+                self.finish_session_txn_outer_guards(session_id, &handles.1, false);
+                return Err(Error::commit_of_failed_transaction());
+            }
+            if !txn_ref.is_async_session_commit() || txn_ref.captured_branch_binding().is_some() {
+                drop(slot_guard);
+                drop(session);
+                return self.commit_transaction_for_session_with_handles(session_id, handles);
+            }
+            if let Err(pin_err) = crate::shard::pins::check_commit(&session.scoped, &self.storage) {
+                drop(slot_guard);
+                if session.scoped.is_mysql_wire() {
+                    if let Some(mapped) = crate::shard::errors::mysql_shard_error(&pin_err) {
+                        session.scoped.record_mysql_shard_error(mapped);
+                    }
+                }
+                drop(session);
+                let _ = self.rollback_transaction_for_session_inner(session_id);
+                self.finish_session_txn_outer_guards(session_id, &handles.1, false);
+                return Err(pin_err);
+            }
+            let Some(txn) = slot_guard.take() else {
+                drop(slot_guard);
+                self.finish_session_art_undo(session_id, false);
+                self.invalidate_result_cache();
+                Self::apply_session_commit_ok_state(&mut session, None, None);
+                drop(session);
+                self.finish_session_txn_outer_guards(session_id, &handles.1, true);
+                return Ok(());
+            };
+            drop(slot_guard);
+            self.session_txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            txn
+        };
+
+        let had_ddl = txn.existing_ddl_journal().is_some_and(|j| !j.is_empty());
+        if let Err(e) = {
+            let _ddl_guard = txn
+                .existing_ddl_journal()
+                .filter(|j| !j.is_empty())
+                .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
+            self.validate_deferred_fk_checks(Some(&txn))
+                .and_then(|()| self.pre_validate_serializable_txn(&txn))
+                .and_then(|()| {
+                    if !txn.has_staged_deltas() || txn.can_defer_escrow_to_combiner_with_engine(Some(&self.storage)) {
+                        Ok(())
+                    } else {
+                        txn.materialize_all_escrow_for_commit()
+                    }
+                })
+        } {
+            {
+                let _ddl_guard = txn
+                    .existing_ddl_journal()
+                    .filter(|j| !j.is_empty())
+                    .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
+                self.finish_session_art_undo(session_id, true);
+            }
+            let _ = txn.rollback();
+            if had_ddl {
+                self.invalidate_plan_cache();
+            }
+            self.clear_deferred_fk_checks();
+            if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+                self.constraints_all_deferred
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.invalidate_result_cache();
+            {
+                let mut session = handles.0.write();
+                Self::apply_session_commit_abort_state(&mut session);
+            }
+            self.finish_session_txn_outer_guards(session_id, &handles.1, false);
+            return Err(e);
+        }
+
+        let written = if txn.has_row_cache() {
+            Vec::new()
+        } else {
+            txn.written_data_keys()
+        };
+        let commit_ts = self.storage.next_txn_commit_timestamp(&txn);
+        let attempt = storage::write_outcome::WriteAttempt::default();
+        let commit_res = txn
+            .commit_with_timestamp_settled_async_with_engine(
+                commit_ts,
+                &attempt,
+                Some(&self.storage),
+                |txn, outcome, succeeded| {
+                    let undo = self.commit_needs_index_undo(txn, outcome, succeeded);
+                    let _ddl_guard = txn
+                        .existing_ddl_journal()
+                        .filter(|j| undo && !j.is_empty())
+                        .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
+                    self.finish_session_art_undo(session_id, undo);
+                },
+            )
+            .await;
+        if had_ddl {
+            self.invalidate_plan_cache();
+        }
+        if let Err(e) = commit_res {
+            drop(txn);
+            self.clear_deferred_fk_checks();
+            if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+                self.constraints_all_deferred
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.invalidate_result_cache();
+            {
+                let mut session = handles.0.write();
+                if session.scoped.is_mysql_wire() {
+                    if let Some(mapped) = crate::shard::errors::mysql_shard_error(&e) {
+                        session.scoped.record_mysql_shard_error(mapped);
+                    }
+                }
+                Self::apply_session_commit_abort_state(&mut session);
+            }
+            self.finish_session_txn_outer_guards(session_id, &handles.1, false);
+            return Err(e);
+        }
+
+        self.invalidate_result_cache_after_seqcst_write();
+        if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+            self.constraints_all_deferred
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !written.is_empty() {
+            self.invalidate_row_cache_for(&written);
+        }
+        if !txn.had_commit_wal_activity() {
+            self.storage.increment_lsn();
+        }
+        {
+            let mut session = handles.0.write();
+            Self::apply_session_commit_ok_state(&mut session, Some(commit_ts), Some(txn));
+        }
+        self.finish_session_txn_outer_guards(session_id, &handles.1, true);
+        Ok(())
+    }
+
+    fn commit_transaction_for_session_with_parts(
+        &self,
+        session_id: crate::session::SessionId,
+        session_lock_opt: Option<&std::sync::Arc<parking_lot::RwLock<session::Session>>>,
+        scoped_opt: Option<&std::sync::Arc<crate::session::scoped::SessionScopedState>>,
+        slot_opt: Option<&SessionTxnSlot>,
+    ) -> Result<()> {
         let do_commit = || -> Result<()> {
             // sprinter 6bc4a4040eb7 (B1 fix pass): a transaction on a branch that
             // was dropped or merged while it was open rolls back and is refused
             // (3D000) — never committed into an overlay nobody can see.
-            let result = match self.session_txn_branch_live(session_id) {
-                Ok(()) => self.commit_transaction_for_session_inner(session_id),
+            let captured = slot_opt.and_then(|slot| {
+                slot.read()
+                    .as_ref()
+                    .and_then(storage::Transaction::captured_branch_binding)
+            });
+            let branch_live = match captured {
+                Some(binding) => self.storage.validate_branch_binding(&binding),
+                None => Ok(()),
+            };
+            let result = match branch_live {
+                Ok(()) => self.commit_transaction_for_session_inner_with(session_id, session_lock_opt, slot_opt),
                 Err(gone) => {
                     if let Err(rollback) = self.rollback_transaction_for_session_inner(session_id) {
                         tracing::warn!("rolling back a transaction whose branch is gone failed: {rollback}");
@@ -28789,8 +30662,13 @@ impl EmbeddedDatabase {
             // block). Hooked on the OUTER wrapper, which is also what the MySQL
             // listener calls directly rather than through
             // `handle_transaction_control_for_session`.
-            self.end_session_transaction_scoped_and_notify(session_id, result.is_ok());
-            self.end_session_transaction_cursors(session_id, result.is_ok());
+            if let Some(scoped) = scoped_opt {
+                Self::end_session_transaction_scoped_and_notify_ref(scoped, result.is_ok());
+                scoped.cursors().at_transaction_end(result.is_ok());
+            } else {
+                self.end_session_transaction_scoped_and_notify(session_id, result.is_ok());
+                self.end_session_transaction_cursors(session_id, result.is_ok());
+            }
             // Spec 03: `pg_advisory_xact_lock` locks end with the transaction, and
             // the transaction is over on EVERY exit below — a clean commit, a
             // deferred-FK failure, a serialization failure (all of which abort it).
@@ -28807,8 +30685,7 @@ impl EmbeddedDatabase {
         };
         let bounded_commit = !self.storage.is_branch_active()
             && self.deferred_fk_count.load(std::sync::atomic::Ordering::Acquire) == 0
-            && self
-                .session_txn_slot(session_id)
+            && slot_opt
                 .and_then(|slot| slot.read().as_ref().map(storage::Transaction::is_bounded_worker_commit))
                 .unwrap_or(false);
         if bounded_commit {
@@ -28819,8 +30696,20 @@ impl EmbeddedDatabase {
         offload_statement(do_commit)
     }
 
-    fn commit_transaction_for_session_inner(&self, session_id: crate::session::SessionId) -> Result<()> {
-        let session_lock = self.session_manager.get_session(session_id)?;
+    fn commit_transaction_for_session_inner_with(
+        &self,
+        session_id: crate::session::SessionId,
+        session_lock_opt: Option<&std::sync::Arc<parking_lot::RwLock<session::Session>>>,
+        slot_opt: Option<&SessionTxnSlot>,
+    ) -> Result<()> {
+        let owned_lock;
+        let session_lock = match session_lock_opt {
+            Some(l) => l,
+            None => {
+                owned_lock = self.session_manager.get_session(session_id)?;
+                &owned_lock
+            }
+        };
         let mut session = session_lock.write();
 
         if session.active_txn.is_none() {
@@ -28829,12 +30718,12 @@ impl EmbeddedDatabase {
 
         // HDB-008: a COMMIT of an ABORTED session transaction rolls back and
         // reports the failure — the session twin of the global-slot check in
-        // `commit_internal_locked`. Inspected BEFORE the slot is removed, so
+        // `commit_internal_locked`. Inspected BEFORE the slot is drained, so
         // the rollback below still finds it. The session write lock is dropped
         // first because `rollback_transaction_for_session_inner` re-takes it;
         // the outer `commit_transaction_for_session` releases this session's
         // transaction-scope advisory locks on every exit, this one included.
-        let sql_aborted = match self.session_txn_slot(session_id) {
+        let sql_aborted = match slot_opt {
             Some(slot) => {
                 let guard = slot.read();
                 guard.as_ref().is_some_and(storage::Transaction::is_sql_aborted)
@@ -28859,19 +30748,18 @@ impl EmbeddedDatabase {
 
         // Retrieve and commit transaction with a FRESH commit timestamp.
         // The slot's write lock waits out any statement still borrowing the
-        // transaction; the DashMap shard guard itself is released by the
-        // time `remove` returns (deadlock fix — see [`SessionTxnSlot`]).
-        if let Some((_, slot)) = self.session_transactions.remove(&session_id) {
-            self.session_txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        // transaction, while keeping the resident slot in `session_transactions`.
+        let mut recycled_txn: Option<storage::Transaction> = None;
+        if let Some(slot) = slot_opt {
             let Some(txn) = slot.write().take() else {
                 // Slot already drained (concurrent commit/rollback race) —
                 // treat like the missing-entry case below.
                 self.finish_session_art_undo(session_id, false);
                 self.invalidate_result_cache();
-                session.active_txn = None;
-                session.stats.transactions_committed += 1;
+                Self::apply_session_commit_ok_state(&mut session, None, None);
                 return Ok(());
             };
+            self.session_txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             // Deferred-FK validation runs BEFORE the durable commit, mirroring
             // the global-slot `commit_internal`: `SET CONSTRAINTS ALL DEFERRED`
             // (or a `DEFERRABLE INITIALLY DEFERRED` FK) queued its checks to
@@ -28879,16 +30767,27 @@ impl EmbeddedDatabase {
             // COMMIT that trips a deferred constraint — instead of silently
             // persisting a dangling reference. `validate_deferred_fk_checks`
             // fast-returns on the (common) empty queue.
-            let had_ddl = !txn.ddl_journal().is_empty();
+            let had_ddl = txn.existing_ddl_journal().is_some_and(|j| !j.is_empty());
             if let Err(e) = {
-                let _ddl_guard = had_ddl.then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                let _ddl_guard = txn
+                    .existing_ddl_journal()
+                    .filter(|j| !j.is_empty())
+                    .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
                 self.validate_deferred_fk_checks(Some(&txn))
                     .and_then(|()| self.pre_validate_serializable_txn(&txn))
-                    .and_then(|()| txn.materialize_all_escrow_for_commit())
+                    .and_then(|()| {
+                        if txn.can_defer_escrow_to_combiner() {
+                            Ok(())
+                        } else {
+                            txn.materialize_all_escrow_for_commit()
+                        }
+                    })
             } {
                 {
-                    let _ddl_guard =
-                        had_ddl.then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+                    let _ddl_guard = txn
+                        .existing_ddl_journal()
+                        .filter(|j| !j.is_empty())
+                        .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
                     self.finish_session_art_undo(session_id, true);
                 }
                 let _ = txn.rollback();
@@ -28899,13 +30798,7 @@ impl EmbeddedDatabase {
                 self.constraints_all_deferred
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 self.invalidate_result_cache();
-                session.active_txn = None;
-                session.isolation_level = session.default_isolation;
-                session.txn_read_uncommitted = session.default_read_uncommitted;
-                session.txn_read_only = session.default_read_only;
-                session.txn_deferrable = session.default_deferrable;
-                session.txn_query_started = false;
-                session.stats.transactions_aborted += 1;
+                Self::apply_session_commit_abort_state(&mut session);
                 return Err(e);
             }
             let written = if txn.has_row_cache() {
@@ -28914,15 +30807,18 @@ impl EmbeddedDatabase {
                 txn.written_data_keys()
             };
             let commit_ts = self.storage.next_txn_commit_timestamp(&txn);
-            let _commit_hold = txn.write_census_hold();
-            let _commit_locks = txn.table_locks_hold();
+            let commit_hold = txn.write_census_hold();
+            let commit_locks = txn.table_locks_hold();
             let attempt = storage::write_outcome::WriteAttempt::default();
-            let commit_res = txn.commit_with_timestamp_settled(commit_ts, &attempt, |txn, outcome, succeeded| {
-                let undo = self.commit_needs_index_undo(txn, outcome, succeeded);
-                let _ddl_guard = (undo && !txn.ddl_journal().is_empty())
-                    .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
-                self.finish_session_art_undo(session_id, undo);
-            });
+            let commit_res =
+                txn.commit_with_timestamp_settled_by_ref(commit_ts, &attempt, |txn, outcome, succeeded| {
+                    let undo = self.commit_needs_index_undo(txn, outcome, succeeded);
+                    let _ddl_guard = txn
+                        .existing_ddl_journal()
+                        .filter(|j| undo && !j.is_empty())
+                        .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
+                    self.finish_session_art_undo(session_id, undo);
+                });
             if had_ddl {
                 self.invalidate_plan_cache();
             }
@@ -28936,20 +30832,19 @@ impl EmbeddedDatabase {
                 self.constraints_all_deferred
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 self.invalidate_result_cache();
-                session.active_txn = None;
-                session.isolation_level = session.default_isolation;
-                session.txn_read_uncommitted = session.default_read_uncommitted;
-                session.txn_read_only = session.default_read_only;
-                session.txn_deferrable = session.default_deferrable;
-                session.txn_query_started = false;
-                session.stats.transactions_aborted += 1;
+                Self::apply_session_commit_abort_state(&mut session);
                 return Err(e);
             }
+            drop(commit_locks);
+            drop(commit_hold);
             session.last_commit_ts = commit_ts;
             if !written.is_empty() {
                 self.invalidate_row_cache_for(&written);
             }
-            self.storage.increment_lsn();
+            if !txn.had_commit_wal_activity() {
+                self.storage.increment_lsn();
+            }
+            recycled_txn = Some(txn);
         }
         // Changes are committed: the session's ART mutations are now permanent.
         self.finish_session_art_undo(session_id, false);
@@ -28959,16 +30854,14 @@ impl EmbeddedDatabase {
 
         // `SET CONSTRAINTS` deferral is transaction-scoped — clear it at COMMIT
         // (the queue was already drained by `validate_deferred_fk_checks`).
-        self.constraints_all_deferred
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+                self.constraints_all_deferred
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
-        session.active_txn = None;
-        session.isolation_level = session.default_isolation;
-        session.txn_read_uncommitted = session.default_read_uncommitted;
-        session.txn_read_only = session.default_read_only;
-        session.txn_deferrable = session.default_deferrable;
-        session.txn_query_started = false;
-        session.stats.transactions_committed += 1;
+        Self::apply_session_commit_ok_state(&mut session, None, recycled_txn);
         Ok(())
     }
 
@@ -29012,10 +30905,10 @@ impl EmbeddedDatabase {
             return Err(Error::transaction("Session has no active transaction to rollback"));
         }
 
-        // Retrieve and rollback transaction (slot semantics as in commit).
-        if let Some((_, slot)) = self.session_transactions.remove(&session_id) {
-            self.session_txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        // Retrieve and rollback transaction while keeping the slot resident in `session_transactions`.
+        if let Some(slot) = self.session_txn_slot(session_id) {
             if let Some(txn) = slot.write().take() {
+                self.session_txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 let had_ddl = !txn.ddl_journal().is_empty();
                 {
                     let _ddl_guard =
@@ -29041,8 +30934,12 @@ impl EmbeddedDatabase {
         // clear the transaction-scoped `SET CONSTRAINTS` deferral (mirrors
         // `rollback_internal`).
         self.clear_deferred_fk_checks();
-        self.constraints_all_deferred
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
+                self.constraints_all_deferred
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
         session.active_txn = None;
         session.isolation_level = session.default_isolation;
@@ -29050,6 +30947,8 @@ impl EmbeddedDatabase {
         session.txn_read_only = session.default_read_only;
         session.txn_deferrable = session.default_deferrable;
         session.txn_query_started = false;
+        session.scoped.clear_fast_txn_query_started();
+        session.stats.queries_executed += session.scoped.take_fast_queries_executed();
         session.stats.transactions_aborted += 1;
         Ok(())
     }
@@ -29136,7 +31035,7 @@ impl EmbeddedDatabase {
         session.stats.queries_executed += 1;
 
         // Check if session has an active transaction
-        if let Some(slot) = self.session_txn_slot(session_id) {
+        if let Some(slot) = session.active_txn.and_then(|_| self.session_txn_slot(session_id)) {
             // HDB-008: refuse before the snapshot refresh below, so a statement
             // sent into an already-aborted transaction costs one atomic load.
             self.refuse_session_statement_if_failed(&slot, sql)?;
@@ -29217,6 +31116,7 @@ impl EmbeddedDatabase {
                 self.storage.wal_arc(),
                 self.storage.config().storage.logical_wal_per_statement,
             );
+            txn.set_dml_logical_wal_enabled(self.storage.txn_dml_requires_logical_wal());
             // DDL (and any other log_* call) this statement makes is buffered and
             // committed with the statement, instead of reaching standbys first.
             txn.set_statement_wal(self.storage.wal_arc());
@@ -29348,7 +31248,7 @@ impl EmbeddedDatabase {
         session.stats.queries_executed += 1;
 
         // Check if session has an active transaction
-        if let Some(slot) = self.session_txn_slot(session_id) {
+        if let Some(slot) = session.active_txn.and_then(|_| self.session_txn_slot(session_id)) {
             // HDB-008: refuse before the snapshot refresh below (see
             // `execute_in_session`).
             self.refuse_session_statement_if_failed(&slot, sql)?;
@@ -29401,7 +31301,7 @@ impl EmbeddedDatabase {
 
     /// True if this session currently has an open explicit transaction.
     pub fn session_in_transaction(&self, session_id: crate::session::SessionId) -> bool {
-        self.session_transactions.contains_key(&session_id)
+        self.session_has_open_transaction(session_id)
     }
 
     /// HDB-008 (MySQL listener, and the PG-wire `DO … EXCEPTION` recovery arm): undo the failed-transaction mark on this session's
@@ -29570,7 +31470,7 @@ impl EmbeddedDatabase {
         session_id: crate::session::SessionId,
         isolation: crate::session::IsolationLevel,
     ) -> Result<()> {
-        if self.session_transactions.contains_key(&session_id) {
+        if self.session_has_open_transaction(session_id) {
             return Err(Error::cannot_run_in_transaction_block(
                 "SET TRANSACTION ISOLATION LEVEL",
                 "",
@@ -29634,7 +31534,7 @@ impl EmbeddedDatabase {
             session.next_txn_modes = modes;
             return Ok(());
         }
-        if session.txn_query_started {
+        if session.txn_query_started || session.scoped.is_fast_txn_query_started() {
             return Err(Error::transaction(format!(
                 "SET TRANSACTION ISOLATION LEVEL must be called before any query ({})",
                 crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER
@@ -30190,7 +32090,12 @@ impl EmbeddedDatabase {
         value: Option<bool>,
     ) -> Result<()> {
         let session_lock = self.session_manager.get_session(session_id)?;
-        session_lock.write().synchronous_commit = value;
+        let (fast, scoped) = {
+            let mut s = session_lock.write();
+            s.synchronous_commit = value;
+            (s.fast_autocommit, std::sync::Arc::clone(&s.scoped))
+        };
+        scoped.set_durability_override(value, fast);
         // Apply to an already-open transaction too: its sync flag was
         // captured at BEGIN.
         if let Some(slot) = self.session_txn_slot(session_id) {
@@ -30242,7 +32147,12 @@ impl EmbeddedDatabase {
     /// the field doc on [`crate::session::Session`]).
     pub fn set_session_fast_autocommit(&self, session_id: crate::session::SessionId, value: bool) -> Result<()> {
         let session_lock = self.session_manager.get_session(session_id)?;
-        session_lock.write().fast_autocommit = value;
+        let (sync, scoped) = {
+            let mut s = session_lock.write();
+            s.fast_autocommit = value;
+            (s.synchronous_commit, std::sync::Arc::clone(&s.scoped))
+        };
+        scoped.set_durability_override(sync, value);
         Ok(())
     }
 
@@ -30513,7 +32423,10 @@ impl EmbeddedDatabase {
             return 0;
         };
         let guard = slot.read();
-        guard.as_ref().map_or(0, |txn| txn.ddl_journal().statement_count())
+        guard
+            .as_ref()
+            .and_then(|txn| txn.existing_ddl_journal())
+            .map_or(0, |j| j.statement_count())
     }
 
     fn session_ddl_journal_bind_guard(
@@ -30778,13 +32691,22 @@ impl EmbeddedDatabase {
         session_id: crate::session::SessionId,
         sql: &str,
     ) -> advisory_lock::AdvisoryContextGuard {
+        self.advisory_context_guard_known_txn(session_id, sql, None)
+    }
+
+    fn advisory_context_guard_known_txn(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+        known_in_txn: Option<bool>,
+    ) -> advisory_lock::AdvisoryContextGuard {
         advisory_lock::AdvisoryContextGuard::install_if_absent(|| advisory_lock::AdvisoryContext {
             owner: Some(session_id),
             ownership: advisory_lock::AdvisoryOwnership::Connection,
             statement_timeout: self.advisory_statement_timeout(sql),
             max_locks_per_session: self.config.locks.max_advisory_locks_per_session,
             database: self.storage.instance_id(),
-            in_explicit_transaction: self.session_has_open_transaction(session_id),
+            in_explicit_transaction: known_in_txn.unwrap_or_else(|| self.session_has_open_transaction(session_id)),
             took_transaction_lock: false,
             took_session_lock: false,
         })
@@ -30876,7 +32798,11 @@ impl EmbeddedDatabase {
     /// exactly when no session anywhere has one, so the per-session DashMap
     /// probe is only paid when some session actually is in a transaction.
     fn session_has_open_transaction(&self, session_id: crate::session::SessionId) -> bool {
-        self.any_session_txns() && self.session_transactions.contains_key(&session_id)
+        self.any_session_txns()
+            && self
+                .session_transactions
+                .get(&session_id)
+                .is_some_and(|slot| slot.read().is_some())
     }
 
     /// Intercept `SET`/`RESET search_path` for a wire session, storing the schema
@@ -31059,7 +32985,7 @@ impl EmbeddedDatabase {
 
         match classify_transaction_control(sql) {
             Some(TxnControl::Begin) => {
-                if !self.session_transactions.contains_key(&session_id) {
+                if !self.session_has_open_transaction(session_id) {
                     let modes =
                         crate::protocol::postgres::handler::extract_begin_modes_sql(sql).map_err(Error::sql_parse)?;
                     self.begin_transaction_for_session_with_modes(session_id, modes)?;
@@ -31067,7 +32993,7 @@ impl EmbeddedDatabase {
                 Ok(0)
             }
             Some(TxnControl::Commit { chain }) => {
-                let had_txn = self.session_transactions.contains_key(&session_id);
+                let had_txn = self.session_has_open_transaction(session_id);
                 if had_txn {
                     self.commit_transaction_for_session(session_id)?;
                 }
@@ -31080,7 +33006,7 @@ impl EmbeddedDatabase {
                 Ok(0)
             }
             Some(TxnControl::Rollback { chain }) => {
-                let had_txn = self.session_transactions.contains_key(&session_id);
+                let had_txn = self.session_has_open_transaction(session_id);
                 if had_txn {
                     self.rollback_transaction_for_session(session_id)?;
                 }
@@ -31219,7 +33145,7 @@ impl EmbeddedDatabase {
         // statement — both the autocommit delegate below and the in-transaction
         // planner (which reads `self.current_schema()`).
         let _schema_override = self.session_schema_override_guard(session_id);
-        if !self.session_transactions.contains_key(&session_id) {
+        if !self.session_has_open_transaction(session_id) {
             let _sync_override = self.session_durability_override_guard(session_id);
             if let Some(res) = self.try_execute_autocommit_serializable_for_session(session_id, sql)? {
                 return Ok(res);
@@ -31350,7 +33276,7 @@ impl EmbeddedDatabase {
         // Resolve bare names against THIS session's schema for both the
         // autocommit delegate and the in-transaction planner below.
         let _schema_override = self.session_schema_override_guard(session_id);
-        let out = if !self.session_transactions.contains_key(&session_id) {
+        let out = if !self.session_has_open_transaction(session_id) {
             self.query_with_schema(sql)?
         } else {
             offload_statement(|| {
@@ -31519,7 +33445,7 @@ impl EmbeddedDatabase {
             return Ok((count, Vec::new()));
         }
         let _schema_override = self.session_schema_override_guard(session_id);
-        if !self.session_transactions.contains_key(&session_id) {
+        if !self.session_has_open_transaction(session_id) {
             let _sync_override = self.session_durability_override_guard(session_id);
             return self.execute_returning(sql);
         }
@@ -31712,7 +33638,7 @@ impl EmbeddedDatabase {
         // Resolve bare names against THIS session's schema for both the
         // autocommit delegate below and the in-transaction planner.
         let _schema_override = self.session_schema_override_guard(session_id);
-        if !self.session_transactions.contains_key(&session_id) {
+        if !self.session_has_open_transaction(session_id) {
             let _sync_override = self.session_durability_override_guard(session_id);
             return self.execute_params_returning_expecting(sql, params, expected);
         }
@@ -31779,12 +33705,13 @@ impl EmbeddedDatabase {
         params: &[Value],
         plan_override: Option<&PinnedPlan>,
     ) -> Result<u64> {
-        if self.session_transactions.contains_key(&session_id) {
-            return self.execute_params_for_session_inner_body(session_id, sql, params, plan_override);
+        let in_txn = self.session_has_open_transaction(session_id);
+        if in_txn {
+            return self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, true);
         }
         let statement = || {
-            self.run_layout_statement(self.session_has_open_transaction(session_id), || {
-                self.execute_params_for_session_inner_body(session_id, sql, params, plan_override)
+            self.run_layout_statement(false, || {
+                self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, false)
             })
         };
         // 4.42.0 R1: a cached primary-key UPDATE/DELETE is a bounded write and
@@ -31809,6 +33736,7 @@ impl EmbeddedDatabase {
         sql: &str,
         params: &[Value],
         plan_override: Option<&PinnedPlan>,
+        in_txn: bool,
     ) -> Result<u64> {
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
@@ -31820,7 +33748,7 @@ impl EmbeddedDatabase {
         let _qps = self.charge_tenant_query_for_session(session_id)?;
         // Spec 03: this connection owns any advisory lock the statement takes
         // (extended protocol / params family).
-        let _advisory = self.advisory_context_guard(session_id, sql);
+        let _advisory = self.advisory_context_guard_known_txn(session_id, sql, Some(in_txn));
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
@@ -31829,56 +33757,79 @@ impl EmbeddedDatabase {
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
         // binding whose branch was dropped fails the statement CLOSED.
-        let branch_in_txn = self.session_has_open_transaction(session_id);
-        let (handled, _branch_scope) = self.branch_statement_gate(sql, branch_in_txn)?;
+        let (handled, _branch_scope) = self.branch_statement_gate(sql, in_txn)?;
         if handled.is_some() {
             return Ok(0);
         }
-        // sprinter f4f5d450e816: `SET` / `SET LOCAL` / `RESET` / `SHOW`
-        // application_name lands on THIS session's backend, ahead of the
-        // open-transaction fork below — the in-transaction branch is
-        // sqlparser-first and would fail on a generic GUC statement.
-        if let Some(_handled) = self.try_handle_session_application_name(session_id, sql)? {
-            return Ok(0);
-        }
-        if let Some(_handled) = self.try_handle_session_isolation_guc(session_id, sql)? {
-            return Ok(0);
-        }
-        if let Some(_handled) = self.try_handle_session_guc(session_id, sql)? {
-            return Ok(0);
-        }
-        if Self::is_transaction_control(sql) {
-            return self.handle_transaction_control_for_session(session_id, sql);
-        }
-        if let Some(handled) = self.try_handle_session_synchronous_commit(session_id, sql)? {
-            return Ok(handled);
-        }
-        if let Some(handled) = self.try_handle_session_fast_autocommit(session_id, sql)? {
-            return Ok(handled);
-        }
-        if let Some(handled) = self.try_handle_session_search_path(session_id, sql)? {
-            return Ok(handled);
-        }
-        // GH#28 (c2): the connection-lifetime GUCs land on THIS session —
-        // never on the process-global registry `execute_params_inner` would
-        // otherwise consult for them.
-        if let Some(handled) = self.try_handle_session_timeout_guc(session_id, sql)? {
-            return Ok(handled);
-        }
-        // `SET CONSTRAINTS` arms transaction-scoped FK deferral (see
-        // `execute_for_session`) — arm it before the in-transaction planner,
-        // which has no grammar for it.
-        if let Some(count) = self.try_handle_set_constraints_for_session(session_id, sql)? {
-            return Ok(count);
+        let trimmed_start = sql.trim_start();
+        let skip_guc_scans = starts_with_icase(trimmed_start, "INSERT ")
+            || starts_with_icase(trimmed_start, "UPDATE ")
+            || starts_with_icase(trimmed_start, "DELETE ");
+        if !skip_guc_scans {
+            // sprinter f4f5d450e816: `SET` / `SET LOCAL` / `RESET` / `SHOW`
+            // application_name lands on THIS session's backend, ahead of the
+            // open-transaction fork below — the in-transaction branch is
+            // sqlparser-first and would fail on a generic GUC statement.
+            if let Some(_handled) = self.try_handle_session_application_name(session_id, sql)? {
+                return Ok(0);
+            }
+            if let Some(_handled) = self.try_handle_session_isolation_guc(session_id, sql)? {
+                return Ok(0);
+            }
+            if let Some(_handled) = self.try_handle_session_guc(session_id, sql)? {
+                return Ok(0);
+            }
+            if Self::is_transaction_control(sql) {
+                return self.handle_transaction_control_for_session(session_id, sql);
+            }
+            if let Some(handled) = self.try_handle_session_synchronous_commit(session_id, sql)? {
+                return Ok(handled);
+            }
+            if let Some(handled) = self.try_handle_session_fast_autocommit(session_id, sql)? {
+                return Ok(handled);
+            }
+            if let Some(handled) = self.try_handle_session_search_path(session_id, sql)? {
+                return Ok(handled);
+            }
+            // GH#28 (c2): the connection-lifetime GUCs land on THIS session —
+            // never on the process-global registry `execute_params_inner` would
+            // otherwise consult for them.
+            if let Some(handled) = self.try_handle_session_timeout_guc(session_id, sql)? {
+                return Ok(handled);
+            }
+            // `SET CONSTRAINTS` arms transaction-scoped FK deferral (see
+            // `execute_for_session`) — arm it before the in-transaction planner,
+            // which has no grammar for it.
+            if let Some(count) = self.try_handle_set_constraints_for_session(session_id, sql)? {
+                return Ok(count);
+            }
         }
         let _schema_override = self.session_schema_override_guard(session_id);
         // Spec R5.4 (P11): a plan pinned outside this session cannot have seen its
         // temp tables; plan again with the session installed.
         let plan_override = plan_override.filter(|_| !sql::temp_tables::caller_holds_temp_tables());
-        if !self.session_transactions.contains_key(&session_id) {
+        if !in_txn {
             let _sync_override = self.session_durability_override_guard(session_id);
             if let Some(res) = self.try_execute_params_autocommit_serializable_for_session(session_id, sql, params)? {
                 return Ok(res);
+            }
+            if skip_guc_scans
+                && crate::runtime_offload::in_worker_write()
+                && !self.in_transaction()
+                && !self.shared_sql_cache_bypassed()
+            {
+                let fast = self.run_global_statement(sql, || {
+                    let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
+                    if let Some(result) = self.try_autocommit_fast_update_delete_params_cached(sql, params) {
+                        let count = result?;
+                        self.invalidate_result_cache();
+                        return Ok(Some(count));
+                    }
+                    Ok(None)
+                })?;
+                if let Some(count) = fast {
+                    return Ok(count);
+                }
             }
             return self.execute_params_inner(sql, params, plan_override);
         }
@@ -31925,6 +33876,1071 @@ impl EmbeddedDatabase {
         })
     }
 
+    fn run_pgwire_in_txn_fast_inner<T>(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        stmt_id: u64,
+        require_writable_dml: bool,
+        install_scoped_guard: bool,
+        mut body: impl FnMut(&storage::Transaction) -> Result<Option<T>>,
+    ) -> Option<Result<T>> {
+        if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
+            || handles.1.is_terminated()
+        {
+            return Some(Err(Error::query_execution(
+                crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE,
+            )));
+        }
+        let _standby = match self.admit_on_physical_standby(sql) {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        if self.storage.is_branch_active()
+            || handles.1.on_branch_of(self.storage.instance_id())
+            || handles.1.has_tenant()
+            || self.has_effective_tenant_context()
+            || handles.1.holds_temp_tables()
+            || self
+                .any_session_schema_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
+        {
+            return None;
+        }
+        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            return None;
+        }
+        let _identity_guard = install_scoped_guard
+            .then(|| handles.1.login_identity_arc())
+            .flatten()
+            .map(SessionLoginUserOverrideGuard::install);
+        let _scoped_guard =
+            install_scoped_guard.then(|| SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1)));
+        if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+            return Some(Err(e));
+        }
+        let _activity = handles.1.begin_statement_prepared(stmt_id, sql);
+        let _on_worker = require_writable_dml.then(crate::runtime_offload::WorkerWrite::enter);
+        let mut aborted_xid: Option<Option<i32>> = None;
+        let outcome: Result<Option<T>> = self.run_layout_statement(true, || {
+            let guard = handles.2.read();
+            let Some(txn) = guard.as_ref() else {
+                return Ok(None);
+            };
+            if txn.is_sql_aborted() || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty()) {
+                return Ok(None);
+            }
+            if require_writable_dml && (txn.has_savepoints() || txn.validates_writes() || txn.is_read_only_mode()) {
+                return Ok(None);
+            }
+            txn.mark_rc_snapshot_stale();
+            txn.set_snapshot_generation(self.storage.schema_generation());
+            let res = self.run_fast_verified_statement_in_transaction(txn, || body(txn));
+            if res.is_ok() {
+                txn.mark_rc_snapshot_stale();
+            } else if txn.is_sql_aborted() {
+                aborted_xid = Some(i32::try_from(txn.transaction_id()).ok());
+            }
+            res
+        });
+        match outcome {
+            Ok(None) => None,
+            Ok(Some(val)) => {
+                handles.1.note_fast_query_executed();
+                handles.1.mark_fast_txn_query_started();
+                Some(Ok(val))
+            }
+            Err(e) => {
+                handles.1.note_fast_query_executed();
+                handles.1.mark_fast_txn_query_started();
+                if let Some(xid) = aborted_xid {
+                    handles.1.sync_transaction_state(true, true, xid);
+                }
+                Some(Err(e))
+            }
+        }
+    }
+
+    fn run_pgwire_in_txn_fast<T>(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        require_writable_dml: bool,
+        body: impl FnMut(&storage::Transaction) -> Result<Option<T>>,
+    ) -> Option<Result<T>> {
+        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, 0, require_writable_dml, true, body)
+    }
+
+    pub(crate) fn try_pgwire_in_txn_fast_dml(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+    ) -> Option<Result<u64>> {
+        self.try_pgwire_in_txn_fast_dml_with_stmt_id(session_id, handles, sql, params, plan_override, 0)
+    }
+
+    pub(crate) fn try_pgwire_in_txn_fast_dml_with_stmt_id(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+        stmt_id: u64,
+    ) -> Option<Result<u64>> {
+        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, stmt_id, true, false, |txn| {
+            let is_insert = matches!(sql.trim_start().as_bytes().first(), Some(b'I' | b'i'));
+            if is_insert {
+                if let Some(res) = self.try_session_txn_fast_insert_params_cached(sql, params, txn) {
+                    return res.map(Some);
+                }
+            } else if let Some(res) = self.try_session_txn_fast_update_params_cached(sql, params, txn) {
+                return res.map(Some);
+            }
+            let _identity_guard = handles
+                .1
+                .login_identity_arc()
+                .map(SessionLoginUserOverrideGuard::install);
+            let _scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1));
+            let Some(p) = plan_override else {
+                return Ok(None);
+            };
+            let plan = match p.current() {
+                Some(plan) => plan,
+                None => self.parameterized_plan_cached(sql)?,
+            };
+            if is_insert {
+                if let Some(res) = self.try_session_txn_fast_insert_params(sql, &plan, params, txn) {
+                    return res.map(Some);
+                }
+                if let Some(res) = self.try_session_txn_fast_update_params(sql, &plan, params, txn) {
+                    return res.map(Some);
+                }
+            } else {
+                if let Some(res) = self.try_session_txn_fast_update_params(sql, &plan, params, txn) {
+                    return res.map(Some);
+                }
+                if let Some(res) = self.try_session_txn_fast_insert_params(sql, &plan, params, txn) {
+                    return res.map(Some);
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    pub(crate) fn try_pgwire_in_txn_fast_select(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+    ) -> Option<Result<Vec<Tuple>>> {
+        self.run_pgwire_in_txn_fast(session_id, handles, sql, false, |txn| {
+            match self.try_session_txn_fast_select_params(sql, params, txn) {
+                Some(res) => res.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Zero-allocation in-transaction PK point `SELECT` writing directly into `out_vals`.
+    pub(crate) fn try_pgwire_in_txn_fast_select_into(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        stmt_id: u64,
+        out_vals: &mut Vec<Value>,
+    ) -> Option<Result<bool>> {
+        if self.tenant_manager.has_rls() {
+            return None;
+        }
+        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, stmt_id, false, false, |txn| {
+            match self.try_session_txn_fast_select_into(sql, params, stmt_id, txn, false, out_vals) {
+                Some(res) => res.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_fast_autocommit_select_sql(sql: &str) -> bool {
+        if !starts_with_icase(sql.trim_start(), "SELECT ") {
+            return false;
+        }
+        let sql_bytes = sql.as_bytes();
+        let has_paren = sql_bytes.contains(&b'(');
+        !((has_paren
+            && (Self::contains_sql_keyword(sql, b"SET_CONFIG")
+                || sql_bytes.windows(11).any(|w| w.eq_ignore_ascii_case(b"pg_advisory"))
+                || sql_bytes
+                    .windows(15)
+                    .any(|w| w.eq_ignore_ascii_case(b"pg_try_advisory"))))
+            || (sql_bytes.iter().any(|&c| c == b'h' || c == b'H') && Self::contains_sql_keyword(sql, b"HELIOSDB"))
+            || Self::contains_sql_keyword(sql, b"BRANCH"))
+    }
+
+    fn pgwire_autocommit_select_gates_ok(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+    ) -> Option<Result<()>> {
+        if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
+            || handles.1.is_terminated()
+        {
+            return Some(Err(Error::query_execution(
+                crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE,
+            )));
+        }
+        if let Err(e) = self.admit_on_physical_standby(sql) {
+            return Some(Err(e));
+        }
+        if self.in_transaction()
+            || self.global_txn_visible()
+            || (self.any_session_txns() && handles.2.read().is_some())
+            || self.storage.is_branch_active()
+            || handles.1.on_branch_of(self.storage.instance_id())
+            || handles.1.has_tenant()
+            || self.has_effective_tenant_context()
+            || handles.1.holds_temp_tables()
+            || self
+                .any_session_schema_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
+        {
+            return None;
+        }
+        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            return None;
+        }
+        Some(Ok(()))
+    }
+
+    pub(crate) fn try_pgwire_autocommit_select_one_allowed(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+    ) -> Option<Result<()>> {
+        match self.pgwire_autocommit_select_gates_ok(session_id, handles, sql) {
+            None => None,
+            Some(Err(e)) => Some(Err(e)),
+            Some(Ok(())) => {
+                if let Err(e) = self.charge_tenant_query_against(true, || None) {
+                    return Some(Err(e));
+                }
+                if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+                    return Some(Err(e));
+                }
+                handles.1.note_fast_query_executed();
+                Some(Ok(()))
+            }
+        }
+    }
+
+    pub(crate) fn try_pgwire_in_txn_fast_select_literal_with_schema(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+    ) -> Option<Result<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        self.run_pgwire_in_txn_fast(session_id, handles, sql, false, |txn| {
+            match self.try_session_txn_fast_select_with_schema(sql, None, txn) {
+                Some(res) => res.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub(crate) fn try_pgwire_autocommit_fast_select_literal_with_schema(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+    ) -> Option<Result<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        if !Self::is_fast_autocommit_select_sql(sql) {
+            return None;
+        }
+        match self.pgwire_autocommit_select_gates_ok(session_id, handles, sql) {
+            None => return None,
+            Some(Err(e)) => return Some(Err(e)),
+            Some(Ok(())) => {}
+        }
+        let login_user = handles.1.login_identity_arc();
+        let _qps = match self.charge_tenant_query_against(true, || None) {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        let _identity_guard = handles
+            .1
+            .login_identity_arc()
+            .map(SessionLoginUserOverrideGuard::install);
+        let _scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1));
+        if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+            return Some(Err(e));
+        }
+        let _activity = handles.1.begin_statement_borrowed(sql);
+        let outcome: Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> = self.run_layout_statement(false, || {
+            self.run_global_statement(sql, || match self.try_cached_pk_select_autocommit(sql, None) {
+                Some(res) => res.map(Some),
+                None => match self.try_fast_select_with_schema(sql) {
+                    Some(res) => res.map(Some),
+                    None => Ok(None),
+                },
+            })
+        });
+        match outcome {
+            Ok(None) => None,
+            Ok(Some(res)) => {
+                handles.1.note_fast_query_executed();
+                if let Err(e) = crate::session::role_limits::check_role_statement_timeout() {
+                    return Some(Err(e));
+                }
+                Some(Ok(res))
+            }
+            Err(e) => {
+                handles.1.note_fast_query_executed();
+                Some(Err(e))
+            }
+        }
+    }
+
+    /// Fast autocommit PGWire `PREPARE name AS SELECT * FROM t WHERE pk = $1` registration.
+    pub(crate) fn try_pgwire_autocommit_fast_sql_prepare(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+    ) -> Option<Result<()>> {
+        let rest = strip_prefix_icase(sql.trim(), "PREPARE ")?;
+        let (name, statement_sql) = Self::split_fast_prepare(rest)?;
+        let name_bytes = name.as_bytes();
+        let first = *name_bytes.first()?;
+        if !(first.is_ascii_alphabetic() || first == b'_')
+            || !name_bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            || name.eq_ignore_ascii_case("TRANSACTION")
+        {
+            return None;
+        }
+        match self.pgwire_autocommit_select_gates_ok(session_id, handles, sql) {
+            None => return None,
+            Some(Err(e)) => return Some(Err(e)),
+            Some(Ok(())) => {}
+        }
+        let key = (handles.1.backend_pid(), name.clone());
+        if lock_census::pl_rwlock_read(lock_census::Site::StatementRegistry, &self.prepared_fast_selects)
+            .contains_key(&key)
+            || self.prepared_statement_sql.read().contains_key(&key)
+            || self.prepared_statements.read().contains_key(&key)
+        {
+            return None;
+        }
+        let _qps = match self.charge_tenant_query_against(true, || None) {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        let _identity_guard = handles
+            .1
+            .login_identity_arc()
+            .map(SessionLoginUserOverrideGuard::install);
+        let _scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1));
+        if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+            return Some(Err(e));
+        }
+        let _activity = handles.1.begin_statement_borrowed(sql);
+        let spec = match self.run_layout_statement(false, || self.fast_prepared_select_spec(statement_sql).transpose())
+        {
+            Ok(Some(spec)) => spec,
+            Ok(None) => return None,
+            Err(e) => {
+                handles.1.note_fast_query_executed();
+                return Some(Err(e));
+            }
+        };
+        self.prepared_fast_selects.write().insert(key.clone(), spec);
+        self.prepared_statement_sql
+            .write()
+            .insert(key, statement_sql.to_string());
+        handles.1.prepared().note(
+            &name,
+            &format!("PREPARE {}", rest.trim()),
+            crate::sql_prepared::header_parameter_types_fast(rest),
+            true,
+        );
+        handles.1.note_fast_query_executed();
+        if let Err(e) = crate::session::role_limits::check_role_statement_timeout() {
+            return Some(Err(e));
+        }
+        Some(Ok(()))
+    }
+
+    /// Fast autocommit PGWire `EXECUTE name(lit)` path for registered PK point lookups.
+    pub(crate) fn try_pgwire_autocommit_fast_sql_execute(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+    ) -> Option<Result<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        let rest = strip_prefix_icase(sql.trim(), "EXECUTE ")?;
+        let (name, params) = Self::split_fast_execute(rest)?;
+        match self.pgwire_autocommit_select_gates_ok(session_id, handles, sql) {
+            None => return None,
+            Some(Err(e)) => return Some(Err(e)),
+            Some(Ok(())) => {}
+        }
+        let key = (handles.1.backend_pid(), name);
+        let spec = lock_census::pl_rwlock_read(lock_census::Site::StatementRegistry, &self.prepared_fast_selects)
+            .get(&key)
+            .cloned()?;
+        if !spec.select.layout.is_current() || self.tenant_manager.should_apply_rls(&spec.select.table_name, "SELECT") {
+            return None;
+        }
+        let _qps = match self.charge_tenant_query_against(true, || None) {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        let _identity_guard = handles
+            .1
+            .login_identity_arc()
+            .map(SessionLoginUserOverrideGuard::install);
+        let _scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1));
+        if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+            return Some(Err(e));
+        }
+        let _activity = handles.1.begin_statement_borrowed(sql);
+        let mut value = match spec.param_index.checked_sub(1).and_then(|idx| params.get(idx)) {
+            Some(v) => v.clone(),
+            None => {
+                handles.1.note_fast_query_executed();
+                return Some(Err(Error::query_execution(format!(
+                    "Parameter ${} not provided. Expected {} parameters, got {}",
+                    spec.param_index,
+                    spec.param_index,
+                    params.len()
+                ))));
+            }
+        };
+        if Self::insert_value_needs_cast(&value, &spec.select.pk_data_type) {
+            value = match Self::fast_cast_value(value, &spec.select.pk_data_type) {
+                Ok(v) => v,
+                Err(e) => {
+                    handles.1.note_fast_query_executed();
+                    return Some(Err(e));
+                }
+            };
+        }
+        let outcome = self.run_layout_statement(false, || {
+            spec.select.layout.record();
+            self.fast_select_rows(&spec.select, &value).transpose()
+        });
+        handles.1.note_fast_query_executed();
+        let rows = match outcome {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Err(e) = crate::session::role_limits::check_role_statement_timeout() {
+            return Some(Err(e));
+        }
+        Some(Ok((rows, std::sync::Arc::clone(&spec.select.schema))))
+    }
+
+    /// Fast autocommit PGWire `DEALLOCATE [PREPARE] name` cleanup across fast-select and statement caches.
+    pub(crate) fn try_pgwire_autocommit_fast_sql_deallocate(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        name: &str,
+    ) -> Option<Result<bool>> {
+        match self.pgwire_autocommit_select_gates_ok(session_id, handles, sql) {
+            None => return None,
+            Some(Err(e)) => return Some(Err(e)),
+            Some(Ok(())) => {}
+        }
+        let _qps = match self.charge_tenant_query_against(true, || None) {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        let _identity_guard = handles
+            .1
+            .login_identity_arc()
+            .map(SessionLoginUserOverrideGuard::install);
+        let _scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1));
+        if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+            return Some(Err(e));
+        }
+        let _activity = handles.1.begin_statement_borrowed(sql);
+        let key = (handles.1.backend_pid(), name.to_string());
+        let removed_fast = self.prepared_fast_selects.write().remove(&key).is_some();
+        let removed_sql = self.prepared_statement_sql.write().remove(&key).is_some();
+        let removed_plan = if self.prepared_statements.read().contains_key(&key) {
+            self.prepared_statements.write().remove(&key).is_some()
+        } else {
+            false
+        };
+        handles.1.prepared().forget(name, true);
+        handles.1.note_fast_query_executed();
+        Some(Ok(removed_fast || removed_sql || removed_plan))
+    }
+
+    pub(crate) fn try_pgwire_autocommit_fast_select(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+    ) -> Option<Result<Vec<Tuple>>> {
+        self.try_pgwire_autocommit_fast_select_prechecked(session_id, handles, sql, params, plan_override, false)
+    }
+
+    fn run_pgwire_autocommit_fast_select_inner<T>(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        stmt_id: u64,
+        sql_prechecked: bool,
+        install_scoped_guard: bool,
+        mut body: impl FnMut() -> Result<Option<T>>,
+    ) -> Option<Result<T>> {
+        if !sql_prechecked && !Self::is_fast_autocommit_select_sql(sql) {
+            return None;
+        }
+        if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
+            || handles.1.is_terminated()
+        {
+            return Some(Err(Error::query_execution(
+                crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE,
+            )));
+        }
+        let _standby = match self.admit_on_physical_standby(sql) {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        if self.in_transaction()
+            || self.global_txn_visible()
+            || (self.any_session_txns() && handles.2.read().is_some())
+            || self.storage.is_branch_active()
+            || handles.1.on_branch_of(self.storage.instance_id())
+            || handles.1.has_tenant()
+            || self.has_effective_tenant_context()
+            || handles.1.holds_temp_tables()
+            || self
+                .any_session_schema_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
+        {
+            return None;
+        }
+        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            return None;
+        }
+        let _qps = match self.charge_tenant_query_against(true, || None) {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        let _identity_guard = install_scoped_guard
+            .then(|| handles.1.login_identity_arc())
+            .flatten()
+            .map(SessionLoginUserOverrideGuard::install);
+        let _scoped_guard =
+            install_scoped_guard.then(|| SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1)));
+        if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+            return Some(Err(e));
+        }
+        let _activity = handles.1.begin_statement_prepared(stmt_id, sql);
+        let outcome: Result<Option<T>> = self.run_layout_statement(false, || self.run_global_statement(sql, &mut body));
+        match outcome {
+            Ok(None) => None,
+            Ok(Some(rows)) => {
+                handles.1.note_fast_query_executed();
+                if let Err(e) = crate::session::role_limits::check_role_statement_timeout() {
+                    return Some(Err(e));
+                }
+                Some(Ok(rows))
+            }
+            Err(e) => {
+                handles.1.note_fast_query_executed();
+                Some(Err(e))
+            }
+        }
+    }
+
+    pub(crate) fn try_pgwire_autocommit_fast_select_prechecked(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+        sql_prechecked: bool,
+    ) -> Option<Result<Vec<Tuple>>> {
+        self.run_pgwire_autocommit_fast_select_inner(session_id, handles, sql, 0, sql_prechecked, true, || {
+            if let Some(result) = self.try_fast_select_params(sql, params) {
+                return result.map(Some);
+            }
+            if let Some(plan) = plan_override {
+                return self
+                    .query_params_autocommit_after_session_gates(sql, params, Some(plan))
+                    .map(Some);
+            }
+            Ok(None)
+        })
+    }
+
+    /// Zero-allocation autocommit PK point `SELECT` writing directly into `out_vals`.
+    pub(crate) fn try_pgwire_autocommit_fast_select_into(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        stmt_id: u64,
+        sql_prechecked: bool,
+        out_vals: &mut Vec<Value>,
+    ) -> Option<Result<bool>> {
+        if self.tenant_manager.has_rls() {
+            return None;
+        }
+        self.run_pgwire_autocommit_fast_select_inner(session_id, handles, sql, stmt_id, sql_prechecked, false, || {
+            match self.try_cached_pk_select_autocommit_into(sql, params, stmt_id, false, out_vals) {
+                Some(res) => res.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub(crate) async fn try_pgwire_autocommit_fast_dml_async(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+    ) -> Option<Result<u64>> {
+        self.try_pgwire_autocommit_fast_dml_async_with_stmt_id(session_id, handles, sql, params, plan_override, 0)
+            .await
+    }
+
+    pub(crate) async fn try_pgwire_autocommit_fast_dml_async_with_stmt_id(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+        stmt_id: u64,
+    ) -> Option<Result<u64>> {
+        let durable_default = !self.storage.config().storage.memory_only && self.storage.durable_commit_enabled();
+        if handles.1.durability_override().unwrap_or(durable_default) {
+            return None;
+        }
+        let trimmed = sql.trim_start();
+        let prefix = trimmed.as_bytes().get(..6)?;
+        if !prefix.eq_ignore_ascii_case(b"UPDATE") {
+            return None;
+        }
+        if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
+            || handles.1.is_terminated()
+        {
+            return Some(Err(Error::query_execution(
+                crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE,
+            )));
+        }
+        if self.storage.is_physical_standby() {
+            return None;
+        }
+        if self.in_transaction()
+            || self.global_txn_visible()
+            || (self.any_session_txns() && handles.2.read().is_some())
+            || self.storage.is_branch_active()
+            || handles.1.on_branch_of(self.storage.instance_id())
+            || handles.1.has_tenant()
+            || self.has_effective_tenant_context()
+            || handles.1.holds_temp_tables()
+            || self
+                .any_session_schema_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || self.shared_sql_cache_bypassed()
+            || handles.1.default_transaction_read_only()
+            || handles.1.default_transaction_isolation_pg() == "serializable"
+            || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
+        {
+            return None;
+        }
+        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            return None;
+        }
+        if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+            return Some(Err(e));
+        }
+
+        let generation = self.storage.schema_generation();
+        let spec = match self.cached_fast_param_update_spec(sql) {
+            Some(s) => s,
+            None => {
+                let plan = match plan_override.and_then(PinnedPlan::current) {
+                    Some(p) => p,
+                    None => self.parameterized_plan_cached(sql).ok()?,
+                };
+                let sql::LogicalPlan::Update {
+                    table_name,
+                    assignments,
+                    selection,
+                    returning,
+                } = plan.as_ref()
+                else {
+                    return None;
+                };
+                match self.fast_param_update_spec(sql, table_name, assignments, selection, returning)? {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        };
+        let esc = spec.escrow_arith.as_ref()?;
+        let delta_val = match Self::fast_eval_param_expr(&esc.delta_expr, params)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if matches!(delta_val, Value::Null) {
+            return None;
+        }
+        let raw_delta = match delta_val {
+            Value::Int2(v) => i64::from(v),
+            Value::Int4(v) => i64::from(v),
+            Value::Int8(v) => v,
+            _ => return None,
+        };
+        let delta = if esc.negate {
+            raw_delta.checked_neg()?
+        } else {
+            raw_delta
+        };
+        let pk_value = match Self::fast_pk_value_from_expr_cow(&spec.pk_expr, &spec.pk_data_type, params) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return Some(Err(e)),
+            None => return None,
+        };
+        if matches!(pk_value.as_ref(), Value::Numeric(_) | Value::Null) {
+            return None;
+        }
+        if !self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema) {
+            return None;
+        }
+        let _table_hold = match self.storage.lock_main_table_for_write_owned(&spec.table_name) {
+            Ok(h) => h,
+            Err(_) => return None,
+        };
+        if self.storage.schema_generation() != generation
+            || self.tenant_manager.should_apply_rls(&spec.table_name, "UPDATE")
+            || self.trigger_registry.has_triggers_for_table(&spec.table_name)
+            || self.partition_is_parent(&spec.table_name)
+            || self.shard_declines_fast_write(&spec.table_name)
+            || self.storage.has_uncommitted_index_removals_for_table(&spec.table_name)
+        {
+            return None;
+        }
+        let Some(row_id) = self
+            .storage
+            .art_indexes()
+            .pk_index_lookup_value(&spec.table_name, pk_value.as_ref())
+        else {
+            if self.storage.has_uncommitted_writes_for_table(&spec.table_name) {
+                return None;
+            }
+            handles.1.note_fast_query_executed();
+            return Some(Ok(0));
+        };
+        if row_id == 0 {
+            return None;
+        }
+        let _activity = handles.1.begin_statement_prepared(stmt_id, sql);
+        match self
+            .storage
+            .try_autocommit_binary_int_update_async(
+                &spec.table_name,
+                row_id,
+                spec.pk_col_idx,
+                pk_value.as_ref(),
+                esc.col_idx,
+                esc.is_int4,
+                delta,
+                &spec.schema,
+                generation,
+                &esc.affected_manual_indexes,
+            )
+            .await
+        {
+            Ok(Some(count)) => {
+                if count > 0 {
+                    self.invalidate_result_cache_after_seqcst_write();
+                    self.storage.increment_lsn();
+                }
+                handles.1.note_fast_query_executed();
+                Some(Ok(count))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                handles.1.note_fast_query_executed();
+                Some(Err(e))
+            }
+        }
+    }
+
+    pub(crate) fn try_pgwire_autocommit_fast_dml(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+    ) -> Option<Result<u64>> {
+        self.try_pgwire_autocommit_fast_dml_with_stmt_id(session_id, handles, sql, params, plan_override, 0)
+    }
+
+    pub(crate) fn try_pgwire_autocommit_fast_dml_with_stmt_id(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+        stmt_id: u64,
+    ) -> Option<Result<u64>> {
+        if plan_override.is_none() || !self.worker_write_candidate(sql) {
+            return None;
+        }
+        if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
+            || handles.1.is_terminated()
+        {
+            return Some(Err(Error::query_execution(
+                crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE,
+            )));
+        }
+        let _standby = match self.admit_on_physical_standby(sql) {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        if self.in_transaction()
+            || self.global_txn_visible()
+            || (self.any_session_txns() && handles.2.read().is_some())
+            || self.storage.is_branch_active()
+            || handles.1.on_branch_of(self.storage.instance_id())
+            || handles.1.has_tenant()
+            || self.has_effective_tenant_context()
+            || handles.1.holds_temp_tables()
+            || self
+                .any_session_schema_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || self.shared_sql_cache_bypassed()
+            || handles.1.default_transaction_read_only()
+            || handles.1.default_transaction_isolation_pg() == "serializable"
+            || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
+        {
+            return None;
+        }
+        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            return None;
+        }
+        let _qps = match self.charge_tenant_query_against(true, || None) {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        let _identity_guard = handles
+            .1
+            .login_identity_arc()
+            .map(SessionLoginUserOverrideGuard::install);
+        let _scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1));
+        if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+            return Some(Err(e));
+        }
+        let _sync_override = handles
+            .1
+            .durability_override()
+            .map(|v| storage::StorageEngine::synchronous_commit_override_guard(Some(v)));
+        let _on_worker = crate::runtime_offload::WorkerWrite::enter();
+        let _activity = handles.1.begin_statement_prepared(stmt_id, sql);
+        let outcome = self.run_layout_statement(false, || {
+            self.run_global_statement(sql, || {
+                let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
+                if let Some(res) = self.try_autocommit_fast_update_delete_params_cached(sql, params) {
+                    return res.map(|count| {
+                        self.invalidate_result_cache();
+                        Some(count)
+                    });
+                }
+                Ok(None)
+            })
+        });
+        match outcome {
+            Ok(None) => None,
+            Ok(Some(count)) => {
+                handles.1.note_fast_query_executed();
+                if let Err(e) = crate::session::role_limits::check_role_statement_timeout() {
+                    return Some(Err(e));
+                }
+                Some(Ok(count))
+            }
+            Err(e) => {
+                handles.1.note_fast_query_executed();
+                Some(Err(e))
+            }
+        }
+    }
+
+    /// Non-blocking async autocommit fast path for single-row literal `INSERT` and
+    /// `UPDATE` statements whose spec is already cached and bounded, allowing Tokio
+    /// tasks to suspend cleanly on `durable_autocommit_barrier_async` (`nano-lgwr` batching).
+    pub(crate) async fn try_pgwire_autocommit_fast_literal_dml_async(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        is_insert: bool,
+    ) -> Option<Result<u64>> {
+        let bounded = if is_insert {
+            Self::fast_literal_insert_shape(sql)
+                .and_then(|shape| {
+                    let key = Self::fast_literal_insert_cache_key(shape.table_name, shape.columns.as_deref());
+                    self.fast_literal_insert_cache.get(&key)
+                })
+                .is_some_and(|spec| {
+                    spec.constraints.is_none()
+                        && self.shard_fast_write_info(&spec.table_name).is_some()
+                        && (!crate::runtime_offload::statement_offload()
+                            || self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema))
+                })
+        } else {
+            Self::fast_literal_update_shape(sql)
+                .and_then(|shape| {
+                    let set_cols: Vec<&str> = shape.assignments.iter().map(|(c, _)| *c).collect();
+                    let pk_cols: Vec<&str> = shape.pk_preds.iter().map(|(c, _)| *c).collect();
+                    self.fast_literal_update_cache.get(&Self::fast_literal_update_cache_key(
+                        shape.table_name,
+                        &set_cols,
+                        &pk_cols,
+                    ))
+                })
+                .is_some_and(|spec| {
+                    self.shard_fast_write_info(&spec.table_name).is_some()
+                        && (!crate::runtime_offload::statement_offload()
+                            || self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema))
+                })
+        };
+        if !bounded {
+            return None;
+        }
+        if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
+            || handles.1.is_terminated()
+        {
+            return Some(Err(Error::query_execution(
+                crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE,
+            )));
+        }
+        if self.storage.is_physical_standby() {
+            return None;
+        }
+        if self.in_transaction()
+            || self.global_txn_visible()
+            || (self.any_session_txns() && handles.2.read().is_some())
+            || self.session_txns_block_fast_inserts()
+            || self.storage.is_branch_active()
+            || handles.1.on_branch_of(self.storage.instance_id())
+            || handles.1.has_tenant()
+            || self.has_effective_tenant_context()
+            || handles.1.holds_temp_tables()
+            || self
+                .any_session_schema_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || self.current_schema_is_set()
+            || self.shared_sql_cache_bypassed()
+            || handles.1.default_transaction_read_only()
+            || handles.1.default_transaction_isolation_pg() == "serializable"
+            || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
+        {
+            return None;
+        }
+        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            return None;
+        }
+
+        let _activity = handles.1.begin_statement_borrowed(sql);
+        let outcome = {
+            let _qps = match self.charge_tenant_query_against(true, || None) {
+                Ok(g) => g,
+                Err(e) => return Some(Err(e)),
+            };
+            let _identity_guard = handles
+                .1
+                .login_identity_arc()
+                .map(SessionLoginUserOverrideGuard::install);
+            let _scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1));
+            if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
+                return Some(Err(e));
+            }
+            let _sync_override = handles
+                .1
+                .durability_override()
+                .map(|v| storage::StorageEngine::synchronous_commit_override_guard(Some(v)));
+            let _on_worker = crate::runtime_offload::WorkerWrite::enter();
+            self.run_layout_statement(false, || {
+                self.run_global_statement(sql, || {
+                    let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
+                    let res = if is_insert {
+                        self.try_fast_insert(sql)
+                    } else {
+                        self.try_fast_update(sql)
+                    };
+                    match res {
+                        Some(r) => r.map(Some),
+                        None => Ok(None),
+                    }
+                })
+            })
+        };
+
+        match outcome {
+            Ok(None) => None,
+            Err(e) => {
+                handles.1.note_fast_query_executed();
+                Some(Err(e))
+            }
+            Ok(Some(count)) => {
+                if is_insert || count > 0 {
+                    if let Err(e) = self
+                        .storage
+                        .durable_autocommit_barrier_async(handles.1.durability_override())
+                        .await
+                    {
+                        handles.1.note_fast_query_executed();
+                        return Some(Err(e));
+                    }
+                    self.storage.increment_lsn();
+                    self.invalidate_result_cache();
+                }
+                handles.1.note_fast_query_executed();
+                {
+                    let _scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1));
+                    if let Err(e) = crate::session::role_limits::check_role_statement_timeout() {
+                        return Some(Err(e));
+                    }
+                }
+                Some(Ok(count))
+            }
+        }
+    }
+
     fn try_execute_params_in_session_txn_on_worker(
         &self,
         session_id: crate::session::SessionId,
@@ -31956,11 +34972,20 @@ impl EmbeddedDatabase {
                     },
                     None => self.parameterized_plan_cached(sql)?,
                 };
-                if let Some(res) = self.try_session_txn_fast_update_params(sql, &plan, params, txn) {
-                    return res.map(Some);
-                }
-                if let Some(res) = self.try_session_txn_fast_insert_params(sql, &plan, params, txn) {
-                    return res.map(Some);
+                if matches!(sql.trim_start().as_bytes().first(), Some(b'I' | b'i')) {
+                    if let Some(res) = self.try_session_txn_fast_insert_params(sql, &plan, params, txn) {
+                        return res.map(Some);
+                    }
+                    if let Some(res) = self.try_session_txn_fast_update_params(sql, &plan, params, txn) {
+                        return res.map(Some);
+                    }
+                } else {
+                    if let Some(res) = self.try_session_txn_fast_update_params(sql, &plan, params, txn) {
+                        return res.map(Some);
+                    }
+                    if let Some(res) = self.try_session_txn_fast_insert_params(sql, &plan, params, txn) {
+                        return res.map(Some);
+                    }
                 }
                 Ok(None)
             })
@@ -32030,7 +35055,8 @@ impl EmbeddedDatabase {
         // Spec 03: this connection owns any advisory lock the statement takes
         // (extended protocol / params family — the shape Prisma's psycopg3-style
         // clients send).
-        let _advisory = self.advisory_context_guard(session_id, sql);
+        let branch_in_txn = self.session_has_open_transaction(session_id);
+        let _advisory = self.advisory_context_guard_known_txn(session_id, sql, Some(branch_in_txn));
         // HDB-009: identity for `current_user` and the result-cache key.
         let _identity_override = self.session_statement_guard(session_id, sql)?;
         // Privileges: checked here, before any fast path or cache answers.
@@ -32039,42 +35065,54 @@ impl EmbeddedDatabase {
         // session's backend (installed just above) — `USE BRANCH` /
         // `SET|RESET|SHOW heliosdb.branch` bind this connection only, and a
         // binding whose branch was dropped fails the statement CLOSED.
-        let branch_in_txn = self.session_has_open_transaction(session_id);
         let (handled, _branch_scope) = self.branch_statement_gate(sql, branch_in_txn)?;
         if let Some((rows, _schema)) = handled {
             return Ok(rows);
         }
-        // GH#47: `SELECT set_config(…)` sets on THIS session, as its SET would.
-        if let Some((rows, _schema)) = self.try_handle_set_config(sql, Some(session_id))? {
-            return Ok(rows);
-        }
-        // sprinter f4f5d450e816: `SET` / `SET LOCAL` / `RESET` / `SHOW`
-        // application_name lands on THIS session's backend, ahead of the
-        // open-transaction fork below — the in-transaction branch is
-        // sqlparser-first and would fail on a generic GUC statement.
-        if let Some(handled) = self.try_handle_session_application_name(session_id, sql)? {
-            return Ok(handled.0);
-        }
-        // sprinter a3077a3f68d8: the same treatment for every USER-SETTABLE GUC
-        // (`statement_timeout`, `work_mem`, `bulk_load_mode`, the planner
-        // switches). They used to write the ONE process-global settings registry
-        // — so `SET statement_timeout = 1` here cancelled every OTHER
-        // connection's queries — and now land on THIS session's backend,
-        // resolved from `session_id`, never from the per-statement thread-local.
-        if let Some(handled) = self.try_handle_session_guc(session_id, sql)? {
-            return Ok(handled.0);
-        }
-        // GH#28 (c2): a `SET` / `RESET` of a connection-lifetime GUC arriving
-        // through the query-shaped route (MySQL COM_STMT_EXECUTE) is stored
-        // on THIS session, never on the process-global registry.
-        if self.try_handle_session_timeout_guc(session_id, sql)?.is_some() {
-            return Ok(Vec::new());
+        let skip_guc_scans = plan_override.is_some()
+            && starts_with_icase(sql.trim_start(), "SELECT")
+            && !Self::contains_sql_keyword(sql, b"SET_CONFIG");
+        if !skip_guc_scans {
+            // GH#47: `SELECT set_config(…)` sets on THIS session, as its SET would.
+            if let Some((rows, _schema)) = self.try_handle_set_config(sql, Some(session_id))? {
+                return Ok(rows);
+            }
+            // sprinter f4f5d450e816: `SET` / `SET LOCAL` / `RESET` / `SHOW`
+            // application_name lands on THIS session's backend, ahead of the
+            // open-transaction fork below — the in-transaction branch is
+            // sqlparser-first and would fail on a generic GUC statement.
+            if let Some(handled) = self.try_handle_session_application_name(session_id, sql)? {
+                return Ok(handled.0);
+            }
+            // sprinter a3077a3f68d8: the same treatment for every USER-SETTABLE GUC
+            // (`statement_timeout`, `work_mem`, `bulk_load_mode`, the planner
+            // switches). They used to write the ONE process-global settings registry
+            // — so `SET statement_timeout = 1` here cancelled every OTHER
+            // connection's queries — and now land on THIS session's backend,
+            // resolved from `session_id`, never from the per-statement thread-local.
+            if let Some(handled) = self.try_handle_session_guc(session_id, sql)? {
+                return Ok(handled.0);
+            }
+            // GH#28 (c2): a `SET` / `RESET` of a connection-lifetime GUC arriving
+            // through the query-shaped route (MySQL COM_STMT_EXECUTE) is stored
+            // on THIS session, never on the process-global registry.
+            if self.try_handle_session_timeout_guc(session_id, sql)?.is_some() {
+                return Ok(Vec::new());
+            }
         }
         let _schema_override = self.session_schema_override_guard(session_id);
         // Spec R5.4 (P11): see `execute_params_for_session_inner_body`.
         let plan_override = plan_override.filter(|_| !sql::temp_tables::caller_holds_temp_tables());
-        let rows = if !self.session_transactions.contains_key(&session_id) {
-            self.query_params_inner(sql, params, plan_override)?
+        let rows = if !branch_in_txn {
+            if skip_guc_scans {
+                self.run_layout_statement(self.in_transaction(), || {
+                    self.run_global_statement(sql, || {
+                        self.query_params_autocommit_after_session_gates(sql, params, plan_override)
+                    })
+                })?
+            } else {
+                self.query_params_inner(sql, params, plan_override)?
+            }
         } else if let Some(fast_res) = self.try_query_params_in_session_txn_on_worker(session_id, sql, params) {
             fast_res?
         } else {
@@ -32086,6 +35124,73 @@ impl EmbeddedDatabase {
         };
         self.enforce_session_result_limits(session_id, &rows)?;
         Ok(rows)
+    }
+
+    fn query_params_autocommit_after_session_gates(
+        &self,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+    ) -> Result<Vec<Tuple>> {
+        let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
+        #[cfg(feature = "code-graph")]
+        let (rewritten_owned, _branch_guard) = self.rewrite_and_scope(sql, self.global_txn_visible())?;
+        #[cfg(feature = "code-graph")]
+        let plan_override = if rewritten_owned == sql { plan_override } else { None };
+        #[cfg(feature = "code-graph")]
+        let sql: &str = &rewritten_owned;
+        #[cfg(not(feature = "code-graph"))]
+        let sql: &str = sql;
+
+        if params.is_empty() && Self::contains_sql_keyword(sql, b"PG_RELOAD_CONF") {
+            if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
+                return Ok(rows);
+            }
+        }
+
+        let start = std::time::Instant::now();
+        if let Some(result) = self.try_fast_select_params(sql, params) {
+            let rows = result?;
+            self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+            return Ok(rows);
+        }
+        if self.global_txn_visible() {
+            let fast_in_global = {
+                let guard = self.lock_owned_global_txn();
+                guard
+                    .as_ref()
+                    .and_then(|g| g.as_ref())
+                    .and_then(|txn| self.try_session_txn_fast_select_params(sql, params, txn))
+            };
+            if let Some(result) = fast_in_global {
+                let rows = result?;
+                self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+                return Ok(rows);
+            }
+        }
+
+        let plan_start = std::time::Instant::now();
+        let ready_plan = match plan_override.and_then(PinnedPlan::current) {
+            Some(plan) => Some(plan),
+            None => self.cached_parameterized_plan(sql),
+        };
+        match ready_plan {
+            Some(plan_arc) if self.plan_is_bounded_point_read(&plan_arc, params) => {
+                self.query_params_execute(sql, params, plan_arc, start)
+            }
+            ready_plan => offload_statement(|| -> Result<Vec<Tuple>> {
+                let plan_arc = match ready_plan {
+                    Some(plan_arc) => plan_arc,
+                    None => self.parameterized_plan_cached(sql)?,
+                };
+                tracing::debug!(
+                    phase = "plan",
+                    duration_us = plan_start.elapsed().as_micros() as u64,
+                    "Parameterized logical plan ready"
+                );
+                self.query_params_execute(sql, params, plan_arc, start)
+            }),
+        }
     }
 
     fn try_query_params_in_session_txn_on_worker(
@@ -32258,7 +35363,7 @@ impl EmbeddedDatabase {
             return Ok(handled);
         }
         let _schema_override = self.session_schema_override_guard(session_id);
-        if !self.session_transactions.contains_key(&session_id) {
+        if !self.session_has_open_transaction(session_id) {
             return self.query_params_with_schema(sql, params);
         }
 
@@ -32331,6 +35436,40 @@ impl EmbeddedDatabase {
     /// through the parser/planner. Concurrent session transactions stay
     /// correct because commit writes MVCC versions (the gate requires
     /// versioning on unless this is the only session transaction).
+    fn try_session_txn_fast_insert_params_cached(
+        &self,
+        sql: &str,
+        params: &[Value],
+        txn: &storage::Transaction,
+    ) -> Option<Result<u64>> {
+        if txn.has_savepoints()
+            || txn.is_on_branch()
+            || self.has_effective_tenant_context()
+            || self.storage.is_branch_active()
+            || self.shared_sql_cache_bypassed()
+            || (!self.storage.time_travel_enabled()
+                && self.session_txn_count.load(std::sync::atomic::Ordering::Acquire) > 1
+                && (txn.validates_writes() || self.storage.conflict_registry().has_validating_transactions()))
+        {
+            return None;
+        }
+        let gen_before = self.storage.schema_generation();
+        let spec = self.cached_fast_param_insert_spec(sql)?;
+        if self.tenant_manager.should_apply_rls(&spec.table_name, "INSERT")
+            || self.trigger_registry.has_triggers_for_table(&spec.table_name)
+            || self.partition_is_parent(&spec.table_name)
+            || self.shard_declines_fast_write(&spec.table_name)
+        {
+            return None;
+        }
+        let _bound_locks = txn.bind_table_locks();
+        let _locks = lock_main_table_or_return!(self, &spec.table_name);
+        if self.storage.schema_generation() != gen_before {
+            return None;
+        }
+        self.try_session_txn_fast_insert_with_spec(&spec, params, txn)
+    }
+
     fn try_session_txn_fast_insert_params(
         &self,
         sql: &str,
@@ -32356,14 +35495,56 @@ impl EmbeddedDatabase {
         let table = Self::plan_insert_table(plan)?;
         let _bound_locks = txn.bind_table_locks();
         let _locks = lock_main_table_or_return!(self, table);
-        let spec = match self.fast_param_insert_spec(sql, plan)? {
+        let spec = match self.fast_param_insert_spec(sql, plan, false)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
-        let tuple = match Self::materialize_fast_param_insert_tuple(&spec, params) {
+        self.try_session_txn_fast_insert_with_spec(&spec, params, txn)
+    }
+
+    fn try_session_txn_fast_insert_with_spec(
+        &self,
+        spec: &FastParamInsertSpec,
+        params: &[Value],
+        txn: &storage::Transaction,
+    ) -> Option<Result<u64>> {
+        let tuple = match Self::materialize_fast_param_insert_tuple(spec, params) {
             Ok(tuple) => tuple,
             Err(e) => return Some(Err(e)),
         };
+
+        let unindexed_ok = match spec.plain_unindexed_art_epoch {
+            Some(ep) => {
+                if ep == self.storage.art_indexes().registry_epoch()
+                    && storage::ddl_journal::current_non_empty().is_none()
+                {
+                    true
+                } else {
+                    !self.storage.art_indexes().table_has_any_index(&spec.table_name)
+                }
+            }
+            None => false,
+        };
+        if unindexed_ok
+            && !self.storage.is_branch_active()
+            && !txn.is_on_branch()
+            && !self.vector_dml_gate(&spec.table_name)
+        {
+            let row_id = self.storage.next_row_id_volatile(&spec.table_name);
+            let mut val = Vec::with_capacity(96);
+            if let Err(e) = bincode::serialize_into(&mut val, &tuple) {
+                return Some(Err(Error::storage(e.to_string())));
+            }
+            let key = storage::StackDataKey::build(&spec.table_name, row_id)
+                .as_slice()
+                .to_vec();
+            return Some((|| {
+                txn.put_insert_fast(key, val)?;
+                self.storage
+                    .stage_row_counter_in_transaction(&spec.table_name, row_id, txn)?;
+                Ok(1)
+            })());
+        }
 
         Some(self.insert_validated_tuple_in_transaction(&spec.table_name, tuple, &spec.schema, txn))
     }
@@ -34951,8 +38132,10 @@ impl EmbeddedDatabase {
             result_cache: self.result_cache.clone(),
             result_cache_nonempty: self.result_cache_nonempty.clone(),
             result_cache_epoch: self.result_cache_epoch.clone(),
+            result_cache_epoch_observed: self.result_cache_epoch_observed.clone(),
             seen_schema_generation: self.seen_schema_generation.clone(),
             hot_result_cache_entry: self.hot_result_cache_entry.clone(),
+            hot_result_cache_present: self.hot_result_cache_present.clone(),
             last_fast_select_fingerprint: self.last_fast_select_fingerprint.clone(),
             cache_admission: self.cache_admission.clone(),
             fast_param_insert_cache: self.fast_param_insert_cache.clone(),
@@ -34968,6 +38151,7 @@ impl EmbeddedDatabase {
             query_profiler: self.query_profiler.clone(),
             art_undo_log: self.art_undo_log.clone(),
             session_art_undo: self.session_art_undo.clone(),
+            session_art_undo_count: self.session_art_undo_count.clone(),
             // sprinter 8a9b60eeef87: shared, like every other undo log — a
             // trigger body re-enters on the SAME transaction, so its eager ART
             // ops must land in that transaction's slot.
@@ -34975,6 +38159,7 @@ impl EmbeddedDatabase {
             open_raii_txns: std::sync::Arc::clone(&self.open_raii_txns),
             session_txn_count: self.session_txn_count.clone(),
             session_notices: self.session_notices.clone(),
+            session_notices_count: self.session_notices_count.clone(),
             fk_validation_mode: self.fk_validation_mode.clone(),
             fk_validation_source: self.fk_validation_source.clone(),
             deferred_fk_checks: self.deferred_fk_checks.clone(),
@@ -38252,6 +41437,52 @@ impl EmbeddedDatabase {
                             }
                             return Ok(Some(candidates));
                         }
+                    }
+                }
+            }
+        } else if !self.storage.has_uncommitted_index_removals_for_table(table_name) {
+            if let Some(pk_cols) = self.storage.art_indexes().pk_index_columns(table_name) {
+                if pk_cols.len() >= 2 {
+                    let mut coerced_vals = Vec::with_capacity(pk_cols.len());
+                    let mut valid = true;
+                    for col_name in &pk_cols {
+                        let Some(column) = schema.columns.iter().find(|c| c.name == *col_name) else {
+                            valid = false;
+                            break;
+                        };
+                        if matches!(column.data_type, DataType::Numeric) {
+                            valid = false;
+                            break;
+                        }
+                        let Some(raw) = Self::pk_conjunct_values(predicate, &column.name, table_name, params) else {
+                            valid = false;
+                            break;
+                        };
+                        if raw.len() != 1 {
+                            valid = false;
+                            break;
+                        }
+                        let Some(val) = raw.first().cloned() else {
+                            valid = false;
+                            break;
+                        };
+                        match sql::executor::coerce_literal_to_column_type(val, &column.data_type) {
+                            Some(Value::Null) | None => {
+                                valid = false;
+                                break;
+                            }
+                            Some(coerced) => coerced_vals.push(coerced),
+                        }
+                    }
+                    if valid {
+                        if let Some(tuple) = self.storage.get_row_by_composite_pk_for_write_with_schema(
+                            table_name,
+                            &coerced_vals,
+                            schema,
+                        )? {
+                            return Ok(Some(vec![tuple]));
+                        }
+                        return Ok(Some(Vec::new()));
                     }
                 }
             }

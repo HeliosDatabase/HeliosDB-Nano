@@ -19,7 +19,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Cache key for row lookups
@@ -94,6 +94,11 @@ struct CachedRow {
     /// `Vec<Value>` — the win for index-nested-loop joins, where the right row
     /// is only borrowed to build the combined output tuple.
     tuple: Arc<Tuple>,
+    /// Shared per-table invalidation epoch handle; bumped in `O(1)` by
+    /// `invalidate_table` instead of walking every shard LRU.
+    table_epoch_ref: Arc<AtomicU64>,
+    /// Table invalidation epoch observed when this entry was inserted.
+    table_epoch: u64,
     /// When this entry was cached
     cached_at: Instant,
     /// Time-to-live for this entry
@@ -103,19 +108,22 @@ struct CachedRow {
 }
 
 impl CachedRow {
-    /// Create a new cached row
-    fn new(tuple: Tuple, ttl: Duration) -> Self {
-        Self::from_arc(Arc::new(tuple), ttl)
-    }
-
     /// Create a cached row from an already-shared tuple (no deep copy).
-    fn from_arc(tuple: Arc<Tuple>, ttl: Duration) -> Self {
+    fn from_arc(tuple: Arc<Tuple>, ttl: Duration, table_epoch_ref: Arc<AtomicU64>, table_epoch: u64) -> Self {
         Self {
             tuple,
+            table_epoch_ref,
+            table_epoch,
             cached_at: Instant::now(),
             ttl,
             access_count: 1,
         }
+    }
+
+    /// Check if this entry's table has been invalidated since insertion.
+    #[inline]
+    fn is_epoch_stale(&self) -> bool {
+        self.table_epoch_ref.load(Ordering::Acquire) != self.table_epoch
     }
 
     /// Check if this entry has expired
@@ -199,7 +207,7 @@ impl Default for RowCacheConfig {
 impl RowCache {
     /// Compute dynamic row cache capacity from configured storage cache size (bytes).
     pub fn max_entries_for_cache_size(cache_size_bytes: usize) -> usize {
-        (cache_size_bytes / 2048).clamp(65_536, 1_048_576)
+        (cache_size_bytes / 384).clamp(65_536, 1_310_720)
     }
 
     /// Create a row cache sized from `config.storage.cache_size`.
@@ -212,21 +220,25 @@ impl RowCache {
 /// a mask. Sharding removes the single global cache lock that every committer
 /// took per written row at commit time (the row-cache invalidation fence),
 /// which convoyed concurrent writers to different rows.
-const ROW_CACHE_SHARDS: usize = 16;
+const ROW_CACHE_SHARDS: usize = 64;
 
-/// One independently-locked LRU partition of the row cache.
+/// One independently-locked LRU partition of the row cache, padded to its own
+/// cache-line pair so hot read hits/misses and shard-local invalidations never
+/// bounce shared lines across cores.
+#[repr(align(128))]
 struct CacheShard {
     cache: RwLock<LruCache<RowCacheKey, CachedRow>>,
     /// Spec R5.4 (review F1): every invalidation of a key of this shard, counted
-    /// under `cache`'s write lock. A reader publishes a row it read from storage
-    /// only if this has not moved since before its read
-    /// ([`RowCache::fill_ticket`]). Without it a reader that read a row's image
-    /// before a write put that image back after the write had dropped it, and the
-    /// cache then served the old image to every later reader and to the next
-    /// writer of the row, which computed from it: a lost update. Counting per
-    /// shard keeps a write from failing the fills of fifteen shards it never
-    /// touched.
+    /// under `cache`'s write lock.
     invalidations: AtomicU64,
+    lookups: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    expirations: AtomicU64,
+    inserts: AtomicU64,
+    evictions: AtomicU64,
+    stat_invalidations: AtomicU64,
+    live_entries: AtomicU64,
 }
 
 /// What a reader captures BEFORE it reads a row from storage, so that it caches
@@ -237,6 +249,7 @@ struct CacheShard {
 pub struct RowCacheFillTicket {
     generation: u64,
     invalidations: u64,
+    table_epoch: u64,
 }
 
 /// High-performance row cache with LRU eviction and TTL.
@@ -251,24 +264,19 @@ pub struct RowCache {
     shards: Box<[CacheShard]>,
     /// `shards.len() - 1`, used to mask a key hash to a shard index.
     shard_mask: usize,
+    /// Per-table invalidation epochs so `invalidate_table` runs in O(1) per shard
+    /// without scanning hundreds of thousands of cached rows under write locks.
+    table_epochs: dashmap::DashMap<String, Arc<AtomicU64>>,
     /// Tables with active invalidation (recently written)
     hot_tables: RwLock<HashSet<String>>,
     /// Last time hot_tables was reset (auto-resets every 60s)
     hot_tables_last_reset: RwLock<Instant>,
     /// Configuration
     config: RowCacheConfig,
-    /// Write-path counters — atomics (R-D3) so `put`/`invalidate` take no global
-    /// stats lock. Merged into `stats()` on demand alongside the read counters.
-    stat_inserts: AtomicU64,
-    stat_evictions: AtomicU64,
-    stat_invalidations: AtomicU64,
+    /// High-water peak entry count, bumped only on estimated growth or `stats()`.
     stat_peak_entries: AtomicU64,
-    /// Hot per-lookup counters — atomics so the read path needs no stats lock
-    /// (P0#4). Merged into `stats()` on demand.
-    hot_lookups: AtomicU64,
-    hot_hits: AtomicU64,
-    hot_misses: AtomicU64,
-    hot_expirations: AtomicU64,
+    /// Monotonic latch set to `true` (Release) before any insert acquires a shard write lock.
+    ever_inserted: AtomicBool,
 }
 
 impl RowCache {
@@ -294,6 +302,14 @@ impl RowCache {
             .map(|_| CacheShard {
                 cache: RwLock::new(LruCache::new(per_shard)),
                 invalidations: AtomicU64::new(0),
+                lookups: AtomicU64::new(0),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                expirations: AtomicU64::new(0),
+                inserts: AtomicU64::new(0),
+                evictions: AtomicU64::new(0),
+                stat_invalidations: AtomicU64::new(0),
+                live_entries: AtomicU64::new(0),
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -301,18 +317,26 @@ impl RowCache {
         Self {
             shards,
             shard_mask: num_shards - 1,
+            table_epochs: dashmap::DashMap::new(),
             hot_tables: RwLock::new(HashSet::new()),
             hot_tables_last_reset: RwLock::new(Instant::now()),
             config,
-            stat_inserts: AtomicU64::new(0),
-            stat_evictions: AtomicU64::new(0),
-            stat_invalidations: AtomicU64::new(0),
             stat_peak_entries: AtomicU64::new(0),
-            hot_lookups: AtomicU64::new(0),
-            hot_hits: AtomicU64::new(0),
-            hot_misses: AtomicU64::new(0),
-            hot_expirations: AtomicU64::new(0),
+            ever_inserted: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn table_epoch_arc(&self, table: &str) -> Arc<AtomicU64> {
+        if let Some(existing) = self.table_epochs.get(table) {
+            return Arc::clone(existing.value());
+        }
+        Arc::clone(
+            self.table_epochs
+                .entry(table.to_string())
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                .value(),
+        )
     }
 
     /// Route a key to its shard's LRU by an FNV-1a hash of `(table, row_id)`.
@@ -343,9 +367,15 @@ impl RowCache {
         self.shards.iter().map(|s| s.cache.read().len() as u64).sum()
     }
 
-    /// Bump the peak-entries high-water atomically.
-    fn record_peak(&self) {
-        let cur = self.total_len();
+    /// Bump the peak-entries high-water only when this shard's local growth
+    /// suggests a new aggregate peak across shards.
+    #[inline]
+    fn record_peak_for_shard(&self, shard_after: usize) {
+        let est = (shard_after as u64).saturating_mul(self.shards.len() as u64);
+        if est <= self.stat_peak_entries.load(Ordering::Relaxed) {
+            return;
+        }
+        let cur: u64 = self.shards.iter().map(|s| s.live_entries.load(Ordering::Relaxed)).sum();
         let mut peak = self.stat_peak_entries.load(Ordering::Relaxed);
         while cur > peak {
             match self
@@ -387,70 +417,90 @@ impl RowCache {
         let lookup_ref = RowCacheKeyRef(table, row_id);
         let lookup: &dyn RowCacheKeyBorrow = &lookup_ref;
 
-        // P0#4: concurrent-read path. Use a SHARED read lock + `peek` (no LRU
-        // recency mutation) so simultaneous point lookups don't serialize on an
-        // exclusive cache lock, and bump lock-free atomic counters instead of
-        // taking the stats lock. Trade-off: reads no longer promote LRU recency,
-        // so a read-hot row may be evicted slightly sooner; TTL is unchanged.
-        // Expired entries are left in place (reaped on the next put/eviction).
-        self.hot_lookups.fetch_add(1, Ordering::Relaxed);
+        // P0#4 + Wave 10: per-shard cache-line-isolated counters + shared read
+        // lock + `peek` so concurrent point lookups never bounce a global counter
+        // cache line across cores.
+        let shard_ref = self.shard_of(table, row_id);
+        shard_ref.lookups.fetch_add(1, Ordering::Relaxed);
+        if !self.ever_inserted.load(Ordering::Acquire) {
+            shard_ref.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
 
         // HELIOS_ROWCACHE_LEGACY=1 restores the exclusive-write-lock + LRU-recency
         // read path for A/B comparison (and as a fallback if strict LRU recency is
         // required). Read once.
         static LEGACY: once_cell::sync::Lazy<bool> =
             once_cell::sync::Lazy::new(|| std::env::var("HELIOS_ROWCACHE_LEGACY").is_ok());
-        let shard = self.shard_of(table, row_id);
-        let shard = &shard.cache;
+        let shard = &shard_ref.cache;
         if *LEGACY {
             let key = RowCacheKey::new(table, row_id);
             let mut cache = shard.write();
             if let Some(entry) = cache.get_mut(&key) {
+                if entry.is_epoch_stale() {
+                    if cache.pop(&key).is_some() {
+                        shard_ref.live_entries.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    shard_ref.stat_invalidations.fetch_add(1, Ordering::Relaxed);
+                    shard_ref.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 if entry.is_expired() {
-                    cache.pop(&key);
-                    self.hot_expirations.fetch_add(1, Ordering::Relaxed);
+                    if cache.pop(&key).is_some() {
+                        shard_ref.live_entries.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    shard_ref.expirations.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
                 let tuple = entry.access();
-                self.hot_hits.fetch_add(1, Ordering::Relaxed);
+                shard_ref.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(tuple);
             }
-            self.hot_misses.fetch_add(1, Ordering::Relaxed);
+            shard_ref.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
 
         {
             let cache = shard.read();
             match cache.peek(lookup) {
-                Some(entry) if !entry.is_expired() => {
+                Some(entry) if !entry.is_epoch_stale() && !entry.is_expired() => {
                     let tuple = entry.tuple.clone();
-                    self.hot_hits.fetch_add(1, Ordering::Relaxed);
+                    shard_ref.hits.fetch_add(1, Ordering::Relaxed);
                     return Some(tuple);
                 }
-                Some(_) => {} // expired — fall through to evict under the write lock
+                Some(_) => {} // stale epoch or expired — fall through to evict under the write lock
                 None => {
-                    self.hot_misses.fetch_add(1, Ordering::Relaxed);
+                    shard_ref.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
             }
         }
-        // Expired entry: take the exclusive lock, re-check, and pop exactly once
-        // (so `expirations` is counted once — not once per read — and the slot is
-        // reclaimed rather than occupying capacity until the next put). The hot,
-        // non-expired path above stays fully shared + lock-free.
+        // Stale or expired entry: take the exclusive lock, re-check, and pop
+        // exactly once (so counters advance once and the slot is reclaimed).
+        // The hot, non-expired path above stays fully shared + lock-free.
         let mut cache = shard.write();
         if let Some(entry) = cache.peek(lookup) {
+            if entry.is_epoch_stale() {
+                if cache.pop(lookup).is_some() {
+                    shard_ref.live_entries.fetch_sub(1, Ordering::Relaxed);
+                }
+                shard_ref.stat_invalidations.fetch_add(1, Ordering::Relaxed);
+                shard_ref.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
             if entry.is_expired() {
-                cache.pop(lookup);
-                self.hot_expirations.fetch_add(1, Ordering::Relaxed);
+                if cache.pop(lookup).is_some() {
+                    shard_ref.live_entries.fetch_sub(1, Ordering::Relaxed);
+                }
+                shard_ref.expirations.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             // Refreshed by a concurrent writer between the read and write lock.
             let tuple = entry.tuple.clone();
-            self.hot_hits.fetch_add(1, Ordering::Relaxed);
+            shard_ref.hits.fetch_add(1, Ordering::Relaxed);
             return Some(tuple);
         }
-        self.hot_misses.fetch_add(1, Ordering::Relaxed);
+        shard_ref.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -462,7 +512,7 @@ impl RowCache {
     /// Insert an already-shared row into the cache without a deep copy (used by
     /// the `Arc`-returning point/INLJ fetch path).
     pub fn put_arc(&self, table: &str, row_id: u64, tuple: Arc<Tuple>) {
-        self.put_arc_checked(table, row_id, tuple, None, None);
+        self.put_arc_checked(table, row_id, tuple, None, None, None);
     }
 
     /// Publish a fetched row only if its storage generation is still current.
@@ -492,7 +542,14 @@ impl RowCache {
         generation: &AtomicU64,
         expected_generation: u64,
     ) -> bool {
-        self.put_arc_checked(table, row_id, tuple, Some((generation, expected_generation)), None)
+        self.put_arc_checked(
+            table,
+            row_id,
+            tuple,
+            Some((generation, expected_generation)),
+            None,
+            None,
+        )
     }
 
     /// Spec R5.4 (review F1): what a reader captures BEFORE it reads `(table,
@@ -500,9 +557,11 @@ impl RowCache {
     /// [`Self::put_if_ticket`]. `generation` is the caller's own (the engine's
     /// schema generation, which live replay also advances).
     pub fn fill_ticket(&self, table: &str, row_id: u64, generation: &AtomicU64) -> RowCacheFillTicket {
+        let table_epoch = self.table_epoch_arc(table).load(Ordering::Acquire);
         RowCacheFillTicket {
             generation: generation.load(Ordering::Acquire),
             invalidations: self.shard_of(table, row_id).invalidations.load(Ordering::Acquire),
+            table_epoch,
         }
     }
 
@@ -540,6 +599,7 @@ impl RowCache {
             tuple,
             Some((generation, ticket.generation)),
             Some(ticket.invalidations),
+            Some(ticket.table_epoch),
         )
     }
 
@@ -550,6 +610,7 @@ impl RowCache {
         tuple: Arc<Tuple>,
         generation: Option<(&AtomicU64, u64)>,
         invalidations: Option<u64>,
+        expected_table_epoch: Option<u64>,
     ) -> bool {
         if !self.config.enabled {
             return false;
@@ -560,9 +621,13 @@ impl RowCache {
         // Determine TTL based on table hotness
         let ttl = self.get_ttl_for_table(table);
 
-        let per_shard_cap = (self.config.max_entries / ROW_CACHE_SHARDS).max(1);
+        let per_shard_cap = (self.config.max_entries / self.shards.len()).max(1);
+        let epoch_ref = self.table_epoch_arc(table);
         let shard = self.shard_of(table, row_id);
-        let was_full = {
+        if !self.ever_inserted.load(Ordering::Relaxed) {
+            self.ever_inserted.store(true, Ordering::Release);
+        }
+        let (was_full, added, after_len) = {
             let mut cache = shard.cache.write();
             // Keep these loads UNDER the shard lock. Checking before taking it
             // allows an invalidation to finish while an old reader waits here,
@@ -577,17 +642,69 @@ impl RowCache {
                     return false;
                 }
             }
-            let full = cache.len() >= per_shard_cap;
-            cache.put(key, CachedRow::from_arc(tuple, ttl));
-            full
+            let cur_epoch = epoch_ref.load(Ordering::Acquire);
+            if let Some(expected_ep) = expected_table_epoch {
+                if cur_epoch != expected_ep {
+                    return false;
+                }
+            }
+            let before = cache.len();
+            let full = before >= per_shard_cap;
+            cache.put(key, CachedRow::from_arc(tuple, ttl, Arc::clone(&epoch_ref), cur_epoch));
+            let after = cache.len();
+            (full, after.saturating_sub(before), after)
         };
 
-        self.stat_inserts.fetch_add(1, Ordering::Relaxed);
-        if was_full {
-            self.stat_evictions.fetch_add(1, Ordering::Relaxed);
+        if added > 0 {
+            shard.live_entries.fetch_add(added as u64, Ordering::Relaxed);
+            self.record_peak_for_shard(after_len);
         }
-        self.record_peak();
+        shard.inserts.fetch_add(1, Ordering::Relaxed);
+        if was_full {
+            shard.evictions.fetch_add(1, Ordering::Relaxed);
+        }
         true
+    }
+
+    /// Write a freshly committed row image directly into the cache while bumping
+    /// the shard's fill-ticket invalidation counter under the same shard write lock
+    /// so stale in-flight readers cannot republish an older image.
+    pub fn write_through_committed_arc(&self, table: &str, row_id: u64, tuple: Arc<Tuple>) {
+        if !self.config.enabled {
+            return;
+        }
+        let ttl = self.get_ttl_for_table(table);
+        let per_shard_cap = (self.config.max_entries / self.shards.len()).max(1);
+        let epoch_ref = self.table_epoch_arc(table);
+        let shard = self.shard_of(table, row_id);
+        if !self.ever_inserted.load(Ordering::Relaxed) {
+            self.ever_inserted.store(true, Ordering::Release);
+        }
+        let key = RowCacheKey::new(table, row_id);
+        let (was_full, added, after_len, had_entry) = {
+            let mut cache = shard.cache.write();
+            shard.invalidations.fetch_add(1, Ordering::AcqRel);
+            let cur_epoch = epoch_ref.load(Ordering::Acquire);
+            let before = cache.len();
+            let existed_slot = cache.contains(&key);
+            let existed_live = cache.peek(&key).is_some_and(|e| !e.is_epoch_stale());
+            let full = before >= per_shard_cap && !existed_slot;
+            cache.put(key, CachedRow::from_arc(tuple, ttl, Arc::clone(&epoch_ref), cur_epoch));
+            let after = cache.len();
+            (full, after.saturating_sub(before), after, existed_live)
+        };
+        if added > 0 {
+            shard.live_entries.fetch_add(added as u64, Ordering::Relaxed);
+            self.record_peak_for_shard(after_len);
+        }
+        shard.inserts.fetch_add(1, Ordering::Relaxed);
+        if was_full {
+            shard.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        if had_entry {
+            shard.stat_invalidations.fetch_add(1, Ordering::Relaxed);
+            self.mark_table_hot(table);
+        }
     }
 
     /// Invalidate a specific row. Call it AFTER the storage mutation: it also
@@ -617,18 +734,29 @@ impl RowCache {
         let lookup: &dyn RowCacheKeyBorrow = &lookup_ref;
 
         let shard = self.shard_of(table, row_id);
-        let removed = {
+        let removed = if let Some(generation) = generation {
             let mut cache = shard.cache.write();
-            if let Some(generation) = generation {
-                generation.fetch_add(1, Ordering::Release);
-            }
+            generation.fetch_add(1, Ordering::Release);
             // Spec R5.4 (review F1): every invalidation fences the fills of
             // readers that read before it (`CacheShard::invalidations`).
             shard.invalidations.fetch_add(1, Ordering::Release);
             cache.pop(lookup).is_some()
+        } else {
+            // Bump fill-ticket invalidations unconditionally so concurrent readers
+            // cannot publish stale images, and only take the exclusive shard lock
+            // when the row actually resides in this shard.
+            shard.invalidations.fetch_add(1, Ordering::AcqRel);
+            if !self.ever_inserted.load(Ordering::Acquire) {
+                return;
+            }
+            if shard.cache.read().peek(lookup).is_none() {
+                return;
+            }
+            shard.cache.write().pop(lookup).is_some()
         };
         if removed {
-            self.stat_invalidations.fetch_add(1, Ordering::Relaxed);
+            shard.live_entries.fetch_sub(1, Ordering::Relaxed);
+            shard.stat_invalidations.fetch_add(1, Ordering::Relaxed);
         }
 
         // Mark the table hot only when this invalidation actually removed a
@@ -640,72 +768,98 @@ impl RowCache {
         }
     }
 
-    /// Invalidate all cached rows for a table
+    /// Invalidate all cached rows for a table in O(1) via per-table epoch bump.
     pub fn invalidate_table(&self, table: &str) {
         if !self.config.enabled {
             return;
         }
 
-        // A table's rows may live in any shard — sweep them all.
-        let mut removed_count = 0u64;
+        // Advance this table's epoch BEFORE fencing each shard so any reader that
+        // acquired a stale fill ticket cannot republish old rows under the shard lock,
+        // and any cached entry carrying the older epoch is evicted lazily on lookup.
+        self.table_epoch_arc(table).fetch_add(1, Ordering::AcqRel);
         for shard in self.shards.iter() {
-            let mut cache = shard.cache.write();
+            let _guard = shard.cache.write();
             shard.invalidations.fetch_add(1, Ordering::Release);
-            let keys_to_remove: Vec<RowCacheKey> = cache
-                .iter()
-                .filter(|(k, _)| k.table == table)
-                .map(|(k, _)| k.clone())
-                .collect();
-            removed_count += keys_to_remove.len() as u64;
-            for key in keys_to_remove {
-                cache.pop(&key);
-            }
         }
 
-        self.stat_invalidations.fetch_add(removed_count, Ordering::Relaxed);
         self.mark_table_hot(table);
     }
 
     /// Clear all cached entries
     pub fn clear(&self) {
-        let mut count = 0u64;
         for shard in self.shards.iter() {
             let mut cache = shard.cache.write();
             shard.invalidations.fetch_add(1, Ordering::Release);
-            count += cache.len() as u64;
+            let count = cache.len() as u64;
             cache.clear();
+            if count > 0 {
+                shard.live_entries.fetch_sub(count, Ordering::Relaxed);
+                shard.stat_invalidations.fetch_add(count, Ordering::Relaxed);
+            }
         }
-        self.stat_invalidations.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Get cache statistics
     pub fn stats(&self) -> RowCacheStats {
+        let mut lookups = 0u64;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mut expirations = 0u64;
+        let mut evictions = 0u64;
+        let mut inserts = 0u64;
+        let mut invalidations = 0u64;
+        for s in self.shards.iter() {
+            lookups += s.lookups.load(Ordering::Relaxed);
+            hits += s.hits.load(Ordering::Relaxed);
+            misses += s.misses.load(Ordering::Relaxed);
+            expirations += s.expirations.load(Ordering::Relaxed);
+            evictions += s.evictions.load(Ordering::Relaxed);
+            inserts += s.inserts.load(Ordering::Relaxed);
+            invalidations += s.stat_invalidations.load(Ordering::Relaxed);
+        }
+        let current_entries = self.total_len();
+        let mut peak_entries = self.stat_peak_entries.load(Ordering::Relaxed);
+        while current_entries > peak_entries {
+            match self.stat_peak_entries.compare_exchange_weak(
+                peak_entries,
+                current_entries,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    peak_entries = current_entries;
+                    break;
+                }
+                Err(observed) => peak_entries = observed,
+            }
+        }
         RowCacheStats {
-            // Read-path counters (P0#4).
-            lookups: self.hot_lookups.load(Ordering::Relaxed),
-            hits: self.hot_hits.load(Ordering::Relaxed),
-            misses: self.hot_misses.load(Ordering::Relaxed),
-            expirations: self.hot_expirations.load(Ordering::Relaxed),
-            // Write-path counters (R-D3).
-            evictions: self.stat_evictions.load(Ordering::Relaxed),
-            inserts: self.stat_inserts.load(Ordering::Relaxed),
-            invalidations: self.stat_invalidations.load(Ordering::Relaxed),
-            current_entries: self.total_len(),
-            peak_entries: self.stat_peak_entries.load(Ordering::Relaxed),
+            lookups,
+            hits,
+            misses,
+            expirations,
+            evictions,
+            inserts,
+            invalidations,
+            current_entries,
+            peak_entries,
         }
     }
 
     /// Reset statistics
     pub fn reset_stats(&self) {
         let current_entries = self.total_len();
-        self.stat_inserts.store(0, Ordering::Relaxed);
-        self.stat_evictions.store(0, Ordering::Relaxed);
-        self.stat_invalidations.store(0, Ordering::Relaxed);
+        for s in self.shards.iter() {
+            s.inserts.store(0, Ordering::Relaxed);
+            s.evictions.store(0, Ordering::Relaxed);
+            s.stat_invalidations.store(0, Ordering::Relaxed);
+            s.lookups.store(0, Ordering::Relaxed);
+            s.hits.store(0, Ordering::Relaxed);
+            s.misses.store(0, Ordering::Relaxed);
+            s.expirations.store(0, Ordering::Relaxed);
+        }
         self.stat_peak_entries.store(current_entries, Ordering::Relaxed);
-        self.hot_lookups.store(0, Ordering::Relaxed);
-        self.hot_hits.store(0, Ordering::Relaxed);
-        self.hot_misses.store(0, Ordering::Relaxed);
-        self.hot_expirations.store(0, Ordering::Relaxed);
     }
 
     /// Check if cache is enabled
@@ -735,6 +889,9 @@ impl RowCache {
     /// Auto-resets the hot set every 60 seconds to prevent unbounded growth.
     fn mark_table_hot(&self, table: &str) {
         let should_reset = self.hot_tables_last_reset.read().elapsed() > Duration::from_secs(60);
+        if !should_reset && self.hot_tables.read().contains(table) {
+            return;
+        }
         if should_reset {
             let mut hot_tables = self.hot_tables.write();
             hot_tables.clear();

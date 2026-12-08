@@ -42,6 +42,32 @@ pub fn check_plan_allowed_in_transaction_block(plan: &LogicalPlan) -> Result<()>
 /// construction (`VACUUM`, `ALTER SYSTEM`, `REINDEX CONCURRENTLY`, `REFRESH MATERIALIZED
 /// VIEW CONCURRENTLY`, `BACKUP DATABASE`, `RESTORE DATABASE`, HA/key-rotation commands).
 pub fn check_sql_allowed_in_transaction_block(sql: &str) -> Result<()> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    if let Some(&first) = bytes.get(i) {
+        if first.is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+                i += 1;
+            }
+            if let Some(word) = sql.get(start..i) {
+                if word.eq_ignore_ascii_case("SELECT")
+                    || word.eq_ignore_ascii_case("INSERT")
+                    || word.eq_ignore_ascii_case("UPDATE")
+                    || word.eq_ignore_ascii_case("DELETE")
+                    || word.eq_ignore_ascii_case("VALUES")
+                    || word.eq_ignore_ascii_case("SAVEPOINT")
+                    || word.eq_ignore_ascii_case("RELEASE")
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
     let tokens = leading_upper_tokens(sql, 6);
     let t0 = tokens.first().map(String::as_str).unwrap_or("");
     let t1 = tokens.get(1).map(String::as_str).unwrap_or("");

@@ -365,6 +365,51 @@ impl Optimizer {
                     with_data,
                 }
             }
+            LogicalPlan::Union { left, right, all } => {
+                let optimized_left = self.optimize_recursive_inner(*left, depth)?;
+                let optimized_right = self.optimize_recursive_inner(*right, depth)?;
+                LogicalPlan::Union {
+                    left: Box::new(optimized_left),
+                    right: Box::new(optimized_right),
+                    all,
+                }
+            }
+            LogicalPlan::Intersect { left, right, all } => {
+                let optimized_left = self.optimize_recursive_inner(*left, depth)?;
+                let optimized_right = self.optimize_recursive_inner(*right, depth)?;
+                LogicalPlan::Intersect {
+                    left: Box::new(optimized_left),
+                    right: Box::new(optimized_right),
+                    all,
+                }
+            }
+            LogicalPlan::Except { left, right, all } => {
+                let optimized_left = self.optimize_recursive_inner(*left, depth)?;
+                let optimized_right = self.optimize_recursive_inner(*right, depth)?;
+                LogicalPlan::Except {
+                    left: Box::new(optimized_left),
+                    right: Box::new(optimized_right),
+                    all,
+                }
+            }
+            LogicalPlan::With { ctes, query, recursive } => {
+                let mut optimized_ctes = Vec::with_capacity(ctes.len());
+                for (name, cte_plan, col_aliases) in ctes {
+                    // Recursive CTEs carry self-references that must not be rewritten around a dummy scan.
+                    let opt_cte = if recursive {
+                        *cte_plan
+                    } else {
+                        self.optimize_recursive_inner(*cte_plan, depth)?
+                    };
+                    optimized_ctes.push((name, Box::new(opt_cte), col_aliases));
+                }
+                let optimized_query = self.optimize_recursive_inner(*query, depth)?;
+                LogicalPlan::With {
+                    ctes: optimized_ctes,
+                    query: Box::new(optimized_query),
+                    recursive,
+                }
+            }
             // Leaf nodes - no recursion needed
             other => other,
         };

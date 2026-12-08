@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// System Change Number (Oracle-compatible)
@@ -279,24 +279,63 @@ impl SnapshotId {
     }
 }
 
+#[inline]
+fn format_zero_padded_20(mut val: u64) -> [u8; 20] {
+    let mut out = [b'0'; 20];
+    for slot in out.iter_mut().rev() {
+        *slot = b'0' + u8::try_from(val % 10).unwrap_or(0);
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    out
+}
+
+#[inline]
+fn write_snapshot_index_key_buf(wall_secs: u64, timestamp: u64) -> [u8; 50] {
+    let mut buf = [0u8; 50];
+    let w = format_zero_padded_20(wall_secs);
+    let t = format_zero_padded_20(timestamp);
+    for (dst, &b) in buf
+        .iter_mut()
+        .zip(b"scn_map:@".iter().chain(w.iter()).chain(b":".iter()).chain(t.iter()))
+    {
+        *dst = b;
+    }
+    buf
+}
+
+#[inline]
+fn write_snapshot_id_key_buf(tag: u8, id: u64, timestamp: u64) -> [u8; 52] {
+    let mut buf = [0u8; 52];
+    let prefix = [b's', b'c', b'n', b'_', b'm', b'a', b'p', b':', b'@', tag, b':'];
+    let i = format_zero_padded_20(id);
+    let t = format_zero_padded_20(timestamp);
+    for (dst, &b) in buf
+        .iter_mut()
+        .zip(prefix.iter().chain(i.iter()).chain(b":".iter()).chain(t.iter()))
+    {
+        *dst = b;
+    }
+    buf
+}
+
 fn put_snapshot_id_indexes(batch: &mut WriteBatch, metadata: &SnapshotMetadata) {
-    batch.put(SnapshotId::Scn(metadata.scn).key(metadata.timestamp).as_bytes(), []);
-    batch.put(
-        SnapshotId::Transaction(metadata.transaction_id)
-            .key(metadata.timestamp)
-            .as_bytes(),
-        [],
-    );
+    let scn_key = write_snapshot_id_key_buf(b's', metadata.scn, metadata.timestamp);
+    batch.put(scn_key, []);
+    let txn_key = write_snapshot_id_key_buf(b't', metadata.transaction_id, metadata.timestamp);
+    batch.put(txn_key, []);
 }
 
 fn delete_snapshot_indexes(batch: &mut WriteBatch, metadata: &SnapshotMetadata) {
-    batch.delete(snapshot_index_key_of(metadata).as_bytes());
-    batch.delete(SnapshotId::Scn(metadata.scn).key(metadata.timestamp).as_bytes());
-    batch.delete(
-        SnapshotId::Transaction(metadata.transaction_id)
-            .key(metadata.timestamp)
-            .as_bytes(),
-    );
+    let wall_secs = u64::try_from(metadata.wall_clock_unix_secs()).unwrap_or(0);
+    let idx_key = write_snapshot_index_key_buf(wall_secs, metadata.timestamp);
+    batch.delete(idx_key);
+    let scn_key = write_snapshot_id_key_buf(b's', metadata.scn, metadata.timestamp);
+    batch.delete(scn_key);
+    let txn_key = write_snapshot_id_key_buf(b't', metadata.transaction_id, metadata.timestamp);
+    batch.delete(txn_key);
 }
 
 /// One snapshot index entry ([`SNAPSHOT_INDEX_PREFIX`]).
@@ -341,7 +380,6 @@ impl IndexEntry {
 /// the map cannot answer reads the snapshot index ([`SNAPSHOT_INDEX_PREFIX`]),
 /// and these watermarks say when it cannot: every record the store holds and
 /// the map does not is at or below `through_ts` and `max_wall_secs`.
-#[derive(Default)]
 struct EvictedSnapshots {
     /// Whether any snapshot was let go of by count.
     any: AtomicBool,
@@ -357,11 +395,28 @@ struct EvictedSnapshots {
     records_read: AtomicU64,
     /// The newest timestamp let go of.
     through_ts: AtomicU64,
+    /// The earliest wall-clock second (`wall_clock_unix_secs`) let go of.
+    min_wall_secs: AtomicI64,
     /// The latest wall-clock second (`wall_clock_unix_secs`) let go of.
     max_wall_secs: AtomicI64,
     /// Where the next sweep of expired records resumes; `None` = the start of
     /// the family (`SnapshotManager::sweep_expired_records`).
     sweep_cursor: Mutex<Option<Vec<u8>>>,
+}
+
+impl Default for EvictedSnapshots {
+    fn default() -> Self {
+        Self {
+            any: AtomicBool::new(false),
+            unindexed: AtomicBool::new(false),
+            ids_unindexed: AtomicBool::new(false),
+            records_read: AtomicU64::new(0),
+            through_ts: AtomicU64::new(0),
+            min_wall_secs: AtomicI64::new(i64::MAX),
+            max_wall_secs: AtomicI64::new(0),
+            sweep_cursor: Mutex::new(None),
+        }
+    }
 }
 
 /// The wall-clock span of the snapshots a failed `AS OF TIMESTAMP` lookup saw,
@@ -551,39 +606,238 @@ const GC_STEP: usize = 64;
 /// (`GcConfig::max_snapshots` and its slack), and every commit is spared two
 /// map updates under a global lock. A publication is one insert
 /// ([`Self::publish`], which returns the count).
+const SNAPSHOT_REGISTRY_SHARDS: usize = 64;
+
+#[repr(align(128))]
 #[derive(Default)]
-struct SnapshotRegistry {
-    /// The snapshots, by timestamp, oldest first: GC takes the oldest from the
-    /// front without a walk of the rest.
-    snapshots: BTreeMap<u64, SnapshotMetadata>,
+struct AlignedRegistryShard(RwLock<BTreeMap<u64, SnapshotMetadata>>);
+
+struct ShardedSnapshotRegistry {
+    shards: [AlignedRegistryShard; SNAPSHOT_REGISTRY_SHARDS],
+    len: std::sync::atomic::AtomicUsize,
 }
 
-impl SnapshotRegistry {
-    /// Add one snapshot and return how many the registry now holds.
-    fn publish(&mut self, metadata: SnapshotMetadata) -> usize {
-        self.snapshots.insert(metadata.timestamp, metadata);
-        self.snapshots.len()
+impl Default for ShardedSnapshotRegistry {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| AlignedRegistryShard::default()),
+            len: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ShardedSnapshotRegistry {
+    #[inline]
+    fn shard(&self, timestamp: u64) -> Option<&AlignedRegistryShard> {
+        self.shards.get((timestamp as usize) & (SNAPSHOT_REGISTRY_SHARDS - 1))
     }
 
-    /// The newest snapshot held that carries transaction id `id`. An id can
-    /// name several snapshots (`register_snapshot_with_lsn` takes the WAL LSN,
-    /// and commits with nothing logged between them share one), and it names
-    /// its newest: what a recovery of the same records answers (spec P1.1b).
+    #[inline]
+    fn publish(&self, metadata: SnapshotMetadata) -> usize {
+        let ts = metadata.timestamp;
+        if let Some(shard) = self.shard(ts) {
+            if shard.0.write().insert(ts, metadata).is_none() {
+                return self.len.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+        }
+        self.len.load(Ordering::Relaxed)
+    }
+
+    fn publish_batch(&self, items: &[SnapshotMetadata]) -> usize {
+        if items.is_empty() {
+            return self.len.load(Ordering::Relaxed);
+        }
+        if let [only] = items {
+            return self.publish(only.clone());
+        }
+        let mut mask = 0u64;
+        for m in items {
+            mask |= 1u64 << ((m.timestamp as usize) & (SNAPSHOT_REGISTRY_SHARDS - 1));
+        }
+        let mut added = 0usize;
+        for (idx, shard) in self.shards.iter().enumerate() {
+            if (mask & (1u64 << idx)) == 0 {
+                continue;
+            }
+            let mut guard = shard.0.write();
+            for m in items {
+                if ((m.timestamp as usize) & (SNAPSHOT_REGISTRY_SHARDS - 1)) == idx
+                    && guard.insert(m.timestamp, m.clone()).is_none()
+                {
+                    added += 1;
+                }
+            }
+        }
+        if added > 0 {
+            self.len.fetch_add(added, Ordering::Relaxed) + added
+        } else {
+            self.len.load(Ordering::Relaxed)
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn get(&self, timestamp: u64) -> Option<SnapshotMetadata> {
+        self.shard(timestamp)?.0.read().get(&timestamp).cloned()
+    }
+
+    #[inline]
+    fn contains_key(&self, timestamp: u64) -> bool {
+        self.shard(timestamp)
+            .is_some_and(|s| s.0.read().contains_key(&timestamp))
+    }
+
+    fn remove(&self, timestamp: u64) -> Option<SnapshotMetadata> {
+        let removed = self.shard(timestamp)?.0.write().remove(&timestamp);
+        if removed.is_some() {
+            self.len.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    fn max_timestamp(&self) -> Option<u64> {
+        self.shards
+            .iter()
+            .filter_map(|s| s.0.read().keys().next_back().copied())
+            .max()
+    }
+
+    fn for_each_value(&self, mut f: impl FnMut(&SnapshotMetadata)) {
+        for shard in &self.shards {
+            let guard = shard.0.read();
+            for metadata in guard.values() {
+                f(metadata);
+            }
+        }
+    }
+
+    fn collect_sorted(&self) -> Vec<SnapshotMetadata> {
+        let mut out = Vec::with_capacity(self.len());
+        self.for_each_value(|m| out.push(m.clone()));
+        out.sort_by_key(|m| m.timestamp);
+        out
+    }
+
+    fn collect_sorted_after(&self, after_ts: u64) -> Vec<SnapshotMetadata> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.0.read();
+            for m in guard.values() {
+                if m.timestamp > after_ts {
+                    out.push(m.clone());
+                }
+            }
+        }
+        out.sort_by_key(|m| m.timestamp);
+        out
+    }
+
     fn newest_of_transaction(&self, id: TransactionId) -> Option<u64> {
-        self.snapshots
-            .values()
-            .rev()
-            .find(|metadata| metadata.transaction_id == id)
-            .map(|metadata| metadata.timestamp)
+        let mut best: Option<u64> = None;
+        for shard in &self.shards {
+            let guard = shard.0.read();
+            if let Some(ts) = guard
+                .values()
+                .rev()
+                .find(|m| m.transaction_id == id)
+                .map(|m| m.timestamp)
+            {
+                best = Some(best.map_or(ts, |b| b.max(ts)));
+            }
+        }
+        best
     }
 
-    /// The snapshot held that carries `scn` (an SCN names one snapshot).
     fn of_scn(&self, scn: Scn) -> Option<u64> {
-        self.snapshots
-            .values()
-            .rev()
-            .find(|metadata| metadata.scn == scn)
-            .map(|metadata| metadata.timestamp)
+        let mut best: Option<u64> = None;
+        for shard in &self.shards {
+            let guard = shard.0.read();
+            if let Some(ts) = guard.values().rev().find(|m| m.scn == scn).map(|m| m.timestamp) {
+                best = Some(best.map_or(ts, |b| b.max(ts)));
+            }
+        }
+        best
+    }
+
+    fn drain_expired_below(
+        &self,
+        watermark: u64,
+        expired: &impl Fn(&SnapshotMetadata) -> bool,
+    ) -> Vec<SnapshotMetadata> {
+        let mut removed = Vec::new();
+        for shard in &self.shards {
+            let mut from = 0u64;
+            loop {
+                let mut guard = shard.0.write();
+                let mut leaving = Vec::new();
+                let mut next = None;
+                for (visited, (ts, metadata)) in guard.range(from..watermark).enumerate() {
+                    if visited == GC_STEP {
+                        next = Some(*ts);
+                        break;
+                    }
+                    if expired(metadata) {
+                        leaving.push(*ts);
+                    }
+                }
+                let mut dec = 0usize;
+                for ts in leaving {
+                    if let Some(m) = guard.remove(&ts) {
+                        dec += 1;
+                        removed.push(m);
+                    }
+                }
+                drop(guard);
+                if dec > 0 {
+                    self.len.fetch_sub(dec, Ordering::Relaxed);
+                }
+                match next {
+                    Some(ts) => from = ts,
+                    None => break,
+                }
+            }
+        }
+        removed
+    }
+
+    fn collect_oldest_excess_gc_eligible(&self, max_snapshots: usize) -> Vec<SnapshotMetadata> {
+        let excess = self.len().saturating_sub(max_snapshots);
+        if excess == 0 {
+            return Vec::new();
+        }
+        let mut eligible_ts = Vec::with_capacity(self.len());
+        self.for_each_value(|m| {
+            if m.gc_eligible {
+                eligible_ts.push(m.timestamp);
+            }
+        });
+        eligible_ts.sort_unstable();
+        eligible_ts.truncate(excess);
+        let mut out = Vec::with_capacity(eligible_ts.len());
+        for ts in eligible_ts {
+            if let Some(m) = self.get(ts) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn update_for_test(&self, ts: u64, f: impl FnOnce(&mut SnapshotMetadata)) {
+        if let Some(shard) = self.shard(ts) {
+            if let Some(entry) = shard.0.write().get_mut(&ts) {
+                f(entry);
+            }
+        }
     }
 }
 
@@ -595,11 +849,13 @@ pub struct SnapshotManager {
     db: Arc<DB>,
     /// The write gate of the engine that owns `db`.
     gate: Arc<WriteGate>,
-    /// The in-memory snapshot registry: the newest snapshots, by timestamp.
-    registry: RwLock<SnapshotRegistry>,
+    /// Sharded in-memory snapshot registry partitioned across 16 aligned shards.
+    registry: ShardedSnapshotRegistry,
     /// Held by the one snapshot GC pass that runs at a time
     /// ([`Self::gc_old_snapshots`]).
     gc_pass: Mutex<()>,
+    /// Single-flight guard preventing duplicate background GC `spawn_blocking` tasks.
+    gc_scheduled: AtomicBool,
     /// Current SCN counter.
     /// W2.2(d): a lock-free `AtomicU64` — every DML allocated an SCN under a
     /// `RwLock<u64>` write lock, one of ~6 SnapshotManager lock acquisitions
@@ -614,6 +870,7 @@ pub struct SnapshotManager {
     /// entry is rejected on read and overwritten, replacing the former
     /// per-write O(cache-size) linear scan of `invalidate_cache_for_row`.
     snapshot_cache: Arc<crate::sharded_lru::ShardedLruCache<SnapshotCacheKey, CachedSnapshotRead>>,
+    snapshot_cache_armed: AtomicBool,
     /// W2.2(c): per-table snapshot-cache generation counters. A committed write
     /// to a table bumps its counter (O(1)); reads compare the cached entry's
     /// stamp and lazily evict on mismatch. Per-table (not per-row) is a safe
@@ -686,9 +943,14 @@ pub struct SnapshotManager {
     /// Sharded hot-row hint recording `(table_id, row_id)` pairs whose newest
     /// stored `v_idx:` entry is known to be a materialized (non-elided) version,
     /// avoiding repeated RocksDB `v_idx:` prefix seeks on hot `UPDATE`/`DELETE`s.
-    hot_version_tables: RwLock<std::collections::HashMap<String, u32>>,
-    hot_materialized_versions: Vec<Mutex<LruCache<(u32, u64), ()>>>,
+    hot_version_tables: dashmap::DashMap<String, u32>,
+    hot_version_table_epoch: AtomicU64,
+    next_hot_table_id: AtomicU32,
+    hot_materialized_versions: Vec<RwLock<LruCache<(u32, u64), ()>>>,
+    manager_id: u64,
 }
+
+static NEXT_SNAPSHOT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Snapshot cache configuration
 #[derive(Debug, Clone)]
@@ -716,7 +978,7 @@ pub struct GcConfig {
     /// `storage.version_retention`) AND it is older than this.
     pub min_retention_seconds: u64,
     /// Maximum number of snapshots the in-memory map keeps (it is let grow to
-    /// twice this, at most 1000 more, before GC runs); the records of the
+    /// twice this, at most 65536 more, before GC runs); the records of the
     /// older ones stay in the store, where `AS OF` finds them.
     pub max_snapshots: usize,
     /// Whether to enable automatic GC
@@ -727,10 +989,28 @@ impl Default for GcConfig {
     fn default() -> Self {
         Self {
             min_retention_seconds: 3600, // 1 hour
-            max_snapshots: 1000,
+            max_snapshots: 524_288,
             auto_gc_enabled: true,
         }
     }
+}
+
+fn put_prefixed_u64_key(prefix: &[u8], value: u64) -> ([u8; 40], usize) {
+    let mut buf = [0u8; 40];
+    let mut itoa_buf = itoa::Buffer::new();
+    let digits = itoa_buf.format(value).as_bytes();
+    let plen = prefix.len().min(buf.len());
+    if let Some(dst) = buf.get_mut(..plen) {
+        if let Some(src) = prefix.get(..plen) {
+            dst.copy_from_slice(src);
+        }
+    }
+    let end = plen.saturating_add(digits.len()).min(buf.len());
+    let copy_len = end.saturating_sub(plen);
+    if let (Some(dst), Some(src)) = (buf.get_mut(plen..end), digits.get(..copy_len)) {
+        dst.copy_from_slice(src);
+    }
+    (buf, end)
 }
 
 impl SnapshotManager {
@@ -744,12 +1024,14 @@ impl SnapshotManager {
         Self {
             db,
             gate,
-            registry: RwLock::new(SnapshotRegistry::default()),
+            registry: ShardedSnapshotRegistry::default(),
             gc_pass: Mutex::new(()),
+            gc_scheduled: AtomicBool::new(false),
             current_scn: Arc::new(AtomicU64::new(1)),
             newest_snapshot_ts: AtomicU64::new(0),
             current_txn_id: Arc::new(AtomicU64::new(1)),
             snapshot_cache: Arc::new(crate::sharded_lru::ShardedLruCache::new(cache_size)),
+            snapshot_cache_armed: AtomicBool::new(false),
             snapshot_cache_gen: Arc::new(dashmap::DashMap::new()),
             cache_config,
             gc_config: GcConfig::default(),
@@ -764,8 +1046,11 @@ impl SnapshotManager {
             evicted: EvictedSnapshots::default(),
             table_layouts: dashmap::DashMap::new(),
             table_layouts_epoch: AtomicU64::new(0),
-            hot_version_tables: RwLock::new(std::collections::HashMap::new()),
+            hot_version_tables: dashmap::DashMap::new(),
+            hot_version_table_epoch: AtomicU64::new(0),
+            next_hot_table_id: AtomicU32::new(1),
             hot_materialized_versions: Self::new_hot_version_shards(),
+            manager_id: NEXT_SNAPSHOT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -786,12 +1071,14 @@ impl SnapshotManager {
         Self {
             db,
             gate,
-            registry: RwLock::new(SnapshotRegistry::default()),
+            registry: ShardedSnapshotRegistry::default(),
             gc_pass: Mutex::new(()),
+            gc_scheduled: AtomicBool::new(false),
             current_scn: Arc::new(AtomicU64::new(1)),
             newest_snapshot_ts: AtomicU64::new(0),
             current_txn_id: Arc::new(AtomicU64::new(1)),
             snapshot_cache: Arc::new(crate::sharded_lru::ShardedLruCache::new(cache_size)),
+            snapshot_cache_armed: AtomicBool::new(false),
             snapshot_cache_gen: Arc::new(dashmap::DashMap::new()),
             cache_config,
             gc_config,
@@ -806,8 +1093,11 @@ impl SnapshotManager {
             evicted: EvictedSnapshots::default(),
             table_layouts: dashmap::DashMap::new(),
             table_layouts_epoch: AtomicU64::new(0),
-            hot_version_tables: RwLock::new(std::collections::HashMap::new()),
+            hot_version_tables: dashmap::DashMap::new(),
+            hot_version_table_epoch: AtomicU64::new(0),
+            next_hot_table_id: AtomicU32::new(1),
             hot_materialized_versions: Self::new_hot_version_shards(),
+            manager_id: NEXT_SNAPSHOT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -819,12 +1109,14 @@ impl SnapshotManager {
         Self {
             db,
             gate,
-            registry: RwLock::new(SnapshotRegistry::default()),
+            registry: ShardedSnapshotRegistry::default(),
             gc_pass: Mutex::new(()),
+            gc_scheduled: AtomicBool::new(false),
             current_scn: Arc::new(AtomicU64::new(1)),
             newest_snapshot_ts: AtomicU64::new(0),
             current_txn_id: Arc::new(AtomicU64::new(1)),
             snapshot_cache: Arc::new(crate::sharded_lru::ShardedLruCache::new(cache_size)),
+            snapshot_cache_armed: AtomicBool::new(false),
             snapshot_cache_gen: Arc::new(dashmap::DashMap::new()),
             cache_config,
             gc_config,
@@ -839,32 +1131,111 @@ impl SnapshotManager {
             evicted: EvictedSnapshots::default(),
             table_layouts: dashmap::DashMap::new(),
             table_layouts_epoch: AtomicU64::new(0),
-            hot_version_tables: RwLock::new(std::collections::HashMap::new()),
+            hot_version_tables: dashmap::DashMap::new(),
+            hot_version_table_epoch: AtomicU64::new(0),
+            next_hot_table_id: AtomicU32::new(1),
             hot_materialized_versions: Self::new_hot_version_shards(),
+            manager_id: NEXT_SNAPSHOT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
-    fn new_hot_version_shards() -> Vec<Mutex<LruCache<(u32, u64), ()>>> {
-        (0..16).map(|_| Mutex::new(LruCache::unbounded())).collect()
+    fn new_hot_version_shards() -> Vec<RwLock<LruCache<(u32, u64), ()>>> {
+        (0..64).map(|_| RwLock::new(LruCache::unbounded())).collect()
     }
 
     #[inline]
     fn hot_version_table_id(&self, table_name: &str) -> Option<u32> {
-        self.hot_version_tables.read().get(table_name).copied()
+        #[derive(Clone, Copy)]
+        struct HotTableSlot {
+            mgr: u64,
+            epoch: u64,
+            len: u8,
+            name: [u8; 48],
+            id: u32,
+        }
+        thread_local! {
+            static HOT_TABLE_SLOTS: std::cell::Cell<([Option<HotTableSlot>; 8], u8)> =
+                const { std::cell::Cell::new(([None; 8], 0)) };
+        }
+
+        let epoch = self.hot_version_table_epoch.load(Ordering::Acquire);
+        let bytes = table_name.as_bytes();
+        if bytes.len() <= 48 {
+            let cached = HOT_TABLE_SLOTS.with(|cell| {
+                let (slots, _) = cell.get();
+                slots.into_iter().flatten().find_map(|s| {
+                    (s.mgr == self.manager_id
+                        && s.epoch == epoch
+                        && usize::from(s.len) == bytes.len()
+                        && s.name.get(..bytes.len()) == Some(bytes))
+                    .then_some(s.id)
+                })
+            });
+            if let Some(id) = cached {
+                return Some(id);
+            }
+        }
+        let id = self.hot_version_tables.get(table_name).map(|v| *v.value())?;
+        if bytes.len() <= 48 {
+            let mut name = [0u8; 48];
+            if let Some(dst) = name.get_mut(..bytes.len()) {
+                dst.copy_from_slice(bytes);
+            }
+            let slot = HotTableSlot {
+                mgr: self.manager_id,
+                epoch,
+                len: bytes.len() as u8,
+                name,
+                id,
+            };
+            HOT_TABLE_SLOTS.with(|cell| {
+                let (mut slots, next) = cell.get();
+                if let Some(dst) = slots.get_mut(usize::from(next & 7)) {
+                    *dst = Some(slot);
+                }
+                cell.set((slots, next.wrapping_add(1) & 7));
+            });
+        }
+        Some(id)
     }
 
     #[inline]
     fn get_or_intern_hot_version_table_id(&self, table_name: &str) -> u32 {
-        if let Some(id) = self.hot_version_tables.read().get(table_name).copied() {
+        if let Some(id) = self.hot_version_table_id(table_name) {
             return id;
         }
-        let mut map = self.hot_version_tables.write();
-        if let Some(id) = map.get(table_name).copied() {
-            return id;
-        }
-        let id = (map.len() as u32).saturating_add(1);
-        map.insert(table_name.to_string(), id);
+        let id = match self.hot_version_tables.entry(table_name.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(e) => *e.get(),
+            dashmap::mapref::entry::Entry::Vacant(e) => {
+                let mut id = self.next_hot_table_id.fetch_add(1, Ordering::Relaxed);
+                if id == 0 {
+                    self.clear_all_hot_materialized_versions();
+                    id = self.next_hot_table_id.fetch_add(1, Ordering::Relaxed).max(1);
+                }
+                e.insert(id);
+                id
+            }
+        };
         id
+    }
+
+    pub(crate) fn invalidate_hot_version_table(&self, table_name: &str) {
+        if !self.hot_version_tables.contains_key(table_name) {
+            return;
+        }
+        self.hot_version_table_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(mut entry) = self.hot_version_tables.get_mut(table_name) {
+            let id = self.next_hot_table_id.fetch_add(1, Ordering::Relaxed);
+            if id == 0 {
+                let fresh = self.next_hot_table_id.fetch_add(1, Ordering::Relaxed).max(1);
+                *entry.value_mut() = fresh;
+                drop(entry);
+                self.clear_all_hot_materialized_versions();
+                return;
+            }
+            *entry.value_mut() = id;
+        }
+        self.hot_version_table_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     #[inline]
@@ -872,11 +1243,21 @@ impl SnapshotManager {
         ((table_id as usize)
             .wrapping_mul(0x9e37_79b9)
             .wrapping_add((row_id ^ (row_id >> 32)) as usize))
-            & 15
+            & 63
     }
 
     #[inline]
-    fn has_hot_materialized_version(&self, table_name: &str, row_id: u64) -> bool {
+    pub(crate) fn hot_version_epoch(&self) -> u64 {
+        self.hot_version_table_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn has_hot_version_table(&self, table_name: &str) -> bool {
+        self.hot_version_table_id(table_name).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_hot_materialized_version(&self, table_name: &str, row_id: u64) -> bool {
         let Some(table_id) = self.hot_version_table_id(table_name) else {
             return false;
         };
@@ -884,8 +1265,8 @@ impl SnapshotManager {
         let Some(shard) = self.hot_materialized_versions.get(idx) else {
             return false;
         };
-        let mut guard = shard.lock();
-        guard.get(&(table_id, row_id)).is_some()
+        let key = (table_id, row_id);
+        shard.read().peek(&key).is_some()
     }
 
     #[inline]
@@ -895,8 +1276,14 @@ impl SnapshotManager {
         let idx = Self::hot_version_shard_idx(table_id, row_id);
         if let Some(shard) = self.hot_materialized_versions.get(idx) {
             let key = (table_id, row_id);
-            let mut guard = shard.lock();
-            if guard.len() >= HOT_VERSION_SHARD_CAP && !guard.contains(&key) {
+            if shard.read().peek(&key).is_some() {
+                return;
+            }
+            let mut guard = shard.write();
+            if guard.peek(&key).is_some() {
+                return;
+            }
+            if guard.len() >= HOT_VERSION_SHARD_CAP {
                 guard.pop_lru();
             }
             guard.put(key, ());
@@ -910,14 +1297,18 @@ impl SnapshotManager {
         };
         let idx = Self::hot_version_shard_idx(table_id, row_id);
         if let Some(shard) = self.hot_materialized_versions.get(idx) {
-            shard.lock().pop(&(table_id, row_id));
+            let key = (table_id, row_id);
+            if shard.read().peek(&key).is_some() && shard.write().pop(&key).is_some() {
+                self.hot_version_table_epoch.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
 
     fn clear_all_hot_materialized_versions(&self) {
         for shard in &self.hot_materialized_versions {
-            shard.lock().clear();
+            shard.write().clear();
         }
+        self.hot_version_table_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Attach the engine's TDE key manager so the version chain and the fast
@@ -1183,7 +1574,7 @@ impl SnapshotManager {
         self.newest_snapshot_ts.fetch_max(timestamp, Ordering::AcqRel);
 
         // Store in-memory
-        let held = self.registry.write().publish(metadata.clone());
+        let held = self.registry.publish(metadata.clone());
 
         if self.persist_metadata {
             self.persist_snapshot_metadata(&metadata)?;
@@ -1292,11 +1683,10 @@ impl SnapshotManager {
         let mut best: Option<(i64, u64)> = None;
         let mut span = SnapshotSpan::default();
         let memory_answers = {
-            let registry = self.registry.read();
-            for metadata in registry.snapshots.values() {
+            self.registry.for_each_value(|metadata| {
                 span.add(metadata.wall_clock_unix_secs());
                 Self::closer_at_or_before(&mut best, metadata, target_secs);
-            }
+            });
             self.memory_answers(best)
         };
         if !memory_answers {
@@ -1392,12 +1782,11 @@ impl SnapshotManager {
                 let target_secs = i64::try_from(target_time).unwrap_or(i64::MAX);
                 let mut best_match: Option<u64> = None;
                 let (memory_empty, memory_answers) = {
-                    let registry = self.registry.read();
-                    for metadata in registry.snapshots.values() {
+                    self.registry.for_each_value(|metadata| {
                         Self::range_candidate(&mut best_match, metadata, target_secs, is_start);
-                    }
+                    });
                     (
-                        registry.snapshots.is_empty(),
+                        self.registry.is_empty(),
                         self.memory_answers_range(best_match, target_secs, is_start),
                     )
                 };
@@ -1434,7 +1823,7 @@ impl SnapshotManager {
     /// carries it, from the store's records when the in-memory map has let go
     /// of one that may be newer than the one it maps the id to.
     fn resolve_transaction(&self, txn_id: TransactionId) -> Result<u64> {
-        let mut found = self.registry.read().newest_of_transaction(txn_id);
+        let mut found = self.registry.newest_of_transaction(txn_id);
         if !self.memory_holds_every_snapshot_after(found) {
             let mut newer = |timestamp: u64| {
                 if found.is_none_or(|ts| timestamp > ts) {
@@ -1461,7 +1850,7 @@ impl SnapshotManager {
     /// Resolve SCN to snapshot timestamp (an SCN names one snapshot; from the
     /// store's records when the in-memory map has let go of it).
     pub fn resolve_scn(&self, scn: Scn) -> Result<u64> {
-        let mut found = self.registry.read().of_scn(scn);
+        let mut found = self.registry.of_scn(scn);
         if found.is_none() && self.evicted.any.load(Ordering::Acquire) {
             if self.id_index_trusted() {
                 found = self.newest_indexed_id(SnapshotId::Scn(scn))?;
@@ -1725,7 +2114,7 @@ impl SnapshotManager {
     /// Get current timestamp
     fn get_current_timestamp(&self) -> u64 {
         // Get the latest snapshot timestamp
-        self.registry.read().snapshots.keys().next_back().copied().unwrap_or(1)
+        self.registry.max_timestamp().unwrap_or(1)
     }
 
     /// R4.3: set the version-GC low watermark (highest horizon ever applied).
@@ -1767,7 +2156,7 @@ impl SnapshotManager {
     /// Used to seed the engine's logical timestamp counter at startup so
     /// timestamps stay monotonic across reopens.
     pub fn max_snapshot_timestamp(&self) -> Option<u64> {
-        self.registry.read().snapshots.keys().next_back().copied()
+        self.registry.max_timestamp()
     }
 
     /// R4.3: largest snapshot timestamp whose wall-clock registration time
@@ -1775,14 +2164,13 @@ impl SnapshotManager {
     /// half of the retention horizon's wall-clock → logical-ts mapping (the
     /// version GC's persisted time anchors are the other half).
     pub fn max_snapshot_ts_at_or_before_wallclock(&self, cutoff_unix_secs: i64) -> Option<u64> {
-        let registry = self.registry.read();
         let mut best: Option<u64> = None;
-        for metadata in registry.snapshots.values() {
+        self.registry.for_each_value(|metadata| {
             // W2.2(b): epoch-micros metadata, seconds granularity as before.
             if metadata.wall_clock_unix_secs() <= cutoff_unix_secs {
                 best = Some(best.map_or(metadata.timestamp, |b: u64| b.max(metadata.timestamp)));
             }
-        }
+        });
         best
     }
 
@@ -1895,6 +2283,9 @@ impl SnapshotManager {
         // uncached lookup leaves the fresh entry immediately stale (recomputed
         // next read) rather than served as current.
         let cache_gen = if self.cache_config.enabled {
+            if !self.snapshot_cache_armed.load(Ordering::Relaxed) {
+                self.snapshot_cache_armed.store(true, Ordering::SeqCst);
+            }
             let gen = self.table_cache_generation(table_name);
             let cache_key = (table_name.to_string(), row_id, snapshot_ts);
             if let Some((entry_gen, cached_value)) = self.snapshot_cache.get(&cache_key) {
@@ -2101,7 +2492,7 @@ impl SnapshotManager {
     pub(crate) fn invalidate_table_layout(&self, table_name: &str) {
         self.table_layouts_epoch.fetch_add(1, Ordering::AcqRel);
         self.table_layouts.remove(table_name);
-        self.clear_all_hot_materialized_versions();
+        self.invalidate_hot_version_table(table_name);
     }
 
     /// Spec R5.5: forget every table's loaded layout record.
@@ -2600,7 +2991,7 @@ impl SnapshotManager {
     /// engine's fast batch path; the `vmeta:` key itself is written inside that
     /// same `WriteBatch` for atomicity.
     pub(crate) fn record_copy_marker(&self, table_name: &str, first: u64, last: u64, ts: u64) {
-        self.clear_all_hot_materialized_versions();
+        self.invalidate_hot_version_table(table_name);
         self.copy_markers.insert(table_name, first, last, ts);
     }
 
@@ -2875,12 +3266,109 @@ impl SnapshotManager {
         before: &[u8],
     ) -> Result<()> {
         self.stage_row_pre_history_with_image(batch, table_name, row_id, timestamp, Some(before))?;
-        batch.put(format!("v:{table_name}:{row_id}:{timestamp}").as_bytes(), after);
-        batch.put(
-            version_index_key(table_name, row_id, timestamp).as_bytes(),
-            encode_version_index_value(timestamp, false),
-        );
+        self.stage_explicit_row_version_batch_only(batch, table_name, row_id, timestamp, after);
         Ok(())
+    }
+
+    /// Stage an explicit non-elided row version event (`v:` + `v_idx:`) without
+    /// re-probing pre-history (callers must have ensured `stage_row_pre_history_with_image`).
+    pub(crate) fn stage_explicit_row_version_batch_only(
+        &self,
+        batch: &mut WriteBatch,
+        table_name: &str,
+        row_id: u64,
+        timestamp: u64,
+        raw: &[u8],
+    ) {
+        let mut vkey_buf = [0u8; 128];
+        let mut rid_buf = itoa::Buffer::new();
+        let rid_bytes = rid_buf.format(row_id).as_bytes();
+        let mut ts_buf = itoa::Buffer::new();
+        let ts_bytes = ts_buf.format(timestamp).as_bytes();
+        let v_len = 2 + table_name.len() + 1 + rid_bytes.len() + 1 + ts_bytes.len();
+        if let Some(dst) = vkey_buf.get_mut(..v_len) {
+            let mut pos = 0usize;
+            if let Some(s) = dst.get_mut(pos..pos + 2) {
+                s.copy_from_slice(b"v:");
+            }
+            pos += 2;
+            if let Some(s) = dst.get_mut(pos..pos + table_name.len()) {
+                s.copy_from_slice(table_name.as_bytes());
+            }
+            pos += table_name.len();
+            if let Some(s) = dst.get_mut(pos) {
+                *s = b':';
+            }
+            pos += 1;
+            if let Some(s) = dst.get_mut(pos..pos + rid_bytes.len()) {
+                s.copy_from_slice(rid_bytes);
+            }
+            pos += rid_bytes.len();
+            if let Some(s) = dst.get_mut(pos) {
+                *s = b':';
+            }
+            pos += 1;
+            if let Some(s) = dst.get_mut(pos..pos + ts_bytes.len()) {
+                s.copy_from_slice(ts_bytes);
+            }
+            batch.put(dst, raw);
+        } else {
+            batch.put(format!("v:{table_name}:{row_id}:{timestamp}").as_bytes(), raw);
+        }
+
+        let mut rev_buf = itoa::Buffer::new();
+        let rev_bytes = rev_buf.format(u64::MAX - timestamp).as_bytes();
+        let vidx_len = 6 + table_name.len() + 1 + rid_bytes.len() + 1 + 20;
+        let mut vidx_buf = [0u8; 128];
+        if let Some(dst) = vidx_buf.get_mut(..vidx_len) {
+            let mut pos = 0usize;
+            if let Some(s) = dst.get_mut(pos..pos + 6) {
+                s.copy_from_slice(b"v_idx:");
+            }
+            pos += 6;
+            if let Some(s) = dst.get_mut(pos..pos + table_name.len()) {
+                s.copy_from_slice(table_name.as_bytes());
+            }
+            pos += table_name.len();
+            if let Some(s) = dst.get_mut(pos) {
+                *s = b':';
+            }
+            pos += 1;
+            if let Some(s) = dst.get_mut(pos..pos + rid_bytes.len()) {
+                s.copy_from_slice(rid_bytes);
+            }
+            pos += rid_bytes.len();
+            if let Some(s) = dst.get_mut(pos) {
+                *s = b':';
+            }
+            pos += 1;
+            let pad = 20usize.saturating_sub(rev_bytes.len());
+            if let Some(s) = dst.get_mut(pos..pos + pad) {
+                s.fill(b'0');
+            }
+            pos += pad;
+            if let Some(s) = dst.get_mut(pos..pos + rev_bytes.len()) {
+                s.copy_from_slice(rev_bytes);
+            }
+            batch.put(dst, encode_version_index_value(timestamp, false));
+        } else {
+            batch.put(
+                version_index_key(table_name, row_id, timestamp).as_bytes(),
+                encode_version_index_value(timestamp, false),
+            );
+        }
+    }
+
+    pub(crate) fn stage_explicit_row_version(
+        &self,
+        batch: &mut WriteBatch,
+        table_name: &str,
+        row_id: u64,
+        timestamp: u64,
+        raw: &[u8],
+    ) {
+        self.stage_explicit_row_version_batch_only(batch, table_name, row_id, timestamp, raw);
+        self.note_hot_materialized_version(table_name, row_id);
     }
 
     /// Spec R5.4 (F1.3): stage, beside a fast UPDATE's or DELETE's `data:` change in
@@ -3014,16 +3502,31 @@ impl SnapshotManager {
             } else {
                 self.current_row_history_image(table_name, row_id, image.as_ref())?
             };
-            batch.put(
-                format!("v:{table_name}:{row_id}:{event_ts}").as_bytes(),
-                logical.as_ref(),
-            );
-            batch.put(
-                version_index_key(table_name, row_id, event_ts).as_bytes(),
-                encode_version_index_value(event_ts, false),
-            );
+            self.stage_explicit_row_version_batch_only(batch, table_name, row_id, event_ts, logical.as_ref());
         }
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn allocate_snapshot_only(&self, timestamp: u64, lsn: Option<u64>) -> SnapshotMetadata {
+        self.allocate_snapshot_metadata(timestamp, lsn).0
+    }
+
+    #[inline]
+    pub(crate) fn write_staged_snapshot_to_batch(
+        &self,
+        batch: &mut WriteBatch,
+        metadata: &SnapshotMetadata,
+    ) -> Result<()> {
+        self.append_snapshot_metadata_to_batch(batch, metadata)
+    }
+
+    #[inline]
+    pub(crate) fn table_uses_side_storage_fast(&self, table: &str) -> Result<bool> {
+        match &self.current_row_history_codec {
+            Some(codec) => codec.table_uses_side_storage(table),
+            None => Ok(false),
+        }
     }
 
     /// Spec R5.4 (F1.5): stage the `snapshot:` record of `timestamp` into the batch of
@@ -3046,12 +3549,39 @@ impl SnapshotManager {
     /// `AS OF` resolves to it from now on, as after [`Self::register_snapshot`].
     pub(crate) fn publish_staged_snapshot(&self, metadata: SnapshotMetadata) {
         self.newest_snapshot_ts.fetch_max(metadata.timestamp, Ordering::AcqRel);
-        let held = self.registry.write().publish(metadata);
+        let held = self.registry.publish(metadata);
         if self.gc_config.auto_gc_enabled {
             if let Err(e) = self.gc_if_needed(held) {
                 tracing::warn!("snapshot GC failed: {}", e);
             }
         }
+    }
+
+    /// Publish a cohort of staged snapshots across shards without running GC inline.
+    pub(crate) fn publish_staged_snapshots_batch_no_gc(&self, items: &[SnapshotMetadata]) -> usize {
+        if items.is_empty() {
+            return 0;
+        }
+        let Some(max_ts) = items.iter().map(|m| m.timestamp).max() else {
+            return 0;
+        };
+        self.newest_snapshot_ts.fetch_max(max_ts, Ordering::AcqRel);
+        self.registry.publish_batch(items)
+    }
+
+    /// Run snapshot GC if the registry count exceeded the trigger (intended after cohort publish).
+    pub(crate) fn maybe_gc_after_publish(&self, held: usize) {
+        if self.gc_config.auto_gc_enabled && held > self.gc_trigger() {
+            if let Err(e) = self.gc_if_needed(held) {
+                tracing::warn!("snapshot GC failed: {}", e);
+            }
+        }
+    }
+
+    /// Publish a cohort of staged snapshots under one registry write lock.
+    pub(crate) fn publish_staged_snapshots_batch(&self, items: &[SnapshotMetadata]) {
+        let held = self.publish_staged_snapshots_batch_no_gc(items);
+        self.maybe_gc_after_publish(held);
     }
 
     /// Stage the `snapshot:` record of a rewrite's one timestamp in its group, so
@@ -3198,10 +3728,9 @@ impl SnapshotManager {
     }
 
     fn put_snapshot_indexes_only(batch: &mut WriteBatch, metadata: &SnapshotMetadata) {
-        batch.put(
-            snapshot_index_key_of(metadata).as_bytes(),
-            snapshot_index_value(metadata),
-        );
+        let wall_secs = u64::try_from(metadata.wall_clock_unix_secs()).unwrap_or(0);
+        let idx_key = write_snapshot_index_key_buf(wall_secs, metadata.timestamp);
+        batch.put(idx_key, snapshot_index_value(metadata));
         put_snapshot_id_indexes(batch, metadata);
     }
 
@@ -3219,7 +3748,7 @@ impl SnapshotManager {
             (timestamp, txn_id, scn),
             "a version's snapshot is published under the ids it was allocated"
         );
-        let held = self.registry.write().publish(metadata.clone());
+        let held = self.registry.publish(metadata.clone());
         self.invalidate_cache_for_row(table_name, row_id);
 
         if self.gc_config.auto_gc_enabled {
@@ -3239,8 +3768,14 @@ impl SnapshotManager {
     /// safe over-approximation of the former per-(table,row) removal): it can
     /// only cost extra recomputation, never serve stale data. `row_id` is no
     /// longer needed but the signature is kept for the existing call sites.
+    /// True once at least one snapshot read has armed `snapshot_cache`.
+    #[inline]
+    pub(crate) fn is_snapshot_cache_armed(&self) -> bool {
+        self.cache_config.enabled && self.snapshot_cache_armed.load(Ordering::Acquire)
+    }
+
     fn invalidate_cache_for_row(&self, table_name: &str, _row_id: u64) {
-        if !self.cache_config.enabled {
+        if !self.is_snapshot_cache_armed() {
             return;
         }
         self.bump_table_cache_generation(table_name);
@@ -3257,6 +3792,10 @@ impl SnapshotManager {
     /// W2.2(c): advance a table's snapshot-cache generation, invalidating every
     /// entry cached at an earlier generation on its next read.
     fn bump_table_cache_generation(&self, table_name: &str) {
+        if let Some(g) = self.snapshot_cache_gen.get(table_name) {
+            g.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.snapshot_cache_gen
             .entry(table_name.to_string())
             .or_insert_with(|| AtomicU64::new(0))
@@ -3332,11 +3871,11 @@ impl SnapshotManager {
     /// entry without one.
     pub fn gc_old_snapshots(&self) -> Result<usize> {
         let _pass = self.gc_pass.lock();
-        self.gc_pass_holding()
+        self.gc_pass_holding(true)
     }
 
     /// One GC pass; the caller holds `gc_pass`.
-    fn gc_pass_holding(&self) -> Result<usize> {
+    fn gc_pass_holding(&self, flush_in_memory_tail: bool) -> Result<usize> {
         let now_secs = Utc::now().timestamp();
         let min_retention = i64::try_from(self.gc_config.min_retention_seconds).unwrap_or(i64::MAX);
         let watermark = self.gc_low_watermark();
@@ -3347,35 +3886,13 @@ impl SnapshotManager {
                 && now_secs.saturating_sub(metadata.wall_clock_unix_secs()) > min_retention
         };
 
-        // In memory, in steps: each takes the registry's lock for a few entries
-        // and gives it back, so the writers publishing their snapshots meanwhile
-        // wait for one step at most. Expired snapshots are below the watermark.
-        let mut removed = Vec::new();
-        if watermark > 0 {
-            let mut from = 0;
-            loop {
-                let mut registry = self.registry.write();
-                let mut leaving = Vec::new();
-                let mut next = None;
-                for (visited, (ts, metadata)) in registry.snapshots.range(from..watermark).enumerate() {
-                    if visited == GC_STEP {
-                        next = Some(*ts);
-                        break;
-                    }
-                    if expired(metadata) {
-                        leaving.push(*ts);
-                    }
-                }
-                let gone: Vec<SnapshotMetadata> =
-                    leaving.iter().filter_map(|ts| registry.snapshots.remove(ts)).collect();
-                drop(registry);
-                removed.extend(gone);
-                match next {
-                    Some(ts) => from = ts,
-                    None => break,
-                }
-            }
-        }
+        // In memory, in shard steps: each shard takes its own lock for at most
+        // GC_STEP entries so concurrent commits to other shards stay unblocked.
+        let removed = if watermark > 0 {
+            self.registry.drain_expired_below(watermark, &expired)
+        } else {
+            Vec::new()
+        };
         // If we're still over the limit, the oldest eligible leave memory only.
         let count = removed.len() + self.evict_beyond_limit()?;
 
@@ -3384,12 +3901,21 @@ impl SnapshotManager {
         let mut delete_batch = WriteBatch::default();
         if self.persist_metadata {
             for metadata in &removed {
-                delete_batch.delete(format!("snapshot:{}", metadata.timestamp).as_bytes());
+                let (sk, sk_len) = put_prefixed_u64_key(b"snapshot:", metadata.timestamp);
+                if let Some(slice) = sk.get(..sk_len) {
+                    delete_batch.delete(slice);
+                }
                 // The legacy id-map records of databases written by older
                 // versions: nothing reads them (recovery rebuilds the maps
                 // from `snapshot:` alone), so they go with the snapshot.
-                delete_batch.delete(format!("txn_map:{}", metadata.transaction_id).as_bytes());
-                delete_batch.delete(format!("scn_map:{}", metadata.scn).as_bytes());
+                let (tk, tk_len) = put_prefixed_u64_key(b"txn_map:", metadata.transaction_id);
+                if let Some(slice) = tk.get(..tk_len) {
+                    delete_batch.delete(slice);
+                }
+                let (ck, ck_len) = put_prefixed_u64_key(b"scn_map:", metadata.scn);
+                if let Some(slice) = ck.get(..ck_len) {
+                    delete_batch.delete(slice);
+                }
                 delete_snapshot_indexes(&mut delete_batch, metadata);
                 // Note: We don't delete the versioned data (v:*) here
                 // That would require a separate GC pass to avoid breaking
@@ -3403,6 +3929,8 @@ impl SnapshotManager {
         let swept = if (self.persist_metadata || self.non_durable_writes)
             && watermark > 0
             && self.evicted.any.load(Ordering::Acquire)
+            && (flush_in_memory_tail
+                || now_secs.saturating_sub(self.evicted.min_wall_secs.load(Ordering::Acquire)) > min_retention)
         {
             let budget = self.gc_config.max_snapshots.clamp(1, 1000).saturating_mul(2);
             self.sweep_expired_records(&mut delete_batch, expired, budget)?
@@ -3415,21 +3943,14 @@ impl SnapshotManager {
         // un-indexed in-memory tail snapshots so the durable markers cover every
         // retained snapshot on disk (including for physical standby checkpoints).
         let mut marker_ts = self.evicted.through_ts.load(Ordering::Acquire);
-        if self.persist_metadata {
-            let tail: Vec<SnapshotMetadata> = self
-                .registry
-                .read()
-                .snapshots
-                .values()
-                .filter(|m| m.timestamp > marker_ts)
-                .cloned()
-                .collect();
+        if flush_in_memory_tail && self.persist_metadata {
+            let tail = self.registry.collect_sorted_after(marker_ts);
             for metadata in &tail {
                 Self::put_snapshot_indexes_only(&mut delete_batch, metadata);
                 marker_ts = marker_ts.max(metadata.timestamp);
             }
         }
-        let write_markers = self.persist_metadata && marker_ts > 0;
+        let write_markers = flush_in_memory_tail && self.persist_metadata && marker_ts > 0;
         if write_markers {
             let through = marker_ts.to_be_bytes();
             delete_batch.put(SNAPSHOT_INDEX_MARKER, through);
@@ -3449,69 +3970,49 @@ impl SnapshotManager {
     /// when this starts, a step at a time. Returns how many went. The caller
     /// holds `gc_pass`: two of these at once would each take the excess.
     fn evict_beyond_limit(&self) -> Result<usize> {
-        let mut excess = None;
-        let mut from = 0;
-        let mut evicted = 0;
+        let all_records = self
+            .registry
+            .collect_oldest_excess_gc_eligible(self.gc_config.max_snapshots);
+        if all_records.is_empty() {
+            return Ok(0);
+        }
         let write_records = self.non_durable_writes && !self.persist_metadata;
         let write_indexes = self.persist_metadata;
-        loop {
-            let (step, records, next) = {
-                let registry = self.registry.read();
-                let excess = *excess
-                    .get_or_insert_with(|| registry.snapshots.len().saturating_sub(self.gc_config.max_snapshots));
-                let mut step = Vec::new();
-                let mut next = None;
-                for (visited, (ts, metadata)) in registry.snapshots.range(from..).enumerate() {
-                    if visited == GC_STEP || evicted + step.len() == excess {
-                        next = Some(*ts);
-                        break;
-                    }
-                    if metadata.gc_eligible {
-                        step.push(*ts);
-                    }
-                }
-                let records: Vec<SnapshotMetadata> = if write_records || write_indexes {
-                    step.iter()
-                        .filter_map(|ts| registry.snapshots.get(ts).cloned())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (step, records, next)
-            };
-            if write_records {
-                self.keep_records_of_evicted(&records)?;
-            } else if write_indexes {
-                self.keep_indexes_of_evicted(&records)?;
-            }
-            self.evict_from_memory(&mut self.registry.write(), &step);
-            evicted += step.len();
-            match (next, excess) {
-                (Some(ts), Some(excess)) if evicted < excess => from = ts,
-                _ => return Ok(evicted),
-            }
+        if write_records {
+            self.keep_records_of_evicted(&all_records)?;
+        } else if write_indexes {
+            self.keep_indexes_of_evicted(&all_records)?;
         }
+        let all_steps: Vec<u64> = all_records.iter().map(|m| m.timestamp).collect();
+        for chunk in all_steps.chunks(GC_STEP) {
+            self.evict_from_memory(chunk);
+        }
+        Ok(all_steps.len())
     }
 
     fn keep_indexes_of_evicted(&self, records: &[SnapshotMetadata]) -> Result<()> {
+        const INDEX_EVICT_BATCH: usize = 4_096;
         if records.is_empty() {
             return Ok(());
         }
-        let mut batch = WriteBatch::default();
-        let mut max_ts = 0u64;
-        for metadata in records {
-            Self::put_snapshot_indexes_only(&mut batch, metadata);
-            max_ts = max_ts.max(metadata.timestamp);
-        }
-        let through = self.evicted.through_ts.load(Ordering::Acquire).max(max_ts);
-        if through > 0 {
-            let bytes = through.to_be_bytes();
-            batch.put(SNAPSHOT_INDEX_MARKER, bytes);
-            if self.id_index_trusted() {
-                batch.put(SNAPSHOT_ID_INDEX_MARKER, bytes);
+        let mut through = self.evicted.through_ts.load(Ordering::Acquire);
+        let id_trusted = self.id_index_trusted();
+        for chunk in records.chunks(INDEX_EVICT_BATCH) {
+            let mut batch = WriteBatch::default();
+            for metadata in chunk {
+                Self::put_snapshot_indexes_only(&mut batch, metadata);
+                through = through.max(metadata.timestamp);
             }
+            if through > 0 {
+                let bytes = through.to_be_bytes();
+                batch.put(SNAPSHOT_INDEX_MARKER, bytes);
+                if id_trusted {
+                    batch.put(SNAPSHOT_ID_INDEX_MARKER, bytes);
+                }
+            }
+            self.write_batch(batch, "Failed to write deferred index keys of evicted snapshots")?;
         }
-        self.write_batch(batch, "Failed to write deferred index keys of evicted snapshots")
+        Ok(())
     }
 
     /// A memory-only database writes no record as it registers a snapshot: it
@@ -3534,19 +4035,15 @@ impl SnapshotManager {
     /// has just written them ([`Self::keep_records_of_evicted`]).
     /// The watermarks move before any entry goes: a lookup that misses an
     /// entry must see them.
-    fn evict_from_memory(&self, registry: &mut SnapshotRegistry, evict: &[u64]) {
+    fn evict_from_memory(&self, evict: &[u64]) {
         if evict.is_empty() {
             return;
         }
-        for metadata in evict.iter().filter_map(|ts| registry.snapshots.get(ts)) {
-            self.note_evicted(metadata);
-        }
-        // An id that named an evicted snapshot now names its newest one still
-        // in memory (`SnapshotRegistry::newest_of_transaction`). A lookup checks
-        // that against the watermarks and walks the records when an evicted
-        // snapshot may be newer (`resolve_transaction`).
         for ts in evict {
-            registry.snapshots.remove(ts);
+            if let Some(metadata) = self.registry.get(*ts) {
+                self.note_evicted(&metadata);
+                self.registry.remove(*ts);
+            }
         }
     }
 
@@ -3554,9 +4051,9 @@ impl SnapshotManager {
     /// the store keeps while the in-memory map does not hold it.
     fn note_evicted(&self, metadata: &SnapshotMetadata) {
         self.evicted.through_ts.fetch_max(metadata.timestamp, Ordering::AcqRel);
-        self.evicted
-            .max_wall_secs
-            .fetch_max(metadata.wall_clock_unix_secs(), Ordering::AcqRel);
+        let wall_secs = metadata.wall_clock_unix_secs();
+        self.evicted.min_wall_secs.fetch_min(wall_secs, Ordering::AcqRel);
+        self.evicted.max_wall_secs.fetch_max(wall_secs, Ordering::AcqRel);
         self.evicted.any.store(true, Ordering::Release);
     }
 
@@ -3606,24 +4103,64 @@ impl SnapshotManager {
             let Some(metadata) = deserialize_snapshot_metadata(&value) else {
                 continue;
             };
-            if !expired(&metadata) || self.registry.read().snapshots.contains_key(&metadata.timestamp) {
+            if !expired(&metadata) || self.registry.contains_key(metadata.timestamp) {
                 continue;
             }
             batch.delete(&key);
             // The legacy id-map records go with it, as in the age pass, and its
             // index key.
-            batch.delete(format!("txn_map:{}", metadata.transaction_id).as_bytes());
-            batch.delete(format!("scn_map:{}", metadata.scn).as_bytes());
+            let (tk, tk_len) = put_prefixed_u64_key(b"txn_map:", metadata.transaction_id);
+            if let Some(slice) = tk.get(..tk_len) {
+                batch.delete(slice);
+            }
+            let (ck, ck_len) = put_prefixed_u64_key(b"scn_map:", metadata.scn);
+            if let Some(slice) = ck.get(..ck_len) {
+                batch.delete(slice);
+            }
             delete_snapshot_indexes(batch, &metadata);
             staged = true;
         }
         Ok(staged)
     }
 
+    #[inline]
+    pub(crate) fn is_gc_due(&self, held: usize) -> bool {
+        self.gc_config.auto_gc_enabled && held > self.gc_trigger()
+    }
+
+    #[inline]
+    pub(crate) fn try_claim_background_gc(&self, held: usize) -> bool {
+        self.is_gc_due(held)
+            && !self.gc_pass.is_locked()
+            && self
+                .gc_scheduled
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    pub(crate) fn run_gc_if_needed_background(&self, held: usize) {
+        struct ResetBoolGuard<'a>(&'a AtomicBool);
+        impl Drop for ResetBoolGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _scheduled_guard = ResetBoolGuard(&self.gc_scheduled);
+        if !self.is_gc_due(held) {
+            return;
+        }
+        let Some(_pass) = self.gc_pass.try_lock() else {
+            return;
+        };
+        if let Err(e) = self.gc_pass_holding(false) {
+            tracing::warn!("snapshot GC failed: {}", e);
+        }
+    }
+
     /// The in-memory map size past which GC runs: `max_snapshots` plus a slack
     /// of as many again, at most 1000, so GC runs once per slack registrations.
     fn gc_trigger(&self) -> usize {
-        let slack = self.gc_config.max_snapshots.clamp(1, 1000);
+        let slack = self.gc_config.max_snapshots.clamp(1, 65_536);
         self.gc_config.max_snapshots.saturating_add(slack)
     }
 
@@ -3643,9 +4180,9 @@ impl SnapshotManager {
         // registration is a bounded write on the async worker, the pass leaves
         // the worker (`runtime_offload::WorkerWrite`).
         if crate::runtime_offload::in_worker_write() {
-            crate::runtime_offload::off_worker(|| self.gc_pass_holding())?;
+            crate::runtime_offload::off_worker(|| self.gc_pass_holding(false))?;
         } else {
-            self.gc_pass_holding()?;
+            self.gc_pass_holding(false)?;
         }
         Ok(())
     }
@@ -3665,7 +4202,7 @@ impl SnapshotManager {
 
     /// Get snapshot metadata
     pub fn get_snapshot_metadata(&self, timestamp: u64) -> Option<SnapshotMetadata> {
-        self.registry.read().snapshots.get(&timestamp).cloned()
+        self.registry.get(timestamp)
     }
 
     /// Has a snapshot newer than `timestamp` been registered?
@@ -3686,7 +4223,7 @@ impl SnapshotManager {
     /// How many snapshots the in-memory map holds: all of them until it lets
     /// some go by count (`has_snapshots_beyond_memory`), the newest after.
     pub fn snapshot_count(&self) -> usize {
-        self.registry.read().snapshots.len()
+        self.registry.len()
     }
 
     /// List the snapshots the in-memory map holds, oldest first: every one
@@ -3696,10 +4233,7 @@ impl SnapshotManager {
     /// ([`Self::has_snapshots_beyond_memory`]). `AS OF` reaches the older
     /// ones through their records.
     pub fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>> {
-        let registry = self.registry.read();
-        let mut result: Vec<_> = registry.snapshots.values().cloned().collect();
-        result.sort_by_key(|s| s.timestamp);
-        Ok(result)
+        Ok(self.registry.collect_sorted())
     }
 
     /// Load existing snapshots from disk (for recovery)
@@ -3740,107 +4274,115 @@ impl SnapshotManager {
         // is not evidence that those future records will be indexed.
         let mut unindexed = !self.persist_metadata && marker.is_none();
         let mut ids_unindexed = !self.persist_metadata && id_marker.is_none();
-        // A scan across every key prefix must be a total-order iterator. The
-        // engine's store has a 5-byte prefix extractor, and a prefix-mode
-        // iterator is defined only within one prefix: when it steps onto a key
-        // a range tombstone covers, RocksDB re-seeks the older files to the
-        // tombstone's end, and the prefix filter of a file holding no key with
-        // that prefix invalidates the file's iterator. Every later key of that
-        // file — `snapshot:` and `vmeta:` records among them — was then
-        // silently missing from recovery.
-        let mut read = ReadOptions::default();
-        read.set_total_order_seek(true);
-        let iter = self.db.iterator_opt(rocksdb::IteratorMode::Start, read);
+        // Bounds keep startup proportional to `vmeta:` + `snapshot:` metadata instead
+        // of scanning multi-GB `data:` / `v:` / `v_idx:` payload prefixes, while
+        // `total_order_seek(true)` prevents prefix-bloom / range-tombstone misses.
+        let vmeta_prefix = crate::storage::copy_marker::VMETA_PREFIX.as_bytes();
+        let mut vmeta_read = ReadOptions::default();
+        vmeta_read.set_total_order_seek(true);
+        vmeta_read.set_iterate_upper_bound(b"vmeta;");
+        let vmeta_iter = self.db.iterator_opt(
+            rocksdb::IteratorMode::From(vmeta_prefix, rocksdb::Direction::Forward),
+            vmeta_read,
+        );
+        for item in vmeta_iter {
+            let (key, value) = item.map_err(|e| Error::storage(format!("Iterator error during recovery: {}", e)))?;
+            if !key.starts_with(vmeta_prefix) {
+                break;
+            }
+            if strict {
+                self.copy_markers.load_record_strict(&key, &value)?;
+            } else {
+                self.copy_markers.load_record(&key, &value);
+            }
+        }
+
+        let snap_prefix = b"snapshot:";
+        let mut snap_read = ReadOptions::default();
+        snap_read.set_total_order_seek(true);
+        snap_read.set_iterate_upper_bound(b"snapshot;");
+        let iter = self.db.iterator_opt(
+            rocksdb::IteratorMode::From(snap_prefix, rocksdb::Direction::Forward),
+            snap_read,
+        );
 
         for item in iter {
             let (key, value) = item.map_err(|e| Error::storage(format!("Iterator error during recovery: {}", e)))?;
-
-            // Item #2: rebuild the in-memory COPY marker index from the durable
-            // `vmeta:` records in the same scan (crash-safe resume — a marker
-            // outlives the process, so AS-OF visibility survives restart).
-            if key.starts_with(crate::storage::copy_marker::VMETA_PREFIX.as_bytes()) {
-                if strict {
-                    self.copy_markers.load_record_strict(&key, &value)?;
-                } else {
-                    self.copy_markers.load_record(&key, &value);
-                }
-                continue;
+            if !key.starts_with(snap_prefix) {
+                break;
             }
-
-            if strict && key.starts_with(b"snapshot:") && std::str::from_utf8(&key).is_err() {
+            if strict && std::str::from_utf8(&key).is_err() {
                 return Err(Error::storage("malformed snapshot metadata key"));
             }
             if let Ok(key_str) = std::str::from_utf8(&key) {
-                if key_str.starts_with("snapshot:") {
-                    if let Some(metadata) = Self::decode_snapshot_record(key_str, &value, strict)? {
-                        self.advance_counters(&metadata);
-                        newest_ts = newest_ts.max(metadata.timestamp);
-                        let needs_wall = marker.is_none_or(|indexed| metadata.timestamp > indexed);
-                        let needs_ids = id_marker.is_none_or(|indexed| metadata.timestamp > indexed);
-                        if needs_wall || needs_ids {
-                            match reindex.as_mut() {
-                                Some(batch) => {
-                                    if needs_wall {
-                                        batch.put(
-                                            snapshot_index_key_of(&metadata).as_bytes(),
-                                            snapshot_index_value(&metadata),
-                                        );
-                                    }
-                                    if needs_ids {
-                                        put_snapshot_id_indexes(batch, &metadata);
-                                    }
-                                    reindexed += 1;
+                if let Some(metadata) = Self::decode_snapshot_record(key_str, &value, strict)? {
+                    self.advance_counters(&metadata);
+                    newest_ts = newest_ts.max(metadata.timestamp);
+                    let needs_wall = marker.is_none_or(|indexed| metadata.timestamp > indexed);
+                    let needs_ids = id_marker.is_none_or(|indexed| metadata.timestamp > indexed);
+                    if needs_wall || needs_ids {
+                        match reindex.as_mut() {
+                            Some(batch) => {
+                                if needs_wall {
+                                    batch.put(
+                                        snapshot_index_key_of(&metadata).as_bytes(),
+                                        snapshot_index_value(&metadata),
+                                    );
                                 }
-                                None => {
-                                    // Read-only physical image: verify whether a tail
-                                    // snapshot above `marker` / `id_marker` already had
-                                    // its deferred index keys flushed before checkpoint.
-                                    if needs_wall {
-                                        let has_wall = self
-                                            .db
-                                            .get(snapshot_index_key_of(&metadata).as_bytes())
-                                            .map_err(|e| Error::storage(format!("Snapshot index check error: {e}")))?
-                                            .is_some();
-                                        if !has_wall {
-                                            unindexed = true;
-                                        }
-                                    }
-                                    if needs_ids {
-                                        let has_scn = self
-                                            .db
-                                            .get(SnapshotId::Scn(metadata.scn).key(metadata.timestamp).as_bytes())
-                                            .map_err(|e| Error::storage(format!("Snapshot ID index check error: {e}")))?
-                                            .is_some();
-                                        if !has_scn {
-                                            ids_unindexed = true;
-                                        }
-                                    }
+                                if needs_ids {
+                                    put_snapshot_id_indexes(batch, &metadata);
                                 }
+                                reindexed += 1;
                             }
-                            if reindexed >= 4096 {
-                                reindexed = 0;
-                                if let Some(batch) = reindex.as_mut() {
-                                    let full = std::mem::take(batch);
-                                    if self.write_batch(full, "Failed to index snapshot records").is_err() {
-                                        reindex = None;
+                            None => {
+                                // Read-only physical image: verify whether a tail
+                                // snapshot above `marker` / `id_marker` already had
+                                // its deferred index keys flushed before checkpoint.
+                                if needs_wall {
+                                    let has_wall = self
+                                        .db
+                                        .get(snapshot_index_key_of(&metadata).as_bytes())
+                                        .map_err(|e| Error::storage(format!("Snapshot index check error: {e}")))?
+                                        .is_some();
+                                    if !has_wall {
                                         unindexed = true;
+                                    }
+                                }
+                                if needs_ids {
+                                    let has_scn = self
+                                        .db
+                                        .get(SnapshotId::Scn(metadata.scn).key(metadata.timestamp).as_bytes())
+                                        .map_err(|e| Error::storage(format!("Snapshot ID index check error: {e}")))?
+                                        .is_some();
+                                    if !has_scn {
                                         ids_unindexed = true;
                                     }
                                 }
                             }
                         }
-                        newest.insert(metadata.timestamp, metadata);
-                        if newest.len() > keep {
-                            if let Some((_, older)) = newest.pop_first() {
-                                if reindex.is_none() {
-                                    unindexed |= marker.is_none_or(|indexed| older.timestamp > indexed);
-                                    ids_unindexed |= id_marker.is_none_or(|indexed| older.timestamp > indexed);
+                        if reindexed >= 4096 {
+                            reindexed = 0;
+                            if let Some(batch) = reindex.as_mut() {
+                                let full = std::mem::take(batch);
+                                if self.write_batch(full, "Failed to index snapshot records").is_err() {
+                                    reindex = None;
+                                    unindexed = true;
+                                    ids_unindexed = true;
                                 }
-                                self.note_evicted(&older);
                             }
                         }
-                        count += 1;
                     }
+                    newest.insert(metadata.timestamp, metadata);
+                    if newest.len() > keep {
+                        if let Some((_, older)) = newest.pop_first() {
+                            if reindex.is_none() {
+                                unindexed |= marker.is_none_or(|indexed| older.timestamp > indexed);
+                                ids_unindexed |= id_marker.is_none_or(|indexed| older.timestamp > indexed);
+                            }
+                            self.note_evicted(&older);
+                        }
+                    }
+                    count += 1;
                 }
             }
         }
@@ -3918,7 +4460,7 @@ impl SnapshotManager {
     /// of [`Self::recover_snapshots_with_policy`].
     /// Returns how many snapshots the registry now holds.
     fn publish_snapshot_metadata(&self, metadata: SnapshotMetadata) -> usize {
-        let held = self.registry.write().publish(metadata.clone());
+        let held = self.registry.publish(metadata.clone());
         self.advance_counters(&metadata);
         held
     }
@@ -3961,10 +4503,9 @@ impl SnapshotManager {
     /// that carries it, as after GC ([`SnapshotRegistry::newest_of_transaction`]).
     #[cfg_attr(not(feature = "ha-tier1"), allow(dead_code))]
     pub(crate) fn forget_snapshots(&self, timestamps: &[u64]) -> usize {
-        let mut registry = self.registry.write();
         timestamps
             .iter()
-            .filter(|timestamp| registry.snapshots.remove(timestamp).is_some())
+            .filter(|timestamp| self.registry.remove(**timestamp).is_some())
             .count()
     }
 
@@ -4394,14 +4935,8 @@ mod tests {
         let manager = SnapshotManager::with_gc_config(Arc::clone(&db), WriteGate::open(), gc_config());
         manager.register_snapshot_with_lsn(100, 7).unwrap();
         manager.register_snapshot_with_lsn(200, 7).unwrap();
-        manager.registry.write().snapshots.get_mut(&100).unwrap().gc_eligible = false;
-        manager
-            .registry
-            .write()
-            .snapshots
-            .get_mut(&200)
-            .unwrap()
-            .wall_clock_micros = 0;
+        manager.registry.update_for_test(100, |m| m.gc_eligible = false);
+        manager.registry.update_for_test(200, |m| m.wall_clock_micros = 0);
         manager.set_gc_low_watermark(201);
         let shared_scn = manager.get_snapshot_metadata(200).unwrap().scn;
         assert_eq!(manager.gc_old_snapshots().unwrap(), 1);
@@ -4919,7 +5454,7 @@ mod tests {
         }
         manager.gc_old_snapshots().unwrap();
         assert!(
-            manager.registry.read().newest_of_transaction(42).is_none(),
+            manager.registry.newest_of_transaction(42).is_none(),
             "every occurrence left memory"
         );
         manager.evicted.records_read.store(0, Ordering::Relaxed);
@@ -5010,8 +5545,8 @@ mod tests {
         seed_dated_snapshots(&manager, 10);
         manager.gc_old_snapshots().unwrap();
         assert!(manager.id_index_trusted());
-        assert!(manager.registry.read().of_scn(3).is_none());
-        assert!(manager.registry.read().newest_of_transaction(3).is_none());
+        assert!(manager.registry.of_scn(3).is_none());
+        assert!(manager.registry.newest_of_transaction(3).is_none());
         assert_eq!(manager.resolve_scn(3).unwrap(), 300);
         for id in [SnapshotId::Scn(3), SnapshotId::Transaction(3)] {
             // Both timestamps and the key shape are valid, but snapshot 400

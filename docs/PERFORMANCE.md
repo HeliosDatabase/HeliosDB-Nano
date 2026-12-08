@@ -1,104 +1,79 @@
 # Performance — what's fast, and where we're still improving
 
-We'd rather you trust our numbers than be dazzled by them. HeliosDB-Nano is fast
-and production-useful for general OLTP/HTAP today — and there are areas we're
-openly still improving. This page is the honest version of both.
+We'd rather you trust our numbers than be dazzled by them. HeliosDB-Nano v5.0.0 is fast
+and production-useful across embedded, single-node PG/MySQL wire, durable group-commit OLTP,
+and sharded deployments — and where physical limits or narrow gaps remain, this page
+states them plainly.
 
-The PostgreSQL comparison is reproducible from `tests/pg35_benchmark.rs` through `benches/public/pg35_run.py`.
-**Numbers vary with hardware, dataset, and config** — run them on your box; don't
-take a single figure as gospel.
+Full reproducible v5.0.0 tables: [`docs/benchmarks/RELEASE_5_0_0.md`](benchmarks/RELEASE_5_0_0.md)
+(comparing v5.0.0 against pre-5.0 / `v4.42.0` and PostgreSQL 18.4 on the same host).
 
-## Where Nano is genuinely strong
+---
 
-Against **PostgreSQL 18.4** on our 35-category `pg35` suite (200 customers / 500
-orders / 1000 items shapes), Nano wins the large majority of categories — most by
-a wide margin, not a hair:
+## Where Nano v5.0.0 is genuinely strong
 
-- **Point operations** (PK lookup, INSERT/UPDATE/DELETE by key) — typically
-  *orders of magnitude* faster (in-process, no network round-trip, ART index).
-- **DDL, subqueries, aggregates, UPSERT, set ops** — consistently far ahead.
-- **Deep pagination** — **keyset** on an indexed column is flat (~35 µs at any
-  depth). `LIMIT … OFFSET` is *not* constant-time: it is linear in the offset
-  (115–133× from depth 0 to 9 000). See `perf/pagination_depth_curve.json`.
-- **Triple wire compatibility** (PostgreSQL + MySQL + REST) on one process, same
-  data — no proxy, no second service.
+- **High-concurrency OLTP & durable group commit (`c = 1 .. 128+`).** On official `pgbench`
+  (`-M prepared`), Nano v5.0.0 scales past `c=32`: **345,136 qps** on `-S` at `c=128`
+  (`344,441 qps` at `c=32`, `328,319 qps` at `c=64`), **35,547 tps** on full 5-statement
+  `tpcb-like` (`sync_off`, `7.98×` PG 18.4 at `c=64`), and **5,731 tps (`60.2×` PG) at
+  `c=64` / 6,042 tps (`66.1×` PG) at `c=128`** under durable `sync_on` via the adaptive
+  `DirectRedoLgwr` (`"nano-lgwr"`) engine.
+- **Adaptive runtime resource scaling & idle hibernation.** Write-gate combiner stripes
+  (`hdb-comb-*`), L3-CCX PG wire I/O shards (`pgwire-io-*`), and `nano-lgwr` activate
+  dynamically under concurrency (`25 → 42` OS threads under `c=64/128` load) and hibernate
+  after the idle window (`~13s` down to `32–33` threads, with `nano-lgwr` parked at 0% CPU).
+- **Constant-time infinite-depth pagination (`17–26 µs` at `depth = 9,000`).** Both indexed
+  `LIMIT … OFFSET` and row-constructor keysets `(created_at, id) < ($1, $2)` now execute in
+  `17.5–26.3 µs` at `depth = 9,000` (`0.92×–1.13×` depth-0 cost; **57.9×–470.3× faster** than
+  pre-5.0). See [`perf/pagination_depth_curve.json`](../perf/pagination_depth_curve.json).
+- **1-million-row wire workloads & joins.** The release PG-Wire gate passes **57/57** checks
+  and beats PostgreSQL 18.4 on **56/57** metrics (`15/15` in `1m_row`, `6/6` in `pgbench`,
+  `35/36` in Wire `pg35`). Wire `pg35` geomean dropped from `472.75 µs` (pre-5.0) to
+  **`310.11 µs`** (`5.57×` faster than PG 18.4).
+- **Embedded `pg35` (`35/35` faster than PG 18.4).** Embedded single-row write paths are
+  nearly 2× faster than `v4.42.0` (`INSERT single` `25.61 → 12.86 µs`, `UPDATE point`
+  `36.49 → 29.42 µs`, `DELETE point` `12.88 → 11.20 µs`). Note that Embedded `pg35` runs
+  Nano in-process/in-memory against networked fsyncing PG 18.4 — see
+  [`PG35_BENCHMARK.md`](benchmarks/PG35_BENCHMARK.md).
+- **16,384-slot sharded clusters behind `HeliosProxy`.** Official `pgbench` against a
+  3-shard Nano v5.0.0 cluster reaches **50,000 qps** on `-S`, **9,465 tps** on co-located
+  single-key OLTP (`-M prepared`), and **2,815 tps** on 3-shard fan-out `tpcb-like` (`-M simple`).
 
-## Where we're competitive, not dominant (actively improving)
+## Where we're competitive or bounded
 
-A handful of categories are where Nano is *ahead but not by much* — these are our
-current focus, and we'd rather name them than hide them:
-
-- **Joins** (INNER / LEFT / 4-table) — the margins here are the suite's smallest
-  after top-k. In the 4.42.0 release run they are 10.5×, 14.8× and 8.9×.
-  The 4-table join was slower than PostgreSQL up to 4.41.1 (about 0.8×): a `WHERE`
-  term pushed below the joins lost the index lookups of the joins above it, which
-  4.42.0 fixes. Join ordering, build-side selection, and a streaming
-  (non-materializing) join operator are on the roadmap.
-- **`ORDER BY … LIMIT` (top-k)** — 2.9× in the 4.42.0 release run, the smallest
-  margin of the 35 categories; we're hardening the ordered-index top-k fast path.
-- **One-row writes since 4.42.0** — still far ahead of a networked PostgreSQL, but
-  slower than 4.41.1 was, because every one-row `UPDATE` and `DELETE` now records the
-  row's history for `AS OF`. The release benchmark has the numbers and the setting
-  that turns it off (`docs/benchmarks/RELEASE_4_42_0.md`).
-- **Prepared / extended-protocol statements** — was the one shape where PostgreSQL led.
-  v4.2.0 removed the session-mutex serialization on parameterized autocommit reads, and
-  measured 2026-08-28 at v4.19.0 Nano is ahead on both (extended 1.33×–1.57×, prepared
-  1.64×–2.39×). It remains Nano's *weakest* read shape, and since most drivers default to
-  the extended protocol, a typical application sees less of the advantage than a
-  `simple`-only benchmark implies.
-
-None of these are regressions — they're the frontier of an already-winning suite.
-
-## Known limits — where PostgreSQL is ahead
-
-Measured, not estimated. Sources: `docs/benchmarks/heliosdb-nano-vs-postgresql-2026-08-28.md`
-and `perf/pagination_depth_curve.json`.
-
-- **Concurrency above ~32 clients.** Nano plateaus across the c=32→64 step (`SELECT 1`
-  −1.8%, indexed simple +0.4%, prepared −3.2%) while PostgreSQL gains **+32% to +41%**.
-  Nano still leads in absolute terms at c=64, but the lead is shrinking, and extrapolating
-  it past c=64 is not supported by any data we have.
-- **Bulk load above ~50k rows.** COPY 100k: 171 ms vs PostgreSQL 134 ms (1.28×). Nano is
-  faster at 10k (50 ms vs 92 ms); the crossover sits between 10k and 50k.
-- **`DROP TABLE` on a large table.** 100k rows: 133 ms vs PostgreSQL 65 ms (2.05×).
-- **Sequential-scan analytics** — filter/aggregate/join/top-k over *unindexed* columns.
-  Our own SQLite mirror puts Nano at 0.35×–0.58× on those shapes at 10k rows.
-- **`LIMIT … OFFSET` at depth** — cost is linear in the offset; use keyset pagination.
-
-Note on durability when reading the write-side numbers: Nano defaults to
-`durable_commit = false` while the PostgreSQL side ran `synchronous_commit = on`, so the
-COPY and DROP comparisons are not like-for-like on durability — if anything they flatter Nano.
-Our internal goal is to turn "wins most categories" into "wins them all."
-
-## Known limits we're transparent about
-
-- **Bulk-loading millions of rows into a table with several secondary indexes** is
-  slower than it should be: secondary-index maintenance currently runs per row on the
-  bulk path. There's an **opt-in `bulk_load_mode`** (`SET bulk_load_mode = true`) that
-  already suspends some per-row work, and deferring index build to batch-end is on the
-  roadmap. This is a specialized ingestion scenario — it does **not** affect the
-  general OLTP/transactional path.
-- **Very large embedding workloads** (the optional in-process `code-graph` / vector
-  feature) can hit memory pressure at corpus scale; batching and streaming
-  improvements are in progress. The embedder is opt-in (`--features code-embed`) and
-  unrelated to core SQL performance.
-- **Durable (power-loss-safe) autocommit** is honestly slow by design — fsync per
-  commit. Use `durable_commit = false` (the default) for throughput, or batch in a
-  transaction. This is physics, not a bug.
+- **`SET / SHOW / RESET` over loopback TCP.** In the Wire `pg35` release gate,
+  `pg35_set_show_reset_us` runs at **`291.12 µs`** vs PostgreSQL 18.4 **`252.54 µs`**
+  (`0.87×`, improved from pre-5.0 `299.39 µs`; `1.01×` in the CI gate at `252.49 µs` vs
+  `256.16 µs`). Because each iteration issues minimal 3-statement utility traffic, loopback
+  socket framing dominates.
+- **Single-client durable autocommit (`c=1`, `durable_commit = true`).** At `c=1`, there is
+  no concurrent cohort for `nano-lgwr` to coalesce, so throughput is bounded by physical
+  `fdatasync` latency (`92.05 tps` / `10.864 ms` on Nano vs `88.62 tps` / `11.285 ms` on PG
+  18.4). Batch statements in a transaction or allow concurrent clients (`c ≥ 4`) for
+  group-commit coalescing, or use `durable_commit = false` when filesystem sync per commit is
+  not required.
+- **Multi-shard fan-out prepared write protocol (`tpcb-like` with `-M prepared`).** Single-shard
+  prepared execution (`-S`, co-located OLTP) is 100% clean through `c=64`, and 3-shard
+  fan-out `tpcb-like` runs cleanly with `-M simple`. Running 3-shard `tpcb-like` with
+  `-M prepared` through `HeliosProxy` currently triggers a proxy broadcast bind-parameter
+  substitution bug on `UPDATE pgbench_tellers`, and SQL `PREPARE TRANSACTION` (2PC) is not yet
+  implemented when `two_phase_commit = true`.
+- **Sequential-scan analytics over unindexed columns.** Point lookups, SMFI secondary-index
+  queries (`272×–674×` PG 18.4), and `ORDER BY … LIMIT` top-k pushes (`487×` on `m4_desc_secidx`)
+  bypass full scans; arbitrary unindexed analytical scans over many rows remain CPU/decode
+  bound.
+- **Bulk-loading into tables with multiple secondary indexes.** Set `SET bulk_load_mode = true`
+  to defer heavyweight per-row work on large ingestions.
 
 ## How to reproduce
 
 ```bash
-# vs PostgreSQL 18.4 (a postgres:18.4 container on 127.0.0.1:25433; the script names it)
+# 57-metric PG-Wire gate (requires PostgreSQL 18.4 on 127.0.0.1:25433)
+PERF_GATE_TIER=release scripts/perf_gate.sh --protocol pgwire
+
+# Embedded pg35 vs PostgreSQL 18.4
 benches/public/pg35_run.py out candidate=.
 
-# a release against an earlier one: pg35 plus UPDATE over the wire at 1 to 64 clients
-benches/public/release_bench.sh v4.41.1
+# Constant-time pagination curve (rewrites perf/pagination_depth_curve.json)
+cargo test --release --test pagination_depth_curve -- --ignored --nocapture
 ```
-
-The 4.42.0 run of that command, with the pgbench comparison and what is slower than 4.41.1, is
-[`docs/benchmarks/RELEASE_4_42_0.md`](benchmarks/RELEASE_4_42_0.md).
-
-Found a case where Nano is slower than you expected? **Open an issue with the
-repro** — the categories above are exactly the ones we want sharpened, and a
-concrete workload is the best way to get there.

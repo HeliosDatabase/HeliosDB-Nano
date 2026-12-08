@@ -197,6 +197,22 @@ impl Default for IsolationLevel {
     }
 }
 
+/// Reusable per-session `Transaction` slot for ReadCommitted clean commit recycling.
+#[derive(Default)]
+pub struct RecycledTxnSlot(pub(crate) Option<crate::storage::Transaction>);
+
+impl Clone for RecycledTxnSlot {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl std::fmt::Debug for RecycledTxnSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RecycledTxnSlot").field(&self.0.is_some()).finish()
+    }
+}
+
 /// Active database session state
 ///
 /// Represents an active connection to the database with its associated
@@ -308,6 +324,8 @@ pub struct Session {
     pub last_activity: u64,
     /// Cumulative session statistics
     pub stats: SessionStats,
+    /// Recycled transaction allocation from the last clean RC commit on this session.
+    pub(crate) recycled_txn: RecycledTxnSlot,
 }
 
 impl Session {
@@ -366,6 +384,7 @@ impl Session {
             created_at: now,
             last_activity: now,
             stats: SessionStats::default(),
+            recycled_txn: RecycledTxnSlot::default(),
         }
     }
 
@@ -403,6 +422,7 @@ impl Session {
             (!name.is_empty()).then_some(name)
         });
         self.login_identity = published.as_deref().map(std::sync::Arc::<str>::from);
+        self.scoped.set_login_identity_mirror(self.login_identity.clone());
         // sprinter f4f5d450e816: republish onto the scoped state so
         // `pg_stat_activity.usename` reports the same name `current_user` does.
         // Routed through the ONE writer of the session identity so the view and

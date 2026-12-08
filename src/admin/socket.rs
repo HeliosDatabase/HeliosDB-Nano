@@ -365,11 +365,13 @@ mod unix {
         store_dir.is_none_or(|dir| std::fs::symlink_metadata(dir.join("CURRENT")).is_ok_and(|m| m.is_file()))
     }
 
-    /// A started admin socket.
+    /// A started admin socket running on its own dedicated single-worker
+    /// Tokio runtime so PGWire saturation cannot starve `.s.hdb.admin`.
     pub struct AdminSocket {
         path: PathBuf,
         identity: Arc<parking_lot::Mutex<Option<(u64, u64)>>>,
-        task: tokio::task::JoinHandle<()>,
+        runtime: Option<tokio::runtime::Runtime>,
+        task: Option<tokio::task::JoinHandle<()>>,
     }
 
     impl AdminSocket {
@@ -383,33 +385,98 @@ mod unix {
             self.identity.lock().is_some()
         }
 
-        /// Stop accepting and remove the socket file — only the one this
-        /// server created.
-        pub async fn shutdown(self) {
-            self.task.abort();
-            let _ = self.task.await;
+        /// Stop accepting, remove the socket file — only the one this
+        /// server created — and shut down the dedicated `"helio-admin"`
+        /// runtime safely off any async worker thread.
+        pub async fn shutdown(mut self) {
+            if let Some(task) = self.task.take() {
+                task.abort();
+                let _ = task.await;
+            }
             let identity = self.identity.lock().take();
             if identity.is_some_and(|identity| still_ours(&self.path, identity)) {
                 let _ = std::fs::remove_file(&self.path);
             }
+            if let Some(rt) = self.runtime.take() {
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                match std::thread::Builder::new()
+                    .name("helio-admin-stop".into())
+                    .spawn(move || {
+                        rt.shutdown_timeout(Duration::from_secs(2));
+                        let _ = done_tx.send(());
+                    }) {
+                    Ok(_) => {
+                        let _ = done_rx.await;
+                    }
+                    Err(_) => {
+                        // Never drop `Runtime` directly inside an async task.
+                    }
+                }
+            }
         }
     }
 
-    /// Start the admin socket at `path` (inside a tokio runtime).
+    impl Drop for AdminSocket {
+        fn drop(&mut self) {
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+            if let Some(rt) = self.runtime.take() {
+                rt.shutdown_background();
+            }
+        }
+    }
+
+    /// Start the admin socket at `path` on its own dedicated `"helio-admin"`
+    /// runtime.
     ///
     /// `store_dir`: the data directory the socket lives in, when it does —
     /// the socket is bound only once that directory holds the store, now or
     /// later. With the store there (or no `store_dir`) it is bound before
     /// this returns, and a refusal is this call's error.
     pub fn start(path: PathBuf, store_dir: Option<PathBuf>, serving: AdminServing) -> Result<AdminSocket> {
-        let bound = if store_ready(store_dir.as_deref()) {
-            Some(bind_admin_socket(&path)?)
-        } else {
-            None
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .thread_name("helio-admin")
+            .enable_all()
+            .build()
+            .map_err(|e| Error::internal(format!("failed to start admin runtime: {e}")))?;
+        let rt_handle = runtime.handle().clone();
+        // Bind inside `runtime.enter()` so the listener fd registers on
+        // `"helio-admin"`'s reactor rather than the main PGWire worker pool.
+        // Call `shutdown_background()` on error so `Runtime::drop` never runs
+        // on an async worker if `bind_admin_socket` refuses the path.
+        let bound_res = {
+            let _guard = runtime.enter();
+            if store_ready(store_dir.as_deref()) {
+                bind_admin_socket(&path).map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+        let bound = match bound_res {
+            Ok(b) => b,
+            Err(e) => {
+                runtime.shutdown_background();
+                return Err(e);
+            }
         };
         let identity = Arc::new(parking_lot::Mutex::new(bound.as_ref().map(|socket| socket.identity)));
-        let task = tokio::spawn(run(path.clone(), store_dir, bound, Arc::clone(&identity), serving));
-        Ok(AdminSocket { path, identity, task })
+        let task = rt_handle.spawn(run(
+            path.clone(),
+            store_dir,
+            bound,
+            Arc::clone(&identity),
+            serving,
+            rt_handle.clone(),
+        ));
+        Ok(AdminSocket {
+            path,
+            identity,
+            runtime: Some(runtime),
+            task: Some(task),
+        })
     }
 
     enum Step {
@@ -424,6 +491,7 @@ mod unix {
         mut bound: Option<BoundSocket>,
         identity: Arc<parking_lot::Mutex<Option<(u64, u64)>>>,
         serving: AdminServing,
+        rt_handle: tokio::runtime::Handle,
     ) {
         let limiter = Arc::new(tokio::sync::Semaphore::new(super::ADMIN_MAX_CONNECTIONS));
         let mut last_refusal: Option<String> = None;
@@ -461,7 +529,7 @@ mod unix {
                 _ = check.tick() => Step::Check,
             };
             match step {
-                Step::Accepted(stream) => accept(stream, &limiter, &serving),
+                Step::Accepted(stream) => accept(stream, &limiter, &serving, &rt_handle),
                 Step::AcceptFailed(error) => {
                     tracing::error!("admin socket accept error: {error}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -481,7 +549,12 @@ mod unix {
     }
 
     /// One accepted connection: the peer check, then the session.
-    fn accept(stream: tokio::net::UnixStream, limiter: &Arc<tokio::sync::Semaphore>, serving: &AdminServing) {
+    fn accept(
+        stream: tokio::net::UnixStream,
+        limiter: &Arc<tokio::sync::Semaphore>,
+        serving: &AdminServing,
+        rt_handle: &tokio::runtime::Handle,
+    ) {
         let uid = match peer_uid(&stream) {
             Ok(uid) => uid,
             Err(error) => {
@@ -513,7 +586,7 @@ mod unix {
         let auth = Arc::clone(&serving.auth);
         let timeouts = serving.timeouts.clone();
         let owner = verdict.is_owner();
-        let task = tokio::spawn(async move {
+        let task = rt_handle.spawn(async move {
             let _permit = permit;
             if let Err(error) = crate::protocol::postgres::handler::handle_connection_admin(
                 database, stream, auth, timeouts, ticket, owner,

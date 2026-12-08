@@ -1,0 +1,6 @@
+### Added
+- Adaptive OLTP concurrency and durable group-commit engine (`DirectRedoLgwr` `"nano-lgwr"`, adaptive `WriteGate` combiner stripes `hdb-comb-*`, and L3-CCX `pgwire-io-*` shards with idle thread hibernation), scaling 1-node `pgbench` to `345,136 qps` (`-S`, `c=128`), `35,547 tps` (`tpcb-like` `sync_off`, `c=128`), and `6,042 tps` durable (`sync_on`, `c=128`, `66.1x` PostgreSQL 18.4).
+- Constant-time `O(1)` / `O(log N)` infinite-depth pagination (`src/fast_projected_select.rs`, `src/optimizer/`, `src/sql/executor/scan.rs`) holding `depth = 9,000` p50 latency at `17.5–26.3 us` across all 5 shapes (`0.92x–1.13x` depth-0 cost; `57.9x–470.3x` faster than pre-5.0).
+- `heliosdb-nano shard` CLI subcommand (`src/cli/shard.rs`, `tests/shard_cli.rs`) and end-to-end 3-shard (`16,384` slots) + `HeliosProxy` `pgbench` verification (`50,000 qps` `-S`, `9,465 tps` co-located OLTP, `2,815 tps` 3-shard fan-out `tpcb-like`).
+- Complete wiring for Pipe SQL (`|>`) in `src/sql/parser.rs`, SQL:2023 `JSON_TABLE` / `uuidv7()`, live columnar/dictionary/CAS telemetry in `EXPLAIN (STORAGE)`, logical WAL flush fix for in-memory & read-only handles, and fast-update `Timestamptz` / `Vector` casting.
+- Interactive REPL demo carousel (`docs/assets/demos/*.{cast,gif}`), `docs/benchmarks/RELEASE_5_0_0.md`, and `docs/release-notes/v5.0.0.md`.

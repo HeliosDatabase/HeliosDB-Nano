@@ -16,6 +16,10 @@ pub struct PreparedStatement {
     pub name: String,
     /// Original SQL query text
     pub query: String,
+    /// Parameterized SQL produced by literal normalization (if applicable)
+    pub normalized_sql: Option<String>,
+    /// Extracted literal parameter values paired with `normalized_sql`
+    pub normalized_params: Vec<Value>,
     /// Parameter type OIDs (0 = infer)
     pub param_types: Vec<i32>,
     /// Result schema (if available)
@@ -66,6 +70,8 @@ pub struct ResultShapeState {
     /// Parse: `synthesise_schema_from_ast`), every column TEXT, one per select
     /// item. Described that way it cannot be compared with a plan.
     pub synthesised: bool,
+    /// Whether `described` has already been verified to match `result_schema`.
+    pub described_verified: bool,
 }
 
 /// Portal (bound statement ready for execution)
@@ -116,27 +122,109 @@ pub enum PortalState {
 /// Cached per-column wire codec plan for a prepared statement's result schema.
 pub(super) type WirePlan = Vec<super::codec::ColumnCodec>;
 
+/// Monotonic process-wide ID assigned to each stored [`PreparedStatement`] metadata entry.
+static NEXT_STORED_STMT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Precomputed SQL shape flags for a stored `PreparedStatement` so `Execute` avoids
 /// re-scanning the SQL string across a dozen utility/GUC/DML classifiers per call.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct PreparedExecMeta {
+    pub stmt_id: u64,
     pub is_empty: bool,
+    pub fast_txn_kind: u8,
     pub is_pure_dml_or_query: bool,
     pub is_sql_std: bool,
     pub is_row_returning: bool,
     pub is_plain_explain: bool,
     pub can_wire_cache_shape: bool,
     pub is_dml_returning: bool,
+    pub is_fast_show_param: bool,
+    pub is_fast_autocommit_select_sql: bool,
     /// `0 = other`, `1 = INSERT/REPLACE`, `2 = UPDATE`, `3 = DELETE`.
     pub dml_kind: u8,
+    /// `0 = other`, `1 = single Int4 column`, `2 = single Int8 column`.
+    pub single_col_int_kind: u8,
 }
 
 impl PreparedExecMeta {
     pub(super) fn classify(query: &str) -> Self {
+        let stmt_id = NEXT_STORED_STMT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Self {
+                stmt_id,
                 is_empty: true,
+                ..Self::default()
+            };
+        }
+        let comment_stripped = super::handler::pg_skip_leading_comments(trimmed).trim();
+        let semi_trimmed = comment_stripped
+            .strip_suffix(';')
+            .unwrap_or(comment_stripped)
+            .trim_end();
+        if !semi_trimmed.contains(';') {
+            if semi_trimmed.eq_ignore_ascii_case("BEGIN") {
+                return Self {
+                    stmt_id,
+                    fast_txn_kind: 1,
+                    ..Self::default()
+                };
+            }
+            if semi_trimmed.eq_ignore_ascii_case("COMMIT") || semi_trimmed.eq_ignore_ascii_case("END") {
+                return Self {
+                    stmt_id,
+                    fast_txn_kind: 2,
+                    ..Self::default()
+                };
+            }
+        }
+        let first_byte = trimmed.as_bytes().first().copied();
+        if matches!(first_byte, Some(b'S' | b's'))
+            && super::handler::starts_with_icase(trimmed, "SHOW ")
+            && !crate::sql::Parser::is_show_branches(trimmed)
+        {
+            #[cfg(feature = "ha-tier1")]
+            let is_online_ha = crate::replication::online_ops::statement::parse(query).is_some();
+            #[cfg(not(feature = "ha-tier1"))]
+            let is_online_ha = false;
+            if !is_online_ha {
+                let param = trimmed.get(5..).unwrap_or("").trim().trim_end_matches(';').trim();
+                let is_ident = !param.is_empty()
+                    && param
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+                let has_branch_or_catalog = param.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"branch"))
+                    || param
+                        .as_bytes()
+                        .windows(10)
+                        .any(|w| w.eq_ignore_ascii_case(b"pg_catalog"));
+                let is_fast_show_param = is_ident
+                    && !param.eq_ignore_ascii_case("all")
+                    && !param.eq_ignore_ascii_case("heliosdb.cluster_status")
+                    && !param.eq_ignore_ascii_case("heliosdb.topology")
+                    && !has_branch_or_catalog;
+                return Self {
+                    stmt_id,
+                    is_pure_dml_or_query: false,
+                    is_row_returning: true,
+                    is_fast_show_param,
+                    ..Self::default()
+                };
+            }
+        }
+        if matches!(first_byte, Some(b'S' | b's'))
+            && super::handler::starts_with_icase(trimmed, "SELECT")
+            && !trimmed
+                .as_bytes()
+                .windows(10)
+                .any(|w| w.eq_ignore_ascii_case(b"pg_promote"))
+        {
+            return Self {
+                stmt_id,
+                is_pure_dml_or_query: true,
+                is_row_returning: true,
+                can_wire_cache_shape: !crate::sql::Parser::is_show_branches(trimmed),
+                is_fast_autocommit_select_sql: crate::EmbeddedDatabase::is_fast_autocommit_select_sql(trimmed),
                 ..Self::default()
             };
         }
@@ -174,14 +262,19 @@ impl PreparedExecMeta {
             (is_select || is_with || dml_kind != 0) && !has_promote && !has_online_ha && !is_sql_std;
 
         Self {
+            stmt_id,
             is_empty: false,
+            fast_txn_kind: 0,
             is_pure_dml_or_query,
             is_sql_std,
             is_row_returning,
             is_plain_explain,
             can_wire_cache_shape,
             is_dml_returning,
+            is_fast_show_param: false,
+            is_fast_autocommit_select_sql: is_select && crate::EmbeddedDatabase::is_fast_autocommit_select_sql(trimmed),
             dml_kind,
+            single_col_int_kind: 0,
         }
     }
 }
@@ -190,13 +283,25 @@ impl PreparedExecMeta {
 struct StoredStatement {
     stmt: Arc<PreparedStatement>,
     default_text_wire_plan: Option<Arc<WirePlan>>,
+    default_binary_wire_plan: Option<Arc<WirePlan>>,
     exec_meta: PreparedExecMeta,
+}
+
+#[derive(Clone)]
+struct UnnamedParseCacheEntry {
+    raw_query: String,
+    param_types: Vec<i32>,
+    stamp: (u64, u64),
+    scope: Option<String>,
+    stored: StoredStatement,
 }
 
 /// Connection-private prepared statement and portal manager (zero lock overhead).
 pub struct PreparedStatementManager {
     /// Inline unnamed statement (`""`) — avoids HashMap hashing on 99% of extended queries.
     unnamed_statement: Option<StoredStatement>,
+    /// Connection-private unnamed statement template cache (accelerates repeated Parse("") in `-M extended`).
+    unnamed_parse_cache: Vec<UnnamedParseCacheEntry>,
     /// Named prepared statements (name -> statement)
     statements: HashMap<String, StoredStatement>,
     /// Inline unnamed portal (`""`) — avoids HashMap hashing on 99% of extended queries.
@@ -212,6 +317,12 @@ pub struct PreparedStatementManager {
     /// The session whose `pg_prepared_statements` lists the named statements
     /// kept here, once the connection has one.
     listing: OnceLock<Arc<crate::session::scoped::SessionScopedState>>,
+    /// Reusable parameter decode buffer for fused `Bind + Execute + Sync` pipelines.
+    pub(super) decoded_params_scratch: Vec<Value>,
+    /// Reusable result-format buffer for zero-alloc fused `Bind + Execute + Sync` pipelines.
+    pub(super) fused_result_formats_scratch: Vec<i16>,
+    /// Reusable single-row value scratch buffer for zero-alloc PK `SELECT` pipelines.
+    pub(super) row_values_scratch: Vec<Value>,
 }
 
 impl PreparedStatementManager {
@@ -224,6 +335,7 @@ impl PreparedStatementManager {
     pub fn with_capacity(max_statements: usize, max_portals: usize) -> Self {
         Self {
             unnamed_statement: None,
+            unnamed_parse_cache: Vec::with_capacity(16),
             statements: HashMap::new(),
             unnamed_portal: None,
             portals: HashMap::new(),
@@ -231,7 +343,74 @@ impl PreparedStatementManager {
             max_portals,
             statement_order: VecDeque::new(),
             listing: OnceLock::new(),
+            decoded_params_scratch: Vec::with_capacity(8),
+            fused_result_formats_scratch: Vec::with_capacity(8),
+            row_values_scratch: Vec::with_capacity(8),
         }
+    }
+
+    pub(super) fn try_reuse_unnamed_statement(
+        &mut self,
+        raw_query: &str,
+        param_types: &[i32],
+        stamp: (u64, u64),
+        scope: Option<&str>,
+    ) -> bool {
+        let Some(pos) = self.unnamed_parse_cache.iter().position(|e| {
+            e.stamp == stamp
+                && e.raw_query == raw_query
+                && e.param_types.as_slice() == param_types
+                && e.scope.as_deref() == scope
+                && e.stored.stmt.cached_plan_layout.is_current()
+        }) else {
+            return false;
+        };
+        let Some(entry) = self.unnamed_parse_cache.get(pos) else {
+            return false;
+        };
+        let stored = entry.stored.clone();
+        if self.unnamed_statement.is_none() && self.total_statement_count() >= self.max_statements {
+            if let Some(evicted_name) = self.statement_order.pop_front() {
+                self.statements.remove(&evicted_name);
+                if let Some(listed) = self.listed() {
+                    listed.forget(&evicted_name, false);
+                }
+            }
+        }
+        self.unnamed_statement = Some(stored);
+        true
+    }
+
+    pub(super) fn cache_current_unnamed_statement(
+        &mut self,
+        raw_query: &str,
+        param_types: &[i32],
+        stamp: (u64, u64),
+        scope: Option<String>,
+    ) {
+        const UNNAMED_PARSE_CACHE_CAP: usize = 16;
+        let Some(stored) = self.unnamed_statement.as_ref().cloned() else {
+            return;
+        };
+        if let Some(existing) = self
+            .unnamed_parse_cache
+            .iter_mut()
+            .find(|e| e.raw_query == raw_query && e.param_types.as_slice() == param_types && e.scope == scope)
+        {
+            existing.stamp = stamp;
+            existing.stored = stored;
+            return;
+        }
+        if self.unnamed_parse_cache.len() >= UNNAMED_PARSE_CACHE_CAP {
+            self.unnamed_parse_cache.remove(0);
+        }
+        self.unnamed_parse_cache.push(UnnamedParseCacheEntry {
+            raw_query: raw_query.to_string(),
+            param_types: param_types.to_vec(),
+            stamp,
+            scope,
+            stored,
+        });
     }
 
     /// Is the session that lists these statements known yet?
@@ -257,14 +436,17 @@ impl PreparedStatementManager {
         self.portals.len() + usize::from(self.unnamed_portal.is_some())
     }
 
-    fn build_default_text_wire_plan(statement: &PreparedStatement) -> Option<Arc<WirePlan>> {
+    fn build_default_wire_plans(statement: &PreparedStatement) -> (Option<Arc<WirePlan>>, Option<Arc<WirePlan>>) {
         if statement.result_shape.synthesised {
-            return None;
+            return (None, None);
         }
-        statement
-            .result_schema
-            .as_ref()
-            .map(|schema| Arc::new(super::codec::wire_plan(schema, &[])))
+        let Some(schema) = statement.result_schema.as_ref() else {
+            return (None, None);
+        };
+        (
+            Some(Arc::new(super::codec::wire_plan(schema, &[]))),
+            Some(Arc::new(super::codec::wire_plan(schema, &[1]))),
+        )
     }
 
     fn get_stored_ref(&self, name: &str) -> Option<&StoredStatement> {
@@ -288,14 +470,31 @@ impl PreparedStatementManager {
         self.store_statement_arc(Arc::new(statement))
     }
 
+    #[inline]
+    fn single_col_int_kind_for(statement: &PreparedStatement) -> u8 {
+        if statement.result_shape.synthesised {
+            return 0;
+        }
+        match statement.result_schema.as_ref().map(|s| s.columns.as_slice()) {
+            Some([col]) => match col.data_type {
+                crate::DataType::Int4 => 1,
+                crate::DataType::Int8 => 2,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
     /// Store a pre-wrapped `Arc<PreparedStatement>` with LRU eviction and a
     /// precomputed default all-text wire plan when a non-synthesised schema exists.
     pub(super) fn store_statement_arc(&mut self, statement: Arc<PreparedStatement>) -> Result<()> {
-        let default_text_wire_plan = Self::build_default_text_wire_plan(&statement);
-        let exec_meta = PreparedExecMeta::classify(&statement.query);
+        let (default_text_wire_plan, default_binary_wire_plan) = Self::build_default_wire_plans(&statement);
+        let mut exec_meta = PreparedExecMeta::classify(&statement.query);
+        exec_meta.single_col_int_kind = Self::single_col_int_kind_for(&statement);
         let stored = StoredStatement {
             stmt: statement,
             default_text_wire_plan,
+            default_binary_wire_plan,
             exec_meta,
         };
         if stored.stmt.name.is_empty() {
@@ -364,20 +563,57 @@ impl PreparedStatementManager {
 
     /// Clone the `Arc<PreparedStatement>` handle together with its precomputed default
     /// all-text wire plan (if available).
-    pub(super) fn get_statement_with_plan(
+    pub(super) fn get_statement_with_plans(
         &self,
         name: &str,
-    ) -> Option<(Arc<PreparedStatement>, Option<Arc<WirePlan>>)> {
-        self.get_stored_ref(name)
-            .map(|s| (Arc::clone(&s.stmt), s.default_text_wire_plan.clone()))
+    ) -> Option<(Arc<PreparedStatement>, Option<Arc<WirePlan>>, Option<Arc<WirePlan>>)> {
+        self.get_stored_ref(name).map(|s| {
+            (
+                Arc::clone(&s.stmt),
+                s.default_text_wire_plan.clone(),
+                s.default_binary_wire_plan.clone(),
+            )
+        })
     }
 
-    pub(super) fn get_statement_with_plan_and_meta(
+    pub(super) fn get_statement_with_plans_and_meta(
         &self,
         name: &str,
-    ) -> Option<(Arc<PreparedStatement>, Option<Arc<WirePlan>>, PreparedExecMeta)> {
-        self.get_stored_ref(name)
-            .map(|s| (Arc::clone(&s.stmt), s.default_text_wire_plan.clone(), s.exec_meta))
+    ) -> Option<(
+        Arc<PreparedStatement>,
+        Option<Arc<WirePlan>>,
+        Option<Arc<WirePlan>>,
+        PreparedExecMeta,
+    )> {
+        self.get_stored_ref(name).map(|s| {
+            (
+                Arc::clone(&s.stmt),
+                s.default_text_wire_plan.clone(),
+                s.default_binary_wire_plan.clone(),
+                s.exec_meta,
+            )
+        })
+    }
+
+    pub(super) fn get_stored_meta_and_stmt(&self, name: &str) -> Option<(Arc<PreparedStatement>, PreparedExecMeta)> {
+        self.get_stored_ref(name).map(|s| (Arc::clone(&s.stmt), s.exec_meta))
+    }
+
+    pub(super) fn get_wire_plans_selective(
+        &self,
+        name: &str,
+        want_text: bool,
+        want_binary: bool,
+    ) -> (Option<Arc<WirePlan>>, Option<Arc<WirePlan>>) {
+        if !want_text && !want_binary {
+            return (None, None);
+        }
+        self.get_stored_ref(name).map_or((None, None), |s| {
+            (
+                want_text.then(|| s.default_text_wire_plan.clone()).flatten(),
+                want_binary.then(|| s.default_binary_wire_plan.clone()).flatten(),
+            )
+        })
     }
 
     /// Get a prepared statement
@@ -485,13 +721,21 @@ impl PreparedStatementManager {
         scope: Option<String>,
     ) -> Result<()> {
         if let Some(stored) = self.get_stored_mut(name) {
-            let wire_plan = Arc::new(super::codec::wire_plan(&schema, &[]));
+            let text_wire_plan = Arc::new(super::codec::wire_plan(&schema, &[]));
+            let binary_wire_plan = Arc::new(super::codec::wire_plan(&schema, &[1]));
             let stmt = Arc::make_mut(&mut stored.stmt);
+            stmt.result_shape.described_verified = stmt
+                .result_shape
+                .described
+                .as_ref()
+                .is_some_and(|d| crate::EmbeddedDatabase::result_shape_matches(d, &schema));
             stmt.result_schema = Some(schema);
             stmt.result_shape.stamp = stamp;
             stmt.result_shape.scope = scope;
             stmt.result_shape.synthesised = false;
-            stored.default_text_wire_plan = Some(wire_plan);
+            stored.default_text_wire_plan = Some(text_wire_plan);
+            stored.default_binary_wire_plan = Some(binary_wire_plan);
+            stored.exec_meta.single_col_int_kind = Self::single_col_int_kind_for(&stored.stmt);
         }
         Ok(())
     }
@@ -513,6 +757,12 @@ impl PreparedStatementManager {
     pub fn set_described(&mut self, name: &str, described: Option<Schema>) -> Result<()> {
         if let Some(stored) = self.get_stored_mut(name) {
             let stmt = Arc::make_mut(&mut stored.stmt);
+            stmt.result_shape.described_verified = match (&described, &stmt.result_schema) {
+                (Some(d), Some(s)) if !stmt.result_shape.synthesised => {
+                    crate::EmbeddedDatabase::result_shape_matches(d, s)
+                }
+                _ => false,
+            };
             stmt.result_shape.described = described;
         }
         Ok(())
@@ -1073,6 +1323,8 @@ mod tests {
         let stmt = PreparedStatement {
             name: "test_stmt".to_string(),
             query: "SELECT * FROM users WHERE id = $1".to_string(),
+            normalized_sql: None,
+            normalized_params: Vec::new(),
             param_types: vec![23], // INT4
             result_schema: None,
             cached_plan: None,
@@ -1178,6 +1430,8 @@ mod tests {
             let stmt = PreparedStatement {
                 name: format!("stmt{}", i),
                 query: "SELECT 1".to_string(),
+                normalized_sql: None,
+                normalized_params: Vec::new(),
                 param_types: vec![],
                 result_schema: None,
                 cached_plan: None,
@@ -1193,6 +1447,8 @@ mod tests {
         let stmt = PreparedStatement {
             name: "stmt3".to_string(),
             query: "SELECT 1".to_string(),
+            normalized_sql: None,
+            normalized_params: Vec::new(),
             param_types: vec![],
             result_schema: None,
             cached_plan: None,

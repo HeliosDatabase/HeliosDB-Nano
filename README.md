@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/heliosdb-v5.0-header.jpg" alt="HeliosDB v5.0" width="100%"></p>
+
 # HeliosDB Nano
 
 [![Crates.io](https://img.shields.io/crates/v/heliosdb-nano.svg)](https://crates.io/crates/heliosdb-nano)
@@ -9,6 +11,115 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 **One self-contained binary (about 53 MB on Linux x86_64, a 20 MB download): SQL + vector search + full-text search, speaking the PostgreSQL and MySQL wire protocols. Embed it as a Rust library or run it as a server.**
+
+[Quickstart](#60-second-quickstart) · [What's New in 5.0](#whats-new-in-v50) · [Interactive REPL Demos](#interactive-repl-demos) · [Benchmarks](#benchmarks-v500-vs-postgresql-184) · [Pagination](#pagination--constant-time-at-any-depth) · [Branching](#git-like-branching--fork-test-discard-sandboxes) · [Shard Node](docs/guides/shard-node.md) · [Install](#install) · [Release Notes](docs/release-notes/v5.0.0.md)
+
+## What's New in v5.0
+
+- **Adaptive OLTP Concurrency (`c = 1 .. 128+`) & `nano-lgwr` Durable Group Commit:** `DirectRedoLgwr` (`"nano-lgwr"`), adaptive write-combiner stripes (`hdb-comb-*`), and L3-CCX PG-wire I/O shards (`pgwire-io-0..7`) activate dynamically under load and hibernate after idle periods (`~13s`). On official `pgbench` (`-s 1 -M prepared`), Nano v5.0.0 reaches **345,136 qps** (`-S`, `c=128`), **35,547 tps** (`tpcb-like` `sync_off`, `c=128`; **7.98×** PG 18.4 at `c=64`), and **5,731 tps (`60.2×` PG) at `c=64` / 6,042 tps (`66.1×` PG) at `c=128`** under durable `sync_on`.
+- **Constant-Time `O(1)` / `O(log N)` Infinite-Depth Pagination:** Indexed `LIMIT … OFFSET` and row-constructor tuple keysets `(created_at, id) < ($1, $2)` now execute in **17.5–26.3 µs** at `depth = 9,000` (`0.92×–1.13×` depth-0 cost — **57.9× to 470.3× faster** than pre-5.0).
+- **1-Node & 16,384-Slot Sharded Deployments (`heliosdb-nano shard`):** Verified with official `pgbench` both standalone and across a 3-shard cluster behind [`HeliosProxy`](https://github.com/HeliosDatabase/HeliosDB-Proxy) (**50,000 qps** `-S`, **9,465 tps** co-located OLTP, **2,815 tps** 3-shard fan-out `tpcb-like`).
+- **SQL:2023 & PostgreSQL 18 Surface + Storage Modes:** Native `uuidv7()`, `JSON_TABLE` (`NESTED PATH`), `MERGE INTO … RETURNING`, Pipe SQL (`|>`), `STORAGE COLUMNAR` / `DICTIONARY` / `CAS`, live `EXPLAIN (STORAGE)` telemetry, and full `GRANT`/`REVOKE` role enforcement.
+
+## Interactive REPL Demos
+
+Recorded live from `heliosdb-nano repl` (`--memory` / `--pipe`) — raw Asciicast v2 sessions and SQL transcripts live in [`docs/assets/demos/`](docs/assets/demos/).
+
+### 1. SQL:2023 `JSON_TABLE`, PG 18 `uuidv7()`, `MERGE` & `RETURNING`
+![SQL:2023 JSON, uuidv7(), MERGE & RETURNING](docs/assets/demos/01-quickstart-sql-pg18.gif)
+
+<details>
+<summary>View exact SQL &amp; Asciicast recording (<code>01-quickstart-sql-pg18.cast</code>)</summary>
+
+Download / replay locally: `asciinema play docs/assets/demos/01-quickstart-sql-pg18.cast`
+
+```sql
+CREATE TABLE orders (id UUID DEFAULT uuidv7() PRIMARY KEY, acct TEXT, meta JSONB, amt INT);
+INSERT INTO orders (acct, meta, amt) VALUES
+  ('Ada', '{"tier":"pro","reg":"eu"}', 120),
+  ('Lin', '{"tier":"team","reg":"us"}', 450);
+MERGE INTO orders AS o
+USING (SELECT 'Ada' AS acct, 220 AS amt) AS s ON o.acct = s.acct
+WHEN MATCHED THEN UPDATE SET amt = s.amt
+WHEN NOT MATCHED THEN INSERT (acct, amt) VALUES (s.acct, s.amt);
+SELECT left(id::text, 18) || '..' AS id, acct, JSON_VALUE(meta, '$.tier') AS tier, amt
+FROM orders ORDER BY amt DESC;
+SELECT jt.id, jt.tag FROM JSON_TABLE(
+  '[{"id":1,"tags":["oltp","acid"]},{"id":2,"tags":["vector"]}]'::jsonb, '$[*]'
+  COLUMNS (id INT PATH '$.id', NESTED PATH '$.tags[*]' COLUMNS (tag TEXT PATH '$'))
+) AS jt ORDER BY jt.id, jt.tag;
+```
+
+</details>
+
+### 2. Pipe SQL (`|>`), HNSW Vectors & BM25 Full-Text Search
+![Pipe SQL (|>), HNSW Vectors & BM25 Full-Text Search](docs/assets/demos/02-pipe-sql-vectors-hybrid.gif)
+
+<details>
+<summary>View exact SQL &amp; Asciicast recording (<code>02-pipe-sql-vectors-hybrid.cast</code>)</summary>
+
+Download / replay locally: `asciinema play docs/assets/demos/02-pipe-sql-vectors-hybrid.cast`
+
+```sql
+CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, body TEXT, emb VECTOR(3));
+CREATE INDEX docs_hnsw ON docs USING hnsw (emb vector_l2_ops);
+INSERT INTO docs VALUES
+  (1, 'Adaptive Group Commit', 'oltp durable storage', '[0.1, 0.2, 0.9]'),
+  (2, 'Constant Depth Keyset', 'pagination sql index', '[0.2, 0.8, 0.2]'),
+  (3, 'Pipe SQL Transforms', 'analytics sql pipe', '[0.8, 0.2, 0.1]');
+FROM docs
+|> WHERE id >= 1
+|> EXTEND round((emb <-> '[0.1, 0.2, 0.9]') * 100) / 100 AS dist
+|> ORDER BY dist ASC
+|> SELECT id, title, dist
+|> LIMIT 3;
+SELECT id, title, round(ts_rank(to_tsvector(title || ' ' || body), websearch_to_tsquery('sql index')) * 1000) / 1000 AS score
+FROM docs WHERE to_tsvector(title || ' ' || body) @@ websearch_to_tsquery('sql')
+ORDER BY score DESC;
+```
+
+</details>
+
+### 3. Git-Like Branching, Storage Modes & `EXPLAIN (STORAGE)`
+![Git-Like Branching, Storage Modes & EXPLAIN (STORAGE)](docs/assets/demos/03-branches-time-travel-storage.gif)
+
+<details>
+<summary>View exact SQL &amp; Asciicast recording (<code>03-branches-time-travel-storage.cast</code>)</summary>
+
+Download / replay locally: `asciinema play docs/assets/demos/03-branches-time-travel-storage.cast`
+
+```sql
+CREATE TABLE telemetry (id INT PRIMARY KEY, grp TEXT STORAGE DICTIONARY, reading INT STORAGE COLUMNAR);
+INSERT INTO telemetry VALUES (1, 'edge-eu', 42), (2, 'edge-us', 87), (3, 'edge-eu', 91);
+CREATE BRANCH staging FROM main WITH (label = 'pr-check', expires_in = '2h');
+USE BRANCH staging;
+UPDATE telemetry SET reading = 999 WHERE id = 2;
+SELECT id, grp, reading FROM telemetry ORDER BY id;
+USE BRANCH main;
+SELECT id, grp, reading FROM telemetry ORDER BY id;
+EXPLAIN (STORAGE) SELECT grp, SUM(reading) FROM telemetry GROUP BY grp;
+```
+
+</details>
+
+### 4. Constant-Time Infinite-Depth Pagination & Prepared OLTP
+![Constant-Time Infinite-Depth Pagination & Prepared OLTP](docs/assets/demos/04-adaptive-oltp-pagination.gif)
+
+<details>
+<summary>View exact SQL &amp; Asciicast recording (<code>04-adaptive-oltp-pagination.cast</code>)</summary>
+
+Download / replay locally: `asciinema play docs/assets/demos/04-adaptive-oltp-pagination.cast`
+
+```sql
+CREATE TABLE events (id BIGINT PRIMARY KEY, ts BIGINT NOT NULL, kind TEXT NOT NULL);
+INSERT INTO events SELECT g, 1700000000 + g, CASE WHEN g % 2 = 0 THEN 'click' ELSE 'view' END FROM generate_series(1, 10000) g;
+SELECT id, ts, kind FROM events WHERE id > 10 ORDER BY id ASC LIMIT 5;
+SELECT id, ts, kind FROM events WHERE id > 9000 ORDER BY id ASC LIMIT 5;
+PREPARE get_evt (BIGINT) AS SELECT id, ts, kind FROM events WHERE id = $1;
+EXECUTE get_evt(9001);
+```
+
+</details>
 
 ## 60-second quickstart
 
@@ -118,26 +229,25 @@ Package-manager channels such as npm and Homebrew are not published; treat a cha
 
 ## Ecosystem
 
-Nano is one of four products in the HeliosDB family. SDKs and integrations are cross-edition — the same client code works against Nano, Lite, and Full.
+SDKs and migrations are open-source and designed for `HeliosDB-Nano` alongside `HeliosProxy` and PostgreSQL wire clients:
 
 - **[HeliosDatabase/HeliosDB-SDKs](https://github.com/HeliosDatabase/HeliosDB-SDKs)** — Official client SDKs (Python, TypeScript, Rust, Go) + integrations (VS Code, n8n, Zapier, Make, Retool, AutoGen) + cross-platform CLI. Apache 2.0.
-- **[HeliosDatabase/Any2HeliosDB](https://github.com/HeliosDatabase/Any2HeliosDB)** — Apache-2.0 `a2h` migration toolkit for moving Oracle, MySQL, PostgreSQL, and SQL Server into HeliosDB Nano/Lite/Full or stock PostgreSQL, with wizard setup, resumable loads, validation, CDC, and MCP support.
-- **[HeliosDB Lite](https://www.heliosdb.com/lite.html)** — Production self-hosted database with HeliosProxy + HeliosCore baked in. SSPL-1.0; source is not publicly released.
-- **[HeliosDB Full](https://www.heliosdb.com/full.html)** — Distributed enterprise database with 14 native wire protocols. SSPL-1.0; source is not publicly released.
-- **[HeliosDatabase/HeliosDB-Proxy](https://github.com/HeliosDatabase/HeliosDB-Proxy)** — Programmable Postgres data-plane (PgBouncer drop-in + WASM plugins + zero-downtime PG-12→17 upgrade). Apache 2.0.
-- **[HeliosDatabase/HeliosDB-Proxy-Plugins](https://github.com/HeliosDatabase/HeliosDB-Proxy-Plugins)** — Plugin interfaces and examples for extending HeliosProxy. Apache 2.0. The Kubernetes Operator, Terraform provider, and Pulumi provider are not publicly released.
+- **[HeliosDatabase/Any2HeliosDB](https://github.com/HeliosDatabase/Any2HeliosDB)** — Apache-2.0 `a2h` migration toolkit for moving Oracle, MySQL, PostgreSQL, and SQL Server into HeliosDB-Nano or stock PostgreSQL, with wizard setup, resumable loads, validation, CDC, and MCP support.
+- **[HeliosDatabase/HeliosDB-Proxy](https://github.com/HeliosDatabase/HeliosDB-Proxy)** — Programmable Postgres data-plane (read/write splitting, 16,384-slot shard routing, WASM plugins, connection pooling). Apache 2.0.
+- **[HeliosDatabase/HeliosDB-Proxy-Plugins](https://github.com/HeliosDatabase/HeliosDB-Proxy-Plugins)** — Plugin interfaces and examples for extending HeliosProxy. Apache 2.0.
 
-**[HeliosDatabase/HeliosDB-CodeKB-MCP](https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP)** provides an MCP server that turns HeliosDB codebases and docs into queryable technical knowledge for Claude Code, Codex, and other MCP clients.
+**[HeliosDatabase/HeliosDB-CodeKB-MCP](https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP)** provides an MCP server that turns codebases and docs into queryable technical knowledge for Claude Code, Codex, and other MCP clients.
 
 **Catalogue:** [heliosdb.com/sdks.html](https://www.heliosdb.com/sdks.html) · **Build with AI agents:** [heliosdb.com/build-with-agents.html](https://www.heliosdb.com/build-with-agents.html) · **LLM-discoverable index:** [heliosdb.com/llms.txt](https://www.heliosdb.com/llms.txt)
 
-**Performance:** [what's fast, and where we're still improving](docs/PERFORMANCE.md) — honest strengths + transparent limits.
+## Benchmarks (`v5.0.0` vs PostgreSQL 18.4)
 
-**Benchmark (wire-to-wire):** [**vs PostgreSQL, 2026-08-28**](docs/benchmarks/heliosdb-nano-vs-postgresql-2026-08-28.md) runs Nano as a TCP server with `pgbench` driving both: Nano leads on indexed point-reads across all three query protocols (1.33×–2.22×) and on `SELECT 1` (1.84×–2.84×); PostgreSQL leads on `COPY` above ~50k rows (1.28× at 100k) and on `DROP TABLE` (2.05×), and **PostgreSQL keeps scaling from 32→64 clients (+32–41%) where Nano plateaus**.
+Full v5.0.0 results, pre-5.0 deltas, `/proc/<pid>/task` adaptive thread-hibernation telemetry, and reproduction commands: **[`docs/benchmarks/RELEASE_5_0_0.md`](docs/benchmarks/RELEASE_5_0_0.md)** · **[honest limits (`docs/PERFORMANCE.md`)](docs/PERFORMANCE.md)** · **[`v5.0.0` release notes](docs/release-notes/v5.0.0.md)**.
 
-**Benchmark (embedded, `pg35`):** [the 35-category suite, its history & evolution](docs/benchmarks/PG35_BENCHMARK.md) runs Nano *embedded and in-memory* against a *networked, fsyncing* PostgreSQL, so its large margins include deployment effects, not just engine speed. Read the methodology note before quoting those ratios.
-
-**Release 4.42.0:** [release notes](docs/release-notes/v4.42.0.md) (what changed, what breaks, how to upgrade, FAQ) and the [release benchmark](docs/benchmarks/RELEASE_4_42_0.md) against 4.41.1 and PostgreSQL 18.4, including what got slower, with [how to reproduce it](docs/benchmarks/REPRODUCING.md).
+- **Official 1-Node `pgbench` (`-s 1 -M prepared`, `0` failed txs):** Select-only (`-S`) reaches **344,441 qps** at `c=32` (`1.31×` PG 18.4) and **345,136 qps** at `c=128`; full 5-statement `tpcb-like` (`sync_off`) reaches **34,417 tps** at `c=64` (**7.98×** PG 18.4) and **35,547 tps** at `c=128`; durable `tpcb-like` (`sync_on` / `nano-lgwr`) reaches **3,099 tps** at `c=32` (**32.11×** PG), **5,731 tps** at `c=64` (**60.23×** PG), and **6,042 tps** at `c=128` (**66.12×** vs PG `c=90`).
+- **Official 3-Shard + `HeliosProxy` `pgbench` (`16,384` slots, `c = 1..64`):** Select-only (`-S`, `-M prepared`) scales from `4,198` (`c=1`) to **50,000 qps** (`c=64`); co-located single-key OLTP (`-M prepared`) reaches **9,465 tps**; 3-shard broadcast fan-out `tpcb-like` (`-M simple`) reaches **2,815 tps**.
+- **PG-Wire 57-Metric Gate (`release` & `ci`):** Both pass **57/57** checks. In `release`, Nano v5.0.0 beats PostgreSQL 18.4 on **56/57** metrics (**15/15** in `1m_row`, **6/6** in `pgbench`, **35/36** in Wire `pg35`), lowering Wire `pg35_geomean_us` from `472.75 µs` (pre-5.0) to **310.11 µs** (**5.57×** faster than PG 18.4 `1,728.02 µs`, **1.52×** faster than pre-5.0).
+- **Embedded `pg35` ([methodology](docs/benchmarks/PG35_BENCHMARK.md)):** Faster than PostgreSQL 18.4 in **35/35** categories (runs Nano in-process/in-memory against networked fsyncing PG 18.4), with single-row writes nearly 2× faster than `v4.42.0` (`INSERT single` `25.61 → 12.86 µs`).
 
 ## Start the Server
 
@@ -351,51 +461,38 @@ ORDER BY score DESC LIMIT 10;
 
 Scope and honest limitations: see [docs/compatibility/fts.md](docs/compatibility/fts.md).
 
-## Pagination — Flat at Depth with Keyset
+## Pagination — Constant-Time at Any Depth
 
-**Keyset pagination on an indexed column is flat**: ~35 µs whether you are on
-page 1 or page 900. `LIMIT … OFFSET` is **not** — it is linear in the offset,
-because the skipped rows are still stepped over. Use keyset for deep lists.
+In v5.0.0, **all five pagination shapes run in constant ~17–26 µs from depth 0 to depth 9,000** (`N = 10,000`, `page = 10`, embedded release path, p50 over 25 runs with distinct SQL text per query so the SQL result cache is bypassed; full curve in [`perf/pagination_depth_curve.json`](perf/pagination_depth_curve.json), harness in `tests/pagination_depth_curve.rs`):
 
-Measured on this repo (N = 10 000, page = 10, embedded path, p50; full curve and
-reproduction in [`perf/pagination_depth_curve.json`](perf/pagination_depth_curve.json),
-harness in `tests/pagination_depth_curve.rs`):
+| Shape | Pre-5.0 `d=9000` | v5.0.0 `d=0` | v5.0.0 `d=9000` | v5.0.0 Growth | Speedup vs Pre-5.0 |
+|---|---:|---:|---:|---:|---:|
+| `OFFSET`, no `ORDER BY` | 1,254.90 µs (`115.22×`) | 19.12 µs | **21.67 µs** | **1.13× — flat** | **57.9×** |
+| `OFFSET` + `ORDER BY id` | 4,812.22 µs (`132.50×`) | 19.03 µs | **17.47 µs** | **0.92× — flat** | **275.5×** |
+| `OFFSET` + `ORDER BY created_at DESC` | 8,880.17 µs (`1.66×`) | 20.38 µs | **18.88 µs** | **0.93× — flat** | **470.3×** |
+| keyset, `WHERE id > $1` | 34.52 µs (`0.89×`) | 22.80 µs | **22.07 µs** | **0.97× — flat** | **1.56×** |
+| keyset, tuple `(created_at, id)` | 5,866.85 µs (`1.11×`) | 24.78 µs | **26.32 µs** | **1.06× — flat** | **222.9×** |
 
-| shape | depth 0 | depth 9 000 | growth |
-|---|---|---|---|
-| keyset, `WHERE id > $1` (indexed) | 39 µs | **35 µs** | **0.9× — flat** |
-| `OFFSET`, no `ORDER BY` | 11 µs | 1 255 µs | 115× |
-| `OFFSET` + `ORDER BY id` | 36 µs | 4 812 µs | 133× |
-| `OFFSET` + `ORDER BY created_at DESC, id DESC` | 5 361 µs | 8 880 µs | 1.7× (flat, but ~5 ms — dominated by sorting every row) |
-| keyset, row-constructor `(created_at, id)` | 5 282 µs | 5 867 µs | 1.1× (flat, but ~5 ms — see below) |
+How v5.0.0 achieves flat depth curves (and the practical caveats):
 
-Two caveats worth reading before you design around this:
-
-- **`OFFSET` is O(offset).** Skipping without `ORDER BY` is cheap *per row* (it
-  avoids decode and decrypt), but it is still a step per skipped row. Earlier
-  versions of this README described it as constant-time; that was wrong, and the
-  ~30 µs figure it quoted matches the *keyset* path, not `OFFSET`.
-- **Row-constructor keyset does not yet use an index seek.** `(a, b) < ($1, $2)`
-  is evaluated as a post-scan filter, so it is flat in depth but pays a full scan
-  (~5 ms at 10 000 rows versus ~35 µs for the single-column form). Planner-driven
-  keyset pushdown onto `scan_table_pk_range` is the fix and is not implemented.
-  Prefer a single indexed sort key until it is.
+- **Ordered-index rank seek for `LIMIT … OFFSET`:** Indexed `ORDER BY … LIMIT … OFFSET` and primary-key-ordered scans seek directly to the target rank in the ART/SMFI index rather than walking and discarding `OFFSET` rows (`1,255–8,880 µs → 17.5–21.7 µs`). Complex unindexed `WHERE` filters with high selectivity still benefit from keyset cursors.
+- **Row-constructor keyset index pushdown:** `(created_at, id) < ($1, $2)` now pushes the tuple cursor bounds onto an indexed range seek (`24.8–26.3 µs`) instead of performing a full post-scan filter.
 
 ```sql
--- Keyset on an indexed column — flat at any depth, the recommended shape
+-- Keyset on an indexed column — flat at any depth
 SELECT id, created_at, subject
   FROM leads
  WHERE id < $1
  ORDER BY id DESC
  LIMIT 20;
 
--- LIMIT / OFFSET — correct, but cost grows with the offset
+-- LIMIT / OFFSET over an indexed sort key — constant-time in v5.0.0
 SELECT id, created_at, subject
   FROM leads
  ORDER BY created_at DESC, id DESC
  LIMIT 20 OFFSET 100000;
 
--- Keyset (row-constructor tuple) — preferred for high-volume lists
+-- Keyset (row-constructor tuple) — index-seek pushed down in v5.0.0
 SELECT id, created_at, subject
   FROM leads
  WHERE (created_at, id) < ($1, $2)
@@ -411,11 +508,7 @@ SELECT l.id, l.subject, c.name AS company
  LIMIT 20;
 ```
 
-Pitfalls: the sort key must be unique (always tail with `id` or another unique
-column); avoid floating-point sort keys; do not mix `ASC`/`DESC` directions
-inside the tuple. A `NULL` in a row-constructor comparison makes the whole
-comparison unknown (PostgreSQL semantics), so rows with a `NULL` sort key are
-excluded from every page — use `NOT NULL` sort keys.
+Pitfalls: the sort key must be unique (always tail with `id` or another unique column); avoid floating-point sort keys; do not mix `ASC`/`DESC` directions inside the tuple. A `NULL` in a row-constructor comparison makes the whole comparison unknown (PostgreSQL semantics), so rows with a `NULL` sort key are excluded from every page — use `NOT NULL` sort keys.
 
 Numbers above are reproduced by
 `cargo test --release --test pagination_depth_curve -- --ignored --nocapture`,
@@ -642,8 +735,7 @@ disagree with the wire about which users/credentials are valid.
   cross the network in the clear; `--allow-insecure-http` only ever applies to a
   trust-mode bind. Front the listener with a TLS terminator if you must expose it.
   Note the HTTP listener itself does **not** terminate TLS — a wire `--tls-cert`
-  does not make it HTTPS. (This is tracked as the deferred TLS-require gap #53;
-  the `--tls-require` enforcement in the Full product has no Nano HTTP equivalent.)
+  does not make it HTTPS. (Tracked as deferred HTTP TLS-termination item #53.)
 * **The credential limiter counts only failed attempts.** Per peer, `--auth` failures
   are bounded by `[api] http_auth_max_failures` (default 10) inside
   `http_auth_failure_window_secs` (default 60); once spent the peer gets HTTP 429
@@ -735,7 +827,7 @@ reports `C.UTF-8`). See the SQL dialect notes in `docs/llms.txt`.
 - **COPY (PostgreSQL wire)**: `COPY … FROM STDIN` / `TO STDOUT` in text and CSV — works with `psql \copy` and high-throughput PG→Nano bulk migration
 - **JSONB**: `->`, `->>`, `@>`, `?` operators
 - **Full-text search**: `tsvector`, `tsquery`, `@@`, `ts_rank_cd`, `CREATE INDEX ... USING gin` (see [FTS scope](docs/compatibility/fts.md))
-- **Keyset pagination**: row-constructor comparison `WHERE (col, id) < ($1, $2)`; top-K sort. Keyset on a single indexed column is flat at any depth (~35 µs); `LIMIT … OFFSET` is linear in the offset, and row-constructor keyset is a post-scan filter, not an index seek (see [Pagination](#pagination--flat-at-depth-with-keyset))
+- **Keyset & deep pagination**: row-constructor comparison `WHERE (col, id) < ($1, $2)`, indexed `LIMIT … OFFSET`, and top-K sort — all five measured shapes hold flat at `17.5–26.3 µs` at `depth = 9,000` (see [Pagination](#pagination--constant-time-at-any-depth))
 - **Foreign keys**: CASCADE, SET NULL, RESTRICT, deferred/audit/off validation modes, `NOT ENFORCED` constraints
 - **Triggers**: trigger functions run. `CREATE TRIGGER … EXECUTE FUNCTION f(args)` fires row-level `BEFORE` and `AFTER` triggers for `INSERT`, `UPDATE [OF cols]` and `DELETE`, and statement-level `BEFORE` and `AFTER` triggers for those and for `TRUNCATE`, with `WHEN (…)`, several events per trigger and name-order firing, on every route (embedded `execute` and `execute_params`, the PostgreSQL simple and extended protocols, the MySQL wire, REST, `INSERT … SELECT`, `ON CONFLICT`, `RETURNING`, procedures, foreign-key actions). The function is PL/pgSQL: it reads `NEW.col` / `OLD.col`, assigns `NEW.col := …` in a `BEFORE` row trigger, has `TG_OP`, `TG_NAME`, `TG_WHEN`, `TG_LEVEL`, `TG_TABLE_NAME`, `TG_TABLE_SCHEMA`, `TG_NARGS` and `TG_ARGV[n]`, returns `NEW`, `OLD` or `NULL` (a `BEFORE` row trigger returning `NULL` skips the row), and may run SQL, which joins the firing statement's transaction and fires further triggers (64 levels at most). `RAISE EXCEPTION` fails the statement (`P0001` or the given SQLSTATE) and nothing of it stays; `RAISE NOTICE` reaches a PostgreSQL client. `CREATE OR REPLACE TRIGGER`, `DROP TRIGGER [IF EXISTS] name [ON table]`, `ALTER TABLE … ENABLE | DISABLE TRIGGER name | ALL | USER` and `ALTER TRIGGER … RENAME TO` work; a replaced function takes effect at once and a function a trigger runs cannot be dropped without `CASCADE`. MySQL (`FOR EACH ROW …`, `SET NEW.col`, `SIGNAL`) and SQLite (`BEGIN … END`, `WHEN`, `RAISE(ABORT, …)`, `RAISE(IGNORE)`) inline bodies run too. `information_schema.triggers`, `pg_trigger` and `hdb_triggers` list them. Limits: `INSTEAD OF` triggers on views, constraint/deferrable triggers and `REFERENCING` transition tables are refused at `CREATE TRIGGER` (`0A000`); local variables in a trigger function use the `$name` form, as in procedures; in a `BEFORE INSERT` trigger a generated key the statement did not supply is still `NULL`; a script that holds an inline body between other statements is split at the right semicolons. A dump (SQL and binary) carries the triggers and the functions they run and restores them after the rows, so restored rows do not fire them. A trigger created before 5.0 has no function recorded: when exactly one function of the database does what the trigger's stored `BEFORE INSERT` row rewrite does, the trigger is converted to run that function when the database is opened; any other such trigger behaves as it did (only the row rewrite applies) until it is re-created with `CREATE OR REPLACE TRIGGER`. The server lists both kinds in a warning when it opens the database.
 - **Row-Level Security**: Per-tenant data isolation via policies
@@ -861,9 +953,7 @@ HA Cargo features:
 | `ha-tier1` | Physical standby, WAL archiving, online promotion, switchover, and fencing — **enabled by default** |
 | `ha-full` | Convenience alias for `ha-tier1` |
 
-Multi-primary replication and sharding are on the roadmap; no release contains
-them. `SELECT * FROM hdb_features` (also under its older name `heliosdb_features`, or `\version` in the shell) lists what a
-binary really contains.
+Multi-primary replication is not implemented; **single-primary shard nodes** (`SHARD KEY`, `SHARD REFERENCE`, 16,384-slot maps, `heliosdb-nano shard`, and online `NSHRD001` slot transfers — see [docs/guides/shard-node.md](docs/guides/shard-node.md)) are shipped in v5.0.0. `SELECT * FROM hdb_features` (also under its older name `heliosdb_features`, or `\version` in the shell) lists what a binary contains.
 
 ```bash
 cargo build --release --features ha-full    # everything
@@ -925,7 +1015,7 @@ For in-process use (no network, no daemon), add the crate as a dependency:
 
 ```toml
 [dependencies]
-heliosdb-nano = "3.39"
+heliosdb-nano = "5.0"
 ```
 
 See **[the Rust API guide](https://docs.rs/heliosdb-nano)** for embedded usage and the [examples/](examples/) directory for working code.
@@ -967,7 +1057,7 @@ cargo build --release --features "ha-full"
 
 Official client SDKs (Go, Python, TypeScript, Rust) and platform integrations (VS Code, Zapier, n8n, Retool, Make, AutoGen) live in a shared repository:
 
-**[heliosdb-sdks](https://github.com/HeliosDatabase/HeliosDB-SDKs)** — works with all HeliosDB editions.
+**[heliosdb-sdks](https://github.com/HeliosDatabase/HeliosDB-SDKs)** — works across HeliosDB-Nano deployments.
 
 ```bash
 # JavaScript / TypeScript (Supabase-compatible fluent API)

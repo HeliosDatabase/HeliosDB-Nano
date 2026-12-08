@@ -258,7 +258,7 @@ impl DatabaseInterface for EmbeddedDatabase {
                     self.storage
                         .write_watermarks_arc()
                         .get(table)
-                        .is_some_and(|wm| *wm <= snapshot.timestamp)
+                        .is_some_and(|wm| wm.load(std::sync::atomic::Ordering::Acquire) <= snapshot.timestamp)
                 };
                 if unchanged() {
                     let cur = self.storage.scan_table(table)?;
@@ -1412,6 +1412,9 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
             }
         }
 
+        if !objects.materialized_views.is_empty() {
+            self.storage.refresh_has_materialized_views();
+        }
         self.storage.bump_schema_generation();
         self.invalidate_plan_cache();
         Ok(())

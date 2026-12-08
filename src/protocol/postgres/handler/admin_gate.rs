@@ -2,15 +2,15 @@
 //! the admin socket's login, publishing where a session came from, and the
 //! gate of the server-control statements this handler answers itself.
 
-use super::{PgConnectionHandler, StartupError, StartupResult};
+use super::{PgConnectionHandler, StartupError, StartupResult, WireStreamIo};
 use crate::admin::login::{admin_login, AdminLogin};
 use crate::admin::{AuthKind, Listener};
 use crate::protocol::postgres::auth::AuthMethod;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 impl<S> PgConnectionHandler<S>
 where
-    S: AsyncReadExt + AsyncWriteExt + Unpin,
+    S: WireStreamIo,
 {
     /// The admin socket's login for the role of the startup packet, before
     /// the listener's configured method is asked. `Ok(true)`: the peer is the

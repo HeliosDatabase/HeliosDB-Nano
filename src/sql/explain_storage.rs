@@ -538,44 +538,60 @@ impl StorageFeatureCollector {
         })
     }
 
-    /// Get storage mode-specific details for a column
-    ///
-    /// Note: Statistics collection for storage modes is not yet implemented.
-    /// Returns default/placeholder values for now.
+    /// Get live storage mode-specific metrics for a column.
     fn get_storage_mode_details(
-        _storage: &StorageEngine,
-        _table_name: &str,
-        _column_name: &str,
+        storage: &StorageEngine,
+        table_name: &str,
+        column_name: &str,
         mode: ColumnStorageMode,
     ) -> StorageModeDetails {
         match mode {
             ColumnStorageMode::Default => StorageModeDetails::Default,
 
             ColumnStorageMode::Dictionary => {
-                // Statistics not yet available - return placeholder
+                let unique_values = storage
+                    .dictionary_column_unique_count(table_name, column_name)
+                    .unwrap_or(0);
                 StorageModeDetails::Dictionary {
-                    unique_values: 0,
-                    encoding_efficiency: 0.0,
+                    unique_values,
+                    encoding_efficiency: Self::estimate_dict_efficiency(unique_values),
                 }
             }
 
             ColumnStorageMode::ContentAddressed => {
-                // Statistics not yet available - return placeholder
+                let (unique_hashes, total_stored_bytes) = storage.content_addressed_stats().unwrap_or((0, 0));
+                let rows = storage.count_table_rows(table_name).unwrap_or(0);
+                let deduplication_ratio = if unique_hashes > 0 && rows > 0 {
+                    (rows as f64 / unique_hashes as f64).max(1.0)
+                } else {
+                    1.0
+                };
                 StorageModeDetails::ContentAddressed {
-                    unique_hashes: 0,
-                    deduplication_ratio: 1.0,
-                    total_stored_bytes: 0,
+                    unique_hashes,
+                    deduplication_ratio,
+                    total_stored_bytes,
                 }
             }
 
-            ColumnStorageMode::Columnar => {
-                // Statistics not yet available - return placeholder
-                StorageModeDetails::Columnar {
-                    batch_count: 0,
-                    values_per_batch: 0,
-                    null_ratio: 0.0,
+            ColumnStorageMode::Columnar => match storage.columnar_column_stats(table_name, column_name) {
+                Ok(stats) => {
+                    let null_ratio = if stats.total_slots > 0 {
+                        stats.total_slots.saturating_sub(stats.non_null_values) as f64 / stats.total_slots as f64
+                    } else {
+                        0.0
+                    };
+                    StorageModeDetails::Columnar {
+                        batch_count: stats.batch_count,
+                        values_per_batch: stats.batch_size,
+                        null_ratio,
+                    }
                 }
-            }
+                Err(_) => StorageModeDetails::Columnar {
+                    batch_count: 0,
+                    values_per_batch: 1024,
+                    null_ratio: 0.0,
+                },
+            },
         }
     }
 
@@ -626,26 +642,45 @@ impl StorageFeatureCollector {
         }
     }
 
-    /// Collect columnar storage statistics for a table
-    ///
-    /// Note: Columnar statistics collection is not yet implemented.
-    /// Returns None until columnar storage statistics tracking is added.
+    /// Collect live columnar storage statistics for a table.
     fn collect_columnar_stats(
-        _storage: &StorageEngine,
-        _table_name: &str,
+        storage: &StorageEngine,
+        table_name: &str,
         columns: &[crate::Column],
     ) -> Option<ColumnarReport> {
-        // Check if any columns use columnar storage
-        let has_columnar = columns.iter().any(|c| c.storage_mode == ColumnStorageMode::Columnar);
+        let mut has_columnar = false;
+        let mut batch_count = 0usize;
+        let mut total_slots = 0usize;
+        let mut non_null_values = 0usize;
+        let mut batch_size = 1024usize;
+
+        for col in columns {
+            if col.storage_mode != ColumnStorageMode::Columnar {
+                continue;
+            }
+            has_columnar = true;
+            if let Ok(stats) = storage.columnar_column_stats(table_name, &col.name) {
+                batch_count = batch_count.saturating_add(stats.batch_count);
+                total_slots = total_slots.saturating_add(stats.total_slots);
+                non_null_values = non_null_values.saturating_add(stats.non_null_values);
+                if stats.batch_size > 0 {
+                    batch_size = stats.batch_size;
+                }
+            }
+        }
 
         if has_columnar {
-            // Return placeholder - statistics not yet implemented
+            let null_ratio = if total_slots > 0 {
+                total_slots.saturating_sub(non_null_values) as f64 / total_slots as f64
+            } else {
+                0.0
+            };
             Some(ColumnarReport {
-                batch_count: 0,
-                total_slots: 0,
-                non_null_values: 0,
-                batch_size: 1024, // Default batch size
-                null_ratio: 0.0,
+                batch_count,
+                total_slots,
+                non_null_values,
+                batch_size,
+                null_ratio,
             })
         } else {
             None
@@ -837,6 +872,51 @@ mod tests {
     #[test]
     fn test_storage_mode_details_default() {
         let details = StorageModeDetails::default();
-        matches!(details, StorageModeDetails::Default);
+        assert!(matches!(details, StorageModeDetails::Default));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn explain_storage_reports_real_columnar_and_dictionary_stats() {
+        let db = crate::EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute(
+            "CREATE TABLE telemetry (id INT PRIMARY KEY, grp TEXT STORAGE DICTIONARY, metric INT STORAGE COLUMNAR)",
+        )
+        .unwrap();
+        db.execute("INSERT INTO telemetry VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'alpha', NULL)")
+            .unwrap();
+        let catalog = crate::storage::Catalog::new(&db.storage);
+        let plan = LogicalPlan::Scan {
+            table_name: "telemetry".to_string(),
+            alias: None,
+            schema: Arc::new(catalog.get_table_schema("telemetry").unwrap()),
+            projection: None,
+            as_of: None,
+        };
+        let reports = StorageFeatureCollector::collect_from_engine(Some(&db.storage), &plan).unwrap();
+        let report = reports.first().unwrap();
+        assert!(matches!(
+            &report.column_storage["grp"].details,
+            StorageModeDetails::Dictionary { unique_values: 2, .. }
+        ));
+        if let StorageModeDetails::Columnar {
+            batch_count,
+            values_per_batch,
+            null_ratio,
+        } = &report.column_storage["metric"].details
+        {
+            assert_eq!(*batch_count, 1);
+            assert_eq!(*values_per_batch, crate::storage::BATCH_SIZE);
+            assert!(*null_ratio > 0.0);
+        } else {
+            assert!(matches!(
+                &report.column_storage["metric"].details,
+                StorageModeDetails::Columnar { .. }
+            ));
+        }
+        let columnar = report.columnar.as_ref().unwrap();
+        assert_eq!(columnar.batch_count, 1);
+        assert_eq!(columnar.total_slots, crate::storage::BATCH_SIZE);
+        assert_eq!(columnar.non_null_values, 2);
     }
 }

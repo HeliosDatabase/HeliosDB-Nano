@@ -19,6 +19,40 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 
+type WalStageScratch = (Vec<u8>, Vec<([u8; 32], usize, usize)>, Vec<u8>);
+
+thread_local! {
+    static WAL_STAGE_SCRATCH: std::cell::RefCell<Option<WalStageScratch>> = const { std::cell::RefCell::new(None) };
+}
+
+struct WalScratchReturn(Option<WalStageScratch>);
+
+impl Drop for WalScratchReturn {
+    fn drop(&mut self) {
+        if let Some((mut packed, mut ranges, mut scratch)) = self.0.take() {
+            packed.clear();
+            if packed.capacity() > 65_536 {
+                packed.shrink_to(4096);
+            }
+            ranges.clear();
+            if ranges.capacity() > 1024 {
+                ranges.shrink_to(64);
+            }
+            scratch.clear();
+            if scratch.capacity() > 16_384 {
+                scratch.shrink_to(1024);
+            }
+            let _ = WAL_STAGE_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if slot.is_none() {
+                        *slot = Some((packed, ranges, scratch));
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// Write-Ahead Log operation types
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum WalOperation {
@@ -391,7 +425,7 @@ struct PublishState {
 /// must never read above it. Spec P2.1: nothing is broadcast any more — a
 /// standby follows the physical WAL — but the watermark still bounds what the
 /// primary's own redo history may be read up to.
-struct Publisher {
+pub struct Publisher {
     state: Mutex<PublishState>,
     published: AtomicU64,
 }
@@ -418,6 +452,44 @@ impl Publisher {
             state.slots.resize(needed, Slot::Reserved);
         }
         first
+    }
+
+    /// Atomically allocate one skipped LSN and advance the watermark under one
+    /// mutex acquisition when no earlier unresolved slots are pending.
+    pub(crate) fn increment_skipped(&self, current: &AtomicU64) -> u64 {
+        self.increment_skipped_by(current, 1)
+    }
+
+    pub(crate) fn increment_skipped_by(&self, current: &AtomicU64, count: u64) -> u64 {
+        if count == 0 {
+            return self.published.load(Ordering::SeqCst);
+        }
+        let mut state = self.state.lock();
+        let first = current.fetch_add(count, Ordering::SeqCst) + 1;
+        let last = first + count - 1;
+        if state.slots.is_empty() && first == state.next {
+            state.next = last + 1;
+            self.published.store(last, Ordering::SeqCst);
+            return last;
+        }
+        let needed = (last + 1).saturating_sub(state.next) as usize;
+        if needed > state.slots.len() {
+            state.slots.resize(needed, Slot::Reserved);
+        }
+        for offset in 0..count {
+            let lsn = first + offset;
+            if let Some(idx) = lsn.checked_sub(state.next).and_then(|d| usize::try_from(d).ok()) {
+                if let Some(slot) = state.slots.get_mut(idx) {
+                    *slot = Slot::Skipped;
+                }
+            }
+        }
+        while matches!(state.slots.front(), Some(Slot::Ready | Slot::Skipped)) {
+            state.slots.pop_front();
+            state.next += 1;
+        }
+        self.published.store(state.next - 1, Ordering::SeqCst);
+        last
     }
 
     /// Resolve `count` contiguous LSNs starting at `first_lsn` (`true` =
@@ -495,6 +567,11 @@ pub(crate) mod statement_capture {
     pub struct Guard {
         depth: usize,
         _thread_bound: PhantomData<*const ()>,
+    }
+
+    #[inline]
+    pub fn has_active_frames() -> bool {
+        FRAMES.with(|frames| !frames.borrow().is_empty())
     }
 
     pub fn begin(txn_id: u64, wal_id: usize) -> Guard {
@@ -706,11 +783,18 @@ pub struct WriteAheadLog {
     last_checkpoint_epoch_secs: AtomicU64,
     /// Single-flight guard preventing concurrent 32-thread checkpoint stampedes.
     checkpoint_in_progress: AtomicBool,
+    /// Single-flight guard preventing duplicate background checkpoint spawns while one is queued.
+    checkpoint_scheduled: AtomicBool,
     /// How many entries to keep BELOW the checkpoint for standbys (0 = keep
     /// none). The checkpoint is the redo floor; entries kept under it are never
     /// replayed on this store, only served to a standby catching up. See
     /// [`Self::truncate_to_checkpoint`] and [`Self::PRUNED_THROUGH_KEY`].
     retain_entries: u64,
+    /// Whether periodic background checkpoints (`maybe_advance_checkpoint`) call `fsync`.
+    periodic_checkpoint_sync: bool,
+    /// Power-loss durability flag (`storage.durable_commit`): when `false`,
+    /// `WalSyncMode::GroupCommit` and `Sync` do not sleep or force `set_sync(true)`.
+    durable_commit: bool,
 }
 
 impl WriteAheadLog {
@@ -740,7 +824,25 @@ impl WriteAheadLog {
         sync_mode: WalSyncMode,
         key_manager: Option<Arc<KeyManager>>,
     ) -> Result<Self> {
-        Self::open_with_batch_timeout(db, gate, sync_mode, key_manager, Duration::from_millis(10))
+        Self::open_with_key_manager_and_durability(db, gate, sync_mode, key_manager, true)
+    }
+
+    /// Open or create a WAL with an explicit key manager and power-loss durability flag.
+    pub fn open_with_key_manager_and_durability(
+        db: Arc<DB>,
+        gate: Arc<WriteGate>,
+        sync_mode: WalSyncMode,
+        key_manager: Option<Arc<KeyManager>>,
+        durable_commit: bool,
+    ) -> Result<Self> {
+        Self::open_with_batch_timeout_and_durability(
+            db,
+            gate,
+            sync_mode,
+            key_manager,
+            Duration::from_millis(10),
+            durable_commit,
+        )
     }
 
     /// Open or create a WAL with an explicit group-commit batch window.
@@ -751,12 +853,28 @@ impl WriteAheadLog {
         key_manager: Option<Arc<KeyManager>>,
         batch_timeout: Duration,
     ) -> Result<Self> {
-        // Configure write options based on sync mode
+        Self::open_with_batch_timeout_and_durability(db, gate, sync_mode, key_manager, batch_timeout, true)
+    }
+
+    /// Open or create a WAL with explicit group-commit window and durability flag.
+    fn open_with_batch_timeout_and_durability(
+        db: Arc<DB>,
+        gate: Arc<WriteGate>,
+        sync_mode: WalSyncMode,
+        key_manager: Option<Arc<KeyManager>>,
+        batch_timeout: Duration,
+        durable_commit: bool,
+    ) -> Result<Self> {
+        // Configure write options based on sync mode & durability flag
         let mut write_opts = WriteOptions::default();
         match sync_mode {
             WalSyncMode::Sync => {
-                write_opts.set_sync(true);
-                info!("WAL initialized in synchronous mode (fsync on every write)");
+                write_opts.set_sync(durable_commit);
+                if durable_commit {
+                    info!("WAL initialized in synchronous mode (fsync on every write)");
+                } else {
+                    info!("WAL initialized in process-crash-safe sync mode (buffered WAL)");
+                }
             }
             WalSyncMode::Async => {
                 write_opts.set_sync(false);
@@ -766,7 +884,7 @@ impl WriteAheadLog {
             WalSyncMode::GroupCommit => {
                 write_opts.set_sync(false);
                 write_opts.disable_wal(false);
-                info!("WAL initialized in group commit mode");
+                info!("WAL initialized in group commit mode (durable_commit={durable_commit})");
             }
         }
 
@@ -804,7 +922,10 @@ impl WriteAheadLog {
             appends_since_checkpoint: AtomicU64::new(0),
             last_checkpoint_epoch_secs: AtomicU64::new(Self::now_epoch_secs()),
             checkpoint_in_progress: AtomicBool::new(false),
+            checkpoint_scheduled: AtomicBool::new(false),
             retain_entries: 0,
+            periodic_checkpoint_sync: durable_commit && matches!(sync_mode, WalSyncMode::Sync),
+            durable_commit,
         };
 
         // Start group commit thread if in GroupCommit mode
@@ -828,6 +949,7 @@ impl WriteAheadLog {
                             publisher_clone,
                             batch_timeout,
                             key_manager_clone,
+                            durable_commit,
                             stop_clone,
                         );
                     })) {
@@ -863,6 +985,12 @@ impl WriteAheadLog {
         self
     }
 
+    /// Control whether periodic checkpoints call `fsync`. Explicit/shutdown checkpoints remain synced.
+    pub fn with_periodic_checkpoint_sync(mut self, sync: bool) -> Self {
+        self.periodic_checkpoint_sync = sync;
+        self
+    }
+
     /// Keep the newest `entries` LSNs below each checkpoint instead of deleting
     /// them, so a standby that is behind can still be caught up (0 = delete
     /// everything up to the checkpoint, the pre-4.42 behaviour). Called by the
@@ -890,30 +1018,41 @@ impl WriteAheadLog {
     /// leaving history above the checkpoint is what destroys live rows. The
     /// destructive-replay policy (`wal_replay_destructive_ddl`) is the
     /// fail-closed backstop for the same window.
-    fn maybe_advance_checkpoint(&self) {
+    #[inline]
+    pub(crate) fn bump_and_check_periodic_checkpoint_due(&self) -> bool {
         if self.checkpoint_interval_entries == 0 && self.checkpoint_interval_secs == 0 {
-            return;
+            return false;
         }
-        let appends = self.appends_since_checkpoint.fetch_add(1, Ordering::AcqRel) + 1;
+        let appends = self.appends_since_checkpoint.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.checkpoint_in_progress.load(Ordering::Relaxed) {
+            return false;
+        }
         let due_by_entries = self.checkpoint_interval_entries > 0 && appends >= self.checkpoint_interval_entries;
         let due_by_time = self.checkpoint_interval_secs > 0
+            && (due_by_entries || appends.trailing_zeros() >= 6)
             && Self::now_epoch_secs().saturating_sub(self.last_checkpoint_epoch_secs.load(Ordering::Acquire))
                 >= self.checkpoint_interval_secs;
-        if !due_by_entries && !due_by_time {
-            return;
+        (due_by_entries || due_by_time)
+            && self
+                .checkpoint_scheduled
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    pub(crate) fn execute_periodic_checkpoint(&self) {
+        struct ResetGuard<'a>(&'a AtomicBool);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
         }
+        let _scheduled_guard = ResetGuard(&self.checkpoint_scheduled);
         if self
             .checkpoint_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return;
-        }
-        struct ResetGuard<'a>(&'a AtomicBool);
-        impl Drop for ResetGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
         }
         let _guard = ResetGuard(&self.checkpoint_in_progress);
         self.appends_since_checkpoint.store(0, Ordering::Release);
@@ -924,10 +1063,20 @@ impl WriteAheadLog {
         if lsn == 0 {
             return;
         }
-        let sync = matches!(self.sync_mode, WalSyncMode::Sync);
-        let outcome = crate::runtime_offload::off_worker(|| self.truncate_to_checkpoint_with_sync(lsn, sync));
+        let sync = self.periodic_checkpoint_sync;
+        let outcome = if crate::runtime_offload::in_worker_write() {
+            crate::runtime_offload::off_worker(|| self.truncate_to_checkpoint_with_sync(lsn, sync))
+        } else {
+            self.truncate_to_checkpoint_with_sync(lsn, sync)
+        };
         if let Err(e) = outcome {
             warn!("logical WAL periodic checkpoint at LSN {} failed: {}", lsn, e);
+        }
+    }
+
+    fn maybe_advance_checkpoint(&self) {
+        if self.bump_and_check_periodic_checkpoint_due() {
+            self.execute_periodic_checkpoint();
         }
     }
 
@@ -1029,6 +1178,78 @@ impl WriteAheadLog {
         replication_wait::wait(barrier);
     }
 
+    #[inline]
+    fn encode_wal_entry_ref_direct(
+        lsn: u64,
+        timestamp: u64,
+        operation: &WalOperationRef<'_>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        scratch.clear();
+        match *operation {
+            WalOperationRef::Insert { table, key, tuple } => {
+                let need = 20 + 24 + table.len() + key.len() + tuple.len();
+                scratch.reserve(need);
+                scratch.extend_from_slice(&lsn.to_le_bytes());
+                scratch.extend_from_slice(&timestamp.to_le_bytes());
+                scratch.extend_from_slice(&0u32.to_le_bytes());
+                scratch.extend_from_slice(&(table.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(table.as_bytes());
+                scratch.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(key);
+                scratch.extend_from_slice(&(tuple.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(tuple);
+                Ok(())
+            }
+            WalOperationRef::Update { table, key, tuple } => {
+                let need = 20 + 24 + table.len() + key.len() + tuple.len();
+                scratch.reserve(need);
+                scratch.extend_from_slice(&lsn.to_le_bytes());
+                scratch.extend_from_slice(&timestamp.to_le_bytes());
+                scratch.extend_from_slice(&1u32.to_le_bytes());
+                scratch.extend_from_slice(&(table.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(table.as_bytes());
+                scratch.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(key);
+                scratch.extend_from_slice(&(tuple.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(tuple);
+                Ok(())
+            }
+            WalOperationRef::Delete { table, key } => {
+                let need = 20 + 16 + table.len() + key.len();
+                scratch.reserve(need);
+                scratch.extend_from_slice(&lsn.to_le_bytes());
+                scratch.extend_from_slice(&timestamp.to_le_bytes());
+                scratch.extend_from_slice(&2u32.to_le_bytes());
+                scratch.extend_from_slice(&(table.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(table.as_bytes());
+                scratch.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(key);
+                Ok(())
+            }
+            WalOperationRef::UpdateCounter { table_name, new_value } => {
+                let need = 20 + 16 + table_name.len();
+                scratch.reserve(need);
+                scratch.extend_from_slice(&lsn.to_le_bytes());
+                scratch.extend_from_slice(&timestamp.to_le_bytes());
+                scratch.extend_from_slice(&23u32.to_le_bytes());
+                scratch.extend_from_slice(&(table_name.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(table_name.as_bytes());
+                scratch.extend_from_slice(&new_value.to_le_bytes());
+                Ok(())
+            }
+            WalOperationRef::Owned(op) => {
+                let entry = WalEntryRef {
+                    lsn,
+                    timestamp,
+                    operation: WalOperationRef::Owned(op),
+                };
+                bincode::serialize_into(scratch, &entry)
+                    .map_err(|e| Error::storage(format!("Failed to serialize WAL entry: {e}")))
+            }
+        }
+    }
+
     /// Stream-seal `op_count` operations into `batch` under freshly reserved LSNs
     /// WITHOUT writing or cloning owned `WalOperation` payloads.
     pub(crate) fn stage_streaming<F>(
@@ -1049,25 +1270,51 @@ impl WriteAheadLog {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
             .unwrap_or(0);
-        let mut packed = Vec::with_capacity(op_count * 96);
-        let mut ranges: Vec<([u8; 32], usize, usize)> = Vec::with_capacity(op_count);
-        let mut scratch = Vec::with_capacity(128);
-        let mut emitted: u64 = 0;
         let key_manager = self.key_manager.as_deref();
+        let direct_unsealed = key_manager.is_none();
+        let mut guard = WalScratchReturn(Some(
+            WAL_STAGE_SCRATCH
+                .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut opt| opt.take()))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    if direct_unsealed {
+                        (Vec::new(), Vec::new(), Vec::with_capacity(512))
+                    } else {
+                        (
+                            Vec::with_capacity(op_count.saturating_mul(160)),
+                            Vec::with_capacity(op_count),
+                            Vec::with_capacity(512),
+                        )
+                    }
+                }),
+        ));
+        let (packed, ranges, scratch) = guard
+            .0
+            .as_mut()
+            .ok_or_else(|| Error::internal("WAL staging scratch missing"))?;
+        if !direct_unsealed {
+            packed.clear();
+            let need_packed = op_count.saturating_mul(160);
+            if packed.capacity() < need_packed {
+                packed.reserve(need_packed - packed.len());
+            }
+            ranges.clear();
+            if ranges.capacity() < op_count {
+                ranges.reserve(op_count - ranges.len());
+            }
+        }
+        scratch.clear();
+        if scratch.capacity() < 512 {
+            scratch.reserve(512);
+        }
+        let mut emitted: u64 = 0;
 
         let stream_res = {
             let mut push = |operation: WalOperationRef<'_>| -> Result<()> {
                 let lsn = first + emitted;
                 emitted += 1;
-                let entry = WalEntryRef {
-                    lsn,
-                    timestamp,
-                    operation,
-                };
-                scratch.clear();
-                bincode::serialize_into(&mut scratch, &entry)
-                    .map_err(|e| Error::storage(format!("Failed to serialize WAL entry: {e}")))?;
-                let sealed = tde::seal(key_manager, &scratch)?;
+                Self::encode_wal_entry_ref_direct(lsn, timestamp, &operation, scratch)?;
                 let mut key_buf = [0u8; 32];
                 let (prefix, digits) = key_buf.split_at_mut(12);
                 prefix.copy_from_slice(b"wal:entries:");
@@ -1076,10 +1323,15 @@ impl WriteAheadLog {
                     *digit = b'0' + (n % 10) as u8;
                     n /= 10;
                 }
-                let start = packed.len();
-                packed.extend_from_slice(sealed.as_ref());
-                let end = packed.len();
-                ranges.push((key_buf, start, end));
+                if direct_unsealed {
+                    batch.put(key_buf.as_slice(), scratch.as_slice());
+                } else {
+                    let sealed = tde::seal(key_manager, scratch.as_slice())?;
+                    let start = packed.len();
+                    packed.extend_from_slice(sealed.as_ref());
+                    let end = packed.len();
+                    ranges.push((key_buf, start, end));
+                }
                 Ok(())
             };
             stream(&mut push)
@@ -1097,9 +1349,11 @@ impl WriteAheadLog {
             self.publisher.resolve_range(first + emitted, count - emitted, false);
         }
         // Only now touch the caller's batch, so a sealing failure leaves it untouched.
-        for (key_buf, start, end) in &ranges {
-            if let Some(slice) = packed.get(*start..*end) {
-                batch.put(key_buf.as_slice(), slice);
+        if !direct_unsealed {
+            for (key_buf, start, end) in ranges.iter() {
+                if let Some(slice) = packed.get(*start..*end) {
+                    batch.put(key_buf.as_slice(), slice);
+                }
             }
         }
         batch.put(b"wal:last_lsn", (first + emitted - 1).to_le_bytes());
@@ -1129,17 +1383,70 @@ impl WriteAheadLog {
         )
     }
 
+    /// Publish staged entries without checking periodic checkpoint advancement.
+    pub fn publish_staged_no_checkpoint(&self, staged: StagedWal) -> u64 {
+        let Some(highest) = staged.highest_lsn() else {
+            return 0;
+        };
+        self.publisher.resolve_range(staged.first_lsn, staged.count, true);
+        highest
+    }
+
     /// The staged batch is durable: publish its entries in LSN order. Returns
     /// the highest LSN. The caller, which wrote the batch, waits for standbys
     /// on the physical sequence it read after that write
     /// ([`Self::wait_replicated_sequence`]), not on this logical LSN.
     pub fn publish_staged(&self, staged: StagedWal) -> u64 {
-        let Some(highest) = staged.highest_lsn() else {
-            return 0;
-        };
-        self.publisher.resolve_range(staged.first_lsn, staged.count, true);
-        self.maybe_advance_checkpoint();
+        let highest = self.publish_staged_no_checkpoint(staged);
+        if highest != 0 {
+            self.maybe_advance_checkpoint();
+        }
         highest
+    }
+
+    /// Resolve a cohort of staged WAL ranges under one publisher mutex acquisition
+    /// without advancing the periodic checkpoint gate.
+    pub fn resolve_staged_batch_no_checkpoint(&self, items: &[StagedWal], persisted: bool) {
+        if items.is_empty() {
+            return;
+        }
+        let mut state = self.publisher.state.lock();
+        for staged in items {
+            if staged.count == 0 {
+                continue;
+            }
+            let status = if persisted { Slot::Ready } else { Slot::Skipped };
+            for offset in 0..staged.count {
+                let lsn = staged.first_lsn + offset;
+                if let Some(idx) = lsn.checked_sub(state.next).and_then(|d| usize::try_from(d).ok()) {
+                    if let Some(slot) = state.slots.get_mut(idx) {
+                        *slot = status;
+                    }
+                }
+            }
+        }
+        while matches!(state.slots.front(), Some(Slot::Ready | Slot::Skipped)) {
+            state.slots.pop_front();
+            state.next += 1;
+        }
+        self.publisher.published.store(state.next - 1, Ordering::SeqCst);
+    }
+
+    /// Resolve a cohort of staged WAL ranges under one publisher mutex acquisition
+    /// and advance the checkpoint gate at most once for the cohort.
+    pub fn resolve_staged_batch(&self, items: &[StagedWal], persisted: bool) {
+        if items.is_empty() {
+            return;
+        }
+        self.resolve_staged_batch_no_checkpoint(items, persisted);
+        if persisted {
+            self.maybe_advance_checkpoint();
+        }
+    }
+
+    /// Run one periodic checkpoint check outside write-combiner critical sections.
+    pub fn tick_periodic_checkpoint(&self) {
+        self.maybe_advance_checkpoint();
     }
 
     /// The staged batch was not written: its LSNs become holes and nothing is published.
@@ -1163,7 +1470,8 @@ impl WriteAheadLog {
         super::ddl_batch::check_wal_append(&self.gate, std::panic::Location::caller());
         // Inside a statement-capture frame the entry is buffered and written with the
         // transaction's own commit batch (see `statement_capture`).
-        let Some(operation) = statement_capture::offer(self.capture_id(), operation, true) else {
+        let wants_sync = matches!(self.sync_mode, WalSyncMode::Sync) && self.durable_commit;
+        let Some(operation) = statement_capture::offer(self.capture_id(), operation, wants_sync) else {
             return Ok(0);
         };
 
@@ -1196,7 +1504,8 @@ impl WriteAheadLog {
         batch.put(b"wal:last_lsn", lsn.to_le_bytes());
 
         // Write atomically
-        if let Err(e) = self.gate.write(&self.db, batch, Some(&self.write_opts)) {
+        let opts = (matches!(self.sync_mode, WalSyncMode::Sync) && self.durable_commit).then_some(&self.write_opts);
+        if let Err(e) = self.gate.write(&self.db, batch, opts) {
             self.skip([lsn]);
             return Err(Error::storage(format!("Failed to append WAL entry: {}", e)));
         }
@@ -1237,7 +1546,8 @@ impl WriteAheadLog {
         let mut batch = WriteBatch::default();
         batch.put(&counter_put.0, &counter_put.1);
         let staged = self.stage(vec![operation], &mut batch)?;
-        if let Err(error) = self.gate.write(&self.db, batch, Some(&self.write_opts)) {
+        let opts = (matches!(self.sync_mode, WalSyncMode::Sync) && self.durable_commit).then_some(&self.write_opts);
+        if let Err(error) = self.gate.write(&self.db, batch, opts) {
             if let Some(staged) = staged {
                 self.abandon_staged(staged);
             }
@@ -1277,9 +1587,7 @@ impl WriteAheadLog {
         batch.put(b"wal:last_lsn", lsn.to_le_bytes());
 
         // Write without fsync
-        let mut nosync_opts = WriteOptions::default();
-        nosync_opts.set_sync(false);
-        if let Err(e) = self.gate.write(&self.db, batch, Some(&nosync_opts)) {
+        if let Err(e) = self.gate.write(&self.db, batch, None) {
             self.skip([lsn]);
             return Err(Error::storage(format!("Failed to append WAL entry: {}", e)));
         }
@@ -1331,11 +1639,11 @@ impl WriteAheadLog {
         // Deliberately bypasses `WalSyncMode::GroupCommit` the way `append_nosync`
         // does: the "batched/nosync family" of appends always writes directly.
         let written = if sync {
-            self.gate.write(&self.db, batch, Some(&self.write_opts))
+            let mut sync_opts = WriteOptions::default();
+            sync_opts.set_sync(true);
+            self.gate.write(&self.db, batch, Some(&sync_opts))
         } else {
-            let mut nosync_opts = WriteOptions::default();
-            nosync_opts.set_sync(false);
-            self.gate.write(&self.db, batch, Some(&nosync_opts))
+            self.gate.write(&self.db, batch, None)
         };
         if let Err(e) = written {
             self.abandon_staged(staged);
@@ -1592,12 +1900,29 @@ impl WriteAheadLog {
     }
 
     fn truncate_to_checkpoint_with_sync(&self, up_to_lsn: u64, sync: bool) -> Result<usize> {
+        const TRUNCATE_BATCH_LIMIT: usize = 8_192;
         let delete_through = up_to_lsn.saturating_sub(self.retain_entries);
-        let pruned_through = self.pruned_through()?.max(delete_through);
+        let prev_pruned = self.pruned_through()?;
+        let prev_checkpoint = self.checkpoint_lsn()?.unwrap_or(0);
+        let pruned_through = prev_pruned.max(delete_through);
         let mut batch = WriteBatch::default();
         let mut deleted = 0usize;
+        let mut chunk_deleted = 0usize;
+        let mut chunk_max_lsn = 0u64;
 
-        let iter = self.db.prefix_iterator(Self::ENTRY_PREFIX);
+        let start_key;
+        let iter = if prev_pruned > 0 {
+            start_key = format!("wal:entries:{:020}", prev_pruned.saturating_add(1));
+            self.db.iterator_opt(
+                rocksdb::IteratorMode::From(start_key.as_bytes(), rocksdb::Direction::Forward),
+                super::time_travel::bounded_read_options(Self::ENTRY_PREFIX),
+            )
+        } else {
+            self.db.iterator_opt(
+                rocksdb::IteratorMode::From(Self::ENTRY_PREFIX, rocksdb::Direction::Forward),
+                super::time_travel::bounded_read_options(Self::ENTRY_PREFIX),
+            )
+        };
         for item in iter {
             let (key, _) = item.map_err(|e| Error::storage(format!("WAL truncate iterator error: {}", e)))?;
             if !key.starts_with(Self::ENTRY_PREFIX) {
@@ -1607,19 +1932,35 @@ impl WriteAheadLog {
                 Some(lsn) if lsn <= delete_through => {
                     batch.delete(&key);
                     deleted += 1;
+                    chunk_deleted += 1;
+                    chunk_max_lsn = chunk_max_lsn.max(lsn);
                 }
-                // Keys are zero-padded LSNs, so they sort numerically: once one is
-                // kept, so is everything after it. Stopping keeps a checkpoint's
-                // cost proportional to what it deletes, not to the retained
-                // window (which would otherwise be rescanned every checkpoint).
-                Some(_) if self.retain_entries > 0 => break,
-                Some(_) => {}
+                // Keys are 20-digit zero-padded numbers in ascending LSN order:
+                // once one valid key is past `delete_through`, every subsequent valid
+                // key is past it too, avoiding rescans over accumulated tombstones.
+                Some(_) => break,
                 None => {
                     // Unparseable key under the entry prefix: replay parses the
                     // same way and would skip it forever, so reclaim it.
                     batch.delete(&key);
                     deleted += 1;
+                    chunk_deleted += 1;
                 }
+            }
+            if chunk_deleted >= TRUNCATE_BATCH_LIMIT {
+                let mid_checkpoint = prev_checkpoint.max(chunk_max_lsn);
+                if mid_checkpoint > 0 {
+                    batch.put(Self::CHECKPOINT_KEY, mid_checkpoint.to_le_bytes());
+                }
+                let mid_pruned = prev_pruned.max(chunk_max_lsn);
+                if mid_pruned > 0 {
+                    batch.put(Self::PRUNED_THROUGH_KEY, mid_pruned.to_le_bytes());
+                }
+                let flush_batch = std::mem::take(&mut batch);
+                self.gate
+                    .write(&self.db, flush_batch, None)
+                    .map_err(|e| Error::storage(format!("Failed to checkpoint WAL chunk: {}", e)))?;
+                chunk_deleted = 0;
             }
         }
 
@@ -1801,9 +2142,18 @@ impl WriteAheadLog {
     pub fn increment_lsn(&self) -> u64 {
         // Goes through the publisher so the number is a known hole, not a gap that
         // would stall publication of every later entry.
-        let lsn = self.reserve(1);
-        self.skip([lsn]);
-        lsn
+        self.publisher.increment_skipped(&self.current_lsn)
+    }
+
+    pub fn increment_lsn_by(&self, count: u64) -> u64 {
+        self.publisher.increment_skipped_by(&self.current_lsn, count)
+    }
+
+    /// Expose lock-free `(current_lsn, publisher)` handles so `StorageEngine`
+    /// can read/skip LSNs without acquiring the outer `RwLock<WriteAheadLog>`.
+    #[inline]
+    pub(crate) fn fast_lsn_parts(&self) -> (Arc<AtomicU64>, Arc<Publisher>) {
+        (Arc::clone(&self.current_lsn), Arc::clone(&self.publisher))
     }
 
     /// Get synchronization mode
@@ -1824,7 +2174,7 @@ impl WriteAheadLog {
         self.sync_mode = mode;
         match mode {
             WalSyncMode::Sync => {
-                self.write_opts.set_sync(true);
+                self.write_opts.set_sync(self.durable_commit);
             }
             WalSyncMode::Async | WalSyncMode::GroupCommit => {
                 self.write_opts.set_sync(false);
@@ -1836,8 +2186,9 @@ impl WriteAheadLog {
 
     /// Group commit background thread loop
     ///
-    /// Periodically flushes batched writes to reduce fsync overhead.
-    /// Runs until the WAL is dropped or an unrecoverable error occurs.
+    /// Flushes batched writes to reduce fsync overhead when `durable_commit = true`,
+    /// or applies immediately without sleeping or forcing `fsync` when `durable_commit = false`.
+    #[allow(clippy::too_many_arguments)]
     fn group_commit_loop(
         db: Arc<DB>,
         gate: Arc<WriteGate>,
@@ -1846,9 +2197,13 @@ impl WriteAheadLog {
         publisher: Arc<Publisher>,
         batch_timeout: Duration,
         key_manager: Option<Arc<KeyManager>>,
+        durable_commit: bool,
         stop: Arc<AtomicBool>,
     ) {
-        info!("Group commit thread started (batch timeout: {:?})", batch_timeout);
+        info!(
+            "Group commit thread started (batch timeout: {:?}, durable_commit: {})",
+            batch_timeout, durable_commit
+        );
         let mut last_batch_len = 0usize;
 
         loop {
@@ -1863,10 +2218,11 @@ impl WriteAheadLog {
                 }
             }
 
-            // Adaptive micro-window: zero artificial sleep on serial `c=1` writes;
-            // brief accumulation under concurrent burst load.
-            if last_batch_len >= 2 && !stop.load(Ordering::Acquire) {
-                let micro = batch_timeout.min(Duration::from_micros(500));
+            // Never sleep when `durable_commit = false` (e.g., `profile = "fast"`).
+            // When `durable_commit = true`, keep any accumulation micro-window bounded
+            // cleanly to <= 100 us only under multi-writer batches.
+            if durable_commit && last_batch_len >= 2 && !stop.load(Ordering::Acquire) {
+                let micro = batch_timeout.min(Duration::from_micros(100));
                 if !micro.is_zero() {
                     thread::sleep(micro);
                 }
@@ -1920,11 +2276,15 @@ impl WriteAheadLog {
             // Update last LSN marker
             batch.put(b"wal:last_lsn", last_lsn.to_le_bytes());
 
-            // Flush batch with fsync
-            let mut write_opts = WriteOptions::default();
-            write_opts.set_sync(true);
+            let write_res = if durable_commit {
+                let mut write_opts = WriteOptions::default();
+                write_opts.set_sync(true);
+                gate.write(&db, batch, Some(&write_opts))
+            } else {
+                gate.write(&db, batch, None)
+            };
 
-            match gate.write(&db, batch, Some(&write_opts)) {
+            match write_res {
                 Ok(()) => {
                     let barrier = replication_wait::barrier(&db);
                     // Resolve in LSN order. Each committer waits for the
@@ -3012,7 +3372,10 @@ mod tests {
             let expected = bincode::serialize(&owned_entry).unwrap();
             let actual = bincode::serialize(&ref_entry).unwrap();
             assert_eq!(actual, expected, "bincode mismatch for op index {idx}");
-            let decoded = WalEntry::deserialize(&actual).unwrap();
+            let mut direct = Vec::new();
+            WriteAheadLog::encode_wal_entry_ref_direct(lsn, timestamp, &ref_entry.operation, &mut direct).unwrap();
+            assert_eq!(direct, expected, "direct encode mismatch for op index {idx}");
+            let decoded = WalEntry::deserialize(&direct).unwrap();
             assert_eq!(decoded.lsn, lsn);
             assert_eq!(decoded.timestamp, timestamp);
             assert_eq!(decoded.operation, *op);

@@ -17,6 +17,8 @@ use super::art_node::*;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Type of ART index
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,8 +212,53 @@ impl ArtIndexStats {
     }
 }
 
+/// Dense O(1) row-ID lookup table for contiguous/near-contiguous single-column
+/// integer primary keys, validated against the ART's monotonic `mutation_epoch`.
+#[derive(Debug)]
+pub struct DenseIntRowMap {
+    pub built_epoch: u64,
+    pub key_width: usize,
+    pub min_key: i64,
+    pub max_key: i64,
+    pub affine_base_row_id: Option<RowId>,
+    pub row_ids: Box<[RowId]>,
+}
+
+impl DenseIntRowMap {
+    #[inline]
+    pub fn get(&self, key: i64) -> Option<RowId> {
+        if key < self.min_key || key > self.max_key {
+            return None;
+        }
+        let off = i128::from(key) - i128::from(self.min_key);
+        let idx_u64 = u64::try_from(off).ok()?;
+        if let Some(base) = self.affine_base_row_id {
+            return base.checked_add(idx_u64).filter(|&r| r != 0);
+        }
+        let idx = usize::try_from(idx_u64).ok()?;
+        self.row_ids.get(idx).copied().filter(|&r| r != 0)
+    }
+}
+
+#[derive(Debug, Default)]
+enum DenseMapCacheState {
+    #[default]
+    Empty,
+    Warming {
+        epoch: u64,
+        hits: u64,
+    },
+    Ready {
+        epoch: u64,
+        map: Arc<DenseIntRowMap>,
+    },
+    Ineligible {
+        epoch: u64,
+    },
+}
+
 /// Adaptive Radix Tree Index
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AdaptiveRadixTree {
     /// Root node of the tree
     root: Option<ArtNode>,
@@ -229,6 +276,27 @@ pub struct AdaptiveRadixTree {
     stats: ArtIndexStats,
     /// Exact O(1) range-count metadata for dense single-column integer PKs.
     dense_int_stats: Option<DenseIntStats>,
+    /// Monotonic epoch bumped whenever any mutation runs on this tree.
+    mutation_epoch: Arc<AtomicU64>,
+    /// Lazily materialized dense array for hot single-column integer PK lookups.
+    dense_row_map: Arc<parking_lot::RwLock<DenseMapCacheState>>,
+}
+
+impl Clone for AdaptiveRadixTree {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            name: self.name.clone(),
+            table: self.table.clone(),
+            columns: self.columns.clone(),
+            index_type: self.index_type,
+            size: self.size,
+            stats: self.stats.clone(),
+            dense_int_stats: self.dense_int_stats.clone(),
+            mutation_epoch: Arc::new(AtomicU64::new(1)),
+            dense_row_map: Arc::new(parking_lot::RwLock::new(DenseMapCacheState::Empty)),
+        }
+    }
 }
 
 #[allow(clippy::indexing_slicing)] // SAFETY: key[depth] access bounded by depth < key.len() checks; node child access bounded by node type invariants
@@ -244,6 +312,8 @@ impl AdaptiveRadixTree {
             size: 0,
             stats: ArtIndexStats::default(),
             dense_int_stats: None,
+            mutation_epoch: Arc::new(AtomicU64::new(1)),
+            dense_row_map: Arc::new(parking_lot::RwLock::new(DenseMapCacheState::Empty)),
         }
     }
 
@@ -269,6 +339,7 @@ impl AdaptiveRadixTree {
 
     /// Rename this index (for table rename operations)
     pub fn rename(&mut self, new_table: String, new_name: String) {
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
         self.table = new_table;
         self.name = new_name;
     }
@@ -293,7 +364,199 @@ impl AdaptiveRadixTree {
                 changed = true;
             }
         }
+        if changed {
+            self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         changed
+    }
+
+    #[inline]
+    fn decode_signed_be_int(key: &[u8]) -> Option<i64> {
+        match key.len() {
+            2 => {
+                let u = u16::from_be_bytes([*key.first()?, *key.get(1)?]);
+                Some(i64::from((u ^ 0x8000) as i16))
+            }
+            4 => {
+                let u = u32::from_be_bytes([*key.first()?, *key.get(1)?, *key.get(2)?, *key.get(3)?]);
+                Some(i64::from((u ^ 0x8000_0000) as i32))
+            }
+            8 => {
+                let u = u64::from_be_bytes([
+                    *key.first()?,
+                    *key.get(1)?,
+                    *key.get(2)?,
+                    *key.get(3)?,
+                    *key.get(4)?,
+                    *key.get(5)?,
+                    *key.get(6)?,
+                    *key.get(7)?,
+                ]);
+                Some((u ^ 0x8000_0000_0000_0000) as i64)
+            }
+            _ => None,
+        }
+    }
+
+    fn build_dense_int_map(&self, cur_ep: u64) -> Option<Arc<DenseIntRowMap>> {
+        if self.index_type != ArtIndexType::PrimaryKey
+            || self.columns.len() != 1
+            || !(8..=2_000_000).contains(&self.size)
+        {
+            return None;
+        }
+        let mut key_width = 0usize;
+        let mut min_key = i64::MAX;
+        let mut max_key = i64::MIN;
+        let mut min_key_row_id = 0u64;
+        let mut count = 0u64;
+        for (k, row_id) in self.iter() {
+            if row_id == 0 {
+                return None;
+            }
+            let kw = k.len();
+            if key_width == 0 {
+                if !matches!(kw, 2 | 4 | 8) {
+                    return None;
+                }
+                key_width = kw;
+            } else if kw != key_width {
+                return None;
+            }
+            let iv = Self::decode_signed_be_int(&k)?;
+            if count == 0 || iv < min_key {
+                min_key = iv;
+                min_key_row_id = row_id;
+            }
+            if count == 0 || iv > max_key {
+                max_key = iv;
+            }
+            count += 1;
+        }
+        if count == 0 || key_width == 0 {
+            return None;
+        }
+        let span_i128 = i128::from(max_key) - i128::from(min_key) + 1;
+        let budget = (i128::from(self.size)).saturating_mul(8).max(4_096);
+        if span_i128 <= 0 || span_i128 > 4_194_304 || span_i128 > budget {
+            return None;
+        }
+        if span_i128 == i128::from(count) && min_key_row_id != 0 {
+            let mut is_affine = true;
+            let mut checked = 0u64;
+            for (k, row_id) in self.iter() {
+                let iv = Self::decode_signed_be_int(&k)?;
+                let Ok(off) = u64::try_from(i128::from(iv) - i128::from(min_key)) else {
+                    is_affine = false;
+                    break;
+                };
+                if min_key_row_id.checked_add(off) != Some(row_id) {
+                    is_affine = false;
+                    break;
+                }
+                checked += 1;
+            }
+            if is_affine && checked == count {
+                if self.mutation_epoch.load(Ordering::Acquire) != cur_ep {
+                    return None;
+                }
+                return Some(Arc::new(DenseIntRowMap {
+                    built_epoch: cur_ep,
+                    key_width,
+                    min_key,
+                    max_key,
+                    affine_base_row_id: Some(min_key_row_id),
+                    row_ids: Box::new([]),
+                }));
+            }
+        }
+        let span = usize::try_from(span_i128).ok()?;
+        let mut row_ids = vec![0u64; span].into_boxed_slice();
+        for (k, row_id) in self.iter() {
+            let iv = Self::decode_signed_be_int(&k)?;
+            let idx = usize::try_from(i128::from(iv) - i128::from(min_key)).ok()?;
+            let slot = row_ids.get_mut(idx)?;
+            *slot = row_id;
+        }
+        if self.mutation_epoch.load(Ordering::Acquire) != cur_ep {
+            return None;
+        }
+        Some(Arc::new(DenseIntRowMap {
+            built_epoch: cur_ep,
+            key_width,
+            min_key,
+            max_key,
+            affine_base_row_id: None,
+            row_ids,
+        }))
+    }
+
+    pub fn lookup_or_build_dense_int_map(&self) -> Option<(Arc<AtomicU64>, Arc<DenseIntRowMap>)> {
+        self.lookup_or_build_dense_int_map_with_warmup(16)
+    }
+
+    /// Build or fetch `DenseIntRowMap` immediately without warmup gating (used for deep `OFFSET` jumps).
+    pub fn lookup_or_build_dense_int_map_eager(&self) -> Option<(Arc<AtomicU64>, Arc<DenseIntRowMap>)> {
+        self.lookup_or_build_dense_int_map_with_warmup(1)
+    }
+
+    fn lookup_or_build_dense_int_map_with_warmup(
+        &self,
+        warmup_threshold: u64,
+    ) -> Option<(Arc<AtomicU64>, Arc<DenseIntRowMap>)> {
+        if self.index_type != ArtIndexType::PrimaryKey
+            || self.columns.len() != 1
+            || !(8..=2_000_000).contains(&self.size)
+        {
+            return None;
+        }
+        let cur_ep = self.mutation_epoch.load(Ordering::Acquire);
+        {
+            let guard = self.dense_row_map.read();
+            match &*guard {
+                DenseMapCacheState::Ready { epoch, map } if *epoch == cur_ep => {
+                    return Some((Arc::clone(&self.mutation_epoch), Arc::clone(map)));
+                }
+                DenseMapCacheState::Ineligible { epoch } if *epoch == cur_ep => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let mut guard = self.dense_row_map.write();
+        match &mut *guard {
+            DenseMapCacheState::Ready { epoch, map } if *epoch == cur_ep => {
+                return Some((Arc::clone(&self.mutation_epoch), Arc::clone(map)));
+            }
+            DenseMapCacheState::Ineligible { epoch } if *epoch == cur_ep => {
+                return None;
+            }
+            DenseMapCacheState::Warming { epoch, hits } if *epoch == cur_ep => {
+                *hits = hits.saturating_add(1);
+                if *hits < warmup_threshold {
+                    return None;
+                }
+            }
+            _ => {
+                if warmup_threshold > 1 {
+                    *guard = DenseMapCacheState::Warming { epoch: cur_ep, hits: 1 };
+                    return None;
+                }
+            }
+        }
+        match self.build_dense_int_map(cur_ep) {
+            Some(map) => {
+                *guard = DenseMapCacheState::Ready {
+                    epoch: cur_ep,
+                    map: Arc::clone(&map),
+                };
+                Some((Arc::clone(&self.mutation_epoch), map))
+            }
+            None => {
+                *guard = DenseMapCacheState::Ineligible { epoch: cur_ep };
+                None
+            }
+        }
     }
 
     /// Get the number of keys
@@ -372,6 +635,8 @@ impl AdaptiveRadixTree {
                 )));
             }
         }
+
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
 
         // Perform the insert
         if self.root.is_none() {
@@ -810,6 +1075,8 @@ impl AdaptiveRadixTree {
             return Ok(None);
         }
 
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+
         // Take the root to avoid borrow issues
         let root = self
             .root
@@ -948,6 +1215,165 @@ impl AdaptiveRadixTree {
         }
     }
 
+    /// Bump the monotonic mutation epoch once (for batched mutations under one lock).
+    #[inline]
+    pub fn bump_mutation_epoch(&self) {
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Remove a `row_id` from a multi-value leaf or inner node in place without taking ownership
+    /// of the tree nodes. Returns `Some(removed)` when handled in place, or `None` when the
+    /// sole remaining entry needs structural normalization/cleanup via `remove_value_recursive`.
+    fn try_remove_from_multi_leaf_in_place(&mut self, key: &[u8], row_id: RowId) -> Option<bool> {
+        let mut cur = self.root.as_mut()?;
+        let mut depth = 0usize;
+        loop {
+            if matches!(cur, ArtNode::Leaf(_)) {
+                if let ArtNode::Leaf(leaf) = cur {
+                    if !leaf.matches(key) {
+                        return Some(false);
+                    }
+                    if !leaf.extra.is_empty() {
+                        let (removed, _empty) = leaf.remove_value(row_id);
+                        return Some(removed);
+                    }
+                    return if leaf.primary != row_id { Some(false) } else { None };
+                }
+                return None;
+            }
+            let prefix_len = cur.try_header()?.prefix_len as usize;
+            if Self::prefix_mismatch_pos(cur, key, depth) < prefix_len {
+                return Some(false);
+            }
+            let new_depth = depth + prefix_len;
+            if new_depth >= key.len() {
+                let header = cur.try_header_mut()?;
+                let pos = header.values.iter().position(|&v| v == row_id);
+                let Some(pos) = pos else {
+                    return Some(false);
+                };
+                if header.values.len() >= 2 {
+                    header.values.swap_remove(pos);
+                    return Some(true);
+                }
+                return None;
+            }
+            let Some(&next_byte) = key.get(new_depth) else {
+                return Some(false);
+            };
+            let Some(child) = cur.get_child_mut(next_byte) else {
+                return Some(false);
+            };
+            cur = child;
+            depth = new_depth + 1;
+        }
+    }
+
+    /// Append a `row_id` into an already-present leaf or inner-node value list in place without
+    /// rebuilding ancestors. Only valid for non-unique indexes.
+    fn try_insert_into_existing_leaf_in_place(&mut self, key: &[u8], value: RowId) -> bool {
+        if matches!(self.index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique) {
+            return false;
+        }
+        let Some(mut cur) = self.root.as_mut() else {
+            return false;
+        };
+        let mut depth = 0usize;
+        loop {
+            if matches!(cur, ArtNode::Leaf(_)) {
+                if let ArtNode::Leaf(leaf) = cur {
+                    if leaf.matches(key) {
+                        leaf.push_value(value);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let Some(header) = cur.try_header() else {
+                return false;
+            };
+            let prefix_len = header.prefix_len as usize;
+            if Self::prefix_mismatch_pos(cur, key, depth) < prefix_len {
+                return false;
+            }
+            let new_depth = depth + prefix_len;
+            if new_depth >= key.len() {
+                if let Some(header_mut) = cur.try_header_mut() {
+                    header_mut.values.push(value);
+                    return true;
+                }
+                return false;
+            }
+            let Some(&next_byte) = key.get(new_depth) else {
+                return false;
+            };
+            let Some(child) = cur.get_child_mut(next_byte) else {
+                return false;
+            };
+            cur = child;
+            depth = new_depth + 1;
+        }
+    }
+
+    /// Move a non-unique `row_id` entry from `old_key` to `new_key` without bumping `mutation_epoch`
+    /// on every call (caller must have bumped `mutation_epoch` under the tree lock).
+    pub fn reposition_non_unique_value_no_epoch(
+        &mut self,
+        old_key: &[u8],
+        new_key: &[u8],
+        row_id: RowId,
+    ) -> ArtResult<()> {
+        if old_key == new_key {
+            return Ok(());
+        }
+        self.stats.delete_count += 1;
+        if self.root.is_some() {
+            let removed = match self.try_remove_from_multi_leaf_in_place(old_key, row_id) {
+                Some(r) => r,
+                None => {
+                    let root = self
+                        .root
+                        .take()
+                        .ok_or_else(|| ArtIndexError::Internal("Missing root node during remove_value".to_string()))?;
+                    let (new_root, r) = self.remove_value_recursive(root, old_key, row_id, 0)?;
+                    self.root = new_root;
+                    r
+                }
+            };
+            if removed {
+                self.size -= 1;
+                self.stats.key_count = self.size;
+            }
+        }
+
+        if matches!(self.index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique) {
+            return self.insert(new_key, row_id);
+        }
+        self.stats.insert_count += 1;
+        if self.root.is_none() {
+            self.root = Some(ArtNode::Leaf(LeafNode::new(new_key.to_vec(), row_id)));
+            self.size = 1;
+            self.stats.key_count = 1;
+            self.stats.leaf_count = 1;
+            return Ok(());
+        }
+        if !self.try_insert_into_existing_leaf_in_place(new_key, row_id) {
+            self.insert_recursive(new_key, row_id, 0)?;
+        }
+        self.size += 1;
+        self.stats.key_count = self.size;
+        Ok(())
+    }
+
+    /// Move a non-unique `row_id` entry from `old_key` to `new_key`, bumping `mutation_epoch` once.
+    pub fn reposition_non_unique_value(&mut self, old_key: &[u8], new_key: &[u8], row_id: RowId) -> ArtResult<()> {
+        if old_key == new_key {
+            return Ok(());
+        }
+        self.bump_mutation_epoch();
+        self.reposition_non_unique_value_no_epoch(old_key, new_key, row_id)
+    }
+
     /// Remove a specific row_id value for a key (for non-unique indexes)
     /// Only removes the leaf/node if no values remain
     pub fn remove_value(&mut self, key: &[u8], row_id: RowId) -> ArtResult<bool> {
@@ -956,6 +1382,8 @@ impl AdaptiveRadixTree {
         if self.root.is_none() {
             return Ok(false);
         }
+
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
 
         let root = self
             .root
@@ -1199,6 +1627,161 @@ impl AdaptiveRadixTree {
         out
     }
 
+    fn try_range_scan_dense_int_row_ids(
+        &self,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Option<Vec<RowId>> {
+        if self.index_type != ArtIndexType::PrimaryKey
+            || self.columns.len() != 1
+            || !(8..=2_000_000).contains(&self.size)
+        {
+            return None;
+        }
+        let cur_ep = self.mutation_epoch.load(Ordering::Acquire);
+        let ready = {
+            let guard = self.dense_row_map.read();
+            match &*guard {
+                DenseMapCacheState::Ready { epoch, map } if *epoch == cur_ep => {
+                    Some((Arc::clone(&self.mutation_epoch), Arc::clone(map)))
+                }
+                DenseMapCacheState::Ineligible { epoch } if *epoch == cur_ep => return None,
+                _ => None,
+            }
+        };
+        let (ep_arc, map) = match ready {
+            Some(pair) => pair,
+            None if offset >= 32 => self.lookup_or_build_dense_int_map_eager()?,
+            None if limit.is_none() && self.size >= 4_096 => self.lookup_or_build_dense_int_map()?,
+            None => return None,
+        };
+
+        let mut lo = map.min_key;
+        if let Some((k, inclusive)) = lower {
+            if k.len() != map.key_width {
+                return None;
+            }
+            let bound = Self::decode_signed_be_int(k)?;
+            let eff = if inclusive {
+                bound
+            } else {
+                let Some(next) = bound.checked_add(1) else {
+                    return (ep_arc.load(Ordering::Acquire) == map.built_epoch).then(Vec::new);
+                };
+                next
+            };
+            lo = lo.max(eff);
+        }
+        let mut hi = map.max_key;
+        if let Some((k, inclusive)) = upper {
+            if k.len() != map.key_width {
+                return None;
+            }
+            let bound = Self::decode_signed_be_int(k)?;
+            let eff = if inclusive {
+                bound
+            } else {
+                let Some(prev) = bound.checked_sub(1) else {
+                    return (ep_arc.load(Ordering::Acquire) == map.built_epoch).then(Vec::new);
+                };
+                prev
+            };
+            hi = hi.min(eff);
+        }
+
+        if lo > hi {
+            return (ep_arc.load(Ordering::Acquire) == map.built_epoch).then(Vec::new);
+        }
+        let start_u64 = u64::try_from(i128::from(lo) - i128::from(map.min_key)).ok()?;
+        let end_u64 = u64::try_from(i128::from(hi) - i128::from(map.min_key)).ok()?;
+        let total = usize::try_from(end_u64.checked_sub(start_u64)?.checked_add(1)?).ok()?;
+        if let Some(base) = map.affine_base_row_id {
+            if offset >= total {
+                return (ep_arc.load(Ordering::Acquire) == map.built_epoch).then(Vec::new);
+            }
+            let avail = total - offset;
+            let count = limit.map_or(avail, |l| l.min(avail));
+            let offset_u64 = u64::try_from(offset).ok()?;
+            let mut out = Vec::with_capacity(count);
+            if ascending {
+                let first = base.checked_add(start_u64)?.checked_add(offset_u64)?;
+                for step in 0..count {
+                    let step_u64 = u64::try_from(step).ok()?;
+                    out.push(first.checked_add(step_u64)?);
+                }
+            } else {
+                let last = base.checked_add(end_u64)?.checked_sub(offset_u64)?;
+                for step in 0..count {
+                    let step_u64 = u64::try_from(step).ok()?;
+                    out.push(last.checked_sub(step_u64)?);
+                }
+            }
+            if ep_arc.load(Ordering::Acquire) != map.built_epoch {
+                return None;
+            }
+            return Some(out);
+        }
+        let start_idx = usize::try_from(start_u64).ok()?;
+        let end_idx = usize::try_from(end_u64).ok()?;
+        let slice = map.row_ids.get(start_idx..=end_idx)?;
+        let no_holes_in_table = u64::try_from(map.row_ids.len()).ok() == Some(self.size);
+        let cap = limit.map_or_else(|| slice.len().min(65_536), |l| l.min(slice.len()));
+        let mut out = Vec::with_capacity(cap);
+        if no_holes_in_table {
+            if offset >= slice.len() {
+                return (ep_arc.load(Ordering::Acquire) == map.built_epoch).then(Vec::new);
+            }
+            let take = limit.map_or(slice.len() - offset, |l| l.min(slice.len() - offset));
+            if ascending {
+                if let Some(win) = slice.get(offset..offset + take) {
+                    out.extend_from_slice(win);
+                }
+            } else {
+                let hi_end = slice.len() - offset;
+                let lo_start = hi_end - take;
+                if let Some(win) = slice.get(lo_start..hi_end) {
+                    out.extend(win.iter().rev().copied());
+                }
+            }
+        } else {
+            let mut skipped = 0usize;
+            if ascending {
+                for &rid in slice {
+                    if rid != 0 {
+                        if skipped < offset {
+                            skipped += 1;
+                            continue;
+                        }
+                        out.push(rid);
+                        if limit.is_some_and(|l| out.len() >= l) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for &rid in slice.iter().rev() {
+                    if rid != 0 {
+                        if skipped < offset {
+                            skipped += 1;
+                            continue;
+                        }
+                        out.push(rid);
+                        if limit.is_some_and(|l| out.len() >= l) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if ep_arc.load(Ordering::Acquire) != map.built_epoch {
+            return None;
+        }
+        Some(out)
+    }
+
     /// Zero-key-clone directional ART range scan returning only `RowId`s.
     pub fn range_scan_row_ids(
         &self,
@@ -1207,12 +1790,43 @@ impl AdaptiveRadixTree {
         ascending: bool,
         limit: Option<usize>,
     ) -> Vec<RowId> {
+        if let Some(ids) = self.try_range_scan_dense_int_row_ids(lower, upper, ascending, limit, 0) {
+            return ids;
+        }
         let mut out = match limit {
             Some(cap) => Vec::with_capacity(cap.min(256)),
             None => Vec::new(),
         };
         self.scan_dir_inner(lower, upper, ascending, limit, false, |_, row_id| {
             out.push(row_id);
+        });
+        out
+    }
+
+    /// Zero-key-clone directional ART range scan skipping `offset` matching entries and returning at most `limit` `RowId`s.
+    pub fn range_scan_row_ids_offset_limit(
+        &self,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<RowId> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if let Some(ids) = self.try_range_scan_dense_int_row_ids(lower, upper, ascending, Some(limit), offset) {
+            return ids;
+        }
+        let mut out = Vec::with_capacity(limit.min(256));
+        let mut skipped = 0usize;
+        let cap = offset.saturating_add(limit);
+        self.scan_dir_inner(lower, upper, ascending, Some(cap), false, |_, row_id| {
+            if skipped < offset {
+                skipped += 1;
+            } else {
+                out.push(row_id);
+            }
         });
         out
     }
@@ -2060,6 +2674,7 @@ impl AdaptiveRadixTree {
 
     /// Clear all entries from the index
     pub fn clear(&mut self) {
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
         self.root = None;
         self.size = 0;
         self.stats = ArtIndexStats::default();

@@ -411,7 +411,15 @@ impl SelectionPushdownRule {
                 let touches_right = refs.iter().any(|r| right_tables.contains(r));
 
                 match (touches_left, touches_right) {
-                    (true, false) => left_preds.push(conjunct),
+                    (true, false) => {
+                        // For RIGHT/FULL joins, filtering the left input before matching alters
+                        // outer-join NULL-extended rows; push left predicates only for INNER/LEFT.
+                        if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left) {
+                            left_preds.push(conjunct);
+                        } else {
+                            remaining_preds.push(conjunct);
+                        }
+                    }
                     (false, true) => {
                         // For LEFT/FULL joins, pushing filters to the right side changes semantics
                         if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Right) {

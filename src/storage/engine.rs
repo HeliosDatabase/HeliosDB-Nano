@@ -107,11 +107,62 @@ pub(crate) struct ColumnarAggregateSpec {
     pub column_index: Option<usize>,
 }
 
-fn schema_uses_column_storage(schema: &crate::Schema) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimpleIntHavingOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Eq,
+}
+
+pub type SimpleIntHavingSpec = (usize, SimpleIntHavingOp, i64);
+
+pub fn schema_uses_column_storage(schema: &crate::Schema) -> bool {
     schema
         .columns
         .iter()
         .any(|column| column.storage_mode != ColumnStorageMode::Default)
+}
+
+pub enum StackDataKey {
+    Inline([u8; 128], usize),
+    Heap(Vec<u8>),
+}
+
+impl StackDataKey {
+    #[inline]
+    pub(crate) fn build(table_name: &str, row_id: u64) -> Self {
+        let mut itoa_buf = itoa::Buffer::new();
+        let id_bytes = itoa_buf.format(row_id).as_bytes();
+        let tbl_bytes = table_name.as_bytes();
+        let mut buf = [0u8; 128];
+        let written = (|| {
+            let head = buf.get_mut(..5)?;
+            head.copy_from_slice(b"data:");
+            let mid_end = 5usize.checked_add(tbl_bytes.len())?;
+            let mid = buf.get_mut(5..mid_end)?;
+            mid.copy_from_slice(tbl_bytes);
+            let sep = buf.get_mut(mid_end)?;
+            *sep = b':';
+            let end = mid_end.checked_add(1)?.checked_add(id_bytes.len())?;
+            let tail = buf.get_mut(mid_end + 1..end)?;
+            tail.copy_from_slice(id_bytes);
+            Some(end)
+        })();
+        match written {
+            Some(len) => Self::Inline(buf, len),
+            None => Self::Heap(super::transaction::escrow_data_key(table_name, row_id)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(buf, len) => buf.get(..*len).unwrap_or(&[]),
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
 }
 
 /// Only current rows enter this codec, before a writer changes their sidecars.
@@ -122,6 +173,77 @@ struct EngineCurrentRowHistoryCodec {
     key_manager: Option<Arc<KeyManager>>,
     dictionaries: Arc<DictionaryManager>,
     schemas: Arc<dashmap::DashMap<String, crate::Schema>>,
+    schema_generation: Arc<AtomicU64>,
+}
+
+struct TlsSideStorageCache {
+    engine_ptr: usize,
+    schema_gen: u64,
+    next_slot: usize,
+    entries: [([u8; 48], u8, bool); 4],
+}
+
+impl TlsSideStorageCache {
+    const fn new() -> Self {
+        Self {
+            engine_ptr: 0,
+            schema_gen: u64::MAX,
+            next_slot: 0,
+            entries: [([0u8; 48], 0, false); 4],
+        }
+    }
+
+    #[inline]
+    fn get(&self, ptr: usize, gen: u64, table: &str) -> Option<bool> {
+        if self.engine_ptr != ptr || self.schema_gen != gen || table.is_empty() || table.len() > 48 {
+            return None;
+        }
+        let tbytes = table.as_bytes();
+        for (buf, len, uses) in &self.entries {
+            let l = *len as usize;
+            if l == tbytes.len() && buf.get(..l) == Some(tbytes) {
+                return Some(*uses);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, ptr: usize, gen: u64, table: &str, uses: bool) {
+        if table.is_empty() || table.len() > 48 {
+            return;
+        }
+        if self.engine_ptr != ptr || self.schema_gen != gen {
+            self.engine_ptr = ptr;
+            self.schema_gen = gen;
+            self.next_slot = 0;
+            for (_, len, _) in &mut self.entries {
+                *len = 0;
+            }
+        }
+        let tbytes = table.as_bytes();
+        for (buf, len, existing_uses) in &mut self.entries {
+            let l = *len as usize;
+            if l == tbytes.len() && buf.get(..l) == Some(tbytes) {
+                *existing_uses = uses;
+                return;
+            }
+        }
+        let idx = self.next_slot & 3;
+        self.next_slot = self.next_slot.wrapping_add(1);
+        if let Some((buf, len, slot_uses)) = self.entries.get_mut(idx) {
+            if let Some(dst) = buf.get_mut(..tbytes.len()) {
+                dst.copy_from_slice(tbytes);
+                *len = tbytes.len() as u8;
+                *slot_uses = uses;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static TLS_SIDE_STORAGE_CACHE: std::cell::RefCell<TlsSideStorageCache> =
+        const { std::cell::RefCell::new(TlsSideStorageCache::new()) };
 }
 
 /// Only side-storage writes allocate this state. Its locks cover the durable
@@ -159,8 +281,19 @@ impl super::time_travel::CurrentRowHistoryCodec for EngineCurrentRowHistoryCodec
     }
 
     fn table_uses_side_storage(&self, table: &str) -> Result<bool> {
+        let schemas_ptr = Arc::as_ptr(&self.schemas) as usize;
+        let gen = self.schema_generation.load(Ordering::Acquire);
+        if let Some(uses) = TLS_SIDE_STORAGE_CACHE.with(|c| c.borrow().get(schemas_ptr, gen, table)) {
+            return Ok(uses);
+        }
         if let Some(schema) = self.schemas.get(table) {
-            return Ok(schema_uses_column_storage(schema.value()));
+            let uses = schema_uses_column_storage(schema.value());
+            TLS_SIDE_STORAGE_CACHE.with(|c| {
+                if let Ok(mut cache) = c.try_borrow_mut() {
+                    cache.insert(schemas_ptr, gen, table, uses);
+                }
+            });
+            return Ok(uses);
         }
         let db = self
             .db
@@ -234,8 +367,20 @@ impl super::time_travel::CurrentRowHistoryCodec for EngineCurrentRowHistoryCodec
         pending: Option<&super::time_travel::PendingHistoryRead<'_>>,
     ) -> Result<Option<Vec<u8>>> {
         if pending.is_none() {
-            if let Some(schema) = self.schemas.get(table) {
-                if !schema_uses_column_storage(schema.value()) {
+            let schemas_ptr = Arc::as_ptr(&self.schemas) as usize;
+            let gen = self.schema_generation.load(Ordering::Acquire);
+            if let Some(uses) = TLS_SIDE_STORAGE_CACHE.with(|c| c.borrow().get(schemas_ptr, gen, table)) {
+                if !uses {
+                    return Ok(None);
+                }
+            } else if let Some(schema) = self.schemas.get(table) {
+                let uses = schema_uses_column_storage(schema.value());
+                TLS_SIDE_STORAGE_CACHE.with(|c| {
+                    if let Ok(mut cache) = c.try_borrow_mut() {
+                        cache.insert(schemas_ptr, gen, table, uses);
+                    }
+                });
+                if !uses {
                     return Ok(None);
                 }
             }
@@ -1061,12 +1206,13 @@ fn merge_columnar_group_map(
 struct EngineLayoutHook {
     db: std::sync::Weak<DB>,
     snapshots: std::sync::Weak<super::time_travel::SnapshotManager>,
+    implicit_smfi: Arc<super::implicit_smfi::ImplicitSmfiManager>,
     key_manager: Option<Arc<KeyManager>>,
     schema_cache: Arc<dashmap::DashMap<String, crate::Schema>>,
     missing_values_cache: Arc<dashmap::DashMap<String, Option<Arc<super::row_shape::MissingValues>>>>,
     row_cache: Arc<super::RowCache>,
     schema_generation: Arc<AtomicU64>,
-    write_watermarks: Arc<dashmap::DashMap<String, u64>>,
+    write_watermarks: Arc<dashmap::DashMap<String, AtomicU64>>,
 }
 
 impl super::layout_epochs::LayoutHook for EngineLayoutHook {
@@ -1094,6 +1240,9 @@ impl super::layout_epochs::LayoutHook for EngineLayoutHook {
             &self.row_cache,
             tables,
         );
+        for table in tables {
+            self.implicit_smfi.invalidate_table(table);
+        }
         if let Some(snapshots) = self.snapshots.upgrade() {
             for table in tables {
                 snapshots.invalidate_table_layout(table);
@@ -1119,7 +1268,7 @@ impl super::layout_epochs::LayoutHook for EngineLayoutHook {
 /// every schema change (`StorageEngine::bump_schema_generation`).
 fn publish_layout_change(
     schema_generation: &AtomicU64,
-    write_watermarks: &dashmap::DashMap<String, u64>,
+    write_watermarks: &dashmap::DashMap<String, AtomicU64>,
     schema_cache: &dashmap::DashMap<String, crate::Schema>,
     missing_values_cache: &dashmap::DashMap<String, Option<Arc<super::row_shape::MissingValues>>>,
     row_cache: &super::RowCache,
@@ -2628,6 +2777,8 @@ pub struct StorageEngine {
     branch_freeze: Option<Arc<BranchFreeze>>,
     /// Write-ahead log for durability
     wal: Option<Arc<RwLock<WriteAheadLog>>>,
+    /// Lock-free handles into `wal` so `wal_lsn()` / `increment_lsn()` skip `RwLock` contention.
+    wal_lsn_fast: Option<(Arc<AtomicU64>, Arc<super::wal::Publisher>)>,
     /// Database statistics
     stats: Arc<DatabaseStats>,
     /// Statistics cache for query optimization
@@ -2653,6 +2804,9 @@ pub struct StorageEngine {
     /// True when at least one materialized view exists in `meta:mv:`. Gates
     /// hot-path `mv_delta_tracker` writes to a single relaxed load when zero MVs exist.
     has_materialized_views: AtomicBool,
+    /// Per-table MV delta filter: `(wildcard_all, lowercased_base_tables)`.
+    /// When `wildcard_all == false`, only tables in `lowercased_base_tables` record MV deltas.
+    mv_tracked_tables: parking_lot::RwLock<(bool, std::collections::HashSet<String>)>,
     /// sprinter 6bc4a4040eb7 (phase B1): the branch REGISTRY generation —
     /// bumped by every DROP and MERGE BRANCH, the two transitions that take a
     /// branch out of `Active`.
@@ -2787,7 +2941,7 @@ pub struct StorageEngine {
     /// `bump_schema_generation`, and a session on a branch never consults it
     /// (`txn_base_tuples` declines the fast path off main — sprinter
     /// 6bc4a4040eb7 B1; it used to rely on a global branch switch clearing it).
-    write_watermarks: Arc<dashmap::DashMap<String, u64>>,
+    write_watermarks: Arc<dashmap::DashMap<String, AtomicU64>>,
     /// In-memory table-constraints cache (avoids repeated metadata gets on DML)
     constraints_cache: Arc<parking_lot::Mutex<std::collections::HashMap<String, crate::sql::TableConstraints>>>,
     /// In-memory reverse-FK cache (referenced table -> constraints that point at it)
@@ -2829,6 +2983,8 @@ pub struct StorageEngine {
     /// Per-engine shard identity, 16,384-slot map view, and reloadable `[shard]` settings.
     shard_state: Arc<crate::shard::identity::ShardEngineState>,
     self_weak: std::sync::OnceLock<std::sync::Weak<StorageEngine>>,
+    /// Option 2 circular `O_DIRECT` redo log writer (`"nano-lgwr"`), when active.
+    direct_redo: Option<Arc<super::redo_lgwr::DirectRedoLgwr>>,
     /// RocksDB `LOG` redirect for a READ-ONLY handle (including physical
     /// snapshots): an owned directory OUTSIDE the database, kept alive through
     /// the drop of the engine-owned `StorageEngine`/`DB` handle so the log
@@ -2935,6 +3091,7 @@ impl StorageEngine {
         let mut opts = WriteOptions::default();
         opts.set_sync(false);
         opts.disable_wal(true);
+        opts.set_memtable_insert_hint_per_batch(true);
         opts
     }
 
@@ -3419,7 +3576,9 @@ impl StorageEngine {
                 continue;
             };
             let table_rt = want_rt && self.commit_bus.has_table_subscribers(&table);
-            let table_mv = track_mv && !tables_with_staged_deltas.contains(&table);
+            let table_mv = track_mv
+                && !tables_with_staged_deltas.contains(&table)
+                && self.should_track_mv_deltas_for_table(&table);
             if !table_rt && !table_mv {
                 continue;
             }
@@ -3453,7 +3612,9 @@ impl StorageEngine {
 
             for (table, row_id, maybe_bytes) in staged_rows {
                 let table_rt = want_rt && self.commit_bus.has_table_subscribers(&table);
-                let table_mv = track_mv && !tables_with_staged_deltas.contains(&table);
+                let table_mv = track_mv
+                    && !tables_with_staged_deltas.contains(&table)
+                    && self.should_track_mv_deltas_for_table(&table);
                 if !table_rt && !table_mv {
                     continue;
                 }
@@ -3762,6 +3923,11 @@ impl StorageEngine {
     #[inline]
     pub fn shard_state(&self) -> &Arc<crate::shard::identity::ShardEngineState> {
         &self.shard_state
+    }
+
+    #[inline]
+    pub(crate) fn gate(&self) -> &WriteGate {
+        &self.gate
     }
 
     /// Hydrate a physical engine's in-memory derived state from its store,
@@ -4217,12 +4383,45 @@ impl StorageEngine {
     /// store holds the node-local family (the engine's own opens: the refusal
     /// that precedes them has just read the MANIFEST).
     fn db_options(config: &Config, with_local_family: bool) -> Result<(Options, Vec<ColumnFamilyDescriptor>)> {
+        Self::db_options_inner(config, with_local_family, true)
+    }
+
+    fn db_options_inner(
+        config: &Config,
+        with_local_family: bool,
+        allow_direct_io: bool,
+    ) -> Result<(Options, Vec<ColumnFamilyDescriptor>)> {
         let mut opts = Options::default();
         opts.set_compression_type(match config.storage.compression {
             crate::config::CompressionType::None => rocksdb::DBCompressionType::None,
             crate::config::CompressionType::Zstd => rocksdb::DBCompressionType::Zstd,
             crate::config::CompressionType::Lz4 => rocksdb::DBCompressionType::Lz4,
         });
+        match config.storage.compression {
+            crate::config::CompressionType::None => {}
+            crate::config::CompressionType::Lz4 => {
+                opts.set_compression_per_level(&[
+                    rocksdb::DBCompressionType::None,
+                    rocksdb::DBCompressionType::Lz4,
+                    rocksdb::DBCompressionType::Lz4,
+                    rocksdb::DBCompressionType::Lz4,
+                    rocksdb::DBCompressionType::Lz4,
+                    rocksdb::DBCompressionType::Lz4,
+                    rocksdb::DBCompressionType::Lz4,
+                ]);
+            }
+            crate::config::CompressionType::Zstd => {
+                opts.set_compression_per_level(&[
+                    rocksdb::DBCompressionType::None,
+                    rocksdb::DBCompressionType::Lz4,
+                    rocksdb::DBCompressionType::Lz4,
+                    rocksdb::DBCompressionType::Zstd,
+                    rocksdb::DBCompressionType::Zstd,
+                    rocksdb::DBCompressionType::Zstd,
+                    rocksdb::DBCompressionType::Zstd,
+                ]);
+            }
+        }
 
         // Performance optimization: Configure cache allocation
         // - Block cache: 75% of cache_size for read-heavy workloads (decompressed block caching)
@@ -4235,8 +4434,12 @@ impl StorageEngine {
         let (block_cache_size, write_buffer_size) = match config.storage.rocksdb_write_buffer_size {
             Some(wb) => (cache_size, wb),
             None => {
-                let bc = (cache_size as f64 * 0.75) as usize;
-                (bc, cache_size - bc)
+                let wb = if cache_size >= 512 * 1024 * 1024 {
+                    cache_size / 2
+                } else {
+                    cache_size / 4
+                };
+                (cache_size.saturating_sub(wb), wb)
             }
         };
 
@@ -4263,12 +4466,25 @@ impl StorageEngine {
         // Write path performance tuning (item 8: config-overridable; None = the
         // literal shown, so default/pg35 behavior is unchanged).
         let sc = &config.storage;
-        opts.set_max_write_buffer_number(sc.rocksdb_max_write_buffer_number.unwrap_or(4)); // concurrent memtables
-        opts.set_min_write_buffer_number_to_merge(sc.rocksdb_min_write_buffer_number_to_merge.unwrap_or(2)); // merge before flush
-        opts.set_level_zero_file_num_compaction_trigger(sc.rocksdb_level0_file_num_compaction_trigger.unwrap_or(4));
+        opts.set_max_write_buffer_number(sc.rocksdb_max_write_buffer_number.unwrap_or(8)); // concurrent memtables
+        opts.set_min_write_buffer_number_to_merge(sc.rocksdb_min_write_buffer_number_to_merge.unwrap_or(1)); // flush immediately; no 2-memtable stall
+        opts.set_level_zero_file_num_compaction_trigger(sc.rocksdb_level0_file_num_compaction_trigger.unwrap_or(8));
+        opts.set_level_zero_slowdown_writes_trigger(24);
+        opts.set_level_zero_stop_writes_trigger(36);
         opts.set_max_background_jobs(sc.rocksdb_max_background_jobs.unwrap_or(4)); // compaction/flush threads
-        opts.set_bytes_per_sync(sc.rocksdb_bytes_per_sync.unwrap_or(1048576)); // sync every 1MB
-        opts.set_enable_pipelined_write(true); // Pipeline WAL + memtable writes
+        opts.set_bytes_per_sync(sc.rocksdb_bytes_per_sync.unwrap_or(4 * 1024 * 1024)); // stream SST writeback every 4MB
+        if let Some(wal_bps) = sc.rocksdb_bytes_per_sync {
+            opts.set_wal_bytes_per_sync(wal_bps);
+        }
+        opts.set_enable_pipelined_write(false); // Avoid double WriteThread handoff on c=1 and inline commits
+        opts.set_allow_concurrent_memtable_write(true); // Enable LaunchParallelMemTableWriters across multi-stripe combiners
+        opts.set_use_fsync(false); // fdatasync avoids directory/inode metadata syncs on WAL appends
+        if sc.durable_commit && !sc.memory_only {
+            opts.set_recycle_log_file_num(8);
+        }
+        if allow_direct_io && !sc.memory_only {
+            opts.set_use_direct_io_for_flush_and_compaction(true);
+        }
 
         // Online physical replication needs archived RocksDB WAL beyond the
         // active memtables. This is a bounded retention window, not a lease:
@@ -4299,6 +4515,52 @@ impl StorageEngine {
             ));
         }
         Ok((opts, families))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn path_supports_direct_io(db_path: &Path) -> bool {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut probe = db_path.to_path_buf();
+        while !probe.exists() {
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            probe = parent.to_path_buf();
+        }
+        let Ok(cpath) = CString::new(probe.as_os_str().as_bytes()) else {
+            return true;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `cpath` is NUL-terminated and `st` is valid for writing by libc::statfs.
+        let rc = unsafe { libc::statfs(cpath.as_ptr(), &raw mut st) };
+        if rc != 0 {
+            return true;
+        }
+        const RAMFS_MAGIC: i64 = 0x8584_58f6;
+        let fs_type = i64::from(st.f_type);
+        if fs_type == i64::from(libc::TMPFS_MAGIC) || fs_type == RAMFS_MAGIC {
+            return false;
+        }
+        // On rotational HDDs / RAID1 arrays (`queue/rotational == 1`), buffered
+        // SST writeback + page cache outperforms `O_DIRECT` flush/compaction
+        // and avoids multi-megabyte `O_DIRECT` I/O stalls against WAL/redo.
+        !super::redo_lgwr::path_is_rotational(&probe)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn path_supports_direct_io(_db_path: &Path) -> bool {
+        true
+    }
+
+    #[inline]
+    fn is_direct_io_open_error(err: &rocksdb::Error) -> bool {
+        let lower = err.to_string().to_ascii_lowercase();
+        lower.contains("invalid argument") || lower.contains("direct i/o") || lower.contains("o_direct")
     }
 
     /// Create a unique, owned temporary directory for a READ-ONLY RocksDB
@@ -4602,8 +4864,10 @@ impl StorageEngine {
             // open of a Nano store shares (`build_db_options`). The refusal
             // above proved the store has no node-local family.
             OpenMode::Primary | OpenMode::ReadOnly | OpenMode::PhysicalSnapshot => {
-                let (mut opts, column_families) = Self::db_options(config, false)?;
+                let allow_direct_io = !config.storage.memory_only && Self::path_supports_direct_io(&db_path);
+                let (mut opts, column_families) = Self::db_options_inner(config, false, allow_direct_io)?;
                 opts.create_if_missing(mode.engine_may_write());
+                let path_ref = path.as_ref();
                 if mode.rocksdb_read_only() {
                     // A read-only RocksDB open can still write `LOG`, which
                     // would mutate the very data directory a read-only handle
@@ -4619,13 +4883,33 @@ impl StorageEngine {
                     // No DB lock taken — a second process can open read-only
                     // while a primary writes. `false` = tolerate an existing
                     // WAL/log file.
-                    let db = DB::open_cf_descriptors_read_only(&read_only_opts, path, column_families, false)
-                        .map_err(|e| Error::storage(format!("Failed to open RocksDB read-only: {}", e)))?;
+                    let db = match DB::open_cf_descriptors_read_only(&read_only_opts, path_ref, column_families, false)
+                    {
+                        Ok(db) => db,
+                        Err(e) if allow_direct_io && Self::is_direct_io_open_error(&e) => {
+                            let (mut retry_opts, retry_cfs) = Self::db_options_inner(config, false, false)?;
+                            retry_opts.create_if_missing(mode.engine_may_write());
+                            retry_opts.set_db_log_dir(log_dir.path());
+                            DB::open_cf_descriptors_read_only(&retry_opts, path_ref, retry_cfs, false)
+                                .map_err(|e2| Error::storage(format!("Failed to open RocksDB read-only: {}", e2)))?
+                        }
+                        Err(e) => {
+                            return Err(Error::storage(format!("Failed to open RocksDB read-only: {}", e)));
+                        }
+                    };
                     (Arc::new(db), Some(log_dir))
                 } else {
                     Self::preflight_existing_store(&db_path, &opts, key_manager.as_deref())?;
-                    let db = DB::open_cf_descriptors(&opts, path, column_families)
-                        .map_err(|e| Error::storage(format!("Failed to open RocksDB: {}", e)))?;
+                    let db = match DB::open_cf_descriptors(&opts, path_ref, column_families) {
+                        Ok(db) => db,
+                        Err(e) if allow_direct_io && Self::is_direct_io_open_error(&e) => {
+                            let (mut retry_opts, retry_cfs) = Self::db_options_inner(config, false, false)?;
+                            retry_opts.create_if_missing(mode.engine_may_write());
+                            DB::open_cf_descriptors(&retry_opts, path_ref, retry_cfs)
+                                .map_err(|e2| Error::storage(format!("Failed to open RocksDB: {}", e2)))?
+                        }
+                        Err(e) => return Err(Error::storage(format!("Failed to open RocksDB: {}", e))),
+                    };
                     (Arc::new(db), None)
                 }
             }
@@ -4688,8 +4972,31 @@ impl StorageEngine {
             super::wal_recovery::adopt(&db, &gate, wal_state)?;
         }
 
+        // Option 2 `DirectRedoLgwr` ("nano-lgwr"): auto-enabled for persistent,
+        // writable, non-physical primaries when `durable_commit = true`
+        // (explicitly overridable via `storage.direct_redo_lgwr`).
+        let direct_redo_active = writes
+            && config.storage.wal_enabled
+            && !config.storage.memory_only
+            && !config.replication.physical.enabled
+            && config.storage.direct_redo_lgwr.unwrap_or(config.storage.durable_commit);
+        let direct_redo = if direct_redo_active {
+            let redo = super::redo_lgwr::DirectRedoLgwr::open_and_recover_with_options(
+                &db_path,
+                &db,
+                None,
+                std::time::Duration::from_micros(config.storage.group_commit_window_us),
+                config.storage.durable_commit,
+            )?;
+            gate.install_direct_redo(Arc::clone(&redo));
+            Some(redo)
+        } else {
+            None
+        };
+
         let dict_manager = Arc::new(DictionaryManager::new());
         let schema_cache = Arc::new(dashmap::DashMap::new());
+        let schema_generation = Arc::new(AtomicU64::new(0));
 
         // Initialize snapshot manager. It builds its own `WriteBatch`es against
         // the same `Arc<DB>`, so it needs the same key manager the engine uses —
@@ -4710,6 +5017,7 @@ impl StorageEngine {
                 key_manager: key_manager.clone(),
                 dictionaries: Arc::clone(&dict_manager),
                 schemas: Arc::clone(&schema_cache),
+                schema_generation: Arc::clone(&schema_generation),
             }));
             // A physical image registers snapshots in memory only: a read-only
             // COMMIT on it must not write a `snapshot:` key. Spec P5.1: nor on
@@ -4794,11 +5102,12 @@ impl StorageEngine {
             // The WAL writes `wal:entries:` straight to RocksDB, bypassing
             // `StorageEngine::put`, and those entries carry row tuples — so it
             // carries the engine's key manager and seals them itself.
-            match WriteAheadLog::open_with_key_manager(
+            match WriteAheadLog::open_with_key_manager_and_durability(
                 Arc::clone(&db),
                 Arc::clone(&gate),
                 sync_mode,
                 key_manager.clone(),
+                config.storage.durable_commit,
             ) {
                 Ok(wal) => {
                     // GH#35 (A3): bound the crash window with periodic
@@ -4807,6 +5116,11 @@ impl StorageEngine {
                         .with_checkpoint_policy(
                             config.storage.wal_checkpoint_interval_entries,
                             config.storage.wal_checkpoint_interval_secs,
+                        )
+                        .with_periodic_checkpoint_sync(
+                            config.storage.durable_commit
+                                && direct_redo.is_none()
+                                && matches!(sync_mode, WalSyncMode::Sync),
                         )
                         // Field J: a primary keeps a window of history under the
                         // checkpoint so a standby that is behind (or a primary
@@ -4898,7 +5212,6 @@ impl StorageEngine {
         }
 
         let instance_id = NEXT_STORAGE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-        let schema_generation = Arc::new(AtomicU64::new(0));
         let table_locks = super::table_locks::TableLocks::new(
             instance_id,
             config.session.lock_timeout_ms,
@@ -4918,6 +5231,7 @@ impl StorageEngine {
             config.storage.serializable_write_log_limit,
             config.storage.serializable_autocommit_retries,
         ));
+        let wal_lsn_fast = wal.as_ref().map(|w| w.read().fast_lsn_parts());
         let engine = Self {
             instance_id,
             db: Arc::clone(&db),
@@ -4938,6 +5252,7 @@ impl StorageEngine {
             branch_manager,
             branch_freeze,
             wal,
+            wal_lsn_fast,
             stats,
             statistics_cache,
             is_replaying: Arc::new(AtomicBool::new(false)),
@@ -4948,6 +5263,7 @@ impl StorageEngine {
             tenant_manager_ref: parking_lot::RwLock::new(None),
             commit_bus: Arc::new(super::commit_bus::CommitBus::new()),
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
+            mv_tracked_tables: parking_lot::RwLock::new((false, std::collections::HashSet::new())),
             branch_registry_generation,
             branch_drains,
             trigger_registry,
@@ -4996,6 +5312,7 @@ impl StorageEngine {
             replication_census: RwLock::new(None),
             shard_state: Arc::new(crate::shard::identity::ShardEngineState::new_in_memory(&config.shard)),
             self_weak: std::sync::OnceLock::new(),
+            direct_redo,
             _read_only_log_dir: read_only_log_dir,
         };
 
@@ -5003,6 +5320,11 @@ impl StorageEngine {
         // store this engine never writes moves its epochs through its applier.
         if writes {
             engine.wire_layout_hook();
+            if let Some(ref redo) = engine.direct_redo {
+                engine.group_committer.install_direct_redo(Arc::clone(redo));
+            } else if !config.storage.memory_only {
+                engine.group_committer.install_db(Arc::clone(&engine.db));
+            }
             engine
                 .gate
                 .install_serializable(super::write_gate::SerializableGateWiring {
@@ -5078,6 +5400,9 @@ impl StorageEngine {
 
         crate::shard::identity::init_engine_shard_state(&engine, writes)?;
         engine.gate.install_shard_state(Arc::clone(&engine.shard_state));
+        if engine.has_materialized_views.load(Ordering::Relaxed) {
+            engine.refresh_has_materialized_views();
+        }
 
         Ok(engine)
     }
@@ -5173,6 +5498,7 @@ impl StorageEngine {
 
         let dict_manager = Arc::new(DictionaryManager::new());
         let schema_cache = Arc::new(dashmap::DashMap::new());
+        let schema_generation = Arc::new(AtomicU64::new(0));
 
         // Initialize snapshot manager (see the on-disk StorageEngine::open for
         // why it carries the engine's key manager).
@@ -5191,6 +5517,7 @@ impl StorageEngine {
                 key_manager: key_manager.clone(),
                 dictionaries: Arc::clone(&dict_manager),
                 schemas: Arc::clone(&schema_cache),
+                schema_generation: Arc::clone(&schema_generation),
             }));
             Arc::new(sm)
         };
@@ -5227,11 +5554,12 @@ impl StorageEngine {
         let wal = if config.storage.wal_enabled {
             let sync_mode = WalSyncMode::Async; // Use async for in-memory
                                                 // Carries the key manager for the same reason the on-disk open does.
-            match WriteAheadLog::open_with_key_manager(
+            match WriteAheadLog::open_with_key_manager_and_durability(
                 Arc::clone(&db),
                 Arc::clone(&gate),
                 sync_mode,
                 key_manager.clone(),
+                config.storage.durable_commit,
             ) {
                 Ok(wal) => {
                     // GH#35 (A3): bound the crash window with periodic
@@ -5240,6 +5568,9 @@ impl StorageEngine {
                         .with_checkpoint_policy(
                             config.storage.wal_checkpoint_interval_entries,
                             config.storage.wal_checkpoint_interval_secs,
+                        )
+                        .with_periodic_checkpoint_sync(
+                            config.storage.durable_commit && matches!(sync_mode, WalSyncMode::Sync),
                         )
                         // Field J: a primary keeps a window of history under the
                         // checkpoint so a standby that is behind (or a primary
@@ -5305,7 +5636,6 @@ impl StorageEngine {
         )?;
 
         let instance_id = NEXT_STORAGE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-        let schema_generation = Arc::new(AtomicU64::new(0));
         let table_locks = super::table_locks::TableLocks::new(
             instance_id,
             config.session.lock_timeout_ms,
@@ -5324,6 +5654,7 @@ impl StorageEngine {
             config.storage.serializable_write_log_limit,
             config.storage.serializable_autocommit_retries,
         ));
+        let wal_lsn_fast = wal.as_ref().map(|w| w.read().fast_lsn_parts());
         let engine = Self {
             instance_id,
             db: Arc::clone(&db),
@@ -5344,6 +5675,7 @@ impl StorageEngine {
             branch_manager,
             branch_freeze,
             wal,
+            wal_lsn_fast,
             stats,
             statistics_cache,
             is_replaying: Arc::new(AtomicBool::new(false)),
@@ -5354,6 +5686,7 @@ impl StorageEngine {
             tenant_manager_ref: parking_lot::RwLock::new(None),
             commit_bus: Arc::new(super::commit_bus::CommitBus::new()),
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
+            mv_tracked_tables: parking_lot::RwLock::new((false, std::collections::HashSet::new())),
             branch_registry_generation,
             branch_drains,
             trigger_registry,
@@ -5403,6 +5736,7 @@ impl StorageEngine {
             replication_census: RwLock::new(None),
             shard_state: Arc::new(crate::shard::identity::ShardEngineState::new_in_memory(&config.shard)),
             self_weak: std::sync::OnceLock::new(),
+            direct_redo: None,
             _read_only_log_dir: None,
         };
         // Spec R5.6: before the store takes a write.
@@ -5416,6 +5750,9 @@ impl StorageEngine {
                 table_locks: Arc::clone(&engine.table_locks),
             });
         engine.gate.install_shard_state(Arc::clone(&engine.shard_state));
+        if engine.has_materialized_views.load(Ordering::Relaxed) {
+            engine.refresh_has_materialized_views();
+        }
         Ok(engine)
     }
 
@@ -5508,14 +5845,14 @@ impl StorageEngine {
     /// in `data:` so a concurrent in-transaction reader whose snapshot
     /// predates `commit_ts` never fast-reads the not-yet-permitted value.
     pub fn note_committed_write(&self, table: &str, commit_ts: u64) {
+        if let Some(w) = self.write_watermarks.get(table) {
+            w.fetch_max(commit_ts, Ordering::AcqRel);
+            return;
+        }
         self.write_watermarks
             .entry(table.to_string())
-            .and_modify(|w| {
-                if commit_ts > *w {
-                    *w = commit_ts;
-                }
-            })
-            .or_insert(commit_ts);
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_max(commit_ts, Ordering::AcqRel);
     }
 
     /// W2.5: drop `table`'s committed-write watermark, returning the table to
@@ -5547,12 +5884,12 @@ impl StorageEngine {
     pub fn table_unchanged_since(&self, table: &str, snapshot_ts: u64) -> bool {
         self.write_watermarks
             .get(table)
-            .is_some_and(|w| *w.value() <= snapshot_ts)
+            .is_some_and(|w| w.load(Ordering::Acquire) <= snapshot_ts)
     }
 
     /// W2.5: clone the shared watermark map so a `Transaction` can raise
     /// entries inside `commit_with_timestamp` (before the batch is visible).
-    pub(crate) fn write_watermarks_arc(&self) -> Arc<dashmap::DashMap<String, u64>> {
+    pub(crate) fn write_watermarks_arc(&self) -> Arc<dashmap::DashMap<String, AtomicU64>> {
         Arc::clone(&self.write_watermarks)
     }
 
@@ -5576,7 +5913,7 @@ impl StorageEngine {
             }
         }
         if super::ddl_journal::current_non_empty().is_some() {
-            let kind = if self.mv_catalog().view_exists(table_name)? {
+            let kind = if self.mv_catalog().view_exists_uncached(table_name)? {
                 TableKind::MatView
             } else if self.catalog().table_exists(table_name)? {
                 TableKind::Table
@@ -5596,7 +5933,7 @@ impl StorageEngine {
         // inline `view_exists(t) || !table_exists(t)` short-circuit exactly — a
         // name that is a materialized view is classified `MatView` without a
         // `table_exists` probe, so semantics and get-count are unchanged.
-        let kind = if self.mv_catalog().view_exists(table_name)? {
+        let kind = if self.mv_catalog().view_exists_uncached(table_name)? {
             TableKind::MatView
         } else if self.catalog().table_exists(table_name)? {
             TableKind::Table
@@ -5605,6 +5942,33 @@ impl StorageEngine {
         };
         self.existence_cache.insert(table_name.to_string(), (generation, kind));
         Ok(kind)
+    }
+
+    /// Cached check for whether `name` is a materialized view (`meta:mv:{name}`).
+    /// Shares `existence_cache` with [`Self::cached_table_kind`] under `schema_generation`.
+    pub(crate) fn cached_main_is_matview(&self, name: &str) -> Result<bool> {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return self.mv_catalog().view_exists_uncached(name);
+        }
+        let generation = self.schema_generation.load(Ordering::Acquire);
+        if let Some(entry) = self.existence_cache.get(name) {
+            let (entry_generation, kind) = *entry.value();
+            if entry_generation == generation {
+                return Ok(kind == TableKind::MatView);
+            }
+        }
+        let is_mv = self.mv_catalog().view_exists_uncached(name)?;
+        let kind = if is_mv {
+            TableKind::MatView
+        } else if self.catalog().main_table_exists(name)? {
+            TableKind::Table
+        } else {
+            TableKind::Missing
+        };
+        if super::ddl_journal::current_non_empty().is_none() {
+            self.existence_cache.insert(name.to_string(), (generation, kind));
+        }
+        Ok(is_mv)
     }
 
     /// Clear all cached schemas (call on bulk DDL operations)
@@ -6239,6 +6603,7 @@ impl StorageEngine {
             self.row_counters
                 .insert(table.to_string(), std::sync::atomic::AtomicU64::new(max_row_id + 1));
         }
+        self.gate.bump_counter_change_epoch(table);
 
         // Persist the counter durably through the CANONICAL `counter:{table}`
         // key via flush_row_counter. The in-memory AtomicU64 was just
@@ -6541,6 +6906,31 @@ impl StorageEngine {
         false
     }
 
+    /// Explicit-transaction DML (`BEGIN ... COMMIT`) can skip deriving duplicate
+    /// `wal:entries:` row-image keys in standalone default mode when crash
+    /// durability comes from RocksDB's native physical WAL and no HA primary,
+    /// physical/logical retention window, encryption keyspace check, or
+    /// disabled-checkpoint test harness inspects `wal:entries:`. Transactional
+    /// DDL / `TRUNCATE` (`ddl_wal_ops`, `captured_wal_ops`, `on_commit`) still
+    /// emits through `txn.wal` unconditionally.
+    pub fn txn_dml_requires_logical_wal(&self) -> bool {
+        if !self.is_wal_enabled() {
+            return false;
+        }
+        if self.fast_dml_requires_logical_wal()
+            || self.config.storage.memory_only
+            || self.key_manager.is_some()
+            || self.config.replication.physical.enabled
+            || self.config.replication.logical_wal_retention_entries > 0
+            || !self.config.storage.wal_checkpoint_on_close
+            || self.config.storage.wal_checkpoint_interval_entries == 0
+            || self.config.storage.wal_checkpoint_interval_secs == 0
+        {
+            return true;
+        }
+        false
+    }
+
     /// Record explicit logical UPDATE history.
     /// Requires an owning capture for staged transaction data; otherwise this
     /// writes history only. See [`Self::log_data_insert`]. Startup never redoes it.
@@ -6777,6 +7167,14 @@ impl StorageEngine {
         Ok(scope)
     }
 
+    pub(crate) fn lock_main_table_for_write_owned(
+        &self,
+        table: &str,
+    ) -> Result<super::table_locks::TransactionLockHold> {
+        self.table_locks
+            .lock_shared_owned(super::table_locks::MAIN_LEVEL, table)
+    }
+
     /// Spec R5.1: this statement holds its table locks. Its transaction's snapshot was
     /// taken before that, and if a schema statement or a merge ended since, the rows
     /// it left are not in it (see [`Transaction::refresh_statement_snapshot`]). One
@@ -6819,6 +7217,7 @@ impl StorageEngine {
         let hook = Arc::new(EngineLayoutHook {
             db: Arc::downgrade(&self.db),
             snapshots: Arc::downgrade(&self.snapshot_manager),
+            implicit_smfi: Arc::clone(&self.implicit_smfi),
             key_manager: self.key_manager.clone(),
             schema_cache: Arc::clone(&self.schema_cache),
             missing_values_cache: Arc::clone(&self.missing_values_cache),
@@ -6847,6 +7246,7 @@ impl StorageEngine {
             tables,
         );
         for table in tables {
+            self.implicit_smfi.invalidate_table(table);
             self.snapshot_manager.invalidate_table_layout(table);
         }
     }
@@ -7020,14 +7420,14 @@ impl StorageEngine {
     /// Same cost shape as [`Self::has_uncommitted_writes_for_table`].
     #[inline]
     pub fn has_uncommitted_index_removals_for_table(&self, table: &str) -> bool {
-        self.write_census.any_uncommitted_writes() && self.write_census.table_has_staged_index_removals(table)
+        self.write_census.any_removals_or_unattributed() && self.write_census.table_has_staged_index_removals(table)
     }
 
     /// True when any OTHER open transaction (excluding `txn`'s own pinned removal/unattributed
     /// slots) has removed an index entry for `table`.
     #[inline]
     pub fn has_foreign_uncommitted_index_removals_for_table(&self, table: &str, txn: &Transaction) -> bool {
-        self.write_census.any_uncommitted_writes()
+        self.write_census.any_removals_or_unattributed()
             && self.write_census.table_has_foreign_staged_index_removals(
                 table,
                 txn.has_own_index_removal_for_table(table),
@@ -7039,12 +7439,22 @@ impl StorageEngine {
     /// when another active transaction has staged a removal or replacement of a PRIMARY KEY entry on `table`.
     #[inline]
     pub fn has_foreign_uncommitted_pk_removals_for_table(&self, table: &str, txn: &Transaction) -> bool {
-        self.write_census.any_uncommitted_writes()
+        self.write_census.any_removals_or_unattributed()
             && self.write_census.table_has_foreign_staged_pk_removals(
                 table,
                 txn.has_own_pk_index_removal_for_table(table),
                 txn.has_own_unattributed_writes(),
             )
+    }
+
+    /// True when any open transaction has staged a PRIMARY KEY removal or replacement on `table`.
+    /// Pure `INSERT`s and non-PK `UPDATE`s leave this `false` so concurrent readers on other keys stay lock-free.
+    #[inline]
+    pub fn has_uncommitted_pk_removals_for_table(&self, table: &str) -> bool {
+        self.write_census.any_removals_or_unattributed()
+            && self
+                .write_census
+                .table_has_foreign_staged_pk_removals(table, false, false)
     }
 
     /// Access the self-maintaining implicit storage accelerator (SMFI 2.0).
@@ -7074,7 +7484,17 @@ impl StorageEngine {
         &self,
         prefix: &[u8],
     ) -> rocksdb::DBRawIteratorWithThreadMode<'_, rocksdb::DB> {
-        let mut iter = self.db.raw_iterator();
+        let mut read_opts = rocksdb::ReadOptions::default();
+        read_opts.set_total_order_seek(true);
+        read_opts.fill_cache(false);
+        if prefix.ends_with(b":") {
+            let mut upper = prefix.to_vec();
+            if let Some(last) = upper.last_mut() {
+                *last = b';';
+            }
+            read_opts.set_iterate_upper_bound(upper);
+        }
+        let mut iter = self.db.raw_iterator_opt(read_opts);
         iter.seek(prefix);
         iter
     }
@@ -7083,20 +7503,22 @@ impl StorageEngine {
     /// generation also detects a writer that both entered and exited while
     /// the probe ran, including a multi-key IN probe.
     pub(crate) fn cardinality_read_epoch(&self, table: &str) -> Option<u64> {
-        let epoch = self.write_census.cardinality_generation();
+        let epoch = self.write_census.cardinality_generation_for_table(table);
         (!self.has_uncommitted_writes_for_table(table)).then_some(epoch)
     }
 
     pub(crate) fn cardinality_epoch_is_current(&self, table: &str, epoch: u64) -> bool {
         // Keep the generation load LAST: membership clearing publishes its
         // preceding epoch change before a reader can accept an idle table.
-        !self.has_uncommitted_writes_for_table(table) && self.write_census.cardinality_generation() == epoch
+        !self.has_uncommitted_writes_for_table(table)
+            && self.write_census.cardinality_generation_for_table(table) == epoch
     }
 
     /// Begin a transaction
     pub fn begin_transaction(&self) -> Result<Transaction> {
         // Spec R5.1: the generation first, then the snapshot.
         let generation = self.schema_generation();
+        let val_reg = super::conflict::ValidatingTxnRegistration::enter(self.conflict_registry());
         let snapshot_id = self.next_timestamp();
         let mut txn = Transaction::new(
             Arc::clone(&self.db),
@@ -7104,6 +7526,7 @@ impl StorageEngine {
             snapshot_id,
             Arc::clone(&self.snapshot_manager),
         )?;
+        txn.set_validating_registration(val_reg);
         txn.set_snapshot_generation(generation);
         // The commit batch writes `data:`/`v:`/`counter:` straight to RocksDB,
         // bypassing `StorageEngine::put`, so it must carry the key manager and
@@ -7129,6 +7552,7 @@ impl StorageEngine {
         // `begin_autocommit_transaction` below — that path already logs per
         // statement and would double-log every autocommit write.
         txn.set_wal(self.wal_arc(), self.config.storage.logical_wal_per_statement);
+        txn.set_dml_logical_wal_enabled(self.txn_dml_requires_logical_wal());
         // Explicit transactions enroll their staged writes. Autocommit uses
         // narrower explicit index-addition/removal enrollment below: staged
         // metadata alone must not demote cardinality probes of other tables.
@@ -7222,6 +7646,12 @@ impl StorageEngine {
             .entry(table_name.to_string())
             .or_insert_with(|| AtomicU64::new(floor))
             .fetch_max(floor, Ordering::AcqRel);
+        self.gate.bump_counter_change_epoch(table_name);
+    }
+
+    #[inline]
+    pub(crate) fn counter_change_epoch_by_hash(&self, hash: u64) -> u64 {
+        self.gate.counter_change_epoch_by_hash(hash)
     }
 
     pub fn attach_row_locks(&self, txn: &mut Transaction) {
@@ -7261,6 +7691,19 @@ impl StorageEngine {
                 wait()
             };
             waited.map_err(|e| Error::storage(format!("WAL fsync failed: {}", e)))?;
+        }
+        Ok(())
+    }
+
+    /// Async non-blocking durability barrier for autocommit fast paths running
+    /// on Tokio tasks when `DirectRedoLgwr` or `DedicatedWalFlusher` is active.
+    pub async fn durable_autocommit_barrier_async(&self, session_override: Option<bool>) -> Result<()> {
+        let required = !self.config.storage.memory_only && session_override.unwrap_or(self.durable_commit_enabled);
+        if required {
+            self.group_committer
+                .wait_durable_async(Arc::clone(&self.db))
+                .await
+                .map_err(|e| Error::storage(format!("WAL fsync failed: {e}")))?;
         }
         Ok(())
     }
@@ -7373,6 +7816,12 @@ impl StorageEngine {
     /// current thread (R1.3 phase 2). Never durable in memory-only mode.
     fn statement_durability_required(&self) -> bool {
         !self.config.storage.memory_only && Self::synchronous_commit_override().unwrap_or(self.durable_commit_enabled)
+    }
+
+    /// Engine default durability flag (`storage.durable_commit` and not memory-only).
+    #[inline]
+    pub fn durable_commit_enabled(&self) -> bool {
+        !self.config.storage.memory_only && self.durable_commit_enabled
     }
 
     /// R1.3 phase 2: engine-wide leader/follower group committer (shared by
@@ -7509,13 +7958,23 @@ impl StorageEngine {
     /// at the snapshot barrier until the commit's write is applied. Pass
     /// `Transaction::has_tracked_writes()`.
     pub fn next_commit_timestamp(&self, announce_inflight: bool) -> u64 {
-        self.timestamp
+        self.next_commit_timestamp_with_seq(announce_inflight).0
+    }
+
+    /// Allocate a COMMIT timestamp and return any conflict-registry ring sequence
+    /// allocated for `announce_inflight` so async callers that resume on another
+    /// worker thread can retire the exact ring slot in `O(1)`.
+    pub fn next_commit_timestamp_with_seq(&self, announce_inflight: bool) -> (u64, Option<u64>) {
+        let mut seq = None;
+        let ts = self
+            .timestamp
             .allocate_with(|ts| {
                 if announce_inflight {
-                    self.conflict_registry.begin_commit(ts);
+                    seq = Some(self.conflict_registry.begin_commit_with_seq(ts));
                 }
             })
-            .0
+            .0;
+        (ts, seq)
     }
 
     /// Allocate `txn`'s commit timestamp and announce it in flight inside the
@@ -8721,6 +9180,108 @@ impl StorageEngine {
         Ok(Some(
             heap.into_sorted_vec().into_iter().map(|entry| entry.tuple).collect(),
         ))
+    }
+
+    /// Materialize projected output tuples from a pre-sorted SMFI [`OrderPermEntry`] slice
+    /// without touching RocksDB when all output columns are covered by `(col0, col1)`, or
+    /// fetching only the selected `RowId`s when wider columns are requested.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn materialize_order_perm_tuples(
+        &self,
+        table_name: &str,
+        scan_schema: &crate::Schema,
+        output_columns: &[usize],
+        col0: usize,
+        col1: Option<usize>,
+        entries: &[super::implicit_smfi::OrderPermEntry],
+        start: usize,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Option<Vec<Tuple>>> {
+        if limit == 0 || start >= entries.len() {
+            return Ok(Some(Vec::new()));
+        }
+        let end = entries.len().min(start.saturating_add(limit));
+        let count = end.saturating_sub(start);
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut can_reconstruct = true;
+        for &out_col in output_columns {
+            let is_k0 = out_col == col0
+                && scan_schema
+                    .columns
+                    .get(col0)
+                    .is_some_and(|c| primitive_integer_data_type(&c.data_type));
+            let is_k1 = col1.is_some_and(|c1| {
+                out_col == c1
+                    && scan_schema
+                        .columns
+                        .get(c1)
+                        .is_some_and(|c| primitive_integer_data_type(&c.data_type))
+            });
+            if !is_k0 && !is_k1 {
+                can_reconstruct = false;
+                break;
+            }
+        }
+
+        if can_reconstruct {
+            let t0 = scan_schema.columns.get(col0).map(|c| &c.data_type);
+            let t1 = col1.and_then(|c1| scan_schema.columns.get(c1).map(|c| &c.data_type));
+            let mut tuples = Vec::with_capacity(count);
+            for idx in 0..count {
+                let entry_idx = if reverse { end - 1 - idx } else { start + idx };
+                let Some(entry) = entries.get(entry_idx) else {
+                    return Ok(None);
+                };
+                let mut vals = Vec::with_capacity(output_columns.len());
+                for &out_col in output_columns {
+                    let v = if out_col == col0 {
+                        let Some(dt) = t0 else { return Ok(None) };
+                        let Some(val) = int_value_for_data_type(dt, entry.key0) else {
+                            return Ok(None);
+                        };
+                        val
+                    } else if col1.is_some_and(|c1| out_col == c1) {
+                        let Some(dt) = t1 else { return Ok(None) };
+                        let Some(val) = int_value_for_data_type(dt, entry.key1) else {
+                            return Ok(None);
+                        };
+                        val
+                    } else {
+                        return Ok(None);
+                    };
+                    vals.push(v);
+                }
+                let mut t = Tuple::new(vals);
+                t.row_id = Some(entry.row_id);
+                tuples.push(t);
+            }
+            return Ok(Some(tuples));
+        }
+
+        let mut tuples = Vec::with_capacity(count);
+        for idx in 0..count {
+            let entry_idx = if reverse { end - 1 - idx } else { start + idx };
+            let Some(entry) = entries.get(entry_idx) else {
+                return Ok(None);
+            };
+            let Some(full_or_partial) =
+                self.get_row_by_id_projected(table_name, entry.row_id, scan_schema, None, Some(output_columns))?
+            else {
+                return Ok(None);
+            };
+            let mut vals = Vec::with_capacity(output_columns.len());
+            for &out_col in output_columns {
+                vals.push(full_or_partial.values.get(out_col).cloned().unwrap_or(Value::Null));
+            }
+            let mut t = Tuple::new(vals);
+            t.row_id = Some(entry.row_id);
+            tuples.push(t);
+        }
+        Ok(Some(tuples))
     }
 
     /// Columnar Top-N for direct-column projections. It keeps only the bounded
@@ -10062,7 +10623,11 @@ impl StorageEngine {
         aggregates: &[ColumnarAggregateSpec],
         filter_predicates: &[FilterPredicate],
     ) -> Result<Option<Vec<Tuple>>> {
-        if !filter_predicates.is_empty() || group_by_columns.len() != 1 || aggregates.len() != 2 {
+        if self.is_branch_active()
+            || !filter_predicates.is_empty()
+            || group_by_columns.len() != 1
+            || aggregates.len() != 2
+        {
             return Ok(None);
         }
         if !matches!(aggregates[0].op, ColumnarAggregateOp::CountStar)
@@ -10204,6 +10769,439 @@ impl StorageEngine {
         ))
     }
 
+    fn try_aggregate_row_int_group_aggs(
+        &self,
+        table_name: &str,
+        schema: &crate::Schema,
+        group_by_columns: &[usize],
+        aggregates: &[ColumnarAggregateSpec],
+        filter_predicates: &[FilterPredicate],
+        requested: &[usize],
+        simple_having: Option<SimpleIntHavingSpec>,
+    ) -> Result<Option<Vec<Tuple>>> {
+        const MAX_INLINE_AGGS: usize = 4;
+        if self.is_branch_active()
+            || !filter_predicates.is_empty()
+            || group_by_columns.len() != 1
+            || aggregates.is_empty()
+            || aggregates.len() > MAX_INLINE_AGGS
+            || self.key_manager.is_some()
+        {
+            return Ok(None);
+        }
+        if let Some((h_idx, _, _)) = simple_having {
+            if h_idx >= aggregates.len() {
+                return Ok(None);
+            }
+        }
+        let row_count_hint = self.agg_row_count_hint(table_name);
+        if row_count_hint.is_some_and(row_agg_parallel_rows_met) {
+            return Ok(None);
+        }
+        let Some(&group_column) = group_by_columns.first() else {
+            return Ok(None);
+        };
+        let Some(group_dtype) = schema.columns.get(group_column).map(|c| &c.data_type) else {
+            return Ok(None);
+        };
+        if !primitive_integer_data_type(group_dtype) {
+            return Ok(None);
+        }
+
+        let Some(group_req_pos) = requested.binary_search(&group_column).ok() else {
+            return Ok(None);
+        };
+
+        #[derive(Clone, Copy)]
+        struct AggSlotPlan {
+            op: ColumnarAggregateOp,
+            req_pos: Option<usize>,
+            out_int_width: u8, // 2, 4, or 8 for Min/Max preservation; 8 for Count/Sum
+        }
+
+        let mut plan = Vec::with_capacity(aggregates.len());
+        for agg in aggregates {
+            match agg.op {
+                ColumnarAggregateOp::CountStar => {
+                    plan.push(AggSlotPlan {
+                        op: agg.op,
+                        req_pos: None,
+                        out_int_width: 8,
+                    });
+                }
+                ColumnarAggregateOp::Count
+                | ColumnarAggregateOp::Sum
+                | ColumnarAggregateOp::Min
+                | ColumnarAggregateOp::Max => {
+                    let Some(col_idx) = agg.column_index else {
+                        return Ok(None);
+                    };
+                    let Some(col) = schema.columns.get(col_idx) else {
+                        return Ok(None);
+                    };
+                    if !primitive_integer_data_type(&col.data_type) {
+                        return Ok(None);
+                    }
+                    let Ok(req_pos) = requested.binary_search(&col_idx) else {
+                        return Ok(None);
+                    };
+                    let out_int_width = match (&col.data_type, agg.op) {
+                        (crate::DataType::Int2, ColumnarAggregateOp::Min | ColumnarAggregateOp::Max) => 2,
+                        (crate::DataType::Int4, ColumnarAggregateOp::Min | ColumnarAggregateOp::Max) => 4,
+                        _ => 8,
+                    };
+                    plan.push(AggSlotPlan {
+                        op: agg.op,
+                        req_pos: Some(req_pos),
+                        out_int_width,
+                    });
+                }
+                ColumnarAggregateOp::Avg | ColumnarAggregateOp::CountDistinct => return Ok(None),
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct IntAggAcc {
+            acc: i64,
+            seen: bool,
+        }
+
+        impl IntAggAcc {
+            #[inline]
+            const fn new() -> Self {
+                Self { acc: 0, seen: false }
+            }
+        }
+
+        #[derive(Default)]
+        struct IntOptFxHasher(u64);
+        impl std::hash::Hasher for IntOptFxHasher {
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+                }
+            }
+            #[inline]
+            fn write_u64(&mut self, i: u64) {
+                self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            #[inline]
+            fn write_i64(&mut self, i: i64) {
+                self.write_u64(i as u64);
+            }
+            #[inline]
+            fn write_u8(&mut self, i: u8) {
+                self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+        }
+
+        let missing = self.missing_values(table_name)?;
+        let missing = missing.as_deref();
+        let prefix = format!("data:{}:", table_name);
+        let prefix_bytes = prefix.as_bytes();
+
+        let cap_hint = row_count_hint.unwrap_or(256).min(1024);
+        let mut groups: HashMap<
+            Option<i64>,
+            [IntAggAcc; MAX_INLINE_AGGS],
+            std::hash::BuildHasherDefault<IntOptFxHasher>,
+        > = HashMap::with_capacity_and_hasher(cap_hint, std::hash::BuildHasherDefault::<IntOptFxHasher>::default());
+
+        let can_use_int_agg_slice = requested.len() <= 4 && row_count_hint.is_none_or(|n| n <= 65_536);
+        let clean_stamp = if can_use_int_agg_slice {
+            super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name)
+        } else {
+            None
+        };
+        let mut used_cached_slice = false;
+        if let Some(stamp) = clean_stamp {
+            if let Some(cached_rows) = self.implicit_smfi.get_clean_int_agg_slice(table_name, stamp, requested) {
+                used_cached_slice = true;
+                for vals in cached_rows.iter() {
+                    let Some(&group_key) = vals.get(group_req_pos) else {
+                        groups.clear();
+                        used_cached_slice = false;
+                        break;
+                    };
+                    let states = groups.entry(group_key).or_insert([IntAggAcc::new(); MAX_INLINE_AGGS]);
+                    for (state, slot) in states.iter_mut().zip(&plan) {
+                        match slot.op {
+                            ColumnarAggregateOp::CountStar => state.acc += 1,
+                            ColumnarAggregateOp::Count => {
+                                let Some(pos) = slot.req_pos else {
+                                    return Ok(None);
+                                };
+                                if vals.get(pos).is_some_and(Option::is_some) {
+                                    state.acc += 1;
+                                }
+                            }
+                            ColumnarAggregateOp::Sum => {
+                                let Some(pos) = slot.req_pos else {
+                                    return Ok(None);
+                                };
+                                if let Some(Some(v)) = vals.get(pos) {
+                                    state.acc = state
+                                        .acc
+                                        .checked_add(*v)
+                                        .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
+                                    state.seen = true;
+                                }
+                            }
+                            ColumnarAggregateOp::Min => {
+                                let Some(pos) = slot.req_pos else {
+                                    return Ok(None);
+                                };
+                                if let Some(Some(v)) = vals.get(pos) {
+                                    if !state.seen || *v < state.acc {
+                                        state.acc = *v;
+                                        state.seen = true;
+                                    }
+                                }
+                            }
+                            ColumnarAggregateOp::Max => {
+                                let Some(pos) = slot.req_pos else {
+                                    return Ok(None);
+                                };
+                                if let Some(Some(v)) = vals.get(pos) {
+                                    if !state.seen || *v > state.acc {
+                                        state.acc = *v;
+                                        state.seen = true;
+                                    }
+                                }
+                            }
+                            ColumnarAggregateOp::Avg | ColumnarAggregateOp::CountDistinct => return Ok(None),
+                        }
+                    }
+                }
+                if used_cached_slice
+                    && super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp)
+                {
+                    groups.clear();
+                    used_cached_slice = false;
+                }
+            }
+        }
+
+        if !used_cached_slice {
+            let record_slice = clean_stamp.is_some()
+                && !self.has_uncommitted_writes_for_table(table_name)
+                && self.implicit_smfi.note_int_agg_observation(table_name) >= 2;
+            let mut recorded_rows: Option<Vec<[Option<i64>; 4]>> =
+                record_slice.then(|| Vec::with_capacity(row_count_hint.unwrap_or(256).min(65_536)));
+
+            let mut num_values: Vec<super::prefix_decode::DecodedNumericValue> = Vec::with_capacity(requested.len());
+            let mut read_opts = ReadOptions::default();
+            read_opts.set_total_order_seek(true);
+            let iter = self
+                .db
+                .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
+
+            for item in iter {
+                let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+                if !key.starts_with(prefix_bytes) {
+                    break;
+                }
+                let stored = self.decode_stored_ref(&key, &raw_value)?;
+                if super::prefix_decode::decode_tuple_numeric_column_values_into(
+                    &stored,
+                    requested,
+                    missing,
+                    &mut num_values,
+                )
+                .is_none()
+                {
+                    return Ok(None);
+                }
+
+                let group_key = match num_values.get(group_req_pos) {
+                    Some(super::prefix_decode::DecodedNumericValue::Null) => None,
+                    Some(super::prefix_decode::DecodedNumericValue::Int(v)) => Some(*v),
+                    _ => return Ok(None),
+                };
+
+                let mut slot_vals = [None; 4];
+                if let Some(ref mut rec) = recorded_rows {
+                    if rec.len() >= 65_536 || num_values.len() > 4 {
+                        recorded_rows = None;
+                    } else {
+                        for (dst, nv) in slot_vals.iter_mut().zip(&num_values) {
+                            match nv {
+                                super::prefix_decode::DecodedNumericValue::Null => *dst = None,
+                                super::prefix_decode::DecodedNumericValue::Int(v) => *dst = Some(*v),
+                                _ => {
+                                    recorded_rows = None;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(ref mut rec_ok) = recorded_rows {
+                            rec_ok.push(slot_vals);
+                        }
+                    }
+                }
+
+                let states = groups.entry(group_key).or_insert([IntAggAcc::new(); MAX_INLINE_AGGS]);
+                for (state, slot) in states.iter_mut().zip(&plan) {
+                    match slot.op {
+                        ColumnarAggregateOp::CountStar => {
+                            state.acc += 1;
+                        }
+                        ColumnarAggregateOp::Count => {
+                            let Some(pos) = slot.req_pos else {
+                                return Ok(None);
+                            };
+                            match num_values.get(pos) {
+                                Some(super::prefix_decode::DecodedNumericValue::Int(_)) => state.acc += 1,
+                                Some(super::prefix_decode::DecodedNumericValue::Null) => {}
+                                _ => return Ok(None),
+                            }
+                        }
+                        ColumnarAggregateOp::Sum => {
+                            let Some(pos) = slot.req_pos else {
+                                return Ok(None);
+                            };
+                            match num_values.get(pos) {
+                                Some(super::prefix_decode::DecodedNumericValue::Null) => {}
+                                Some(super::prefix_decode::DecodedNumericValue::Int(v)) => {
+                                    state.acc = state
+                                        .acc
+                                        .checked_add(*v)
+                                        .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
+                                    state.seen = true;
+                                }
+                                _ => return Ok(None),
+                            }
+                        }
+                        ColumnarAggregateOp::Min => {
+                            let Some(pos) = slot.req_pos else {
+                                return Ok(None);
+                            };
+                            match num_values.get(pos) {
+                                Some(super::prefix_decode::DecodedNumericValue::Null) => {}
+                                Some(super::prefix_decode::DecodedNumericValue::Int(v)) => {
+                                    if !state.seen || *v < state.acc {
+                                        state.acc = *v;
+                                        state.seen = true;
+                                    }
+                                }
+                                _ => return Ok(None),
+                            }
+                        }
+                        ColumnarAggregateOp::Max => {
+                            let Some(pos) = slot.req_pos else {
+                                return Ok(None);
+                            };
+                            match num_values.get(pos) {
+                                Some(super::prefix_decode::DecodedNumericValue::Null) => {}
+                                Some(super::prefix_decode::DecodedNumericValue::Int(v)) => {
+                                    if !state.seen || *v > state.acc {
+                                        state.acc = *v;
+                                        state.seen = true;
+                                    }
+                                }
+                                _ => return Ok(None),
+                            }
+                        }
+                        ColumnarAggregateOp::Avg | ColumnarAggregateOp::CountDistinct => return Ok(None),
+                    }
+                }
+            }
+
+            if let (Some(stamp), Some(rows_vec)) = (clean_stamp, recorded_rows) {
+                if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) == Some(stamp) {
+                    self.implicit_smfi.put_clean_int_agg_slice(
+                        table_name,
+                        stamp,
+                        requested.to_vec(),
+                        Arc::new(rows_vec),
+                    );
+                }
+            }
+        }
+
+        let make_int_val = |v: i64, dtype: &crate::DataType| -> Option<Value> {
+            match dtype {
+                crate::DataType::Int2 => i16::try_from(v).ok().map(Value::Int2),
+                crate::DataType::Int4 => i32::try_from(v).ok().map(Value::Int4),
+                crate::DataType::Int8 => Some(Value::Int8(v)),
+                _ => None,
+            }
+        };
+
+        let mut grouped: Vec<(Option<i64>, [IntAggAcc; MAX_INLINE_AGGS])> = groups.into_iter().collect();
+        grouped.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut out = Vec::with_capacity(grouped.len());
+        for (group_key, states) in grouped {
+            if let Some((h_idx, h_op, h_rhs)) = simple_having {
+                let Some(h_state) = states.get(h_idx) else {
+                    return Ok(None);
+                };
+                let Some(h_slot) = plan.get(h_idx) else {
+                    return Ok(None);
+                };
+                let keep = if !h_state.seen
+                    && !matches!(h_slot.op, ColumnarAggregateOp::CountStar | ColumnarAggregateOp::Count)
+                {
+                    false
+                } else {
+                    let lhs = h_state.acc;
+                    match h_op {
+                        SimpleIntHavingOp::Gt => lhs > h_rhs,
+                        SimpleIntHavingOp::Ge => lhs >= h_rhs,
+                        SimpleIntHavingOp::Lt => lhs < h_rhs,
+                        SimpleIntHavingOp::Le => lhs <= h_rhs,
+                        SimpleIntHavingOp::Eq => lhs == h_rhs,
+                    }
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            let mut row = Vec::with_capacity(1 + plan.len());
+            let key_val = match group_key {
+                None => Value::Null,
+                Some(v) => match make_int_val(v, group_dtype) {
+                    Some(val) => val,
+                    None => return Ok(None),
+                },
+            };
+            row.push(key_val);
+            for (state, slot) in states.into_iter().zip(&plan) {
+                let val = match slot.op {
+                    ColumnarAggregateOp::CountStar | ColumnarAggregateOp::Count => Value::Int8(state.acc),
+                    ColumnarAggregateOp::Sum | ColumnarAggregateOp::Min | ColumnarAggregateOp::Max => {
+                        if !state.seen {
+                            Value::Null
+                        } else {
+                            match slot.out_int_width {
+                                2 => match i16::try_from(state.acc) {
+                                    Ok(v) => Value::Int2(v),
+                                    Err(_) => return Ok(None),
+                                },
+                                4 => match i32::try_from(state.acc) {
+                                    Ok(v) => Value::Int4(v),
+                                    Err(_) => return Ok(None),
+                                },
+                                _ => Value::Int8(state.acc),
+                            }
+                        }
+                    }
+                    ColumnarAggregateOp::Avg | ColumnarAggregateOp::CountDistinct => return Ok(None),
+                };
+                row.push(val);
+            }
+            out.push(Tuple::new(row));
+        }
+
+        Ok(Some(out))
+    }
+
     /// Aggregate directly over row-store data without materializing a ScanOperator
     /// input vector. This is the row-store counterpart to
     /// `aggregate_columnar_columns`: it decodes only the columns referenced by the
@@ -10270,7 +11268,7 @@ impl StorageEngine {
         Some((requested, plan))
     }
 
-    fn agg_row_count_hint(&self, table_name: &str) -> Option<usize> {
+    pub(crate) fn agg_row_count_hint(&self, table_name: &str) -> Option<usize> {
         self.art_index_manager.pk_index_len(table_name).or_else(|| {
             self.catalog()
                 .get_table_statistics(table_name)
@@ -10626,6 +11624,7 @@ impl StorageEngine {
         } else {
             let mut read_opts = ReadOptions::default();
             read_opts.set_total_order_seek(true);
+            read_opts.fill_cache(false);
             let mut iter = self.db.raw_iterator_opt(read_opts);
             iter.seek(prefix_bytes);
             let Some(acc) = self.scan_primitive_single_col_iter(&mut iter, Some(prefix_bytes), &spec)? else {
@@ -10689,6 +11688,23 @@ impl StorageEngine {
         aggregates: &[ColumnarAggregateSpec],
         predicates: &[AnalyzedPredicate],
     ) -> Result<Option<Vec<Tuple>>> {
+        Ok(self
+            .try_aggregate_row_columns_with_having(table_name, schema, group_by_columns, aggregates, predicates, None)?
+            .map(|(tuples, _)| tuples))
+    }
+
+    pub(crate) fn try_aggregate_row_columns_with_having(
+        &self,
+        table_name: &str,
+        schema: &crate::Schema,
+        group_by_columns: &[usize],
+        aggregates: &[ColumnarAggregateSpec],
+        predicates: &[AnalyzedPredicate],
+        simple_having: Option<SimpleIntHavingSpec>,
+    ) -> Result<Option<(Vec<Tuple>, bool)>> {
+        if self.is_branch_active() {
+            return Ok(None);
+        }
         self.check_table_readable(table_name)?;
         let scan_start = std::time::Instant::now();
         let mut requested: Vec<usize> = group_by_columns.to_vec();
@@ -10724,7 +11740,10 @@ impl StorageEngine {
                         if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name)
                             == Some(stamp)
                         {
-                            return Ok(Some(vec![Tuple::new(vec![Value::Int8(cnt_i64); aggregates.len()])]));
+                            return Ok(Some((
+                                vec![Tuple::new(vec![Value::Int8(cnt_i64); aggregates.len()])],
+                                false,
+                            )));
                         }
                     }
                 }
@@ -10744,7 +11763,7 @@ impl StorageEngine {
                     rows = tuples.len(),
                     "Primitive row-store aggregate complete"
                 );
-                return Ok(Some(tuples));
+                return Ok(Some((tuples, false)));
             }
         }
 
@@ -10773,7 +11792,7 @@ impl StorageEngine {
                                 duration_us = scan_start.elapsed().as_micros() as u64,
                                 "Filtered primitive row-store aggregate complete"
                             );
-                            return Ok(Some(vec![tuple]));
+                            return Ok(Some((vec![tuple], false)));
                         }
                     }
                 }
@@ -10789,7 +11808,7 @@ impl StorageEngine {
                     _ => Err(Error::query_execution("row aggregate requires a referenced column")),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            return Ok(Some(vec![Tuple::new(values)]));
+            return Ok(Some((vec![Tuple::new(values)], false)));
         }
 
         if let Some(tuples) = self.try_aggregate_row_text_group_count_sum_int(
@@ -10808,7 +11827,27 @@ impl StorageEngine {
                 duration_us = scan_start.elapsed().as_micros() as u64,
                 "Row-store text grouped count/sum aggregate complete"
             );
-            return Ok(Some(tuples));
+            return Ok(Some((tuples, false)));
+        }
+
+        if let Some(tuples) = self.try_aggregate_row_int_group_aggs(
+            table_name,
+            schema,
+            group_by_columns,
+            aggregates,
+            &filter_predicates,
+            &requested,
+            simple_having,
+        )? {
+            tracing::debug!(
+                phase = "storage_row_aggregate_int_group",
+                table = table_name,
+                rows = tuples.len(),
+                columns = requested.len(),
+                duration_us = scan_start.elapsed().as_micros() as u64,
+                "Row-store int grouped aggregate complete"
+            );
+            return Ok(Some((tuples, simple_having.is_some())));
         }
 
         let requested_pos = |column_index: usize| -> Result<usize> {
@@ -10929,7 +11968,7 @@ impl StorageEngine {
                 duration_us = scan_start.elapsed().as_micros() as u64,
                 "Row-store aggregate complete"
             );
-            return Ok(Some(tuples));
+            return Ok(Some((tuples, false)));
         }
 
         const LINEAR_GROUP_LIMIT: usize = 64;
@@ -11062,7 +12101,7 @@ impl StorageEngine {
             "Row-store grouped aggregate complete"
         );
 
-        Ok(Some(tuples))
+        Ok(Some((tuples, false)))
     }
 
     fn decode_rowstore_columns(
@@ -11501,10 +12540,60 @@ impl StorageEngine {
     /// use keyset pagination (WHERE id > $last) which routes through
     /// `scan_table_pk_range`.
     pub fn scan_table_with_offset_limit(&self, table_name: &str, offset: usize, limit: usize) -> Result<Vec<Tuple>> {
-        let prefix = format!("data:{}:", table_name);
-        let prefix_bytes = prefix.as_bytes();
+        self.check_table_readable(table_name)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let catalog = Catalog::new(self);
         let schema = catalog.get_table_schema(table_name)?;
+
+        if offset >= 32 && !self.is_branch_active() && !self.has_uncommitted_writes_for_table(table_name) {
+            let pk_single = schema.columns.iter().filter(|c| c.primary_key).count() == 1;
+            if pk_single {
+                if let Some(epoch) = self.cardinality_read_epoch(table_name) {
+                    if let Some((row_ids, _total)) = self
+                        .art_index_manager
+                        .pk_index_offset_limit_row_ids(table_name, offset, limit)
+                    {
+                        let mut tuples = Vec::with_capacity(row_ids.len());
+                        let mut complete = true;
+                        for &rid in &row_ids {
+                            if let Some(t) = self.get_row_by_id(table_name, rid, &schema)? {
+                                tuples.push(t);
+                            } else {
+                                complete = false;
+                                break;
+                            }
+                        }
+                        if complete && self.cardinality_epoch_is_current(table_name, epoch) {
+                            return Ok(tuples);
+                        }
+                    }
+                }
+            }
+            if let Some(live_ids) = self.implicit_smfi.get_or_build_live_row_ids(self, table_name)? {
+                let start = offset.min(live_ids.len());
+                let end = offset.saturating_add(limit).min(live_ids.len());
+                if let Some(slice) = live_ids.get(start..end) {
+                    let mut tuples = Vec::with_capacity(slice.len());
+                    let mut complete = true;
+                    for &rid in slice {
+                        if let Some(t) = self.get_row_by_id(table_name, rid, &schema)? {
+                            tuples.push(t);
+                        } else {
+                            complete = false;
+                            break;
+                        }
+                    }
+                    if complete {
+                        return Ok(tuples);
+                    }
+                }
+            }
+        }
+
+        let prefix = format!("data:{}:", table_name);
+        let prefix_bytes = prefix.as_bytes();
         let mut tuples = Vec::with_capacity(limit);
 
         let mut read_opts = ReadOptions::default();
@@ -11770,6 +12859,57 @@ impl StorageEngine {
         self.get_row_by_pk_inner(table_name, pk_value, Some(schema), PkLookupCache::Bypass, false)
     }
 
+    /// Composite-PK point lookup using pre-coerced key values ordered to match
+    /// `ArtIndexManager::pk_index_columns(table_name)`.
+    pub fn get_row_by_composite_pk_with_schema(
+        &self,
+        table_name: &str,
+        pk_values: &[crate::Value],
+        schema: &crate::Schema,
+        fill_cache: bool,
+    ) -> Result<Option<Tuple>> {
+        self.check_table_readable(table_name)?;
+        if self.is_branch_active() {
+            return Ok(None);
+        }
+        let key = super::art_manager::ArtIndexManager::encode_key(pk_values);
+        let Some(row_id) = self.art_index_manager.pk_index_lookup(table_name, &key) else {
+            return Ok(None);
+        };
+        if let Some(cached_arc) = self.row_cache.get_arc(table_name, row_id) {
+            let shaped = self.shaped_row_arc(table_name, schema.columns.len(), cached_arc)?;
+            return Ok(Some((*shaped).clone()));
+        }
+        if fill_cache {
+            self.get_row_by_id(table_name, row_id, schema)
+        } else {
+            self.get_row_by_id_for_write(table_name, row_id, schema)
+        }
+    }
+
+    /// Write-path composite-PK point lookup (bypasses `row_cache` and consults
+    /// active key-removal holds so concurrent uncommitted deletes still block).
+    pub fn get_row_by_composite_pk_for_write_with_schema(
+        &self,
+        table_name: &str,
+        pk_values: &[crate::Value],
+        schema: &crate::Schema,
+    ) -> Result<Option<Tuple>> {
+        self.check_table_readable(table_name)?;
+        let key = super::art_manager::ArtIndexManager::encode_key(pk_values);
+        let row_id = match self.art_index_manager.pk_index_lookup(table_name, &key) {
+            Some(rid) => rid,
+            None if self.has_uncommitted_index_removals_for_table(table_name) => {
+                match self.art_index_manager.pk_hold(table_name, &key) {
+                    Some(hold) => hold.row_id,
+                    None => return Ok(None),
+                }
+            }
+            None => return Ok(None),
+        };
+        self.get_row_by_id_for_write(table_name, row_id, schema)
+    }
+
     /// Fetch a row directly by its row_id as an owned `Tuple`.
     pub fn get_row_by_id(&self, table_name: &str, row_id: u64, schema: &crate::Schema) -> Result<Option<Tuple>> {
         Ok(self
@@ -11906,9 +13046,52 @@ impl StorageEngine {
         }
         self.check_table_readable(table_name)?;
 
-        // If the full row is already in `row_cache`, borrow via `get_arc`!
+        // If the full row is already in `row_cache`, borrow via `get_arc` and
+        // clone only the requested columns when none use side storage.
         if let Some(cached) = self.row_cache.get_arc(table_name, row_id) {
             let shaped = self.shaped_row_arc(table_name, width, cached)?;
+            if let Some(cols) = partial_cols {
+                let all_default = cols.iter().all(|&idx| {
+                    schema
+                        .columns
+                        .get(idx)
+                        .is_some_and(|c| c.storage_mode == ColumnStorageMode::Default)
+                });
+                if all_default {
+                    let mut vals = vec![crate::Value::Null; width];
+                    for &idx in cols {
+                        if let (Some(src), Some(dst)) = (shaped.values.get(idx), vals.get_mut(idx)) {
+                            *dst = src.clone();
+                        }
+                    }
+                    return Ok(Some(Tuple {
+                        values: vals,
+                        row_id: Some(row_id),
+                        branch_id: shaped.branch_id,
+                    }));
+                }
+            } else if let Some(plen) = partial_prefix {
+                let bound = plen.min(width);
+                let all_default = (0..bound).all(|idx| {
+                    schema
+                        .columns
+                        .get(idx)
+                        .is_some_and(|c| c.storage_mode == ColumnStorageMode::Default)
+                });
+                if all_default {
+                    let mut vals = vec![crate::Value::Null; width];
+                    for idx in 0..bound {
+                        if let (Some(src), Some(dst)) = (shaped.values.get(idx), vals.get_mut(idx)) {
+                            *dst = src.clone();
+                        }
+                    }
+                    return Ok(Some(Tuple {
+                        values: vals,
+                        row_id: Some(row_id),
+                        branch_id: shaped.branch_id,
+                    }));
+                }
+            }
             return Ok(Some((*shaped).clone()));
         }
 
@@ -12009,46 +13192,48 @@ impl StorageEngine {
         schema: &crate::Schema,
     ) -> Result<Option<(Tuple, Vec<u8>)>> {
         self.check_table_readable(table_name)?;
-        let storage_key = Self::build_data_key(table_name, row_id);
-        let Some(raw_value) = self.get(&storage_key)? else {
+        let storage_key = super::transaction::escrow_data_key(table_name, row_id);
+        let Some(raw_value) = self.get_committed_bypass_journal(&storage_key)? else {
             return Ok(None);
         };
         let mut tuple: Tuple = bincode::deserialize(&raw_value)
             .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
         tuple.row_id = Some(row_id);
-        for (idx, column) in schema.columns.iter().enumerate() {
-            if idx >= tuple.values.len() {
-                break;
-            }
-            match column.storage_mode {
-                ColumnStorageMode::Dictionary => {
-                    if let Some(crate::Value::DictRef { dict_id }) = tuple.values.get(idx) {
-                        let dict_id = *dict_id;
-                        let s = self.dict_manager.decode(&self.db, table_name, &column.name, dict_id)?;
-                        if let Some(val) = tuple.values.get_mut(idx) {
-                            *val = crate::Value::String(s);
-                        }
-                    }
+        if schema_uses_column_storage(schema) {
+            for (idx, column) in schema.columns.iter().enumerate() {
+                if idx >= tuple.values.len() {
+                    break;
                 }
-                ColumnStorageMode::ContentAddressed => {
-                    if let Some(crate::Value::CasRef { hash }) = tuple.values.get(idx) {
-                        let hash = *hash;
-                        let resolved = ContentAddressedStore::resolve(&self.db, &hash, &column.data_type)?;
-                        if let Some(val) = tuple.values.get_mut(idx) {
-                            *val = resolved;
-                        }
-                    }
-                }
-                ColumnStorageMode::Columnar => {
-                    if matches!(tuple.values.get(idx), Some(crate::Value::ColumnarRef)) {
-                        if let Some(val) = ColumnarStore::get(&self.db, table_name, &column.name, row_id)? {
-                            if let Some(slot) = tuple.values.get_mut(idx) {
-                                *slot = val;
+                match column.storage_mode {
+                    ColumnStorageMode::Dictionary => {
+                        if let Some(crate::Value::DictRef { dict_id }) = tuple.values.get(idx) {
+                            let dict_id = *dict_id;
+                            let s = self.dict_manager.decode(&self.db, table_name, &column.name, dict_id)?;
+                            if let Some(val) = tuple.values.get_mut(idx) {
+                                *val = crate::Value::String(s);
                             }
                         }
                     }
+                    ColumnStorageMode::ContentAddressed => {
+                        if let Some(crate::Value::CasRef { hash }) = tuple.values.get(idx) {
+                            let hash = *hash;
+                            let resolved = ContentAddressedStore::resolve(&self.db, &hash, &column.data_type)?;
+                            if let Some(val) = tuple.values.get_mut(idx) {
+                                *val = resolved;
+                            }
+                        }
+                    }
+                    ColumnStorageMode::Columnar => {
+                        if matches!(tuple.values.get(idx), Some(crate::Value::ColumnarRef)) {
+                            if let Some(val) = ColumnarStore::get(&self.db, table_name, &column.name, row_id)? {
+                                if let Some(slot) = tuple.values.get_mut(idx) {
+                                    *slot = val;
+                                }
+                            }
+                        }
+                    }
+                    ColumnStorageMode::Default => {}
                 }
-                ColumnStorageMode::Default => {}
             }
         }
         let width = schema.columns.len();
@@ -12056,6 +13241,89 @@ impl StorageEngine {
             self.shape_row(table_name, width, &mut tuple)?;
         }
         Ok(Some((tuple, raw_value)))
+    }
+
+    /// Load a committed row for an escrow or autocommit scalar binary mutation,
+    /// validating PK equality and extracting `(col_val, bincode_val_offset)` from raw
+    /// bincode bytes without decoding an owned `Tuple` whenever possible.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn load_row_for_escrow_scalar(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        schema: &crate::Schema,
+        pk_check: Option<(usize, &Value)>,
+        col_idx: usize,
+        is_int4: bool,
+    ) -> Result<Option<(Option<Tuple>, Vec<u8>, Option<i64>, Option<usize>)>> {
+        self.check_table_readable(table_name)?;
+        if self.key_manager.is_none() && !schema_uses_column_storage(schema) {
+            let storage_key_buf = StackDataKey::build(table_name, row_id);
+            let storage_key = storage_key_buf.as_slice();
+            let Some(pinned) = self
+                .db
+                .get_pinned(storage_key)
+                .map_err(|e| Error::storage(format!("Get failed: {e}")))?
+            else {
+                return Ok(None);
+            };
+            let decoded = self.decode_stored_ref(storage_key, pinned.as_ref())?;
+            if let Some((pk_ok, old_val, val_off, maybe_tail)) = super::row_locks::inspect_raw_bincode_scalar_int(
+                decoded.as_ref(),
+                schema.columns.len(),
+                pk_check,
+                col_idx,
+                is_int4,
+            ) {
+                if !pk_ok {
+                    return Ok(Some((None, Vec::new(), None, None)));
+                }
+                let mut raw_vec = decoded.into_owned();
+                if let Some(tail_pos) = maybe_tail {
+                    raw_vec.truncate(tail_pos + 1);
+                    if let Some(tag) = raw_vec.get_mut(tail_pos) {
+                        *tag = 0;
+                    }
+                }
+                return Ok(Some((None, raw_vec, Some(old_val), Some(val_off))));
+            }
+        }
+
+        let Some((mut row, mut pre_raw)) = self.get_row_by_id_for_write_with_raw(table_name, row_id, schema)? else {
+            return Ok(None);
+        };
+        if let Some((pk_idx, pk_value)) = pk_check {
+            let pk_matches = row.values.get(pk_idx).is_some_and(|val| {
+                val == pk_value
+                    || super::ArtIndexManager::encode_key(std::slice::from_ref(val))
+                        == super::ArtIndexManager::encode_key(std::slice::from_ref(pk_value))
+            });
+            if !pk_matches {
+                return Ok(Some((Some(row), pre_raw, None, None)));
+            }
+        }
+        let old_val = match row.values.get(col_idx) {
+            Some(Value::Int4(v)) if is_int4 => Some(i64::from(*v)),
+            Some(Value::Int8(v)) if !is_int4 => Some(*v),
+            _ => None,
+        };
+        row.row_id = None;
+        row.branch_id = None;
+        let val_off = old_val.and_then(|_| {
+            match super::row_locks::compute_bincode_numeric_offset_and_tail(&pre_raw, &row, col_idx, is_int4) {
+                Some((off, tail_pos)) => {
+                    if let Some(pos) = tail_pos {
+                        pre_raw.truncate(pos + 1);
+                        if let Some(tag) = pre_raw.get_mut(pos) {
+                            *tag = 0;
+                        }
+                    }
+                    Some(off)
+                }
+                None => None,
+            }
+        });
+        Ok(Some((Some(row), pre_raw, old_val, val_off)))
     }
 
     /// Batch-fetch projected rows by `row_ids` using `RowCache` -> SMFI `PagedScalarColumn`
@@ -12109,11 +13377,22 @@ impl StorageEngine {
             .map(|(idx, _)| idx)
             .or_else(|| known_const_col.as_ref().map(|(idx, _)| *idx));
 
+        let use_row_cache = !schema_uses_column_storage(schema) && !self.has_uncommitted_writes_for_table(table_name);
         for (pos, &rid) in row_ids.iter().enumerate() {
             if let Some(cached) = self.row_cache.get_arc(table_name, rid) {
                 let shaped = self.shaped_row_arc(table_name, width, cached)?;
+                let mut vals = vec![crate::Value::Null; width];
+                for &idx in cols {
+                    if let (Some(src), Some(dst)) = (shaped.values.get(idx), vals.get_mut(idx)) {
+                        *dst = src.clone();
+                    }
+                }
                 if let Some(slot) = results.get_mut(pos) {
-                    *slot = Some((*shaped).clone());
+                    *slot = Some(Tuple {
+                        values: vals,
+                        row_id: Some(rid),
+                        branch_id: None,
+                    });
                 }
                 continue;
             }
@@ -12144,6 +13423,20 @@ impl StorageEngine {
         self.implicit_smfi
             .observe_projected_cache_misses(self, table_name, schema, known_col_idx, cols, misses.len());
 
+        let has_side_storage = cols.iter().any(|&idx| {
+            schema
+                .columns
+                .get(idx)
+                .is_some_and(|c| c.storage_mode != ColumnStorageMode::Default)
+        });
+        let fill_row_cache = use_row_cache && !has_side_storage && misses.len() <= 64;
+        let fill_tickets: Vec<Option<super::row_cache::RowCacheFillTicket>> = misses
+            .iter()
+            .map(|&(_, rid)| {
+                fill_row_cache.then(|| self.row_cache.fill_ticket(table_name, rid, &self.schema_generation))
+            })
+            .collect();
+
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(misses.len());
         let mut itoa_buf = itoa::Buffer::new();
         for &(_, rid) in &misses {
@@ -12157,18 +13450,37 @@ impl StorageEngine {
 
         let raw_batch = self.db.multi_get(keys.iter());
         let missing = self.missing_values(table_name)?;
-        let has_side_storage = cols.iter().any(|&idx| {
-            schema
-                .columns
-                .get(idx)
-                .is_some_and(|c| c.storage_mode != ColumnStorageMode::Default)
-        });
 
-        for ((pos, rid), raw_res) in misses.iter().copied().zip(raw_batch.into_iter()) {
+        for (((pos, rid), ticket_opt), raw_res) in misses
+            .iter()
+            .copied()
+            .zip(fill_tickets.into_iter())
+            .zip(raw_batch.into_iter())
+        {
             let Some(raw_value) = raw_res.map_err(|e| Error::storage(format!("RocksDB multi_get failed: {e}")))? else {
                 continue;
             };
-            let mut tuple =
+            let mut tuple = if let Some(ticket) = ticket_opt {
+                let mut full: Tuple = bincode::deserialize(&raw_value)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                full.row_id = Some(rid);
+                if full.values.len() <= width {
+                    self.row_cache
+                        .put_if_ticket(table_name, rid, full.clone(), &self.schema_generation, ticket);
+                }
+                self.shape_row(table_name, width, &mut full)?;
+                let mut vals = vec![crate::Value::Null; width];
+                for &idx in cols {
+                    if let (Some(src), Some(dst)) = (full.values.get_mut(idx), vals.get_mut(idx)) {
+                        *dst = std::mem::replace(src, crate::Value::Null);
+                    }
+                }
+                Tuple {
+                    values: vals,
+                    row_id: Some(rid),
+                    branch_id: None,
+                }
+            } else {
                 match super::prefix_decode::decode_tuple_columns(&raw_value, cols, width, missing.as_deref()) {
                     Ok(t) => t,
                     Err(_) => {
@@ -12177,7 +13489,8 @@ impl StorageEngine {
                         self.shape_row(table_name, width, &mut full)?;
                         full
                     }
-                };
+                }
+            };
             tuple.row_id = Some(rid);
             if has_side_storage {
                 for &idx in cols {
@@ -13156,7 +14469,7 @@ impl StorageEngine {
         let branch_id: u64 = 0;
 
         // Get current LSN from WAL if available
-        let lsn = self.wal.as_ref().map(|w| w.read().current_lsn()).unwrap_or(0);
+        let lsn = self.wal_lsn().unwrap_or(0);
 
         // Parse operation
         let op = match operation.to_uppercase().as_str() {
@@ -13256,6 +14569,58 @@ impl StorageEngine {
         ColumnarStore::stats(&self.db, table_name, column_name)
     }
 
+    /// Return live unique dictionary value count for `table_name.column_name`.
+    pub fn dictionary_column_unique_count(&self, table_name: &str, column_name: &str) -> Result<usize> {
+        let dict_unique = self
+            .dict_manager
+            .stats(&self.db, table_name, column_name)?
+            .unique_values;
+        if dict_unique > 0 && self.current_row_counter_high_water(table_name) > 65_536 {
+            return Ok(dict_unique);
+        }
+        let catalog = self.catalog();
+        if let Ok(schema) = catalog.get_table_schema(table_name) {
+            if let Some(col_idx) = schema
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(column_name))
+            {
+                if let Ok(rows) = self.scan_table_with_schema_columns(table_name, &schema, &[col_idx]) {
+                    let mut distinct = HashSet::new();
+                    for row in rows {
+                        if let Some(Value::String(s)) = row.values.get(col_idx) {
+                            distinct.insert(s.clone());
+                        }
+                    }
+                    if !distinct.is_empty() || dict_unique == 0 {
+                        return Ok(distinct.len().max(dict_unique));
+                    }
+                }
+            }
+        }
+        Ok(dict_unique)
+    }
+
+    /// Return live `(unique_hashes, total_stored_bytes)` across content-addressed values (`cas:`).
+    pub fn content_addressed_stats(&self) -> Result<(usize, usize)> {
+        let mut unique_hashes = 0usize;
+        let mut total_stored_bytes = 0usize;
+        let prefix = b"cas:";
+        let iter = self.db.prefix_iterator(prefix);
+        for item in iter {
+            let (key, value) = item.map_err(|e| Error::storage(format!("CAS iterator error: {e}")))?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let plain_len = super::tde::open_ref(self.key_manager.as_deref(), &key, &value)
+                .map(|b| b.len())
+                .unwrap_or_else(|_| value.len());
+            unique_hashes = unique_hashes.saturating_add(1);
+            total_stored_bytes = total_stored_bytes.saturating_add(plain_len);
+        }
+        Ok((unique_hashes, total_stored_bytes))
+    }
+
     /// Close the storage engine
     pub fn close(self) -> Result<()> {
         // RocksDB will be dropped and closed automatically
@@ -13264,6 +14629,9 @@ impl StorageEngine {
 
     /// Flush to disk
     pub fn flush(&self) -> Result<()> {
+        if let Some(ref redo) = self.direct_redo {
+            return redo.checkpoint(&self.db);
+        }
         self.db
             .flush()
             .map_err(|e| Error::storage(format!("Flush failed: {}", e)))
@@ -13970,6 +15338,8 @@ impl StorageEngine {
             .entry(table_name.to_owned())
             .or_insert_with(|| AtomicU64::new(0));
         counter.fetch_max(target, Ordering::Relaxed);
+        drop(counter);
+        self.gate.bump_counter_change_epoch(table_name);
         Ok(())
     }
 
@@ -16515,13 +17885,85 @@ impl StorageEngine {
         self.config.materialized_views.enable_delta_tracking && self.has_materialized_views.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn should_track_mv_deltas_for_table(&self, table_name: &str) -> bool {
+        if !self.should_track_mv_deltas() || table_name.starts_with("__mv_") {
+            return false;
+        }
+        let guard = self.mv_tracked_tables.read();
+        if guard.0 {
+            return true;
+        }
+        if table_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+            guard.1.contains(table_name)
+        } else {
+            guard.1.contains(&table_name.to_ascii_lowercase())
+        }
+    }
+
+    pub fn register_mv_base_tables(&self, base_tables: &[String]) {
+        {
+            let mut guard = self.mv_tracked_tables.write();
+            if base_tables.is_empty() {
+                guard.0 = true;
+            } else {
+                for t in base_tables {
+                    guard.1.insert(t.to_ascii_lowercase());
+                }
+            }
+        }
+        self.has_materialized_views.store(true, Ordering::Release);
+    }
+
+    pub fn register_mv_wildcard(&self) {
+        self.mv_tracked_tables.write().0 = true;
+        self.has_materialized_views.store(true, Ordering::Release);
+    }
+
     pub fn set_has_materialized_views(&self, present: bool) {
+        if !present {
+            let mut guard = self.mv_tracked_tables.write();
+            guard.0 = false;
+            guard.1.clear();
+        }
         self.has_materialized_views.store(present, Ordering::Release);
     }
 
     pub fn refresh_has_materialized_views(&self) {
-        let present = Self::db_has_any_materialized_view(&self.db);
-        self.has_materialized_views.store(present, Ordering::Release);
+        let prefix = b"meta:mv:";
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.set_total_order_seek(true);
+        let mut any_found = false;
+        let mut wildcard = false;
+        let mut tables = std::collections::HashSet::new();
+        for item in self
+            .db
+            .iterator_opt(rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward), opts)
+        {
+            let Ok((k, v)) = item else {
+                wildcard = true;
+                break;
+            };
+            if !k.starts_with(prefix) {
+                break;
+            }
+            any_found = true;
+            match super::tde::open_ref(self.key_manager.as_deref(), &k, &v)
+                .ok()
+                .and_then(|plain| bincode::deserialize::<super::MaterializedViewMetadata>(&plain).ok())
+            {
+                Some(meta) if !meta.base_tables.is_empty() => {
+                    for t in meta.base_tables {
+                        tables.insert(t.to_ascii_lowercase());
+                    }
+                }
+                _ => {
+                    wildcard = true;
+                }
+            }
+        }
+        *self.mv_tracked_tables.write() = (wildcard, tables);
+        self.has_materialized_views.store(any_found, Ordering::Release);
     }
 
     // --- WAL Management API ---
@@ -16565,7 +18007,7 @@ impl StorageEngine {
 
     /// Get current WAL LSN (Log Sequence Number)
     pub fn wal_lsn(&self) -> Option<u64> {
-        self.wal.as_ref().map(|wal| wal.read().current_lsn())
+        self.wal_lsn_fast.as_ref().map(|(lsn, _)| lsn.load(Ordering::Acquire))
     }
 
     /// Increment WAL LSN after transaction commit
@@ -16574,7 +18016,9 @@ impl StorageEngine {
     /// using transaction-based durability (bypassing WAL append).
     /// Returns the new LSN value.
     pub fn increment_lsn(&self) -> Option<u64> {
-        self.wal.as_ref().map(|wal| wal.read().increment_lsn())
+        self.wal_lsn_fast
+            .as_ref()
+            .map(|(lsn, pub_ref)| pub_ref.increment_skipped(lsn))
     }
 
     /// Flush WAL to disk
@@ -17076,14 +18520,23 @@ impl StorageEngine {
     /// standby flushes: its handle is writable, and a flush moves no sequence
     /// number, so the store stays the byte-identical image it was.
     pub fn flush_memtables_on_close(&self) -> Result<()> {
-        if !self.config.storage.flush_on_close || self.open_mode.rocksdb_read_only() || self.config.storage.memory_only
-        {
+        if self.open_mode.rocksdb_read_only() || self.config.storage.memory_only {
+            return Ok(());
+        }
+        if !self.config.storage.flush_on_close {
+            if let Some(ref redo) = self.direct_redo {
+                let _ = redo.sync_latest()?;
+            }
             return Ok(());
         }
         let started = std::time::Instant::now();
-        self.db
-            .flush()
-            .map_err(|e| Error::storage(format!("memtable flush at close failed: {e}")))?;
+        if let Some(ref redo) = self.direct_redo {
+            redo.checkpoint(&self.db)?;
+        } else {
+            self.db
+                .flush()
+                .map_err(|e| Error::storage(format!("memtable flush at close failed: {e}")))?;
+        }
         debug!("flushed RocksDB memtables at close in {:?}", started.elapsed());
         Ok(())
     }
@@ -17559,6 +19012,7 @@ impl StorageEngine {
             .entry(table.to_string())
             .or_insert_with(|| AtomicU64::new(value))
             .fetch_max(value, Ordering::Release);
+        self.gate.bump_counter_change_epoch(table);
     }
 
     fn apply_live_replicated_counter(&self, table: &str, value: u64) -> Result<()> {
@@ -18389,6 +19843,7 @@ impl StorageEngine {
 
                 let target = counter.fetch_max(new_value, Ordering::AcqRel).max(new_value);
                 drop(counter);
+                self.gate.bump_counter_change_epoch(&table_name);
 
                 // Persist the effective maximum, including earlier replayed
                 // entries and the counter recovered from this store.
@@ -18636,6 +20091,7 @@ impl StorageEngine {
                 // effective maximum in the batch as well as in memory.
                 let target = counter.fetch_max(*new_value, Ordering::AcqRel).max(*new_value);
                 drop(counter);
+                self.gate.bump_counter_change_epoch(&table_name);
 
                 // Persist the counter, sealed like every other `counter:` write
                 // (`put_internal`, the fast batch, the transaction commit batch)
@@ -18866,11 +20322,12 @@ impl StorageEngine {
             // A tracked row and its delta are one durable effect. Preparation
             // failure must refuse the whole row before this batch is applied.
             // Bulk-load mode retains its existing explicit tracking policy.
-            if !bulk_mode && self.should_track_mv_deltas() {
+            if !bulk_mode && self.should_track_mv_deltas_for_table(table_name) {
                 self.mv_delta_tracker
                     .stage_insert(&mut batch, table_name, row_id, tuple.clone())?;
             }
             let mut sync_options = WriteOptions::default();
+            sync_options.set_memtable_insert_hint_per_batch(true);
             let options = if self.config.storage.logical_wal_per_statement {
                 sync_options.set_sync(true);
                 Some(&sync_options)
@@ -19115,13 +20572,14 @@ impl StorageEngine {
                 None
             };
             let mut sync_options = WriteOptions::default();
+            sync_options.set_memtable_insert_hint_per_batch(true);
             let options = if self.config.storage.logical_wal_per_statement {
                 sync_options.set_sync(true);
                 Some(&sync_options)
             } else {
                 self.memory_write_options.as_ref()
             };
-            if !table_name.starts_with("__mv_") && self.should_track_mv_deltas() {
+            if self.should_track_mv_deltas_for_table(table_name) {
                 self.mv_delta_tracker
                     .stage_insert(&mut batch, table_name, row_id, tuple.clone())?;
             }
@@ -19209,7 +20667,7 @@ impl StorageEngine {
         table_name: &str,
         insert_log: &[(Vec<u8>, Vec<u8>)],
         write_set: &dashmap::DashMap<Vec<u8>, Option<Vec<u8>>>,
-        pre_images: &dashmap::DashMap<Vec<u8>, Vec<u8>>,
+        pre_images: Option<&dashmap::DashMap<Vec<u8>, Vec<u8>>>,
     ) -> bool {
         if !self.implicit_smfi.has_table(table_name) || self.key_manager.is_some() {
             return false;
@@ -19235,7 +20693,7 @@ impl StorageEngine {
             else {
                 continue;
             };
-            let Some(pre_bytes) = pre_images.get(key.as_slice()) else {
+            let Some(pre_bytes) = pre_images.and_then(|map| map.get(key.as_slice())) else {
                 if entry.value().is_some() && insert_log.iter().any(|(ik, _)| ik.as_slice() == key.as_slice()) {
                     continue;
                 }
@@ -19614,7 +21072,7 @@ impl StorageEngine {
             self.raise_row_counter_to(table_name, final_row_id);
             self.stage_row_counter_into(&mut batch, table_name)?;
         }
-        if !table_name.starts_with("__mv_") && self.should_track_mv_deltas() {
+        if self.should_track_mv_deltas_for_table(table_name) {
             for (row_id, tuple) in &indexed_rows {
                 self.mv_delta_tracker
                     .stage_insert(&mut batch, table_name, *row_id, tuple.clone())?;
@@ -20241,6 +21699,7 @@ impl StorageEngine {
             Some(old_tuple),
             &new_tuple,
             schema,
+            None,
             _vector_write.as_mut(),
         )?;
         cache_publication.applied = _vector_write.is_none();
@@ -20258,19 +21717,9 @@ impl StorageEngine {
                 .tuple_update_affects_indexes(table_name, schema, old_tuple, &new_tuple)
         });
         if update_indexes {
-            let mut old_col_values = std::collections::HashMap::new();
-            let mut new_col_values = std::collections::HashMap::new();
-            for (i, col) in schema.columns.iter().enumerate() {
-                if let Some(v) = old_tuple.values.get(i) {
-                    old_col_values.insert(col.name.clone(), v.clone());
-                }
-                if let Some(v) = new_tuple.values.get(i) {
-                    new_col_values.insert(col.name.clone(), v.clone());
-                }
-            }
             if let Err(e) = self
                 .art_index_manager
-                .on_update(table_name, row_id, &old_col_values, &new_col_values)
+                .on_update_tuples(table_name, row_id, schema, old_tuple, &new_tuple)
             {
                 tracing::debug!("ART index update for table '{}': {}", table_name, e);
             }
@@ -20311,6 +21760,19 @@ impl StorageEngine {
         vector_old_tuple: Option<&Tuple>,
     ) -> Result<u64> {
         let _locks = self.lock_main_table_for_write(table_name)?;
+        self.update_tuple_fast_no_index_locked_with_raw(table_name, row_id, new_tuple, schema, vector_old_tuple, None)
+    }
+
+    /// Caller must already hold `lock_main_table_for_write(table_name)`.
+    pub(crate) fn update_tuple_fast_no_index_locked_with_raw(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        new_tuple: Tuple,
+        schema: &crate::Schema,
+        vector_old_tuple: Option<&Tuple>,
+        raw_pre_image: Option<&[u8]>,
+    ) -> Result<u64> {
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast UPDATE path")?;
         let mut _vector_write = self.vector_row_write(table_name, [row_id]);
@@ -20320,12 +21782,14 @@ impl StorageEngine {
         };
         // W3.2: UPDATE class scope.
         let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Update);
+        let raw_pre_logical = raw_pre_image.filter(|_| !schema_uses_column_storage(schema));
         self.write_fast_row_update(
             table_name,
             row_id,
             vector_old_tuple,
             &new_tuple,
             schema,
+            raw_pre_logical,
             _vector_write.as_mut(),
         )?;
         cache_publication.applied = _vector_write.is_none();
@@ -20353,6 +21817,7 @@ impl StorageEngine {
     /// Spec R5.4 (F1.3): serialize a fast UPDATE's new image (its stored form for a
     /// side-storage table, and the logical one its version and log entry carry) and
     /// write it in one group.
+    #[allow(clippy::too_many_arguments)]
     fn write_fast_row_update(
         &self,
         table_name: &str,
@@ -20360,6 +21825,7 @@ impl StorageEngine {
         old_tuple: Option<&Tuple>,
         new_tuple: &Tuple,
         schema: &crate::Schema,
+        raw_pre_image: Option<&[u8]>,
         publication: Option<&mut VectorRowWrite<'_>>,
     ) -> Result<()> {
         let logical =
@@ -20374,6 +21840,7 @@ impl StorageEngine {
             side_storage,
             old_tuple,
             Some(new_tuple),
+            raw_pre_image,
             publication,
         )
     }
@@ -20408,6 +21875,7 @@ impl StorageEngine {
         side_storage: Option<(&Tuple, &crate::Schema)>,
         smfi_old_tuple: Option<&Tuple>,
         smfi_new_tuple: Option<&Tuple>,
+        raw_pre_image: Option<&[u8]>,
         mut publication: Option<&mut VectorRowWrite<'_>>,
     ) -> Result<()> {
         if side_storage.is_none() {
@@ -20418,7 +21886,7 @@ impl StorageEngine {
         let attempt = super::write_outcome::WriteAttempt::default();
         let versioned = self.config.storage.time_travel_enabled;
         let log_entry = self.fast_dml_requires_logical_wal() && !self.is_replaying.load(Ordering::Acquire);
-        let track_mv = !table_name.starts_with("__mv_") && self.should_track_mv_deltas();
+        let track_mv = self.should_track_mv_deltas_for_table(table_name);
         let want_rt = self.commit_bus.has_table_subscribers(table_name);
         let (pre_tuple, post_tuple) = if track_mv || want_rt {
             let pre = self
@@ -20437,7 +21905,7 @@ impl StorageEngine {
         #[cfg(all(test, feature = "vector-search"))]
         crate::sql::executor::ann_publication_tests::run_hook("writer_timestamp_allocated");
         let mut replication_barrier = None;
-        let written = (|| -> Result<Option<super::time_travel::SnapshotMetadata>> {
+        let written = (|| -> Result<(Option<super::time_travel::SnapshotMetadata>, bool)> {
             let mut batch = WriteBatch::default();
             let mut side_write = None;
             match image {
@@ -20446,13 +21914,58 @@ impl StorageEngine {
                     // still durable. New sidecars are staged only after this.
                     if let Some(ts) = timestamp {
                         let sealed_version = super::tde::seal(self.key_manager.as_deref(), logical)?;
-                        self.snapshot_manager.stage_row_change_history(
-                            &mut batch,
-                            table_name,
-                            row_id,
-                            ts,
-                            Some(sealed_version.as_ref()),
-                        )?;
+                        if self.key_manager.is_none()
+                            && (raw_pre_image.is_some() || smfi_old_tuple.is_some())
+                            && !self.snapshot_manager.has_hot_materialized_version(table_name, row_id)
+                        {
+                            if let Some(pre_bytes) = raw_pre_image {
+                                self.snapshot_manager.stage_logical_rewritten_row_version(
+                                    &mut batch,
+                                    table_name,
+                                    row_id,
+                                    ts,
+                                    sealed_version.as_ref(),
+                                    pre_bytes,
+                                )?;
+                            } else if let Some(old_t) = smfi_old_tuple {
+                                let before_bytes = if old_t.row_id.is_none() && old_t.branch_id.is_none() {
+                                    bincode::serialize(old_t)
+                                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?
+                                } else {
+                                    let mut clean_old = old_t.clone();
+                                    clean_old.row_id = None;
+                                    clean_old.branch_id = None;
+                                    bincode::serialize(&clean_old)
+                                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?
+                                };
+                                self.snapshot_manager.stage_logical_rewritten_row_version(
+                                    &mut batch,
+                                    table_name,
+                                    row_id,
+                                    ts,
+                                    sealed_version.as_ref(),
+                                    &before_bytes,
+                                )?;
+                            }
+                        } else if self.key_manager.is_none()
+                            && self.snapshot_manager.has_hot_materialized_version(table_name, row_id)
+                        {
+                            self.snapshot_manager.stage_explicit_row_version_batch_only(
+                                &mut batch,
+                                table_name,
+                                row_id,
+                                ts,
+                                sealed_version.as_ref(),
+                            );
+                        } else {
+                            self.snapshot_manager.stage_row_change_history(
+                                &mut batch,
+                                table_name,
+                                row_id,
+                                ts,
+                                Some(sealed_version.as_ref()),
+                            )?;
+                        }
                     }
                     let physical;
                     let stored = if let Some((tuple, schema)) = side_storage {
@@ -20528,7 +22041,7 @@ impl StorageEngine {
                     }
                 }
             }
-            let metadata = match timestamp {
+            let mut metadata = match timestamp {
                 Some(ts) => Some(
                     self.snapshot_manager
                         .stage_snapshot_record(&mut batch, ts, self.wal_lsn())?,
@@ -20558,6 +22071,20 @@ impl StorageEngine {
                     .stage(key, image.map(|(_, logical)| logical), None, &mut batch)?;
                 publication.plan.write_call_started();
             }
+            let trusted_disk_fast_write = publication.is_none()
+                && side_write.is_none()
+                && !track_mv
+                && !table_name.starts_with("__mv_")
+                && self.key_manager.is_none()
+                && self.memory_write_options.is_none()
+                && self.config.storage.wal_enabled
+                && self.gate.has_counter_values();
+            let combinable_fast_write = !log_entry
+                && side_write.is_none()
+                && self.key_manager.is_none()
+                && self.memory_write_options.is_some()
+                && self.config.storage.wal_enabled
+                && self.gate.has_counter_values();
             let write = |batch| match publication.as_deref() {
                 Some(publication) => self.gate.write_observed(
                     &self.db,
@@ -20565,6 +22092,10 @@ impl StorageEngine {
                     self.memory_write_options.as_ref(),
                     &publication.attempt,
                 ),
+                None if combinable_fast_write => {
+                    self.gate
+                        .write_with_counter_stages(&self.db, batch, Vec::new(), None, Some(&attempt))
+                }
                 None => self
                     .gate
                     .write_observed(&self.db, batch, self.memory_write_options.as_ref(), &attempt),
@@ -20577,6 +22108,68 @@ impl StorageEngine {
             }
             let _declared = timestamp.map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
             match (log_entry, &self.wal) {
+                (true, Some(wal_arc)) if trusted_disk_fast_write => {
+                    let staged = {
+                        let wal = wal_arc.read();
+                        match image {
+                            Some((_, logical)) => wal.stage_streaming(
+                                1,
+                                |push| {
+                                    push(super::wal::WalOperationRef::Update {
+                                        table: table_name,
+                                        key,
+                                        tuple: logical,
+                                    })
+                                },
+                                &mut batch,
+                            )?,
+                            None => wal.stage_streaming(
+                                1,
+                                |push| push(super::wal::WalOperationRef::Delete { table: table_name, key }),
+                                &mut batch,
+                            )?,
+                        }
+                    };
+                    let wal_last_lsn = staged.as_ref().and_then(super::wal::StagedWal::highest_lsn);
+                    let moved_wal = staged.map(|s| (Arc::clone(wal_arc), s));
+                    let gate_snapshot = metadata.take().map(|meta| (Arc::clone(&self.snapshot_manager), meta));
+                    let handed_snapshot_to_gate = gate_snapshot.is_some();
+                    self.gate
+                        .write_with_counter_stages_and_escrow(
+                            &self.db,
+                            batch,
+                            Vec::new(),
+                            wal_last_lsn,
+                            moved_wal,
+                            None,
+                            gate_snapshot,
+                            true,
+                            Some(&attempt),
+                        )
+                        .map_err(|e| Error::storage(format!("Fast row write failed: {}", e)))?;
+                    replication_barrier = wal_arc.read().replication_barrier();
+                    exit_after_ddl_write(if image.is_some() { "row_update" } else { "row_delete" }, table_name);
+                    return Ok((metadata, handed_snapshot_to_gate));
+                }
+                _ if trusted_disk_fast_write => {
+                    let gate_snapshot = metadata.take().map(|meta| (Arc::clone(&self.snapshot_manager), meta));
+                    let handed_snapshot_to_gate = gate_snapshot.is_some();
+                    self.gate
+                        .write_with_counter_stages_and_escrow(
+                            &self.db,
+                            batch,
+                            Vec::new(),
+                            None,
+                            None,
+                            None,
+                            gate_snapshot,
+                            true,
+                            Some(&attempt),
+                        )
+                        .map_err(|e| Error::storage(format!("Fast row write failed: {}", e)))?;
+                    exit_after_ddl_write(if image.is_some() { "row_update" } else { "row_delete" }, table_name);
+                    return Ok((metadata, handed_snapshot_to_gate));
+                }
                 (true, Some(wal)) => {
                     let operation = match image {
                         Some((_, logical)) => WalOperation::Update {
@@ -20622,7 +22215,7 @@ impl StorageEngine {
                 }
             }
             exit_after_ddl_write(if image.is_some() { "row_update" } else { "row_delete" }, table_name);
-            Ok(metadata)
+            Ok((metadata, false))
         })();
         // A failed write may have landed. Drop stale current/snapshot answers
         // before the commit barrier lifts in either outcome.
@@ -20635,21 +22228,25 @@ impl StorageEngine {
         }
         if let Some(ts) = timestamp {
             if written.is_ok() || attempt.outcome() != super::write_outcome::WriteOutcome::NotWritten {
-                self.conflict_registry.record_committed_key(key, ts);
-                let stamp = self.serializable_registry.make_stamp(ts);
-                self.serializable_registry.write_log().publish_rows(
-                    &stamp,
-                    super::table_locks::MAIN_LEVEL,
-                    table_name,
-                    &[row_id],
-                    self.serializable_registry.stats(),
-                );
+                if self.conflict_registry.has_validating_transactions() {
+                    self.conflict_registry.record_committed_key(key, ts);
+                }
+                if self.serializable_registry.should_publish() {
+                    let stamp = self.serializable_registry.make_stamp(ts);
+                    self.serializable_registry.write_log().publish_rows(
+                        &stamp,
+                        super::table_locks::MAIN_LEVEL,
+                        table_name,
+                        &[row_id],
+                        self.serializable_registry.stats(),
+                    );
+                }
             }
             self.conflict_registry.end_commit(ts);
         }
         // Moved after a failure too: the write may have reached RocksDB.
-        let metadata = match written {
-            Ok(m) => m,
+        let (metadata, published_by_gate) = match written {
+            Ok(pair) => pair,
             Err(e) => {
                 self.row_locks.note_rows_changed(table_name);
                 self.implicit_smfi.invalidate_table(table_name);
@@ -20664,13 +22261,15 @@ impl StorageEngine {
         } else {
             self.row_locks.note_rows_changed(table_name);
         }
-        if let Some(metadata) = metadata {
+        if metadata.is_some() || published_by_gate {
             if image.is_some() {
                 self.snapshot_manager.note_hot_materialized_version(table_name, row_id);
             } else {
                 self.snapshot_manager.clear_hot_materialized_version(table_name, row_id);
             }
-            self.snapshot_manager.publish_staged_snapshot(metadata);
+            if let Some(metadata) = metadata {
+                self.snapshot_manager.publish_staged_snapshot(metadata);
+            }
         } else {
             self.snapshot_manager.clear_hot_materialized_version(table_name, row_id);
         }
@@ -20688,6 +22287,388 @@ impl StorageEngine {
         // snapshot waits for the acknowledgement too.
         Self::wait_for_direct_replication(replication_barrier);
         Ok(())
+    }
+
+    /// Async non-blocking autocommit binary-patched `Int4`/`Int8` arithmetic update.
+    /// Returns `Ok(None)` when ineligible (TDE, branch, logical WAL, MV/RT subscribers,
+    /// vector/columnar storage, PK moved/mismatch), allowing fallback to the sync fast path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn try_autocommit_binary_int_update_async(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        pk_col_idx: usize,
+        pk_value: &Value,
+        col_idx: usize,
+        is_int4: bool,
+        delta: i64,
+        schema: &crate::Schema,
+        schema_gen: u64,
+        affected_manual_indexes: &[String],
+    ) -> Result<Option<u64>> {
+        if self.key_manager.is_some()
+            || self.is_branch_active()
+            || self.memory_write_options.is_some()
+            || !self.config.storage.wal_enabled
+            || !self.gate.has_counter_values()
+            || self.fast_dml_requires_logical_wal()
+            || table_name.starts_with("__mv_")
+            || self.should_track_mv_deltas_for_table(table_name)
+            || self.commit_bus.has_table_subscribers(table_name)
+            || self.vector_indexes.table_has_indexes(table_name)
+            || schema_uses_column_storage(schema)
+            || (!affected_manual_indexes.is_empty() && super::ddl_journal::current_non_empty().is_some())
+        {
+            return Ok(None);
+        }
+
+        let _fast_guard = self.gate.enter_fast_autocommit();
+        let (row_lock, peeked) = super::row_locks::OwnedRowLockGuard::acquire_and_peek_escrow_cached(
+            &self.row_locks,
+            table_name,
+            row_id,
+            self.table_locks.row_lock_bounds(),
+            schema_gen,
+            col_idx,
+            is_int4,
+        )?;
+
+        let pk_matches = |tuple: &Tuple| -> bool {
+            let Some(val) = tuple.values.get(pk_col_idx) else {
+                return false;
+            };
+            val == pk_value
+                || super::ArtIndexManager::encode_key(std::slice::from_ref(val))
+                    == super::ArtIndexManager::encode_key(std::slice::from_ref(pk_value))
+        };
+
+        let cur_hot_epoch = self.snapshot_manager.hot_version_epoch();
+        let was_warm_cache = peeked.is_some();
+        let (cache_epoch, was_hot_version_ready, old_val, tuple_opt, mut pre_raw_arc, mut raw_val_offset) =
+            if let Some((epoch, hit)) = peeked {
+                let pk_ok = if let Some(ref tup) = hit.tuple {
+                    pk_matches(tup)
+                } else if let Some(val) = super::row_locks::extract_bincode_col_value(&hit.raw_bytes, pk_col_idx) {
+                    val == *pk_value
+                        || super::ArtIndexManager::encode_key(std::slice::from_ref(&val))
+                            == super::ArtIndexManager::encode_key(std::slice::from_ref(pk_value))
+                } else if let Ok(tup) = bincode::deserialize::<Tuple>(&hit.raw_bytes) {
+                    pk_matches(&tup)
+                } else {
+                    false
+                };
+                if !pk_ok {
+                    return Ok(None);
+                }
+                (
+                    epoch,
+                    hit.hot_version_ready_epoch == Some(cur_hot_epoch),
+                    hit.committed_val,
+                    hit.tuple,
+                    hit.raw_bytes,
+                    hit.raw_val_offset,
+                )
+            } else {
+                let Some((tup_opt, pre_raw, maybe_old_val, pre_off)) = self.load_row_for_escrow_scalar(
+                    table_name,
+                    row_id,
+                    schema,
+                    Some((pk_col_idx, pk_value)),
+                    col_idx,
+                    is_int4,
+                )?
+                else {
+                    if self
+                        .art_indexes()
+                        .pk_index_lookup_value(table_name, pk_value)
+                        .is_some_and(|cur| cur != row_id)
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some(0));
+                };
+                let Some(old_val) = maybe_old_val else {
+                    return Ok(None);
+                };
+                let cache_epoch = self.row_locks.non_escrow_table_epoch(table_name);
+                (
+                    cache_epoch,
+                    false,
+                    old_val,
+                    tup_opt.map(Arc::new),
+                    Arc::new(pre_raw),
+                    pre_off,
+                )
+            };
+
+        let new_val = super::row_locks::apply_escrow_delta_checked(old_val, is_int4, i128::from(delta))?;
+        let mut stack_buf = [0u8; 256];
+        let mut stack_len = 0usize;
+        let mut new_raw_vec: Option<Vec<u8>> = None;
+        if let Some(val_off) = raw_val_offset {
+            let need_end = val_off.saturating_add(if is_int4 { 4 } else { 8 });
+            if pre_raw_arc.len() <= stack_buf.len() {
+                stack_len = pre_raw_arc.len();
+                let Some(dst) = stack_buf.get_mut(..stack_len) else {
+                    return Ok(None);
+                };
+                dst.copy_from_slice(pre_raw_arc.as_slice());
+                let Some(slot) = dst.get_mut(val_off..need_end) else {
+                    return Ok(None);
+                };
+                if is_int4 {
+                    slot.copy_from_slice(&(new_val as i32).to_le_bytes());
+                } else {
+                    slot.copy_from_slice(&new_val.to_le_bytes());
+                }
+            } else {
+                let mut buf = (*pre_raw_arc).clone();
+                let Some(slot) = buf.get_mut(val_off..need_end) else {
+                    return Ok(None);
+                };
+                if is_int4 {
+                    slot.copy_from_slice(&(new_val as i32).to_le_bytes());
+                } else {
+                    slot.copy_from_slice(&new_val.to_le_bytes());
+                }
+                new_raw_vec = Some(buf);
+            }
+        } else {
+            let mut updated = match tuple_opt.as_ref() {
+                Some(t) => (**t).clone(),
+                None => bincode::deserialize::<Tuple>(&pre_raw_arc)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?,
+            };
+            updated.row_id = None;
+            updated.branch_id = None;
+            let Some(slot) = updated.values.get_mut(col_idx) else {
+                return Ok(None);
+            };
+            *slot = if is_int4 {
+                Value::Int4(new_val as i32)
+            } else {
+                Value::Int8(new_val)
+            };
+            let serialized = bincode::serialize(&updated)
+                .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+            raw_val_offset = super::row_locks::compute_bincode_numeric_offset(&serialized, &updated, col_idx, is_int4);
+            new_raw_vec = Some(serialized);
+        }
+
+        let patched_slice: &[u8] = if let Some(ref v) = new_raw_vec {
+            v.as_slice()
+        } else if let Some(s) = stack_buf.get(..stack_len) {
+            s
+        } else {
+            return Ok(None);
+        };
+        let data_key_buf = StackDataKey::build(table_name, row_id);
+        let data_key = data_key_buf.as_slice();
+        self.check_direct_write_budget(data_key.len() + patched_slice.len())?;
+
+        struct CommitTsGuard<'a> {
+            registry: &'a super::conflict::WriteConflictRegistry,
+            ts: Option<u64>,
+            seq: Option<u64>,
+        }
+        impl CommitTsGuard<'_> {
+            fn finish(&mut self) {
+                if let Some(ts) = self.ts.take() {
+                    self.registry.end_commit_with_seq(ts, self.seq.take());
+                }
+            }
+        }
+        impl Drop for CommitTsGuard<'_> {
+            fn drop(&mut self) {
+                self.finish();
+            }
+        }
+
+        let versioned = self.config.storage.time_travel_enabled;
+        let (timestamp, commit_seq) = if versioned {
+            let (ts, seq) = self.next_commit_timestamp_with_seq(true);
+            (Some(ts), seq)
+        } else {
+            (None, None)
+        };
+        let mut ts_guard = CommitTsGuard {
+            registry: &self.conflict_registry,
+            ts: timestamp,
+            seq: commit_seq,
+        };
+        let attempt = super::write_outcome::WriteAttempt::default();
+
+        enum WriteLaunch {
+            Done(Result<()>),
+            Pending(super::write_gate::PendingCombineFollower),
+        }
+
+        let (write_launch, mut metadata, published_by_gate) = {
+            let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Update);
+            let mut batch = WriteBatch::default();
+            if let Some(ts) = timestamp {
+                if !was_hot_version_ready && !self.snapshot_manager.has_hot_materialized_version(table_name, row_id) {
+                    self.snapshot_manager.stage_logical_rewritten_row_version(
+                        &mut batch,
+                        table_name,
+                        row_id,
+                        ts,
+                        patched_slice,
+                        pre_raw_arc.as_slice(),
+                    )?;
+                } else {
+                    self.snapshot_manager.stage_explicit_row_version_batch_only(
+                        &mut batch,
+                        table_name,
+                        row_id,
+                        ts,
+                        patched_slice,
+                    );
+                }
+            }
+            let mut metadata = timestamp.map(|ts| self.snapshot_manager.allocate_snapshot_only(ts, self.wal_lsn()));
+            batch.put(data_key, patched_slice);
+            if crate::write_volume::enabled() {
+                crate::write_volume::add_row();
+                crate::write_volume::add(
+                    crate::write_volume::Category::Data,
+                    (data_key.len() + patched_slice.len()) as u64,
+                );
+            }
+
+            match timestamp {
+                Some(ts) => self.note_committed_write(table_name, ts),
+                None => self.invalidate_write_watermark(table_name),
+            }
+            let gate_snapshot = metadata.take().map(|meta| (Arc::clone(&self.snapshot_manager), meta));
+            let handed_snapshot_to_gate = gate_snapshot.is_some();
+            let manual_index_update = (!affected_manual_indexes.is_empty() && old_val != new_val).then(|| {
+                super::write_gate::ManualIndexScalarUpdate {
+                    art_manager: Arc::clone(&self.art_index_manager),
+                    table_name: table_name.to_string(),
+                    indexes: affected_manual_indexes.to_vec(),
+                    is_int4,
+                    old_val,
+                    new_val,
+                    row_id,
+                }
+            });
+            let launch = match self.gate.try_enqueue_or_apply_trusted_cf0_combiner(
+                &self.db,
+                batch,
+                row_id as usize,
+                gate_snapshot,
+                manual_index_update,
+                Some(&attempt),
+            ) {
+                Ok(Some(follower)) => WriteLaunch::Pending(follower),
+                Ok(None) => WriteLaunch::Done(Ok(())),
+                Err(e) => WriteLaunch::Done(Err(Error::storage(format!("Fast row write failed: {}", e)))),
+            };
+            (launch, metadata, handed_snapshot_to_gate)
+        };
+
+        let write_res = match write_launch {
+            WriteLaunch::Done(res) => res,
+            WriteLaunch::Pending(follower) => follower
+                .wait_async(Some(&attempt))
+                .await
+                .map_err(|e| Error::storage(format!("Fast row write failed: {}", e))),
+        };
+
+        self.row_cache.invalidate(table_name, row_id);
+        if versioned && self.snapshot_manager.is_snapshot_cache_armed() {
+            self.snapshot_manager.invalidate_cached_versions(table_name);
+        }
+        let written_flag: Result<(Option<super::time_travel::SnapshotMetadata>, bool)> = match &write_res {
+            Ok(()) => Ok((None, published_by_gate)),
+            Err(e) => Err(Error::storage(e.to_string())),
+        };
+        self.fence_uncertain_row_write(table_name, &attempt, &written_flag);
+        if let Some(ts) = timestamp {
+            if write_res.is_ok() || attempt.outcome() != super::write_outcome::WriteOutcome::NotWritten {
+                if self.conflict_registry.has_validating_transactions() {
+                    self.conflict_registry.record_committed_key(data_key, ts);
+                }
+                if self.serializable_registry.should_publish() {
+                    let stamp = self.serializable_registry.make_stamp(ts);
+                    self.serializable_registry.write_log().publish_rows(
+                        &stamp,
+                        super::table_locks::MAIN_LEVEL,
+                        table_name,
+                        &[row_id],
+                        self.serializable_registry.stats(),
+                    );
+                }
+            }
+            ts_guard.finish();
+        }
+
+        if let Err(e) = write_res {
+            self.row_locks.note_rows_changed(table_name);
+            self.implicit_smfi.invalidate_table(table_name);
+            return Err(e);
+        }
+
+        if self
+            .implicit_smfi
+            .on_fast_scalar_int_mutation(self, table_name, row_id, col_idx, is_int4, old_val, new_val)
+        {
+            self.row_locks.note_rows_changed_escrow_smfi_tracked(table_name);
+        } else {
+            self.row_locks.note_rows_changed_escrow_only(table_name);
+        }
+        let version_ready = metadata.is_some() || published_by_gate;
+        if version_ready {
+            if !was_hot_version_ready {
+                self.snapshot_manager.note_hot_materialized_version(table_name, row_id);
+            }
+            if let Some(meta) = metadata {
+                self.snapshot_manager.publish_staged_snapshot(meta);
+            }
+        } else {
+            self.snapshot_manager.clear_hot_materialized_version(table_name, row_id);
+        }
+        let cache_raw = if was_warm_cache && new_raw_vec.is_none() && raw_val_offset.is_some() {
+            drop(pre_raw_arc);
+            None
+        } else if let Some(v) = new_raw_vec {
+            drop(pre_raw_arc);
+            Some(Arc::new(v))
+        } else if let Some(val_off) = raw_val_offset {
+            let width = if is_int4 { 4 } else { 8 };
+            let need_end = val_off.saturating_add(width);
+            let buf = Arc::make_mut(&mut pre_raw_arc);
+            if let Some(slot) = buf.get_mut(val_off..need_end) {
+                if is_int4 {
+                    slot.copy_from_slice(&(new_val as i32).to_le_bytes());
+                } else {
+                    slot.copy_from_slice(&new_val.to_le_bytes());
+                }
+                Some(pre_raw_arc)
+            } else {
+                drop(pre_raw_arc);
+                Some(Arc::new(stack_buf.get(..stack_len).unwrap_or(&[]).to_vec()))
+            }
+        } else {
+            drop(pre_raw_arc);
+            Some(Arc::new(stack_buf.get(..stack_len).unwrap_or(&[]).to_vec()))
+        };
+        row_lock.release_and_store_escrow_cached(
+            table_name,
+            super::row_locks::CachedEscrowUpdate {
+                non_escrow_epoch: cache_epoch,
+                schema_gen,
+                col_idx,
+                is_int4,
+                new_val,
+                hot_version_ready_epoch: version_ready.then_some(cur_hot_epoch),
+                tuple: tuple_opt,
+                raw_bytes: cache_raw,
+                raw_val_offset,
+            },
+        );
+        Ok(Some(1))
     }
 
     /// The disk-space and memory-limit checks [`Self::put`] makes, for a write that
@@ -20723,7 +22704,7 @@ impl StorageEngine {
         row_id: u64,
         publication: Option<&mut VectorRowWrite<'_>>,
     ) -> Result<()> {
-        self.write_fast_row_change(table_name, row_id, key, None, None, None, None, publication)
+        self.write_fast_row_change(table_name, row_id, key, None, None, None, None, None, publication)
     }
 
     /// Sprinter 6bc4a4040eb7 (B4): [`Self::delete`] of a main row, with its delete
@@ -20822,6 +22803,7 @@ impl StorageEngine {
             None,
             Some((old_tuple, schema)),
             Some(old_tuple),
+            None,
             None,
             _vector_write.as_mut(),
         )
@@ -21241,11 +23223,22 @@ impl StorageEngine {
                 } else {
                     String::from_utf8_lossy(suffix).to_string()
                 };
-                let count: u64 = bincode::deserialize(&value)
+                let mut count: u64 = bincode::deserialize(&value)
                     .map_err(|e| Error::storage(format!("Failed to deserialize counter: {}", e)))?;
+                if self.key_manager.is_none() && !self.open_mode.is_physical() {
+                    while let Some(next_id) = count.checked_add(1) {
+                        let probe_key = format!("data:{}:{}", table_name, next_id);
+                        if self.db.get_pinned(probe_key.as_bytes())?.is_some() {
+                            count = next_id;
+                        } else {
+                            break;
+                        }
+                    }
+                }
 
                 self.row_counters
-                    .insert(table_name, std::sync::atomic::AtomicU64::new(count));
+                    .insert(table_name.clone(), std::sync::atomic::AtomicU64::new(count));
+                self.gate.bump_counter_change_epoch(&table_name);
             } else {
                 // Sorted: the first key outside the family ends it.
                 break;
@@ -21269,6 +23262,7 @@ impl StorageEngine {
                 .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
             counter.fetch_add(1, Ordering::Relaxed) + 1
         };
+        self.gate.bump_counter_change_epoch(table_name);
 
         // Persist to storage with encryption
         let key = format!("counter:{}", table_name).into_bytes();
@@ -21319,6 +23313,7 @@ impl StorageEngine {
             .or_insert_with(|| std::sync::atomic::AtomicU64::new(0))
             .fetch_max(value, Ordering::Relaxed)
             .max(value);
+        self.gate.bump_counter_change_epoch(table_name);
         let key = format!("counter:{}", table_name).into_bytes();
         let encoded =
             bincode::serialize(&current).map_err(|e| Error::storage(format!("Failed to serialize counter: {}", e)))?;
@@ -21341,12 +23336,14 @@ impl StorageEngine {
     pub fn raise_row_counter_to(&self, table_name: &str, value: u64) {
         if let Some(counter) = self.row_counters.get(table_name) {
             counter.fetch_max(value, Ordering::Relaxed);
+            self.gate.bump_counter_change_epoch(table_name);
             return;
         }
         self.row_counters
             .entry(table_name.to_string())
             .or_insert_with(|| std::sync::atomic::AtomicU64::new(0))
             .fetch_max(value, Ordering::Relaxed);
+        self.gate.bump_counter_change_epoch(table_name);
     }
 
     /// The in-memory row-id high-water mark of `table_name` — the last id
@@ -21362,14 +23359,19 @@ impl StorageEngine {
 
     pub fn next_row_id_volatile(&self, table_name: &str) -> u64 {
         if let Some(counter) = self.row_counters.get(table_name) {
-            return counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let val = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            self.gate.bump_counter_change_epoch(table_name);
+            return val;
         }
 
         let counter = self
             .row_counters
             .entry(table_name.to_string())
             .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
-        counter.fetch_add(1, Ordering::Relaxed) + 1
+        let val = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        drop(counter);
+        self.gate.bump_counter_change_epoch(table_name);
+        val
     }
 
     /// Carry the volatile in-memory row-id counter across a table RENAME /
@@ -21390,6 +23392,8 @@ impl StorageEngine {
             // `new_name` is guaranteed free by the rename precondition, so this
             // is a plain move of the exact high-water mark.
             self.row_counters.insert(new_name.to_string(), counter);
+            self.gate.bump_counter_change_epoch(old_name);
+            self.gate.bump_counter_change_epoch(new_name);
         }
     }
 
@@ -21500,6 +23504,9 @@ impl StorageEngine {
                 .insert(table_name.to_string(), std::sync::atomic::AtomicU64::new(target));
             true
         };
+        if changed {
+            self.gate.bump_counter_change_epoch(table_name);
+        }
         if changed && self.engine_may_write() && self.gate.is_open() {
             self.flush_row_counter(table_name)?;
         }
@@ -23867,7 +25874,7 @@ impl StorageEngine {
             let value = bincode::serialize(&tuple)
                 .map_err(|error| Error::storage(format!("Failed to serialize tuple: {error}")))?;
             txn.put(Self::build_data_key(table_name, row), value)?;
-            if self.should_track_mv_deltas() {
+            if !table_name.starts_with("__mv_") && self.config.materialized_views.enable_delta_tracking {
                 self.mv_delta_tracker.stage_mutation_in_transaction(
                     &txn,
                     table_name,
@@ -23924,7 +25931,7 @@ impl StorageEngine {
                 continue;
             };
             txn.delete(Self::build_data_key(table_name, row))?;
-            if self.should_track_mv_deltas() {
+            if !table_name.starts_with("__mv_") && self.config.materialized_views.enable_delta_tracking {
                 self.mv_delta_tracker
                     .stage_mutation_in_transaction(&txn, table_name, row, old.clone(), None)?;
             }

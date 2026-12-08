@@ -1050,4 +1050,28 @@ mod join_hardening {
             .unwrap();
         assert_eq!(rows.len(), 20);
     }
+
+    #[test]
+    fn left_join_inlj_respects_right_projection_and_null_extension() {
+        let d = db();
+        d.execute("CREATE TABLE l_proj (id INT PRIMARY KEY, k INT)").unwrap();
+        d.execute("CREATE TABLE r_proj (id INT PRIMARY KEY, v INT)").unwrap();
+        d.execute("INSERT INTO l_proj VALUES (1, 10), (2, 999)").unwrap();
+        d.execute("INSERT INTO r_proj VALUES (10, 5), (20, 7)").unwrap();
+
+        let rows = d
+            .query(
+                "SELECT l.id, sub.v10 \
+                 FROM l_proj l \
+                 LEFT JOIN (SELECT id, v * 10 AS v10 FROM r_proj) sub ON l.k = sub.id \
+                 ORDER BY l.id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(to_i64(rows[0].get(0).unwrap()), 1);
+        assert_eq!(to_i64(rows[0].get(1).unwrap()), 50);
+        assert_eq!(to_i64(rows[1].get(0).unwrap()), 2);
+        assert_eq!(rows[1].get(1).unwrap(), &Value::Null);
+    }
 }

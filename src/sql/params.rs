@@ -27,12 +27,12 @@ pub const PG_COMPAT_VERSION: &str = "16.0";
 /// `server_version_num` for [`PG_COMPAT_VERSION`].
 pub const PG_COMPAT_VERSION_NUM: &str = "160000";
 
-/// `server_version` as every surface reports it: `16.0 (HeliosDB Nano 4.42.0)`.
+/// `server_version` as every surface reports it: `16.0 (HeliosDB Nano 5.0.0)`.
 pub fn pg_server_version_string() -> String {
     format!("{PG_COMPAT_VERSION} (HeliosDB Nano {})", env!("CARGO_PKG_VERSION"))
 }
 
-/// `version()`: `PostgreSQL 16.0 (HeliosDB Nano 4.42.0)`.
+/// `version()`: `PostgreSQL 16.0 (HeliosDB Nano 5.0.0)`.
 pub fn pg_version_function_string() -> String {
     format!("PostgreSQL {}", pg_server_version_string())
 }
@@ -1067,7 +1067,9 @@ pub fn null_ordering_is_postgres() -> bool {
             return pg;
         }
     }
-    !default_value("null_ordering").is_some_and(|v| v.as_string().eq_ignore_ascii_case("legacy"))
+    static DEFAULT_IS_PG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT_IS_PG
+        .get_or_init(|| !default_value("null_ordering").is_some_and(|v| v.as_string().eq_ignore_ascii_case("legacy")))
 }
 
 /// `SHOW ALL`: `(name, setting, description)` for every known parameter, with

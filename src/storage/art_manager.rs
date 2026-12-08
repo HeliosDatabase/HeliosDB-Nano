@@ -852,6 +852,90 @@ fn tls_store_weak_tree(manager_id: u64, epoch: u64, is_pk: bool, name: &str, tre
     });
 }
 
+const DENSE_PK_MAP_SLOTS: usize = 4;
+
+struct DensePkMapSlot {
+    manager_id: u64,
+    registry_epoch: u64,
+    table: String,
+    mutation_epoch: Arc<std::sync::atomic::AtomicU64>,
+    map: Arc<super::art_index::DenseIntRowMap>,
+}
+
+thread_local! {
+    static TLS_DENSE_PK_MAP: std::cell::RefCell<(usize, Vec<DensePkMapSlot>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+#[inline]
+#[allow(clippy::option_option)]
+fn tls_lookup_dense_pk_map(
+    manager_id: u64,
+    registry_epoch: u64,
+    table: &str,
+    key_width: usize,
+    key_val: i64,
+) -> Option<Option<RowId>> {
+    TLS_DENSE_PK_MAP.with(|cell| {
+        let Ok(cache) = cell.try_borrow() else {
+            return None;
+        };
+        for slot in &cache.1 {
+            if slot.manager_id == manager_id
+                && slot.registry_epoch == registry_epoch
+                && slot.table == table
+                && slot.map.key_width == key_width
+                && slot.mutation_epoch.load(Ordering::Acquire) == slot.map.built_epoch
+            {
+                return Some(slot.map.get(key_val));
+            }
+        }
+        None
+    })
+}
+
+fn tls_store_dense_pk_map(
+    manager_id: u64,
+    registry_epoch: u64,
+    table: &str,
+    mutation_epoch: Arc<std::sync::atomic::AtomicU64>,
+    map: Arc<super::art_index::DenseIntRowMap>,
+) {
+    TLS_DENSE_PK_MAP.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return;
+        };
+        for slot in &mut cache.1 {
+            if slot.manager_id == manager_id && slot.table == table {
+                slot.registry_epoch = registry_epoch;
+                slot.mutation_epoch = mutation_epoch;
+                slot.map = map;
+                return;
+            }
+        }
+        if cache.1.len() < DENSE_PK_MAP_SLOTS {
+            cache.1.push(DensePkMapSlot {
+                manager_id,
+                registry_epoch,
+                table: table.to_string(),
+                mutation_epoch,
+                map,
+            });
+        } else {
+            let idx = cache.0 % DENSE_PK_MAP_SLOTS;
+            cache.0 = cache.0.wrapping_add(1);
+            if let Some(slot) = cache.1.get_mut(idx) {
+                slot.manager_id = manager_id;
+                slot.registry_epoch = registry_epoch;
+                slot.table.clear();
+                slot.table.push_str(table);
+                slot.mutation_epoch = mutation_epoch;
+                slot.map = map;
+            }
+        }
+    });
+}
+
 impl ArtIndexManager {
     /// Create a new ART index manager
     pub fn new() -> Self {
@@ -2603,6 +2687,27 @@ impl ArtIndexManager {
         }
     }
 
+    /// Zero-key-clone directional range scan skipping `offset` entries and returning at most `limit` `RowId`s.
+    pub fn index_range_scan_row_ids_offset_limit(
+        &self,
+        index_name: &str,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<RowId> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if let Some(tree) = self.resolve_index_tree_cached(index_name) {
+            let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+            guard.range_scan_row_ids_offset_limit(lower, upper, ascending, offset, limit)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Selectivity-guarded range scan returning `RowId`s only (`<= total / 4` entries).
     /// Uses `DenseIntStats::count_range` for O(1) rejection/empty detection when valid,
     /// falling back to capped `range_scan_row_ids` with no `Vec<u8>` key clones.
@@ -2675,6 +2780,80 @@ impl ArtIndexManager {
         guard.get(key)
     }
 
+    /// Return the schema column names of `table`'s plain (non-form) PRIMARY KEY ART index.
+    pub fn pk_index_columns(&self, table: &str) -> Option<Vec<String>> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table_ref = resolved.as_ref();
+        let pk_name = {
+            let pk_indexes = self.pk_indexes_read();
+            pk_indexes.get(table_ref).cloned()?
+        };
+        if Self::is_retired_for_caller(&pk_name) {
+            return None;
+        }
+        let indexes = self.indexes_read();
+        let entry = indexes.get(&pk_name)?;
+        (entry.form.is_none() && !entry.columns.is_empty()).then(|| entry.columns.clone())
+    }
+
+    /// True if `table` has any registered ART index (PK, Unique, FK, or Manual).
+    #[inline]
+    pub fn table_has_any_index(&self, table: &str) -> bool {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        self.table_indexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(table)
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    /// PK index point lookup by typed `Value`, using a thread-local epoch-validated
+    /// `DenseIntRowMap` (zero locks, zero `Arc` clones, zero key allocation) for hot
+    /// single-column integer PKs, with stack-encoded fallback for ART lookup.
+    #[inline]
+    pub fn pk_index_lookup_value(&self, table: &str, pk_value: &Value) -> Option<RowId> {
+        let (width, iv) = match pk_value {
+            Value::Int2(v) => (2usize, i64::from(*v)),
+            Value::Int4(v) => (4usize, i64::from(*v)),
+            Value::Int8(v) => (8usize, *v),
+            _ => {
+                let key = Self::encode_key_from_values(std::iter::once(pk_value));
+                return self.pk_index_lookup(table, &key);
+            }
+        };
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table_ref = resolved.as_ref();
+        let reg_ep = self.registry_epoch();
+        if let Some(hit) = tls_lookup_dense_pk_map(self.manager_id, reg_ep, table_ref, width, iv) {
+            return hit;
+        }
+        let tree = self.resolve_pk_tree_cached(table_ref)?;
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((mut_ep, map)) = guard.lookup_or_build_dense_int_map() {
+            if map.key_width == width {
+                let hit = map.get(iv);
+                tls_store_dense_pk_map(self.manager_id, reg_ep, table_ref, mut_ep, map);
+                return hit;
+            }
+        }
+        match pk_value {
+            Value::Int2(v) => {
+                let bytes = ((*v as u16) ^ 0x8000).to_be_bytes();
+                guard.get(&bytes)
+            }
+            Value::Int4(v) => {
+                let bytes = ((*v as u32) ^ 0x8000_0000).to_be_bytes();
+                guard.get(&bytes)
+            }
+            Value::Int8(v) => {
+                let bytes = ((*v as u64) ^ 0x8000_0000_0000_0000).to_be_bytes();
+                guard.get(&bytes)
+            }
+            _ => None,
+        }
+    }
+
     /// Check if a PK value exists without cloning the tree
     pub fn pk_index_contains(&self, table: &str, key: &[u8]) -> Option<bool> {
         #[cfg(test)]
@@ -2700,6 +2879,36 @@ impl ArtIndexManager {
         let entry = indexes.get(&pk_name)?;
         let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
         Some(keys.iter().filter(|key| tree.contains(key)).count())
+    }
+
+    /// Return `(row_ids, entry_count)` starting at rank `offset` up to `limit` rows using the
+    /// table's single-column primary-key ART index.
+    pub fn pk_index_offset_limit_row_ids(
+        &self,
+        table: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(Vec<RowId>, usize)> {
+        if limit == 0 {
+            return Some((Vec::new(), self.pk_index_len(table)?));
+        }
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        #[cfg(test)]
+        count_publication_tests::before_cardinality_probe(table);
+        let pk_name = {
+            let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
+            pk_indexes.get(table).cloned()
+        }?;
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let entry = indexes.get(&pk_name)?;
+        if entry.columns.len() != 1 {
+            return None;
+        }
+        let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
+        let total = usize::try_from(tree.len()).ok()?;
+        let row_ids = tree.range_scan_row_ids_offset_limit(None, None, true, offset, limit);
+        Some((row_ids, total))
     }
 
     /// Return the number of live entries in a table's primary-key index.
@@ -5726,6 +5935,152 @@ impl ArtIndexManager {
         deleted.and(inserted)
     }
 
+    /// Update only the ART indexes whose referenced columns or entry keys changed
+    /// between `pre_image` and `updated`, avoiding per-row `HashMap` allocations
+    /// and untouched PRIMARY KEY / secondary tree write-locks. Rolls back all
+    /// prior index mutations in reverse if any enforcing index fails.
+    pub fn on_update_tuples(
+        &self,
+        table: &str,
+        row_id: RowId,
+        schema: &Schema,
+        pre_image: &Tuple,
+        updated: &Tuple,
+    ) -> ArtResult<()> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let mut names = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            match table_indexes.get(table) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => return Ok(()),
+            }
+        };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            return Ok(());
+        }
+        self.note_mutation();
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let mut applied: Vec<(&str, Option<Vec<u8>>, Option<Vec<u8>>)> = Vec::new();
+
+        for name in &names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
+            let Some(entry) = indexes.get(name) else {
+                continue;
+            };
+            let ref_cols = entry
+                .form
+                .as_ref()
+                .map_or(entry.columns.as_slice(), |f| f.referenced_columns());
+            let col_changed = ref_cols.iter().any(|col_name| {
+                let Some(idx) = schema.get_column_index(col_name) else {
+                    return true;
+                };
+                pre_image.values.get(idx) != updated.values.get(idx)
+            });
+            if !col_changed {
+                continue;
+            }
+            let old_key = Self::entry_row_key(entry, schema, pre_image);
+            let new_key = Self::entry_row_key(entry, schema, updated);
+            if old_key == new_key {
+                continue;
+            }
+
+            let enforces = matches!(entry.index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique);
+            let mut index = entry.tree.write().unwrap_or_else(|e| e.into_inner());
+
+            if let Some(ref k) = old_key {
+                match entry.index_type {
+                    ArtIndexType::PrimaryKey | ArtIndexType::Unique => {
+                        if let Ok(previous) = index.remove(k) {
+                            if previous.is_some() && entry.index_type == ArtIndexType::PrimaryKey {
+                                if let Some((value, _)) = Self::entry_dense_int(entry, schema, pre_image) {
+                                    index.record_dense_int_delete(value);
+                                }
+                            }
+                        }
+                    }
+                    ArtIndexType::ForeignKey | ArtIndexType::Manual => {
+                        let _ = index.remove_value(k, row_id);
+                    }
+                }
+            }
+
+            if let Some(ref k) = new_key {
+                if enforces {
+                    let _ = entry.settle_hold(name, k, row_id, HoldRule::Maintain);
+                }
+                match index.insert(k, row_id) {
+                    Ok(()) => {
+                        if entry.index_type == ArtIndexType::PrimaryKey {
+                            if let Some((value, key_width)) = Self::entry_dense_int(entry, schema, updated) {
+                                index.record_dense_int_insert(key_width, value);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ref ok) = old_key {
+                            let _ = index.insert(ok, row_id);
+                            if entry.index_type == ArtIndexType::PrimaryKey {
+                                if let Some((value, key_width)) = Self::entry_dense_int(entry, schema, pre_image) {
+                                    index.record_dense_int_insert(key_width, value);
+                                }
+                            }
+                        }
+                        drop(index);
+                        for (prev_name, prev_old, prev_new) in applied.into_iter().rev() {
+                            let Some(prev_entry) = indexes.get(prev_name) else {
+                                continue;
+                            };
+                            let mut prev_idx = prev_entry.tree.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref nk) = prev_new {
+                                match prev_entry.index_type {
+                                    ArtIndexType::PrimaryKey | ArtIndexType::Unique => {
+                                        if let Ok(prev) = prev_idx.remove(nk) {
+                                            if prev.is_some() && prev_entry.index_type == ArtIndexType::PrimaryKey {
+                                                if let Some((value, _)) =
+                                                    Self::entry_dense_int(prev_entry, schema, updated)
+                                                {
+                                                    prev_idx.record_dense_int_delete(value);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ArtIndexType::ForeignKey | ArtIndexType::Manual => {
+                                        let _ = prev_idx.remove_value(nk, row_id);
+                                    }
+                                }
+                            }
+                            if let Some(ref ok) = prev_old {
+                                let _ = prev_idx.insert(ok, row_id);
+                                if prev_entry.index_type == ArtIndexType::PrimaryKey {
+                                    if let Some((value, key_width)) =
+                                        Self::entry_dense_int(prev_entry, schema, pre_image)
+                                    {
+                                        prev_idx.record_dense_int_insert(key_width, value);
+                                    }
+                                }
+                            }
+                        }
+                        return Err(if enforces {
+                            Self::stored_duplicate_error(Self::violation_name(entry, name), row_id, &e)
+                        } else {
+                            e
+                        });
+                    }
+                }
+            }
+
+            applied.push((name.as_str(), old_key, new_key));
+        }
+
+        Ok(())
+    }
+
     /// Spec R5.4 (review F3): `owner` ended with its commit: the keys it took out are
     /// free now. Run before its row locks go, so a writer that waited for one of its
     /// rows finds the key free, not held.
@@ -5924,6 +6279,152 @@ impl ArtIndexManager {
         }
 
         false
+    }
+
+    /// Return the active manual single-column ART index names covering `col_name`
+    /// if and only if every index referencing `col_name` on `table` is a plain
+    /// single-column `ArtIndexType::Manual` index (no PK/Unique/FK/expression/partial).
+    pub fn single_col_manual_indexes_covering_all(&self, table: &str, col_name: &str) -> Option<Vec<String>> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let mut names = Vec::new();
+        for (name, entry) in indexes.iter() {
+            if entry.table != table || Self::is_retired_for_caller(name) {
+                continue;
+            }
+            let columns = match &entry.form {
+                Some(form) => form.referenced_columns(),
+                None => entry.columns.as_slice(),
+            };
+            if !columns.iter().any(|c| c.eq_ignore_ascii_case(col_name)) {
+                continue;
+            }
+            if entry.index_type != ArtIndexType::Manual || entry.form.is_some() || entry.columns.len() != 1 {
+                return None;
+            }
+            names.push(name.clone());
+        }
+        Some(names)
+    }
+
+    #[inline]
+    fn encode_single_col_stack(value: &Value) -> Option<([u8; 8], usize)> {
+        let mut buf = [0u8; 8];
+        let len = match value {
+            Value::Null => 1,
+            Value::Boolean(b) => {
+                if let Some(slot) = buf.first_mut() {
+                    *slot = u8::from(*b);
+                }
+                1
+            }
+            Value::Int2(v) => {
+                if let Some(dst) = buf.get_mut(..2) {
+                    dst.copy_from_slice(&((*v as u16) ^ 0x8000).to_be_bytes());
+                }
+                2
+            }
+            Value::Int4(v) => {
+                if let Some(dst) = buf.get_mut(..4) {
+                    dst.copy_from_slice(&((*v as u32) ^ 0x8000_0000).to_be_bytes());
+                }
+                4
+            }
+            Value::Int8(v) => {
+                buf.copy_from_slice(&((*v as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
+                8
+            }
+            _ => return None,
+        };
+        Some((buf, len))
+    }
+
+    /// Update plain single-column manual ART indexes for a scalar binary-patched row mutation.
+    pub fn update_manual_single_col_indexes(
+        &self,
+        index_names: &[String],
+        old_val: &Value,
+        new_val: &Value,
+        row_id: RowId,
+    ) -> ArtResult<()> {
+        if index_names.is_empty() || old_val == new_val {
+            return Ok(());
+        }
+        let heap_old: Vec<u8>;
+        let heap_new: Vec<u8>;
+        let stack_old = Self::encode_single_col_stack(old_val);
+        let stack_new = Self::encode_single_col_stack(new_val);
+        let old_key: &[u8] = match stack_old.as_ref() {
+            Some((buf, len)) => buf.get(..*len).unwrap_or(buf.as_slice()),
+            None => {
+                heap_old = Self::encode_key_from_values(std::iter::once(old_val));
+                heap_old.as_slice()
+            }
+        };
+        let new_key: &[u8] = match stack_new.as_ref() {
+            Some((buf, len)) => buf.get(..*len).unwrap_or(buf.as_slice()),
+            None => {
+                heap_new = Self::encode_key_from_values(std::iter::once(new_val));
+                heap_new.as_slice()
+            }
+        };
+        if old_key == new_key {
+            return Ok(());
+        }
+        self.note_mutation();
+        for name in index_names {
+            if Self::is_retired_for_caller(name) {
+                continue;
+            }
+            let Some(tree_arc) = self.resolve_index_tree_cached(name) else {
+                continue;
+            };
+            let mut tree = tree_arc.write().unwrap_or_else(|e| e.into_inner());
+            tree.reposition_non_unique_value(old_key, new_key, row_id)?;
+        }
+        Ok(())
+    }
+
+    /// Apply a batch of scalar integer updates `(old_val, new_val, row_id)` to a single-column manual
+    /// ART index under one cached tree write lock.
+    pub fn update_manual_single_col_index_int_batch(
+        &self,
+        index_name: &str,
+        is_int4: bool,
+        items: &[(i64, i64, RowId)],
+    ) -> ArtResult<()> {
+        if items.is_empty() || Self::is_retired_for_caller(index_name) {
+            return Ok(());
+        }
+        self.note_mutation();
+        let Some(tree_arc) = self.resolve_index_tree_cached(index_name) else {
+            return Ok(());
+        };
+        let mut tree = tree_arc.write().unwrap_or_else(|e| e.into_inner());
+        tree.bump_mutation_epoch();
+        if is_int4 {
+            for &(old_val, new_val, row_id) in items {
+                let old_i32 = old_val as i32;
+                let new_i32 = new_val as i32;
+                if old_i32 == new_i32 {
+                    continue;
+                }
+                let old_key = ((old_i32 as u32) ^ 0x8000_0000).to_be_bytes();
+                let new_key = ((new_i32 as u32) ^ 0x8000_0000).to_be_bytes();
+                tree.reposition_non_unique_value_no_epoch(&old_key, &new_key, row_id)?;
+            }
+        } else {
+            for &(old_val, new_val, row_id) in items {
+                if old_val == new_val {
+                    continue;
+                }
+                let old_key = ((old_val as u64) ^ 0x8000_0000_0000_0000).to_be_bytes();
+                let new_key = ((new_val as u64) ^ 0x8000_0000_0000_0000).to_be_bytes();
+                tree.reposition_non_unique_value_no_epoch(&old_key, &new_key, row_id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Clear all index data for a table without removing the index structures.

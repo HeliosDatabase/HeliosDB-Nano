@@ -242,6 +242,117 @@ impl Parser {
         crate::sql::TimeTravelParser::strip_clauses(sql, &clauses)
     }
 
+    /// Desugar Pipe SQL (`|>`, FROM-first) statements when top-level `|>` is present.
+    ///
+    /// Returns `Cow::Borrowed` untouched when no top-level `|>` exists (zero allocation
+    /// for standard OLTP queries). Supports single and `;`-separated multi-statement SQL.
+    fn preprocess_pipe_sql_if_needed(sql: &str) -> Result<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        if !sql.contains("|>") {
+            return Ok(Cow::Borrowed(sql));
+        }
+        let col_lookup = |table_name: &str| -> Option<Vec<String>> {
+            let engine = crate::sql::sequences::current_engine()?;
+            let schema = engine.catalog().get_table_schema(table_name).ok()?;
+            Some(schema.columns.iter().map(|c| c.name.clone()).collect())
+        };
+
+        let bytes = sql.as_bytes();
+        let at = |idx: usize| bytes.get(idx).copied();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut stmt_start = 0usize;
+        let mut paren_depth = 0usize;
+        let mut i = 0usize;
+        while let Some(b) = at(i) {
+            match b {
+                b'\'' => {
+                    let escapes =
+                        i >= 1 && matches!(at(i - 1), Some(b'e' | b'E')) && (i < 2 || !at(i - 2).is_some_and(is_ident));
+                    let mut j = i + 1;
+                    loop {
+                        match at(j) {
+                            None => break,
+                            Some(b'\\') if escapes => j += 2,
+                            Some(b'\'') if at(j + 1) == Some(b'\'') => j += 2,
+                            Some(b'\'') => {
+                                j += 1;
+                                break;
+                            }
+                            Some(_) => j += 1,
+                        }
+                    }
+                    i = j.min(bytes.len());
+                }
+                b'"' => {
+                    i = bytes
+                        .get(i + 1..)
+                        .and_then(|rest| rest.iter().position(|&c| c == b'"'))
+                        .map_or(bytes.len(), |p| i + 1 + p + 1);
+                }
+                b'$' if !(i >= 1 && at(i - 1).is_some_and(is_ident)) => {
+                    let mut j = i + 1;
+                    if at(j).is_some_and(|c| c.is_ascii_alphabetic() || c == b'_') {
+                        while at(j).is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                            j += 1;
+                        }
+                    }
+                    if at(j) == Some(b'$') {
+                        let delim = bytes.get(i..=j).unwrap_or_default();
+                        let body_start = j + 1;
+                        i = bytes
+                            .get(body_start..)
+                            .and_then(|rest| rest.windows(delim.len()).position(|w| w == delim))
+                            .map_or(bytes.len(), |p| body_start + p + delim.len());
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'(' => {
+                    paren_depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b';' if paren_depth == 0 => {
+                    ranges.push((stmt_start, i));
+                    stmt_start = i + 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if stmt_start < bytes.len() {
+            ranges.push((stmt_start, bytes.len()));
+        }
+
+        let mut any_rewritten = false;
+        let mut rendered_parts: Vec<Cow<'_, str>> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            let Some(seg) = sql.get(start..end) else {
+                continue;
+            };
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if crate::repl::pipe_syntax::looks_like_pipe_query(trimmed) {
+                let desugared = crate::repl::pipe_syntax::desugar_pipe_query(trimmed, Some(&col_lookup))
+                    .map_err(Error::sql_parse)?;
+                rendered_parts.push(Cow::Owned(desugared));
+                any_rewritten = true;
+            } else {
+                rendered_parts.push(Cow::Borrowed(trimmed));
+            }
+        }
+        if !any_rewritten {
+            return Ok(Cow::Borrowed(sql));
+        }
+        Ok(Cow::Owned(rendered_parts.join("; ")))
+    }
+
     /// Strip SQL comments from input: line comments (`-- …`, the newline is
     /// kept) and block comments (`/* … */`, nested as in PostgreSQL, replaced by one
     /// space so tokens do not merge).
@@ -363,13 +474,17 @@ impl Parser {
             return Ok(Vec::new());
         }
 
+        // Wire Pipe SQL (`|>`, FROM-first) across all frontends (`EmbeddedDatabase`, PG wire,
+        // MySQL wire, REST). Fast byte check skips allocation for standard queries.
+        let sql_pipe_expanded = Self::preprocess_pipe_sql_if_needed(&sql_no_comments)?;
+
         // SQLite-compat preprocessing: ?-placeholders, INSERT OR REPLACE/IGNORE,
         // INTEGER PRIMARY KEY AUTOINCREMENT, DATETIME('now'). Runs before any
         // other rewrite so downstream stages see canonical PostgreSQL syntax.
         // Trigger statements the grammar cannot take as written (literal
         // EXECUTE FUNCTION arguments, inline bodies, ALTER TRIGGER): see
         // `trigger_syntax`. First, so no later rewrite reads a trigger body.
-        let sql_triggers = crate::sql::trigger_syntax::preprocess(&sql_no_comments)?;
+        let sql_triggers = crate::sql::trigger_syntax::preprocess(&sql_pipe_expanded)?;
         let sql_compat = crate::sql::sqlite_compat::translate(&sql_triggers)?;
 
         // HC4: `CREATE/ALTER/DROP USER` → `CREATE/ALTER/DROP ROLE`. sqlparser
@@ -5897,5 +6012,26 @@ mod tests {
         }
         let stmts = parser.parse("SELECT $$a /* b */ c$$ AS dq2").expect("parse");
         assert!(stmts[0].to_string().contains("a /* b */ c"), "{}", stmts[0]);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+    fn pipe_sql_parses_through_sql_parser_and_preserves_literals() {
+        let parser = Parser::new();
+        let stmts = parser
+            .parse("FROM events |> WHERE status = 'ok' |> AGGREGATE COUNT(*) AS n GROUP BY region |> ORDER BY n DESC |> LIMIT 5")
+            .expect("pipe sql parse");
+        assert_eq!(stmts.len(), 1);
+        assert!(matches!(stmts[0], Statement::Query(_)));
+
+        let multi = parser
+            .parse("CREATE TABLE t (id INT); FROM t |> WHERE id > 10 |> SELECT id;")
+            .expect("multi-statement pipe sql");
+        assert_eq!(multi.len(), 2);
+
+        let literal_only = parser
+            .parse("INSERT INTO t VALUES (1, 'a|>b')")
+            .expect("string literal with pipe token");
+        assert_eq!(literal_only.len(), 1);
     }
 }

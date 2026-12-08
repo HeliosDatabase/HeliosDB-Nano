@@ -707,3 +707,310 @@ async fn mysql_wire_and_rest_structured_shard_errors() {
         "unexpected MySQL HD002: {msg2}"
     );
 }
+
+#[test]
+fn sharded_composite_pk_and_reference_fast_paths_embedded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = heliosdb_nano::Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    cfg.storage.durable_commit = true;
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+    db.execute("ALTER SYSTEM SET CLUSTER ID = '22222222-3333-4444-8555-666666666666'")
+        .unwrap();
+    db.execute("ALTER SYSTEM SET SHARD ID = 'shard-a'").unwrap();
+    db.execute("ALTER SHARD MAP SET VERSION 1 OWNED (0..=8191)").unwrap();
+    db.execute(
+        "CREATE TABLE accounts (\
+             tenant_id BIGINT NOT NULL, \
+             account_id BIGINT NOT NULL, \
+             balance BIGINT NOT NULL, \
+             currency TEXT NOT NULL, \
+             updated_at BIGINT NOT NULL, \
+             PRIMARY KEY (tenant_id, account_id)\
+         ) SHARD KEY (tenant_id)",
+    )
+    .unwrap();
+    db.execute("CREATE TABLE currencies (code TEXT PRIMARY KEY, rate_usd DOUBLE PRECISION NOT NULL) SHARD REFERENCE")
+        .unwrap();
+
+    // Reference write blocked with HD003 without broadcast flag; allowed with broadcast; SELECT works on fast path.
+    let ref_ins_err = db.execute("INSERT INTO currencies VALUES ('USD', 1.0)").unwrap_err();
+    assert!(ref_ins_err.is_reference_write_refused(), "got {ref_ins_err:?}");
+    db.execute("SET hdb.reference_broadcast = on").unwrap();
+    db.execute("INSERT INTO currencies VALUES ('USD', 1.0)").unwrap();
+    db.execute("SET hdb.reference_broadcast = off").unwrap();
+    let ref_upd_err = db
+        .execute("UPDATE currencies SET rate_usd = 1.1 WHERE code = 'USD'")
+        .unwrap_err();
+    assert!(ref_upd_err.is_reference_write_refused(), "got {ref_upd_err:?}");
+    for _ in 0..3 {
+        let rows = db
+            .query("SELECT rate_usd FROM currencies WHERE code = 'USD'", &[])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[0], Value::Float8(1.0));
+    }
+
+    let (owned_tid, _, foreign_tid, _) = pick_owned_and_foreign_int_keys();
+
+    // Owned autocommit literal INSERTs (warm + cached fast path) succeed; foreign slot fails with HD001.
+    db.execute(&format!("INSERT INTO accounts VALUES ({owned_tid}, 1, 1000, 'USD', 0)"))
+        .unwrap();
+    db.execute(&format!("INSERT INTO accounts VALUES ({owned_tid}, 2, 500, 'EUR', 0)"))
+        .unwrap();
+    let lit_foreign_err = db
+        .execute(&format!(
+            "INSERT INTO accounts VALUES ({foreign_tid}, 1, 1000, 'USD', 0)"
+        ))
+        .unwrap_err();
+    assert!(lit_foreign_err.is_shard_slot_refused(), "got {lit_foreign_err:?}");
+
+    // Parameterized autocommit INSERTs on owned succeed; foreign slot fails with HD001.
+    db.execute_params(
+        "INSERT INTO accounts (tenant_id, account_id, balance, currency, updated_at) VALUES ($1, $2, $3, $4, $5)",
+        &[
+            Value::Int8(owned_tid),
+            Value::Int8(3),
+            Value::Int8(250),
+            Value::String("GBP".into()),
+            Value::Int8(0),
+        ],
+    )
+    .unwrap();
+    let param_foreign_err = db
+        .execute_params(
+            "INSERT INTO accounts (tenant_id, account_id, balance, currency, updated_at) VALUES ($1, $2, $3, $4, $5)",
+            &[
+                Value::Int8(foreign_tid),
+                Value::Int8(3),
+                Value::Int8(250),
+                Value::String("GBP".into()),
+                Value::Int8(0),
+            ],
+        )
+        .unwrap_err();
+    assert!(param_foreign_err.is_shard_slot_refused(), "got {param_foreign_err:?}");
+
+    // Multi-column arithmetic literal UPDATE (including negative delta `balance + -25`): cold + warm cache hit.
+    for _ in 0..2 {
+        let updated = db
+            .execute(&format!(
+                "UPDATE accounts SET balance = balance + -25, updated_at = updated_at + 1 \
+                 WHERE tenant_id = {owned_tid} AND account_id = 1"
+            ))
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+    let missing_owned = db
+        .execute(&format!(
+            "UPDATE accounts SET balance = balance + 10, updated_at = updated_at + 1 \
+             WHERE tenant_id = {owned_tid} AND account_id = 999"
+        ))
+        .unwrap();
+    assert_eq!(missing_owned, 0);
+
+    // 0-row foreign composite-PK UPDATE must STILL fail with HD001 before probing storage.
+    let foreign_upd_err = db
+        .execute(&format!(
+            "UPDATE accounts SET balance = balance + 10, updated_at = updated_at + 1 \
+             WHERE tenant_id = {foreign_tid} AND account_id = 999"
+        ))
+        .unwrap_err();
+    assert!(foreign_upd_err.is_shard_slot_refused(), "got {foreign_upd_err:?}");
+
+    // Composite-PK SELECT * and projected SELECT in both predicate orders + foreign HD001 refusal.
+    for _ in 0..2 {
+        let full = db
+            .query(
+                &format!("SELECT * FROM accounts WHERE tenant_id = {owned_tid} AND account_id = 1"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].values[2], Value::Int8(950));
+        assert_eq!(full[0].values[4], Value::Int8(2));
+
+        let proj = db
+            .query(
+                &format!("SELECT balance, currency FROM accounts WHERE account_id = 1 AND tenant_id = {owned_tid}"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(proj.len(), 1);
+        assert_eq!(proj[0].values[0], Value::Int8(950));
+        assert_eq!(proj[0].values[1], Value::String("USD".into()));
+    }
+    let sel_foreign_err = db
+        .query(
+            &format!("SELECT balance, currency FROM accounts WHERE tenant_id = {foreign_tid} AND account_id = 1"),
+            &[],
+        )
+        .unwrap_err();
+    assert!(sel_foreign_err.is_shard_slot_refused(), "got {sel_foreign_err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_simple_fast_autocommit_sharded_composite_and_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = heliosdb_nano::Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    cfg.storage.durable_commit = true;
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+    db.execute("ALTER SYSTEM SET CLUSTER ID = '33333333-4444-4555-8666-777777777777'")
+        .unwrap();
+    db.execute("ALTER SYSTEM SET SHARD ID = 'shard-a'").unwrap();
+    db.execute("ALTER SHARD MAP SET VERSION 1 OWNED (0..=8191)").unwrap();
+    db.execute(
+        "CREATE TABLE accounts (\
+             tenant_id BIGINT NOT NULL, \
+             account_id BIGINT NOT NULL, \
+             balance BIGINT NOT NULL, \
+             currency TEXT NOT NULL, \
+             updated_at BIGINT NOT NULL, \
+             PRIMARY KEY (tenant_id, account_id)\
+         ) SHARD KEY (tenant_id)",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE ledger_entries (\
+             tenant_id BIGINT NOT NULL, \
+             entry_id BIGINT NOT NULL, \
+             amount BIGINT NOT NULL, \
+             note TEXT NOT NULL, \
+             PRIMARY KEY (tenant_id, entry_id)\
+         ) SHARD KEY (tenant_id)",
+    )
+    .unwrap();
+    db.execute("CREATE TABLE currencies (code TEXT PRIMARY KEY, rate_usd DOUBLE PRECISION NOT NULL) SHARD REFERENCE")
+        .unwrap();
+    db.execute("SET hdb.reference_broadcast = on").unwrap();
+    db.execute("INSERT INTO currencies VALUES ('USD', 1.0)").unwrap();
+    db.execute("RESET hdb.reference_broadcast").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let server = PgServer::new(PgServerConfig::with_address(addr), Arc::clone(&db)).unwrap();
+    tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let connect_client = || async {
+        let (client, conn) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={} user=postgres dbname=postgres", addr.port()),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+    };
+
+    let c1 = connect_client().await;
+    let c2 = connect_client().await;
+    let c3 = connect_client().await;
+    let c4 = connect_client().await;
+    let (owned_tid, _, foreign_tid, _) = pick_owned_and_foreign_int_keys();
+
+    // Seed first row to populate fast caches, then hit async PGWire simple_fast path with quoted strings & negative delta.
+    for aid in 1..=2 {
+        c1.simple_query(&format!(
+            "INSERT INTO accounts VALUES ({owned_tid}, {aid}, 1000, 'USD', 0)"
+        ))
+        .await
+        .unwrap();
+    }
+    let _ = c1
+        .simple_query("SELECT rate_usd FROM currencies WHERE code = 'USD'")
+        .await
+        .unwrap();
+    let msgs = c1
+        .simple_query("SELECT rate_usd FROM currencies WHERE code = 'USD'")
+        .await
+        .unwrap();
+    let rate_row = msgs
+        .iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(rate_row.get(0), Some("1" | "1.0")),
+        "unexpected rate_usd: {:?}",
+        rate_row.get(0)
+    );
+
+    // Warm + concurrent simple-query multi-col updates & quoted ledger inserts across c1..c4.
+    c1.simple_query(&format!(
+        "UPDATE accounts SET balance = balance + -128, updated_at = updated_at + 1 \
+         WHERE tenant_id = {owned_tid} AND account_id = 1"
+    ))
+    .await
+    .unwrap();
+    c1.simple_query(&format!(
+        "INSERT INTO ledger_entries VALUES ({owned_tid}, 1, 128, 'xfer')"
+    ))
+    .await
+    .unwrap();
+
+    let q_u1 = format!(
+        "UPDATE accounts SET balance = balance + -128, updated_at = updated_at + 1 \
+         WHERE tenant_id = {owned_tid} AND account_id = 1"
+    );
+    let q_u2 = format!(
+        "UPDATE accounts SET balance = balance + 128, updated_at = updated_at + 1 \
+         WHERE tenant_id = {owned_tid} AND account_id = 2"
+    );
+    let q_i1 = format!("INSERT INTO ledger_entries VALUES ({owned_tid}, 2, 128, 'xfer')");
+    let q_i2 = format!("INSERT INTO ledger_entries VALUES ({owned_tid}, 3, 200, 'xfer')");
+    let (u1, u2, i1, i2) = tokio::join!(
+        c1.simple_query(&q_u1),
+        c2.simple_query(&q_u2),
+        c3.simple_query(&q_i1),
+        c4.simple_query(&q_i2),
+    );
+    u1.unwrap();
+    u2.unwrap();
+    i1.unwrap();
+    i2.unwrap();
+
+    let sel_msgs = c1
+        .simple_query(&format!(
+            "SELECT balance, currency FROM accounts WHERE tenant_id = {owned_tid} AND account_id = 1"
+        ))
+        .await
+        .unwrap();
+    let row = sel_msgs
+        .iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(row.get(0), Some("744"));
+    assert_eq!(row.get(1), Some("USD"));
+
+    // Foreign-slot simple queries over PGWire must refuse with SQLSTATE HD001.
+    let f_ins_err = c1
+        .simple_query(&format!(
+            "INSERT INTO ledger_entries VALUES ({foreign_tid}, 9, 10, 'xfer')"
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(f_ins_err.as_db_error().unwrap().code().code(), "HD001");
+
+    let f_upd_err = c1
+        .simple_query(&format!(
+            "UPDATE accounts SET balance = balance + 10, updated_at = updated_at + 1 \
+             WHERE tenant_id = {foreign_tid} AND account_id = 999"
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(f_upd_err.as_db_error().unwrap().code().code(), "HD001");
+}

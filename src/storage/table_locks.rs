@@ -144,6 +144,9 @@ thread_local! {
     static CURRENT: RefCell<Option<Arc<LockOwner>>> = const { RefCell::new(None) };
     /// This thread's statement owner, between statements.
     static THREAD_OWNER: RefCell<Option<Arc<LockOwner>>> = const { RefCell::new(None) };
+    /// Thread-local pool of idle transaction `LockOwner`s so explicit OLTP
+    /// transactions reuse owners without hitting `TableLocks.registry`.
+    static THREAD_TXN_OWNERS: RefCell<Vec<Arc<LockOwner>>> = const { RefCell::new(Vec::new()) };
     /// Why this thread's row writes cannot race (the detector's allow-list).
     static UNLOCKED_ALLOWED: Cell<Option<&'static str>> = const { Cell::new(None) };
     /// [`ExclusiveTableLocks`] alive on this thread: a replication wait inside one
@@ -622,6 +625,8 @@ pub struct TableLocks {
     /// Shared locks a transaction first took at its first staged write of the table
     /// rather than at the statement (see [`TransactionLocks::ensure_shared`]).
     late_acquisitions: AtomicU64,
+    /// Cross-thread pool of idle transaction `LockOwner`s when TLS misses.
+    owner_pool: [Mutex<Vec<Arc<LockOwner>>>; 16],
 }
 
 impl TableLocks {
@@ -642,6 +647,7 @@ impl TableLocks {
             waiting: AtomicUsize::new(0),
             max_waiters: AtomicUsize::new(MAX_LOCK_WAITERS),
             late_acquisitions: AtomicU64::new(0),
+            owner_pool: std::array::from_fn(|_| Mutex::new(Vec::new())),
         })
     }
 
@@ -863,6 +869,51 @@ impl TableLocks {
         }
         registry.owners.push(Arc::downgrade(&owner));
         owner
+    }
+
+    fn owner_pool_start_idx() -> usize {
+        static NEXT_POOL_SLOT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static THREAD_POOL_SLOT: usize = NEXT_POOL_SLOT.fetch_add(1, Ordering::Relaxed) & 15;
+        }
+        THREAD_POOL_SLOT.with(|s| *s)
+    }
+
+    fn acquire_transaction_owner(&self) -> Arc<LockOwner> {
+        let reused = THREAD_TXN_OWNERS.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            pool.iter()
+                .rposition(|o| o.engine == self.engine)
+                .map(|idx| pool.swap_remove(idx))
+        });
+        if let Some(owner) = reused {
+            owner.refresh_pid();
+            return owner;
+        }
+        let start = Self::owner_pool_start_idx();
+        for offset in 0..16 {
+            let idx = (start + offset) & 15;
+            if let Some(shard) = self.owner_pool.get(idx) {
+                let mut guard = shard.lock();
+                if let Some(pos) = guard.iter().rposition(|o| o.engine == self.engine) {
+                    let owner = guard.swap_remove(pos);
+                    drop(guard);
+                    owner.refresh_pid();
+                    return owner;
+                }
+            }
+        }
+        self.new_owner(OwnerKind::Transaction)
+    }
+
+    pub(crate) fn lock_shared_owned(self: &Arc<Self>, level: u64, table: &str) -> Result<TransactionLockHold> {
+        let owner = self.acquire_transaction_owner();
+        let hold = TransactionLockHold {
+            locks: Arc::clone(self),
+            owner: Some(Arc::clone(&owner)),
+        };
+        self.lock_shared(&owner, level, table)?;
+        Ok(hold)
     }
 
     /// Open a statement's scope, or join the one this thread is in. Everything the
@@ -1269,6 +1320,9 @@ impl TableLocks {
     fn release_all(&self, owner: &LockOwner) -> bool {
         let (exclusive, wanted): (Vec<TableKey>, Vec<TableKey>) = {
             let mut held = owner.held.lock();
+            if held.iter().next().is_none() {
+                return false;
+            }
             let exclusive = if held.exclusive == 0 {
                 Vec::new()
             } else {
@@ -1813,12 +1867,36 @@ pub fn defer_replication_wait(barrier: Option<u64>) -> bool {
 #[derive(Debug)]
 pub struct TransactionLockHold {
     locks: Arc<TableLocks>,
-    owner: Arc<LockOwner>,
+    owner: Option<Arc<LockOwner>>,
 }
 
 impl Drop for TransactionLockHold {
     fn drop(&mut self) {
-        let _ = self.locks.release_all(&self.owner);
+        if let Some(owner) = self.owner.take() {
+            let _ = self.locks.release_all(&owner);
+            if Arc::strong_count(&owner) == 1 {
+                let mut returned = Some(owner);
+                THREAD_TXN_OWNERS.with(|pool| {
+                    if let Ok(mut pool) = pool.try_borrow_mut() {
+                        if pool.len() < 32 {
+                            if let Some(o) = returned.take() {
+                                pool.push(o);
+                            }
+                        }
+                    }
+                });
+                if let Some(o) = returned {
+                    let shard_idx = (o.id as usize) & 15;
+                    if let Some(shard) = self.locks.owner_pool.get(shard_idx) {
+                        if let Some(mut guard) = shard.try_lock() {
+                            if guard.len() < 32 {
+                                guard.push(o);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1842,24 +1920,59 @@ impl TransactionLocks {
         &self.locks
     }
 
+    pub(crate) fn reset_for_reuse(&mut self) {
+        let keep = match self.hold.get() {
+            Some(hold_arc) if Arc::strong_count(hold_arc) == 1 => match hold_arc.owner.as_ref() {
+                Some(owner) => {
+                    let _ = self.locks.release_all(owner);
+                    if owner.held.lock().iter().next().is_none() {
+                        owner.refresh_pid();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            },
+            Some(_) => false,
+            None => return,
+        };
+        if !keep {
+            let _ = self.hold.take();
+        }
+    }
+
     fn hold(&self) -> &Arc<TransactionLockHold> {
         self.hold.get_or_init(|| {
             Arc::new(TransactionLockHold {
                 locks: Arc::clone(&self.locks),
-                owner: self.locks.new_owner(OwnerKind::Transaction),
+                owner: Some(self.locks.acquire_transaction_owner()),
             })
         })
     }
 
     /// This thread's statement acts for this transaction until the binding drops.
     pub(crate) fn bind(&self) -> BoundLockOwner {
-        bind_owner(Arc::clone(&self.hold().owner))
+        match self.hold().owner.as_ref() {
+            Some(owner) => {
+                if CURRENT.with(|c| c.borrow().as_ref().is_some_and(|cur| Arc::ptr_eq(cur, owner))) {
+                    return BoundLockOwner::inert();
+                }
+                bind_owner(Arc::clone(owner))
+            }
+            None => BoundLockOwner::inert(),
+        }
     }
 
     /// [`Self::bind`], if the transaction has an owner at all.
     pub(crate) fn bind_existing(&self) -> BoundLockOwner {
-        match self.hold.get() {
-            Some(hold) => bind_owner(Arc::clone(&hold.owner)),
+        match self.hold.get().and_then(|h| h.owner.as_ref()) {
+            Some(owner) => {
+                if CURRENT.with(|c| c.borrow().as_ref().is_some_and(|cur| Arc::ptr_eq(cur, owner))) {
+                    return BoundLockOwner::inert();
+                }
+                bind_owner(Arc::clone(owner))
+            }
             None => BoundLockOwner::inert(),
         }
     }
@@ -1872,18 +1985,21 @@ impl TransactionLocks {
     /// acknowledgement is left: nobody waits for a standby behind this transaction.
     pub(crate) fn release_for_replication_wait(&self) {
         if let Some(hold) = self.hold.get() {
-            let _ = hold.locks.release_all(&hold.owner);
+            if let Some(ref owner) = hold.owner {
+                let _ = hold.locks.release_all(owner);
+            }
         }
     }
 
     /// Raw staging must retain THIS transaction's locks. An unrelated
     /// bound transaction cannot lend its longer-lived owner to this commit.
     pub(crate) fn ensure_raw_write_shared(&self, level: u64, table: &str) -> Result<()> {
+        let current_hold = self.hold.get().and_then(|h| h.owner.as_ref());
         let unrelated_transaction = CURRENT.with(|current| {
             current.borrow().as_ref().is_some_and(|owner| {
                 owner.engine == self.locks.engine
                     && owner.kind == OwnerKind::Transaction
-                    && self.hold.get().is_none_or(|hold| hold.owner.id != owner.id)
+                    && current_hold.is_none_or(|hold| hold.id != owner.id)
             })
         });
         if unrelated_transaction {
@@ -1911,10 +2027,13 @@ impl TransactionLocks {
             return Ok(());
         }
         let hold = self.hold();
-        if !hold.owner.holds(key) {
+        let Some(ref owner) = hold.owner else {
+            return Ok(());
+        };
+        if !owner.holds(key) {
             self.locks.late_acquisitions.fetch_add(1, Ordering::Relaxed);
         }
-        self.locks.lock_shared(&hold.owner, level, table)
+        self.locks.lock_shared(owner, level, table)
     }
 }
 

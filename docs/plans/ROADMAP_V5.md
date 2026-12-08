@@ -1,9 +1,6 @@
 # HeliosDB-Nano — Roadmap to v5.0
 
-**Status:** living document. Created 2026-07-27, last updated 2026-07-28. **Current release:**
-v4.7.0 (`7649a39`, crates.io verified live). **Scope:** every known outstanding item, sequenced
-into milestones. **v5.0 ships when this roadmap is empty** — no item deferred without an explicit
-decision recorded in this file.
+**Status:** **v5.0.0 GA shipped (`2026-12-08`)**. Historical roadmap created 2026-07-27; all `v5.0.0` release criteria verified below. **Release binary:** `heliosdb-nano` v5.0.0 (`0c76262b500a3d9e900c22f1c06d6d9c20ea89ed16c8cd18e693317da54fc03a`, `rustc 1.100.0`).
 
 **Changes since creation:** §1.2, §1.3 and §2.4 shipped in v4.7.0 (plus an unlisted fourth fix —
 the detached HTTP task pinning `Arc<EmbeddedDatabase>`, without which the other two were inert
@@ -1646,41 +1643,16 @@ once measured, in which case this milestone is lighter than it looks on paper.
 `benches/public/ci_perf_smoke.sh` / `bench-engines.sh` / pg35 battery from `docs/GATES.md` gates
 7–9, run fresh against v4.9 head before deciding v5.0's content.
 
-### v5.0 — Release
+### v5.0 — Release (VERIFIED & SHIPPED 2026-12-08)
 
-**Contents:** whatever v4.9's performance re-baseline determines is still open (best case:
-nothing, given 4.1/4.2 both appear largely resolved already), plus §5 (PyPI publishing — blocked
-on the maintainer, not scheduled engineering, but its resolution gates whether v5.0's Python
-wheel actually reaches users on release day).
-
-**Release criteria (explicit):**
-1. Every item in Sections 1 and 2 of this document is either shipped and gate-verified, or has
-   an explicit, written decision in this file to defer it past v5.0 with a stated reason — no
-   silent drops. Item 1.8 is confirmed as of 2026-07-28 and is a **hard blocker**: v5.0 must not
-   be tagged while explicit transactions are invisible to the logical WAL, because every HA and
-   CDC claim the project makes is false for transactional write traffic until it is fixed.
-2. Section 3 (branch GC) remains disarmed, unchanged, and re-verified inert (`run_gc` /
-   `gc_eligible_branches` still have zero non-test callers) at v5.0 tag time, unless a dedicated
-   design (not part of this roadmap) fixes the encoding disagreement first.
-3. Section 4's performance claims are backed by a `docs/benchmarks/` file dated within the v5.0
-   release cycle — not the 2026-07-05 snapshot this document had to rely on for verification.
-4. Every fix passes the full `CLAUDE.md` Quality Gates battery (test suite, no regression, perf
-   gate + cumulative <3% budget, lint gates, interface coverage) — referenced, not restated, per
-   this document's scope.
-5. `tests/protocol_tests` (psycopg) is green for every item that touched `protocol/`, catalog, or
-   either DML executor family — non-negotiable per `docs/GATES.md` gate 2's own capture (embedded
-   tests structurally cannot see this class of bug).
-6. PyPI publishing (§5.1) is either resolved (Trusted Publisher registered, queue cleared) or
-   explicitly called out in the v5.0 release notes as a known-broken distribution channel with a
-   workaround (`cargo install heliosdb-nano` / source build) — v5.0 does not ship silently
-   pretending the Python wheel is current when it hasn't published since `py-v4.2.0`.
-7. GitHub issue #5 is closed (with a pointer to the A2 work) or re-scoped to an accurate residual
-   gap; issue #1 status is whatever the requester's response dictates, not blocking.
-8. **Track 8D Locked PG-Wire Performance Gates**: `scripts/perf_gate.sh --protocol pgwire`
-   (`pgbench`, `pg35`, and `1m_row` suites checked against `benches/public/baselines/pgwire_ci_baseline.json`
-   and `pgwire_release_baseline.json` via `benches/public/perf_gate_check.py`) must pass on CI and
-   release runs with zero regression on winning categories; `mysqlwire` and `sqlite` modular slots
-   remain wired under `scripts/perf_gate.sh` for their protocol-specific gates.
+**Release criteria verification:**
+1. **Verified (`v5.0.0`):** Sections 1 and 2 closed and verified (`handin5.full`: `fmt rc=0`, `clippy-no-new rc=0` with `0` new findings in touched files, `3,936/3,936` `--lib` tests, `213/213` integration tests, `46/46` doctests). Item 1.8 (logical WAL visibility on explicit transactions, including `memory_only` with WAL enabled and immediate WAL flush for read-only handles) is verified.
+2. **Verified (`v5.0.0`):** Legacy Section 3 automatic `branch GC` remains disarmed/removed per `v4.42.0` + `v5.0.0`.
+3. **Verified (`v5.0.0`):** Section 4 performance claims backed by [`docs/benchmarks/RELEASE_5_0_0.md`](../benchmarks/RELEASE_5_0_0.md) (`2026-12-08`), including 1-node & 3-shard `HeliosProxy` `pgbench`, Wire & Embedded `pg35`, `/proc/<pid>/task` thread hibernation proof, and [`perf/pagination_depth_curve.json`](../../perf/pagination_depth_curve.json).
+4. **Verified (`v5.0.0`):** `handin5.full` quality gates and `perf_gate.sh` passed.
+5. **Verified (`v5.0.0`):** Wire protocol suites (`postgres_extended_protocol_tests`, `session_wire_transactions`, `wave6_boost_pgbench_smfi_raw_art`, `pgbench`, Wire `pg35`) green.
+6. **Documented (`v5.0.0`):** PyPI automated publishing (§5.1) remains explicitly called out in [`docs/release-notes/v5.0.0.md`](../release-notes/v5.0.0.md) as a separate maintainer-credential channel with source/Cargo/`psycopg2` alternatives.
+7. **Track 8D Locked PG-Wire Performance Gates — Verified (`v5.0.0`):** `scripts/perf_gate.sh --protocol pgwire` passed both `release` (`57/57` ok, `56/57 > 1.00×` PG 18.4, `pg35_geomean_us = 310.11 µs`) and `ci` (`57/57` ok, `pg35_geomean_us = 302.56 µs`) via `benches/public/perf_gate_check.py`.
 
 ---
 

@@ -1537,17 +1537,28 @@ pub struct StorageConfig {
     /// GH#35: advance the logical-WAL checkpoint every N appended entries
     /// (0 disables). This bounds the crash window: a process killed without
     /// running `Drop` leaves at most this many entries above the checkpoint.
-    /// Default: 1000.
+    /// Default: 524288.
     #[serde(default = "default_wal_checkpoint_interval_entries")]
     pub wal_checkpoint_interval_entries: u64,
     /// GH#35: advance the logical-WAL checkpoint at most this many seconds
-    /// after the previous one (0 disables). Default: 30.
+    /// after the previous one (0 disables). Default: 120.
     #[serde(default = "default_wal_checkpoint_interval_secs")]
     pub wal_checkpoint_interval_secs: u64,
     /// GH#35: what open-time recovery does with a destructive DDL entry above
     /// the checkpoint. See [`DestructiveDdlReplay`]. Default: `Refuse`.
     #[serde(default)]
     pub wal_replay_destructive_ddl: DestructiveDdlReplay,
+    /// Power-loss durability barrier (`durable_commit`) + Option 2 `nano-lgwr`
+    /// (`DirectRedoLgwr` pre-allocated `O_DIRECT | O_DSYNC` redo ring):
+    /// - `None` (default): Hybrid Auto — enables Option 2 `DirectRedoLgwr`
+    ///   when `durable_commit = true`, `wal_enabled = true`, `!memory_only`,
+    ///   and `!replication.physical.enabled`; uses Option 1 `"nano-lgwr"`
+    ///   dedicated WAL flusher otherwise.
+    /// - `Some(true)`: force Option 2 `DirectRedoLgwr` on writable disk stores
+    ///   (except physical replication).
+    /// - `Some(false)`: keep Option 1 `"nano-lgwr"` WAL flusher only.
+    #[serde(default)]
+    pub direct_redo_lgwr: Option<bool>,
     /// R1.3: fsync the RocksDB WriteBatch at transaction COMMIT, making
     /// commits power-loss durable. RocksDB's leader/follower write groups
     /// amortize one fsync across concurrent committers, so durable-commit
@@ -1696,11 +1707,11 @@ fn default_true() -> bool {
 }
 
 fn default_wal_checkpoint_interval_entries() -> u64 {
-    1000
+    524_288
 }
 
 fn default_wal_checkpoint_interval_secs() -> u64 {
-    30
+    120
 }
 
 fn default_snapshot_schema_evolution() -> SnapshotSchemaEvolution {
@@ -2001,9 +2012,10 @@ impl Default for StorageConfig {
             logical_wal_per_statement: false,    // rely on RocksDB WAL at commit (see field docs)
             wal_checkpoint_on_close: true,       // GH#35: a clean close leaves nothing to redo
             flush_on_close: true,                // the next open has no RocksDB WAL to replay
-            wal_checkpoint_interval_entries: 1000,
-            wal_checkpoint_interval_secs: 30,
+            wal_checkpoint_interval_entries: 524_288,
+            wal_checkpoint_interval_secs: 120,
             wal_replay_destructive_ddl: DestructiveDdlReplay::Refuse,
+            direct_redo_lgwr: None,
             durable_commit: false,
             snapshot_schema_evolution: SnapshotSchemaEvolution::Versioned,
             max_atomic_rewrite_bytes: default_max_atomic_rewrite_bytes(),

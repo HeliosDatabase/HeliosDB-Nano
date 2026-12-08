@@ -5760,8 +5760,17 @@ impl SystemViewRegistry {
                 Ok(schema) => schema,
                 Err(_) => continue,
             };
-            let indkey = pg_indkey(&schema, columns);
-            let column_count = columns.len() as i16;
+            let effective_cols: std::borrow::Cow<'_, [String]> =
+                if *index_type == ArtIndexType::PrimaryKey && columns.len() >= 2 {
+                    match catalog.primary_key_columns(table_name) {
+                        Ok(declared) if declared.len() == columns.len() => std::borrow::Cow::Owned(declared),
+                        _ => std::borrow::Cow::Borrowed(columns.as_slice()),
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(columns.as_slice())
+                };
+            let indkey = pg_indkey(&schema, &effective_cols);
+            let column_count = effective_cols.len() as i16;
             results.push(Tuple::new(vec![
                 Value::Int4(index_oid),                                  // indexrelid
                 Value::Int4(table_oid),                                  // indrelid

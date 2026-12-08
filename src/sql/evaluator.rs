@@ -1208,6 +1208,9 @@ impl Evaluator {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
+                if let Some(state) = crate::session_scoped_state_tls() {
+                    state.ensure_notify_txn_armed();
+                }
                 crate::notify::pg_notify(&text(channel), &text(payload))?;
                 Ok(Value::Null)
             }

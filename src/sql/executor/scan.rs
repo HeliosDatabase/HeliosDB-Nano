@@ -58,7 +58,7 @@ fn after_scan_layout_check(table: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ScanDecodeHint {
     Prefix(usize),
     Columns(Vec<usize>),
@@ -3118,7 +3118,7 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
         }
 
         // Fetch actual schema from storage and scan table
-        let (actual_schema, tuples) = if let Some(storage) = executor.storage() {
+        let (actual_schema, scan_tuples) = if let Some(storage) = executor.storage() {
             let catalog = storage.catalog();
             let mv_catalog = storage.mv_catalog();
 
@@ -3153,6 +3153,12 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
             #[cfg(test)]
             after_scan_layout_check(table_name)?;
 
+            let can_use_recursive_cache = executor.recursive_scan_cache_active()
+                && as_of.is_none()
+                && executor.transaction().is_none()
+                && !storage.is_branch_active()
+                && actual_table_name == *table_name;
+
             // Handle time-travel or transactional queries. A clause that names the
             // past is answered from history whether or not the executor carries a
             // transaction: see `transaction_for_scan`.
@@ -3167,7 +3173,7 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                         ser.record_whole(crate::storage::table_locks::MAIN_LEVEL, &actual_table_name, false);
                     }
                 }
-                rows
+                ScanTuples::Owned(rows)
             } else if let Some(as_of_clause) = as_of {
                 let as_of_clause = &evaluate_as_of_anchor(executor, as_of_clause)?;
                 // P0#1: AS OF / historical queries require version history.
@@ -3244,7 +3250,7 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                         }
                     }
 
-                    tuples
+                    ScanTuples::Owned(tuples)
                 } else {
                     // Regular AS OF query - single point in time
                     // Resolve AS OF clause to snapshot timestamp
@@ -3283,7 +3289,7 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                         snapshot_ts
                     );
 
-                    result
+                    ScanTuples::Owned(result)
                 }
             } else {
                 // Normal scan (current data) with branch isolation.
@@ -3293,24 +3299,86 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                 // certain (single regular table, no wildcard/subquery), decode only the
                 // leading columns and skip the costly tail.
                 let decode_hint = executor.scan_decode_hint_for(table_name);
-                if actual_table_name == *table_name {
-                    if let Some(columns) = columnar_scan_columns(&schema, projection.as_ref(), decode_hint) {
-                        storage.scan_table_branch_aware_with_schema_columnar_columns(
+                let owned_proj_hint = if decode_hint.is_none() {
+                    projection.as_deref().and_then(|proj| {
+                        let total_cols = schema.columns.len();
+                        if proj.len() >= total_cols {
+                            return None;
+                        }
+                        if proj.is_empty() {
+                            return Some(ScanDecodeHint::Prefix(0));
+                        }
+                        let mut sorted = proj.to_vec();
+                        sorted.sort_unstable();
+                        sorted.dedup();
+                        if sorted.len() >= total_cols {
+                            return None;
+                        }
+                        let &max_idx = sorted.last()?;
+                        if max_idx >= total_cols {
+                            return None;
+                        }
+                        if sorted.len() == max_idx + 1 {
+                            Some(ScanDecodeHint::Prefix(max_idx + 1))
+                        } else {
+                            Some(ScanDecodeHint::Columns(sorted))
+                        }
+                    })
+                } else {
+                    None
+                };
+                let effective_hint = decode_hint.or(owned_proj_hint.as_ref());
+                if can_use_recursive_cache {
+                    if let Some(cached) = executor.lookup_recursive_scan_cache(&actual_table_name, effective_hint) {
+                        ScanTuples::Shared(cached)
+                    } else {
+                        let loaded = if let Some(columns) =
+                            columnar_scan_columns(&schema, projection.as_ref(), effective_hint)
+                        {
+                            storage.scan_table_branch_aware_with_schema_columnar_columns(
+                                &actual_table_name,
+                                &schema,
+                                &columns,
+                            )?
+                        } else {
+                            match effective_hint {
+                                Some(ScanDecodeHint::Prefix(prefix_len)) => storage
+                                    .scan_table_branch_aware_with_schema_prefix(
+                                        &actual_table_name,
+                                        &schema,
+                                        *prefix_len,
+                                    )?,
+                                Some(ScanDecodeHint::Columns(columns)) => storage
+                                    .scan_table_branch_aware_with_schema_columns(
+                                        &actual_table_name,
+                                        &schema,
+                                        columns,
+                                    )?,
+                                _ => storage.scan_table_branch_aware_with_schema(&actual_table_name, &schema)?,
+                            }
+                        };
+                        let shared = Arc::new(loaded);
+                        executor.store_recursive_scan_cache(&actual_table_name, effective_hint, Arc::clone(&shared));
+                        ScanTuples::Shared(shared)
+                    }
+                } else if actual_table_name == *table_name {
+                    if let Some(columns) = columnar_scan_columns(&schema, projection.as_ref(), effective_hint) {
+                        ScanTuples::Owned(storage.scan_table_branch_aware_with_schema_columnar_columns(
                             &actual_table_name,
                             &schema,
                             &columns,
-                        )?
+                        )?)
                     } else {
-                        match decode_hint {
+                        ScanTuples::Owned(match effective_hint {
                             Some(ScanDecodeHint::Prefix(prefix_len)) => storage
                                 .scan_table_branch_aware_with_schema_prefix(&actual_table_name, &schema, *prefix_len)?,
                             Some(ScanDecodeHint::Columns(columns)) => storage
                                 .scan_table_branch_aware_with_schema_columns(&actual_table_name, &schema, columns)?,
                             _ => storage.scan_table_branch_aware_with_schema(&actual_table_name, &schema)?,
-                        }
+                        })
                     }
                 } else {
-                    storage.scan_table_branch_aware_with_schema(&actual_table_name, &schema)?
+                    ScanTuples::Owned(storage.scan_table_branch_aware_with_schema(&actual_table_name, &schema)?)
                 }
             };
 
@@ -3330,15 +3398,15 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
             (Arc::new(schema_with_source), tuples)
         } else {
             // No storage, use placeholder schema from plan
-            (plan_schema.clone(), Vec::new())
+            (plan_schema.clone(), ScanTuples::Owned(Vec::new()))
         };
 
         Ok(Box::new(
-            ScanOperator::new(
+            ScanOperator::with_source(
                 table_name.clone(),
                 actual_schema,
                 projection.clone(),
-                tuples,
+                scan_tuples,
                 executor.parameters().to_vec(),
             )
             .with_timeout(executor.timeout_ctx()),
@@ -3821,18 +3889,55 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                                         .then(Vec::new)
                                     }
                                     crate::storage::implicit_smfi::SmfiScanPlan::CandidateRowIds(cands) => {
-                                        let mut fetched = Vec::with_capacity(cands.len());
-                                        for rid in cands {
-                                            if let Some(t) = fetch_row_with_decode_hint(
-                                                storage,
-                                                &actual_table_name,
-                                                rid,
-                                                &schema,
-                                                decode_hint,
-                                            )? {
-                                                fetched.push(t);
+                                        let batch_cols: Option<Vec<usize>> = (cands.len() <= 256)
+                                            .then(|| match decode_hint {
+                                                Some(ScanDecodeHint::Columns(cols)) => Some(cols.clone()),
+                                                Some(ScanDecodeHint::Prefix(prefix_len)) => {
+                                                    Some((0..*prefix_len).collect())
+                                                }
+                                                None => None,
+                                            })
+                                            .flatten()
+                                            .and_then(|mut cols| {
+                                                cols.sort_unstable();
+                                                cols.dedup();
+                                                let all_default = !cols.is_empty()
+                                                    && cols.len() < schema.columns.len()
+                                                    && cols.iter().all(|&idx| {
+                                                        schema.columns.get(idx).is_some_and(|c| {
+                                                            c.storage_mode == crate::ColumnStorageMode::Default
+                                                        })
+                                                    });
+                                                all_default.then_some(cols)
+                                            });
+                                        let fetched = if let Some(cols) = batch_cols.as_deref() {
+                                            storage
+                                                .get_rows_by_ids_projected_batch_with_const(
+                                                    &actual_table_name,
+                                                    &cands,
+                                                    &schema,
+                                                    Some(cols),
+                                                    None,
+                                                    None,
+                                                )?
+                                                .into_iter()
+                                                .flatten()
+                                                .collect()
+                                        } else {
+                                            let mut rows = Vec::with_capacity(cands.len());
+                                            for rid in cands {
+                                                if let Some(t) = fetch_row_with_decode_hint(
+                                                    storage,
+                                                    &actual_table_name,
+                                                    rid,
+                                                    &schema,
+                                                    decode_hint,
+                                                )? {
+                                                    rows.push(t);
+                                                }
                                             }
-                                        }
+                                            rows
+                                        };
                                         (crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(
                                             storage,
                                             &actual_table_name,

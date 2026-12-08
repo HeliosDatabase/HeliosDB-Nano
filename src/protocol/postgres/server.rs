@@ -109,6 +109,506 @@ const CANCEL_PROBES: usize = 64;
 /// See [`CANCEL_PROBES`]. A cancel request is 16 bytes sent at once.
 const CANCEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Environment override for dedicated 1-worker PostgreSQL wire I/O shards:
+/// `0` / `off` / `false` / `no` / `disabled` keeps connections on the listener runtime;
+/// a positive integer sets the shard count (`1..=64`); unset uses detected L3 cache domains
+/// (`2..=16`, falling back to `available_parallelism().clamp(4, 8)`) unless `TOKIO_WORKER_THREADS <= 1`.
+const PGWIRE_IO_SHARDS_ENV: &str = "HELIOSDB_NANO_PGWIRE_IO_SHARDS";
+
+#[cfg(target_os = "linux")]
+mod linux_ccx {
+    use std::collections::BTreeSet;
+    use std::sync::OnceLock;
+
+    const MAX_TRACKED_CPUS: usize = 256;
+    const MAX_PINNED_DOMAINS: usize = 16;
+    #[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+    const SO_INCOMING_CPU_OPT: libc::c_int = 49;
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    const SO_INCOMING_CPU_OPT: libc::c_int = 0x0033;
+
+    pub(super) struct Topology {
+        pub(super) domains: Vec<Vec<usize>>,
+        cpu_to_domain: Vec<Option<usize>>,
+    }
+
+    fn parse_cpu_list(spec: &str, allowed: &[bool], out: &mut BTreeSet<usize>) {
+        for part in spec.trim().split(',') {
+            let tok = part.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some((start_s, end_s)) = tok.split_once('-') {
+                if let (Ok(start), Ok(end)) = (start_s.trim().parse::<usize>(), end_s.trim().parse::<usize>()) {
+                    let hi = end.min(allowed.len().saturating_sub(1));
+                    for cpu in start..=hi {
+                        if allowed.get(cpu).copied().unwrap_or(false) {
+                            out.insert(cpu);
+                        }
+                    }
+                }
+            } else if let Ok(cpu) = tok.parse::<usize>() {
+                if allowed.get(cpu).copied().unwrap_or(false) {
+                    out.insert(cpu);
+                }
+            }
+        }
+    }
+
+    fn read_allowed_cpus() -> Vec<bool> {
+        let mut allowed = vec![false; MAX_TRACKED_CPUS];
+        // SAFETY: `cpu_set_t` is an opaque C bitset initialized via `zeroed` before `sched_getaffinity`.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let set_size = std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: `set` is writable for `set_size` bytes and pid `0` queries the current thread.
+        if unsafe { libc::sched_getaffinity(0, set_size, &raw mut set) } != 0 {
+            return allowed;
+        }
+        let cpu_set_cap = usize::try_from(libc::CPU_SETSIZE).unwrap_or(MAX_TRACKED_CPUS);
+        let limit = MAX_TRACKED_CPUS.min(cpu_set_cap);
+        for (cpu, slot) in allowed.iter_mut().enumerate().take(limit) {
+            // SAFETY: `cpu < CPU_SETSIZE` and `set` was initialized by `sched_getaffinity`.
+            if unsafe { libc::CPU_ISSET(cpu, &set) } {
+                *slot = true;
+            }
+        }
+        allowed
+    }
+
+    fn detect_topology() -> Topology {
+        let allowed = read_allowed_cpus();
+        let mut seen_groups: BTreeSet<Vec<usize>> = BTreeSet::new();
+        for (cpu, is_allowed) in allowed.iter().enumerate() {
+            if !*is_allowed {
+                continue;
+            }
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3/shared_cpu_list");
+            let Ok(spec) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut members = BTreeSet::new();
+            parse_cpu_list(&spec, &allowed, &mut members);
+            if !members.is_empty() {
+                seen_groups.insert(members.into_iter().collect());
+            }
+        }
+        if seen_groups.len() < 2 {
+            return Topology {
+                domains: Vec::new(),
+                cpu_to_domain: vec![None; MAX_TRACKED_CPUS],
+            };
+        }
+        let domains: Vec<Vec<usize>> = seen_groups.into_iter().take(MAX_PINNED_DOMAINS).collect();
+        let mut cpu_to_domain = vec![None; MAX_TRACKED_CPUS];
+        for (dom_idx, cpus) in domains.iter().enumerate() {
+            for &cpu in cpus {
+                if let Some(slot) = cpu_to_domain.get_mut(cpu) {
+                    *slot = Some(dom_idx);
+                }
+            }
+        }
+        Topology { domains, cpu_to_domain }
+    }
+
+    pub(super) fn topology() -> &'static Topology {
+        static TOPOLOGY: OnceLock<Topology> = OnceLock::new();
+        TOPOLOGY.get_or_init(detect_topology)
+    }
+
+    pub(super) fn domain_count() -> usize {
+        topology().domains.len()
+    }
+
+    pub(super) fn pin_current_thread_to_domain(domain_idx: usize) -> bool {
+        let Some(cpus) = topology().domains.get(domain_idx) else {
+            return false;
+        };
+        // SAFETY: `cpu_set_t` is an opaque C bitset initialized to zero before `CPU_SET`.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let mut added = false;
+        let cpu_set_cap = usize::try_from(libc::CPU_SETSIZE).unwrap_or(MAX_TRACKED_CPUS);
+        for &cpu in cpus {
+            if cpu < cpu_set_cap {
+                // SAFETY: `cpu < CPU_SETSIZE` and `set` is uniquely owned here.
+                unsafe { libc::CPU_SET(cpu, &mut set) };
+                added = true;
+            }
+        }
+        if !added {
+            return false;
+        }
+        // SAFETY: `set` is a valid initialized `cpu_set_t` for pid `0` (current thread).
+        unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set) == 0 }
+    }
+
+    pub(super) fn socket_incoming_domain(raw_fd: i32) -> Option<usize> {
+        let mut cpu: libc::c_int = -1;
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).ok()?;
+        // SAFETY: `raw_fd` is a valid open socket and `cpu` / `len` point to stack storage.
+        let rc = unsafe {
+            libc::getsockopt(
+                raw_fd,
+                libc::SOL_SOCKET,
+                SO_INCOMING_CPU_OPT,
+                (&raw mut cpu).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        if rc != 0 || cpu < 0 {
+            return None;
+        }
+        let cpu_idx = usize::try_from(cpu).ok()?;
+        topology().cpu_to_domain.get(cpu_idx).copied().flatten()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod linux_ccx {
+    pub(super) const fn domain_count() -> usize {
+        0
+    }
+
+    pub(super) const fn pin_current_thread_to_domain(_domain_idx: usize) -> bool {
+        false
+    }
+
+    pub(super) const fn socket_incoming_domain(_raw_fd: i32) -> Option<usize> {
+        None
+    }
+}
+
+#[inline]
+fn raw_stream_fd(stream: &TcpStream) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        Some(std::os::fd::AsRawFd::as_raw_fd(stream))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
+/// RAII ticket maintaining per-shard load counts and dynamic `c = 1` same-CCX pinning.
+pub(super) struct ShardAffinityTicket {
+    home_domain: usize,
+    shard_domain: Arc<std::sync::atomic::AtomicUsize>,
+    has_domain_affinity: bool,
+    tick: u8,
+    total_live: Arc<std::sync::atomic::AtomicUsize>,
+    shard_load: Arc<std::sync::atomic::AtomicUsize>,
+    shard_last_idle_secs: Arc<std::sync::atomic::AtomicU64>,
+    clock_base: std::time::Instant,
+}
+
+impl ShardAffinityTicket {
+    #[inline]
+    pub(super) fn on_message_received(&mut self, raw_fd: Option<i32>) {
+        use std::sync::atomic::Ordering;
+        if !self.has_domain_affinity {
+            return;
+        }
+        let total = self.total_live.load(Ordering::Relaxed);
+        if total > 3 {
+            if self.shard_domain.load(Ordering::Relaxed) != self.home_domain
+                && linux_ccx::pin_current_thread_to_domain(self.home_domain)
+            {
+                self.shard_domain.store(self.home_domain, Ordering::Relaxed);
+            }
+            return;
+        }
+        let check_now = self.tick < 4 || self.tick.trailing_zeros() >= 6;
+        self.tick = self.tick.wrapping_add(1);
+        if !check_now {
+            return;
+        }
+        if let Some(fd) = raw_fd {
+            if let Some(peer_domain) = linux_ccx::socket_incoming_domain(fd) {
+                if self.shard_domain.load(Ordering::Relaxed) != peer_domain
+                    && linux_ccx::pin_current_thread_to_domain(peer_domain)
+                {
+                    self.shard_domain.store(peer_domain, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ShardAffinityTicket {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.has_domain_affinity
+            && self.shard_domain.load(Ordering::Relaxed) != self.home_domain
+            && linux_ccx::pin_current_thread_to_domain(self.home_domain)
+        {
+            self.shard_domain.store(self.home_domain, Ordering::Relaxed);
+        }
+        let prev = self.shard_load.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.shard_last_idle_secs
+                .store(self.clock_base.elapsed().as_secs(), Ordering::Release);
+        }
+        self.total_live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+const DEFAULT_SHARD_IDLE_RETIRE_SECS: u64 = 10;
+
+struct PgIoShardSlot {
+    rt: parking_lot::Mutex<Option<tokio::runtime::Runtime>>,
+    has_rt: std::sync::atomic::AtomicBool,
+    load: Arc<std::sync::atomic::AtomicUsize>,
+    domain: Arc<std::sync::atomic::AtomicUsize>,
+    last_idle_secs: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Pool of lazily-initialized 1-worker multi-thread Tokio runtimes for PostgreSQL wire
+/// connections, pinned 1-per-L3-CCX when multi-CCX topology is detected, with idle
+/// non-zero shard retirement when concurrency collapses back toward `c = 1`.
+struct PgIoShards {
+    slots: Box<[PgIoShardSlot]>,
+    next: std::sync::atomic::AtomicUsize,
+    total_live: Arc<std::sync::atomic::AtomicUsize>,
+    has_domain_affinity: bool,
+    created_at: std::time::Instant,
+    idle_retire_secs: u64,
+}
+
+impl PgIoShards {
+    fn new() -> Self {
+        let domains = linux_ccx::domain_count();
+        let count = Self::configured_shard_count(domains);
+        Self::with_shard_count_and_idle_secs(count, domains >= 2 && count == domains, DEFAULT_SHARD_IDLE_RETIRE_SECS)
+    }
+
+    fn with_shard_count_and_idle_secs(count: usize, has_domain_affinity: bool, idle_retire_secs: u64) -> Self {
+        let mut vec = Vec::with_capacity(count);
+        for idx in 0..count {
+            vec.push(PgIoShardSlot {
+                rt: parking_lot::Mutex::new(None),
+                has_rt: std::sync::atomic::AtomicBool::new(false),
+                load: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                domain: Arc::new(std::sync::atomic::AtomicUsize::new(idx)),
+                last_idle_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            });
+        }
+        Self {
+            slots: vec.into_boxed_slice(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+            total_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            has_domain_affinity,
+            created_at: std::time::Instant::now(),
+            idle_retire_secs,
+        }
+    }
+
+    fn configured_shard_count(detected_domains: usize) -> usize {
+        if let Some(raw) = std::env::var_os(PGWIRE_IO_SHARDS_ENV) {
+            if let Some(s) = raw.to_str() {
+                let trimmed = s.trim();
+                if matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no" | "disabled"
+                ) {
+                    return 0;
+                }
+                if let Ok(parsed) = trimmed.parse::<usize>() {
+                    return parsed.clamp(1, 64);
+                }
+            }
+        }
+        if std::env::var("TOKIO_WORKER_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .is_some_and(|n| n <= 1)
+        {
+            return 0;
+        }
+        if (2..=16).contains(&detected_domains) {
+            detected_domains
+        } else {
+            std::thread::available_parallelism().map_or(8, |n| n.get().clamp(4, 8))
+        }
+    }
+
+    fn min_load_slot(&self, start: usize, min_load: usize) -> usize {
+        use std::sync::atomic::Ordering;
+        let len = self.slots.len();
+        for step in 0..len {
+            let cand = (start + step) % len;
+            if self
+                .slots
+                .get(cand)
+                .is_some_and(|s| s.load.load(Ordering::Relaxed) == min_load)
+            {
+                return cand;
+            }
+        }
+        start
+    }
+
+    fn maybe_retire_idle_shards(&self, keep_idx: usize) {
+        use std::sync::atomic::Ordering;
+        let now_secs = self.created_at.elapsed().as_secs();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if idx == 0 || idx == keep_idx || !slot.has_rt.load(Ordering::Acquire) {
+                continue;
+            }
+            if slot.load.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            let idle_since = slot.last_idle_secs.load(Ordering::Acquire);
+            if now_secs.saturating_sub(idle_since) < self.idle_retire_secs {
+                continue;
+            }
+            let Some(mut guard) = slot.rt.try_lock() else {
+                continue;
+            };
+            if slot.load.load(Ordering::Acquire) == 0 {
+                let latest_idle = slot.last_idle_secs.load(Ordering::Acquire);
+                if now_secs.saturating_sub(latest_idle) >= self.idle_retire_secs {
+                    if let Some(rt) = guard.take() {
+                        slot.has_rt.store(false, Ordering::Release);
+                        drop(guard);
+                        rt.shutdown_background();
+                    }
+                }
+            }
+        }
+    }
+
+    fn pick_handle(&self, stream: &TcpStream) -> Option<(tokio::runtime::Handle, ShardAffinityTicket)> {
+        use std::sync::atomic::Ordering;
+        let len = self.slots.len();
+        if len == 0 {
+            return None;
+        }
+        let on_multi_thread = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread));
+        if !on_multi_thread {
+            return None;
+        }
+        let incoming_dom = if self.has_domain_affinity {
+            raw_stream_fd(stream)
+                .and_then(linux_ccx::socket_incoming_domain)
+                .filter(|&d| d < len)
+        } else {
+            None
+        };
+        let total_before = self.total_live.load(Ordering::Relaxed);
+        let rr = self.next.fetch_add(1, Ordering::Relaxed) % len;
+        let mut min_load = usize::MAX;
+        for slot in &self.slots {
+            let l = slot.load.load(Ordering::Relaxed);
+            if l < min_load {
+                min_load = l;
+            }
+        }
+        let idx = if total_before < 3 {
+            incoming_dom.unwrap_or_else(|| self.min_load_slot(rr, min_load))
+        } else {
+            match incoming_dom {
+                Some(dom)
+                    if self
+                        .slots
+                        .get(dom)
+                        .is_some_and(|s| s.load.load(Ordering::Relaxed) == min_load) =>
+                {
+                    dom
+                }
+                _ => self.min_load_slot(rr, min_load),
+            }
+        };
+        let slot = self.slots.get(idx)?;
+        let pin_on_start = self.has_domain_affinity;
+        let (handle, ticket) = {
+            let mut rt_guard = slot.rt.lock();
+            if rt_guard.is_none() {
+                let mut builder = tokio::runtime::Builder::new_multi_thread();
+                builder
+                    .worker_threads(1)
+                    .max_blocking_threads(32)
+                    .thread_name(format!("pgwire-io-{idx}"))
+                    .enable_all();
+                if pin_on_start {
+                    let pinned_first = Arc::new(AtomicBool::new(false));
+                    let slot_domain = Arc::clone(&slot.domain);
+                    builder.on_thread_start(move || {
+                        if !pinned_first.swap(true, Ordering::AcqRel) && linux_ccx::pin_current_thread_to_domain(idx) {
+                            slot_domain.store(idx, Ordering::Relaxed);
+                        }
+                    });
+                }
+                *rt_guard = builder.build().ok();
+                if rt_guard.is_some() {
+                    slot.has_rt.store(true, Ordering::Release);
+                }
+            }
+            let handle = rt_guard.as_ref()?.handle().clone();
+            slot.load.fetch_add(1, Ordering::AcqRel);
+            self.total_live.fetch_add(1, Ordering::AcqRel);
+            let ticket = ShardAffinityTicket {
+                home_domain: idx,
+                shard_domain: Arc::clone(&slot.domain),
+                has_domain_affinity: self.has_domain_affinity,
+                tick: 0,
+                total_live: Arc::clone(&self.total_live),
+                shard_load: Arc::clone(&slot.load),
+                shard_last_idle_secs: Arc::clone(&slot.last_idle_secs),
+                clock_base: self.created_at,
+            };
+            (handle, ticket)
+        };
+        if total_before <= 2 {
+            self.maybe_retire_idle_shards(idx);
+        }
+        Some((handle, ticket))
+    }
+}
+
+impl Drop for PgIoShards {
+    fn drop(&mut self) {
+        let mut rts = Vec::new();
+        for slot in &self.slots {
+            if let Some(rt) = slot.rt.lock().take() {
+                slot.has_rt.store(false, std::sync::atomic::Ordering::Release);
+                rts.push(rt);
+            }
+        }
+        if rts.is_empty() {
+            return;
+        }
+        let shutdown_all = |runtimes: Vec<tokio::runtime::Runtime>| {
+            for rt in runtimes {
+                rt.shutdown_timeout(std::time::Duration::from_secs(2));
+            }
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<tokio::runtime::Runtime>>(1);
+            match std::thread::Builder::new()
+                .name("pgwire-io-stop".to_string())
+                .spawn(move || {
+                    if let Ok(runtimes) = rx.recv() {
+                        shutdown_all(runtimes);
+                    }
+                }) {
+                Ok(join_handle) => {
+                    let _ = tx.send(rts);
+                    let _ = join_handle.join();
+                }
+                Err(_) => {
+                    for rt in rts {
+                        rt.shutdown_background();
+                    }
+                }
+            }
+        } else {
+            shutdown_all(rts);
+        }
+    }
+}
+
 /// PostgreSQL server
 pub struct PgServer {
     config: PgServerConfig,
@@ -123,6 +623,7 @@ pub struct PgServer {
     /// connections are at or above `max_connections_warn_percent`, so the
     /// line is logged once per crossing, never once per accept.
     utilisation_warned: AtomicBool,
+    io_shards: PgIoShards,
 }
 
 impl PgServer {
@@ -175,6 +676,7 @@ impl PgServer {
             connection_limiter,
             cancel_probes: Arc::new(Semaphore::new(CANCEL_PROBES)),
             utilisation_warned: AtomicBool::new(false),
+            io_shards: PgIoShards::new(),
         })
     }
 
@@ -223,6 +725,7 @@ impl PgServer {
             connection_limiter,
             cancel_probes: Arc::new(Semaphore::new(CANCEL_PROBES)),
             utilisation_warned: AtomicBool::new(false),
+            io_shards: PgIoShards::new(),
         })
     }
 
@@ -400,15 +903,57 @@ impl PgServer {
                     // FIRST so it drops LAST — after the handler's `Drop` has
                     // rolled back and released the session — and it is never
                     // cloned or moved: the slot is released exactly once.
-                    let task = tokio::spawn(async move {
-                        let _permit = permit;
-                        if let Err(e) =
-                            Self::handle_connection(stream, database, auth_manager, ssl_negotiator, policy, ticket)
+                    let task = if let Some((shard_handle, shard_ticket)) = self.io_shards.pick_handle(&stream) {
+                        match stream.into_std() {
+                            Ok(std_stream) => shard_handle.spawn(async move {
+                                let _permit = permit;
+                                let stream = match TcpStream::from_std(std_stream) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        tracing::error!("Failed to re-register socket for {}: {}", addr, e);
+                                        return;
+                                    }
+                                };
+                                if let Err(e) = Self::handle_connection(
+                                    stream,
+                                    database,
+                                    auth_manager,
+                                    ssl_negotiator,
+                                    policy,
+                                    ticket,
+                                    Some(shard_ticket),
+                                )
                                 .await
-                        {
-                            tracing::error!("Connection error from {}: {}", addr, e);
+                                {
+                                    tracing::error!("Connection error from {}: {}", addr, e);
+                                }
+                            }),
+                            Err(e) => {
+                                drop(shard_ticket);
+                                tracing::error!("Failed to detach accepted socket for {}: {}", addr, e);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                })
+                            }
                         }
-                    });
+                    } else {
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(e) = Self::handle_connection(
+                                stream,
+                                database,
+                                auth_manager,
+                                ssl_negotiator,
+                                policy,
+                                ticket,
+                                None,
+                            )
+                            .await
+                            {
+                                tracing::error!("Connection error from {}: {}", addr, e);
+                            }
+                        })
+                    };
                     // A session that does not end when told is closed with its task.
                     super::sessions::registry().attach_abort(ticket_id, task.abort_handle());
                 }
@@ -440,6 +985,7 @@ impl PgServer {
         ssl_negotiator: Option<Arc<SslNegotiator>>,
         policy: ConnectionPolicy,
         ticket: super::sessions::SessionTicket,
+        shard_ticket: Option<ShardAffinityTicket>,
     ) -> Result<()> {
         let auth_deadline = policy.auth_deadline;
         let negotiate = Self::negotiate(stream, database, auth_manager, ssl_negotiator, policy);
@@ -459,7 +1005,7 @@ impl PgServer {
             return Ok(());
         };
         handler.attach_session_ticket(ticket);
-        handler.handle().await
+        handler.handle_with_shard_ticket(shard_ticket).await
     }
 
     /// Pre-startup negotiation: read the 8-byte request header, answer /
@@ -847,5 +1393,59 @@ mod tests {
         let ssl_config = SslConfig::new(SslMode::Require, "cert.pem", "key.pem");
         let config_with_ssl = PgServerConfig::default().with_ssl(ssl_config);
         assert!(config_with_ssl.ssl_config.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg_io_shards_retire_idle_nonzero_slots_and_respawn() {
+        use std::sync::atomic::Ordering;
+
+        let shards = PgIoShards::with_shard_count_and_idle_secs(4, false, 0);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut clients = Vec::new();
+        let mut tickets = Vec::new();
+        for _ in 0..4 {
+            let client = TcpStream::connect(addr).await.unwrap();
+            let (server_stream, _) = listener.accept().await.unwrap();
+            let (_h, ticket) = shards.pick_handle(&server_stream).expect("shard handle");
+            clients.push(client);
+            tickets.push(ticket);
+            drop(server_stream);
+        }
+        assert!(shards.slots.get(1).is_some_and(|s| s.has_rt.load(Ordering::Acquire)));
+        assert!(shards.slots.get(2).is_some_and(|s| s.has_rt.load(Ordering::Acquire)));
+
+        tickets.clear();
+        clients.clear();
+        assert_eq!(shards.total_live.load(Ordering::Acquire), 0);
+
+        let probe_client = TcpStream::connect(addr).await.unwrap();
+        let (probe_server, _) = listener.accept().await.unwrap();
+        let (_h0, keep_ticket) = shards.pick_handle(&probe_server).expect("keep handle");
+        let retired = shards
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(idx, s)| *idx > 0 && !s.has_rt.load(Ordering::Acquire))
+            .count();
+        assert!(retired >= 2, "expected non-zero idle shards to retire, got {retired}");
+
+        drop(keep_ticket);
+        drop(probe_server);
+        drop(probe_client);
+
+        for _ in 0..4 {
+            let c = TcpStream::connect(addr).await.unwrap();
+            let (s, _) = listener.accept().await.unwrap();
+            let (_h, t) = shards.pick_handle(&s).expect("respawned shard handle");
+            clients.push(c);
+            tickets.push(t);
+            drop(s);
+        }
+        assert!(shards.slots.get(1).is_some_and(|s| s.has_rt.load(Ordering::Acquire)));
+        assert!(shards.slots.get(2).is_some_and(|s| s.has_rt.load(Ordering::Acquire)));
+        tickets.clear();
+        clients.clear();
     }
 }

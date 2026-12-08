@@ -21,7 +21,7 @@ use crate::session::scoped::SessionScopedState;
 use crate::sql::sql_scan::{self, Tok, TokKind};
 use crate::{DataType, EmbeddedDatabase, Error, Result, Schema, Tuple, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Open cursors per open database (engine instance), for observability.
@@ -251,6 +251,7 @@ pub struct CursorOptions {
 #[derive(Debug)]
 pub struct SessionCursors {
     engine: u64,
+    nonempty: AtomicBool,
     map: parking_lot::Mutex<HashMap<String, Cursor>>,
 }
 
@@ -263,6 +264,7 @@ impl SessionCursors {
     pub(crate) fn new(engine: u64) -> Self {
         Self {
             engine,
+            nonempty: AtomicBool::new(false),
             map: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -301,6 +303,7 @@ impl SessionCursors {
                 created_micros,
             },
         );
+        self.nonempty.store(true, Ordering::Release);
         count_opened(self.engine);
         Ok(())
     }
@@ -341,7 +344,15 @@ impl SessionCursors {
 
     /// Close one cursor.
     pub(crate) fn close(&self, name: &str) -> Result<()> {
-        match self.map.lock().remove(name) {
+        let removed = {
+            let mut map = self.map.lock();
+            let removed = map.remove(name);
+            if map.is_empty() {
+                self.nonempty.store(false, Ordering::Release);
+            }
+            removed
+        };
+        match removed {
             Some(_) => {
                 count_closed(self.engine, 1);
                 Ok(())
@@ -356,6 +367,7 @@ impl SessionCursors {
             let mut map = self.map.lock();
             let closed = map.len();
             map.clear();
+            self.nonempty.store(false, Ordering::Release);
             closed
         };
         count_closed(self.engine, closed);
@@ -365,8 +377,12 @@ impl SessionCursors {
     /// it; a held cursor of this block stays after COMMIT and goes with
     /// ROLLBACK; a held cursor of an earlier block is not touched.
     pub(crate) fn at_transaction_end(&self, committed: bool) {
+        if !self.nonempty.load(Ordering::Acquire) {
+            return;
+        }
         let mut map = self.map.lock();
         if map.is_empty() {
+            self.nonempty.store(false, Ordering::Release);
             return;
         }
         let before = map.len();
@@ -381,6 +397,9 @@ impl SessionCursors {
             false
         });
         let closed = before - map.len();
+        if map.is_empty() {
+            self.nonempty.store(false, Ordering::Release);
+        }
         drop(map);
         count_closed(self.engine, closed);
     }

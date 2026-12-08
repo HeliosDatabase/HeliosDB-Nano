@@ -5,6 +5,28 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.0] - 2026-12-08
+
+Full release notes: [`docs/release-notes/v5.0.0.md`](docs/release-notes/v5.0.0.md).
+Complete benchmarks vs pre-5.0 and PostgreSQL 18.4: [`docs/benchmarks/RELEASE_5_0_0.md`](docs/benchmarks/RELEASE_5_0_0.md).
+
+### Added & Improved
+
+- **Adaptive OLTP concurrency controller (`c = 1 .. 128+`) & `nano-lgwr` durable group commit:**
+  `DirectRedoLgwr` (`"nano-lgwr"`), adaptive `WriteGate` combiner stripes (`hdb-comb-*`), and L3-CCX PG wire I/O shards (`pgwire-io-0..7`) scale automatically under load (`25 -> 42` threads) and hibernate idle workers cleanly (`32–33` threads after ~13s idle). Official `pgbench` (`-s 1 -M prepared`) reaches **345,136 qps** (`-S`, `c=128`), **35,547 tps** (`tpcb-like` `sync_off`, `c=128`; `7.98x` PG 18.4 at `c=64`), and **5,731 tps (`60.2x` PG) at `c=64` / 6,042 tps (`66.1x` PG) at `c=128`** under durable `sync_on`.
+- **Constant-time `O(1)` / `O(log N)` infinite-depth pagination:**
+  Indexed `LIMIT ... OFFSET` and row-constructor tuple keysets `(created_at, id) < ($1, $2)` now execute in `17.5–26.3 us` at `depth = 9,000` (`0.92x–1.13x` depth-0 cost; **57.9x–470.3x faster** than pre-5.0's `1,255–8,880 us` linear/full scans; `perf/pagination_depth_curve.json`).
+- **16,384-slot sharded cluster CLI & `HeliosProxy` `pgbench` verification:**
+  Added `heliosdb-nano shard` CLI subcommands (`src/cli/shard.rs`, `tests/shard_cli.rs`). Official `pgbench` across a 3-shard Nano v5.0.0 cluster behind `HeliosProxy` reaches **50,000 qps** (`-S`, `c=64`), **9,465 tps** (co-located OLTP, `c=64`), and **2,815 tps** (3-shard fan-out `tpcb-like`, `-M simple`).
+- **Pre-5.0 & v5.0.0 feature completion:**
+  Pipe SQL (`|>`) wired natively in `src/sql/parser.rs`, SQL:2023 `JSON_TABLE` (`NESTED PATH`) & PG 18 `uuidv7()`, live columnar/dictionary/CAS telemetry in `EXPLAIN (STORAGE)`, logical WAL emission across explicit `COMMIT` on in-memory stores & immediate RocksDB WAL flushes for concurrent read-only handles, and fast-update type casting (`Timestamptz` offsets & `Vector`).
+- **Interactive REPL demo carousel & marketing README overhaul:**
+  Recorded four paced Asciicast v2 sessions and GIFs (`docs/assets/demos/`) directly from `heliosdb-nano repl`, alongside complete 57-metric PG-Wire (`56/57 > 1.00x` PG 18.4; Wire `pg35` geomean `310.11 us`, `5.57x` PG, `1.52x` faster than pre-5.0) and Embedded `pg35` (`35/35` faster than PG 18.4) tables.
+
+### Fixed & Hardened
+
+- Resolved `clippy-no-new` findings across `src/protocol/postgres/server.rs` and `src/sql/explain_storage.rs`; full `handin5.full` gate green (`3,936/3,936` `--lib` tests, `213/213` integration tests, `46/46` doctests).
+
 ## [4.42.0] - 2026-11-17
 
 Upgrading from 4.41.x: read `docs/guides/upgrade.md` first. Standbys are rebuilt, a data

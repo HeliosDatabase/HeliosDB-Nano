@@ -1,6 +1,6 @@
 //! PostgreSQL wire protocol implementation
 //!
-//! This module implements the PostgreSQL wire protocol, allowing HeliosDB-Lite
+//! This module implements the PostgreSQL wire protocol, allowing HeliosDB Nano
 //! to accept connections from PostgreSQL clients (psql, pgAdmin, etc.).
 //!
 //! ## Features
@@ -87,6 +87,7 @@ mod dict_core_wire_tests;
 #[cfg(test)]
 mod partition_wire_tests;
 pub mod sessions;
+mod simple_fast;
 pub mod ssl;
 pub mod timeouts;
 #[cfg(test)]

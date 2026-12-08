@@ -41,6 +41,299 @@ pub use topk::TopKOperator;
 pub use window::WindowOperator;
 
 type IntRangeBounds = (Option<(i64, bool)>, Option<(i64, bool)>);
+type RecursiveBaseScanCacheMap = std::collections::HashMap<(String, Option<scan::ScanDecodeHint>), Arc<Vec<Tuple>>>;
+
+enum RecSideCol {
+    Base(usize),
+    Cte(usize),
+}
+
+enum RecursiveEquiProj {
+    Base(usize),
+    Cte(usize),
+    CteAddInt(usize, crate::Value),
+}
+
+struct RecursiveEquiStep {
+    base_rows: Vec<Tuple>,
+    base_index: std::collections::HashMap<i64, Vec<usize>>,
+    cte_key_idx: usize,
+    projections: Vec<RecursiveEquiProj>,
+}
+
+impl RecursiveEquiStep {
+    fn project_row(&self, base: &Tuple, cte: &Tuple) -> Result<Option<Tuple>> {
+        use crate::Value;
+        let mut values = Vec::with_capacity(self.projections.len());
+        for proj in &self.projections {
+            match proj {
+                RecursiveEquiProj::Base(idx) => {
+                    let Some(v) = base.values.get(*idx) else {
+                        return Ok(None);
+                    };
+                    values.push(v.clone());
+                }
+                RecursiveEquiProj::Cte(idx) => {
+                    let Some(v) = cte.values.get(*idx) else {
+                        return Ok(None);
+                    };
+                    values.push(v.clone());
+                }
+                RecursiveEquiProj::CteAddInt(idx, rhs) => {
+                    let Some(lhs) = cte.values.get(*idx) else {
+                        return Ok(None);
+                    };
+                    let sum = match (lhs, rhs) {
+                        (Value::Null, _) | (_, Value::Null) => Value::Null,
+                        (Value::Int4(a), Value::Int4(b)) => {
+                            let res = i64::from(*a) + i64::from(*b);
+                            i32::try_from(res).map_or(Value::Int8(res), Value::Int4)
+                        }
+                        (Value::Int8(a), Value::Int8(b)) => a
+                            .checked_add(*b)
+                            .map(Value::Int8)
+                            .ok_or_else(|| Error::query_execution("integer overflow: BIGINT addition"))?,
+                        (Value::Int4(a), Value::Int8(b)) => i64::from(*a)
+                            .checked_add(*b)
+                            .map(Value::Int8)
+                            .ok_or_else(|| Error::query_execution("integer overflow: BIGINT addition"))?,
+                        (Value::Int8(a), Value::Int4(b)) => a
+                            .checked_add(i64::from(*b))
+                            .map(Value::Int8)
+                            .ok_or_else(|| Error::query_execution("integer overflow: BIGINT addition"))?,
+                        (Value::Int2(a), Value::Int2(b)) => {
+                            let res = i32::from(*a) + i32::from(*b);
+                            i16::try_from(res).map_or(Value::Int4(res), Value::Int2)
+                        }
+                        (Value::Int2(a), Value::Int4(b)) | (Value::Int4(b), Value::Int2(a)) => {
+                            let res = i64::from(*a) + i64::from(*b);
+                            i32::try_from(res).map_or(Value::Int8(res), Value::Int4)
+                        }
+                        (Value::Int2(a), Value::Int8(b)) => i64::from(*a)
+                            .checked_add(*b)
+                            .map(Value::Int8)
+                            .ok_or_else(|| Error::query_execution("integer overflow: BIGINT addition"))?,
+                        (Value::Int8(a), Value::Int2(b)) => a
+                            .checked_add(i64::from(*b))
+                            .map(Value::Int8)
+                            .ok_or_else(|| Error::query_execution("integer overflow: BIGINT addition"))?,
+                        _ => return Ok(None),
+                    };
+                    values.push(sum);
+                }
+            }
+        }
+        Ok(Some(Tuple::new(values)))
+    }
+}
+
+#[derive(Default)]
+struct U64PassThruHasher(u64);
+
+impl std::hash::Hasher for U64PassThruHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+enum SeenBucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+struct RecursiveTupleDedup {
+    buckets: std::collections::HashMap<u64, SeenBucket, std::hash::BuildHasherDefault<U64PassThruHasher>>,
+}
+
+impl RecursiveTupleDedup {
+    fn new() -> Self {
+        Self {
+            buckets: std::collections::HashMap::with_hasher(
+                std::hash::BuildHasherDefault::<U64PassThruHasher>::default(),
+            ),
+        }
+    }
+
+    #[inline]
+    fn fx_mix(h: u64, word: u64) -> u64 {
+        (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
+    }
+
+    #[inline]
+    fn fx_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+        h = Self::fx_mix(h, bytes.len() as u64);
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            if let Some(dst) = buf.get_mut(..chunk.len()) {
+                dst.copy_from_slice(chunk);
+            }
+            h = Self::fx_mix(h, u64::from_le_bytes(buf));
+        }
+        h
+    }
+
+    fn hash_value(mut h: u64, val: &crate::Value) -> u64 {
+        use crate::Value;
+        match val {
+            Value::Null => Self::fx_mix(h, 0),
+            Value::Boolean(b) => Self::fx_mix(Self::fx_mix(h, 1), u64::from(*b)),
+            Value::Int2(i) => Self::fx_mix(Self::fx_mix(h, 2), i64::from(*i) as u64),
+            Value::Int4(i) => Self::fx_mix(Self::fx_mix(h, 2), i64::from(*i) as u64),
+            Value::Int8(i) => Self::fx_mix(Self::fx_mix(h, 2), *i as u64),
+            Value::Float4(f) => {
+                let f64_val = f64::from(*f);
+                let bits = if f64_val == 0.0 {
+                    0.0f64.to_bits()
+                } else if f64_val.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    f64_val.to_bits()
+                };
+                Self::fx_mix(Self::fx_mix(h, 5), bits)
+            }
+            Value::Float8(f) => {
+                let bits = if *f == 0.0 {
+                    0.0f64.to_bits()
+                } else if f.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    f.to_bits()
+                };
+                Self::fx_mix(Self::fx_mix(h, 5), bits)
+            }
+            Value::Numeric(s) => Self::fx_bytes(Self::fx_mix(h, 7), s.as_bytes()),
+            Value::String(s) => Self::fx_bytes(Self::fx_mix(h, 8), s.as_bytes()),
+            Value::Bytes(b) => Self::fx_bytes(Self::fx_mix(h, 9), b),
+            Value::Uuid(u) => Self::fx_bytes(Self::fx_mix(h, 10), u.as_bytes()),
+            Value::Timestamp(ts) => {
+                Self::fx_mix(Self::fx_mix(h, 11), ts.timestamp_nanos_opt().unwrap_or_default() as u64)
+            }
+            Value::Date(d) => Self::fx_bytes(Self::fx_mix(h, 12), d.to_string().as_bytes()),
+            Value::Time(t) => Self::fx_bytes(Self::fx_mix(h, 13), t.to_string().as_bytes()),
+            Value::Interval(us) => Self::fx_mix(Self::fx_mix(h, 14), *us as u64),
+            Value::Json(j) => Self::fx_bytes(Self::fx_mix(h, 15), j.to_string().as_bytes()),
+            Value::Array(arr) => {
+                h = Self::fx_mix(Self::fx_mix(h, 16), arr.len() as u64);
+                for item in arr {
+                    h = Self::hash_value(h, item);
+                }
+                h
+            }
+            Value::Vector(v) => {
+                h = Self::fx_mix(Self::fx_mix(h, 17), v.len() as u64);
+                for f in v {
+                    let bits = if *f == 0.0 {
+                        0.0f32.to_bits()
+                    } else if f.is_nan() {
+                        0x7fc0_0000
+                    } else {
+                        f.to_bits()
+                    };
+                    h = Self::fx_mix(h, u64::from(bits));
+                }
+                h
+            }
+            Value::DictRef { dict_id } => Self::fx_mix(Self::fx_mix(h, 18), u64::from(*dict_id)),
+            Value::CasRef { hash } => Self::fx_bytes(Self::fx_mix(h, 19), hash),
+            Value::ColumnarRef => Self::fx_mix(h, 20),
+        }
+    }
+
+    fn hash_tuple(t: &Tuple) -> u64 {
+        let mut h = t.values.len() as u64;
+        for v in &t.values {
+            h = Self::hash_value(h, v);
+        }
+        h
+    }
+
+    fn value_eq(a: &crate::Value, b: &crate::Value) -> bool {
+        use crate::Value;
+        match (a, b) {
+            (Value::Float4(x), Value::Float4(y)) => (x.is_nan() && y.is_nan()) || x == y,
+            (Value::Float8(x), Value::Float8(y)) => (x.is_nan() && y.is_nan()) || x == y,
+            (Value::Float4(x), Value::Float8(y)) => {
+                let xf = f64::from(*x);
+                (xf.is_nan() && y.is_nan()) || xf == *y
+            }
+            (Value::Float8(x), Value::Float4(y)) => {
+                let yf = f64::from(*y);
+                (x.is_nan() && yf.is_nan()) || *x == yf
+            }
+            (Value::Int2(x), Value::Int2(y)) => x == y,
+            (Value::Int2(x), Value::Int4(y)) => i32::from(*x) == *y,
+            (Value::Int2(x), Value::Int8(y)) => i64::from(*x) == *y,
+            (Value::Int4(x), Value::Int2(y)) => *x == i32::from(*y),
+            (Value::Int4(x), Value::Int4(y)) => x == y,
+            (Value::Int4(x), Value::Int8(y)) => i64::from(*x) == *y,
+            (Value::Int8(x), Value::Int2(y)) => *x == i64::from(*y),
+            (Value::Int8(x), Value::Int4(y)) => *x == i64::from(*y),
+            (Value::Int8(x), Value::Int8(y)) => x == y,
+            (Value::Array(x), Value::Array(y)) => {
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(xi, yi)| Self::value_eq(xi, yi))
+            }
+            (Value::Vector(x), Value::Vector(y)) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .zip(y.iter())
+                        .all(|(xi, yi)| (xi.is_nan() && yi.is_nan()) || xi == yi)
+            }
+            _ => std::mem::discriminant(a) == std::mem::discriminant(b) && a == b,
+        }
+    }
+
+    fn tuple_eq(a: &Tuple, b: &Tuple) -> bool {
+        a.values.len() == b.values.len() && a.values.iter().zip(&b.values).all(|(x, y)| Self::value_eq(x, y))
+    }
+
+    /// Returns `true` if `tuple` was not previously seen, registering `all_idx` (its index in `all_tuples`).
+    fn insert(&mut self, all_tuples: &[Tuple], tuple: &Tuple, all_idx: usize) -> bool {
+        let h = Self::hash_tuple(tuple);
+        match self.buckets.entry(h) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(SeenBucket::One(all_idx));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => match o.get_mut() {
+                SeenBucket::One(existing_idx) => {
+                    if all_tuples
+                        .get(*existing_idx)
+                        .is_some_and(|existing| Self::tuple_eq(existing, tuple))
+                    {
+                        false
+                    } else {
+                        let prev = *existing_idx;
+                        *o.into_mut() = SeenBucket::Many(vec![prev, all_idx]);
+                        true
+                    }
+                }
+                SeenBucket::Many(indices) => {
+                    if indices.iter().any(|&idx| {
+                        all_tuples
+                            .get(idx)
+                            .is_some_and(|existing| Self::tuple_eq(existing, tuple))
+                    }) {
+                        false
+                    } else {
+                        indices.push(all_idx);
+                        true
+                    }
+                }
+            },
+        }
+    }
+}
 
 /// Create a schema for COUNT(*) fast path results (single Int8 column).
 fn count_star_schema() -> Arc<Schema> {
@@ -861,6 +1154,10 @@ pub struct Executor<'a> {
     /// `execute_with_columns`: scans of a listed table need only materialize the
     /// columns the plan can read. Missing table = full decode.
     scan_decode_hints: Vec<(String, scan::ScanDecodeHint)>,
+    /// Short-lived base-table scan cache active only inside a `WITH RECURSIVE`
+    /// fixpoint loop on autocommit main-branch queries so unchanged lookup
+    /// tables aren't re-scanned from RocksDB on every recursive depth.
+    recursive_base_scan_cache: std::cell::RefCell<Option<RecursiveBaseScanCacheMap>>,
 }
 
 impl<'a> Executor<'a> {
@@ -873,6 +1170,7 @@ impl<'a> Executor<'a> {
             transaction: None,
             cte_context: std::collections::HashMap::new(),
             scan_decode_hints: Vec::new(),
+            recursive_base_scan_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -885,6 +1183,32 @@ impl<'a> Executor<'a> {
             transaction: None,
             cte_context: std::collections::HashMap::new(),
             scan_decode_hints: Vec::new(),
+            recursive_base_scan_cache: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn recursive_scan_cache_active(&self) -> bool {
+        self.recursive_base_scan_cache.borrow().is_some()
+    }
+
+    pub(crate) fn lookup_recursive_scan_cache(
+        &self,
+        table: &str,
+        hint: Option<&scan::ScanDecodeHint>,
+    ) -> Option<Arc<Vec<Tuple>>> {
+        let cache_ref = self.recursive_base_scan_cache.borrow();
+        let cache = cache_ref.as_ref()?;
+        cache.get(&(table.to_string(), hint.cloned())).map(Arc::clone)
+    }
+
+    pub(crate) fn store_recursive_scan_cache(
+        &self,
+        table: &str,
+        hint: Option<&scan::ScanDecodeHint>,
+        tuples: Arc<Vec<Tuple>>,
+    ) {
+        if let Some(ref mut cache) = *self.recursive_base_scan_cache.borrow_mut() {
+            cache.insert((table.to_string(), hint.cloned()), tuples);
         }
     }
 
@@ -1167,6 +1491,37 @@ impl<'a> Executor<'a> {
         };
         let single_key_nulls_first = single_range_sort.as_ref().map(|(_, _, nf)| *nf);
 
+        let (stripped_isnull_exprs, stripped_isnull_asc, stripped_nullable_wrapper) = if sort_exprs
+            .iter()
+            .any(|e| matches!(e, crate::sql::LogicalExpr::IsNull { is_null: true, .. }))
+        {
+            let mut exprs_out = Vec::with_capacity(sort_exprs.len());
+            let mut asc_out = Vec::with_capacity(asc.len());
+            let mut removed_any = false;
+            let mut idx = 0usize;
+            while let (Some(expr), Some(&dir)) = (sort_exprs.get(idx), asc.get(idx)) {
+                if let crate::sql::LogicalExpr::IsNull {
+                    expr: inner,
+                    is_null: true,
+                } = expr
+                {
+                    if sort_exprs.get(idx + 1) == Some(inner.as_ref())
+                        && matches!(inner.as_ref(), crate::sql::LogicalExpr::Column { .. })
+                    {
+                        removed_any = true;
+                        idx += 1;
+                        continue;
+                    }
+                }
+                exprs_out.push(expr.clone());
+                asc_out.push(dir);
+                idx += 1;
+            }
+            (exprs_out, asc_out, removed_any)
+        } else {
+            (sort_exprs.clone(), asc.clone(), false)
+        };
+
         let spec_input = if project_wrap.is_some() { input } else { sort_input };
         let (effective_sort_exprs, effective_asc) = if sort_exprs
             .iter()
@@ -1227,6 +1582,17 @@ impl<'a> Executor<'a> {
         } else {
             (sort_exprs, asc)
         };
+        if stripped_nullable_wrapper && (1..=2).contains(&stripped_isnull_exprs.len()) {
+            if let Some((perm_spec, perm_pred)) =
+                self.direct_topk_project_spec_with_range(spec_input, &stripped_isnull_exprs)?
+            {
+                if let Some(op) =
+                    self.try_smfi_order_perm_topk(storage, &perm_spec, &stripped_isnull_asc, perm_pred, limit, offset)?
+                {
+                    return Ok(Some(op));
+                }
+            }
+        }
         let resolved_spec = match self.direct_topk_project_spec_with_range(spec_input, &effective_sort_exprs)? {
             Some(pair) => Some((pair, effective_asc.clone(), single_key_nulls_first)),
             None => {
@@ -1245,6 +1611,11 @@ impl<'a> Executor<'a> {
         if let Some(((spec, range_predicate), resolved_asc, resolved_nulls_first)) = resolved_spec {
             if self.txn_forces_slow_reads_for_table(&spec.table_name) {
                 return Ok(None);
+            }
+            if let Some(op) =
+                self.try_smfi_order_perm_topk(storage, &spec, &resolved_asc, range_predicate, limit, offset)?
+            {
+                return Ok(Some(op));
             }
             if let Some(predicate) = range_predicate {
                 if !scan::index_range_fast_path_disabled()
@@ -1313,6 +1684,205 @@ impl<'a> Executor<'a> {
         }
 
         Ok(None)
+    }
+
+    /// Constant-time `O(1)` deep `OFFSET` and `O(log N)` tuple-keyset pagination over SMFI's
+    /// epoch-validated sorted `(col0, col1, row_id)` permutation cache.
+    fn try_smfi_order_perm_topk(
+        &self,
+        storage: &crate::storage::StorageEngine,
+        spec: &DirectTopKProjectSpec,
+        resolved_asc: &[bool],
+        range_predicate: Option<&crate::sql::LogicalExpr>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Option<Box<dyn PhysicalOperator>>> {
+        use crate::sql::{BinaryOperator, LogicalExpr};
+
+        if storage.is_branch_active() || storage.has_uncommitted_writes_for_table(&spec.table_name) {
+            return Ok(None);
+        }
+        if limit == 0 {
+            let input: Box<dyn PhysicalOperator> =
+                Box::new(MaterializedOperator::new(Vec::new(), Arc::clone(&spec.output_schema)));
+            return Ok(Some(Box::new(
+                LimitOperator::new(input, 0, 0).with_timeout(self.timeout_ctx.clone()),
+            )));
+        }
+
+        let (col0, col1, uniform_asc) = match (spec.sort_columns.as_slice(), resolved_asc) {
+            ([c0], [a0]) => (*c0, None, *a0),
+            ([c0, c1], [a0, a1]) if a0 == a1 => (*c0, Some(*c1), *a0),
+            _ => return Ok(None),
+        };
+
+        if let Some(pred) = range_predicate {
+            let Some(c1) = col1 else {
+                return Ok(None);
+            };
+            let LogicalExpr::BinaryExpr { left, op, right } = pred else {
+                return Ok(None);
+            };
+            let (LogicalExpr::Tuple { items: l_items }, LogicalExpr::Tuple { items: r_items }) =
+                (left.as_ref(), right.as_ref())
+            else {
+                return Ok(None);
+            };
+            let ((b0, b1), eff_op) = match (l_items.as_slice(), r_items.as_slice()) {
+                ([lc0, lc1], [rb0, rb1])
+                    if direct_expr_column_index(&spec.scan_schema, lc0) == Some(col0)
+                        && direct_expr_column_index(&spec.scan_schema, lc1) == Some(c1) =>
+                {
+                    ((rb0, rb1), *op)
+                }
+                ([lb0, lb1], [rc0, rc1])
+                    if direct_expr_column_index(&spec.scan_schema, rc0) == Some(col0)
+                        && direct_expr_column_index(&spec.scan_schema, rc1) == Some(c1) =>
+                {
+                    let flipped = match op {
+                        BinaryOperator::Gt => BinaryOperator::Lt,
+                        BinaryOperator::GtEq => BinaryOperator::LtEq,
+                        BinaryOperator::Lt => BinaryOperator::Gt,
+                        BinaryOperator::LtEq => BinaryOperator::GtEq,
+                        _ => return Ok(None),
+                    };
+                    ((lb0, lb1), flipped)
+                }
+                _ => return Ok(None),
+            };
+            if !matches!(
+                (uniform_asc, eff_op),
+                (true, BinaryOperator::Gt | BinaryOperator::GtEq) | (false, BinaryOperator::Lt | BinaryOperator::LtEq)
+            ) {
+                return Ok(None);
+            }
+            if Self::expr_contains_subquery(b0) || Self::expr_contains_subquery(b1) {
+                return Ok(None);
+            }
+            let evaluator =
+                crate::sql::Evaluator::with_parameters(Arc::new(Schema::new(Vec::new())), self.parameters.clone());
+            let empty = crate::Tuple::new(Vec::new());
+            let eval_bound_i64 = |expr: &LogicalExpr| -> Option<i64> {
+                match evaluator.evaluate(expr, &empty).ok()? {
+                    crate::Value::Int2(v) => Some(i64::from(v)),
+                    crate::Value::Int4(v) => Some(i64::from(v)),
+                    crate::Value::Int8(v) => Some(v),
+                    _ => None,
+                }
+            };
+            let (Some(v0), Some(v1)) = (eval_bound_i64(b0), eval_bound_i64(b1)) else {
+                return Ok(None);
+            };
+            let Some(entries) = storage.implicit_smfi().get_or_build_order_perm(
+                storage,
+                &spec.table_name,
+                &spec.scan_schema,
+                col0,
+                Some(c1),
+                true,
+            )?
+            else {
+                return Ok(None);
+            };
+            let tuples_opt = if uniform_asc {
+                let start_base = match eff_op {
+                    BinaryOperator::Gt => entries.partition_point(|e| (e.key0, e.key1) <= (v0, v1)),
+                    BinaryOperator::GtEq => entries.partition_point(|e| (e.key0, e.key1) < (v0, v1)),
+                    _ => return Ok(None),
+                };
+                let start = start_base.saturating_add(offset);
+                storage.materialize_order_perm_tuples(
+                    &spec.table_name,
+                    &spec.scan_schema,
+                    &spec.output_columns,
+                    col0,
+                    Some(c1),
+                    &entries,
+                    start,
+                    limit,
+                    false,
+                )?
+            } else {
+                let bound_end = match eff_op {
+                    BinaryOperator::Lt => entries.partition_point(|e| (e.key0, e.key1) < (v0, v1)),
+                    BinaryOperator::LtEq => entries.partition_point(|e| (e.key0, e.key1) <= (v0, v1)),
+                    _ => return Ok(None),
+                };
+                let hi = bound_end.saturating_sub(offset);
+                let lo = hi.saturating_sub(limit);
+                let take = hi.saturating_sub(lo);
+                storage.materialize_order_perm_tuples(
+                    &spec.table_name,
+                    &spec.scan_schema,
+                    &spec.output_columns,
+                    col0,
+                    Some(c1),
+                    &entries,
+                    lo,
+                    take,
+                    true,
+                )?
+            };
+            let Some(tuples) = tuples_opt else {
+                return Ok(None);
+            };
+            let input: Box<dyn PhysicalOperator> =
+                Box::new(MaterializedOperator::new(tuples, Arc::clone(&spec.output_schema)));
+            return Ok(Some(Box::new(
+                LimitOperator::new(input, limit, 0).with_timeout(self.timeout_ctx.clone()),
+            )));
+        }
+
+        let force_build = offset >= 32;
+        let Some(entries) = storage.implicit_smfi().get_or_build_order_perm(
+            storage,
+            &spec.table_name,
+            &spec.scan_schema,
+            col0,
+            col1,
+            force_build,
+        )?
+        else {
+            return Ok(None);
+        };
+        let tuples_opt = if uniform_asc {
+            storage.materialize_order_perm_tuples(
+                &spec.table_name,
+                &spec.scan_schema,
+                &spec.output_columns,
+                col0,
+                col1,
+                &entries,
+                offset,
+                limit,
+                false,
+            )?
+        } else if offset >= entries.len() {
+            Some(Vec::new())
+        } else {
+            let hi = entries.len() - offset;
+            let lo = hi.saturating_sub(limit);
+            let take = hi.saturating_sub(lo);
+            storage.materialize_order_perm_tuples(
+                &spec.table_name,
+                &spec.scan_schema,
+                &spec.output_columns,
+                col0,
+                col1,
+                &entries,
+                lo,
+                take,
+                true,
+            )?
+        };
+        let Some(tuples) = tuples_opt else {
+            return Ok(None);
+        };
+        let input: Box<dyn PhysicalOperator> =
+            Box::new(MaterializedOperator::new(tuples, Arc::clone(&spec.output_schema)));
+        Ok(Some(Box::new(
+            LimitOperator::new(input, limit, 0).with_timeout(self.timeout_ctx.clone()),
+        )))
     }
 
     /// R4.4: detection half of the ordered-index top-k fast path — decides
@@ -1672,6 +2242,89 @@ impl<'a> Executor<'a> {
             owned_merged_caller_hint.as_ref().or(owned_proj_hint.as_ref())
         };
         let sort_col_nullable = schema.columns.get(col_idx).is_none_or(|c| c.nullable && !c.primary_key);
+
+        if offset > 0 && residual.is_none() && !sort_col_nullable && limit != usize::MAX {
+            let row_ids = art.index_range_scan_row_ids_offset_limit(
+                &index_name,
+                lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                ascending,
+                offset,
+                limit,
+            );
+            let mut ordered: Option<Vec<Tuple>> = None;
+            let batch_cols_opt = (self.transaction().is_none() && !storage.is_branch_active())
+                .then(|| match decode_hint {
+                    Some(scan::ScanDecodeHint::Columns(cols)) => Some(std::borrow::Cow::Borrowed(cols.as_slice())),
+                    Some(scan::ScanDecodeHint::Prefix(plen)) if *plen < schema.columns.len() => {
+                        Some(std::borrow::Cow::Owned((0..*plen).collect::<Vec<usize>>()))
+                    }
+                    _ => None,
+                })
+                .flatten();
+            if let Some(cols) = batch_cols_opt {
+                let batch_tuples = storage.get_rows_by_ids_projected_batch(
+                    table_name,
+                    &row_ids,
+                    schema.as_ref(),
+                    Some(cols.as_ref()),
+                    None,
+                )?;
+                let mut collected = Vec::with_capacity(row_ids.len());
+                for t_opt in batch_tuples {
+                    if let Some(t) = t_opt {
+                        collected.push(t);
+                    }
+                }
+                if collected.len() == row_ids.len() {
+                    ordered = Some(collected);
+                }
+            } else {
+                let mut collected = Vec::with_capacity(row_ids.len());
+                for &rid in &row_ids {
+                    let tuple_opt = match decode_hint {
+                        Some(hint) => {
+                            scan::fetch_row_with_decode_hint(storage, table_name, rid, schema.as_ref(), Some(hint))?
+                        }
+                        None => storage.get_row_by_id(table_name, rid, schema.as_ref())?,
+                    };
+                    if let Some(t) = tuple_opt {
+                        collected.push(t);
+                    }
+                }
+                if collected.len() == row_ids.len() {
+                    ordered = Some(collected);
+                }
+            }
+            if let Some(ordered_rows) = ordered {
+                let scan_op: Box<dyn PhysicalOperator> = Box::new(
+                    scan::ScanOperator::new(
+                        table_name.clone(),
+                        actual_schema,
+                        projection.clone(),
+                        ordered_rows,
+                        self.parameters.clone(),
+                    )
+                    .with_timeout(self.timeout_ctx.clone()),
+                );
+                let after_project: Box<dyn PhysicalOperator> = match project_wrap {
+                    Some((exprs, aliases, _, _)) => {
+                        let materialised: Vec<crate::sql::LogicalExpr> = exprs
+                            .iter()
+                            .map(|e| self.materialize_subqueries(e))
+                            .collect::<Result<Vec<_>>>()?;
+                        Box::new(
+                            ProjectOperator::new(scan_op, materialised, aliases, false, self.parameters.clone())
+                                .with_timeout(self.timeout_ctx.clone()),
+                        )
+                    }
+                    None => scan_op,
+                };
+                return Ok(Some(Box::new(
+                    LimitOperator::new(after_project, limit, 0).with_timeout(self.timeout_ctx.clone()),
+                )));
+            }
+        }
 
         let k_target = limit.saturating_add(offset);
         let total = entry_count as usize;
@@ -2563,9 +3216,20 @@ impl<'a> Executor<'a> {
                 if output_schema.columns.len() != output_columns.len() {
                     return Ok(None);
                 }
-                let Some(sort_columns) = resolve_sort_columns_to_base(sort_exprs, &output_schema, &output_columns)
-                else {
-                    return Ok(None);
+                let sort_columns = if matches!(inner.as_ref(), LogicalPlan::Sort { .. }) {
+                    let mut cols = Vec::with_capacity(sort_exprs.len());
+                    for expr in sort_exprs {
+                        let Some(idx) = direct_expr_column_index(&scan_schema, expr) else {
+                            return Ok(None);
+                        };
+                        cols.push(idx);
+                    }
+                    cols
+                } else {
+                    let Some(cols) = resolve_sort_columns_to_base(sort_exprs, &output_schema, &output_columns) else {
+                        return Ok(None);
+                    };
+                    cols
                 };
                 Ok(Some((
                     DirectTopKProjectSpec {
@@ -3467,6 +4131,117 @@ impl<'a> Executor<'a> {
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::LockRows { input, .. } => Self::plan_has_free_outer_ref(input, outer),
             _ => false,
+        }
+    }
+
+    /// True if `plan` scans or references `cte_name` anywhere (including nested
+    /// joins, set operations, CTEs, or subquery expressions). Conservatively returns
+    /// `true` on unrecognized plan/expr variants so recursive anchor splitting stays sound.
+    fn expr_references_cte_name(expr: &crate::sql::LogicalExpr, cte_name: &str) -> bool {
+        use crate::sql::LogicalExpr as E;
+        match expr {
+            E::Exists { subquery, .. } | E::ScalarSubquery { subquery } | E::InSubquery { subquery, .. } => {
+                Self::plan_references_cte_name(subquery, cte_name)
+            }
+            E::BinaryExpr { left, right, .. } => {
+                Self::expr_references_cte_name(left, cte_name) || Self::expr_references_cte_name(right, cte_name)
+            }
+            E::UnaryExpr { expr, .. } | E::IsNull { expr, .. } | E::Cast { expr, .. } | E::InSet { expr, .. } => {
+                Self::expr_references_cte_name(expr, cte_name)
+            }
+            E::Between { expr, low, high, .. } => {
+                Self::expr_references_cte_name(expr, cte_name)
+                    || Self::expr_references_cte_name(low, cte_name)
+                    || Self::expr_references_cte_name(high, cte_name)
+            }
+            E::InList { expr, list, .. } => {
+                Self::expr_references_cte_name(expr, cte_name)
+                    || list.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
+            }
+            E::ScalarFunction { args, .. } | E::AggregateFunction { args, .. } => {
+                args.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
+            }
+            E::Case {
+                expr,
+                when_then,
+                else_result,
+            } => {
+                expr.as_ref()
+                    .is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
+                    || when_then.iter().any(|(w, t)| {
+                        Self::expr_references_cte_name(w, cte_name) || Self::expr_references_cte_name(t, cte_name)
+                    })
+                    || else_result
+                        .as_ref()
+                        .is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
+            }
+            E::Column { .. } | E::BoundColumn { .. } | E::Literal(_) | E::Parameter { .. } | E::Wildcard => false,
+            _ => true,
+        }
+    }
+
+    fn plan_references_cte_name(plan: &LogicalPlan, cte_name: &str) -> bool {
+        match plan {
+            LogicalPlan::Scan { table_name, .. } => table_name == cte_name,
+            LogicalPlan::FilteredScan {
+                table_name, predicate, ..
+            } => {
+                table_name == cte_name
+                    || predicate
+                        .as_ref()
+                        .is_some_and(|p| Self::expr_references_cte_name(p, cte_name))
+            }
+            LogicalPlan::DualScan | LogicalPlan::SystemView { .. } => false,
+            LogicalPlan::Filter { input, predicate } => {
+                Self::plan_references_cte_name(input, cte_name) || Self::expr_references_cte_name(predicate, cte_name)
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                distinct_on,
+                ..
+            } => {
+                Self::plan_references_cte_name(input, cte_name)
+                    || exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
+                    || distinct_on
+                        .as_ref()
+                        .is_some_and(|es| es.iter().any(|e| Self::expr_references_cte_name(e, cte_name)))
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                Self::plan_references_cte_name(input, cte_name)
+                    || group_by.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
+                    || aggr_exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
+                    || having
+                        .as_ref()
+                        .is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
+            }
+            LogicalPlan::Sort { input, exprs, .. } => {
+                Self::plan_references_cte_name(input, cte_name)
+                    || exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
+            }
+            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+                Self::plan_references_cte_name(input, cte_name)
+            }
+            LogicalPlan::Join { left, right, on, .. } => {
+                Self::plan_references_cte_name(left, cte_name)
+                    || Self::plan_references_cte_name(right, cte_name)
+                    || on.as_ref().is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
+            }
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                Self::plan_references_cte_name(left, cte_name) || Self::plan_references_cte_name(right, cte_name)
+            }
+            LogicalPlan::With { ctes, query, .. } => {
+                Self::plan_references_cte_name(query, cte_name)
+                    || ctes.iter().any(|(_, p, _)| Self::plan_references_cte_name(p, cte_name))
+            }
+            _ => true,
         }
     }
 
@@ -4492,20 +5267,298 @@ impl<'a> Executor<'a> {
         // Spec R5.6: decodes by the plan's layout; refused if the table has another.
         let now = storage.catalog().get_table_schema(table_name)?;
         scan::refuse_plan_of_another_layout(storage, table_name, &storage_table_name, schema, &now)?;
-        let Some(mut tuples) = storage.try_aggregate_row_columns(
+        let simple_having = self.simple_int_having_spec(having, aggr_exprs);
+        let Some((mut tuples, having_applied)) = storage.try_aggregate_row_columns_with_having(
             &storage_table_name,
             schema,
             &group_indices,
             &aggregate_specs,
             &analyzed_predicates,
+            simple_having,
         )?
         else {
             return Ok(None);
         };
         Self::widen_cast_min_max_outputs(&mut tuples, group_by.len(), aggr_exprs, schema);
         let output_schema = AggregateOperator::output_schema(group_by, aggr_exprs, schema);
-        let tuples = self.apply_having_post_filter(tuples, &output_schema, having, aggr_exprs)?;
+        let tuples = if having_applied {
+            tuples
+        } else {
+            self.apply_having_post_filter(tuples, &output_schema, having, aggr_exprs)?
+        };
         Ok(Some(Box::new(MaterializedOperator::new(tuples, output_schema))))
+    }
+
+    fn simple_int_having_spec(
+        &self,
+        having: &Option<crate::sql::LogicalExpr>,
+        aggr_exprs: &[crate::sql::LogicalExpr],
+    ) -> Option<crate::storage::SimpleIntHavingSpec> {
+        use crate::sql::{BinaryOperator, LogicalExpr};
+        use crate::storage::SimpleIntHavingOp;
+        let LogicalExpr::BinaryExpr { left, op, right } = having.as_ref()? else {
+            return None;
+        };
+        let match_agg = |expr: &LogicalExpr| -> Option<usize> {
+            let LogicalExpr::AggregateFunction { fun, args, distinct } = expr else {
+                return None;
+            };
+            aggr_exprs.iter().position(|ae| {
+                matches!(
+                    ae,
+                    LogicalExpr::AggregateFunction { fun: af, args: aa, distinct: ad }
+                        if af == fun && aa == args && ad == distinct
+                )
+            })
+        };
+        let match_int = |expr: &LogicalExpr| -> Option<i64> {
+            match expr {
+                LogicalExpr::Literal(crate::Value::Int2(v)) => Some(i64::from(*v)),
+                LogicalExpr::Literal(crate::Value::Int4(v)) => Some(i64::from(*v)),
+                LogicalExpr::Literal(crate::Value::Int8(v)) => Some(*v),
+                LogicalExpr::Parameter { index } => match self.parameters.get(index.checked_sub(1)?)? {
+                    crate::Value::Int2(v) => Some(i64::from(*v)),
+                    crate::Value::Int4(v) => Some(i64::from(*v)),
+                    crate::Value::Int8(v) => Some(*v),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        if let (Some(idx), Some(rhs)) = (match_agg(left), match_int(right)) {
+            let h_op = match op {
+                BinaryOperator::Gt => SimpleIntHavingOp::Gt,
+                BinaryOperator::GtEq => SimpleIntHavingOp::Ge,
+                BinaryOperator::Lt => SimpleIntHavingOp::Lt,
+                BinaryOperator::LtEq => SimpleIntHavingOp::Le,
+                BinaryOperator::Eq => SimpleIntHavingOp::Eq,
+                _ => return None,
+            };
+            return Some((idx, h_op, rhs));
+        }
+        if let (Some(rhs), Some(idx)) = (match_int(left), match_agg(right)) {
+            let h_op = match op {
+                BinaryOperator::Gt => SimpleIntHavingOp::Lt,
+                BinaryOperator::GtEq => SimpleIntHavingOp::Le,
+                BinaryOperator::Lt => SimpleIntHavingOp::Gt,
+                BinaryOperator::LtEq => SimpleIntHavingOp::Ge,
+                BinaryOperator::Eq => SimpleIntHavingOp::Eq,
+                _ => return None,
+            };
+            return Some((idx, h_op, rhs));
+        }
+        None
+    }
+
+    fn try_prepare_recursive_equi_step(
+        &mut self,
+        step_plan: &LogicalPlan,
+        cte_name: &str,
+        cte_schema: &Schema,
+    ) -> Result<Option<RecursiveEquiStep>> {
+        use crate::sql::{BinaryOperator, JoinType, LogicalExpr};
+
+        if self.storage.is_some_and(|s| s.is_branch_active()) {
+            return Ok(None);
+        }
+        let LogicalPlan::Project {
+            input,
+            exprs,
+            distinct: false,
+            distinct_on: None,
+            ..
+        } = step_plan
+        else {
+            return Ok(None);
+        };
+        let LogicalPlan::Join {
+            left,
+            right,
+            join_type: JoinType::Inner,
+            on: Some(condition),
+            lateral: false,
+        } = input.as_ref()
+        else {
+            return Ok(None);
+        };
+
+        let extract_rec_base =
+            |side: &LogicalPlan| -> Option<(String, Option<String>, Arc<Schema>, Option<Vec<usize>>)> {
+                match side {
+                    LogicalPlan::Scan {
+                        table_name,
+                        alias,
+                        schema,
+                        projection,
+                        as_of: None,
+                    } => Some((
+                        table_name.clone(),
+                        alias.clone(),
+                        Arc::clone(schema),
+                        projection.clone(),
+                    )),
+                    _ => None,
+                }
+            };
+        let (l_tbl, l_alias, l_schema, l_proj) = match extract_rec_base(left) {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let (r_tbl, r_alias, _r_schema, r_proj) = match extract_rec_base(right) {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+
+        let (base_plan, base_table, base_alias, base_schema, base_proj, cte_alias) = if r_tbl
+            .eq_ignore_ascii_case(cte_name)
+            && r_proj.is_none()
+            && !l_tbl.eq_ignore_ascii_case(cte_name)
+            && self.get_cte(&l_tbl).is_none()
+        {
+            (left.as_ref(), l_tbl, l_alias, l_schema, l_proj, r_alias)
+        } else if l_tbl.eq_ignore_ascii_case(cte_name)
+            && l_proj.is_none()
+            && !r_tbl.eq_ignore_ascii_case(cte_name)
+            && self.get_cte(&r_tbl).is_none()
+        {
+            (right.as_ref(), r_tbl, r_alias, _r_schema, r_proj, l_alias)
+        } else {
+            return Ok(None);
+        };
+
+        let LogicalExpr::BinaryExpr {
+            left: cond_l,
+            op: BinaryOperator::Eq,
+            right: cond_r,
+        } = condition
+        else {
+            return Ok(None);
+        };
+        let (
+            LogicalExpr::Column {
+                table: cl_t,
+                name: cl_n,
+            },
+            LogicalExpr::Column {
+                table: cr_t,
+                name: cr_n,
+            },
+        ) = (cond_l.as_ref(), cond_r.as_ref())
+        else {
+            return Ok(None);
+        };
+
+        let base_source = base_alias.as_deref().unwrap_or(base_table.as_str());
+        let base_full_src = scan::schema_with_source(&base_schema, base_source, &base_table);
+        let base_op_schema = match &base_proj {
+            Some(indices) => Arc::new(Schema {
+                columns: indices
+                    .iter()
+                    .filter_map(|&i| base_full_src.columns.get(i).cloned())
+                    .collect(),
+            }),
+            None => Arc::new(base_full_src),
+        };
+        let cte_source = cte_alias.as_deref().unwrap_or(cte_name);
+        let cte_op_schema = scan::schema_with_source(cte_schema, cte_source, cte_name);
+
+        let resolve_side = |qual: Option<&str>, name: &str| -> Option<RecSideCol> {
+            let b_idx = match qual {
+                Some(q) => base_op_schema.get_qualified_column_index(Some(q), name),
+                None => base_op_schema.columns.iter().position(|c| c.name == name),
+            };
+            let c_idx = match qual {
+                Some(q) => cte_op_schema.get_qualified_column_index(Some(q), name),
+                None => cte_op_schema.columns.iter().position(|c| c.name == name),
+            };
+            match (b_idx, c_idx) {
+                (Some(idx), None) => Some(RecSideCol::Base(idx)),
+                (None, Some(idx)) => Some(RecSideCol::Cte(idx)),
+                _ => None,
+            }
+        };
+
+        let (base_key_idx, cte_key_idx) =
+            match (resolve_side(cl_t.as_deref(), cl_n), resolve_side(cr_t.as_deref(), cr_n)) {
+                (Some(RecSideCol::Base(b)), Some(RecSideCol::Cte(c)))
+                | (Some(RecSideCol::Cte(c)), Some(RecSideCol::Base(b))) => (b, c),
+                _ => return Ok(None),
+            };
+
+        let is_int_dtype = |dt: &crate::DataType| {
+            matches!(
+                dt,
+                crate::DataType::Int2 | crate::DataType::Int4 | crate::DataType::Int8
+            )
+        };
+        if !base_op_schema
+            .columns
+            .get(base_key_idx)
+            .is_some_and(|c| is_int_dtype(&c.data_type))
+            || !cte_op_schema
+                .columns
+                .get(cte_key_idx)
+                .is_some_and(|c| is_int_dtype(&c.data_type))
+        {
+            return Ok(None);
+        }
+
+        let mut projections = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            match expr {
+                LogicalExpr::Column { table, name } => match resolve_side(table.as_deref(), name) {
+                    Some(RecSideCol::Base(idx)) => projections.push(RecursiveEquiProj::Base(idx)),
+                    Some(RecSideCol::Cte(idx)) => projections.push(RecursiveEquiProj::Cte(idx)),
+                    None => return Ok(None),
+                },
+                LogicalExpr::BinaryExpr {
+                    left: add_l,
+                    op: BinaryOperator::Plus,
+                    right: add_r,
+                } => {
+                    let (col_expr, lit_val) = match (add_l.as_ref(), add_r.as_ref()) {
+                        (LogicalExpr::Column { table, name }, LogicalExpr::Literal(v)) => ((table, name), v),
+                        (LogicalExpr::Literal(v), LogicalExpr::Column { table, name }) => ((table, name), v),
+                        _ => return Ok(None),
+                    };
+                    if !matches!(
+                        lit_val,
+                        crate::Value::Int2(_) | crate::Value::Int4(_) | crate::Value::Int8(_)
+                    ) {
+                        return Ok(None);
+                    }
+                    let Some(RecSideCol::Cte(idx)) = resolve_side(col_expr.0.as_deref(), col_expr.1) else {
+                        return Ok(None);
+                    };
+                    projections.push(RecursiveEquiProj::CteAddInt(idx, lit_val.clone()));
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        let mut base_op = self.plan_to_operator(base_plan)?;
+        let mut base_rows = Vec::new();
+        while let Some(tuple) = base_op.next()? {
+            base_rows.push(tuple);
+        }
+        let mut base_index: std::collections::HashMap<i64, Vec<usize>> =
+            std::collections::HashMap::with_capacity(base_rows.len());
+        for (pos, row) in base_rows.iter().enumerate() {
+            match row.values.get(base_key_idx) {
+                Some(crate::Value::Int2(v)) => base_index.entry(i64::from(*v)).or_default().push(pos),
+                Some(crate::Value::Int4(v)) => base_index.entry(i64::from(*v)).or_default().push(pos),
+                Some(crate::Value::Int8(v)) => base_index.entry(*v).or_default().push(pos),
+                Some(crate::Value::Null) => {}
+                _ => return Ok(None),
+            }
+        }
+
+        Ok(Some(RecursiveEquiStep {
+            base_rows,
+            base_index,
+            cte_key_idx,
+            projections,
+        }))
     }
 
     fn rowstore_aggregate_predicates_are_sql_safe(
@@ -6761,6 +7814,9 @@ impl<'a> Executor<'a> {
             }
             // GH#40: LISTEN / UNLISTEN / NOTIFY for the calling session.
             LogicalPlan::Notification(command) => {
+                if let Some(state) = crate::session_scoped_state_tls() {
+                    state.ensure_notify_txn_armed();
+                }
                 crate::notify::run_command(command)?;
                 Ok(Box::new(
                     ScanOperator::new(
@@ -6920,142 +7976,261 @@ impl<'a> Executor<'a> {
             | LogicalPlan::DropView { .. }
             | LogicalPlan::SystemView { .. } => phase3::handle_phase3_operation(self, plan),
             LogicalPlan::With { ctes, query, recursive } => {
-                // Materialize each CTE before executing the main query
-                // CTEs are stored in cte_context and looked up during table scans
-                for (cte_name, cte_plan, column_aliases) in ctes {
-                    // Get the plan's schema and apply column aliases if present
-                    let original_schema = cte_plan.schema();
-                    let cte_schema = if let Some(aliases) = column_aliases {
-                        if aliases.len() == original_schema.columns.len() {
-                            // Rename columns using the aliases
-                            Arc::new(Schema::new(
+                // Materialize each CTE before executing the main query.
+                // CTEs are stored in cte_context and looked up during table scans.
+                let saved_hints = std::mem::take(&mut self.scan_decode_hints);
+                let res = (|| -> Result<Box<dyn PhysicalOperator>> {
+                    for (cte_name, cte_plan, column_aliases) in ctes {
+                        // Get the plan's schema and apply column aliases if present
+                        let original_schema = cte_plan.schema();
+                        let cte_schema = if let Some(aliases) = column_aliases {
+                            if aliases.len() == original_schema.columns.len() {
+                                // Rename columns using the aliases
+                                Arc::new(Schema::new(
+                                    original_schema
+                                        .columns
+                                        .iter()
+                                        .zip(aliases.iter())
+                                        .map(|(col, alias)| {
+                                            let mut new_col = col.clone();
+                                            new_col.name = alias.clone();
+                                            new_col
+                                        })
+                                        .collect(),
+                                ))
+                            } else {
                                 original_schema
-                                    .columns
-                                    .iter()
-                                    .zip(aliases.iter())
-                                    .map(|(col, alias)| {
-                                        let mut new_col = col.clone();
-                                        new_col.name = alias.clone();
-                                        new_col
-                                    })
-                                    .collect(),
-                            ))
+                            }
                         } else {
                             original_schema
-                        }
-                    } else {
-                        original_schema
-                    };
+                        };
 
-                    if *recursive {
-                        // Handle recursive CTE using iterative fixpoint evaluation
-                        // The CTE plan is typically a UNION ALL of:
-                        //   1. Base case (anchor term) - doesn't reference the CTE
-                        //   2. Recursive case - references the CTE itself
-                        //
-                        // Algorithm:
-                        // 1. Execute the full plan once to get initial results (base case)
-                        // 2. Loop: re-execute with current results as the CTE's value
-                        // 3. Stop when no new rows are produced
+                        if *recursive {
+                            const MAX_RECURSION_DEPTH: usize = 1000;
+                            const MAX_RECURSION_ROWS: usize = 5_000_000;
 
-                        const MAX_RECURSION_DEPTH: usize = 1000;
-                        // C12: cumulative materialized-row ceiling. The depth cap
-                        // alone doesn't bound memory — a wide fan-out (each level
-                        // multiplies rows) OOMs long before 1000 iterations. This
-                        // aborts such a runaway with a clear error instead.
-                        const MAX_RECURSION_ROWS: usize = 5_000_000;
+                            let dedup_recursive = !matches!(cte_plan.as_ref(), LogicalPlan::Union { all: true, .. });
+                            let mut all_tuples: Vec<Tuple> = Vec::new();
+                            let mut seen = RecursiveTupleDedup::new();
+                            let mut iteration = 0;
 
-                        let mut all_tuples: Vec<Tuple> = Vec::new();
-                        // C12: O(1) fixpoint dedup. The old `all_tuples.contains`
-                        // was O(n) per probe → O(n²) over the whole recursion; a
-                        // set keyed on the serialized row makes it O(1). The key
-                        // is the bincode encoding of the tuple (values + row_id),
-                        // which matches the previous `PartialEq`-based dedup.
-                        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-                        let mut iteration = 0;
+                            *self.recursive_base_scan_cache.borrow_mut() = Some(std::collections::HashMap::new());
+                            let rec_res = (|| -> Result<()> {
+                                let split_terms = match cte_plan.as_ref() {
+                                    LogicalPlan::Union { left, right, .. }
+                                        if !Self::plan_references_cte_name(left, cte_name) =>
+                                    {
+                                        Some((left.as_ref(), right.as_ref()))
+                                    }
+                                    _ => None,
+                                };
 
-                        let row_key = |t: &Tuple| -> Vec<u8> { bincode::serialize(t).unwrap_or_default() };
+                                self.add_cte(CteData {
+                                    name: cte_name.clone(),
+                                    tuples: Arc::new(Vec::new()),
+                                    schema: cte_schema.clone(),
+                                });
 
-                        // First iteration: register empty CTE, then execute to get base results
-                        self.add_cte(CteData {
-                            name: cte_name.clone(),
-                            tuples: Arc::new(vec![]),
-                            schema: cte_schema.clone(),
-                        });
+                                let (initial_plan, step_plan) = match split_terms {
+                                    Some((anchor, rec_term)) => (anchor, rec_term),
+                                    None => (cte_plan.as_ref(), cte_plan.as_ref()),
+                                };
 
-                        let mut cte_operator = self.plan_to_operator(cte_plan)?;
-                        let mut new_tuples = Vec::new();
-                        while let Some(tuple) = cte_operator.next()? {
-                            seen.insert(row_key(&tuple));
-                            new_tuples.push(tuple);
-                        }
+                                self.scan_decode_hints = scan::compute_scan_decode_hints(initial_plan);
+                                let mut cte_operator = self.plan_to_operator(initial_plan)?;
+                                let mut new_tuples = Vec::new();
+                                while let Some(tuple) = cte_operator.next()? {
+                                    let keep = if dedup_recursive {
+                                        let idx = all_tuples.len();
+                                        seen.insert(&all_tuples, &tuple, idx)
+                                    } else {
+                                        true
+                                    };
+                                    if keep {
+                                        all_tuples.push(tuple.clone());
+                                        new_tuples.push(tuple);
+                                        if all_tuples.len() > MAX_RECURSION_ROWS {
+                                            return Err(Error::query_execution(format!(
+                                                "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
+                                                cte_name, MAX_RECURSION_ROWS
+                                            )));
+                                        }
+                                    }
+                                }
 
-                        all_tuples.extend(new_tuples.clone());
+                                let step_hints = if split_terms.is_some() {
+                                    scan::compute_scan_decode_hints(step_plan)
+                                } else {
+                                    std::mem::take(&mut self.scan_decode_hints)
+                                };
+                                self.scan_decode_hints = step_hints;
 
-                        // Iterative loop: keep re-executing with the new results
-                        // until no new rows are produced (fixpoint)
-                        while !new_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
-                            iteration += 1;
+                                let fast_step = if split_terms.is_some() {
+                                    self.try_prepare_recursive_equi_step(step_plan, cte_name, &cte_schema)?
+                                } else {
+                                    None
+                                };
 
-                            // Update the CTE with the working table (new_tuples from last iteration)
+                                if let Some(ref pre_step) = fast_step {
+                                    let mut cur_tuples = std::mem::take(&mut new_tuples);
+                                    while !cur_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
+                                        if let Some(ref ctx) = self.timeout_ctx {
+                                            ctx.check_timeout()?;
+                                        }
+                                        iteration += 1;
+                                        let mut produced_any_overflow = false;
+                                        let mut next_tuples = Vec::new();
+                                        for cte_tuple in &cur_tuples {
+                                            let Some(cte_key) =
+                                                cte_tuple.values.get(pre_step.cte_key_idx).and_then(|v| match v {
+                                                    crate::Value::Int2(n) => Some(i64::from(*n)),
+                                                    crate::Value::Int4(n) => Some(i64::from(*n)),
+                                                    crate::Value::Int8(n) => Some(*n),
+                                                    _ => None,
+                                                })
+                                            else {
+                                                continue;
+                                            };
+                                            let Some(matches) = pre_step.base_index.get(&cte_key) else {
+                                                continue;
+                                            };
+                                            for &base_pos in matches {
+                                                let Some(base_tuple) = pre_step.base_rows.get(base_pos) else {
+                                                    continue;
+                                                };
+                                                let Some(tuple) = pre_step.project_row(base_tuple, cte_tuple)? else {
+                                                    produced_any_overflow = true;
+                                                    break;
+                                                };
+                                                let keep = if dedup_recursive {
+                                                    let idx = all_tuples.len();
+                                                    seen.insert(&all_tuples, &tuple, idx)
+                                                } else {
+                                                    true
+                                                };
+                                                if keep {
+                                                    all_tuples.push(tuple.clone());
+                                                    next_tuples.push(tuple);
+                                                    if all_tuples.len() > MAX_RECURSION_ROWS {
+                                                        return Err(Error::query_execution(format!(
+                                                            "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
+                                                            cte_name, MAX_RECURSION_ROWS
+                                                        )));
+                                                    }
+                                                }
+                                            }
+                                            if produced_any_overflow {
+                                                break;
+                                            }
+                                        }
+                                        if produced_any_overflow {
+                                            new_tuples = cur_tuples;
+                                            iteration -= 1;
+                                            break;
+                                        }
+                                        cur_tuples = next_tuples;
+                                    }
+                                    if iteration < MAX_RECURSION_DEPTH && !new_tuples.is_empty() {
+                                        while !new_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
+                                            iteration += 1;
+                                            self.add_cte(CteData {
+                                                name: cte_name.clone(),
+                                                tuples: Arc::new(std::mem::take(&mut new_tuples)),
+                                                schema: cte_schema.clone(),
+                                            });
+                                            let mut cte_operator = self.plan_to_operator(step_plan)?;
+                                            while let Some(tuple) = cte_operator.next()? {
+                                                let keep = if dedup_recursive {
+                                                    let idx = all_tuples.len();
+                                                    seen.insert(&all_tuples, &tuple, idx)
+                                                } else {
+                                                    true
+                                                };
+                                                if keep {
+                                                    all_tuples.push(tuple.clone());
+                                                    new_tuples.push(tuple);
+                                                    if all_tuples.len() > MAX_RECURSION_ROWS {
+                                                        return Err(Error::query_execution(format!(
+                                                            "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
+                                                            cte_name, MAX_RECURSION_ROWS
+                                                        )));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    while !new_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
+                                        iteration += 1;
+                                        self.add_cte(CteData {
+                                            name: cte_name.clone(),
+                                            tuples: Arc::new(std::mem::take(&mut new_tuples)),
+                                            schema: cte_schema.clone(),
+                                        });
+
+                                        let mut cte_operator = self.plan_to_operator(step_plan)?;
+                                        while let Some(tuple) = cte_operator.next()? {
+                                            let keep = if dedup_recursive {
+                                                let idx = all_tuples.len();
+                                                seen.insert(&all_tuples, &tuple, idx)
+                                            } else {
+                                                true
+                                            };
+                                            if keep {
+                                                all_tuples.push(tuple.clone());
+                                                new_tuples.push(tuple);
+                                                if all_tuples.len() > MAX_RECURSION_ROWS {
+                                                    return Err(Error::query_execution(format!(
+                                                        "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
+                                                        cte_name, MAX_RECURSION_ROWS
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if iteration >= MAX_RECURSION_DEPTH {
+                                    tracing::warn!(
+                                        "Recursive CTE '{}' reached maximum recursion depth {}",
+                                        cte_name,
+                                        MAX_RECURSION_DEPTH
+                                    );
+                                }
+                                Ok(())
+                            })();
+                            *self.recursive_base_scan_cache.borrow_mut() = None;
+                            rec_res?;
+
                             self.add_cte(CteData {
                                 name: cte_name.clone(),
-                                tuples: Arc::new(new_tuples.clone()),
-                                schema: cte_schema.clone(),
+                                tuples: Arc::new(all_tuples),
+                                schema: cte_schema,
                             });
-
-                            // Re-execute to get next iteration's results
+                        } else {
+                            // Non-recursive CTE: compute scoped decode hints before executing
+                            self.scan_decode_hints = scan::compute_scan_decode_hints(cte_plan);
                             let mut cte_operator = self.plan_to_operator(cte_plan)?;
-                            new_tuples.clear();
+                            let mut tuples = Vec::new();
                             while let Some(tuple) = cte_operator.next()? {
-                                // Only keep rows not seen in any prior level (fixpoint).
-                                if seen.insert(row_key(&tuple)) {
-                                    new_tuples.push(tuple);
-                                }
+                                tuples.push(tuple);
                             }
 
-                            all_tuples.extend(new_tuples.clone());
-                            if all_tuples.len() > MAX_RECURSION_ROWS {
-                                return Err(Error::query_execution(format!(
-                                    "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
-                                    cte_name, MAX_RECURSION_ROWS
-                                )));
-                            }
+                            // Store the CTE in context for later lookup during scans
+                            self.add_cte(CteData {
+                                name: cte_name.clone(),
+                                tuples: Arc::new(tuples),
+                                schema: cte_schema,
+                            });
                         }
-
-                        if iteration >= MAX_RECURSION_DEPTH {
-                            tracing::warn!(
-                                "Recursive CTE '{}' reached maximum recursion depth {}",
-                                cte_name,
-                                MAX_RECURSION_DEPTH
-                            );
-                        }
-
-                        // Store final results
-                        self.add_cte(CteData {
-                            name: cte_name.clone(),
-                            tuples: Arc::new(all_tuples),
-                            schema: cte_schema,
-                        });
-                    } else {
-                        // Non-recursive CTE: execute once and materialize
-                        let mut cte_operator = self.plan_to_operator(cte_plan)?;
-                        let mut tuples = Vec::new();
-                        while let Some(tuple) = cte_operator.next()? {
-                            tuples.push(tuple);
-                        }
-
-                        // Store the CTE in context for later lookup during scans
-                        self.add_cte(CteData {
-                            name: cte_name.clone(),
-                            tuples: Arc::new(tuples),
-                            schema: cte_schema,
-                        });
                     }
-                }
 
-                // Now execute the main query with CTEs available in context
-                self.plan_to_operator(query)
+                    // Compute scoped decode hints for the main body query referencing materialized CTEs.
+                    self.scan_decode_hints = scan::compute_scan_decode_hints(query);
+                    self.plan_to_operator(query)
+                })();
+                self.scan_decode_hints = saved_hints;
+                res
             }
             LogicalPlan::Explain { input, options } => explain::handle_explain(self, input, options),
             LogicalPlan::DualScan => {

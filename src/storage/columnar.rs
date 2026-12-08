@@ -808,22 +808,41 @@ impl ColumnarStore {
     /// and inside one family — so the prefix-mode iterator never leaves the
     /// family it seeks into.
     pub(crate) fn stage_table_sidecar_purge(db: &DB, table: &str, write_batch: &mut rocksdb::WriteBatch) -> Result<()> {
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.set_total_order_seek(true);
+        opts.set_iterate_upper_bound(b"col{".to_vec());
+        let mut iter = db.raw_iterator_opt(opts);
+        let mut any_deleted = false;
         for prefix in [
             format!("col:{}:", table).into_bytes(),
             format!("colz:{}:", table).into_bytes(),
             format!("colzm:{}:", table).into_bytes(),
             Self::presence_prefix(table),
         ] {
-            let iter = db.prefix_iterator(&prefix);
-            for item in iter {
-                let (key, _) = item.map_err(|e| Error::storage(format!("Columnar iterator error: {}", e)))?;
+            iter.seek(&prefix);
+            while iter.valid() {
+                let Some(key) = iter.key() else {
+                    break;
+                };
                 if !key.starts_with(&prefix) {
                     break;
                 }
-                write_batch.delete(&key);
+                write_batch.delete(key);
+                any_deleted = true;
+                iter.next();
             }
+            iter.status()
+                .map_err(|e| Error::storage(format!("Columnar iterator error: {}", e)))?;
         }
-        write_batch.delete(Self::presence_marker_key(table));
+        let marker_key = Self::presence_marker_key(table);
+        let has_marker = any_deleted
+            || db
+                .get_pinned(&marker_key)
+                .map_err(|e| Error::storage(format!("Columnar marker check error: {}", e)))?
+                .is_some();
+        if has_marker {
+            write_batch.delete(marker_key);
+        }
         Ok(())
     }
 

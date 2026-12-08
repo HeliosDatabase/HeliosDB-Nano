@@ -593,3 +593,160 @@ mod cte_hardening {
         assert_eq!(got, vec![1, 2, 3, 4]);
     }
 }
+
+mod wave10_cte_fix_tests {
+    use heliosdb_nano::{EmbeddedDatabase, Value};
+
+    #[test]
+    fn recursive_cte_union_all_preserves_duplicate_dag_paths() {
+        let db = EmbeddedDatabase::new_in_memory().expect("db");
+        db.execute("CREATE TABLE dag (src INT, dst INT)").expect("create");
+        db.execute("INSERT INTO dag VALUES (1, 2), (1, 3), (2, 4), (3, 4)")
+            .expect("insert");
+
+        let union_all_rows = db
+            .query(
+                "WITH RECURSIVE paths(node, depth) AS (
+                    SELECT 1, 0
+                    UNION ALL
+                    SELECT e.dst, p.depth + 1 FROM dag e JOIN paths p ON e.src = p.node WHERE p.depth < 3
+                 )
+                 SELECT node FROM paths WHERE node = 4",
+                &[],
+            )
+            .expect("UNION ALL recursive paths");
+        assert_eq!(
+            union_all_rows.len(),
+            2,
+            "diamond DAG must yield 2 paths under UNION ALL"
+        );
+
+        let union_rows = db
+            .query(
+                "WITH RECURSIVE paths(node, depth) AS (
+                    SELECT 1, 0
+                    UNION
+                    SELECT e.dst, p.depth + 1 FROM dag e JOIN paths p ON e.src = p.node WHERE p.depth < 3
+                 )
+                 SELECT node FROM paths WHERE node = 4",
+                &[],
+            )
+            .expect("UNION recursive paths");
+        assert_eq!(union_rows.len(), 1, "diamond DAG must dedup to 1 node under UNION");
+    }
+
+    #[test]
+    fn recursive_cte_union_dedups_across_integer_widths() {
+        let db = EmbeddedDatabase::new_in_memory().expect("db");
+        let rows = db
+            .query(
+                "WITH RECURSIVE u(x) AS (
+                    SELECT CAST(1 AS SMALLINT)
+                    UNION
+                    SELECT CAST(x AS INT) FROM u WHERE x < 2
+                 )
+                 SELECT x FROM u",
+                &[],
+            )
+            .expect("cross-width integer UNION dedup must terminate");
+        assert_eq!(rows.len(), 1);
+        match rows[0].values.first() {
+            Some(Value::Int2(1)) | Some(Value::Int4(1)) | Some(Value::Int8(1)) => {}
+            other => panic!("expected 1 across integer widths, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cte_int_group_having_pushdown_filters_null_and_bounds() {
+        let db = EmbeddedDatabase::new_in_memory().expect("db");
+        db.execute("CREATE TABLE orders (id INT PRIMARY KEY, grp INT, v INT)")
+            .expect("create");
+        db.execute(
+            "INSERT INTO orders VALUES
+             (1, NULL, 100), (2, NULL, 200), (3, NULL, 300),
+             (4, 1, 10),
+             (5, 2, 20), (6, 2, 30),
+             (7, 3, 40), (8, 3, 50), (9, 3, 60)",
+        )
+        .expect("insert");
+
+        let rows = db
+            .query(
+                "WITH agg AS (
+                    SELECT grp, COUNT(*) AS cnt, SUM(v) AS s
+                    FROM orders
+                    GROUP BY grp
+                    HAVING COUNT(*) >= 2
+                 )
+                 SELECT grp, cnt, s FROM agg WHERE grp IS NOT NULL ORDER BY grp",
+                &[],
+            )
+            .expect("HAVING pushdown with NULL exclusion");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].values, vec![Value::Int4(2), Value::Int8(2), Value::Int8(50)]);
+        assert_eq!(rows[1].values, vec![Value::Int4(3), Value::Int8(3), Value::Int8(150)]);
+
+        let all_having = db
+            .query(
+                "WITH agg AS (
+                    SELECT grp, COUNT(*) AS cnt, SUM(v) AS s
+                    FROM orders
+                    GROUP BY grp
+                    HAVING COUNT(*) >= 2
+                 )
+                 SELECT grp, cnt, s FROM agg ORDER BY grp",
+                &[],
+            )
+            .expect("HAVING pushdown preserving NULL group when >= 2");
+        assert_eq!(all_having.len(), 3);
+        let null_row = all_having
+            .iter()
+            .find(|r| r.values.first() == Some(&Value::Null))
+            .expect("NULL group has 3 rows");
+        assert_eq!(null_row.values, vec![Value::Null, Value::Int8(3), Value::Int8(600)]);
+    }
+
+    #[test]
+    fn commuted_inner_inlj_base_join_small_cte_preserves_column_order() {
+        let db = EmbeddedDatabase::new_in_memory().expect("db");
+        db.execute("CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)")
+            .expect("create customers");
+        db.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, total INT)")
+            .expect("create orders");
+        for i in 1..=50 {
+            db.execute(&format!("INSERT INTO customers VALUES ({i}, 'Customer_{i}')"))
+                .expect("insert customer");
+        }
+        db.execute("INSERT INTO orders VALUES (1, 10, 100), (2, 10, 200), (3, 25, 250), (4, 5, 50)")
+            .expect("insert orders");
+
+        let rows = db
+            .query(
+                "WITH hot AS (
+                    SELECT customer_id, SUM(total) AS total
+                    FROM orders
+                    GROUP BY customer_id
+                    HAVING COUNT(*) >= 1
+                 )
+                 SELECT c.id, c.name, h.total
+                 FROM customers c
+                 JOIN hot h ON c.id = h.customer_id
+                 ORDER BY c.id",
+                &[],
+            )
+            .expect("commuted INLJ base join small CTE");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0].values,
+            vec![Value::Int4(5), Value::String("Customer_5".into()), Value::Int8(50)]
+        );
+        assert_eq!(
+            rows[1].values,
+            vec![Value::Int4(10), Value::String("Customer_10".into()), Value::Int8(300)]
+        );
+        assert_eq!(
+            rows[2].values,
+            vec![Value::Int4(25), Value::String("Customer_25".into()), Value::Int8(250)]
+        );
+    }
+}

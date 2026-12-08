@@ -35,6 +35,18 @@ tokio::task_local! {
 /// The physical sequence a commit must see acknowledged, read right after
 /// its data write — `None` unless this node is a primary whose commits wait
 /// for standbys, so every other node pays one atomic load.
+#[inline]
+pub(crate) fn sync_wait_active() -> bool {
+    #[cfg(feature = "ha-tier1")]
+    {
+        crate::replication::ha_state::ha_state().sync_wait_enabled()
+    }
+    #[cfg(not(feature = "ha-tier1"))]
+    {
+        false
+    }
+}
+
 pub(crate) fn barrier(db: &DB) -> Option<u64> {
     #[cfg(feature = "ha-tier1")]
     {

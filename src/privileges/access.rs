@@ -162,9 +162,18 @@ impl SessionAccess {
         self.overridden.store(any, Ordering::Release);
     }
 
+    #[inline]
+    pub(crate) fn cached_login_is_operator(&self) -> Option<bool> {
+        match self.login_kind.load(Ordering::Acquire) {
+            LOGIN_CATALOG_ROLE => Some(false),
+            LOGIN_OPERATOR => Some(true),
+            _ => None,
+        }
+    }
+
     /// Whether `login` is an operator account (names no catalog role). Decided
     /// on the first statement after login and remembered.
-    fn login_is_operator(&self, login: &str, storage: &StorageEngine) -> bool {
+    pub(crate) fn login_is_operator(&self, login: &str, storage: &StorageEngine) -> bool {
         match self.login_kind.load(Ordering::Acquire) {
             LOGIN_CATALOG_ROLE => false,
             LOGIN_OPERATOR => true,
@@ -271,6 +280,54 @@ pub fn nothing_to_check() -> bool {
 #[inline]
 pub fn current_is_unconditional_superuser(storage: &StorageEngine) -> bool {
     nothing_to_check() || current_principal(storage).is_unconditional_superuser()
+}
+
+/// Fast lock-free check against an explicit `SessionScopedState` and optional
+/// login identity without installing thread-local scoped guards first.
+#[inline]
+pub fn scoped_is_unconditional_superuser(
+    state: &crate::session::scoped::SessionScopedState,
+    login_user: Option<&str>,
+    storage: &StorageEngine,
+) -> bool {
+    if super::request::account_is_set() {
+        return false;
+    }
+    let access = state.access();
+    if access.is_overridden() {
+        return false;
+    }
+    match login_user {
+        Some(name) => {
+            (name != super::catalog::PUBLIC && crate::storage::is_reserved_role_name(name))
+                || access.login_is_operator(name, storage)
+        }
+        None => !access.is_network(),
+    }
+}
+
+#[inline]
+pub fn scoped_is_unconditional_superuser_fast(
+    state: &crate::session::scoped::SessionScopedState,
+    storage: &StorageEngine,
+) -> bool {
+    if super::request::account_is_set() {
+        return false;
+    }
+    let access = state.access();
+    if access.is_overridden() {
+        return false;
+    }
+    match state.login_superuser_code() {
+        0 => !access.is_network(),
+        1 => true,
+        _ => match access.cached_login_is_operator() {
+            Some(op) => op,
+            None => state
+                .login_identity_arc()
+                .is_some_and(|login| access.login_is_operator(&login, storage)),
+        },
+    }
 }
 
 /// What `current_user` / `current_role` / `user` answer.

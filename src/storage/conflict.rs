@@ -74,6 +74,9 @@ const INFLIGHT_RING_MASK: u64 = (INFLIGHT_RING_SIZE as u64) - 1;
 /// Barrier slow-path yield-spins before parking on the condvar.
 const BARRIER_SPINS: u32 = 48;
 
+/// Sentinel meaning a persistent recycled-transaction GC pin slot is currently idle.
+const GC_PIN_IDLE: u64 = u64::MAX;
+
 /// Ring slot encoding. `0` = empty (reclaimed / never used); low bit set =
 /// pending; low bit clear (nonzero) = applied, awaiting in-order
 /// reclamation. Timestamps are engine-allocated counters (always >= 1 and
@@ -107,32 +110,46 @@ thread_local! {
         const { std::cell::Cell::new((0, 0, 0)) };
 }
 
+#[repr(align(64))]
+struct CachePad([u8; 0]);
+
+#[repr(C)]
 pub struct WriteConflictRegistry {
     /// Last committed (or in-flight) write timestamp per data key.
     recent_writes: DashMap<Key, u64>,
     /// Snapshots of active VALIDATING transactions (txn_id -> snapshot_ts).
     active_snapshots: DashMap<u64, u64>,
+    /// Exact (or conservatively pre-incremented during `insert`) count of entries in
+    /// `active_snapshots`, avoiding 64-shard `DashMap::is_empty()` `RwLock` sweeps on RC commits.
+    active_snapshot_count: AtomicUsize,
+    /// Pre-timestamp count of validating transactions (entered BEFORE `next_timestamp()`
+    /// so RC writers never skip `recent_writes` concurrently with an opening SI/SSI txn).
+    active_validating_txns: AtomicUsize,
     /// Commit-ordered in-flight ledger: a ring of packed slots (see
     /// `slot_pending`/`slot_applied`). Slot for announcement #seq is
     /// `ring[seq % INFLIGHT_RING_SIZE]`. Announced timestamps strictly
     /// increase with seq (`begin_commit` runs inside the engine timestamp
     /// lock).
     ring: Box<[AtomicU64]>,
+    /// Isolate co-mutated ring control fields onto one dedicated 64-byte cache line
+    /// so `end_commit` + `try_reclaim` incur a single cache-line transfer across NUMA dies.
+    _pad_ring_ctrl: CachePad,
     /// Next announcement seq. Written only by `begin_commit`, whose calls
     /// are serialized by the engine timestamp lock.
     head: AtomicU64,
     /// First unreclaimed seq: every seq below it was applied and zeroed.
     /// Written only while `reclaim_flag` is held.
     tail: AtomicU64,
-    /// Single-reclaimer gate for advancing `tail` (try-lock; losers rely on
-    /// the holder's post-release re-check, see `try_reclaim`).
-    reclaim_flag: AtomicBool,
     /// Number of PENDING (begun, not yet ended) commits. 0 = barrier fast
     /// path: nothing to wait for.
     pending_count: AtomicUsize,
     /// Highest commit_ts such that every in-flight commit <= it has
     /// applied. Monotonic; second barrier fast path.
     applied_watermark: AtomicU64,
+    /// Single-reclaimer gate for advancing `tail` (try-lock; losers rely on
+    /// the holder's post-release re-check, see `try_reclaim`).
+    reclaim_flag: AtomicBool,
+    _pad_after_ring_ctrl: CachePad,
     /// Barrier threads registered for condvar parking. `end_commit` touches
     /// `barrier_lock` only when this is nonzero, so the commit fast path
     /// acquires no mutex while no one waits.
@@ -157,8 +174,10 @@ pub struct WriteConflictRegistry {
     /// already receives this registry (`set_conflict_registry`), so pinning
     /// reuses existing plumbing, and the GC consults one place. Pins use
     /// their own id space because the two `Transaction` constructors keep
-    /// independent txn-id counters whose ids can collide.
-    gc_pins: DashMap<u64, u64>,
+    /// independent txn-id counters whose ids can collide. Recycled session
+    /// transactions keep a persistent slot (`GC_PIN_IDLE` when idle) and
+    /// update it with atomics instead of hitting `DashMap` per transaction.
+    gc_pins: DashMap<u64, std::sync::Arc<AtomicU64>>,
     /// Pin id allocator for `gc_pins`.
     next_gc_pin: AtomicU64,
     /// In-flight ledger of commits that add rows without changing a row another
@@ -192,12 +211,16 @@ impl WriteConflictRegistry {
         Self {
             recent_writes: DashMap::new(),
             active_snapshots: DashMap::new(),
+            active_snapshot_count: AtomicUsize::new(0),
+            active_validating_txns: AtomicUsize::new(0),
             ring: ring.into_boxed_slice(),
+            _pad_ring_ctrl: CachePad([]),
             head: AtomicU64::new(0),
             tail: AtomicU64::new(0),
-            reclaim_flag: AtomicBool::new(false),
             pending_count: AtomicUsize::new(0),
             applied_watermark: AtomicU64::new(0),
+            reclaim_flag: AtomicBool::new(false),
+            _pad_after_ring_ctrl: CachePad([]),
             barrier_waiters: AtomicUsize::new(0),
             barrier_lock: Mutex::new(()),
             barrier_cv: Condvar::new(),
@@ -209,25 +232,56 @@ impl WriteConflictRegistry {
     }
 
     /// True when at least one snapshot-validating transaction (`REPEATABLE READ`,
-    /// `SERIALIZABLE`, or global embedded handle) is currently open.
+    /// `SERIALIZABLE`, or global embedded handle) is currently open or opening.
     #[inline]
     pub fn has_validating_transactions(&self) -> bool {
-        !self.active_snapshots.is_empty()
+        self.active_validating_txns.load(Ordering::SeqCst) > 0 || self.active_snapshot_count.load(Ordering::SeqCst) > 0
     }
+}
 
+/// RAII registration acquired before `next_timestamp()` whenever a snapshot-validating
+/// transaction (`REPEATABLE READ`, `SERIALIZABLE`, or embedded handle) opens.
+pub struct ValidatingTxnRegistration {
+    registry: std::sync::Arc<WriteConflictRegistry>,
+}
+
+impl ValidatingTxnRegistration {
+    pub fn enter(registry: std::sync::Arc<WriteConflictRegistry>) -> Self {
+        registry.active_validating_txns.fetch_add(1, Ordering::SeqCst);
+        Self { registry }
+    }
+}
+
+impl Drop for ValidatingTxnRegistration {
+    fn drop(&mut self) {
+        self.registry.active_validating_txns.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl WriteConflictRegistry {
     /// [`Self::begin_commit`] for a commit that stages only INSERT rows. Paired
     /// with [`Self::end_insert_commit`]; same ordering rule (inside the engine
     /// timestamp lock).
     pub fn begin_insert_commit(&self, commit_ts: u64) {
-        if let Some(ledger) = &self.insert_ledger {
-            ledger.begin_commit(commit_ts);
-        }
+        let _ = self.begin_insert_commit_with_seq(commit_ts);
+    }
+
+    /// [`Self::begin_insert_commit`], returning the assigned ring sequence number.
+    pub fn begin_insert_commit_with_seq(&self, commit_ts: u64) -> Option<u64> {
+        self.insert_ledger
+            .as_ref()
+            .map(|ledger| ledger.begin_commit_with_seq(commit_ts))
     }
 
     /// [`Self::end_commit`] for [`Self::begin_insert_commit`].
     pub fn end_insert_commit(&self, commit_ts: u64) {
+        self.end_insert_commit_with_seq(commit_ts, None);
+    }
+
+    /// [`Self::end_insert_commit`] with optional ring sequence hint for `O(1)` cross-thread completion.
+    pub fn end_insert_commit_with_seq(&self, commit_ts: u64, seq_hint: Option<u64>) {
         if let Some(ledger) = &self.insert_ledger {
-            ledger.end_commit(commit_ts);
+            ledger.end_commit_with_seq(commit_ts, seq_hint);
         }
     }
 
@@ -257,15 +311,23 @@ impl WriteConflictRegistry {
     }
 
     pub fn register_txn(&self, txn_id: u64, snapshot_ts: u64) {
-        self.active_snapshots.insert(txn_id, snapshot_ts);
+        self.active_snapshot_count.fetch_add(1, Ordering::SeqCst);
+        if self.active_snapshots.insert(txn_id, snapshot_ts).is_some() {
+            self.active_snapshot_count.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     pub fn refresh_txn(&self, txn_id: u64, snapshot_ts: u64) {
-        self.active_snapshots.insert(txn_id, snapshot_ts);
+        self.active_snapshot_count.fetch_add(1, Ordering::SeqCst);
+        if self.active_snapshots.insert(txn_id, snapshot_ts).is_some() {
+            self.active_snapshot_count.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     pub fn deregister_txn(&self, txn_id: u64) {
-        self.active_snapshots.remove(&txn_id);
+        if self.active_snapshots.remove(&txn_id).is_some() {
+            self.active_snapshot_count.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// Snapshot barrier: block until every in-flight commit at or below
@@ -476,6 +538,12 @@ impl WriteConflictRegistry {
     /// serialized, which is what lets the ring run without a lock of its
     /// own). Two atomic stores plus one atomic RMW on the fast path.
     pub fn begin_commit(&self, commit_ts: u64) {
+        let _ = self.begin_commit_with_seq(commit_ts);
+    }
+
+    /// [`Self::begin_commit`], returning the announced ring sequence number so
+    /// cross-thread async commit completion can mark the slot in `O(1)`.
+    pub fn begin_commit_with_seq(&self, commit_ts: u64) -> u64 {
         let h = self.head.load(Ordering::Relaxed);
         if h.wrapping_sub(self.tail.load(Ordering::Acquire)) >= INFLIGHT_RING_SIZE as u64 {
             self.wait_for_ring_space(h);
@@ -486,6 +554,7 @@ impl WriteConflictRegistry {
         self.pending_count.fetch_add(1, Ordering::AcqRel);
         self.head.store(h + 1, Ordering::Release);
         LAST_BEGIN_HINT.with(|c| c.set((self.instance_id(), commit_ts, h)));
+        h
     }
 
     /// Ring full: every slot holds a commit that is pending or stuck behind
@@ -519,15 +588,27 @@ impl WriteConflictRegistry {
     /// ones (the pending→applied CAS has exactly one winner; only the
     /// winner decrements `pending_count`).
     pub fn end_commit(&self, commit_ts: u64) {
+        self.end_commit_with_seq(commit_ts, None);
+    }
+
+    /// [`Self::end_commit`] using an optional ring sequence hint to avoid scanning
+    /// the in-flight ring when a commit finishes on a different Tokio worker.
+    pub fn end_commit_with_seq(&self, commit_ts: u64, seq_hint: Option<u64>) {
         let pending = slot_pending(commit_ts);
         let applied = slot_applied(commit_ts);
-        let mut marked = false;
-        let hint = LAST_BEGIN_HINT.with(|c| c.get());
-        if hint.0 == self.instance_id() && hint.1 == commit_ts {
-            marked = self
-                .slot(hint.2)
+        let mut marked = seq_hint.is_some_and(|seq| {
+            self.slot(seq)
                 .compare_exchange(pending, applied, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok();
+                .is_ok()
+        });
+        if !marked {
+            let hint = LAST_BEGIN_HINT.with(|c| c.get());
+            if hint.0 == self.instance_id() && hint.1 == commit_ts {
+                marked = self
+                    .slot(hint.2)
+                    .compare_exchange(pending, applied, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok();
+            }
         }
         if !marked {
             // The entry (if it exists) is in [tail, head): a pending entry
@@ -745,13 +826,20 @@ impl WriteConflictRegistry {
         self.recent_writes.len()
     }
 
+    /// Allocate a persistent GC pin slot initialized to `snapshot_ts` so
+    /// recycled transactions can toggle `u64::MAX` <-> `snapshot_ts` atomically.
+    pub fn pin_snapshot_slot(&self, snapshot_ts: u64) -> (u64, std::sync::Arc<AtomicU64>) {
+        let id = self.next_gc_pin.fetch_add(1, Ordering::Relaxed);
+        let slot = std::sync::Arc::new(AtomicU64::new(snapshot_ts));
+        self.gc_pins.insert(id, std::sync::Arc::clone(&slot));
+        (id, slot)
+    }
+
     /// R4.3: pin a snapshot against MVCC version GC. Returns a pin id that
     /// MUST be released with [`unpin_snapshot`](Self::unpin_snapshot)
     /// (RAII-wrap it in the caller — leaked pins block GC forever).
     pub fn pin_snapshot(&self, snapshot_ts: u64) -> u64 {
-        let id = self.next_gc_pin.fetch_add(1, Ordering::Relaxed);
-        self.gc_pins.insert(id, snapshot_ts);
-        id
+        self.pin_snapshot_slot(snapshot_ts).0
     }
 
     /// R4.3: release a GC pin.
@@ -764,7 +852,12 @@ impl WriteConflictRegistry {
     /// Includes `active_snapshots` defensively (validating transactions are
     /// also in `gc_pins`, but a direct `register_txn` caller would not be).
     pub fn min_pinned_snapshot(&self) -> Option<u64> {
-        let pin_min = self.gc_pins.iter().map(|e| *e.value()).min();
+        let pin_min = self
+            .gc_pins
+            .iter()
+            .map(|e| e.value().load(Ordering::Acquire))
+            .filter(|&ts| ts != GC_PIN_IDLE)
+            .min();
         let active_min = self.active_snapshots.iter().map(|e| *e.value()).min();
         match (pin_min, active_min) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -776,7 +869,10 @@ impl WriteConflictRegistry {
 
     /// Test/diagnostic surface: number of live GC pins.
     pub fn gc_pin_count(&self) -> usize {
-        self.gc_pins.len()
+        self.gc_pins
+            .iter()
+            .filter(|e| e.value().load(Ordering::Acquire) != GC_PIN_IDLE)
+            .count()
     }
 }
 

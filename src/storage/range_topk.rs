@@ -11,7 +11,7 @@ use rocksdb::ReadOptions;
 use super::simd_agg::FixedNumericColumnLayout;
 use super::{prefix_decode, StorageEngine};
 use crate::storage::prefix_decode::DecodedNumericValue;
-use crate::{DataType, Error, Result, Schema, Tuple, Value};
+use crate::{DataType, Result, Schema, Tuple, Value};
 
 #[derive(Clone, Copy, Debug)]
 struct RangeTopKItem {
@@ -158,8 +158,10 @@ impl StorageEngine {
         if row_ids.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        row_ids.sort_unstable();
-        row_ids.dedup();
+        if !row_ids.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
+            row_ids.sort_unstable();
+            row_ids.dedup();
+        }
 
         let missing = self.missing_values(table_name)?;
         let missing_ref = missing.as_deref();
@@ -167,16 +169,26 @@ impl StorageEngine {
         let mut key_buf = Vec::with_capacity(16 + table_name.len() + 20);
         let mut used_smfi_stamp: Option<(u64, u64)> = None;
 
-        if let Some((stamp, acc)) =
-            self.implicit_smfi()
-                .get_or_prepare_dense_int_for_topk(self, table_name, schema, sort_column)
-        {
+        if let Some((stamp, acc)) = self.implicit_smfi().get_or_prepare_dense_int_for_topk_with_proj(
+            self,
+            table_name,
+            schema,
+            sort_column,
+            &output_decode_columns,
+        ) {
             if let Some(dense) = acc.dense_int() {
-                for &row_id in &row_ids {
-                    let sort_key = match dense.get(row_id) {
+                let mut any_missing = false;
+                dense.for_each_int_fast(&row_ids, |row_id, slot| {
+                    if any_missing {
+                        return;
+                    }
+                    let sort_key = match slot {
                         super::implicit_smfi::DenseIntSlot::Int(v) => Some(v),
                         super::implicit_smfi::DenseIntSlot::Null => None,
-                        super::implicit_smfi::DenseIntSlot::Missing => continue,
+                        super::implicit_smfi::DenseIntSlot::Missing => {
+                            any_missing = true;
+                            return;
+                        }
                     };
                     let replace = if heap.len() < k {
                         true
@@ -196,8 +208,10 @@ impl StorageEngine {
                             nulls_first,
                         });
                     }
-                }
-                if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) == Some(stamp) {
+                });
+                if !any_missing
+                    && super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) == Some(stamp)
+                {
                     used_smfi_stamp = Some(stamp);
                 } else {
                     heap.clear();
@@ -299,60 +313,63 @@ impl StorageEngine {
 
         let winners = heap.into_sorted_vec();
         let mut tuples = Vec::with_capacity(winners.len());
-        for entry in winners {
-            let decoded_row = if output_decode_columns.is_empty() {
-                None
-            } else if let Some(cached) = self.row_cache.get_arc(table_name, entry.row_id) {
-                let shaped = self.shaped_row_arc(table_name, schema.columns.len(), cached)?;
-                let mut vals = Vec::with_capacity(output_decode_columns.len());
-                for &col_idx in &output_decode_columns {
-                    let Some(v) = shaped.values.get(col_idx) else {
+        if output_decode_columns.is_empty() {
+            for entry in winners {
+                let mut projected = Vec::with_capacity(output_columns.len());
+                for &col_idx in output_columns {
+                    if col_idx == sort_column {
+                        let val = match entry.sort_key {
+                            Some(v) => {
+                                let Some(val) = int_value_for_type(sort_column_type, v) else {
+                                    return Ok(None);
+                                };
+                                val
+                            }
+                            None => Value::Null,
+                        };
+                        projected.push(val);
+                    } else {
                         return Ok(None);
-                    };
-                    vals.push(v.clone());
+                    }
                 }
-                Some(vals)
-            } else {
-                write_data_key_into(&mut key_buf, table_name, entry.row_id);
-                let Some(raw) = self
-                    .db
-                    .get_pinned(&key_buf)
-                    .map_err(|e| Error::storage(format!("RocksDB get failed: {e}")))?
-                else {
+                tuples.push(Tuple::with_row_id(projected, entry.row_id));
+            }
+        } else if !winners.is_empty() {
+            let winner_ids: Vec<u64> = winners.iter().map(|w| w.row_id).collect();
+            let fetched = self.get_rows_by_ids_projected_batch_with_const(
+                table_name,
+                &winner_ids,
+                schema,
+                Some(&output_decode_columns),
+                None,
+                None,
+            )?;
+            for (entry, row_opt) in winners.iter().zip(fetched.into_iter()) {
+                let Some(row) = row_opt else {
                     return Ok(None);
                 };
-                Some(self.decode_rowstore_column_values(
-                    &raw,
-                    &output_decode_columns,
-                    schema.columns.len(),
-                    missing_ref,
-                )?)
-            };
-
-            let mut projected = Vec::with_capacity(output_columns.len());
-            for &col_idx in output_columns {
-                if col_idx == sort_column {
-                    let val = match entry.sort_key {
-                        Some(v) => {
-                            let Some(val) = int_value_for_type(sort_column_type, v) else {
-                                return Ok(None);
-                            };
-                            val
-                        }
-                        None => Value::Null,
-                    };
-                    projected.push(val);
-                } else {
-                    let Ok(pos) = output_decode_columns.binary_search(&col_idx) else {
-                        return Ok(None);
-                    };
-                    let Some(val) = decoded_row.as_ref().and_then(|vals| vals.get(pos)) else {
-                        return Ok(None);
-                    };
-                    projected.push(val.clone());
+                let mut projected = Vec::with_capacity(output_columns.len());
+                for &col_idx in output_columns {
+                    if col_idx == sort_column {
+                        let val = match entry.sort_key {
+                            Some(v) => {
+                                let Some(val) = int_value_for_type(sort_column_type, v) else {
+                                    return Ok(None);
+                                };
+                                val
+                            }
+                            None => Value::Null,
+                        };
+                        projected.push(val);
+                    } else {
+                        let Some(val) = row.values.get(col_idx) else {
+                            return Ok(None);
+                        };
+                        projected.push(val.clone());
+                    }
                 }
+                tuples.push(Tuple::with_row_id(projected, entry.row_id));
             }
-            tuples.push(Tuple::with_row_id(projected, entry.row_id));
         }
 
         if let Some(stamp) = used_smfi_stamp {

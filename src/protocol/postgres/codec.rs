@@ -29,6 +29,7 @@
 use super::handler::{datatype_to_oid, datatype_to_size};
 use super::messages::FieldDescription;
 use crate::{DataType, Error, Result, Schema, Value};
+use bytes::{BufMut, BytesMut};
 
 /// How a value in this column is rendered in TEXT format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,30 @@ pub(super) fn field_descriptions(schema: &Schema, plan: &[ColumnCodec]) -> Vec<F
 /// for the direct (zero-copy) DataRow encoder.
 pub(super) fn all_text(plan: &[ColumnCodec]) -> bool {
     plan.iter().all(|c| c.format == 0)
+}
+
+/// Encode `RowDescription` directly into `buf` without allocating `FieldDescription` Vecs.
+pub(super) fn encode_row_description_direct(buf: &mut BytesMut, schema: &Schema, plan: &[ColumnCodec]) {
+    let col_count = schema.columns.len().min(plan.len());
+    let mut len: usize = 6;
+    for col in schema.columns.iter().take(col_count) {
+        len = len
+            .saturating_add(col.name.len())
+            .saturating_add(1 + 4 + 2 + 4 + 2 + 4 + 2);
+    }
+    buf.put_u8(b'T');
+    buf.put_i32(i32::try_from(len).unwrap_or(i32::MAX));
+    buf.put_i16(i16::try_from(col_count).unwrap_or(i16::MAX));
+    for (col, codec) in schema.columns.iter().zip(plan.iter()).take(col_count) {
+        buf.extend_from_slice(col.name.as_bytes());
+        buf.put_u8(0);
+        buf.put_i32(0);
+        buf.put_i16(0);
+        buf.put_i32(codec.oid);
+        buf.put_i16(codec.size);
+        buf.put_i32(-1);
+        buf.put_i16(codec.format);
+    }
 }
 
 /// The message prefix of every refusal [`encode_binary`] raises. The

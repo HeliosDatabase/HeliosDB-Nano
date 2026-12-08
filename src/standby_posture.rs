@@ -905,22 +905,29 @@ enum NodeStatus {
 
 /// Process-global, like `ha_state()`: a server process is one node.
 static NODE: RwLock<Option<NodeStatus>> = RwLock::new(None);
+static NODE_IS_STANDBY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// This process is a physical standby reporting `handle`.
 pub fn install_standby(handle: PostureHandle) {
-    *NODE.write() = Some(NodeStatus::Standby(handle));
+    let mut guard = NODE.write();
+    *guard = Some(NodeStatus::Standby(handle));
+    NODE_IS_STANDBY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// This process is a primary reporting `status`. A fence this process
 /// already took ([`note_fenced`], [`note_fencing`]) shows in its block: the
 /// fence is process-wide, read when the block is built.
 pub fn install_primary(status: PrimaryStatus) {
-    *NODE.write() = Some(NodeStatus::Primary(status));
+    let mut guard = NODE.write();
+    *guard = Some(NodeStatus::Primary(status));
+    NODE_IS_STANDBY.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// Clear primary/standby node status when transitioning online to `standalone`.
 pub fn clear_node_status() {
-    *NODE.write() = None;
+    let mut guard = NODE.write();
+    *guard = None;
+    NODE_IS_STANDBY.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// Update `sync_mode` and `max_standby_lag` on the live node posture after a reload.
@@ -944,6 +951,9 @@ pub fn update_runtime_settings(sync_mode: &str, max_standby_lag: Duration) {
 
 /// The standby posture of this process, if it is a physical standby.
 pub fn standby() -> Option<PostureHandle> {
+    if !NODE_IS_STANDBY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     match NODE.read().as_ref() {
         Some(NodeStatus::Standby(handle)) => Some(handle.clone()),
         _ => None,

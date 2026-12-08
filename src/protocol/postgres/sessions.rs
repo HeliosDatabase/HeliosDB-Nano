@@ -154,6 +154,7 @@ struct Entry {
     exempt: Arc<AtomicBool>,
     established: Arc<AtomicBool>,
     served_by: Arc<AtomicU64>,
+    session_terminate: watch::Sender<Terminate>,
     abort: Option<AbortHandle>,
     peer: Option<String>,
     backend_pid: Option<i32>,
@@ -209,8 +210,9 @@ impl SessionRegistry {
         // publication also holds: a session is either listed when a
         // termination computes its targets (and sees it as a change of its
         // watch), or admitted at the new generation.
-        let generation = self.terminate.borrow().generation;
-        let terminate = self.terminate.subscribe();
+        let initial_term = self.terminate.borrow().clone();
+        let generation = initial_term.generation;
+        let (session_terminate, terminate) = watch::channel(initial_term);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         entries.insert(
             id,
@@ -220,6 +222,7 @@ impl SessionRegistry {
                 exempt: Arc::clone(&exempt),
                 established: Arc::clone(&established),
                 served_by: Arc::clone(&served_by),
+                session_terminate,
                 abort: None,
                 peer: peer.clone(),
                 backend_pid: None,
@@ -332,6 +335,10 @@ impl SessionRegistry {
             })
             .map(|(id, _)| *id)
             .collect();
+        let next_term = self.terminate.borrow().clone();
+        for entry in entries.values() {
+            let _ = entry.session_terminate.send(next_term.clone());
+        }
         drop(entries);
         tracing::info!("terminating the PostgreSQL sessions opened before now (FATAL 57P01): {message}");
         (generation, targets)

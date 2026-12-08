@@ -1745,6 +1745,14 @@ enum Commands {
         /// Optional initial shard identifier (`1..=63` ASCII `[A-Za-z0-9_.-]`)
         #[arg(long, value_name = "ID")]
         shard_id: Option<String>,
+
+        /// Declarative owned hash-slot range(s) installed as a confirmed shard map at creation (e.g. `0-5461` or `0-1023,2048-4095`)
+        #[arg(long, value_name = "RANGES")]
+        owned_range: Option<String>,
+
+        /// Shard map version when `--owned-range` is specified (defaults to `1`)
+        #[arg(long, value_name = "VERSION")]
+        map_version: Option<u64>,
     },
 
     /// Run embedded mode: the interactive shell, or a script with -c / -f
@@ -2123,7 +2131,9 @@ fn main() -> Result<()> {
     let runtime = rt_builder
         .build()
         .map_err(|e| Error::config(format!("failed to start the async runtime: {e}")))?;
-    runtime.block_on(run(cli))
+    let res = runtime.block_on(run(cli));
+    runtime.shutdown_timeout(std::time::Duration::from_secs(3));
+    res
 }
 
 fn configured_runtime_worker_threads(cli: &Cli) -> Option<usize> {
@@ -2683,7 +2693,15 @@ async fn run(cli: Cli) -> Result<()> {
             ref data_dir,
             ref cluster_id,
             ref shard_id,
-        } => init_database(data_dir, cluster_id.as_deref(), shard_id.as_deref()),
+            ref owned_range,
+            map_version,
+        } => init_database(
+            data_dir,
+            cluster_id.as_deref(),
+            shard_id.as_deref(),
+            owned_range.as_deref(),
+            map_version,
+        ),
         Commands::Repl {
             data_dir,
             memory,
@@ -4629,17 +4647,74 @@ async fn start_server(
     Ok(())
 }
 
-fn init_database(data_dir: &PathBuf, cluster_id: Option<&str>, shard_id: Option<&str>) -> Result<()> {
+fn parse_owned_ranges(spec: &str, shard_id: &str, set_at: i64) -> Result<Vec<heliosdb_nano::shard::map::SlotRange>> {
+    use heliosdb_nano::shard::map::{SlotRange, SlotState};
+
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(Error::config("--owned-range cannot be empty"));
+    }
+    let mut out = Vec::new();
+    for raw_tok in trimmed.split(',') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            return Err(Error::config(format!("empty segment in --owned-range {spec:?}")));
+        }
+        let (first, last) = if let Some((a, b)) = tok.split_once('-') {
+            let f = a
+                .trim()
+                .parse::<u16>()
+                .map_err(|e| Error::config(format!("invalid start slot in {tok:?}: {e}")))?;
+            let l = b
+                .trim()
+                .parse::<u16>()
+                .map_err(|e| Error::config(format!("invalid end slot in {tok:?}: {e}")))?;
+            (f, l)
+        } else {
+            let s = tok
+                .parse::<u16>()
+                .map_err(|e| Error::config(format!("invalid slot in {tok:?}: {e}")))?;
+            (s, s)
+        };
+        out.push(SlotRange {
+            first,
+            last,
+            state: SlotState::Owned,
+            owner_shard_id: Some(shard_id.to_string()),
+            since_position: 0,
+            since_time: set_at,
+            arrived_at_scn: 0,
+            move_id: None,
+        });
+    }
+    Ok(out)
+}
+
+fn init_database(
+    data_dir: &PathBuf,
+    cluster_id: Option<&str>,
+    shard_id: Option<&str>,
+    owned_range: Option<&str>,
+    map_version: Option<u64>,
+) -> Result<()> {
     println!();
     println!("Initializing new HeliosDB Nano database...");
     println!("  Location: {}", data_dir.display());
 
-    // Refuse overwriting an already-initialized database when explicit cluster/shard identity is requested.
-    if (cluster_id.is_some() || shard_id.is_some()) && data_dir.join("CURRENT").exists() {
+    // Refuse overwriting an already-initialized database when explicit cluster/shard identity or map is requested.
+    if (cluster_id.is_some() || shard_id.is_some() || owned_range.is_some() || map_version.is_some())
+        && data_dir.join("CURRENT").exists()
+    {
         return Err(Error::config(format!(
             "data directory {} is already initialized; refuses to overwrite existing identity",
             data_dir.display()
         )));
+    }
+    if map_version.is_some() && owned_range.is_none() {
+        return Err(Error::config("--map-version requires --owned-range"));
+    }
+    if map_version == Some(0) {
+        return Err(Error::config("--map-version must be >= 1"));
     }
 
     let mut cfg = Config::default();
@@ -4659,12 +4734,41 @@ fn init_database(data_dir: &PathBuf, cluster_id: Option<&str>, shard_id: Option<
     }
     cfg.shard.validate()?;
 
+    let initial_map = if let Some(spec) = owned_range {
+        let Some(sid) = shard_id else {
+            return Err(Error::config("--owned-range requires --shard-id"));
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let ranges = parse_owned_ranges(spec, sid, now_secs)?;
+        let mut map = heliosdb_nano::shard::map::ShardMap {
+            version: map_version.unwrap_or(1),
+            confirmed: true,
+            ranges,
+            set_at: now_secs,
+            set_by: "heliosdb-nano init".to_string(),
+            ..Default::default()
+        };
+        map.normalize_and_validate()?;
+        Some(map)
+    } else {
+        None
+    };
+
     // Create directory
     std::fs::create_dir_all(data_dir)?;
 
     // Initialize database
     let db = EmbeddedDatabase::with_config(cfg)?;
     let snap = db.shard_identity_snapshot();
+    let installed_map_ver = if let Some(map) = initial_map {
+        let ver = map.version;
+        heliosdb_nano::shard::map::install_map(&db.storage, map)?;
+        Some(ver)
+    } else {
+        None
+    };
 
     // Close database
     db.close()?;
@@ -4673,6 +4777,9 @@ fn init_database(data_dir: &PathBuf, cluster_id: Option<&str>, shard_id: Option<
     println!("  Cluster ID: {}", snap.cluster_id);
     if !snap.shard_id.is_empty() {
         println!("  Shard ID:   {}", snap.shard_id);
+    }
+    if let Some(ver) = installed_map_ver {
+        println!("  Shard Map:  version {} (confirmed)", ver);
     }
 
     println!();

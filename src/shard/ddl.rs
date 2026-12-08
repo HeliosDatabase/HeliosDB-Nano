@@ -137,7 +137,7 @@ pub fn parse_alter_shard_statement(sql: &str) -> Option<Result<AlterShardStateme
     }
 
     // Extract table name slice between `TABLE [ONLY] [IF EXISTS]` and `verb_byte`.
-    let after_table_byte = words.get(2).map_or(0, |(b, _)| *b);
+    let after_table_byte = words.get(1).map_or(0, |(b, w)| b + w.len());
     let mut table_slice = trimmed.get(after_table_byte..verb_byte)?.trim();
     if let Some(rest) = strip_kw_prefix(table_slice, "ONLY") {
         table_slice = rest.trim();
@@ -340,16 +340,21 @@ fn validate_shard_key_rules_inner(
         ));
     }
 
-    // Collect primary key columns (from table constraint or column flags).
-    let pk_cols: Vec<String> = match constraints.unique_constraints.iter().find(|u| u.is_primary_key) {
-        Some(pk) => pk.columns.clone(),
-        None => schema
-            .columns
-            .iter()
-            .filter(|c| c.primary_key)
-            .map(|c| c.name.clone())
-            .collect(),
-    };
+    // Collect primary key columns (prefer the full composite constraint over
+    // any per-column `{table}_{col}_pkey` entry).
+    let flagged_pk: Vec<String> = schema
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| c.name.clone())
+        .collect();
+    let pk_cols: Vec<String> = constraints
+        .unique_constraints
+        .iter()
+        .filter(|u| u.is_primary_key && !u.columns.is_empty())
+        .max_by_key(|u| u.columns.len())
+        .filter(|u| u.columns.len() >= flagged_pk.len())
+        .map_or(flagged_pk, |pk| pk.columns.clone());
 
     // Rule 5.2(1): every key column exists, is of a supported non-float family (`0A000`), and is `NOT NULL` (`42P16`).
     for key_col in key_columns {

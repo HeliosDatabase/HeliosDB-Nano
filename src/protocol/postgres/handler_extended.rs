@@ -2,12 +2,13 @@
 //!
 //! This module extends the PgConnectionHandler with full extended query protocol support.
 
-use super::handler::PgConnectionHandler;
-use super::messages::BackendMessage;
+use super::handler::{PgConnectionHandler, WireStreamIo};
+use super::messages::{BackendMessage, BackendMessageType};
 use super::prepared::{decode_parameter, substitute_parameters, Portal, PortalState, PreparedStatement, WirePlan};
 use crate::{Error, Result, Value};
+use bytes::BufMut;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::AsyncWriteExt;
 
 enum ExecRows {
     Owned(Vec<crate::Tuple>),
@@ -23,7 +24,7 @@ impl ExecRows {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
+impl<S: WireStreamIo> PgConnectionHandler<S> {
     #[allow(clippy::similar_names)]
     /// Handle Parse message (extended protocol) with full implementation
     pub async fn handle_parse_extended(
@@ -32,8 +33,112 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         query: String,
         param_types: Vec<i32>,
     ) -> Result<()> {
+        self.parse_and_store_extended(statement_name, query, param_types, false)?;
+        self.send_message(BackendMessage::ParseComplete).await
+    }
+
+    fn try_store_fast_show_statement(
+        &mut self,
+        statement_name: &str,
+        query: &str,
+        param_types: &[i32],
+        require_uncommented: bool,
+    ) -> Result<bool> {
+        let trimmed_show = query.trim();
+        if require_uncommented && (trimmed_show.starts_with("--") || trimmed_show.starts_with("/*")) {
+            return Ok(false);
+        }
+        if !param_types.is_empty()
+            || trimmed_show.contains('$')
+            || !super::handler::starts_with_icase(trimmed_show, "SHOW ")
+            || Self::is_show_all(trimmed_show)
+            || crate::sql::Parser::is_show_branches(trimmed_show)
+            || trimmed_show
+                .as_bytes()
+                .windows(6)
+                .any(|w| w.eq_ignore_ascii_case(b"branch"))
+            || trimmed_show
+                .as_bytes()
+                .windows(10)
+                .any(|w| w.eq_ignore_ascii_case(b"pg_catalog"))
+        {
+            return Ok(false);
+        }
+        #[cfg(feature = "ha-tier1")]
+        if crate::sql::Parser::is_cluster_status(trimmed_show) || crate::sql::Parser::is_show_topology(trimmed_show) {
+            return Ok(false);
+        }
+        let param = trimmed_show.get(5..).unwrap_or("").trim().trim_end_matches(';').trim();
+        if param.is_empty() {
+            return Ok(false);
+        }
+        let resolved_col = crate::sql::REGISTERED_PARAMETERS
+            .iter()
+            .copied()
+            .find(|&c| c.eq_ignore_ascii_case(param))
+            .map(str::to_string)
+            .or_else(|| self.resolve_any_show_parameter(param).ok().map(|(col, _)| col));
+        let Some(col) = resolved_col else {
+            return Ok(false);
+        };
+        let schema = crate::Schema::new(vec![crate::Column::new(col, crate::DataType::Text)]);
+        self.prepared_statements.store_statement(PreparedStatement {
+            name: statement_name.to_string(),
+            query: query.to_string(),
+            normalized_sql: None,
+            normalized_params: Vec::new(),
+            param_types: Vec::new(),
+            result_schema: Some(schema.clone()),
+            cached_plan: None,
+            cached_plan_epoch: 0,
+            cached_plan_layout: crate::storage::LayoutStamp::empty(),
+            is_catalog: Some(false),
+            result_shape: super::prepared::ResultShapeState {
+                described: Some(schema),
+                stamp: self.result_schema_stamp(),
+                scope: self.session_scope(),
+                synthesised: false,
+                described_verified: true,
+            },
+        })?;
+        Ok(true)
+    }
+
+    pub(super) fn parse_and_store_extended(
+        &mut self,
+        statement_name: String,
+        query: String,
+        param_types: Vec<i32>,
+        pre_mark_described: bool,
+    ) -> Result<()> {
         tracing::debug!("Parse statement '{}': {}", statement_name, query);
         self.attach_prepared_listing();
+
+        let stamp = self.result_schema_stamp();
+        let reuse_allowed = statement_name.is_empty()
+            && !pre_mark_described
+            && !self.database.shared_sql_cache_bypassed()
+            && !self.database.session_holds_temp_tables(self.session_id)
+            && !self.database.session_null_ordering_is_legacy(self.session_id);
+        let scope = if reuse_allowed { self.session_scope() } else { None };
+        if reuse_allowed
+            && self
+                .prepared_statements
+                .try_reuse_unnamed_statement(&query, &param_types, stamp, scope.as_deref())
+        {
+            return Ok(());
+        }
+        let raw_query_for_cache = reuse_allowed.then(|| query.clone());
+        let param_types_for_cache = reuse_allowed.then(|| param_types.clone());
+
+        if self.try_store_fast_show_statement(&statement_name, &query, &param_types, true)? {
+            if let (Some(raw_q), Some(pt)) = (raw_query_for_cache.as_deref(), param_types_for_cache.as_deref()) {
+                self.prepared_statements
+                    .cache_current_unnamed_statement(raw_q, pt, stamp, scope.clone());
+            }
+            return Ok(());
+        }
+        self.maybe_attach_notify_mailbox_for_sql(&query);
 
         // KanttBan #23 (v3.31.1 phase 2.2): rewrite PG's empty
         // `SELECT FROM …` projection shorthand before parsing.
@@ -50,6 +155,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             self.prepared_statements.store_statement(PreparedStatement {
                 name: statement_name,
                 query: String::new(),
+                normalized_sql: None,
+                normalized_params: Vec::new(),
                 param_types: Vec::new(),
                 result_schema: None,
                 cached_plan: None,
@@ -58,8 +165,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 is_catalog: Some(false),
                 result_shape: Default::default(),
             })?;
-            self.send_message(BackendMessage::ParseComplete).await?;
             return Ok(());
+        }
+
+        {
+            let trimmed_semi = query.trim().strip_suffix(';').unwrap_or(query.trim()).trim_end();
+            if param_types.is_empty()
+                && !trimmed_semi.contains(';')
+                && (trimmed_semi.eq_ignore_ascii_case("BEGIN")
+                    || trimmed_semi.eq_ignore_ascii_case("COMMIT")
+                    || trimmed_semi.eq_ignore_ascii_case("END"))
+            {
+                self.prepared_statements.store_statement(PreparedStatement {
+                    name: statement_name,
+                    query,
+                    normalized_sql: None,
+                    normalized_params: Vec::new(),
+                    param_types: Vec::new(),
+                    result_schema: None,
+                    cached_plan: None,
+                    cached_plan_epoch: 0,
+                    cached_plan_layout: crate::storage::LayoutStamp::empty(),
+                    is_catalog: Some(false),
+                    result_shape: Default::default(),
+                })?;
+                if let (Some(raw_q), Some(pt)) = (raw_query_for_cache.as_deref(), param_types_for_cache.as_deref()) {
+                    self.prepared_statements
+                        .cache_current_unnamed_statement(raw_q, pt, stamp, scope.clone());
+                }
+                return Ok(());
+            }
         }
 
         // sprinter 6bc4a4040eb7 (B1): `USE [DATABASE] BRANCH x` has no
@@ -78,6 +213,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             self.prepared_statements.store_statement(PreparedStatement {
                 name: statement_name.clone(),
                 query: query.clone(),
+                normalized_sql: None,
+                normalized_params: Vec::new(),
                 param_types: Vec::new(),
                 result_schema: None,
                 cached_plan: None,
@@ -86,7 +223,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 is_catalog: Some(false),
                 result_shape: Default::default(),
             })?;
-            self.send_message(BackendMessage::ParseComplete).await?;
+            return Ok(());
+        }
+
+        if self.try_store_fast_show_statement(&statement_name, &query, &param_types, false)? {
             return Ok(());
         }
 
@@ -97,6 +237,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             self.prepared_statements.store_statement(PreparedStatement {
                 name: statement_name,
                 query,
+                normalized_sql: None,
+                normalized_params: Vec::new(),
                 param_types: Vec::new(),
                 result_schema: Some(schema.clone()),
                 cached_plan: None,
@@ -108,16 +250,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     stamp: self.result_schema_stamp(),
                     scope: self.session_scope(),
                     synthesised: false,
+                    described_verified: true,
                 },
             })?;
-            self.send_message(BackendMessage::ParseComplete).await?;
             return Ok(());
         }
 
         // MERGE INTO: its own parameter and result description.
-        if let Some(prepared) = self.sql_std_prepared_statement(&statement_name, &query, &param_types)? {
+        if let Some(mut prepared) = self.sql_std_prepared_statement(&statement_name, &query, &param_types)? {
+            if pre_mark_described && prepared.result_shape.described.is_none() {
+                if let Some(ref schema) = prepared.result_schema {
+                    prepared.result_shape.described = Some(schema.clone());
+                    prepared.result_shape.described_verified = !prepared.result_shape.synthesised;
+                }
+            }
             self.prepared_statements.store_statement(prepared)?;
-            self.send_message(BackendMessage::ParseComplete).await?;
             return Ok(());
         }
 
@@ -149,6 +296,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             self.prepared_statements.store_statement(PreparedStatement {
                 name: statement_name,
                 query,
+                normalized_sql: None,
+                normalized_params: Vec::new(),
                 param_types,
                 result_schema: None,
                 cached_plan,
@@ -160,15 +309,97 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     stamp: self.result_schema_stamp(),
                     scope: self.session_scope(),
                     synthesised: false,
+                    described_verified: false,
                 },
             })?;
-            self.send_message(BackendMessage::ParseComplete).await?;
             return Ok(());
         }
 
-        // Parse and validate query syntax
-        let parser = crate::sql::Parser::new();
-        let statement = parser.parse_one(&query)?;
+        // Literal-normalized extended-protocol fast path: rewrites top-level WHERE/LIMIT/OFFSET
+        // literals in parameterless SELECTs into `$1..$n` so repeated Parse cycles reuse the shared
+        // optimized parameterized plan without re-running sqlparser/planner/optimizer.
+        if param_types.is_empty()
+            && !query.contains('$')
+            && crate::EmbeddedDatabase::query_normalization_enabled()
+            && !crate::EmbeddedDatabase::query_is_non_deterministic(&query)
+            && !super::catalog::PgCatalog::may_intercept(&query)
+            && !self.database.shared_sql_cache_bypassed()
+            && !self.database.session_schema_active(self.session_id)
+            && !self.database.session_on_branch(self.session_id)
+            && !self.database.session_holds_temp_tables(self.session_id)
+            && !self.database.session_null_ordering_is_legacy(self.session_id)
+        {
+            if let Some((nsql, bound_literals)) = crate::sql::normalize::normalize_select_literals(&query) {
+                if !bound_literals.is_empty() {
+                    if let Ok((pinned, epoch)) = self.database.wire_parameterized_plan(&nsql) {
+                        let schema = {
+                            let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
+                            (*pinned.plan.schema()).clone()
+                        };
+                        if !schema.columns.is_empty() {
+                            self.prepared_statements.store_statement(PreparedStatement {
+                                name: statement_name,
+                                query,
+                                normalized_sql: Some(nsql),
+                                normalized_params: bound_literals,
+                                param_types: Vec::new(),
+                                result_schema: Some(schema.clone()),
+                                cached_plan: Some(pinned.plan),
+                                cached_plan_epoch: epoch,
+                                cached_plan_layout: pinned.layout,
+                                is_catalog: Some(false),
+                                result_shape: super::prepared::ResultShapeState {
+                                    described: pre_mark_described.then_some(schema),
+                                    stamp: self.result_schema_stamp(),
+                                    scope: self.session_scope(),
+                                    synthesised: false,
+                                    described_verified: pre_mark_described,
+                                },
+                            })?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        let leading_byte = query.trim_start().as_bytes().first().copied();
+        if param_types.is_empty()
+            && !query.contains('$')
+            && matches!(leading_byte, Some(b'S' | b's' | b'W' | b'w' | b'('))
+            && !super::catalog::PgCatalog::may_intercept(&query)
+            && !crate::sql::Parser::is_show_branches(query.trim())
+            && !self.database.session_schema_active(self.session_id)
+            && !self.database.session_on_branch(self.session_id)
+            && !self.database.session_holds_temp_tables(self.session_id)
+            && !self.database.session_null_ordering_is_legacy(self.session_id)
+        {
+            if let Some((schema, pinned, epoch)) = self.database.try_cached_wire_parameterized_plan(&query) {
+                self.prepared_statements.store_statement(PreparedStatement {
+                    name: statement_name,
+                    query,
+                    normalized_sql: None,
+                    normalized_params: Vec::new(),
+                    param_types: Vec::new(),
+                    result_schema: Some(schema.clone()),
+                    cached_plan: Some(pinned.plan),
+                    cached_plan_epoch: epoch,
+                    cached_plan_layout: pinned.layout,
+                    is_catalog: Some(false),
+                    result_shape: super::prepared::ResultShapeState {
+                        described: pre_mark_described.then_some(schema),
+                        stamp: self.result_schema_stamp(),
+                        scope: self.session_scope(),
+                        synthesised: false,
+                        described_verified: pre_mark_described,
+                    },
+                })?;
+                return Ok(());
+            }
+        }
+
+        // Parse and validate query syntax (sharing engine parse cache)
+        let (statement, _) = self.database.parse_cached(&query)?;
 
         // Parameter types for `Describe(Statement)` → ParameterDescription.
         //
@@ -288,6 +519,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             stamp: self.result_schema_stamp(),
             scope: self.session_scope(),
             synthesised: false,
+            described_verified: false,
         };
         let (result_schema, cached_plan, cached_plan_epoch, cached_plan_layout) = if let Some(s) = catalog_schema {
             (Some(s), None, 0, crate::storage::LayoutStamp::empty())
@@ -337,9 +569,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         );
 
         // Create prepared statement with cached plan for faster execution
+        if pre_mark_described && result_shape.described.is_none() {
+            result_shape.described = result_schema.clone();
+            result_shape.described_verified = result_schema.is_some() && !result_shape.synthesised;
+        }
         let prepared = PreparedStatement {
             name: statement_name.clone(),
             query: query.clone(),
+            normalized_sql: None,
+            normalized_params: Vec::new(),
             param_types: inferred_param_types,
             result_schema,
             // W2.3: seeded from the shared parameterized plan for SELECTs
@@ -354,11 +592,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
 
         // Store in prepared statement manager
         self.prepared_statements.store_statement(prepared)?;
+        if let (Some(raw_q), Some(pt)) = (raw_query_for_cache.as_deref(), param_types_for_cache.as_deref()) {
+            self.prepared_statements
+                .cache_current_unnamed_statement(raw_q, pt, self.result_schema_stamp(), scope);
+        }
 
         tracing::debug!("Stored prepared statement '{}'", statement_name);
-
-        // Send ParseComplete
-        self.send_message(BackendMessage::ParseComplete).await?;
         Ok(())
     }
 
@@ -380,12 +619,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             .ok_or_else(|| Error::prepared_statement_missing(&statement_name))?;
 
         // Validate parameter count
-        if !params.is_empty() && !statement.param_types.is_empty() && params.len() != statement.param_types.len() {
-            return Err(Error::query_execution(format!(
-                "Parameter count mismatch: expected {}, got {}",
-                statement.param_types.len(),
-                params.len()
-            )));
+        let expected_param_count = if !statement.normalized_params.is_empty() {
+            Some(0)
+        } else if !statement.param_types.is_empty() {
+            Some(statement.param_types.len())
+        } else {
+            None
+        };
+        if let Some(expected) = expected_param_count {
+            if !params.is_empty() && params.len() != expected {
+                return Err(Error::query_execution(format!(
+                    "Parameter count mismatch: expected {}, got {}",
+                    expected,
+                    params.len()
+                )));
+            }
         }
 
         // Create portal
@@ -452,9 +700,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         let stmt_name_str = stmt_name_opt.as_deref().unwrap_or("");
 
         // Get statement handle, precomputed default all-text wire plan, and static SQL flags
-        let (statement, mut default_text_wire_plan, exec_meta) = self
+        let (statement, mut default_text_wire_plan, mut default_binary_wire_plan, exec_meta) = self
             .prepared_statements
-            .get_statement_with_plan_and_meta(stmt_name_str)
+            .get_statement_with_plans_and_meta(stmt_name_str)
             .ok_or_else(|| Error::prepared_statement_missing(stmt_name_str))?;
 
         if is_suspended {
@@ -484,9 +732,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     (remaining, false)
                 };
                 let owned_plan;
-                let plan: &[super::codec::ColumnCodec] = if let Some(cached) =
-                    Self::reusable_text_wire_plan(&statement, &portal.result_formats, default_text_wire_plan.as_deref())
-                {
+                let plan: &[super::codec::ColumnCodec] = if let Some(cached) = Self::reusable_wire_plan(
+                    &statement,
+                    &portal.result_formats,
+                    default_text_wire_plan.as_deref(),
+                    default_binary_wire_plan.as_deref(),
+                ) {
                     cached
                 } else {
                     owned_plan = super::codec::wire_plan(
@@ -624,10 +875,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     .unwrap_or_default();
                 let param = trimmed_query.get(5..).unwrap_or("").trim().trim_end_matches(';').trim();
                 let (col, val) = self.resolve_any_show_parameter(param)?;
-                let schema = crate::Schema::new(vec![crate::Column::new(col, crate::DataType::Text)]);
-                let rows = vec![crate::Tuple::new(vec![Value::String(val)])];
                 self.prepared_statements
                     .update_portal_state(&portal_name, PortalState::Complete)?;
+                if formats.iter().all(|&f| f == 0) {
+                    self.send_single_text_row_and_complete(&val, "SHOW").await?;
+                    return Ok(());
+                }
+                let schema = statement
+                    .result_schema
+                    .clone()
+                    .unwrap_or_else(|| crate::Schema::new(vec![crate::Column::new(col, crate::DataType::Text)]));
+                let rows = vec![crate::Tuple::new(vec![Value::String(val)])];
                 let plan = super::codec::wire_plan(&schema, &formats);
                 self.send_data_rows_with_formats(&rows, &plan).await?;
                 self.send_command_complete("SHOW").await?;
@@ -663,6 +921,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             &portal_shape,
             portal_result_formats.len(),
             &mut default_text_wire_plan,
+            &mut default_binary_wire_plan,
         )?;
 
         if exec_meta.is_sql_std {
@@ -703,10 +962,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                     self.prepared_statements
                         .update_portal_state(&portal_name, PortalState::Complete)?;
                     let owned_plan;
-                    let plan: &[super::codec::ColumnCodec] = if let Some(cached) = Self::reusable_text_wire_plan(
+                    let plan: &[super::codec::ColumnCodec] = if let Some(cached) = Self::reusable_wire_plan(
                         &statement,
                         &portal_result_formats,
                         default_text_wire_plan.as_deref(),
+                        default_binary_wire_plan.as_deref(),
                     )
                     .filter(|_| {
                         statement.result_schema.as_ref().is_some_and(|s| {
@@ -729,62 +989,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 }
             }
 
-            let can_wire_cache = param_values.is_empty() && exec_meta.can_wire_cache_shape;
-            let results = if can_wire_cache {
-                if let Some((cached_rows, _)) = super::result_cache::probe_with_local(
-                    &mut self.local_wire_cache,
-                    &self.database,
-                    self.session_id,
-                    self.transaction_status,
-                    self.implicit_transaction,
-                    &statement.query,
-                ) {
-                    ExecRows::Shared(cached_rows)
+            let portal_params_empty = param_values.is_empty();
+            let (exec_sql, effective_params): (&str, &[Value]) =
+                if portal_params_empty && !statement.normalized_params.is_empty() {
+                    (
+                        statement.normalized_sql.as_deref().unwrap_or(&statement.query),
+                        &statement.normalized_params,
+                    )
                 } else {
-                    let cache_epoch = self.database.result_cache_epoch();
-                    let pinned = super::handler::run_guarded(|| Ok::<_, Error>(self.pinned_plan_for(&statement)))?;
-                    let fresh = super::handler::run_guarded(|| match &pinned {
-                        Some(pinned) => self.database.query_params_for_session_with_plan(
-                            self.session_id,
-                            &statement.query,
-                            &param_values,
-                            pinned,
-                        ),
-                        None => {
-                            self.database
-                                .query_params_for_session(self.session_id, &statement.query, &param_values)
-                        }
-                    })?;
-                    let fresh_arc = Arc::new(fresh);
-                    let schema_arc = Arc::new(Self::execute_result_schema(&statement, &fresh_arc));
-                    super::result_cache::store_with_local(
-                        &mut self.local_wire_cache,
-                        &self.database,
-                        self.session_id,
-                        self.transaction_status,
-                        self.implicit_transaction,
-                        &statement.query,
-                        Arc::clone(&fresh_arc),
-                        &schema_arc,
-                        cache_epoch,
-                    );
-                    ExecRows::Shared(fresh_arc)
-                }
-            } else {
-                let pinned = super::handler::run_guarded(|| Ok::<_, Error>(self.pinned_plan_for(&statement)))?;
-                let fresh = super::handler::run_guarded(|| match &pinned {
-                    Some(pinned) => self.database.query_params_for_session_with_plan(
-                        self.session_id,
-                        &statement.query,
-                        &param_values,
-                        pinned,
-                    ),
-                    None => self
-                        .database
-                        .query_params_for_session(self.session_id, &statement.query, &param_values),
-                })?;
-                ExecRows::Owned(fresh)
-            };
+                    (&statement.query, &param_values)
+                };
+            let can_wire_cache = portal_params_empty && exec_meta.can_wire_cache_shape;
+            let fast_select_prechecked =
+                exec_meta.is_fast_autocommit_select_sql && std::ptr::eq(exec_sql.as_ptr(), statement.query.as_ptr());
+            let results = self.execute_row_returning_cached(
+                &statement,
+                exec_sql,
+                effective_params,
+                can_wire_cache,
+                fast_select_prechecked,
+            )?;
 
             // Handle max_rows limit
             let results_slice = results.as_slice();
@@ -809,9 +1033,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             };
 
             let owned_plan;
-            let plan: &[super::codec::ColumnCodec] = if let Some(cached) =
-                Self::reusable_text_wire_plan(&statement, &portal_result_formats, default_text_wire_plan.as_deref())
-            {
+            let plan: &[super::codec::ColumnCodec] = if let Some(cached) = Self::reusable_wire_plan(
+                &statement,
+                &portal_result_formats,
+                default_text_wire_plan.as_deref(),
+                default_binary_wire_plan.as_deref(),
+            ) {
                 cached
             } else {
                 owned_plan = super::codec::wire_plan(
@@ -921,6 +1148,1277 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         Ok(())
     }
 
+    pub(super) fn can_fuse_unnamed_bind_execute_sync(&self, statement_name: &str) -> bool {
+        if self.transaction_failed() {
+            return false;
+        }
+        let Some((stmt, exec_meta)) = self.prepared_statements.get_stored_meta_and_stmt(statement_name) else {
+            return false;
+        };
+        let allow_txn = exec_meta.fast_txn_kind != 0
+            && !self.implicit_transaction
+            && !self.session_is_read_only()
+            && !crate::standby_posture::in_recovery(Some(self.database.storage.as_ref()))
+            && !crate::standby_posture::is_fenced()
+            && !self.database.storage.write_gate().is_fenced();
+        (exec_meta.is_pure_dml_or_query || exec_meta.is_fast_show_param || allow_txn)
+            && !exec_meta.is_sql_std
+            && !exec_meta.is_dml_returning
+            && !exec_meta.is_plain_explain
+            && stmt.is_catalog == Some(false)
+    }
+
+    fn run_row_returning_statement(
+        &mut self,
+        statement: &PreparedStatement,
+        exec_sql: &str,
+        effective_params: &[Value],
+        sql_fast_select_prechecked: bool,
+    ) -> Result<Vec<crate::Tuple>> {
+        super::handler::run_guarded(|| {
+            if self.transaction_status == super::messages::TransactionStatus::InTransaction {
+                if let Some(handles) = &self.session_handles {
+                    if let Some(res) = self.database.try_pgwire_in_txn_fast_select(
+                        self.session_id,
+                        handles,
+                        exec_sql,
+                        effective_params,
+                    ) {
+                        return res;
+                    }
+                }
+            }
+            let autocommit_idle =
+                self.transaction_status == super::messages::TransactionStatus::Idle && !self.implicit_transaction;
+            if autocommit_idle {
+                if let Some(handles) = &self.session_handles {
+                    if let Some(res) = self.database.try_pgwire_autocommit_fast_select_prechecked(
+                        self.session_id,
+                        handles,
+                        exec_sql,
+                        effective_params,
+                        None,
+                        sql_fast_select_prechecked,
+                    ) {
+                        return res;
+                    }
+                }
+            }
+            let pinned = self.pinned_plan_for(statement);
+            if autocommit_idle && pinned.is_some() {
+                if let Some(handles) = &self.session_handles {
+                    if let Some(res) = self.database.try_pgwire_autocommit_fast_select_prechecked(
+                        self.session_id,
+                        handles,
+                        exec_sql,
+                        effective_params,
+                        pinned.as_ref(),
+                        sql_fast_select_prechecked,
+                    ) {
+                        return res;
+                    }
+                }
+            }
+            match pinned {
+                Some(pinned) => self.database.query_params_for_session_with_plan(
+                    self.session_id,
+                    exec_sql,
+                    effective_params,
+                    &pinned,
+                ),
+                None => self
+                    .database
+                    .query_params_for_session(self.session_id, exec_sql, effective_params),
+            }
+        })
+    }
+
+    fn try_execute_fast_pk_select_into(
+        &self,
+        exec_sql: &str,
+        effective_params: &[Value],
+        stmt_id: u64,
+        sql_fast_select_prechecked: bool,
+        out_vals: &mut Vec<Value>,
+    ) -> Result<Option<bool>> {
+        let Some(handles) = &self.session_handles else {
+            return Ok(None);
+        };
+        if self.transaction_status == super::messages::TransactionStatus::InTransaction {
+            return super::handler::run_guarded(|| {
+                match self.database.try_pgwire_in_txn_fast_select_into(
+                    self.session_id,
+                    handles,
+                    exec_sql,
+                    effective_params,
+                    stmt_id,
+                    out_vals,
+                ) {
+                    Some(res) => res.map(Some),
+                    None => Ok(None),
+                }
+            });
+        }
+        let autocommit_idle =
+            self.transaction_status == super::messages::TransactionStatus::Idle && !self.implicit_transaction;
+        if autocommit_idle {
+            return super::handler::run_guarded(|| {
+                match self.database.try_pgwire_autocommit_fast_select_into(
+                    self.session_id,
+                    handles,
+                    exec_sql,
+                    effective_params,
+                    stmt_id,
+                    sql_fast_select_prechecked,
+                    out_vals,
+                ) {
+                    Some(res) => res.map(Some),
+                    None => Ok(None),
+                }
+            });
+        }
+        Ok(None)
+    }
+
+    fn execute_row_returning_cached(
+        &mut self,
+        statement: &PreparedStatement,
+        exec_sql: &str,
+        effective_params: &[Value],
+        can_wire_cache: bool,
+        sql_fast_select_prechecked: bool,
+    ) -> Result<ExecRows> {
+        if can_wire_cache {
+            if let Some((cached_rows, _)) = super::result_cache::probe_with_local(
+                &mut self.local_wire_cache,
+                &self.database,
+                self.session_id,
+                self.transaction_status,
+                self.implicit_transaction,
+                &statement.query,
+            ) {
+                Ok(ExecRows::Shared(cached_rows))
+            } else {
+                let cache_epoch = self.database.result_cache_epoch();
+                let fresh = self.run_row_returning_statement(
+                    statement,
+                    exec_sql,
+                    effective_params,
+                    sql_fast_select_prechecked,
+                )?;
+                let fresh_arc = Arc::new(fresh);
+                let schema_arc = Arc::new(Self::execute_result_schema(statement, &fresh_arc));
+                super::result_cache::store_with_local(
+                    &mut self.local_wire_cache,
+                    &self.database,
+                    self.session_id,
+                    self.transaction_status,
+                    self.implicit_transaction,
+                    &statement.query,
+                    Arc::clone(&fresh_arc),
+                    &schema_arc,
+                    cache_epoch,
+                );
+                Ok(ExecRows::Shared(fresh_arc))
+            }
+        } else {
+            let fresh =
+                self.run_row_returning_statement(statement, exec_sql, effective_params, sql_fast_select_prechecked)?;
+            Ok(ExecRows::Owned(fresh))
+        }
+    }
+
+    fn execute_fused_dml_sync(
+        &mut self,
+        statement: &PreparedStatement,
+        query: &str,
+        decoded: &[Value],
+        stmt_id: u64,
+        in_explicit_txn: bool,
+    ) -> Result<u64> {
+        if in_explicit_txn {
+            if let Some(handles) = &self.session_handles {
+                if let Some(res) = self.database.try_pgwire_in_txn_fast_dml_with_stmt_id(
+                    self.session_id,
+                    handles,
+                    query,
+                    decoded,
+                    None,
+                    stmt_id,
+                ) {
+                    return res;
+                }
+            }
+        }
+        let pinned = self.pinned_plan_for(statement);
+        if in_explicit_txn {
+            if let Some(handles) = &self.session_handles {
+                if let Some(res) = self.database.try_pgwire_in_txn_fast_dml_with_stmt_id(
+                    self.session_id,
+                    handles,
+                    query,
+                    decoded,
+                    pinned.as_ref(),
+                    stmt_id,
+                ) {
+                    return res;
+                }
+            }
+        } else if self.transaction_status == super::messages::TransactionStatus::Idle && !self.implicit_transaction {
+            if let Some(handles) = &self.session_handles {
+                if let Some(res) = self.database.try_pgwire_autocommit_fast_dml_with_stmt_id(
+                    self.session_id,
+                    handles,
+                    query,
+                    decoded,
+                    pinned.as_ref(),
+                    stmt_id,
+                ) {
+                    return res;
+                }
+            }
+        }
+        match &pinned {
+            Some(pinned) => self
+                .database
+                .execute_params_for_session_with_plan(self.session_id, query, decoded, pinned),
+            None => self
+                .database
+                .execute_params_for_session(self.session_id, query, decoded),
+        }
+    }
+
+    pub(super) async fn execute_fused_parse_describe_sync(
+        &mut self,
+        fused: super::handler::FusedParseDescSyncData,
+    ) -> Result<()> {
+        let super::handler::FusedParseDescSyncData {
+            close_stmt,
+            statement_name,
+            query,
+            param_types,
+        } = fused;
+        let had_close = close_stmt.is_some();
+        if let Some(old_name) = close_stmt {
+            let _ = self.prepared_statements.remove_statement(&old_name);
+        }
+        let fast_show_stored = if param_types.is_empty() && !statement_name.is_empty() {
+            self.attach_prepared_listing();
+            self.try_store_fast_show_statement(&statement_name, &query, &param_types, true)
+        } else {
+            Ok(false)
+        };
+        let parse_res = match fast_show_stored {
+            Ok(true) => Ok(()),
+            Ok(false) => self.parse_and_store_extended(statement_name.clone(), query.clone(), param_types, true),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = parse_res {
+            if had_close {
+                self.send_message(BackendMessage::CloseComplete).await?;
+            }
+            return self.send_error_for_query_with_sql(&e, false, Some(&query)).await;
+        }
+        let (stmt_name, param_types_out, result_schema, text_wire_plan, already_described) = {
+            let (statement, default_text_wire_plan) = self
+                .prepared_statements
+                .get_statement_with_plans(&statement_name)
+                .map(|(s, t, _)| (s, t))
+                .ok_or_else(|| Error::prepared_statement_missing(&statement_name))?;
+            let (statement, text_wire_plan) = if statement.is_catalog == Some(false)
+                && !statement.result_shape.synthesised
+                && statement.result_shape.described.is_some()
+                && statement.result_shape.described == statement.result_schema
+            {
+                (statement, default_text_wire_plan)
+            } else {
+                let refreshed = self.refresh_result_schema(statement)?;
+                (refreshed, None)
+            };
+            let already = statement.result_shape.described == statement.result_schema;
+            (
+                statement.name.clone(),
+                statement.param_types.clone(),
+                statement.result_schema.clone(),
+                text_wire_plan,
+                already,
+            )
+        };
+        if !already_described {
+            self.prepared_statements
+                .set_described(&stmt_name, result_schema.clone())?;
+        }
+        self.write_buf.clear();
+        if had_close {
+            self.write_buf.extend_from_slice(b"3\x00\x00\x00\x04");
+        }
+        self.write_buf.extend_from_slice(b"1\x00\x00\x00\x04");
+        if param_types_out.is_empty() {
+            self.write_buf.extend_from_slice(b"t\x00\x00\x00\x06\x00\x00");
+        } else {
+            BackendMessage::ParameterDescription {
+                param_types: param_types_out,
+            }
+            .encode(&mut self.write_buf);
+        }
+        if let Some(ref schema) = result_schema {
+            let owned_plan;
+            let plan = if let Some(cached) = text_wire_plan.as_deref() {
+                cached.as_slice()
+            } else {
+                owned_plan = super::codec::wire_plan(schema, &[]);
+                &owned_plan
+            };
+            super::codec::encode_row_description_direct(&mut self.write_buf, schema, plan);
+        } else {
+            self.write_buf.extend_from_slice(b"n\x00\x00\x00\x04");
+        }
+        self.encode_pending_notifications_into_write_buf();
+        self.encode_changed_shard_parameter_status();
+        self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+        self.write_buf.put_i32(5);
+        self.write_buf.put_u8(self.transaction_status as u8);
+        self.write_buf_and_flush().await
+    }
+
+    pub(super) async fn execute_fused_bind_exec_sync(
+        &mut self,
+        fused: super::handler::FusedBindExecSyncData,
+    ) -> Result<()> {
+        let super::handler::FusedBindExecSyncData {
+            statement,
+            default_text_wire_plan,
+            default_binary_wire_plan,
+            exec_meta,
+            decode_error,
+            include_portal_describe,
+        } = fused;
+        if let Some(err) = decode_error {
+            self.send_error_for_query_with_sql(&err, true, Some(&statement.query))
+                .await?;
+            return self.send_ready_for_query().await;
+        }
+        let result_formats = std::mem::take(&mut self.prepared_statements.fused_result_formats_scratch);
+        self.execute_fused_decoded_bind_execute_sync(
+            statement,
+            default_text_wire_plan,
+            default_binary_wire_plan,
+            exec_meta,
+            result_formats,
+            true,
+            include_portal_describe,
+        )
+        .await
+    }
+
+    /// Fused `Bind("", stmt, ...) + [Describe('P', "")] + Execute("", 0) + Sync` fast pipeline.
+    pub(super) async fn handle_fused_bind_execute_sync(
+        &mut self,
+        _portal_name: String,
+        statement_name: String,
+        param_formats: Vec<i16>,
+        params: Vec<Option<Vec<u8>>>,
+        result_formats: Vec<i16>,
+        include_portal_describe: bool,
+    ) -> Result<()> {
+        let Some((statement, exec_meta)) = self.prepared_statements.get_stored_meta_and_stmt(&statement_name) else {
+            self.send_error_for_query_with_sql(&Error::prepared_statement_missing(&statement_name), true, None)
+                .await?;
+            return self.send_ready_for_query().await;
+        };
+        let (default_text_wire_plan, default_binary_wire_plan) = if exec_meta.is_row_returning {
+            let want_text =
+                result_formats.is_empty() || result_formats.len() > 1 || result_formats.first().copied() == Some(0);
+            let want_binary = result_formats.len() > 1 || result_formats.first().copied() == Some(1);
+            self.prepared_statements
+                .get_wire_plans_selective(&statement_name, want_text, want_binary)
+        } else {
+            (None, None)
+        };
+
+        let expected_param_count = if !statement.normalized_params.is_empty() {
+            Some(0)
+        } else if !statement.param_types.is_empty() {
+            Some(statement.param_types.len())
+        } else {
+            None
+        };
+        if let Some(expected) = expected_param_count {
+            if !params.is_empty() && params.len() != expected {
+                let err = Error::query_execution(format!(
+                    "Parameter count mismatch: expected {}, got {}",
+                    expected,
+                    params.len()
+                ));
+                self.send_error_for_query_with_sql(&err, true, Some(&statement.query))
+                    .await?;
+                return self.send_ready_for_query().await;
+            }
+        }
+
+        let mut decoded = std::mem::take(&mut self.prepared_statements.decoded_params_scratch);
+        decoded.clear();
+        if !params.is_empty() {
+            decoded.reserve(params.len());
+            for (i, param_data) in params.iter().enumerate() {
+                if let Some(data) = param_data {
+                    let format = param_formats.get(i).copied().unwrap_or(0);
+                    let type_oid = statement.param_types.get(i).copied().unwrap_or(25);
+                    match decode_parameter(data, format, type_oid) {
+                        Ok(val) => decoded.push(val),
+                        Err(e) => {
+                            self.prepared_statements.decoded_params_scratch = decoded;
+                            self.send_error_for_query_with_sql(&e, true, Some(&statement.query))
+                                .await?;
+                            return self.send_ready_for_query().await;
+                        }
+                    }
+                } else {
+                    decoded.push(Value::Null);
+                }
+            }
+        }
+        self.prepared_statements.decoded_params_scratch = decoded;
+
+        self.execute_fused_decoded_bind_execute_sync(
+            statement,
+            default_text_wire_plan,
+            default_binary_wire_plan,
+            exec_meta,
+            result_formats,
+            false,
+            include_portal_describe,
+        )
+        .await
+    }
+
+    async fn send_fused_portal_describe_msg(
+        &mut self,
+        statement: &PreparedStatement,
+        result_formats: &[i16],
+    ) -> Result<()> {
+        if let Some(schema) = &statement.result_schema {
+            let fields = super::handler::schema_to_field_descriptions_with_formats(schema, result_formats);
+            self.send_message(BackendMessage::RowDescription { fields }).await
+        } else {
+            self.send_message(BackendMessage::NoData).await
+        }
+    }
+
+    async fn execute_fused_decoded_bind_execute_sync(
+        &mut self,
+        statement: Arc<PreparedStatement>,
+        mut default_text_wire_plan: Option<Arc<WirePlan>>,
+        mut default_binary_wire_plan: Option<Arc<WirePlan>>,
+        exec_meta: super::prepared::PreparedExecMeta,
+        result_formats: Vec<i16>,
+        restore_result_formats: bool,
+        include_portal_describe: bool,
+    ) -> Result<()> {
+        let decoded = std::mem::take(&mut self.prepared_statements.decoded_params_scratch);
+
+        if self.prepared_statements.get_portal_ref("").is_some() {
+            let _ = self.prepared_statements.remove_portal("");
+        }
+
+        if self.take_cancel_flag() {
+            self.prepared_statements.decoded_params_scratch = decoded;
+            self.send_message(BackendMessage::BindComplete).await?;
+            if include_portal_describe {
+                self.send_fused_portal_describe_msg(&statement, &result_formats).await?;
+            }
+            if restore_result_formats {
+                self.prepared_statements.fused_result_formats_scratch = result_formats;
+            }
+            self.send_error_for_query_with_sql(
+                &Error::query_cancelled("canceling statement due to user request"),
+                true,
+                Some(&statement.query),
+            )
+            .await?;
+            return self.send_ready_for_query().await;
+        }
+
+        let portal_shape = super::prepared::PortalShape {
+            described: None,
+            width_at_bind: statement.result_schema.as_ref().map(|schema| schema.columns.len()),
+        };
+        let statement = if include_portal_describe {
+            match self.refresh_result_schema(statement) {
+                Ok(stmt) => stmt,
+                Err(e) => {
+                    self.prepared_statements.decoded_params_scratch = decoded;
+                    if restore_result_formats {
+                        self.prepared_statements.fused_result_formats_scratch = result_formats;
+                    }
+                    self.send_message(BackendMessage::BindComplete).await?;
+                    self.send_error_for_query_with_sql(&e, true, None).await?;
+                    return self.send_ready_for_query().await;
+                }
+            }
+        } else {
+            match self.revalidate_result_shape_from_parts(
+                statement,
+                &portal_shape,
+                result_formats.len(),
+                &mut default_text_wire_plan,
+                &mut default_binary_wire_plan,
+            ) {
+                Ok(stmt) => stmt,
+                Err(e) => {
+                    self.prepared_statements.decoded_params_scratch = decoded;
+                    if restore_result_formats {
+                        self.prepared_statements.fused_result_formats_scratch = result_formats;
+                    }
+                    self.send_message(BackendMessage::BindComplete).await?;
+                    self.send_error_for_query_with_sql(&e, true, None).await?;
+                    return self.send_ready_for_query().await;
+                }
+            }
+        };
+
+        if exec_meta.fast_txn_kind != 0
+            && decoded.is_empty()
+            && !self.suppress_ready_for_query
+            && !self.implicit_transaction
+            && !self.session_is_read_only()
+            && !crate::session::scoped::statement_notices_pending()
+            && crate::audit::sink::active().is_none()
+        {
+            if exec_meta.fast_txn_kind == 1 && self.transaction_status == super::messages::TransactionStatus::Idle {
+                let res = self
+                    .rollback_failed_transaction_for_recovery()
+                    .and_then(|()| self.begin_fast_session_txn());
+                match res {
+                    Ok(()) => {
+                        self.transaction_status = super::messages::TransactionStatus::InTransaction;
+                        self.prepared_statements.decoded_params_scratch = decoded;
+                        let has_notices = self.database.has_session_notices(self.session_id);
+                        if has_notices {
+                            self.send_message(BackendMessage::BindComplete).await?;
+                            if include_portal_describe {
+                                self.send_message(BackendMessage::NoData).await?;
+                            }
+                            if restore_result_formats {
+                                self.prepared_statements.fused_result_formats_scratch = result_formats;
+                            }
+                            self.emit_pending_session_notices().await?;
+                            return self.send_command_complete_and_ready("BEGIN").await;
+                        }
+                        if restore_result_formats {
+                            self.prepared_statements.fused_result_formats_scratch = result_formats;
+                        }
+                        self.write_buf.clear();
+                        if include_portal_describe {
+                            self.write_buf.extend_from_slice(b"2\x00\x00\x00\x04n\x00\x00\x00\x04");
+                        } else {
+                            self.write_buf.extend_from_slice(b"2\x00\x00\x00\x04");
+                        }
+                        self.write_buf.put_u8(BackendMessageType::CommandComplete as u8);
+                        self.write_buf.put_i32(10);
+                        self.write_buf.extend_from_slice(b"BEGIN\0");
+                        self.encode_pending_notifications_into_write_buf();
+                        self.encode_changed_shard_parameter_status();
+                        self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                        self.write_buf.put_i32(5);
+                        self.write_buf.put_u8(self.transaction_status as u8);
+                        return self.write_buf_and_flush().await;
+                    }
+                    Err(e) => {
+                        self.prepared_statements.decoded_params_scratch = decoded;
+                        self.send_message(BackendMessage::BindComplete).await?;
+                        if include_portal_describe {
+                            self.send_message(BackendMessage::NoData).await?;
+                        }
+                        if restore_result_formats {
+                            self.prepared_statements.fused_result_formats_scratch = result_formats;
+                        }
+                        self.send_error_for_query_with_sql(&e, true, Some(&statement.query))
+                            .await?;
+                        return self.send_ready_for_query().await;
+                    }
+                }
+            } else if exec_meta.fast_txn_kind == 2
+                && self.transaction_status == super::messages::TransactionStatus::InTransaction
+            {
+                let sync_wait = crate::storage::replication_wait::sync_wait_active();
+                let commit_res = if sync_wait {
+                    crate::storage::replication_wait::report_scope(async {
+                        let r = self.commit_fast_session_txn().await;
+                        if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
+                            Err(Error::transaction(unconfirmed))
+                        } else {
+                            r
+                        }
+                    })
+                    .await
+                } else {
+                    self.commit_fast_session_txn().await
+                };
+                match commit_res {
+                    Ok(()) => {
+                        self.transaction_status = super::messages::TransactionStatus::Idle;
+                        self.prepared_statements.decoded_params_scratch = decoded;
+                        if restore_result_formats {
+                            self.prepared_statements.fused_result_formats_scratch = result_formats;
+                        }
+                        self.write_buf.clear();
+                        if include_portal_describe {
+                            self.write_buf.extend_from_slice(b"2\x00\x00\x00\x04n\x00\x00\x00\x04");
+                        } else {
+                            self.write_buf.extend_from_slice(b"2\x00\x00\x00\x04");
+                        }
+                        self.write_buf.put_u8(BackendMessageType::CommandComplete as u8);
+                        self.write_buf.put_i32(11);
+                        self.write_buf.extend_from_slice(b"COMMIT\0");
+                        self.encode_pending_notifications_into_write_buf();
+                        self.encode_changed_shard_parameter_status();
+                        self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                        self.write_buf.put_i32(5);
+                        self.write_buf.put_u8(self.transaction_status as u8);
+                        return self.write_buf_and_flush().await;
+                    }
+                    Err(e) => {
+                        if !self.database.session_in_transaction(self.session_id) {
+                            self.transaction_status = super::messages::TransactionStatus::Idle;
+                        }
+                        self.prepared_statements.decoded_params_scratch = decoded;
+                        self.send_message(BackendMessage::BindComplete).await?;
+                        if include_portal_describe {
+                            self.send_message(BackendMessage::NoData).await?;
+                        }
+                        if restore_result_formats {
+                            self.prepared_statements.fused_result_formats_scratch = result_formats;
+                        }
+                        self.send_error_for_query_with_sql(&e, true, Some(&statement.query))
+                            .await?;
+                        return self.send_ready_for_query().await;
+                    }
+                }
+            }
+        }
+
+        if exec_meta.is_fast_show_param
+            && decoded.is_empty()
+            && !self.suppress_ready_for_query
+            && !crate::session::scoped::statement_notices_pending()
+        {
+            let param = statement
+                .query
+                .trim()
+                .get(5..)
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            match self.resolve_any_show_parameter(param) {
+                Ok((_col, val)) => {
+                    if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
+                        self.prepared_statements.decoded_params_scratch = decoded;
+                        let err = Error::transaction(unconfirmed);
+                        self.send_message(BackendMessage::BindComplete).await?;
+                        if include_portal_describe {
+                            self.send_fused_portal_describe_msg(&statement, &result_formats).await?;
+                        }
+                        if restore_result_formats {
+                            self.prepared_statements.fused_result_formats_scratch = result_formats;
+                        }
+                        self.send_error_for_query_with_sql(&err, true, Some(&statement.query))
+                            .await?;
+                        return self.send_ready_for_query().await;
+                    }
+                    let val_bytes = val.as_bytes();
+                    if let (Ok(val_len), Ok(row_len)) = (
+                        i32::try_from(val_bytes.len()),
+                        i32::try_from(10usize.saturating_add(val_bytes.len())),
+                    ) {
+                        self.prepared_statements.decoded_params_scratch = decoded;
+                        self.write_buf.clear();
+                        self.write_buf.extend_from_slice(b"2\x00\x00\x00\x04");
+                        if include_portal_describe {
+                            if let Some(ref desc_schema) = statement.result_schema {
+                                let owned_plan;
+                                let plan: &[super::codec::ColumnCodec] = match Self::reusable_wire_plan(
+                                    &statement,
+                                    &result_formats,
+                                    default_text_wire_plan.as_deref(),
+                                    default_binary_wire_plan.as_deref(),
+                                ) {
+                                    Some(p) => p,
+                                    None => {
+                                        owned_plan = super::codec::wire_plan(desc_schema, &result_formats);
+                                        &owned_plan
+                                    }
+                                };
+                                super::codec::encode_row_description_direct(&mut self.write_buf, desc_schema, plan);
+                            } else {
+                                self.write_buf.extend_from_slice(b"n\x00\x00\x00\x04");
+                            }
+                        }
+                        if restore_result_formats {
+                            self.prepared_statements.fused_result_formats_scratch = result_formats;
+                        }
+                        self.write_buf.put_u8(b'D');
+                        self.write_buf.put_i32(row_len);
+                        self.write_buf.put_i16(1);
+                        self.write_buf.put_i32(val_len);
+                        self.write_buf.extend_from_slice(val_bytes);
+                        self.write_buf.put_u8(BackendMessageType::CommandComplete as u8);
+                        self.write_buf.put_i32(9);
+                        self.write_buf.extend_from_slice(b"SHOW\0");
+                        self.encode_pending_notifications_into_write_buf();
+                        self.encode_changed_shard_parameter_status();
+                        self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                        self.write_buf.put_i32(5);
+                        self.write_buf.put_u8(self.transaction_status as u8);
+                        return self.write_buf_and_flush().await;
+                    }
+                }
+                Err(e) => {
+                    self.prepared_statements.decoded_params_scratch = decoded;
+                    self.send_message(BackendMessage::BindComplete).await?;
+                    if include_portal_describe {
+                        self.send_fused_portal_describe_msg(&statement, &result_formats).await?;
+                    }
+                    if restore_result_formats {
+                        self.prepared_statements.fused_result_formats_scratch = result_formats;
+                    }
+                    self.send_error_for_query_with_sql(&e, true, Some(&statement.query))
+                        .await?;
+                    return self.send_ready_for_query().await;
+                }
+            }
+        }
+
+        if exec_meta.is_row_returning {
+            enum FusedRowOutcome {
+                Rows(ExecRows),
+                SingleRowInto(Option<crate::Tuple>),
+            }
+
+            let portal_params_empty = decoded.is_empty();
+            let (exec_sql, effective_params): (&str, &[Value]) =
+                if portal_params_empty && !statement.normalized_params.is_empty() {
+                    (
+                        statement.normalized_sql.as_deref().unwrap_or(&statement.query),
+                        &statement.normalized_params,
+                    )
+                } else {
+                    (&statement.query, &decoded)
+                };
+            let can_wire_cache = portal_params_empty && exec_meta.can_wire_cache_shape;
+            let fast_select_prechecked =
+                exec_meta.is_fast_autocommit_select_sql && std::ptr::eq(exec_sql.as_ptr(), statement.query.as_ptr());
+            let sync_wait = crate::storage::replication_wait::sync_wait_active();
+            let try_zero_alloc_pk = !can_wire_cache
+                && !sync_wait
+                && !self.suppress_ready_for_query
+                && !crate::session::scoped::statement_notices_pending()
+                && self.session_wire_format_if_nondefault().is_none()
+                && statement.result_schema.is_some()
+                && self.session_handles.is_some();
+
+            let mut handled_zero_alloc: Option<Result<FusedRowOutcome>> = None;
+            if try_zero_alloc_pk {
+                let mut row_vals = std::mem::take(&mut self.prepared_statements.row_values_scratch);
+                row_vals.clear();
+                match self.try_execute_fast_pk_select_into(
+                    exec_sql,
+                    effective_params,
+                    exec_meta.stmt_id,
+                    fast_select_prechecked,
+                    &mut row_vals,
+                ) {
+                    Ok(Some(true)) => {
+                        handled_zero_alloc = Some(Ok(FusedRowOutcome::SingleRowInto(Some(crate::Tuple {
+                            values: row_vals,
+                            row_id: None,
+                            branch_id: None,
+                        }))));
+                    }
+                    Ok(Some(false)) => {
+                        row_vals.clear();
+                        self.prepared_statements.row_values_scratch = row_vals;
+                        handled_zero_alloc = Some(Ok(FusedRowOutcome::SingleRowInto(None)));
+                    }
+                    Ok(None) => {
+                        row_vals.clear();
+                        self.prepared_statements.row_values_scratch = row_vals;
+                    }
+                    Err(e) => {
+                        row_vals.clear();
+                        self.prepared_statements.row_values_scratch = row_vals;
+                        handled_zero_alloc = Some(Err(e));
+                    }
+                }
+            }
+
+            let exec_res: Result<FusedRowOutcome> = if let Some(fast_res) = handled_zero_alloc {
+                self.prepared_statements.decoded_params_scratch = decoded;
+                fast_res
+            } else {
+                let raw_res = if sync_wait {
+                    crate::storage::replication_wait::report_scope(async {
+                        self.execute_row_returning_cached(
+                            &statement,
+                            exec_sql,
+                            effective_params,
+                            can_wire_cache,
+                            fast_select_prechecked,
+                        )
+                    })
+                    .await
+                } else {
+                    self.execute_row_returning_cached(
+                        &statement,
+                        exec_sql,
+                        effective_params,
+                        can_wire_cache,
+                        fast_select_prechecked,
+                    )
+                };
+                self.prepared_statements.decoded_params_scratch = decoded;
+                let checked = if sync_wait {
+                    if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
+                        Err(Error::transaction(unconfirmed))
+                    } else {
+                        raw_res
+                    }
+                } else {
+                    raw_res
+                };
+                checked.map(FusedRowOutcome::Rows)
+            };
+
+            let results = match exec_res {
+                Ok(r) => r,
+                Err(e) => {
+                    self.send_message(BackendMessage::BindComplete).await?;
+                    if include_portal_describe {
+                        self.send_fused_portal_describe_msg(&statement, &result_formats).await?;
+                    }
+                    self.send_error_for_query_with_sql(&e, true, Some(&statement.query))
+                        .await?;
+                    return self.send_ready_for_query().await;
+                }
+            };
+
+            let rows: &[crate::Tuple] = match &results {
+                FusedRowOutcome::Rows(r) => r.as_slice(),
+                FusedRowOutcome::SingleRowInto(opt) => opt.as_ref().map_or(&[], std::slice::from_ref),
+            };
+            const MAX_WIRE_ROW_BYTES: usize = (1usize << 30) - 1;
+            let single_write_ok = rows.len() <= 32
+                && !self.suppress_ready_for_query
+                && !crate::session::scoped::statement_notices_pending()
+                && self.session_wire_format_if_nondefault().is_none();
+
+            if single_write_ok
+                && !include_portal_describe
+                && result_formats.len() <= 1
+                && !statement.result_shape.synthesised
+            {
+                let fmt = result_formats.first().copied().unwrap_or(0);
+                if let (Some([col]), [row]) = (statement.result_schema.as_ref().map(|s| s.columns.as_slice()), rows) {
+                    if let [val] = row.values.as_slice() {
+                        let fast_int_sent = match (fmt, &col.data_type, val) {
+                            (1, crate::DataType::Int8, Value::Int8(v)) => {
+                                self.write_buf.clear();
+                                self.write_buf
+                                    .extend_from_slice(b"2\x00\x00\x00\x04D\x00\x00\x00\x12\x00\x01\x00\x00\x00\x08");
+                                self.write_buf.extend_from_slice(&v.to_be_bytes());
+                                self.write_buf.extend_from_slice(b"C\x00\x00\x00\x0dSELECT 1\0");
+                                self.encode_pending_notifications_into_write_buf();
+                                self.encode_changed_shard_parameter_status();
+                                self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                                self.write_buf.put_i32(5);
+                                self.write_buf.put_u8(self.transaction_status as u8);
+                                true
+                            }
+                            (1, crate::DataType::Int4, Value::Int4(v)) => {
+                                self.write_buf.clear();
+                                self.write_buf
+                                    .extend_from_slice(b"2\x00\x00\x00\x04D\x00\x00\x00\x0e\x00\x01\x00\x00\x00\x04");
+                                self.write_buf.extend_from_slice(&v.to_be_bytes());
+                                self.write_buf.extend_from_slice(b"C\x00\x00\x00\x0dSELECT 1\0");
+                                self.encode_pending_notifications_into_write_buf();
+                                self.encode_changed_shard_parameter_status();
+                                self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                                self.write_buf.put_i32(5);
+                                self.write_buf.put_u8(self.transaction_status as u8);
+                                true
+                            }
+                            (0, crate::DataType::Int8 | crate::DataType::Int4, Value::Int8(_) | Value::Int4(_)) => {
+                                let mut itoa_buf = itoa::Buffer::new();
+                                let digits = match val {
+                                    Value::Int8(v) => itoa_buf.format(*v).as_bytes(),
+                                    Value::Int4(v32) => itoa_buf.format(*v32).as_bytes(),
+                                    _ => b"",
+                                };
+                                if let (Ok(val_len), Ok(row_len)) =
+                                    (i32::try_from(digits.len()), i32::try_from(10usize + digits.len()))
+                                {
+                                    self.write_buf.clear();
+                                    self.write_buf.extend_from_slice(b"2\x00\x00\x00\x04");
+                                    self.write_buf.put_u8(b'D');
+                                    self.write_buf.put_i32(row_len);
+                                    self.write_buf.put_i16(1);
+                                    self.write_buf.put_i32(val_len);
+                                    self.write_buf.extend_from_slice(digits);
+                                    self.write_buf.extend_from_slice(b"C\x00\x00\x00\x0dSELECT 1\0");
+                                    self.encode_pending_notifications_into_write_buf();
+                                    self.encode_changed_shard_parameter_status();
+                                    self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                                    self.write_buf.put_i32(5);
+                                    self.write_buf.put_u8(self.transaction_status as u8);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if fast_int_sent {
+                            if restore_result_formats {
+                                self.prepared_statements.fused_result_formats_scratch = result_formats;
+                            }
+                            if let FusedRowOutcome::SingleRowInto(Some(tup)) = results {
+                                let mut rv = tup.values;
+                                rv.clear();
+                                self.prepared_statements.row_values_scratch = rv;
+                            }
+                            return self.write_buf_and_flush().await;
+                        }
+                    }
+                }
+            }
+
+            let owned_plan;
+            let plan: &[super::codec::ColumnCodec] = if let Some(cached) = Self::reusable_wire_plan(
+                &statement,
+                &result_formats,
+                default_text_wire_plan.as_deref(),
+                default_binary_wire_plan.as_deref(),
+            ) {
+                cached
+            } else {
+                owned_plan = super::codec::wire_plan(&Self::execute_result_schema(&statement, rows), &result_formats);
+                &owned_plan
+            };
+            if restore_result_formats {
+                self.prepared_statements.fused_result_formats_scratch = result_formats;
+            }
+
+            if single_write_ok {
+                let text_only = super::codec::all_text(plan);
+                let mut itoa_buf = itoa::Buffer::new();
+                let mut ryu_buf = ryu::Buffer::new();
+                self.write_buf.clear();
+                self.write_buf.extend_from_slice(b"2\x00\x00\x00\x04");
+                if include_portal_describe {
+                    if let Some(ref desc_schema) = statement.result_schema {
+                        super::codec::encode_row_description_direct(&mut self.write_buf, desc_schema, plan);
+                    } else {
+                        self.write_buf.extend_from_slice(b"n\x00\x00\x00\x04");
+                    }
+                }
+                for row in rows {
+                    if row.values.len() != plan.len() {
+                        let refused = crate::storage::row_shape::refuse_mismatched_row(row.values.len(), plan.len());
+                        self.stream
+                            .write_all(&self.write_buf)
+                            .await
+                            .map_err(|e| Error::network(format!("Failed to send query rows: {e}")))?;
+                        self.write_buf.clear();
+                        self.send_error_for_query_with_sql(&refused, true, Some(&statement.query))
+                            .await?;
+                        return self.send_ready_for_query().await;
+                    }
+                    if super::handler::estimate_raw_tuple_bytes(row) > MAX_WIRE_ROW_BYTES {
+                        self.stream
+                            .write_all(&self.write_buf)
+                            .await
+                            .map_err(|e| Error::network(format!("Failed to send query rows: {e}")))?;
+                        self.write_buf.clear();
+                        let err = Error::sql_state(
+                            "54000",
+                            "row is too big: exceeds PostgreSQL wire row size limit (1 GiB)",
+                        );
+                        self.send_error_for_query_with_sql(&err, true, Some(&statement.query))
+                            .await?;
+                        return self.send_ready_for_query().await;
+                    }
+                    let row_start = self.write_buf.len();
+                    if text_only {
+                        self.encode_data_row_direct(row, plan);
+                    } else if let Err(err) = super::direct_row_encode::encode_data_row_with_formats_direct(
+                        &mut self.write_buf,
+                        row,
+                        plan,
+                        None,
+                        &mut itoa_buf,
+                        &mut ryu_buf,
+                    ) {
+                        self.write_buf.truncate(row_start);
+                        self.stream
+                            .write_all(&self.write_buf)
+                            .await
+                            .map_err(|e| Error::network(format!("Failed to send query rows: {e}")))?;
+                        self.write_buf.clear();
+                        self.send_error_for_query_with_sql(&err, true, Some(&statement.query))
+                            .await?;
+                        return self.send_ready_for_query().await;
+                    }
+                    let row_bytes = self.write_buf.len().saturating_sub(row_start);
+                    if row_bytes > MAX_WIRE_ROW_BYTES {
+                        self.write_buf.truncate(row_start);
+                        self.stream
+                            .write_all(&self.write_buf)
+                            .await
+                            .map_err(|e| Error::network(format!("Failed to send query rows: {e}")))?;
+                        self.write_buf.clear();
+                        let err = Error::sql_state(
+                            "54000",
+                            format!("row is too big ({row_bytes} bytes, maximum {MAX_WIRE_ROW_BYTES})"),
+                        );
+                        self.send_error_for_query_with_sql(&err, true, Some(&statement.query))
+                            .await?;
+                        return self.send_ready_for_query().await;
+                    }
+                }
+                let mut count_buf = itoa::Buffer::new();
+                let count_str = count_buf.format(rows.len());
+                let cmd_len = 4usize
+                    .saturating_add(7)
+                    .saturating_add(count_str.len())
+                    .saturating_add(1);
+                if let Ok(cmd_len_i32) = i32::try_from(cmd_len) {
+                    self.write_buf.put_u8(BackendMessageType::CommandComplete as u8);
+                    self.write_buf.put_i32(cmd_len_i32);
+                    self.write_buf.extend_from_slice(b"SELECT ");
+                    self.write_buf.extend_from_slice(count_str.as_bytes());
+                    self.write_buf.put_u8(0);
+                    self.encode_pending_notifications_into_write_buf();
+                    self.encode_changed_shard_parameter_status();
+                    self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                    self.write_buf.put_i32(5);
+                    self.write_buf.put_u8(self.transaction_status as u8);
+                    if let FusedRowOutcome::SingleRowInto(Some(tup)) = results {
+                        let mut rv = tup.values;
+                        rv.clear();
+                        self.prepared_statements.row_values_scratch = rv;
+                    }
+                    return self.write_buf_and_flush().await;
+                }
+            }
+
+            self.send_message(BackendMessage::BindComplete).await?;
+            if include_portal_describe {
+                if let Some(ref desc_schema) = statement.result_schema {
+                    self.write_buf.clear();
+                    super::codec::encode_row_description_direct(&mut self.write_buf, desc_schema, plan);
+                    self.stream
+                        .write_all(&self.write_buf)
+                        .await
+                        .map_err(|e| Error::network(format!("Failed to send message: {e}")))?;
+                } else {
+                    self.send_message(BackendMessage::NoData).await?;
+                }
+            }
+            self.send_data_rows_with_formats(rows, plan).await?;
+            let tag = format!("SELECT {}", rows.len());
+            if let FusedRowOutcome::SingleRowInto(Some(tup)) = results {
+                let mut rv = tup.values;
+                rv.clear();
+                self.prepared_statements.row_values_scratch = rv;
+            }
+            self.send_command_complete_and_ready(&tag).await
+        } else {
+            if restore_result_formats {
+                self.prepared_statements.fused_result_formats_scratch = result_formats;
+            }
+            let in_explicit_txn = self.transaction_status == super::messages::TransactionStatus::InTransaction;
+            let sync_wait = crate::storage::replication_wait::sync_wait_active();
+            let query = &statement.query;
+            let exec_res = if in_explicit_txn && !sync_wait {
+                super::handler::run_guarded(|| {
+                    self.execute_fused_dml_sync(&statement, query, &decoded, exec_meta.stmt_id, true)
+                })
+            } else {
+                let policy = self.database.statement_retry_policy();
+                let session_in_txn = match &self.session_handles {
+                    Some(h) => self.database.any_session_txns() && h.2.read().is_some(),
+                    None => self.database.session_in_transaction(self.session_id),
+                };
+                let retriable = policy.is_enabled()
+                    && self.transaction_status == super::messages::TransactionStatus::Idle
+                    && !session_in_txn;
+                let can_async_fast = !in_explicit_txn
+                    && self.transaction_status == super::messages::TransactionStatus::Idle
+                    && !self.implicit_transaction
+                    && !session_in_txn;
+                if !sync_wait && !retriable {
+                    let async_fast_res = if can_async_fast {
+                        match &self.session_handles {
+                            Some(handles) => {
+                                self.database
+                                    .try_pgwire_autocommit_fast_dml_async_with_stmt_id(
+                                        self.session_id,
+                                        handles,
+                                        query,
+                                        &decoded,
+                                        None,
+                                        exec_meta.stmt_id,
+                                    )
+                                    .await
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    match async_fast_res {
+                        Some(res) => res,
+                        None => super::handler::run_guarded(|| {
+                            self.execute_fused_dml_sync(&statement, query, &decoded, exec_meta.stmt_id, in_explicit_txn)
+                        }),
+                    }
+                } else {
+                    let run_with_retry_future = async {
+                        let async_fast_res = if can_async_fast {
+                            if let Some(handles) = &self.session_handles {
+                                let mut retries_done: u32 = 0;
+                                loop {
+                                    let attempt = self
+                                        .database
+                                        .try_pgwire_autocommit_fast_dml_async_with_stmt_id(
+                                            self.session_id,
+                                            handles,
+                                            query,
+                                            &decoded,
+                                            None,
+                                            exec_meta.stmt_id,
+                                        )
+                                        .await;
+                                    if retriable {
+                                        if let Some(Err(ref e)) = attempt {
+                                            if let Some(delay) = policy.retry_after(retries_done, e) {
+                                                retries_done += 1;
+                                                tokio::time::sleep(delay).await;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    break attempt;
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        match async_fast_res {
+                            Some(res) => res,
+                            None => {
+                                super::handler::run_with_retry(policy, retriable, || {
+                                    self.execute_fused_dml_sync(
+                                        &statement,
+                                        query,
+                                        &decoded,
+                                        exec_meta.stmt_id,
+                                        in_explicit_txn,
+                                    )
+                                })
+                                .await
+                            }
+                        }
+                    };
+                    if sync_wait {
+                        crate::storage::replication_wait::report_scope(run_with_retry_future).await
+                    } else {
+                        run_with_retry_future.await
+                    }
+                }
+            };
+            self.prepared_statements.decoded_params_scratch = decoded;
+            let exec_res = if sync_wait {
+                if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
+                    Err(Error::transaction(unconfirmed))
+                } else {
+                    exec_res
+                }
+            } else {
+                exec_res
+            };
+            let affected = match exec_res {
+                Ok(n) => n,
+                Err(e) => {
+                    self.send_message(BackendMessage::BindComplete).await?;
+                    if include_portal_describe {
+                        self.send_message(BackendMessage::NoData).await?;
+                    }
+                    self.send_error_for_query_with_sql(&e, true, Some(&statement.query))
+                        .await?;
+                    return self.send_ready_for_query().await;
+                }
+            };
+
+            let owned_tag;
+            let tag: &str = match (exec_meta.dml_kind, affected) {
+                (1, 0) => "INSERT 0 0",
+                (1, 1) => "INSERT 0 1",
+                (2, 0) => "UPDATE 0",
+                (2, 1) => "UPDATE 1",
+                (3, 0) => "DELETE 0",
+                (3, 1) => "DELETE 1",
+                (1, n) => {
+                    owned_tag = format!("INSERT 0 {n}");
+                    &owned_tag
+                }
+                (2, n) => {
+                    owned_tag = format!("UPDATE {n}");
+                    &owned_tag
+                }
+                (3, n) => {
+                    owned_tag = format!("DELETE {n}");
+                    &owned_tag
+                }
+                _ => {
+                    owned_tag = self.get_command_tag(&statement.query, affected);
+                    &owned_tag
+                }
+            };
+
+            if !self.suppress_ready_for_query && !crate::session::scoped::statement_notices_pending() {
+                let cmd_len = 4usize.saturating_add(tag.len()).saturating_add(1);
+                if let Ok(cmd_len_i32) = i32::try_from(cmd_len) {
+                    self.write_buf.clear();
+                    if include_portal_describe {
+                        self.write_buf.extend_from_slice(b"2\x00\x00\x00\x04n\x00\x00\x00\x04");
+                    } else {
+                        self.write_buf.extend_from_slice(b"2\x00\x00\x00\x04");
+                    }
+                    self.write_buf.put_u8(BackendMessageType::CommandComplete as u8);
+                    self.write_buf.put_i32(cmd_len_i32);
+                    self.write_buf.extend_from_slice(tag.as_bytes());
+                    self.write_buf.put_u8(0);
+                    self.encode_pending_notifications_into_write_buf();
+                    self.encode_changed_shard_parameter_status();
+                    self.write_buf.put_u8(BackendMessageType::ReadyForQuery as u8);
+                    self.write_buf.put_i32(5);
+                    self.write_buf.put_u8(self.transaction_status as u8);
+                    return self.write_buf_and_flush().await;
+                }
+            }
+
+            self.send_message(BackendMessage::BindComplete).await?;
+            if include_portal_describe {
+                self.send_message(BackendMessage::NoData).await?;
+            }
+            self.send_command_complete_and_ready(tag).await
+        }
+    }
+
     /// Plan pinning for prepared statements (R5.W2): reuse the statement's
     /// cached `Arc<LogicalPlan>` while the engine's plan-cache epoch is
     /// unchanged; on first Execute (or after DDL cleared the plan cache)
@@ -967,7 +2465,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
                 });
             }
         }
-        let (pinned, epoch) = self.database.wire_parameterized_plan(&statement.query).ok()?;
+        let plan_sql = statement.normalized_sql.as_deref().unwrap_or(&statement.query);
+        let (pinned, epoch) = self.database.wire_parameterized_plan(plan_sql).ok()?;
         let _ = self.prepared_statements.set_cached_plan(
             &statement.name,
             std::sync::Arc::clone(&pinned.plan),
@@ -1026,7 +2525,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         {
             return None;
         }
-        let (pinned, epoch) = self.database.wire_parameterized_plan(query).ok()?;
+        let (pinned, epoch) = self
+            .database
+            .wire_parameterized_plan_with_stmt(query, Some(statement))
+            .ok()?;
         let schema = {
             let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
             (*pinned.plan.schema()).clone()
@@ -1050,35 +2552,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         match target {
             DescribeTarget::Statement => {
                 // Describe a prepared statement
-                let statement = self
-                    .prepared_statements
-                    .get_statement_arc(&name)
-                    .ok_or_else(|| Error::prepared_statement_missing(&name))?;
-                let statement = self.refresh_result_schema(statement)?;
+                let (stmt_name, param_types, result_schema) = {
+                    let statement = self
+                        .prepared_statements
+                        .get_statement_arc(&name)
+                        .ok_or_else(|| Error::prepared_statement_missing(&name))?;
+                    let statement = self.refresh_result_schema(statement)?;
+                    (
+                        statement.name.clone(),
+                        statement.param_types.clone(),
+                        statement.result_schema.clone(),
+                    )
+                };
 
                 // Send ParameterDescription
-                if !statement.param_types.is_empty() {
-                    self.send_message(BackendMessage::ParameterDescription {
-                        param_types: statement.param_types.clone(),
-                    })
+                self.send_message(BackendMessage::ParameterDescription { param_types })
                     .await?;
-                } else {
-                    self.send_message(BackendMessage::ParameterDescription { param_types: vec![] })
-                        .await?;
-                }
 
-                // Send RowDescription or NoData based on derived schema. No
-                // portal yet, so no result formats: text everywhere (GH#23:
-                // same builder as the simple path and Describe(Portal)).
-                self.prepared_statements
-                    .set_described(&statement.name, statement.result_schema.clone())?;
-                if let Some(schema) = &statement.result_schema {
+                // Send RowDescription or NoData based on derived schema, then mark Described
+                // after dropping the local `Arc<PreparedStatement>` so `Arc::make_mut` avoids
+                // deep-cloning the statement on refcount 2.
+                if let Some(schema) = &result_schema {
                     let fields = super::handler::schema_to_field_descriptions(schema);
                     self.send_message(BackendMessage::RowDescription { fields }).await?;
                 } else {
                     // Statement doesn't return results (INSERT, UPDATE, DELETE, DDL)
                     self.send_message(BackendMessage::NoData).await?;
                 }
+                self.prepared_statements.set_described(&stmt_name, result_schema)?;
             }
             DescribeTarget::Portal => {
                 // Describe a portal
@@ -1146,6 +2647,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
     /// schema, `search_path` and branch. `None` for the default, with no lookup
     /// beyond the two flags every Execute already reads.
     pub(super) fn session_scope(&self) -> Option<String> {
+        if let Some(handles) = &self.session_handles {
+            if !self
+                .database
+                .any_session_schema_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && !handles.1.on_branch_of(self.database.storage.instance_id())
+                && !handles.1.holds_temp_tables()
+            {
+                let has_ddl = self.database.any_session_txns()
+                    && handles
+                        .2
+                        .read()
+                        .as_ref()
+                        .and_then(crate::storage::Transaction::existing_ddl_journal)
+                        .is_some_and(|j| !j.is_empty());
+                if !has_ddl {
+                    return None;
+                }
+            }
+        }
         let schema_active = self.database.session_schema_active(self.session_id);
         let on_branch = self.database.session_on_branch(self.session_id);
         // Spec R5.4 (P11): a temp table can shadow a permanent one of its name.
@@ -1220,11 +2741,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         portal_shape: &super::prepared::PortalShape,
         formats_len: usize,
         default_text_wire_plan: &mut Option<Arc<WirePlan>>,
+        default_binary_wire_plan: &mut Option<Arc<WirePlan>>,
     ) -> Result<Arc<PreparedStatement>> {
         if statement.is_catalog != Some(false) || statement.result_schema.is_none() {
             return Ok(statement);
         }
         let fresh = self.fresh_result_schema(&statement);
+        if fresh.is_none()
+            && portal_shape.described.is_none()
+            && (statement.result_shape.described.is_none() || statement.result_shape.described_verified)
+            && (formats_len <= 1 || portal_shape.width_at_bind != Some(formats_len))
+        {
+            return Ok(statement);
+        }
         let binding = portal_shape
             .described
             .as_ref()
@@ -1248,10 +2777,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         }
         if let Some((fresh, stamp, scope)) = fresh {
             self.adopt_result_schema(&mut statement, fresh, stamp, scope)?;
-            *default_text_wire_plan = self
-                .prepared_statements
-                .get_statement_with_plan(&statement.name)
-                .and_then(|(_, plan)| plan);
+            if let Some((_, text_plan, binary_plan)) =
+                self.prepared_statements.get_statement_with_plans(&statement.name)
+            {
+                *default_text_wire_plan = text_plan;
+                *default_binary_wire_plan = binary_plan;
+            }
         }
         if formats_len > 1 && portal_shape.width_at_bind == Some(formats_len) {
             if let Some(now) = &statement.result_schema {
@@ -1280,6 +2811,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
             *statement = updated;
         } else {
             let stmt = Arc::make_mut(statement);
+            stmt.result_shape.described_verified = stmt
+                .result_shape
+                .described
+                .as_ref()
+                .is_some_and(|d| Self::same_result_shape(d, &fresh));
             stmt.result_schema = Some(fresh);
             stmt.result_shape.stamp = stamp;
             stmt.result_shape.scope = scope;
@@ -1288,16 +2824,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgConnectionHandler<S> {
         Ok(())
     }
 
-    fn reusable_text_wire_plan<'a>(
+    fn reusable_wire_plan<'a>(
         statement: &PreparedStatement,
         result_formats: &[i16],
         default_text_wire_plan: Option<&'a WirePlan>,
+        default_binary_wire_plan: Option<&'a WirePlan>,
     ) -> Option<&'a [super::codec::ColumnCodec]> {
-        if statement.result_shape.synthesised || !result_formats.iter().all(|&f| f == 0) {
+        if statement.result_shape.synthesised {
             return None;
         }
         let schema = statement.result_schema.as_ref()?;
-        let plan = default_text_wire_plan?;
+        let plan = if result_formats.iter().all(|&f| f == 0) {
+            default_text_wire_plan?
+        } else if (result_formats.len() == 1 || result_formats.len() == schema.columns.len())
+            && result_formats.iter().all(|&f| f == 1)
+        {
+            default_binary_wire_plan?
+        } else {
+            return None;
+        };
         (schema.columns.len() == plan.len()).then_some(plan.as_slice())
     }
 

@@ -98,8 +98,30 @@ impl Catalog<'_> {
 
     /// `DROP TABLE`: the table's comment records leave in `batch`.
     pub(super) fn stage_table_comments_drop(&self, table: &str, batch: &mut rocksdb::WriteBatch) {
-        for (kind, name, _) in self.table_comment_records(table) {
-            batch.delete(Self::comment_key(&kind, &name));
+        let table_key = Self::comment_key("table", table);
+        if self.storage.db.get_pinned(&table_key).ok().flatten().is_some() {
+            batch.delete(table_key);
+        }
+        let mut iter = self
+            .storage
+            .db
+            .raw_iterator_opt(Self::bounded_upper_read_options(b"meta:comment~"));
+        for prefix in [
+            format!("meta:comment:column:{table}:"),
+            format!("meta:comment:constraint:{table}:"),
+        ] {
+            let pbytes = prefix.as_bytes();
+            iter.seek(pbytes);
+            while iter.valid() {
+                let Some(key) = iter.key() else {
+                    break;
+                };
+                if !key.starts_with(pbytes) {
+                    break;
+                }
+                batch.delete(key);
+                iter.next();
+            }
         }
     }
 

@@ -164,16 +164,18 @@ impl<'a> MaterializedViewCatalog<'a> {
             .map_err(|e| Error::storage(format!("Failed to serialize MV metadata: {}", e)))?;
 
         // Arm MV delta tracking ahead of commit so no concurrent base-table write is missed.
-        self.storage.set_has_materialized_views(true);
+        self.storage.register_mv_base_tables(&metadata.base_tables);
         let mut ddl = super::DdlBatch::new(self.storage);
         ddl.put(&key, &value)?;
         ddl.log(super::WalOperation::CreateMaterializedView {
             name: metadata.view_name.clone(),
             definition: value,
         });
-        ddl.on_commit(|| {
-            self.storage.set_has_materialized_views(true);
-            self.storage.bump_schema_generation();
+        let storage = self.storage;
+        let base_tables_commit = metadata.base_tables.clone();
+        ddl.on_commit(move || {
+            storage.register_mv_base_tables(&base_tables_commit);
+            storage.bump_schema_generation();
         });
         ddl.on_abort(|| {
             self.storage.refresh_has_materialized_views();
@@ -184,10 +186,15 @@ impl<'a> MaterializedViewCatalog<'a> {
         Ok(())
     }
 
-    /// Check if a materialized view exists
-    pub fn view_exists(&self, view_name: &str) -> Result<bool> {
+    /// Uncached RocksDB check for whether a materialized view exists (`meta:mv:{name}`).
+    pub(crate) fn view_exists_uncached(&self, view_name: &str) -> Result<bool> {
         let key = Self::mv_metadata_key(view_name);
         Ok(self.storage.get(&key)?.is_some())
+    }
+
+    /// Check if a materialized view exists (backed by `existence_cache` when outside DDL journal).
+    pub fn view_exists(&self, view_name: &str) -> Result<bool> {
+        self.storage.cached_main_is_matview(view_name)
     }
 
     /// Get materialized view metadata
@@ -333,7 +340,11 @@ impl<'a> MaterializedViewCatalog<'a> {
     /// entry. Writes the key the reader actually consults (`meta:mv:<name>`)
     /// and reclassifies the name.
     pub fn restore_view_from_wal(&self, view_name: &str, definition: &[u8]) -> Result<()> {
-        self.storage.set_has_materialized_views(true);
+        if let Ok(meta) = bincode::deserialize::<MaterializedViewMetadata>(definition) {
+            self.storage.register_mv_base_tables(&meta.base_tables);
+        } else {
+            self.storage.register_mv_wildcard();
+        }
         self.storage.put(&Self::mv_metadata_key(view_name), definition)?;
         self.storage.bump_schema_generation();
         Ok(())
@@ -459,7 +470,7 @@ impl<'a> MaterializedViewCatalog<'a> {
         }
         metadata.mark_refreshed(tuples.len() as u64);
         let schema = metadata.schema.clone();
-        self.storage.set_has_materialized_views(true);
+        self.storage.register_mv_base_tables(&metadata.base_tables);
         let res = self.write_view_data_group(&metadata.view_name, tuples, &schema, Some(&metadata), None, true);
         if res.is_err() {
             self.storage.refresh_has_materialized_views();

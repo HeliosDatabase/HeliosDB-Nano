@@ -257,7 +257,11 @@ fn mixed_elided_and_full_rows_coexist_in_one_table() {
 // ---------------------------------------------------------------------------
 #[test]
 fn as_of_before_alter_add_column_preserves_elided_pre_image() {
-    let db = db_with_elision(true);
+    let mut config = Config::in_memory();
+    config.storage.elide_latest_version = true;
+    config.storage.version_gc_interval_secs = Some(0);
+    config.storage.snapshot_schema_evolution = heliosdb_nano::SnapshotSchemaEvolution::NullPad;
+    let db = EmbeddedDatabase::with_config(config).unwrap();
     db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)").unwrap();
     db.execute("INSERT INTO t (id, a) VALUES (1, 10)").unwrap(); // elided: `v:` absent
 

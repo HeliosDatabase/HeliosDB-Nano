@@ -31,14 +31,15 @@
 //!    `PagedTypedColumnSlice` when cardinality or read/write workload shifts.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use super::columnar_zone_summary::HyperLogLog;
 use super::predicate_pushdown::{AnalyzedPredicate, PredicateOp};
@@ -56,9 +57,12 @@ const BLOCK_WORDS: usize = 16; // 16 * 64 = 1024 bits
 const SCALAR_PAGE_ROWS: u64 = 4096;
 const SCALAR_PAGE_WORDS: usize = 64; // 64 * 64 = 4096 bits
 const SCALAR_STRIPES: usize = 64;
+const DENSE_PAGE_SNAP_LIMIT: usize = 4096;
+
+static NEXT_SMFI_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum tables holding materialized implicit accelerators simultaneously.
-const MAX_ACCELERATED_TABLES: usize = 64;
+const MAX_ACCELERATED_TABLES: usize = 1024;
 
 /// Maximum accelerated columns per table.
 const MAX_ACCELERATED_COLS_PER_TABLE: usize = 16;
@@ -1147,94 +1151,257 @@ impl ScalarKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum ScalarPagePayload {
     /// All present rows on this page are SQL `NULL` — 0 value-buffer bytes allocated!
     AllNull,
-    Words64(Box<[u64]>),
-    Words128(Box<[u128]>),
+    Words64(Box<[AtomicU64]>),
+    Words128(RwLock<Box<[u128]>>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ScalarPage {
-    present_bits: [u64; SCALAR_PAGE_WORDS],
-    null_bits: [u64; SCALAR_PAGE_WORDS],
+    present_bits: Box<[AtomicU64; SCALAR_PAGE_WORDS]>,
+    null_bits: Box<[AtomicU64; SCALAR_PAGE_WORDS]>,
     payload: ScalarPagePayload,
 }
 
+#[inline]
+fn empty_page_bitmap() -> Box<[AtomicU64; SCALAR_PAGE_WORDS]> {
+    Box::new(std::array::from_fn(|_| AtomicU64::new(0)))
+}
+
+#[inline]
+fn clone_atomic_bitmap(src: &[AtomicU64; SCALAR_PAGE_WORDS]) -> Box<[AtomicU64; SCALAR_PAGE_WORDS]> {
+    Box::new(std::array::from_fn(|i| {
+        AtomicU64::new(src.get(i).map_or(0, |w| w.load(Ordering::Acquire)))
+    }))
+}
+
+#[inline]
+fn zero_atomic_words64() -> Box<[AtomicU64]> {
+    let mut vec = Vec::with_capacity(SCALAR_PAGE_ROWS as usize);
+    vec.resize_with(SCALAR_PAGE_ROWS as usize, || AtomicU64::new(0));
+    vec.into_boxed_slice()
+}
+
 impl ScalarPage {
-    fn new() -> Self {
+    fn new_all_null() -> Self {
         Self {
-            present_bits: [0u64; SCALAR_PAGE_WORDS],
-            null_bits: [0u64; SCALAR_PAGE_WORDS],
+            present_bits: empty_page_bitmap(),
+            null_bits: empty_page_bitmap(),
             payload: ScalarPagePayload::AllNull,
         }
     }
 
-    #[inline]
-    fn set_null(&mut self, slot: usize) {
+    fn new_words64(slot: usize, raw: u64) -> Self {
+        let arr = zero_atomic_words64();
+        if let Some(cell) = arr.get(slot) {
+            cell.store(raw, Ordering::Relaxed);
+        }
+        let present_bits = empty_page_bitmap();
         let wi = slot >> 6;
         let mask = 1u64 << (slot & 63);
-        if let Some(p) = self.present_bits.get_mut(wi) {
-            *p |= mask;
+        if let Some(p) = present_bits.get(wi) {
+            p.store(mask, Ordering::Relaxed);
         }
-        if let Some(n) = self.null_bits.get_mut(wi) {
-            *n |= mask;
+        Self {
+            present_bits,
+            null_bits: empty_page_bitmap(),
+            payload: ScalarPagePayload::Words64(arr),
+        }
+    }
+
+    fn new_words128(slot: usize, raw: u128) -> Self {
+        let mut arr = vec![0u128; SCALAR_PAGE_ROWS as usize].into_boxed_slice();
+        if let Some(cell) = arr.get_mut(slot) {
+            *cell = raw;
+        }
+        let present_bits = empty_page_bitmap();
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        if let Some(p) = present_bits.get(wi) {
+            p.store(mask, Ordering::Relaxed);
+        }
+        Self {
+            present_bits,
+            null_bits: empty_page_bitmap(),
+            payload: ScalarPagePayload::Words128(RwLock::new(arr)),
+        }
+    }
+
+    /// Copy-on-upgrade from `AllNull` (or mismatched payload) to `Words64` without mutating any
+    /// existing `Arc<ScalarPage>` seen by lock-free `dense_pages` readers.
+    fn clone_upgraded_words64(&self, slot: usize, raw: u64) -> Self {
+        let present_bits = clone_atomic_bitmap(&self.present_bits);
+        let null_bits = clone_atomic_bitmap(&self.null_bits);
+        let arr = zero_atomic_words64();
+        if let ScalarPagePayload::Words64(existing) = &self.payload {
+            for (dst, src) in arr.iter().zip(existing.iter()) {
+                dst.store(src.load(Ordering::Acquire), Ordering::Relaxed);
+            }
+        }
+        if let Some(cell) = arr.get(slot) {
+            cell.store(raw, Ordering::Relaxed);
+        }
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        if let Some(p) = present_bits.get(wi) {
+            p.fetch_or(mask, Ordering::Release);
+        }
+        if let Some(n) = null_bits.get(wi) {
+            n.fetch_and(!mask, Ordering::Release);
+        }
+        Self {
+            present_bits,
+            null_bits,
+            payload: ScalarPagePayload::Words64(arr),
+        }
+    }
+
+    fn clone_upgraded_words128(&self, slot: usize, raw: u128) -> Self {
+        let present_bits = clone_atomic_bitmap(&self.present_bits);
+        let null_bits = clone_atomic_bitmap(&self.null_bits);
+        let mut arr = match &self.payload {
+            ScalarPagePayload::Words128(existing) => existing.read().clone(),
+            _ => vec![0u128; SCALAR_PAGE_ROWS as usize].into_boxed_slice(),
+        };
+        if let Some(cell) = arr.get_mut(slot) {
+            *cell = raw;
+        }
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        if let Some(p) = present_bits.get(wi) {
+            p.fetch_or(mask, Ordering::Release);
+        }
+        if let Some(n) = null_bits.get(wi) {
+            n.fetch_and(!mask, Ordering::Release);
+        }
+        Self {
+            present_bits,
+            null_bits,
+            payload: ScalarPagePayload::Words128(RwLock::new(arr)),
         }
     }
 
     #[inline]
-    fn set_u64(&mut self, slot: usize, raw: u64) {
+    fn set_null_atomic(&self, slot: usize) {
         let wi = slot >> 6;
         let mask = 1u64 << (slot & 63);
-        if !matches!(self.payload, ScalarPagePayload::Words64(_)) {
-            self.payload = ScalarPagePayload::Words64(vec![0u64; SCALAR_PAGE_ROWS as usize].into_boxed_slice());
+        if let Some(n) = self.null_bits.get(wi) {
+            n.fetch_or(mask, Ordering::Release);
         }
-        if let ScalarPagePayload::Words64(arr) = &mut self.payload {
+        if let Some(p) = self.present_bits.get(wi) {
+            p.fetch_or(mask, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn try_set_u64_atomic(&self, slot: usize, raw: u64) -> bool {
+        let ScalarPagePayload::Words64(arr) = &self.payload else {
+            return false;
+        };
+        if let Some(cell) = arr.get(slot) {
+            cell.store(raw, Ordering::Release);
+        }
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        if let Some(n) = self.null_bits.get(wi) {
+            n.fetch_and(!mask, Ordering::Release);
+        }
+        if let Some(p) = self.present_bits.get(wi) {
+            p.fetch_or(mask, Ordering::Release);
+        }
+        true
+    }
+
+    #[inline]
+    fn try_set_u128_atomic(&self, slot: usize, raw: u128) -> bool {
+        let ScalarPagePayload::Words128(arr_lock) = &self.payload else {
+            return false;
+        };
+        {
+            let mut arr = arr_lock.write();
             if let Some(cell) = arr.get_mut(slot) {
                 *cell = raw;
             }
         }
-        if let Some(p) = self.present_bits.get_mut(wi) {
-            *p |= mask;
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        if let Some(n) = self.null_bits.get(wi) {
+            n.fetch_and(!mask, Ordering::Release);
         }
-        if let Some(n) = self.null_bits.get_mut(wi) {
-            *n &= !mask;
+        if let Some(p) = self.present_bits.get(wi) {
+            p.fetch_or(mask, Ordering::Release);
+        }
+        true
+    }
+
+    #[inline]
+    fn clear_atomic(&self, slot: usize) {
+        let wi = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        if let Some(p) = self.present_bits.get(wi) {
+            p.fetch_and(!mask, Ordering::Release);
+        }
+        if let Some(n) = self.null_bits.get(wi) {
+            n.fetch_and(!mask, Ordering::Release);
         }
     }
 
     #[inline]
-    fn set_u128(&mut self, slot: usize, raw: u128) {
+    fn read_int_atomic(&self, slot: usize) -> DenseIntSlot {
         let wi = slot >> 6;
         let mask = 1u64 << (slot & 63);
-        if !matches!(self.payload, ScalarPagePayload::Words128(_)) {
-            self.payload = ScalarPagePayload::Words128(vec![0u128; SCALAR_PAGE_ROWS as usize].into_boxed_slice());
+        if self
+            .present_bits
+            .get(wi)
+            .is_none_or(|w| (w.load(Ordering::Acquire) & mask) == 0)
+        {
+            return DenseIntSlot::Missing;
         }
-        if let ScalarPagePayload::Words128(arr) = &mut self.payload {
-            if let Some(cell) = arr.get_mut(slot) {
-                *cell = raw;
-            }
+        if self
+            .null_bits
+            .get(wi)
+            .is_some_and(|w| (w.load(Ordering::Acquire) & mask) != 0)
+        {
+            return DenseIntSlot::Null;
         }
-        if let Some(p) = self.present_bits.get_mut(wi) {
-            *p |= mask;
-        }
-        if let Some(n) = self.null_bits.get_mut(wi) {
-            *n &= !mask;
+        match &self.payload {
+            ScalarPagePayload::Words64(arr) => arr.get(slot).map_or(DenseIntSlot::Missing, |cell| {
+                DenseIntSlot::Int(cell.load(Ordering::Acquire) as i64)
+            }),
+            _ => DenseIntSlot::Missing,
         }
     }
 
     #[inline]
-    fn clear(&mut self, slot: usize) {
+    fn read_value_atomic(&self, slot: usize, kind: ScalarKind) -> Option<Value> {
         let wi = slot >> 6;
         let mask = 1u64 << (slot & 63);
-        if let Some(p) = self.present_bits.get_mut(wi) {
-            *p &= !mask;
+        if self
+            .present_bits
+            .get(wi)
+            .is_none_or(|w| (w.load(Ordering::Acquire) & mask) == 0)
+        {
+            return None;
         }
-        if let Some(n) = self.null_bits.get_mut(wi) {
-            *n &= !mask;
+        if self
+            .null_bits
+            .get(wi)
+            .is_some_and(|w| (w.load(Ordering::Acquire) & mask) != 0)
+        {
+            return Some(Value::Null);
+        }
+        match &self.payload {
+            ScalarPagePayload::AllNull => Some(Value::Null),
+            ScalarPagePayload::Words64(arr) => arr.get(slot).map(|cell| kind.decode_u64(cell.load(Ordering::Acquire))),
+            ScalarPagePayload::Words128(arr_lock) => arr_lock.read().get(slot).map(|&raw| kind.decode_u128(raw)),
         }
     }
 }
+
+type DensePagesSnap = (u64, Arc<Vec<Option<Arc<ScalarPage>>>>);
 
 /// 64-stripe sparse paged scalar column store (`PagedTypedColumnSlice`).
 /// Unbounded `row_id` range, zero-copy in-place concurrent updates (`O(1)` per row),
@@ -1242,24 +1409,38 @@ impl ScalarPage {
 #[derive(Debug)]
 pub struct PagedScalarColumn {
     kind: ScalarKind,
-    stripes: Box<[RwLock<HashMap<u64, ScalarPage>>]>,
+    stripes: Box<[RwLock<HashMap<u64, Arc<ScalarPage>>>]>,
     page_count: AtomicU64,
+    page_epoch: AtomicU64,
+    has_oversized_page: AtomicBool,
+    dense_pages: RwLock<DensePagesSnap>,
 }
 
 impl PagedScalarColumn {
     fn new(kind: ScalarKind) -> Self {
-        let stripes: Vec<RwLock<HashMap<u64, ScalarPage>>> =
+        let stripes: Vec<RwLock<HashMap<u64, Arc<ScalarPage>>>> =
             (0..SCALAR_STRIPES).map(|_| RwLock::new(HashMap::new())).collect();
         Self {
             kind,
             stripes: stripes.into_boxed_slice(),
             page_count: AtomicU64::new(0),
+            page_epoch: AtomicU64::new(1),
+            has_oversized_page: AtomicBool::new(false),
+            dense_pages: RwLock::new((0, Arc::new(Vec::new()))),
         }
     }
 
     #[inline]
-    fn stripe_of(&self, page_id: u64) -> Option<&RwLock<HashMap<u64, ScalarPage>>> {
+    fn stripe_of(&self, page_id: u64) -> Option<&RwLock<HashMap<u64, Arc<ScalarPage>>>> {
         self.stripes.get((page_id as usize) & (SCALAR_STRIPES - 1))
+    }
+
+    #[inline]
+    fn note_structural_page_change(&self, page_id: u64) {
+        if page_id >= DENSE_PAGE_SNAP_LIMIT as u64 {
+            self.has_oversized_page.store(true, Ordering::Release);
+        }
+        self.page_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     #[inline]
@@ -1270,38 +1451,84 @@ impl PagedScalarColumn {
             return false;
         };
         if matches!(val, Value::Null) {
-            let mut map = stripe.write();
-            let is_new = !map.contains_key(&page_id);
-            let page = map.entry(page_id).or_insert_with(ScalarPage::new);
-            if is_new {
-                self.page_count.fetch_add(1, Ordering::Relaxed);
+            {
+                let map = stripe.read();
+                if let Some(page) = map.get(&page_id) {
+                    page.set_null_atomic(slot);
+                    return true;
+                }
             }
-            page.set_null(slot);
+            let mut map = stripe.write();
+            if let Some(page) = map.get(&page_id) {
+                page.set_null_atomic(slot);
+                return true;
+            }
+            let page = Arc::new(ScalarPage::new_all_null());
+            page.set_null_atomic(slot);
+            map.insert(page_id, page);
+            self.page_count.fetch_add(1, Ordering::Relaxed);
+            self.note_structural_page_change(page_id);
             return true;
         }
         if matches!(self.kind, ScalarKind::Uuid | ScalarKind::Timestamp) {
             let Some(raw) = self.kind.encode_u128(val) else {
                 return false;
             };
+            {
+                let map = stripe.read();
+                if let Some(page) = map.get(&page_id) {
+                    if page.try_set_u128_atomic(slot, raw) {
+                        return true;
+                    }
+                }
+            }
             let mut map = stripe.write();
-            let is_new = !map.contains_key(&page_id);
-            let page = map.entry(page_id).or_insert_with(ScalarPage::new);
+            let is_new = match map.get(&page_id) {
+                Some(existing) if existing.try_set_u128_atomic(slot, raw) => return true,
+                Some(existing) => {
+                    let upgraded = Arc::new(existing.clone_upgraded_words128(slot, raw));
+                    map.insert(page_id, upgraded);
+                    false
+                }
+                None => {
+                    map.insert(page_id, Arc::new(ScalarPage::new_words128(slot, raw)));
+                    true
+                }
+            };
             if is_new {
                 self.page_count.fetch_add(1, Ordering::Relaxed);
             }
-            page.set_u128(slot, raw);
+            self.note_structural_page_change(page_id);
             return true;
         }
         let Some(raw) = self.kind.encode_u64(val) else {
             return false;
         };
+        {
+            let map = stripe.read();
+            if let Some(page) = map.get(&page_id) {
+                if page.try_set_u64_atomic(slot, raw) {
+                    return true;
+                }
+            }
+        }
         let mut map = stripe.write();
-        let is_new = !map.contains_key(&page_id);
-        let page = map.entry(page_id).or_insert_with(ScalarPage::new);
+        let is_new = match map.get(&page_id) {
+            Some(existing) if existing.try_set_u64_atomic(slot, raw) => return true,
+            Some(existing) => {
+                let upgraded = Arc::new(existing.clone_upgraded_words64(slot, raw));
+                map.insert(page_id, upgraded);
+                false
+            }
+            None => {
+                map.insert(page_id, Arc::new(ScalarPage::new_words64(slot, raw)));
+                true
+            }
+        };
         if is_new {
             self.page_count.fetch_add(1, Ordering::Relaxed);
         }
-        page.set_u64(slot, raw);
+        self.note_structural_page_change(page_id);
         true
     }
 
@@ -1315,13 +1542,32 @@ impl PagedScalarColumn {
         let Some(stripe) = self.stripe_of(page_id) else {
             return false;
         };
+        let raw = val as u64;
+        {
+            let map = stripe.read();
+            if let Some(page) = map.get(&page_id) {
+                if page.try_set_u64_atomic(slot, raw) {
+                    return true;
+                }
+            }
+        }
         let mut map = stripe.write();
-        let is_new = !map.contains_key(&page_id);
-        let page = map.entry(page_id).or_insert_with(ScalarPage::new);
+        let is_new = match map.get(&page_id) {
+            Some(existing) if existing.try_set_u64_atomic(slot, raw) => return true,
+            Some(existing) => {
+                let upgraded = Arc::new(existing.clone_upgraded_words64(slot, raw));
+                map.insert(page_id, upgraded);
+                false
+            }
+            None => {
+                map.insert(page_id, Arc::new(ScalarPage::new_words64(slot, raw)));
+                true
+            }
+        };
         if is_new {
             self.page_count.fetch_add(1, Ordering::Relaxed);
         }
-        page.set_u64(slot, val as u64);
+        self.note_structural_page_change(page_id);
         true
     }
 
@@ -1330,9 +1576,9 @@ impl PagedScalarColumn {
         let page_id = row_id / SCALAR_PAGE_ROWS;
         let slot = (row_id % SCALAR_PAGE_ROWS) as usize;
         if let Some(stripe) = self.stripe_of(page_id) {
-            let mut map = stripe.write();
-            if let Some(page) = map.get_mut(&page_id) {
-                page.clear(slot);
+            let map = stripe.read();
+            if let Some(page) = map.get(&page_id) {
+                page.clear_atomic(slot);
             }
         }
     }
@@ -1348,8 +1594,6 @@ impl PagedScalarColumn {
     pub fn get_int(&self, row_id: u64) -> DenseIntSlot {
         let page_id = row_id / SCALAR_PAGE_ROWS;
         let slot = (row_id % SCALAR_PAGE_ROWS) as usize;
-        let wi = slot >> 6;
-        let mask = 1u64 << (slot & 63);
         let Some(stripe) = self.stripe_of(page_id) else {
             return DenseIntSlot::Missing;
         };
@@ -1357,17 +1601,28 @@ impl PagedScalarColumn {
         let Some(page) = map.get(&page_id) else {
             return DenseIntSlot::Missing;
         };
-        if page.present_bits.get(wi).is_none_or(|w| (*w & mask) == 0) {
-            return DenseIntSlot::Missing;
+        page.read_int_atomic(slot)
+    }
+
+    /// Scan `row_ids` using one `shared_dense_pages_for_epoch` snapshot (`O(1)` slice indexing
+    /// with zero per-row `RwLock` or `HashMap` probes when `page_id < DENSE_PAGE_SNAP_LIMIT`).
+    #[inline]
+    pub fn for_each_int_fast(&self, row_ids: &[u64], mut visit: impl FnMut(u64, DenseIntSlot)) {
+        if let Some((_, pages)) = self.shared_dense_pages_for_epoch(0) {
+            for &row_id in row_ids {
+                let page_id = row_id / SCALAR_PAGE_ROWS;
+                let slot = (row_id % SCALAR_PAGE_ROWS) as usize;
+                let val = usize::try_from(page_id)
+                    .ok()
+                    .and_then(|idx| pages.get(idx))
+                    .and_then(Option::as_ref)
+                    .map_or(DenseIntSlot::Missing, |page| page.read_int_atomic(slot));
+                visit(row_id, val);
+            }
+            return;
         }
-        if page.null_bits.get(wi).is_some_and(|w| (*w & mask) != 0) {
-            return DenseIntSlot::Null;
-        }
-        match &page.payload {
-            ScalarPagePayload::Words64(arr) => arr
-                .get(slot)
-                .map_or(DenseIntSlot::Missing, |&raw| DenseIntSlot::Int(raw as i64)),
-            _ => DenseIntSlot::Missing,
+        for &row_id in row_ids {
+            visit(row_id, self.get_int(row_id));
         }
     }
 
@@ -1376,22 +1631,95 @@ impl PagedScalarColumn {
     pub fn get_value(&self, row_id: u64) -> Option<Value> {
         let page_id = row_id / SCALAR_PAGE_ROWS;
         let slot = (row_id % SCALAR_PAGE_ROWS) as usize;
-        let wi = slot >> 6;
-        let mask = 1u64 << (slot & 63);
         let stripe = self.stripe_of(page_id)?;
         let map = stripe.read();
         let page = map.get(&page_id)?;
-        if page.present_bits.get(wi).is_none_or(|w| (*w & mask) == 0) {
+        page.read_value_atomic(slot, self.kind)
+    }
+
+    fn shared_dense_pages_for_epoch(&self, _cur_epoch: u64) -> Option<DensePagesSnap> {
+        if self.has_oversized_page.load(Ordering::Acquire) {
             return None;
         }
-        if page.null_bits.get(wi).is_some_and(|w| (*w & mask) != 0) {
-            return Some(Value::Null);
+        {
+            let guard = self.dense_pages.read();
+            let target = self.page_epoch.load(Ordering::Acquire);
+            if guard.0 == target && guard.0 != 0 {
+                return Some((guard.0, Arc::clone(&guard.1)));
+            }
         }
-        match &page.payload {
-            ScalarPagePayload::AllNull => Some(Value::Null),
-            ScalarPagePayload::Words64(arr) => arr.get(slot).map(|&raw| self.kind.decode_u64(raw)),
-            ScalarPagePayload::Words128(arr) => arr.get(slot).map(|&raw| self.kind.decode_u128(raw)),
+        let mut guard = self.dense_pages.write();
+        if self.has_oversized_page.load(Ordering::Acquire) {
+            return None;
         }
+        let target_epoch = self.page_epoch.load(Ordering::Acquire);
+        if guard.0 == target_epoch && guard.0 != 0 {
+            return Some((guard.0, Arc::clone(&guard.1)));
+        }
+        let mut entries: Vec<(usize, Arc<ScalarPage>)> = Vec::new();
+        let mut max_page_idx: Option<usize> = None;
+        for stripe in self.stripes.iter() {
+            let map = stripe.read();
+            for (&pid, page) in map.iter() {
+                let Ok(idx) = usize::try_from(pid) else {
+                    self.has_oversized_page.store(true, Ordering::Release);
+                    return None;
+                };
+                if idx >= DENSE_PAGE_SNAP_LIMIT {
+                    self.has_oversized_page.store(true, Ordering::Release);
+                    return None;
+                }
+                max_page_idx = Some(max_page_idx.map_or(idx, |m| m.max(idx)));
+                entries.push((idx, Arc::clone(page)));
+            }
+        }
+        let after_epoch = self.page_epoch.load(Ordering::Acquire);
+        if after_epoch != target_epoch {
+            return None;
+        }
+        let dense_vec = match max_page_idx {
+            None => Vec::new(),
+            Some(max_idx) => {
+                let mut v = vec![None; max_idx + 1];
+                for (idx, page) in entries {
+                    if let Some(slot) = v.get_mut(idx) {
+                        *slot = Some(page);
+                    }
+                }
+                v
+            }
+        };
+        let arc = Arc::new(dense_vec);
+        *guard = (after_epoch, Arc::clone(&arc));
+        Some((after_epoch, arc))
+    }
+
+    /// Lock-free steady-state lookup using a thread-local `DensePagesSnap` when `page_id < DENSE_PAGE_SNAP_LIMIT`.
+    #[inline]
+    fn get_value_with_snap(&self, row_id: u64, snap_slot: &mut Option<DensePagesSnap>) -> Option<Value> {
+        let page_id = row_id / SCALAR_PAGE_ROWS;
+        let Ok(page_idx) = usize::try_from(page_id) else {
+            return self.get_value(row_id);
+        };
+        if page_idx >= DENSE_PAGE_SNAP_LIMIT || self.has_oversized_page.load(Ordering::Acquire) {
+            return self.get_value(row_id);
+        }
+        let cur_epoch = self.page_epoch.load(Ordering::Acquire);
+        let snap = match snap_slot {
+            Some((ep, arc)) if *ep == cur_epoch => arc,
+            _ => match self.shared_dense_pages_for_epoch(cur_epoch) {
+                Some(refreshed) => {
+                    *snap_slot = Some(refreshed);
+                    match snap_slot.as_ref() {
+                        Some((_, arc)) => arc,
+                        None => return self.get_value(row_id),
+                    }
+                }
+                None => return self.get_value(row_id),
+            },
+        };
+        let page = snap.get(page_idx).and_then(Option::as_ref)?;
+        page.read_value_atomic((row_id % SCALAR_PAGE_ROWS) as usize, self.kind)
     }
 
     #[inline]
@@ -1642,12 +1970,27 @@ struct TableSmfiState {
     invalidated: AtomicBool,
     row_cache_misses: AtomicU64,
     building: AtomicBool,
+    table_hash: u64,
+    row_lock_hash: u64,
+    cached_counter_epoch: AtomicU64,
+    cached_r_cnt: AtomicU64,
+    counter_refresh_lock: Mutex<()>,
     columns: RwLock<HashMap<String, Arc<ImplicitColumnAccel>>>,
     col_by_idx: RwLock<Vec<Option<Arc<ImplicitColumnAccel>>>>,
+    col_by_idx_snap: RwLock<Arc<Vec<Option<Arc<ImplicitColumnAccel>>>>>,
+    col_snap_epoch: AtomicU64,
 }
 
 impl TableSmfiState {
-    fn new(schema_gen: u64, untracked_epoch: u64, row_counter: u64, width: usize) -> Self {
+    fn new(
+        table_name: &str,
+        schema_gen: u64,
+        untracked_epoch: u64,
+        counter_epoch: u64,
+        row_counter: u64,
+        width: usize,
+    ) -> Self {
+        let initial_cols = vec![None; width];
         Self {
             schema_gen: AtomicU64::new(schema_gen),
             base_untracked_epoch: AtomicU64::new(untracked_epoch),
@@ -1656,9 +1999,24 @@ impl TableSmfiState {
             invalidated: AtomicBool::new(false),
             row_cache_misses: AtomicU64::new(0),
             building: AtomicBool::new(false),
+            table_hash: super::write_gate::WriteGate::counter_table_hash(table_name),
+            row_lock_hash: super::row_locks::table_hash(table_name),
+            cached_counter_epoch: AtomicU64::new(counter_epoch),
+            cached_r_cnt: AtomicU64::new(row_counter),
+            counter_refresh_lock: Mutex::new(()),
             columns: RwLock::new(HashMap::new()),
-            col_by_idx: RwLock::new(vec![None; width]),
+            col_by_idx: RwLock::new(initial_cols.clone()),
+            col_by_idx_snap: RwLock::new(Arc::new(initial_cols)),
+            col_snap_epoch: AtomicU64::new(1),
         }
+    }
+
+    #[inline]
+    fn matches_engine_for_point_pk(&self, engine: &StorageEngine) -> bool {
+        !self.invalidated.load(Ordering::Acquire)
+            && self.schema_gen.load(Ordering::Acquire) == engine.schema_generation()
+            && self.base_untracked_epoch.load(Ordering::Acquire)
+                == engine.row_locks().untracked_table_epoch_by_hash(self.row_lock_hash)
     }
 
     #[inline]
@@ -1667,16 +2025,36 @@ impl TableSmfiState {
             return false;
         }
         let s_gen = engine.schema_generation();
-        let u_ep = engine.row_locks().untracked_table_epoch(table_name);
-        let r_cnt = engine.row_counter_high_water(table_name).unwrap_or(0);
+        if self.schema_gen.load(Ordering::Acquire) != s_gen {
+            return false;
+        }
+        let u_ep = engine.row_locks().untracked_table_epoch_by_hash(self.row_lock_hash);
+        if self.base_untracked_epoch.load(Ordering::Acquire) != u_ep {
+            return false;
+        }
+        let cur_ce = engine.counter_change_epoch_by_hash(self.table_hash);
+        let r_cnt = if cur_ce == self.cached_counter_epoch.load(Ordering::Acquire) {
+            self.cached_r_cnt.load(Ordering::Acquire)
+        } else {
+            let _refresh = self.counter_refresh_lock.lock();
+            let ce1 = engine.counter_change_epoch_by_hash(self.table_hash);
+            if ce1 == self.cached_counter_epoch.load(Ordering::Acquire) {
+                self.cached_r_cnt.load(Ordering::Acquire)
+            } else {
+                let fresh = engine.row_counter_high_water(table_name).unwrap_or(0);
+                let ce2 = engine.counter_change_epoch_by_hash(self.table_hash);
+                if ce2 == ce1 {
+                    self.cached_r_cnt.store(fresh, Ordering::Release);
+                    self.cached_counter_epoch.store(ce1, Ordering::Release);
+                }
+                fresh
+            }
+        };
         let expected_r_cnt = self
             .base_row_counter
             .load(Ordering::Acquire)
             .saturating_add(self.tracked_inserts.load(Ordering::Acquire));
-        self.schema_gen.load(Ordering::Acquire) == s_gen
-            && self.base_untracked_epoch.load(Ordering::Acquire) == u_ep
-            && expected_r_cnt == r_cnt
-            && !self.invalidated.load(Ordering::Acquire)
+        expected_r_cnt == r_cnt && !self.invalidated.load(Ordering::Acquire)
     }
 }
 
@@ -1739,13 +2117,75 @@ pub enum SmfiScanPlan {
     CandidateRowIds(Vec<u64>),
 }
 
+#[derive(Clone)]
+struct CleanDecodedIntSlice {
+    stamp: (u64, u64),
+    columns: Vec<usize>,
+    rows: Arc<Vec<[Option<i64>; 4]>>,
+}
+
+struct IntAggSliceCache {
+    observations: AtomicU64,
+    slice: RwLock<Option<CleanDecodedIntSlice>>,
+}
+
+/// Epoch-validated live `RowId` snapshot for O(1) unordered `LIMIT/OFFSET` jumps on non-PK tables.
+#[derive(Clone)]
+struct LiveRowIdsCache {
+    stamp: (u64, u64),
+    row_ids: Arc<Vec<u64>>,
+}
+
+/// Pre-sorted fixed-integer entry for O(1) deep `ORDER BY ... OFFSET` and O(log N) tuple keyset seeks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OrderPermEntry {
+    pub(crate) key0: i64,
+    pub(crate) key1: i64,
+    pub(crate) row_id: u64,
+}
+
+#[derive(Clone)]
+struct CleanOrderPermSlice {
+    stamp: (u64, u64),
+    entries: Arc<Vec<OrderPermEntry>>,
+}
+
+struct OrderPermSliceCache {
+    observations: AtomicU64,
+    slice: RwLock<Option<CleanOrderPermSlice>>,
+}
+
+const MAX_ORDER_PERM_ROWS: u64 = 250_000;
+const MAX_LIVE_ROW_IDS_CACHE_ROWS: u64 = 500_000;
+
+struct TlsSmfiProjEntry {
+    smfi_id: u64,
+    table_name: String,
+    table_state: Arc<TableSmfiState>,
+    col_snap_epoch: u64,
+    col_by_idx: Arc<Vec<Option<Arc<ImplicitColumnAccel>>>>,
+    scalar_snaps: Vec<Option<DensePagesSnap>>,
+    local_hits: Vec<u8>,
+}
+
+thread_local! {
+    static TLS_SMFI_PROJ: RefCell<Vec<TlsSmfiProjEntry>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Self-Maintaining Implicit Storage Accelerator manager attached to `StorageEngine`.
 pub struct ImplicitSmfiManager {
+    smfi_id: u64,
     workload: DashMap<(String, String), Arc<ColumnWorkloadStats>>,
     /// Internal workload counters for projection-only columns (only surfaced to
     /// `workload` if materialized as non-PK user accelerators).
     proj_misses: DashMap<(String, usize), AtomicU64>,
     tables: DashMap<String, Arc<TableSmfiState>>,
+    int_agg_slices: DashMap<String, IntAggSliceCache>,
+    live_row_ids_slices: DashMap<String, LiveRowIdsCache>,
+    order_slices: DashMap<(String, usize, usize), OrderPermSliceCache>,
+    active_table_count: AtomicUsize,
+    table_bloom: AtomicU64,
+    dir_lock: Mutex<()>,
 }
 
 impl Default for ImplicitSmfiManager {
@@ -1817,10 +2257,100 @@ struct BuildTarget {
 impl ImplicitSmfiManager {
     pub fn new() -> Self {
         Self {
+            smfi_id: NEXT_SMFI_ID.fetch_add(1, Ordering::Relaxed),
             workload: DashMap::new(),
             proj_misses: DashMap::new(),
             tables: DashMap::new(),
+            int_agg_slices: DashMap::new(),
+            live_row_ids_slices: DashMap::new(),
+            order_slices: DashMap::new(),
+            active_table_count: AtomicUsize::new(0),
+            table_bloom: AtomicU64::new(0),
+            dir_lock: Mutex::new(()),
         }
+    }
+
+    #[inline]
+    fn table_bloom_bit(table_name: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in table_name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        1u64 << ((h ^ (h >> 32)) & 63)
+    }
+
+    #[inline]
+    fn may_have_table(&self, table_name: &str) -> bool {
+        self.active_table_count.load(Ordering::Acquire) > 0
+            && (self.table_bloom.load(Ordering::Acquire) & Self::table_bloom_bit(table_name)) != 0
+    }
+
+    fn refresh_table_directory_locked(&self) {
+        let mut mask = 0u64;
+        let mut count = 0usize;
+        for entry in &self.tables {
+            mask |= Self::table_bloom_bit(entry.key());
+            count += 1;
+        }
+        if count == 0 {
+            self.active_table_count.store(0, Ordering::SeqCst);
+            self.table_bloom.store(0, Ordering::SeqCst);
+        } else {
+            self.table_bloom.store(mask, Ordering::SeqCst);
+            self.active_table_count.store(count, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn note_int_agg_observation(&self, table_name: &str) -> u64 {
+        if let Some(entry) = self.int_agg_slices.get(table_name) {
+            return entry.observations.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        }
+        let entry = self
+            .int_agg_slices
+            .entry(table_name.to_string())
+            .or_insert_with(|| IntAggSliceCache {
+                observations: AtomicU64::new(0),
+                slice: RwLock::new(None),
+            });
+        entry.observations.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    }
+
+    pub(crate) fn get_clean_int_agg_slice(
+        &self,
+        table_name: &str,
+        stamp: (u64, u64),
+        columns: &[usize],
+    ) -> Option<Arc<Vec<[Option<i64>; 4]>>> {
+        let entry = self.int_agg_slices.get(table_name)?;
+        let guard = entry.slice.read();
+        let cached = guard.as_ref()?;
+        if cached.stamp == stamp && cached.columns.as_slice() == columns {
+            Some(Arc::clone(&cached.rows))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn put_clean_int_agg_slice(
+        &self,
+        table_name: &str,
+        stamp: (u64, u64),
+        columns: Vec<usize>,
+        rows: Arc<Vec<[Option<i64>; 4]>>,
+    ) {
+        if let Some(entry) = self.int_agg_slices.get(table_name) {
+            *entry.slice.write() = Some(CleanDecodedIntSlice { stamp, columns, rows });
+            return;
+        }
+        let entry = self
+            .int_agg_slices
+            .entry(table_name.to_string())
+            .or_insert_with(|| IntAggSliceCache {
+                observations: AtomicU64::new(1),
+                slice: RwLock::new(None),
+            });
+        *entry.slice.write() = Some(CleanDecodedIntSlice { stamp, columns, rows });
     }
 
     fn stats_for(&self, table: &str, col: &str) -> Arc<ColumnWorkloadStats> {
@@ -1840,17 +2370,230 @@ impl ImplicitSmfiManager {
     /// uncommitted writes or branches are active on `table_name`.
     #[inline]
     pub fn current_clean_stamp(engine: &StorageEngine, table_name: &str) -> Option<(u64, u64)> {
+        let cardinality_ep = engine.cardinality_read_epoch(table_name)?;
         if engine.is_branch_active() || engine.has_uncommitted_writes_for_table(table_name) {
             return None;
         }
         let schema_gen = engine.schema_generation();
         let table_ep = engine.row_locks().table_epoch(table_name);
+        let untracked_ep = engine.row_locks().untracked_table_epoch(table_name);
+        let table_hash = super::write_gate::WriteGate::counter_table_hash(table_name);
+        let counter_ep = engine.counter_change_epoch_by_hash(table_hash);
         let row_cnt = engine.row_counter_high_water(table_name).unwrap_or(0);
         if engine.has_uncommitted_writes_for_table(table_name) {
             return None;
         }
-        let fingerprint = table_ep.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(row_cnt);
+        let fingerprint = table_ep
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(untracked_ep.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            .wrapping_add(cardinality_ep.wrapping_mul(0x94D0_49BB_1331_11EB))
+            .wrapping_add(counter_ep.wrapping_mul(0x517C_C1B7_2722_0A95))
+            .wrapping_add(row_cnt);
         Some((schema_gen, fingerprint))
+    }
+
+    /// Return an epoch-validated live `RowId` snapshot for O(1) deep `LIMIT/OFFSET` jumps.
+    pub(crate) fn get_or_build_live_row_ids(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+    ) -> Result<Option<Arc<Vec<u64>>>> {
+        if engine.key_manager_ref().is_some() {
+            return Ok(None);
+        }
+        let Some(stamp) = Self::current_clean_stamp(engine, table_name) else {
+            return Ok(None);
+        };
+        if let Some(cached) = self.live_row_ids_slices.get(table_name) {
+            if cached.stamp == stamp {
+                return Ok(Some(Arc::clone(&cached.row_ids)));
+            }
+        }
+        let row_cnt = engine.row_counter_high_water(table_name).unwrap_or(0);
+        if row_cnt > MAX_LIVE_ROW_IDS_CACHE_ROWS {
+            return Ok(None);
+        }
+        let prefix = format!("data:{}:", table_name);
+        let prefix_bytes = prefix.as_bytes();
+        let mut iter = engine.raw_prefix_iterator_for_smfi(prefix_bytes);
+        let mut row_ids = Vec::with_capacity(usize::try_from(row_cnt.min(65_536)).unwrap_or(1024));
+        while iter.valid() {
+            let Some(key) = iter.key() else {
+                break;
+            };
+            if !key.starts_with(prefix_bytes) {
+                break;
+            }
+            let Some(row_id_bytes) = key.get(prefix_bytes.len()..) else {
+                iter.next();
+                continue;
+            };
+            if let Some(row_id) = parse_ascii_u64(row_id_bytes) {
+                if u64::try_from(row_ids.len()).unwrap_or(u64::MAX) >= MAX_LIVE_ROW_IDS_CACHE_ROWS {
+                    return Ok(None);
+                }
+                row_ids.push(row_id);
+            }
+            iter.next();
+        }
+        iter.status()
+            .map_err(|e| crate::Error::storage(format!("SMFI live row-id scan error: {e}")))?;
+        if Self::current_clean_stamp(engine, table_name) != Some(stamp) {
+            return Ok(None);
+        }
+        let arc = Arc::new(row_ids);
+        self.live_row_ids_slices.insert(
+            table_name.to_string(),
+            LiveRowIdsCache {
+                stamp,
+                row_ids: Arc::clone(&arc),
+            },
+        );
+        Ok(Some(arc))
+    }
+
+    /// Return a cached or freshly built epoch-validated sorted `(col0, col1, row_id)` permutation
+    /// for non-null fixed integer columns (`Int2`/`Int4`/`Int8`), accelerating deep `OFFSET` and
+    /// tuple-keyset pagination to `O(1)` / `O(log N)`.
+    pub(crate) fn get_or_build_order_perm(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        schema: &Schema,
+        col0: usize,
+        col1: Option<usize>,
+        force_build: bool,
+    ) -> Result<Option<Arc<Vec<OrderPermEntry>>>> {
+        if engine.key_manager_ref().is_some() {
+            return Ok(None);
+        }
+        let is_eligible_col = |idx: usize| -> bool {
+            schema.columns.get(idx).is_some_and(|c| {
+                c.storage_mode == ColumnStorageMode::Default
+                    && matches!(c.data_type, DataType::Int2 | DataType::Int4 | DataType::Int8)
+            })
+        };
+        if !is_eligible_col(col0) || col1.is_some_and(|c1| !is_eligible_col(c1)) {
+            return Ok(None);
+        }
+        let Some(stamp) = Self::current_clean_stamp(engine, table_name) else {
+            return Ok(None);
+        };
+        let key = (table_name.to_string(), col0, col1.unwrap_or(usize::MAX));
+        if let Some(entry) = self.order_slices.get(&key) {
+            {
+                let guard = entry.slice.read();
+                if let Some(cached) = guard.as_ref() {
+                    if cached.stamp == stamp {
+                        return Ok(Some(Arc::clone(&cached.entries)));
+                    }
+                }
+            }
+            let obs = entry.observations.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            if !force_build && obs < 2 {
+                return Ok(None);
+            }
+        } else {
+            let inserted = self
+                .order_slices
+                .entry(key.clone())
+                .or_insert_with(|| OrderPermSliceCache {
+                    observations: AtomicU64::new(0),
+                    slice: RwLock::new(None),
+                });
+            let obs = inserted.observations.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            if !force_build && obs < 2 {
+                return Ok(None);
+            }
+        }
+
+        let row_cnt = engine.row_counter_high_water(table_name).unwrap_or(0);
+        if row_cnt > MAX_ORDER_PERM_ROWS {
+            return Ok(None);
+        }
+
+        let missing = engine.missing_values(table_name)?;
+        let missing_ref = missing.as_deref();
+        let (cols_sorted, pos0, pos1): (Vec<usize>, usize, Option<usize>) = match col1 {
+            None => (vec![col0], 0, None),
+            Some(c1) if c1 == col0 => (vec![col0], 0, Some(0)),
+            Some(c1) if col0 < c1 => (vec![col0, c1], 0, Some(1)),
+            Some(c1) => (vec![c1, col0], 1, Some(0)),
+        };
+
+        let prefix = format!("data:{}:", table_name);
+        let prefix_bytes = prefix.as_bytes();
+        let mut iter = engine.raw_prefix_iterator_for_smfi(prefix_bytes);
+        let mut decoded = Vec::with_capacity(cols_sorted.len());
+        let mut entries = Vec::with_capacity(usize::try_from(row_cnt.min(65_536)).unwrap_or(1024));
+        while iter.valid() {
+            let Some(raw_key) = iter.key() else {
+                break;
+            };
+            if !raw_key.starts_with(prefix_bytes) {
+                break;
+            }
+            let Some(row_id_bytes) = raw_key.get(prefix_bytes.len()..) else {
+                iter.next();
+                continue;
+            };
+            let Some(row_id) = parse_ascii_u64(row_id_bytes) else {
+                iter.next();
+                continue;
+            };
+            let Some(raw_val) = iter.value() else {
+                iter.next();
+                continue;
+            };
+            let stored = engine.decode_stored_ref(raw_key, raw_val)?;
+            if super::prefix_decode::decode_tuple_numeric_column_values_into(
+                &stored,
+                &cols_sorted,
+                missing_ref,
+                &mut decoded,
+            )
+            .is_none()
+            {
+                return Ok(None);
+            }
+            let Some(DecodedNumericValue::Int(k0)) = decoded.get(pos0).copied() else {
+                return Ok(None);
+            };
+            let k1 = match pos1 {
+                Some(p1) => {
+                    let Some(DecodedNumericValue::Int(v1)) = decoded.get(p1).copied() else {
+                        return Ok(None);
+                    };
+                    v1
+                }
+                None => 0,
+            };
+            if u64::try_from(entries.len()).unwrap_or(u64::MAX) >= MAX_ORDER_PERM_ROWS {
+                return Ok(None);
+            }
+            entries.push(OrderPermEntry {
+                key0: k0,
+                key1: k1,
+                row_id,
+            });
+            iter.next();
+        }
+        iter.status()
+            .map_err(|e| crate::Error::storage(format!("SMFI order-perm scan error: {e}")))?;
+
+        if Self::current_clean_stamp(engine, table_name) != Some(stamp) {
+            return Ok(None);
+        }
+
+        entries.sort_unstable();
+        let arc = Arc::new(entries);
+        if let Some(cache_entry) = self.order_slices.get(&key) {
+            *cache_entry.slice.write() = Some(CleanOrderPermSlice {
+                stamp,
+                entries: Arc::clone(&arc),
+            });
+        }
+        Ok(Some(arc))
     }
 
     /// Record workload observations on unindexed predicates and adaptively materialize
@@ -2172,13 +2915,26 @@ impl ImplicitSmfiManager {
         best_candidates.map(|ids| (stamp, SmfiScanPlan::CandidateRowIds(ids)))
     }
 
-    /// Obtain or build a `PagedScalarColumn` (`PagedTypedColumnSlice`) for `M5` Range-TopK queries.
+    /// Obtain or build a `PagedScalarColumn` (`PagedTypedColumnSlice`) for `M5` Range-TopK queries,
+    /// also warming RAM scalar projection slices for any extra output columns in `extra_proj_columns`
+    /// so Top-K winners resolve without RocksDB SST reads.
     pub fn get_or_prepare_dense_int_for_topk(
         &self,
         engine: &StorageEngine,
         table_name: &str,
         schema: &Schema,
         sort_column: usize,
+    ) -> Option<((u64, u64), Arc<ImplicitColumnAccel>)> {
+        self.get_or_prepare_dense_int_for_topk_with_proj(engine, table_name, schema, sort_column, &[])
+    }
+
+    pub fn get_or_prepare_dense_int_for_topk_with_proj(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        schema: &Schema,
+        sort_column: usize,
+        extra_proj_columns: &[usize],
     ) -> Option<((u64, u64), Arc<ImplicitColumnAccel>)> {
         if engine.key_manager_ref().is_some() {
             return None;
@@ -2192,32 +2948,95 @@ impl ImplicitSmfiManager {
         let stamp = Self::current_clean_stamp(engine, table_name)?;
         let stats = self.stats_for(table_name, &col.name);
         let topk_count = stats.topk_queries.fetch_add(1, Ordering::Relaxed) + 1;
+        let approx_rows = engine
+            .art_indexes()
+            .pk_index_len(table_name)
+            .or_else(|| engine.row_counter_high_water(table_name).map(|n| n as usize))
+            .unwrap_or(0);
+        let proj_columns = if approx_rows >= 4_096 { extra_proj_columns } else { &[] };
 
-        if let Some(t) = self.tables.get(table_name) {
-            if t.matches_engine(engine, table_name) {
-                let guard = t.columns.read();
-                if let Some(acc) = guard.get(&col.name) {
-                    if acc.dense_scalar.is_some() {
-                        stats.dense_topk_hits.fetch_add(1, Ordering::Relaxed);
-                        return Some((stamp, Arc::clone(acc)));
-                    }
+        let mut sort_ready: Option<Arc<ImplicitColumnAccel>> = None;
+        let mut missing_targets: Vec<BuildTarget> = Vec::new();
+        let existing_clean = self
+            .tables
+            .get(table_name)
+            .filter(|t| t.matches_engine(engine, table_name));
+        if let Some(ref t) = existing_clean {
+            let guard = t.columns.read();
+            if let Some(acc) = guard.get(&col.name) {
+                if acc.dense_scalar.is_some() {
+                    sort_ready = Some(Arc::clone(acc));
                 }
             }
+            for &proj_idx in proj_columns {
+                if proj_idx == sort_column {
+                    continue;
+                }
+                let Some(pcol) = schema.columns.get(proj_idx) else {
+                    continue;
+                };
+                if pcol.storage_mode != ColumnStorageMode::Default
+                    || ScalarKind::from_data_type(&pcol.data_type).is_none()
+                {
+                    continue;
+                }
+                let has_slice = guard.get(&pcol.name).is_some_and(|a| a.dense_scalar.is_some());
+                if !has_slice {
+                    missing_targets.push(BuildTarget {
+                        col_idx: proj_idx,
+                        col_name: pcol.name.clone(),
+                        want_filter: false,
+                        want_point_dir: false,
+                        want_scalar_slice: true,
+                        want_dict_slice: false,
+                    });
+                }
+            }
+        } else {
+            for &proj_idx in proj_columns {
+                if proj_idx == sort_column {
+                    continue;
+                }
+                let Some(pcol) = schema.columns.get(proj_idx) else {
+                    continue;
+                };
+                if pcol.storage_mode != ColumnStorageMode::Default
+                    || ScalarKind::from_data_type(&pcol.data_type).is_none()
+                {
+                    continue;
+                }
+                missing_targets.push(BuildTarget {
+                    col_idx: proj_idx,
+                    col_name: pcol.name.clone(),
+                    want_filter: false,
+                    want_point_dir: false,
+                    want_scalar_slice: true,
+                    want_dict_slice: false,
+                });
+            }
+        }
+        drop(existing_clean);
+
+        if let Some(acc) = sort_ready.as_ref().filter(|_| missing_targets.is_empty()) {
+            stats.dense_topk_hits.fetch_add(1, Ordering::Relaxed);
+            return Some((stamp, Arc::clone(acc)));
         }
 
-        if topk_count < 2 {
+        if topk_count < 2 && approx_rows < 4_096 {
             return None;
         }
 
-        let target = BuildTarget {
-            col_idx: sort_column,
-            col_name: col.name.clone(),
-            want_filter: true,
-            want_point_dir: false,
-            want_scalar_slice: true,
-            want_dict_slice: false,
-        };
-        self.build_columns_for_table(engine, table_name, schema, &[target])
+        if sort_ready.is_none() {
+            missing_targets.push(BuildTarget {
+                col_idx: sort_column,
+                col_name: col.name.clone(),
+                want_filter: false,
+                want_point_dir: false,
+                want_scalar_slice: true,
+                want_dict_slice: false,
+            });
+        }
+        self.build_columns_for_table(engine, table_name, schema, &missing_targets)
             .ok()?;
 
         let fresh_stamp = Self::current_clean_stamp(engine, table_name)?;
@@ -2241,6 +3060,188 @@ impl ImplicitSmfiManager {
     /// Called on PK point-lookups (`pgbench -S`, `M12`) BEFORE touching RocksDB SSTs
     /// when `RowCache` misses. Automatically learns hot projected scalar columns after
     /// `POINT_PROJ_WARMUP_MISSES` misses on large tables (`> RowCache` capacity).
+    fn project_pk_row_with_entry(
+        engine: &StorageEngine,
+        table_name: &str,
+        entry: &mut TlsSmfiProjEntry,
+        row_id: u64,
+        pk_col_idx: usize,
+        pk_value: &Value,
+        output_indices: &[usize],
+        out_vals: &mut Vec<Value>,
+    ) -> bool {
+        let cur_col_ep = entry.table_state.col_snap_epoch.load(Ordering::Acquire);
+        if entry.col_snap_epoch != cur_col_ep {
+            let snap = Arc::clone(&entry.table_state.col_by_idx_snap.read());
+            let width = snap.len();
+            entry.col_by_idx = snap;
+            entry.col_snap_epoch = cur_col_ep;
+            entry.scalar_snaps = vec![None; width];
+            entry.local_hits = vec![0; width];
+        }
+
+        out_vals.clear();
+        out_vals.reserve(output_indices.len());
+        let ok = (|| -> Option<()> {
+            for &col_idx in output_indices {
+                if col_idx == pk_col_idx {
+                    out_vals.push(pk_value.clone());
+                    continue;
+                }
+                let acc = entry.col_by_idx.get(col_idx)?.as_ref()?;
+                let val = if let Some(slice) = &acc.dense_scalar {
+                    match entry.scalar_snaps.get_mut(col_idx) {
+                        Some(snap_slot) => slice.get_value_with_snap(row_id, snap_slot)?,
+                        None => slice.get_value(row_id)?,
+                    }
+                } else {
+                    acc.paged_dict.as_ref()?.get_value(row_id)?
+                };
+                out_vals.push(val);
+            }
+            Some(())
+        })()
+        .is_some();
+
+        if !ok
+            || !entry.table_state.matches_engine_for_point_pk(engine)
+            || engine.has_uncommitted_pk_removals_for_table(table_name)
+        {
+            out_vals.clear();
+            return false;
+        }
+
+        for &col_idx in output_indices {
+            if col_idx == pk_col_idx {
+                continue;
+            }
+            if let Some(Some(acc)) = entry.col_by_idx.get(col_idx) {
+                if acc.stats.point_proj_hits.load(Ordering::Relaxed) < 64 {
+                    acc.stats.point_proj_hits.fetch_add(1, Ordering::Relaxed);
+                } else if let Some(lh) = entry.local_hits.get_mut(col_idx) {
+                    *lh = lh.saturating_add(1);
+                    if *lh >= 64 {
+                        acc.stats.point_proj_hits.fetch_add(u64::from(*lh), Ordering::Relaxed);
+                        *lh = 0;
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
+    /// Project scalar/dictionary SMFI columns directly into a caller-supplied `Vec<Value>`,
+    /// returning `true` when every projected column was satisfied without touching RocksDB.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_project_pk_row_into(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        _schema: &Schema,
+        row_id: u64,
+        pk_col_idx: usize,
+        pk_value: &Value,
+        output_indices: &[usize],
+        out_vals: &mut Vec<Value>,
+    ) -> bool {
+        if engine.key_manager_ref().is_some() || engine.is_branch_active() || !self.may_have_table(table_name) {
+            return false;
+        }
+        if output_indices.is_empty() {
+            return false;
+        }
+        // If only the PK column itself is projected (`SELECT aid FROM ... WHERE aid = $1`),
+        // we still need storage / SMFI presence confirmation unless another column is read.
+        let non_pk_needed = output_indices.iter().any(|&idx| idx != pk_col_idx);
+        if !non_pk_needed {
+            return false;
+        }
+
+        // Fast path: 4-slot thread-local projection snapshot avoiding DashMap & stripe locks.
+        let smfi_id = self.smfi_id;
+        enum TlsProbe {
+            Done(bool),
+            NeedTableLookup,
+        }
+        let tls_probe = TLS_SMFI_PROJ.with(|cell| {
+            let mut entries = cell.borrow_mut();
+            let Some(pos) = entries
+                .iter()
+                .position(|e| e.smfi_id == smfi_id && e.table_name == table_name)
+            else {
+                return TlsProbe::NeedTableLookup;
+            };
+            if pos != 0 {
+                entries.swap(0, pos);
+            }
+            let Some(entry) = entries.first_mut() else {
+                return TlsProbe::NeedTableLookup;
+            };
+            let ok = Self::project_pk_row_with_entry(
+                engine,
+                table_name,
+                entry,
+                row_id,
+                pk_col_idx,
+                pk_value,
+                output_indices,
+                out_vals,
+            );
+            if !ok && !entry.table_state.matches_engine_for_point_pk(engine) {
+                entries.remove(0);
+                return TlsProbe::NeedTableLookup;
+            }
+            TlsProbe::Done(ok)
+        });
+
+        match tls_probe {
+            TlsProbe::Done(res) => return res,
+            TlsProbe::NeedTableLookup => {}
+        }
+
+        let Some(entry_ref) = self.tables.get(table_name) else {
+            return false;
+        };
+        let t = Arc::clone(entry_ref.value());
+        drop(entry_ref);
+        if !t.matches_engine_for_point_pk(engine) {
+            return false;
+        }
+        let col_snap_epoch = t.col_snap_epoch.load(Ordering::Acquire);
+        let col_by_idx = Arc::clone(&t.col_by_idx_snap.read());
+        let width = col_by_idx.len();
+        let mut new_entry = TlsSmfiProjEntry {
+            smfi_id,
+            table_name: table_name.to_string(),
+            table_state: t,
+            col_snap_epoch,
+            col_by_idx,
+            scalar_snaps: vec![None; width],
+            local_hits: vec![0; width],
+        };
+        let ok = Self::project_pk_row_with_entry(
+            engine,
+            table_name,
+            &mut new_entry,
+            row_id,
+            pk_col_idx,
+            pk_value,
+            output_indices,
+            out_vals,
+        );
+        TLS_SMFI_PROJ.with(|cell| {
+            let mut entries = cell.borrow_mut();
+            entries.retain(|e| !(e.smfi_id == smfi_id && e.table_name == table_name));
+            if entries.len() >= 4 {
+                entries.pop();
+            }
+            entries.insert(0, new_entry);
+        });
+        ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn try_project_pk_row(
         &self,
         engine: &StorageEngine,
@@ -2251,66 +3252,22 @@ impl ImplicitSmfiManager {
         pk_value: &Value,
         output_indices: &[usize],
     ) -> Option<Tuple> {
-        if engine.key_manager_ref().is_some()
-            || engine.is_branch_active()
-            || engine.has_uncommitted_writes_for_table(table_name)
-        {
-            return None;
-        }
-        if output_indices.is_empty() {
-            return None;
-        }
-        // If only the PK column itself is projected (`SELECT aid FROM ... WHERE aid = $1`),
-        // we still need storage / SMFI presence confirmation unless another column is read.
-        let non_pk_needed = output_indices.iter().any(|&idx| idx != pk_col_idx);
-        if !non_pk_needed {
-            return None;
-        }
-
-        // Fast path: table already has valid `PagedTypedColumnSlice` for every non-PK output column.
-        if let Some(t) = self.tables.get(table_name) {
-            if t.matches_engine(engine, table_name) {
-                let by_idx = t.col_by_idx.read();
-                let mut out_vals = Vec::with_capacity(output_indices.len());
-                let mut all_found = true;
-                for &col_idx in output_indices {
-                    if col_idx == pk_col_idx {
-                        out_vals.push(pk_value.clone());
-                        continue;
-                    }
-                    let Some(Some(acc)) = by_idx.get(col_idx) else {
-                        all_found = false;
-                        break;
-                    };
-                    let Some(val) = acc.get_projected_value(row_id) else {
-                        all_found = false;
-                        break;
-                    };
-                    out_vals.push(val);
-                }
-                drop(by_idx);
-                if all_found
-                    && t.matches_engine(engine, table_name)
-                    && !engine.has_uncommitted_writes_for_table(table_name)
-                {
-                    for &col_idx in output_indices {
-                        if col_idx != pk_col_idx {
-                            if let Some(col) = schema.columns.get(col_idx) {
-                                let st = self.stats_for(table_name, &col.name);
-                                st.point_proj_hits.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    return Some(Tuple {
-                        values: out_vals,
-                        row_id: Some(row_id),
-                        branch_id: None,
-                    });
-                }
-            }
-        }
-
-        None
+        let mut values = Vec::new();
+        self.try_project_pk_row_into(
+            engine,
+            table_name,
+            schema,
+            row_id,
+            pk_col_idx,
+            pk_value,
+            output_indices,
+            &mut values,
+        )
+        .then_some(Tuple {
+            values,
+            row_id: Some(row_id),
+            branch_id: None,
+        })
     }
 
     /// Record a `RowCache` miss on a projected scalar/dict read (`pgbench -S` / `M12` / `M4-DESC`)
@@ -2429,7 +3386,8 @@ impl ImplicitSmfiManager {
         if pending.is_empty() {
             return;
         }
-        if engine.key_manager_ref().is_some()
+        if !self.may_have_table(table_name)
+            || engine.key_manager_ref().is_some()
             || engine.is_branch_active()
             || engine.has_uncommitted_writes_for_table(table_name)
         {
@@ -2550,7 +3508,8 @@ impl ImplicitSmfiManager {
         needed_columns: &[usize],
         known_col: Option<(usize, Value)>,
     ) -> Option<Tuple> {
-        if engine.key_manager_ref().is_some()
+        if !self.may_have_table(table_name)
+            || engine.key_manager_ref().is_some()
             || engine.is_branch_active()
             || engine.has_uncommitted_writes_for_table(table_name)
         {
@@ -2597,15 +3556,340 @@ impl ImplicitSmfiManager {
     /// Fast `O(1)` check whether `table_name` currently holds any materialized SMFI accelerators.
     #[inline]
     pub fn has_table(&self, table_name: &str) -> bool {
-        !self.tables.is_empty() && self.tables.contains_key(table_name)
+        if !self.may_have_table(table_name) {
+            return false;
+        }
+        let smfi_id = self.smfi_id;
+        let tls_hit = TLS_SMFI_PROJ.with(|cell| {
+            let entries = cell.borrow();
+            entries.iter().any(|e| {
+                e.smfi_id == smfi_id && e.table_name == table_name && !e.table_state.invalidated.load(Ordering::Relaxed)
+            })
+        });
+        tls_hit || self.tables.contains_key(table_name)
     }
 
     /// Check whether `table_name` holds clean, up-to-date SMFI accelerators matching `engine`.
     #[inline]
     pub fn has_synced_table_state(&self, engine: &StorageEngine, table_name: &str) -> bool {
+        if !self.may_have_table(table_name) {
+            return false;
+        }
         self.tables
             .get(table_name)
             .is_some_and(|t| t.matches_engine(engine, table_name))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maintain_updated_column_accel(
+        &self,
+        table_name: &str,
+        table_entry: &TableSmfiState,
+        acc: &ImplicitColumnAccel,
+        row_id: u64,
+        old_val: Option<&Value>,
+        val: &Value,
+        is_insert: bool,
+    ) -> bool {
+        if value_has_nan(val) {
+            table_entry.invalidated.store(true, Ordering::Release);
+            return false;
+        }
+        // 1. Update 64-stripe `PagedScalarColumn` / `PagedDictColumn` in-place (zero Vec cloning!).
+        if let Some(slice) = &acc.dense_scalar {
+            if !slice.upsert_value(row_id, val) {
+                table_entry.invalidated.store(true, Ordering::Release);
+                return false;
+            }
+        }
+        if let Some(dict) = &acc.paged_dict {
+            if !dict.upsert_value(row_id, val) {
+                table_entry.invalidated.store(true, Ordering::Release);
+                return false;
+            }
+        }
+        // 2. Update filter structures (`CompactBlockZone`, `LowCardGroupedBitmap`, `SelectiveHashDirectory`),
+        //    including on-the-fly tier morphing when cardinality or write-churn shifts!
+        if acc.has_filter.load(Ordering::Acquire) {
+            let mut f_guard = acc.filter.write();
+            if let Some(f) = f_guard.as_mut() {
+                f.mutations_since_build = f.mutations_since_build.saturating_add(1);
+                if is_insert {
+                    f.live_rows = f.live_rows.saturating_add(1);
+                    if matches!(val, Value::Null) {
+                        f.null_rows = f.null_rows.saturating_add(1);
+                    }
+                } else if let Some(ov) = old_val {
+                    match (matches!(ov, Value::Null), matches!(val, Value::Null)) {
+                        (false, true) => f.null_rows = f.null_rows.saturating_add(1),
+                        (true, false) => f.null_rows = f.null_rows.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                if !matches!(val, Value::Null) {
+                    f.hll.add(val);
+                }
+                if let Some(key) = canonical_smfi_key(val) {
+                    f.table_bloom.insert_bytes(&key);
+                }
+                let block_id = row_id / SMFI_MICRO_BLOCK_ROWS;
+                f.blocks.entry(block_id).or_default().observe_upsert(row_id, val);
+
+                // Low-cardinality grouped bitmap maintenance + on-the-fly morph if cardinality explodes!
+                let mut morphed = false;
+                if let Some(lc) = &mut f.low_card {
+                    if !is_insert {
+                        match old_val {
+                            Some(Value::Null) => lc.null_group.remove(row_id),
+                            Some(ov) => {
+                                if let Some(ok) = canonical_smfi_key(ov) {
+                                    let empty = if let Some((_, bmp)) = lc.value_groups.get_mut(&ok) {
+                                        bmp.remove(row_id);
+                                        bmp.is_empty()
+                                    } else {
+                                        false
+                                    };
+                                    if empty {
+                                        lc.value_groups.remove(&ok);
+                                    }
+                                } else {
+                                    f.low_card = None;
+                                    morphed = true;
+                                }
+                            }
+                            None => {
+                                f.low_card = None;
+                                morphed = true;
+                            }
+                        }
+                    }
+                    if let Some(lc_inner) = &mut f.low_card {
+                        if matches!(val, Value::Null) {
+                            lc_inner.null_group.insert(row_id);
+                        } else if let Some(nk) = canonical_smfi_key(val) {
+                            let entry = lc_inner
+                                .value_groups
+                                .entry(nk)
+                                .or_insert_with(|| (val.clone(), CompressedRowBitmap::default()));
+                            entry.1.insert(row_id);
+                            let non_null = f.live_rows.saturating_sub(f.null_rows) as usize;
+                            if lc_inner.value_groups.len() > LOW_CARD_MORPH_CEILING
+                                && !is_low_cardinality(lc_inner.value_groups.len(), non_null)
+                            {
+                                // Cardinality grew past low-cardinality regime: morph on the fly!
+                                f.low_card = None;
+                                morphed = true;
+                            }
+                        } else {
+                            f.low_card = None;
+                            morphed = true;
+                        }
+                    }
+                }
+
+                // Selective hash directory maintenance + write-churn shedding!
+                if let Some(pm) = &mut f.point_index {
+                    let st = self.stats_for(table_name, &acc.column_name);
+                    let eq_q = st.eq_queries.load(Ordering::Relaxed);
+                    if f.mutations_since_build > 512 && f.mutations_since_build > eq_q.saturating_mul(32) {
+                        // Heavy write churn with rare equality queries: shed hash directory to ZoneBloomOnly!
+                        f.point_index = None;
+                        morphed = true;
+                    } else if !is_insert && old_val.is_none() {
+                        f.point_index = None;
+                        morphed = true;
+                    } else {
+                        if let Some(ov) = old_val {
+                            if let Some(ok) = canonical_smfi_key(ov) {
+                                let remove_key = if let Some(bucket) = pm.get_mut(&ok) {
+                                    if let Ok(pos) = bucket.binary_search(&row_id) {
+                                        bucket.remove(pos);
+                                    }
+                                    bucket.is_empty()
+                                } else {
+                                    false
+                                };
+                                if remove_key {
+                                    pm.remove(&ok);
+                                }
+                            }
+                        }
+                        if let Some(nk) = canonical_smfi_key(val) {
+                            let bucket = pm.entry(nk).or_default();
+                            if let Err(pos) = bucket.binary_search(&row_id) {
+                                bucket.insert(pos, row_id);
+                            }
+                        } else if !matches!(val, Value::Null) {
+                            f.point_index = None;
+                            morphed = true;
+                        }
+                    }
+                }
+
+                if morphed {
+                    let new_tier = if acc.has_projected_slice() {
+                        SmfiIndexTier::PagedTypedColumnSlice
+                    } else {
+                        SmfiIndexTier::ZoneBloomOnly
+                    };
+                    acc.tier.store(new_tier as u8, Ordering::Release);
+                    let st = self.stats_for(table_name, &acc.column_name);
+                    st.tier_transitions.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        true
+    }
+
+    /// Incrementally maintain active SMFI accelerators for a single scalar `Int4`/`Int8` column
+    /// updated in-place by the combiner / async autocommit binary-patch path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_fast_scalar_int_mutation(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        row_id: u64,
+        col_idx: usize,
+        is_int4: bool,
+        old_val: i64,
+        new_val: i64,
+    ) -> bool {
+        if !self.may_have_table(table_name) {
+            return false;
+        }
+        enum TlsMutOutcome {
+            Done(bool),
+            MissOrComplex,
+        }
+        let smfi_id = self.smfi_id;
+        let tls_res = TLS_SMFI_PROJ.with(|cell| {
+            let mut entries = cell.borrow_mut();
+            let Some(pos) = entries
+                .iter()
+                .position(|e| e.smfi_id == smfi_id && e.table_name == table_name)
+            else {
+                return TlsMutOutcome::MissOrComplex;
+            };
+            if pos != 0 {
+                entries.swap(0, pos);
+            }
+            let Some(entry) = entries.first_mut() else {
+                return TlsMutOutcome::MissOrComplex;
+            };
+            if entry.table_state.invalidated.load(Ordering::Acquire)
+                || entry.table_state.schema_gen.load(Ordering::Acquire) != engine.schema_generation()
+                || entry.table_state.base_untracked_epoch.load(Ordering::Acquire)
+                    != engine.row_locks().untracked_table_epoch(table_name)
+            {
+                entry.table_state.invalidated.store(true, Ordering::Release);
+                entries.remove(0);
+                return TlsMutOutcome::Done(false);
+            }
+            let cur_col_ep = entry.table_state.col_snap_epoch.load(Ordering::Acquire);
+            if entry.col_snap_epoch != cur_col_ep {
+                let snap = Arc::clone(&entry.table_state.col_by_idx_snap.read());
+                let width = snap.len();
+                entry.col_by_idx = snap;
+                entry.col_snap_epoch = cur_col_ep;
+                entry.scalar_snaps = vec![None; width];
+                entry.local_hits = vec![0; width];
+            }
+            if entry.col_by_idx.iter().all(Option::is_none) {
+                return TlsMutOutcome::Done(false);
+            }
+            if old_val == new_val {
+                return TlsMutOutcome::Done(true);
+            }
+            let Some(Some(acc)) = entry.col_by_idx.get(col_idx) else {
+                return TlsMutOutcome::Done(true);
+            };
+            if !acc.has_filter.load(Ordering::Acquire) && acc.paged_dict.is_none() {
+                if acc
+                    .dense_scalar
+                    .as_ref()
+                    .is_some_and(|s| s.upsert_int_fast(row_id, new_val))
+                {
+                    return TlsMutOutcome::Done(true);
+                }
+                entry.table_state.invalidated.store(true, Ordering::Release);
+                entries.remove(0);
+                return TlsMutOutcome::Done(false);
+            }
+            TlsMutOutcome::MissOrComplex
+        });
+        if let TlsMutOutcome::Done(ok) = tls_res {
+            return ok;
+        }
+
+        let Some(table_entry_ref) = self.tables.get(table_name) else {
+            return false;
+        };
+        let table_entry = Arc::clone(table_entry_ref.value());
+        drop(table_entry_ref);
+        if table_entry.invalidated.load(Ordering::Acquire)
+            || table_entry.schema_gen.load(Ordering::Acquire) != engine.schema_generation()
+            || table_entry.base_untracked_epoch.load(Ordering::Acquire)
+                != engine.row_locks().untracked_table_epoch(table_name)
+        {
+            table_entry.invalidated.store(true, Ordering::Release);
+            return false;
+        }
+
+        let col_snap_epoch = table_entry.col_snap_epoch.load(Ordering::Acquire);
+        let by_idx = Arc::clone(&table_entry.col_by_idx_snap.read());
+        if by_idx.iter().all(Option::is_none) {
+            return false;
+        }
+        let width = by_idx.len();
+        TLS_SMFI_PROJ.with(|cell| {
+            let mut entries = cell.borrow_mut();
+            entries.retain(|e| !(e.smfi_id == smfi_id && e.table_name == table_name));
+            if entries.len() >= 4 {
+                entries.pop();
+            }
+            entries.insert(
+                0,
+                TlsSmfiProjEntry {
+                    smfi_id,
+                    table_name: table_name.to_string(),
+                    table_state: Arc::clone(&table_entry),
+                    col_snap_epoch,
+                    col_by_idx: Arc::clone(&by_idx),
+                    scalar_snaps: vec![None; width],
+                    local_hits: vec![0; width],
+                },
+            );
+        });
+        if old_val == new_val {
+            return true;
+        }
+        let Some(Some(acc)) = by_idx.get(col_idx) else {
+            return true;
+        };
+
+        if !acc.has_filter.load(Ordering::Acquire) && acc.paged_dict.is_none() {
+            if acc
+                .dense_scalar
+                .as_ref()
+                .is_some_and(|s| s.upsert_int_fast(row_id, new_val))
+            {
+                return true;
+            }
+            table_entry.invalidated.store(true, Ordering::Release);
+            return false;
+        }
+
+        let old_v = if is_int4 {
+            Value::Int4(old_val as i32)
+        } else {
+            Value::Int8(old_val)
+        };
+        let new_v = if is_int4 {
+            Value::Int4(new_val as i32)
+        } else {
+            Value::Int8(new_val)
+        };
+        self.maintain_updated_column_accel(table_name, &table_entry, acc, row_id, Some(&old_v), &new_v, false)
     }
 
     /// Incrementally maintain active SMFI structures in-place on fast `UPDATE` / `DELETE` / `INSERT`.
@@ -2621,6 +3905,9 @@ impl ImplicitSmfiManager {
         new_tuple: Option<&Tuple>,
         is_insert: bool,
     ) -> bool {
+        if !self.may_have_table(table_name) {
+            return false;
+        }
         let Some(table_entry) = self.tables.get(table_name) else {
             return false;
         };
@@ -2645,156 +3932,20 @@ impl ImplicitSmfiManager {
                         table_entry.invalidated.store(true, Ordering::Release);
                         return false;
                     };
-                    if value_has_nan(val) {
-                        table_entry.invalidated.store(true, Ordering::Release);
-                        return false;
-                    }
                     let old_val = old_tuple.and_then(|o| o.values.get(acc.column_index));
                     if !is_insert && old_val == Some(val) {
                         continue;
                     }
-                    // 1. Update 64-stripe `PagedScalarColumn` / `PagedDictColumn` in-place (zero Vec cloning!).
-                    if let Some(slice) = &acc.dense_scalar {
-                        if !slice.upsert_value(row_id, val) {
-                            table_entry.invalidated.store(true, Ordering::Release);
-                            return false;
-                        }
-                    }
-                    if let Some(dict) = &acc.paged_dict {
-                        if !dict.upsert_value(row_id, val) {
-                            table_entry.invalidated.store(true, Ordering::Release);
-                            return false;
-                        }
-                    }
-                    // 2. Update filter structures (`CompactBlockZone`, `LowCardGroupedBitmap`, `SelectiveHashDirectory`),
-                    //    including on-the-fly tier morphing when cardinality or write-churn shifts!
-                    if acc.has_filter.load(Ordering::Acquire) {
-                        let mut f_guard = acc.filter.write();
-                        if let Some(f) = f_guard.as_mut() {
-                            f.mutations_since_build = f.mutations_since_build.saturating_add(1);
-                            if is_insert {
-                                f.live_rows = f.live_rows.saturating_add(1);
-                                if matches!(val, Value::Null) {
-                                    f.null_rows = f.null_rows.saturating_add(1);
-                                }
-                            } else if let Some(ov) = old_val {
-                                match (matches!(ov, Value::Null), matches!(val, Value::Null)) {
-                                    (false, true) => f.null_rows = f.null_rows.saturating_add(1),
-                                    (true, false) => f.null_rows = f.null_rows.saturating_sub(1),
-                                    _ => {}
-                                }
-                            }
-                            if !matches!(val, Value::Null) {
-                                f.hll.add(val);
-                            }
-                            if let Some(key) = canonical_smfi_key(val) {
-                                f.table_bloom.insert_bytes(&key);
-                            }
-                            let block_id = row_id / SMFI_MICRO_BLOCK_ROWS;
-                            f.blocks.entry(block_id).or_default().observe_upsert(row_id, val);
-
-                            // Low-cardinality grouped bitmap maintenance + on-the-fly morph if cardinality explodes!
-                            let mut morphed = false;
-                            if let Some(lc) = &mut f.low_card {
-                                if !is_insert {
-                                    match old_val {
-                                        Some(Value::Null) => lc.null_group.remove(row_id),
-                                        Some(ov) => {
-                                            if let Some(ok) = canonical_smfi_key(ov) {
-                                                let empty = if let Some((_, bmp)) = lc.value_groups.get_mut(&ok) {
-                                                    bmp.remove(row_id);
-                                                    bmp.is_empty()
-                                                } else {
-                                                    false
-                                                };
-                                                if empty {
-                                                    lc.value_groups.remove(&ok);
-                                                }
-                                            } else {
-                                                f.low_card = None;
-                                                morphed = true;
-                                            }
-                                        }
-                                        None => {
-                                            f.low_card = None;
-                                            morphed = true;
-                                        }
-                                    }
-                                }
-                                if let Some(lc_inner) = &mut f.low_card {
-                                    if matches!(val, Value::Null) {
-                                        lc_inner.null_group.insert(row_id);
-                                    } else if let Some(nk) = canonical_smfi_key(val) {
-                                        let entry = lc_inner
-                                            .value_groups
-                                            .entry(nk)
-                                            .or_insert_with(|| (val.clone(), CompressedRowBitmap::default()));
-                                        entry.1.insert(row_id);
-                                        let non_null = f.live_rows.saturating_sub(f.null_rows) as usize;
-                                        if lc_inner.value_groups.len() > LOW_CARD_MORPH_CEILING
-                                            && !is_low_cardinality(lc_inner.value_groups.len(), non_null)
-                                        {
-                                            // Cardinality grew past low-cardinality regime: morph on the fly!
-                                            f.low_card = None;
-                                            morphed = true;
-                                        }
-                                    } else {
-                                        f.low_card = None;
-                                        morphed = true;
-                                    }
-                                }
-                            }
-
-                            // Selective hash directory maintenance + write-churn shedding!
-                            if let Some(pm) = &mut f.point_index {
-                                let st = self.stats_for(table_name, &acc.column_name);
-                                let eq_q = st.eq_queries.load(Ordering::Relaxed);
-                                if f.mutations_since_build > 512 && f.mutations_since_build > eq_q.saturating_mul(32) {
-                                    // Heavy write churn with rare equality queries: shed hash directory to ZoneBloomOnly!
-                                    f.point_index = None;
-                                    morphed = true;
-                                } else if !is_insert && old_val.is_none() {
-                                    f.point_index = None;
-                                    morphed = true;
-                                } else {
-                                    if let Some(ov) = old_val {
-                                        if let Some(ok) = canonical_smfi_key(ov) {
-                                            let remove_key = if let Some(bucket) = pm.get_mut(&ok) {
-                                                if let Ok(pos) = bucket.binary_search(&row_id) {
-                                                    bucket.remove(pos);
-                                                }
-                                                bucket.is_empty()
-                                            } else {
-                                                false
-                                            };
-                                            if remove_key {
-                                                pm.remove(&ok);
-                                            }
-                                        }
-                                    }
-                                    if let Some(nk) = canonical_smfi_key(val) {
-                                        let bucket = pm.entry(nk).or_default();
-                                        if let Err(pos) = bucket.binary_search(&row_id) {
-                                            bucket.insert(pos, row_id);
-                                        }
-                                    } else if !matches!(val, Value::Null) {
-                                        f.point_index = None;
-                                        morphed = true;
-                                    }
-                                }
-                            }
-
-                            if morphed {
-                                let new_tier = if acc.has_projected_slice() {
-                                    SmfiIndexTier::PagedTypedColumnSlice
-                                } else {
-                                    SmfiIndexTier::ZoneBloomOnly
-                                };
-                                acc.tier.store(new_tier as u8, Ordering::Release);
-                                let st = self.stats_for(table_name, &acc.column_name);
-                                st.tier_transitions.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
+                    if !self.maintain_updated_column_accel(
+                        table_name,
+                        &table_entry,
+                        acc,
+                        row_id,
+                        old_val,
+                        val,
+                        is_insert,
+                    ) {
+                        return false;
                     }
                 }
                 None => {
@@ -2874,10 +4025,17 @@ impl ImplicitSmfiManager {
 
     /// Clear cached accelerators for `table_name` (e.g. on `DROP TABLE`, `TRUNCATE`, `COPY`, or failed write).
     pub fn invalidate_table(&self, table_name: &str) {
+        let _dir_guard = self.dir_lock.lock();
         if let Some(entry) = self.tables.get(table_name) {
             entry.invalidated.store(true, Ordering::Release);
         }
-        self.tables.remove(table_name);
+        if self.tables.remove(table_name).is_some() {
+            self.refresh_table_directory_locked();
+        }
+        drop(_dir_guard);
+        self.int_agg_slices.remove(table_name);
+        self.live_row_ids_slices.remove(table_name);
+        self.order_slices.retain(|(tbl, _, _), _| tbl != table_name);
     }
 
     /// Build requested column accelerators in a single sequential pass over `data:{table}:`.
@@ -2895,13 +4053,28 @@ impl ImplicitSmfiManager {
         {
             return Ok(());
         }
-        if self.tables.len() >= MAX_ACCELERATED_TABLES && !self.tables.contains_key(table_name) {
-            return Ok(());
+        if self.active_table_count.load(Ordering::Acquire) >= MAX_ACCELERATED_TABLES {
+            let _dir_guard = self.dir_lock.lock();
+            if self.tables.len() >= MAX_ACCELERATED_TABLES && !self.tables.contains_key(table_name) {
+                self.tables.retain(|k, t| {
+                    let keep = !t.invalidated.load(Ordering::Acquire) && t.matches_engine(engine, k);
+                    if !keep {
+                        t.invalidated.store(true, Ordering::Release);
+                    }
+                    keep
+                });
+                self.refresh_table_directory_locked();
+                if self.active_table_count.load(Ordering::Relaxed) >= MAX_ACCELERATED_TABLES {
+                    return Ok(());
+                }
+            }
         }
 
         let schema_gen_before = engine.schema_generation();
         let total_ep_before = engine.row_locks().table_epoch(table_name);
         let untracked_ep_before = engine.row_locks().untracked_table_epoch(table_name);
+        let table_hash = super::write_gate::WriteGate::counter_table_hash(table_name);
+        let counter_ep_before = engine.counter_change_epoch_by_hash(table_hash);
         let row_cnt_before = engine.row_counter_high_water(table_name).unwrap_or(0);
 
         // Prevent thundering-herd duplicate builds when 32 clients cross the warmup threshold simultaneously!
@@ -3018,6 +4191,7 @@ impl ImplicitSmfiManager {
                 continue;
             };
 
+            let mut handled_fast = false;
             if single_fast_int {
                 if let Some(b) = builders.first_mut() {
                     let extracted = b.fast_int.as_ref().and_then(|l| l.extract(raw_val)).or_else(|| {
@@ -3025,6 +4199,7 @@ impl ImplicitSmfiManager {
                     });
                     match extracted {
                         Some(DecodedNumericValue::Int(v)) => {
+                            handled_fast = true;
                             b.row_count += 1;
                             if let Some(slice) = &b.dense_scalar {
                                 let _ = slice.upsert_int_fast(row_id, v);
@@ -3050,6 +4225,7 @@ impl ImplicitSmfiManager {
                             }
                         }
                         Some(DecodedNumericValue::Null) => {
+                            handled_fast = true;
                             b.row_count += 1;
                             b.null_count += 1;
                             if let Some(slice) = &b.dense_scalar {
@@ -3066,10 +4242,11 @@ impl ImplicitSmfiManager {
                                     .observe_upsert(row_id, &Value::Null);
                             }
                         }
-                        _ => return Ok(()),
+                        _ => {}
                     }
                 }
-            } else {
+            }
+            if !handled_fast {
                 let decoded =
                     engine.decode_rowstore_column_values(raw_val, &col_indices, schema.columns.len(), missing_ref)?;
                 for b in &mut builders {
@@ -3152,6 +4329,7 @@ impl ImplicitSmfiManager {
             || engine.schema_generation() != schema_gen_before
             || engine.row_locks().table_epoch(table_name) != total_ep_before
             || engine.row_locks().untracked_table_epoch(table_name) != untracked_ep_before
+            || engine.counter_change_epoch_by_hash(table_hash) != counter_ep_before
             || engine.row_counter_high_water(table_name).unwrap_or(0) != row_cnt_before
         {
             return Ok(());
@@ -3162,12 +4340,23 @@ impl ImplicitSmfiManager {
             Some(clean_existing) => clean_existing,
             None => {
                 let fresh = Arc::new(TableSmfiState::new(
+                    table_name,
                     schema_gen_before,
                     untracked_ep_before,
+                    counter_ep_before,
                     row_cnt_before,
                     schema.columns.len(),
                 ));
-                self.tables.insert(table_name.to_string(), Arc::clone(&fresh));
+                {
+                    let _dir_guard = self.dir_lock.lock();
+                    self.table_bloom
+                        .fetch_or(Self::table_bloom_bit(table_name), Ordering::SeqCst);
+                    self.active_table_count.fetch_add(1, Ordering::SeqCst);
+                    if let Some(old) = self.tables.insert(table_name.to_string(), Arc::clone(&fresh)) {
+                        old.invalidated.store(true, Ordering::Release);
+                        self.active_table_count.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
                 fresh
             }
         };
@@ -3294,6 +4483,9 @@ impl ImplicitSmfiManager {
             }
             cols_guard.insert(b.target.col_name, accel);
         }
+
+        *table_state.col_by_idx_snap.write() = Arc::new(idx_guard.clone());
+        table_state.col_snap_epoch.fetch_add(1, Ordering::Release);
 
         Ok(())
     }
