@@ -130,20 +130,40 @@ flags):
 docker build -f deployment/docker/Dockerfile -t heliosdb-nano .
 ```
 
-## 5. From source (crates.io or git)
+## 5. From source (crates.io, embedded library, or git)
 
-Needed for musl/Alpine, Intel macOS, custom feature sets (`code-graph`,
-`mcp-endpoint`, `fips`, `ha-full`, …), or older glibc:
+Default Cargo features in v5.0.0 include `encryption`, `vector-search`, `vector-persist`, `ring-crypto`, `ha-tier1`, `mcp-endpoint`, `code-graph`, and `graph-rag`. Compiling from source is only needed for musl/Alpine, Intel macOS, older glibc, minimal `--no-default-features --features embedded` library builds, `fips`, or `code-embed`:
 
 ```sh
-cargo install heliosdb-nano                    # crates.io
-# or
+cargo install heliosdb-nano --locked           # CLI binary (default features)
+cargo add heliosdb-nano                        # Embedded Rust library (`heliosdb-nano = "5.0"`)
+cargo add heliosdb-nano --no-default-features --features embedded  # Lean library without server/tree-sitter/MCP
+
+# From a git clone (default build or custom feature recipes):
 git clone https://github.com/HeliosDatabase/HeliosDB-Nano && cd HeliosDB-Nano
-cargo build --release --features code-graph,mcp-endpoint
+cargo build --release --locked
+
+# In-process ONNX embedder (`fastembed-rs`, needs Rust >= 1.92; adds ~30 MB):
+# (On RHEL/AlmaLinux/Rocky 9 with glibc < 2.38, set ORT_LIB_PATH & ORT_PREFER_DYNAMIC_LINK=1)
+cargo build --release --features "code-graph,code-embed"
+
+# FIPS 140-3 crypto (AWS-LC FIPS Cert #4816; swaps ring-crypto):
+cargo build --release --no-default-features \
+  --features "fips,encryption,vector-search,vector-persist,ha-tier1"
 ```
 
-Build prerequisites: Rust 1.88+ (Rust 1.92+ with `code-embed`), clang/libclang (rocksdb bindgen), and on
-Linux `pkg-config` + OpenSSL headers (`libssl-dev`).
+Note: Package-manager channels such as npm (`heliosdb-nano` binary) and Homebrew are not published; treat a channel as available only if listed on the releases page.
+
+Build prerequisites: Rust 1.88+ (Rust 1.92+ with `code-embed`), `clang`/`libclang` (for RocksDB bindgen), and on Linux `pkg-config` + OpenSSL headers (`libssl-dev`). See [`docs.rs/heliosdb-nano`](https://docs.rs/heliosdb-nano) and [`examples/`](../../examples/) for embedded Rust API usage.
+
+## 6. Cloud Deployment Templates
+
+| Platform | Template |
+|---|---|
+| **Docker / Compose** | [`deployment/docker/`](../../deployment/docker/) |
+| **Fly.io** | [`deployment/flyio/`](../../deployment/flyio/) |
+| **Railway** | [`deployment/railway/`](../../deployment/railway/) |
+| **Render** | [`deployment/render/`](../../deployment/render/) |
 
 ## Verifying any download
 

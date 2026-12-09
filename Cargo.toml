@@ -18,13 +18,26 @@ exclude = [
     "releases/",
     "/sql/",
     "docs/",
-    "tests/protocol_tests/venv/",
-    "tests/compatibility/",
-    "tests/security/",
+    "tests/",
+    "perf/",
+    "changelog.d/",
+    ".github/",
+    ".agents/",
+    ".rtk/",
+    ".mcp.json",
+    ".claude/workflows/",
+    ".claude/scheduled_tasks.lock",
+    "deployment/",
     "sdks/",
     "integrations/",
     "tools/",
     "scripts/",
+    "SECRETS-*.md",
+    "SECRETS_*.md",
+    "BACKLOG*.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "prompt.txt",
     "heliosdb.pid",
     "heliosdb-data/",
     "data/",
@@ -45,6 +58,21 @@ pkg-fmt = "tgz"
 
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
+
+# docs.rs runs `cargo rustdoc --lib -j12` inside a 6 GiB no-swap container.
+# Compiling librocksdb-sys's 350+ C++17 translation units at `-j12` triggers
+# `SandboxOOM` (and RocksDB 8.10's GCC 13 `<cstdint>` failure). Because
+# `rustdoc --lib` emits metadata only and never links native C++ archives,
+# setting `ROCKSDB_LIB_DIR` / `SNAPPY_LIB_DIR` runs `bindgen` normally over
+# `rocksdb/c.h` for complete FFI types while skipping the C++ archive compile.
+[package.metadata.docs.rs]
+targets = []
+cargo-args = [
+    "--config", "env.ROCKSDB_LIB_DIR=\"/tmp\"",
+    "--config", "env.SNAPPY_LIB_DIR=\"/tmp\"",
+    "--config", "profile.dev.debug=0",
+]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
 name = "heliosdb_nano"
@@ -375,6 +403,7 @@ ha-full = ["ha-tier1"]
 lto = true
 codegen-units = 1
 opt-level = 3
+strip = "symbols"
 
 [[bench]]
 name = "vector_search_bench"

@@ -1527,6 +1527,8 @@ impl Evaluator {
             "pg_get_partkeydef" | "pg_catalog.pg_get_partkeydef" => {
                 crate::sql::partition::eval_partkeydef(arg_values.first())
             }
+            "__hdb_regclass_oid" => eval_regclass_oid(arg_values.first(), true),
+            "to_regclass" => eval_regclass_oid(arg_values.first(), false),
             // The comment `COMMENT ON` stored for an object id, or NULL.
             "obj_description" | "col_description" | "shobj_description" => {
                 crate::comments::description_function(fun_dispatch, &arg_values)
@@ -8078,6 +8080,76 @@ impl Evaluator {
         }
         let x = self.value_to_f64(arg)?;
         Ok(Value::Float8(x.to_radians()))
+    }
+}
+
+fn parse_regclass_ident(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some((left, right)) = trimmed.split_once('.') {
+        (
+            Some(left.trim().trim_matches('"').to_string()),
+            right.trim().trim_matches('"').to_string(),
+        )
+    } else {
+        (None, trimmed.trim_matches('"').to_string())
+    }
+}
+
+/// Resolve a `regclass` input (relation name or numeric OID) to its PostgreSQL
+/// `pg_class.oid` integer identifier. Used by `to_regclass(...)` (`strict = false`)
+/// and OID comparisons involving `::regclass` / `::pg_catalog.regclass` (`strict = true`).
+fn eval_regclass_oid(arg: Option<&Value>, strict: bool) -> Result<Value> {
+    let raw_name = match arg {
+        None | Some(Value::Null) => return Ok(Value::Null),
+        Some(Value::Int2(i)) => return Ok(Value::Int4(i32::from(*i))),
+        Some(Value::Int4(i)) => return Ok(Value::Int4(*i)),
+        Some(Value::Int8(i)) => {
+            let oid = i32::try_from(*i)
+                .map_err(|_| Error::query_execution(format!("OID {i} out of int4 range for regclass")))?;
+            return Ok(Value::Int4(oid));
+        }
+        Some(Value::String(s)) => s.trim(),
+        Some(other) => {
+            return Err(Error::query_execution(format!(
+                "cannot resolve value of type {:?} as regclass",
+                other
+            )));
+        }
+    };
+    if let Ok(oid) = raw_name.parse::<i32>() {
+        return Ok(Value::Int4(oid));
+    }
+    let (schema, rel) = parse_regclass_ident(raw_name);
+    if !rel.is_empty() {
+        if let Some(engine) = crate::sql::sequences::current_engine().or_else(crate::sql::sequences::persist_handle) {
+            let oids = crate::sql::dict::oid::DictOids::load(&engine, crate::sql::dict::oid::OidScope::Relations)?;
+            let found = if let Some(sc) = schema.as_deref().filter(|s| !s.eq_ignore_ascii_case("public")) {
+                let qualified = format!("{sc}.{rel}");
+                oids.table(&qualified).or_else(|| oids.view(sc, &rel))
+            } else {
+                oids.table(&rel)
+                    .or_else(|| oids.view(schema.as_deref().unwrap_or("public"), &rel))
+                    .or_else(|| {
+                        let idx = oids.index_named(&rel);
+                        (idx != 0).then_some(idx)
+                    })
+                    .or_else(|| {
+                        crate::sql::phase3::system_views::sorted_vector_indexes(&engine)
+                            .into_iter()
+                            .find(|m| m.name.eq_ignore_ascii_case(&rel))
+                            .and_then(|m| oids.vector_index(&m.table_name, &m.name))
+                    })
+                    .or_else(|| oids.get(crate::sql::dict::oid::OidClass::Sequence, &rel.to_lowercase()))
+            };
+            if let Some(oid) = found {
+                return Ok(Value::Int4(oid));
+            }
+        }
+    }
+    if strict {
+        Err(Error::query_execution(format!("relation \"{raw_name}\" does not exist")))
+    } else {
+        Ok(Value::Null)
     }
 }
 

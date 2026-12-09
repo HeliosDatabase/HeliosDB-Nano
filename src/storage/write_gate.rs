@@ -1831,6 +1831,26 @@ impl WriteGate {
         mem_applied
     }
 
+    fn prepare_oversized_redo_wal<'a>(
+        redo: &'a super::redo_lgwr::DirectRedoLgwr,
+        db: &DB,
+    ) -> Result<parking_lot::MutexGuard<'a, ()>> {
+        if crate::runtime_offload::in_worker_write() {
+            crate::runtime_offload::off_worker(|| redo.prepare_oversized_native_wal(db))
+        } else {
+            redo.prepare_oversized_native_wal(db)
+        }
+    }
+
+    fn write_native_wal_batch(db: &DB, batch: WriteBatch, opts: Option<&WriteOptions>) -> Result<()> {
+        match opts {
+            Some(opts) => Self::run_sync_write_opt(|| db.write_opt(batch, opts)),
+            // 4.42.0 R1: on the async worker, never a stalled wait (`worker_write`).
+            None if worker_write::applies(opts) => worker_write::write(db, batch, None).map_err(Error::from),
+            None => db.write_opt(batch, default_batch_write_opts()).map_err(Error::from),
+        }
+    }
+
     #[inline]
     fn run_sync_write_opt(f: impl FnOnce() -> std::result::Result<(), rocksdb::Error>) -> Result<()> {
         if crate::runtime_offload::in_worker_write() {
@@ -2595,6 +2615,16 @@ impl WriteGate {
         // Include normalized metadata as well as B4 copies in the physical cap.
         self.refuse_oversized(&batch)?;
         let batch = Self::sort_default_cf_batch_for_memtable_hint(batch);
+        let redo_engine = self.direct_redo.get().map(Arc::as_ref);
+        // Checkpoint and serialize oversized batches BEFORE marking `attempt`
+        // started so any pre-write failure stays `NotWritten` instead of
+        // quarantining the table as `Unknown`.
+        let oversized_redo_guard = match redo_engine {
+            Some(redo) if !batch.is_empty() && !redo.fits_in_ring(batch.data().len()) => {
+                Some(Self::prepare_oversized_redo_wal(redo, db)?)
+            }
+            _ => None,
+        };
         if let Some(attempt) = attempt {
             attempt.native_started();
         }
@@ -2604,7 +2634,7 @@ impl WriteGate {
                 "injected native write error before apply; outcome is unknown",
             ));
         }
-        let applied = if let Some(redo) = self.direct_redo.get().map(Arc::as_ref) {
+        let applied = if let Some(redo) = redo_engine.filter(|_| oversized_redo_guard.is_none()) {
             let redo_lsn = if batch.is_empty() {
                 None
             } else {
@@ -2618,13 +2648,9 @@ impl WriteGate {
             .map_err(Error::from);
             Self::finish_redo_sync_wait(redo, redo_lsn, opts.is_some(), mem_applied)
         } else {
-            match opts {
-                Some(opts) => Self::run_sync_write_opt(|| db.write_opt(batch, opts)),
-                // 4.42.0 R1: on the async worker, never a stalled wait (`worker_write`).
-                None if worker_write::applies(opts) => worker_write::write(db, batch, None).map_err(Error::from),
-                None => db.write_opt(batch, default_batch_write_opts()).map_err(Error::from),
-            }
+            Self::write_native_wal_batch(db, batch, opts)
         };
+        drop(oversized_redo_guard);
         #[cfg(any(test, feature = "internal-tests"))]
         let applied = if applied.is_ok() && FAIL_NEXT_NATIVE_WRITE_AFTER_APPLY.with(|fail| fail.replace(false)) {
             Err(Error::storage(
@@ -6828,14 +6854,25 @@ impl WriteGate {
                     ));
                 }
                 let applied = if let Some(redo) = self.direct_redo.get().map(Arc::as_ref) {
-                    let redo_lsn = redo.stage_point_op(true, key, Some(value))?;
-                    let mem_applied = if crate::runtime_offload::in_worker_write() {
-                        worker_write::put(db, key, value, Some(redo))
+                    if !redo.fits_in_ring(24usize.saturating_add(key.len()).saturating_add(value.len())) {
+                        let _oversized_guard = Self::prepare_oversized_redo_wal(redo, db)?;
+                        match opts {
+                            Some(opts) => Self::run_sync_write_opt(|| db.put_opt(key, value, opts)),
+                            None if worker_write::applies(opts) => {
+                                worker_write::put(db, key, value, None).map_err(Error::from)
+                            }
+                            None => db.put(key, value).map_err(Error::from),
+                        }
                     } else {
-                        db.put_opt(key, value, memtable_only_batch_write_opts())
+                        let redo_lsn = redo.stage_point_op(true, key, Some(value))?;
+                        let mem_applied = if crate::runtime_offload::in_worker_write() {
+                            worker_write::put(db, key, value, Some(redo))
+                        } else {
+                            db.put_opt(key, value, memtable_only_batch_write_opts())
+                        }
+                        .map_err(Error::from);
+                        Self::finish_redo_sync_wait(redo, Some(redo_lsn), opts.is_some(), mem_applied)
                     }
-                    .map_err(Error::from);
-                    Self::finish_redo_sync_wait(redo, Some(redo_lsn), opts.is_some(), mem_applied)
                 } else {
                     match opts {
                         Some(opts) => Self::run_sync_write_opt(|| db.put_opt(key, value, opts)),

@@ -64,6 +64,8 @@ perf/v351_vs_postgresql/pg35_18_4_fresh_*summary.tsv
 
 # Agent instructions (local only, not tracked in the repo)
 AGENTS.md
+AGENT_STATUS.md
+CLAUDE.md
 
 .claude/settings.local.json
 
@@ -78,3 +80,14 @@ BACKLOG.local.md
 
 # Hand-over notes for another agent (local only)
 /handover/
+
+# Private security/internal audits, messaging packs, and local agent tooling
+SECRETS-*.md
+SECRETS_*.md
+prompt.txt
+.agents/
+.rtk/
+.mcp.json
+.claude/workflows/
+.claude/scheduled_tasks.lock
+docs/NANO_5_*.md

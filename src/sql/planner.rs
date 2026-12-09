@@ -6900,9 +6900,37 @@ impl<'a> Planner<'a> {
             }
 
             Expr::BinaryOp { left, op, right } => {
-                let left_expr = self.expr_to_logical(left)?;
-                let right_expr = self.expr_to_logical(right)?;
                 let logical_op = self.sql_binary_op_to_logical(op)?;
+                let is_cmp = matches!(
+                    logical_op,
+                    BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq
+                );
+                let (left_expr, right_expr) = if is_cmp {
+                    match (Self::unwrap_regclass_cast(left), Self::unwrap_regclass_cast(right)) {
+                        (None, Some(rc_inner)) if !Self::is_text_typed_ast_expr(left) => (
+                            self.expr_to_logical(left)?,
+                            LogicalExpr::ScalarFunction {
+                                fun: "__hdb_regclass_oid".to_string(),
+                                args: vec![self.expr_to_logical(rc_inner)?],
+                            },
+                        ),
+                        (Some(rc_inner), None) if !Self::is_text_typed_ast_expr(right) => (
+                            LogicalExpr::ScalarFunction {
+                                fun: "__hdb_regclass_oid".to_string(),
+                                args: vec![self.expr_to_logical(rc_inner)?],
+                            },
+                            self.expr_to_logical(right)?,
+                        ),
+                        _ => (self.expr_to_logical(left)?, self.expr_to_logical(right)?),
+                    }
+                } else {
+                    (self.expr_to_logical(left)?, self.expr_to_logical(right)?)
+                };
 
                 Ok(LogicalExpr::BinaryExpr {
                     left: Box::new(left_expr),
@@ -7315,6 +7343,17 @@ impl<'a> Planner<'a> {
                     }
                     _ => self.sql_data_type_to_data_type(data_type)?,
                 };
+                if matches!(target_type, DataType::Int4 | DataType::Int8) {
+                    if let Some(rc_inner) = Self::unwrap_regclass_cast(expr) {
+                        return Ok(LogicalExpr::Cast {
+                            expr: Box::new(LogicalExpr::ScalarFunction {
+                                fun: "__hdb_regclass_oid".to_string(),
+                                args: vec![self.expr_to_logical(rc_inner)?],
+                            }),
+                            data_type: target_type,
+                        });
+                    }
+                }
                 Ok(LogicalExpr::Cast {
                     expr: Box::new(logical_expr),
                     data_type: target_type,
@@ -9095,10 +9134,28 @@ impl<'a> Planner<'a> {
             // Handle PostgreSQL SERIAL types
             SqlDataType::Custom(object_name, type_modifiers) => {
                 let type_name = object_name.to_string().to_uppercase();
-                match type_name.as_str() {
+                let bare_type = type_name.strip_prefix("PG_CATALOG.").unwrap_or(&type_name);
+                match bare_type {
                     "SERIAL" => Ok(DataType::Int4),      // SERIAL is Int4 with auto-increment
                     "BIGSERIAL" => Ok(DataType::Int8),   // BIGSERIAL is Int8 with auto-increment
                     "SMALLSERIAL" => Ok(DataType::Int2), // SMALLSERIAL is Int2 with auto-increment
+                    "TEXT" | "VARCHAR" | "BPCHAR" | "CHAR" => Ok(DataType::Text),
+                    "INT4" | "INTEGER" | "OID" => Ok(DataType::Int4),
+                    "INT8" | "BIGINT" => Ok(DataType::Int8),
+                    "INT2" | "SMALLINT" => Ok(DataType::Int2),
+                    "BOOL" | "BOOLEAN" => Ok(DataType::Boolean),
+                    "FLOAT4" | "REAL" => Ok(DataType::Float4),
+                    "FLOAT8" => Ok(DataType::Float8),
+                    "NUMERIC" | "DECIMAL" => Ok(DataType::Numeric),
+                    "DATE" => Ok(DataType::Date),
+                    "TIME" => Ok(DataType::Time),
+                    "TIMESTAMP" => Ok(DataType::Timestamp),
+                    "TIMESTAMPTZ" => Ok(DataType::Timestamptz),
+                    "INTERVAL" => Ok(DataType::Interval),
+                    "UUID" => Ok(DataType::Uuid),
+                    "BYTEA" => Ok(DataType::Bytea),
+                    "JSON" => Ok(DataType::Json),
+                    "JSONB" => Ok(DataType::Jsonb),
                     // PostgreSQL fixed-length internal identifier type.
                     // sqlparser has no dedicated `NAME` keyword dispatch
                     // (confirmed: no `Keyword::NAME`-to-DataType arm
@@ -9207,6 +9264,56 @@ impl<'a> Planner<'a> {
                 "Data type not yet supported: {:?}",
                 data_type
             ))),
+        }
+    }
+
+    fn is_regclass_sql_type(dt: &SqlDataType) -> bool {
+        match dt {
+            SqlDataType::Regclass => true,
+            SqlDataType::Custom(name, mods) if mods.is_empty() => {
+                let upper = name.to_string().trim().to_uppercase();
+                upper.strip_prefix("PG_CATALOG.").unwrap_or(&upper) == "REGCLASS"
+            }
+            _ => false,
+        }
+    }
+
+    fn unwrap_regclass_cast(mut expr: &Expr) -> Option<&Expr> {
+        loop {
+            match expr {
+                Expr::Nested(inner) => expr = inner,
+                Expr::Cast { expr: inner, data_type, .. } if Self::is_regclass_sql_type(data_type) => {
+                    return Some(inner);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn is_text_typed_ast_expr(mut expr: &Expr) -> bool {
+        loop {
+            match expr {
+                Expr::Nested(inner) => expr = inner,
+                Expr::Value(sqlparser::ast::Value::SingleQuotedString(_)) => return true,
+                Expr::Cast { data_type, .. } => {
+                    return match data_type {
+                        SqlDataType::Text
+                        | SqlDataType::Varchar(_)
+                        | SqlDataType::Char(_)
+                        | SqlDataType::Character(_)
+                        | SqlDataType::CharacterVarying(_)
+                        | SqlDataType::CharVarying(_)
+                        | SqlDataType::Clob(_) => true,
+                        SqlDataType::Custom(name, _) => {
+                            let upper = name.to_string().trim().to_uppercase();
+                            let bare = upper.strip_prefix("PG_CATALOG.").unwrap_or(&upper);
+                            matches!(bare, "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR")
+                        }
+                        _ => false,
+                    };
+                }
+                _ => return false,
+            }
         }
     }
 

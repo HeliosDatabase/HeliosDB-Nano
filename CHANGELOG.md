@@ -26,6 +26,7 @@ Complete benchmarks vs pre-5.0 and PostgreSQL 18.4: [`docs/benchmarks/RELEASE_5_
 ### Fixed & Hardened
 
 - Resolved `clippy-no-new` findings across `src/protocol/postgres/server.rs` and `src/sql/explain_storage.rs`; full `handin5.full` gate green (`3,936/3,936` `--lib` tests, `213/213` integration tests, `46/46` doctests).
+- **Out-of-the-box `pgbench -i`, oversized `DirectRedoLgwr` WAL spillover & packaging hardening:** added `pg_catalog.regclass` / `to_regclass(...)` OID resolution and `pg_catalog.<type>` cast normalization (`src/sql/planner.rs`, `src/sql/evaluator.rs`) so unmodified `pgbench -i -s 1` completes end-to-end (`2.39 s`); added automatic native RocksDB WAL spillover for single batches exceeding the `16 MiB` `DirectRedoLgwr` redo ring without false table quarantine (`src/storage/redo_lgwr.rs`, `src/storage/write_gate.rs`, verified by `tests/release_5_0_pgbench_init_and_oversized_redo.rs` and `100,000`-row single-transaction `INSERT` with `durable_commit = true`); fixed `docs.rs` `SandboxOOM` via `[package.metadata.docs.rs]`, enabled `strip = "symbols"` under `[profile.release]`, updated yanked `pin-project-lite` (`0.2.19`), and tightened `.crate` exclusions (`6.3 MiB` compressed).
 
 ## [4.42.0] - 2026-11-17
 

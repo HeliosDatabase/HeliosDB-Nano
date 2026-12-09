@@ -1416,18 +1416,34 @@ impl DirectRedoLgwr {
         self.ring.durable_lsn.val.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when `raw_batch_len` fits as one bounded record inside the
+    /// fixed L3-friendly lock-free redo ring (`<= ring_cap - SECTOR_BYTES`).
+    #[inline]
+    pub fn fits_in_ring(&self, raw_batch_len: usize) -> bool {
+        let max_ring_rec = self.ring.buf.len().saturating_sub(SECTOR_BYTES);
+        REC_HDR_BYTES
+            .saturating_add(raw_batch_len)
+            .next_multiple_of(SLOT_BYTES)
+            <= max_ring_rec
+    }
+
+    /// Prepare an oversized batch (`!fits_in_ring`) to bypass the fixed 16 MiB
+    /// redo ring via RocksDB's native WAL while preserving recovery order:
+    /// flush prior ring commits into SSTs and hold `oversized_mu` across the
+    /// native write so concurrent OLTP ring writers remain unobstructed.
+    pub fn prepare_oversized_native_wal(&self, db: &DB) -> Result<parking_lot::MutexGuard<'_, ()>> {
+        let guard = self.oversized_mu.lock();
+        self.checkpoint(db)?;
+        Ok(guard)
+    }
+
     /// Stage a RocksDB `WriteBatch` into the lock-free redo ring before
     /// applying to RocksDB memtable with `disable_wal(true)`.
     pub fn stage_batch(&self, raw_batch: &[u8]) -> Result<u64> {
         if raw_batch.is_empty() {
             return Ok(self.durable_lsn());
         }
-        let max_ring_rec = self.ring.buf.len().saturating_sub(SECTOR_BYTES);
-        if REC_HDR_BYTES
-            .saturating_add(raw_batch.len())
-            .next_multiple_of(SLOT_BYTES)
-            > max_ring_rec
-        {
+        if !self.fits_in_ring(raw_batch.len()) {
             return self.stage_oversized_batch(raw_batch);
         }
         self.maybe_trigger_async_checkpoint();

@@ -9,6 +9,28 @@ operator, and the `to_tsvector` / `to_tsquery` / `ts_rank` /
 This document is the source of truth for **exactly** what works and
 what doesn't, so adapters and ORMs know what to rely on.
 
+## Quickstart & Hybrid Search
+
+```sql
+-- Native tsvector / tsquery / @@ / ts_rank_cd:
+SELECT title, ts_rank_cd(to_tsvector(body), to_tsquery('heliosdb')) AS rank
+FROM articles
+WHERE to_tsvector(body) @@ to_tsquery('heliosdb')
+ORDER BY rank DESC
+LIMIT 10;
+
+-- Persistent tsvector column + GIN-style DDL:
+CREATE TABLE articles (id SERIAL PRIMARY KEY, body TEXT, body_tsv TSVECTOR);
+CREATE INDEX articles_body_fts ON articles USING gin (body_tsv);
+
+-- Hybrid search (BM25 FTS + HNSW vectors) in one SQL query:
+SELECT id, text,
+       0.7 * (1.0 - (embedding <=> $1::vector))
+     + 0.3 * ts_rank_cd(to_tsvector(text), plainto_tsquery($2)) AS score
+FROM chunks
+ORDER BY score DESC LIMIT 10;
+```
+
 ---
 
 ## Supported
