@@ -179,6 +179,10 @@ fn schema_for(function_name: &str) -> Option<TableFuncSpec> {
             slots: &[&["from_json"]],
             required: 1,
         }),
+        "jsonb_path_query" => Some(TableFuncSpec {
+            slots: &[&["target"], &["path"], &["vars"], &["silent"]],
+            required: 2,
+        }),
         "hdb_hybrid_search" => Some(TableFuncSpec {
             slots: &[
                 &["table", "table_name"],

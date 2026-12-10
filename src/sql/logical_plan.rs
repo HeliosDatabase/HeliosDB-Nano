@@ -2990,7 +2990,7 @@ impl LogicalPlan {
                 }
                 if !matches!(
                     function_name.as_str(),
-                    "generate_series" | "unnest" | "pg_listening_channels"
+                    "generate_series" | "unnest" | "pg_listening_channels" | "jsonb_path_query"
                 ) {
                     if let Some(schema) = crate::sql::procedural::srf::user_table_function_schema(
                         function_name,
@@ -3005,10 +3005,13 @@ impl LogicalPlan {
                 let default_col_name = match function_name.as_str() {
                     "generate_series" => "generate_series",
                     "unnest" => "unnest",
+                    "jsonb_path_query" => "jsonb_path_query",
                     _ => function_name.as_str(),
                 };
                 let dt = if function_name == "pg_listening_channels" {
                     DataType::Text
+                } else if function_name == "jsonb_path_query" {
+                    DataType::Jsonb
                 } else if function_name == "generate_series"
                     && args
                         .first()
@@ -3027,7 +3030,7 @@ impl LogicalPlan {
                     columns: vec![crate::Column {
                         name: col_name,
                         data_type: dt,
-                        nullable: false,
+                        nullable: function_name == "jsonb_path_query",
                         primary_key: false,
                         source_table: alias.clone(),
                         source_table_name: None,

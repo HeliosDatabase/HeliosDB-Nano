@@ -101,7 +101,7 @@ struct AlignedRedoBuf {
     len: usize,
 }
 
-// SAFETY: `AlignedRedoBuf` owns a unique heap allocation from `posix_memalign`.
+// SAFETY: `AlignedRedoBuf` owns a unique heap allocation from `std::alloc::alloc_zeroed`.
 unsafe impl Send for AlignedRedoBuf {}
 // SAFETY: Concurrent access to disjoint 64-byte ring slots is synchronized via
 // release/acquire stores in `slot_ready`, while the I/O buffer is owned solely
@@ -111,18 +111,14 @@ unsafe impl Sync for AlignedRedoBuf {}
 impl AlignedRedoBuf {
     fn new_zeroed(min_len: usize) -> Result<Self> {
         let len = min_len.max(SECTOR_BYTES).next_multiple_of(SECTOR_BYTES);
-        let mut raw: *mut libc::c_void = std::ptr::null_mut();
-        // SAFETY: `4096` is a power of two >= `sizeof(void*)` and `len > 0`.
-        let rc = unsafe { libc::posix_memalign(&mut raw, SECTOR_BYTES, len) };
-        if rc != 0 || raw.is_null() {
-            return Err(Error::storage(format!("posix_memalign({len}) failed with errno {rc}")));
+        let layout = std::alloc::Layout::from_size_align(len, SECTOR_BYTES)
+            .map_err(|e| Error::storage(format!("invalid redo buffer layout({len}, {SECTOR_BYTES}): {e}")))?;
+        // SAFETY: `len >= SECTOR_BYTES > 0` and `SECTOR_BYTES` (4096) is a valid power-of-two alignment.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(Error::storage(format!("alloc_zeroed({len}) failed for AlignedRedoBuf")));
         }
-        // SAFETY: `raw` is a newly allocated valid buffer of `len` bytes.
-        unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, len) };
-        Ok(Self {
-            ptr: raw.cast::<u8>(),
-            len,
-        })
+        Ok(Self { ptr, len })
     }
 
     #[inline]
@@ -167,8 +163,10 @@ impl AlignedRedoBuf {
 impl Drop for AlignedRedoBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: Allocated with `libc::posix_memalign`.
-            unsafe { libc::free(self.ptr.cast::<libc::c_void>()) };
+            if let Ok(layout) = std::alloc::Layout::from_size_align(self.len, SECTOR_BYTES) {
+                // SAFETY: `self.ptr` was allocated with `std::alloc::alloc_zeroed(layout)`.
+                unsafe { std::alloc::dealloc(self.ptr, layout) };
+            }
             self.ptr = std::ptr::null_mut();
         }
     }
@@ -829,6 +827,7 @@ fn preallocate_and_zero_file(path: &Path, current_len: u64, size_bytes: u64) -> 
         .map_err(|e| Error::storage(format!("fsync preallocated {} failed: {e}", path.display())))
 }
 
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<()> {
     let f = OpenOptions::new()
         .read(true)
@@ -836,6 +835,11 @@ fn sync_dir(dir: &Path) -> Result<()> {
         .map_err(|e| Error::storage(format!("open dir {} for fsync failed: {e}", dir.display())))?;
     f.sync_all()
         .map_err(|e| Error::storage(format!("fsync dir {} failed: {e}", dir.display())))
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn pwrite_all_at(file: &File, data: &[u8], offset: u64, direct_io: bool) -> Result<()> {
@@ -869,12 +873,32 @@ fn pwrite_all_at(file: &File, data: &[u8], offset: u64, direct_io: bool) -> Resu
         }
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::os::unix::fs::FileExt;
         let _ = direct_io;
         file.write_all_at(data, offset)
             .map_err(|e| Error::storage(format!("redo write_all_at failed: {e}")))?;
+        file.sync_data()
+            .map_err(|e| Error::storage(format!("redo sync_data failed: {e}")))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let _ = direct_io;
+        let mut written = 0usize;
+        while written < data.len() {
+            let buf = data
+                .get(written..)
+                .ok_or_else(|| Error::storage("redo seek_write slice out of bounds"))?;
+            let n = file
+                .seek_write(buf, offset + written as u64)
+                .map_err(|e| Error::storage(format!("redo seek_write at {offset} failed: {e}")))?;
+            if n == 0 {
+                return Err(Error::storage("redo seek_write wrote 0 bytes"));
+            }
+            written += n;
+        }
         file.sync_data()
             .map_err(|e| Error::storage(format!("redo sync_data failed: {e}")))
     }
@@ -886,6 +910,24 @@ fn pread_exact_at(file: &File, dst: &mut [u8], offset: u64) -> Result<()> {
         use std::os::unix::fs::FileExt;
         file.read_exact_at(dst, offset)
             .map_err(|e| Error::storage(format!("redo read_exact_at {offset} failed: {e}")))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut read = 0usize;
+        while read < dst.len() {
+            let buf = dst
+                .get_mut(read..)
+                .ok_or_else(|| Error::storage("redo seek_read slice out of bounds"))?;
+            let n = file
+                .seek_read(buf, offset + read as u64)
+                .map_err(|e| Error::storage(format!("redo seek_read {offset} failed: {e}")))?;
+            if n == 0 {
+                return Err(Error::storage(format!("redo seek_read {offset} unexpected EOF")));
+            }
+            read += n;
+        }
+        Ok(())
     }
 }
 
@@ -1028,7 +1070,6 @@ impl MetaSuperblock {
 }
 
 fn read_meta_superblock(redo_dir: &Path) -> Result<Option<MetaSuperblock>> {
-    use std::os::unix::fs::FileExt;
     let path = redo_dir.join(META_FILE_NAME);
     if !path.exists() {
         return Ok(None);
@@ -1048,7 +1089,7 @@ fn read_meta_superblock(redo_dir: &Path) -> Result<Option<MetaSuperblock>> {
         if off + (SECTOR_BYTES as u64) > len {
             continue;
         }
-        if file.read_exact_at(&mut sec, off).is_ok() {
+        if pread_exact_at(&file, &mut sec, off).is_ok() {
             if let Some(sb) = MetaSuperblock::decode_sector(&sec) {
                 if best.is_none_or(|b| sb.meta_epoch > b.meta_epoch) {
                     best = Some(sb);
@@ -1060,7 +1101,6 @@ fn read_meta_superblock(redo_dir: &Path) -> Result<Option<MetaSuperblock>> {
 }
 
 fn write_meta_superblock(redo_dir: &Path, sb: &MetaSuperblock) -> Result<()> {
-    use std::os::unix::fs::FileExt;
     let path = redo_dir.join(META_FILE_NAME);
     let existed = path.exists();
     let file = OpenOptions::new()
@@ -1080,8 +1120,8 @@ fn write_meta_superblock(redo_dir: &Path, sb: &MetaSuperblock) -> Result<()> {
     }
     let slot = (sb.meta_epoch & 1) * SECTOR_BYTES as u64;
     let sector = sb.encode_sector();
-    file.write_all_at(&sector, slot)
-        .and_then(|()| file.sync_all())
+    pwrite_all_at(&file, &sector, slot, false)?;
+    file.sync_all()
         .map_err(|e| Error::storage(format!("write/sync {} failed: {e}", path.display())))?;
     if !existed {
         sync_dir(redo_dir)?;

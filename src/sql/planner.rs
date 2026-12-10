@@ -4603,6 +4603,7 @@ impl<'a> Planner<'a> {
                 | "json_each_text"
                 | "jsonb_each"
                 | "jsonb_each_text"
+                | "jsonb_path_query"
                 | "__hdb_json_table"
                 | "json_table"
         ) || crate::sql::branch_diff_functions::is_branch_diff_function(&lower)
@@ -4713,7 +4714,7 @@ impl<'a> Planner<'a> {
                 continue;
             };
             let lower_fun = Self::canonical_table_function_name(fun);
-            let is_srf = matches!(lower_fun.as_str(), "generate_series" | "unnest")
+            let is_srf = matches!(lower_fun.as_str(), "generate_series" | "unnest" | "jsonb_path_query")
                 || super::procedural::srf::lookup_user_function(&lower_fun)
                     .is_some_and(|(_, meta)| meta.return_shape.is_set_returning());
             if !is_srf {
@@ -4776,6 +4777,7 @@ impl<'a> Planner<'a> {
         let lower = name.to_lowercase();
         match lower.rsplit_once('.') {
             Some((_, "pg_listening_channels")) => "pg_listening_channels".to_string(),
+            Some(("pg_catalog", "jsonb_path_query")) => "jsonb_path_query".to_string(),
             _ => lower,
         }
     }

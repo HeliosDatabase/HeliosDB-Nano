@@ -89,7 +89,7 @@ Every administrative operation is one SQL statement with three spellings: the st
 | `heliosdb-nano shard tables` | `\admin shard tables` | `SELECT * FROM hdb_shard_tables` | List user tables with sharding class and reference version |
 | `heliosdb-nano shard moves` | `\admin shard moves` | `SELECT * FROM hdb_shard_moves` | List active and historical shard slot-range moves |
 | `heliosdb-nano shard rebalancer` | `\admin shard rebalancer` | `SELECT * FROM hdb_shard_rebalancer` | Show automatic shard rebalancer status |
-| `heliosdb-nano shard slot <table> <key>` | `\admin shard slot <table> <key>` | `SELECT hdb_shard_slot('{table}', '{key}') AS slot` | Compute the canonical 14-bit shard slot for a single-column key |
+| `heliosdb-nano shard slot <table> <key>` | `\admin shard slot <table> <key>` | `SELECT hdb_shard_slot_for('{table}', '{key}') AS slot` | Compute the canonical 14-bit shard slot for a single-column key |
 | `heliosdb-nano shard set-id <shard>` | `\admin shard set-id <shard>` | `ALTER SYSTEM SET SHARD ID = '{shard}'` | Assign the shard identifier of this node |
 | `heliosdb-nano shard reset-id` | `\admin shard reset-id` | `ALTER SYSTEM RESET SHARD ID` | Clear the shard identifier when no slots are owned *confirm* |
 | `heliosdb-nano shard set-map <version> <ranges>` | `\admin shard set-map <version> <ranges>` | `ALTER SHARD MAP SET VERSION {version} OWNED ({ranges})` | Install a new shard map version with owned slot ranges *confirm* |

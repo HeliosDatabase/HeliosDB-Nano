@@ -570,7 +570,7 @@ pub const COMMANDS: &[AdminCommand] = &[
         verb: "slot",
         summary: "Compute the canonical 14-bit shard slot for a single-column key",
         shell: "\\admin shard slot",
-        sql: "SELECT hdb_shard_slot('{table}', '{key}') AS slot",
+        sql: "SELECT hdb_shard_slot_for('{table}', '{key}') AS slot",
         args: &[
             ArgSpec {
                 name: "table",

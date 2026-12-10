@@ -6243,6 +6243,13 @@ impl EmbeddedDatabase {
         b"CURRVAL".as_slice(),
         b"GEN_RANDOM_UUID".as_slice(),
         b"UUID_GENERATE_V4".as_slice(),
+        b"UUIDV7".as_slice(),
+        b"UUIDV4".as_slice(),
+        b"TIMEOFDAY".as_slice(),
+        b"STATEMENT_TIMESTAMP".as_slice(),
+        b"TRANSACTION_TIMESTAMP".as_slice(),
+        b"TXID_CURRENT".as_slice(),
+        b"PG_CURRENT_XACT_ID".as_slice(),
         b"RANDOM(".as_slice(),
         b"NOW(".as_slice(),
         b"CLOCK_TIMESTAMP".as_slice(),
@@ -29346,6 +29353,7 @@ impl EmbeddedDatabase {
                 }
             }
             "SELECT" | "VALUES" | "WITH" | "TABLE" | "EXPLAIN" => self.rows_outcome(sql),
+            "FROM" if crate::repl::pipe_syntax::looks_like_pipe_query(text) => self.rows_outcome(sql),
             "MERGE" => {
                 // `MERGE BRANCH x ABORT` answers with the tables it may have
                 // left partially changed.
@@ -40655,6 +40663,12 @@ impl EmbeddedDatabase {
                     let _query_guard = storage::StatementQueryReadGuard::enter(true);
                     executor.execute(&bound_plan)?
                 };
+                if rows.len() > 1 {
+                    return Err(Error::sql_state(
+                        "21000",
+                        "more than one row returned by a subquery used as an expression",
+                    ));
+                }
                 let value = rows
                     .first()
                     .and_then(|t| t.values.first().cloned())
@@ -41118,6 +41132,20 @@ impl EmbeddedDatabase {
                 }
                 bound
             }
+            LogicalPlan::TableFunction {
+                function_name,
+                args,
+                alias,
+                column_alias,
+            } => LogicalPlan::TableFunction {
+                function_name: function_name.clone(),
+                args: args
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+                alias: alias.clone(),
+                column_alias: column_alias.clone(),
+            },
             other => other.clone(),
         }
     }

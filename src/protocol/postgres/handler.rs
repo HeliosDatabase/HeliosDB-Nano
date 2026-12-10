@@ -8827,7 +8827,7 @@ pub(super) fn is_row_returning_sql(sql: &str) -> bool {
     if is_plain_explain(trimmed) {
         return true;
     }
-    crate::sql::Parser::is_show_branches(trimmed)
+    crate::sql::Parser::is_show_branches(trimmed) || crate::repl::pipe_syntax::looks_like_pipe_query(trimmed)
 }
 
 /// Quote-, comment-, and parenthesis-aware check for a top-level `RETURNING`

@@ -3124,108 +3124,68 @@ impl Evaluator {
         Ok(Value::String(type_name.to_string()))
     }
 
-    /// jsonb_path_query(json, path)
-    /// Basic JSON path query support (simplified)
+    /// jsonb_path_query(json, path [, vars [, silent]])
+    /// SQL/JSON path query (scalar fallback; top-level SELECT/FROM uses TableFunction SRF).
     fn jsonb_path_query(&self, args: &[Value]) -> Result<Value> {
-        let [first, second] = args else {
-            return Err(Error::query_execution(
-                "jsonb_path_query requires exactly two arguments",
-            ));
+        let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(args, "jsonb_path_query")? else {
+            return Ok(Value::Null);
         };
-
-        let json_str = match first {
-            Value::Json(j) => j,
-            Value::Null => return Ok(Value::Null),
-            _ => return Err(Error::query_execution("First argument must be JSON")),
-        };
-
-        let path = match second {
-            Value::String(s) => s,
-            _ => return Err(Error::query_execution("Second argument must be string (JSON path)")),
-        };
-
-        // Parse JSON string to serde_json::Value
-        let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
-
-        // Simple path parsing: split by '.' and navigate
-        let mut current = &json_val;
-        for key in path.split('.') {
-            let key = key.trim();
-            if key.is_empty() {
-                continue;
-            }
-
-            // Handle array index notation [n]
-            if key.starts_with('[') && key.ends_with(']') {
-                if let Ok(idx) = key[1..key.len() - 1].parse::<usize>() {
-                    if let Some(arr) = current.as_array() {
-                        current = match arr.get(idx) {
-                            Some(v) => v,
-                            None => return Ok(Value::Null),
-                        };
-                        continue;
-                    } else {
-                        return Ok(Value::Null);
-                    }
-                }
-            }
-
-            // Object key access
-            current = match current.get(key) {
-                Some(v) => v,
-                None => return Ok(Value::Null),
-            };
-        }
-
-        Ok(Value::Json(current.to_string()))
+        Ok(items
+            .into_iter()
+            .next()
+            .map_or(Value::Null, |v| Value::Json(v.to_string())))
     }
 
-    /// jsonb_path_query_array(target, path)
+    /// jsonb_path_query_array(target, path [, vars [, silent]])
     /// Query JSON using path and return results as an array
     fn jsonb_path_query_array(&self, args: &[Value]) -> Result<Value> {
-        let result = self.jsonb_path_query(args)?;
-        match result {
-            Value::Array(_) => Ok(result),
-            Value::Null => Ok(Value::Null),
-            other => Ok(Value::Array(vec![other])),
-        }
+        let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(args, "jsonb_path_query_array")?
+        else {
+            return Ok(Value::Null);
+        };
+        Ok(Value::Array(
+            items.into_iter().map(|v| Value::Json(v.to_string())).collect(),
+        ))
     }
 
-    /// jsonb_path_query_first(target, path)
+    /// jsonb_path_query_first(target, path [, vars [, silent]])
     /// Query JSON using path and return first result
     fn jsonb_path_query_first(&self, args: &[Value]) -> Result<Value> {
-        let result = self.jsonb_path_query(args)?;
-        match result {
-            Value::Array(arr) => Ok(arr.into_iter().next().unwrap_or(Value::Null)),
-            other => Ok(other),
-        }
+        let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(args, "jsonb_path_query_first")?
+        else {
+            return Ok(Value::Null);
+        };
+        Ok(items
+            .into_iter()
+            .next()
+            .map_or(Value::Null, |v| Value::Json(v.to_string())))
     }
 
-    /// jsonb_path_exists(target, path)
+    /// jsonb_path_exists(target, path [, vars [, silent]])
     /// Check if path exists in JSON
     fn jsonb_path_exists(&self, args: &[Value]) -> Result<Value> {
-        let result = self.jsonb_path_query(args)?;
-        let exists = !matches!(result, Value::Null);
-        Ok(Value::Boolean(exists))
+        let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(args, "jsonb_path_exists")? else {
+            return Ok(Value::Null);
+        };
+        Ok(Value::Boolean(!items.is_empty()))
     }
 
-    /// jsonb_path_match(target, path)
-    /// Check if path returns true
+    /// jsonb_path_match(target, path [, vars [, silent]])
+    /// Check if path returns a single boolean predicate result
     fn jsonb_path_match(&self, args: &[Value]) -> Result<Value> {
-        let result = self.jsonb_path_query(args)?;
-        match result {
-            Value::Boolean(b) => Ok(Value::Boolean(b)),
-            Value::Json(s) => {
-                if s == "true" {
-                    Ok(Value::Boolean(true))
-                } else if s == "false" {
-                    Ok(Value::Boolean(false))
-                } else {
+        let Some((items, silent)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(args, "jsonb_path_match")? else {
+            return Ok(Value::Null);
+        };
+        match items.as_slice() {
+            [] | [serde_json::Value::Null] => Ok(Value::Null),
+            [serde_json::Value::Bool(b)] => Ok(Value::Boolean(*b)),
+            _ => {
+                if silent {
                     Ok(Value::Null)
+                } else {
+                    Err(Error::sql_state("22032", "single boolean result is expected"))
                 }
             }
-            _ => Ok(Value::Null),
         }
     }
 
@@ -3844,15 +3804,16 @@ impl Evaluator {
                     };
                     Ok(Value::Numeric(negated))
                 }
+                Value::Interval(us) => us
+                    .checked_neg()
+                    .map(Value::Interval)
+                    .ok_or_else(|| Error::sql_state("22003", "interval out of range")),
                 _ => Err(Error::query_execution(format!(
                     "Cannot apply unary minus to {:?}",
                     value
                 ))),
             },
-            _ => Err(Error::query_execution(format!(
-                "Unary operator not yet implemented: {:?}",
-                op
-            ))),
+            UnaryOperator::Plus => Ok(value.clone()),
         }
     }
 
@@ -4710,11 +4671,66 @@ impl Evaluator {
         }
     }
 
+    fn parse_interval_factor(val: &Value) -> Result<Option<f64>> {
+        match val {
+            Value::Int2(n) => Ok(Some(f64::from(*n))),
+            Value::Int4(n) => Ok(Some(f64::from(*n))),
+            Value::Int8(n) => Ok(Some(*n as f64)),
+            Value::Float4(f) => Ok(Some(f64::from(*f))),
+            Value::Float8(f) => Ok(Some(*f)),
+            Value::Numeric(s) => s
+                .trim()
+                .parse::<f64>()
+                .map(Some)
+                .map_err(|e| Error::query_execution(format!("Invalid numeric value '{s}': {e}"))),
+            _ => Ok(None),
+        }
+    }
+
+    fn finish_interval_f64(scaled: f64) -> Result<Value> {
+        let rounded = scaled.round();
+        if !rounded.is_finite() || rounded < (i64::MIN as f64) || rounded >= (i64::MAX as f64) {
+            return Err(Error::sql_state("22003", "interval out of range"));
+        }
+        Ok(Value::Interval(rounded as i64))
+    }
+
     /// Multiplication operator with support for Numeric precision
     fn arithmetic_multiply(&self, left: &Value, right: &Value) -> Result<Value> {
         // SQL standard: NULL * anything = NULL
         if matches!(left, Value::Null) || matches!(right, Value::Null) {
             return Ok(Value::Null);
+        }
+        match (left, right) {
+            (Value::Interval(us), other) | (other, Value::Interval(us)) => match other {
+                Value::Int2(n) => {
+                    return us
+                        .checked_mul(i64::from(*n))
+                        .map(Value::Interval)
+                        .ok_or_else(|| Error::sql_state("22003", "interval out of range"));
+                }
+                Value::Int4(n) => {
+                    return us
+                        .checked_mul(i64::from(*n))
+                        .map(Value::Interval)
+                        .ok_or_else(|| Error::sql_state("22003", "interval out of range"));
+                }
+                Value::Int8(n) => {
+                    return us
+                        .checked_mul(*n)
+                        .map(Value::Interval)
+                        .ok_or_else(|| Error::sql_state("22003", "interval out of range"));
+                }
+                _ => {
+                    if let Some(factor) = Self::parse_interval_factor(other)? {
+                        if !factor.is_finite() {
+                            return Err(Error::sql_state("22003", "interval out of range"));
+                        }
+                        return Self::finish_interval_f64(*us as f64 * factor);
+                    }
+                }
+            },
+            _ => {}
         }
         // PG NaN/±Infinity arithmetic (Inf*0=NaN, sign of In*finite, …).
         if let Some(v) =
@@ -4854,6 +4870,17 @@ impl Evaluator {
         // SQL standard: NULL / anything = NULL
         if matches!(left, Value::Null) || matches!(right, Value::Null) {
             return Ok(Value::Null);
+        }
+        if let Value::Interval(us) = left {
+            if let Some(divisor) = Self::parse_interval_factor(right)? {
+                if divisor == 0.0 {
+                    return Err(Error::sql_state("22012", "division by zero"));
+                }
+                if !divisor.is_finite() {
+                    return Err(Error::sql_state("22003", "interval out of range"));
+                }
+                return Self::finish_interval_f64(*us as f64 / divisor);
+            }
         }
         // PG NaN/±Infinity arithmetic (Inf/Inf=NaN, finite/Inf=0, NaN/0=NaN;
         // Inf/0 still raises division-by-zero).

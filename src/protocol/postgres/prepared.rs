@@ -236,6 +236,7 @@ impl PreparedExecMeta {
 
         let is_select = super::handler::starts_with_icase(trimmed, "SELECT");
         let is_with = super::handler::starts_with_icase(trimmed, "WITH");
+        let is_pipe = crate::repl::pipe_syntax::looks_like_pipe_query(trimmed);
         let is_insert = super::handler::starts_with_icase(trimmed, "INSERT")
             || super::handler::starts_with_icase(trimmed, "REPLACE");
         let is_update = super::handler::starts_with_icase(trimmed, "UPDATE");
@@ -259,7 +260,7 @@ impl PreparedExecMeta {
             && !crate::sql::Parser::is_show_branches(trimmed);
         let is_dml_returning = dml_kind != 0 && super::handler::has_top_level_returning_clause(trimmed);
         let is_pure_dml_or_query =
-            (is_select || is_with || dml_kind != 0) && !has_promote && !has_online_ha && !is_sql_std;
+            (is_select || is_with || is_pipe || dml_kind != 0) && !has_promote && !has_online_ha && !is_sql_std;
 
         Self {
             stmt_id,

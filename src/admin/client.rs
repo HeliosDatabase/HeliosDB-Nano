@@ -220,6 +220,50 @@ impl AdminRows {
 #[cfg(unix)]
 pub use wire::AdminClient;
 
+/// Non-Unix stub for [`AdminClient`] (Unix-domain admin sockets do not exist on Windows).
+#[cfg(not(unix))]
+pub struct AdminClient {
+    _private: (),
+}
+
+#[cfg(not(unix))]
+impl AdminClient {
+    pub fn connect(_socket: &Path, _role: &str) -> Result<Self, AdminClientError> {
+        let _ = (ADMIN_CLIENT_TIMEOUT, BOOTSTRAP_SUPERUSER);
+        Err(AdminClientError::Io(
+            "Unix admin sockets are not available on this platform".to_string(),
+        ))
+    }
+
+    pub fn connect_with_timeout(_socket: &Path, _role: &str, _timeout: Duration) -> Result<Self, AdminClientError> {
+        Err(AdminClientError::Io(
+            "Unix admin sockets are not available on this platform".to_string(),
+        ))
+    }
+
+    pub fn parameter(&self, _name: &str) -> Option<&str> {
+        None
+    }
+
+    pub fn backend_key(&self) -> Option<(i32, i32)> {
+        None
+    }
+
+    pub fn transaction_status(&self) -> u8 {
+        b'I'
+    }
+
+    pub fn set_read_timeout(&self, _timeout: Option<Duration>) -> Result<(), AdminClientError> {
+        Ok(())
+    }
+
+    pub fn simple_query(&mut self, _sql: &str) -> Result<AdminRows, AdminClientError> {
+        Err(AdminClientError::Io(
+            "Unix admin sockets are not available on this platform".to_string(),
+        ))
+    }
+}
+
 #[cfg(unix)]
 mod wire {
     use super::{AdminClientError, AdminRows, ADMIN_CLIENT_TIMEOUT};

@@ -252,7 +252,17 @@ impl TypeInference for LogicalExpr {
                     "jsonb_object_keys" => Ok(DataType::Array(Box::new(DataType::Text))),
                     "jsonb_array_length" => Ok(DataType::Int4),
                     "jsonb_typeof" => Ok(DataType::Text),
-                    "jsonb_path_query" => Ok(DataType::Jsonb),
+                    "jsonb_path_query"
+                    | "pg_catalog.jsonb_path_query"
+                    | "jsonb_path_query_first"
+                    | "pg_catalog.jsonb_path_query_first" => Ok(DataType::Jsonb),
+                    "jsonb_path_query_array" | "pg_catalog.jsonb_path_query_array" => {
+                        Ok(DataType::Array(Box::new(DataType::Jsonb)))
+                    }
+                    "jsonb_path_exists"
+                    | "pg_catalog.jsonb_path_exists"
+                    | "jsonb_path_match"
+                    | "pg_catalog.jsonb_path_match" => Ok(DataType::Boolean),
 
                     // HDB-002: the FTS constructors have their own declared
                     // types now. They used to fall into the conservative
@@ -702,12 +712,43 @@ fn coerce_binary_types(left: DataType, right: DataType, op: &BinaryOperator) -> 
             Ok(DataType::Boolean)
         }
 
-        // Arithmetic operators: numeric type promotion
-        BinaryOperator::Plus | BinaryOperator::Minus |
-        BinaryOperator::Multiply | BinaryOperator::Divide |
-        BinaryOperator::Modulo => {
-            coerce_numeric_types(left, right)
-        }
+        // Arithmetic operators: interval/temporal + numeric type promotion
+        BinaryOperator::Plus => match (left, right) {
+            (DataType::Interval, DataType::Interval) => Ok(DataType::Interval),
+            (DataType::Timestamp, DataType::Interval) | (DataType::Interval, DataType::Timestamp) => {
+                Ok(DataType::Timestamp)
+            }
+            (DataType::Timestamptz, DataType::Interval) | (DataType::Interval, DataType::Timestamptz) => {
+                Ok(DataType::Timestamptz)
+            }
+            (DataType::Date, DataType::Interval) | (DataType::Interval, DataType::Date) => Ok(DataType::Timestamp),
+            (DataType::Time, DataType::Interval) | (DataType::Interval, DataType::Time) => Ok(DataType::Time),
+            (DataType::Date, DataType::Int2 | DataType::Int4 | DataType::Int8)
+            | (DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Date) => Ok(DataType::Date),
+            (l, r) => coerce_numeric_types(l, r),
+        },
+        BinaryOperator::Minus => match (left, right) {
+            (DataType::Interval, DataType::Interval) => Ok(DataType::Interval),
+            (DataType::Timestamp, DataType::Interval) => Ok(DataType::Timestamp),
+            (DataType::Timestamptz, DataType::Interval) => Ok(DataType::Timestamptz),
+            (DataType::Date, DataType::Interval) => Ok(DataType::Timestamp),
+            (DataType::Time, DataType::Interval) => Ok(DataType::Time),
+            (DataType::Timestamp | DataType::Timestamptz, DataType::Timestamp | DataType::Timestamptz) => {
+                Ok(DataType::Interval)
+            }
+            (DataType::Date, DataType::Date) => Ok(DataType::Int4),
+            (DataType::Date, DataType::Int2 | DataType::Int4 | DataType::Int8) => Ok(DataType::Date),
+            (l, r) => coerce_numeric_types(l, r),
+        },
+        BinaryOperator::Multiply => match (left, right) {
+            (DataType::Interval, r) | (r, DataType::Interval) if is_numeric(&r) => Ok(DataType::Interval),
+            (l, r) => coerce_numeric_types(l, r),
+        },
+        BinaryOperator::Divide => match (left, right) {
+            (DataType::Interval, r) if is_numeric(&r) => Ok(DataType::Interval),
+            (l, r) => coerce_numeric_types(l, r),
+        },
+        BinaryOperator::Modulo => coerce_numeric_types(left, right),
 
         // Vector similarity operators return float distance
         BinaryOperator::VectorL2Distance |

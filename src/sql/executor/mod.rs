@@ -3470,7 +3470,8 @@ impl<'a> Executor<'a> {
         matches!(
             error,
             Error::Storage(_) | Error::QueryTimeout(_) | Error::QueryCancelled(_)
-        ) || error.is_applied_publication_failure()
+        ) || matches!(error, Error::Raised { sqlstate, .. } if sqlstate == "21000")
+            || error.is_applied_publication_failure()
             || crate::storage::layout_epochs::is_layout_changed(error)
     }
 
@@ -3579,10 +3580,17 @@ impl<'a> Executor<'a> {
                         Vec::new()
                     }
                 };
-                let value = results
-                    .first()
-                    .and_then(|tuple| tuple.values.first().cloned())
-                    .unwrap_or(crate::Value::Null);
+                let value = if results.len() > 1 {
+                    return Err(Error::sql_state(
+                        "21000",
+                        "more than one row returned by a subquery used as an expression",
+                    ));
+                } else {
+                    results
+                        .first()
+                        .and_then(|tuple| tuple.values.first().cloned())
+                        .unwrap_or(crate::Value::Null)
+                };
                 Ok(LogicalExpr::Literal(value))
             }
             LogicalExpr::Exists { subquery, negated } => {
@@ -3915,6 +3923,12 @@ impl<'a> Executor<'a> {
                 | LogicalPlan::Sort { input, .. }
                 | LogicalPlan::Limit { input, .. }
                 | LogicalPlan::LockRows { input, .. } => at = input.as_ref(),
+                LogicalPlan::TableFunction {
+                    alias, function_name, ..
+                } => {
+                    names.push(alias.clone().unwrap_or_else(|| function_name.clone()));
+                    return Some(names);
+                }
                 _ => return None,
             }
         }
@@ -3945,6 +3959,9 @@ impl<'a> Executor<'a> {
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::LockRows { input, .. } => Self::nested_level_names_outer(input, shadow, outer),
+            LogicalPlan::TableFunction { args, .. } => args
+                .iter()
+                .any(|a| Self::nested_expr_names_outer(a, shadow, outer)),
             _ => false,
         }
     }
@@ -3996,6 +4013,11 @@ impl<'a> Executor<'a> {
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::LockRows { input, .. } => Self::bind_nested_level_mut(input, shadow, outer, row),
+            LogicalPlan::TableFunction { args, .. } => {
+                for a in args.iter_mut() {
+                    Self::bind_nested_expr_mut(a, shadow, outer, row);
+                }
+            }
             _ => {}
         }
     }
@@ -4130,6 +4152,10 @@ impl<'a> Executor<'a> {
             LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::LockRows { input, .. } => Self::plan_has_free_outer_ref(input, outer),
+            LogicalPlan::TableFunction { args, .. } => args.iter().any(|a| {
+                Self::expr_has_free_outer_ref(a, None, outer)
+                    || Self::nested_expr_names_outer(a, &mut Vec::new(), outer)
+            }),
             _ => false,
         }
     }
@@ -4536,6 +4562,12 @@ impl<'a> Executor<'a> {
             }
             E::ScalarSubquery { subquery } => {
                 let results = run(subquery)?;
+                if results.len() > 1 {
+                    return Err(Error::sql_state(
+                        "21000",
+                        "more than one row returned by a subquery used as an expression",
+                    ));
+                }
                 let value = results
                     .first()
                     .and_then(|t| t.values.first().cloned())

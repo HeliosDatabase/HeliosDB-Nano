@@ -1234,7 +1234,10 @@ fn view_is_query(view: &str) -> bool {
                 .get(w.len())
                 .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
     };
-    word_is("SELECT") || word_is("WITH") || t.starts_with('(')
+    word_is("SELECT")
+        || word_is("WITH")
+        || t.starts_with('(')
+        || crate::repl::pipe_syntax::looks_like_pipe_query(t)
 }
 
 /// A query reading `information_schema` — answered by the catalog handler.
@@ -2502,7 +2505,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             || starts_with_icase(trimmed, "VALUES")
             || starts_with_icase(trimmed, "TABLE ")
             // `(SELECT ...) UNION (SELECT ...)`: a parenthesised query returns rows.
-            || trimmed.starts_with('(');
+            || trimmed.starts_with('(')
+            || crate::repl::pipe_syntax::looks_like_pipe_query(trimmed);
 
         // `autocommit = 0`: this statement opens the transaction it runs in,
         // unless it is one MySQL runs by itself.
@@ -3957,7 +3961,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             || starts_with_icase(trimmed, "VALUES")
             || starts_with_icase(trimmed, "TABLE ")
             // `(SELECT ...) UNION (SELECT ...)`: a parenthesised query returns rows.
-            || trimmed.starts_with('(');
+            || trimmed.starts_with('(')
+            || crate::repl::pipe_syntax::looks_like_pipe_query(trimmed);
 
         // Statements the text dispatcher intercepts before reaching the
         // engine (SHOW / SET / BEGIN / @@vars / FOUND_ROWS() / …) keep the

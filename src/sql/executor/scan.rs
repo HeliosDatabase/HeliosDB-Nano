@@ -4493,13 +4493,37 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                 };
                 Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
             }
+            "jsonb_path_query" => {
+                let empty_schema = Arc::new(crate::Schema { columns: vec![] });
+                let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());
+                let empty_tuple = Tuple::new(vec![]);
+                let mut arg_values = Vec::with_capacity(args.len());
+                for arg in args {
+                    let materialized = executor.materialize_subqueries(arg)?;
+                    arg_values.push(evaluator.evaluate(&materialized, &empty_tuple)?);
+                }
+                let rows = match crate::sql::json_sql_std::eval_pg_jsonpath_items(&arg_values, "jsonb_path_query")? {
+                    Some((items, _)) => items
+                        .into_iter()
+                        .map(|v| Tuple::new(vec![crate::Value::Json(v.to_string())]))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let mut schema = (*build_table_function_schema("jsonb_path_query", alias, &single_col_alias)).clone();
+                for column in &mut schema.columns {
+                    column.data_type = crate::DataType::Jsonb;
+                    column.nullable = true;
+                }
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
+            }
             "__hdb_json_table" | "json_table" => {
                 let empty_schema = Arc::new(crate::Schema { columns: vec![] });
                 let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());
                 let empty_tuple = Tuple::new(vec![]);
                 let mut arg_values = Vec::with_capacity(args.len());
                 for arg in args {
-                    arg_values.push(evaluator.evaluate(arg, &empty_tuple)?);
+                    let materialized = executor.materialize_subqueries(arg)?;
+                    arg_values.push(evaluator.evaluate(&materialized, &empty_tuple)?);
                 }
                 let (mut schema, rows) = crate::sql::json_sql_std::eval_json_table_rows(&arg_values)?;
                 for col in &mut schema.columns {

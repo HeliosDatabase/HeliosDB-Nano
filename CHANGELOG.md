@@ -5,6 +5,20 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.1] - 2026-12-10
+
+Full release notes: [`docs/release-notes/v5.0.1.md`](docs/release-notes/v5.0.1.md).
+
+### Fixed
+
+- **Volatile function cache bypass across sessions (`N1`):** Added `UUIDV7`, `UUIDV4`, `TIMEOFDAY`, `STATEMENT_TIMESTAMP`, `TRANSACTION_TIMESTAMP`, `TXID_CURRENT`, and `PG_CURRENT_XACT_ID` to `EmbeddedDatabase::NON_DETERMINISTIC_MARKERS` (`src/lib.rs`) so PG-wire and embedded result caches never serve stale values across calls or sessions.
+- **Standard `$` JSONPath & `jsonb_path_query` SRF (`N2`):** Added `$` root tokens (`$.x`, `$.a[*].b`), predicate check expressions (`$.x == 1`, `exists(...)`, `!`, `(...)`), `2..=4`-arg `(target, path [, vars [, silent]])` evaluation with legacy dollar-less compatibility (`src/sql/json_sql_std.rs`, `src/sql/evaluator.rs`), and `jsonb_path_query` set-returning execution in both `FROM` and `SELECT` lists (`src/sql/planner.rs`, `src/sql/logical_plan.rs`, `src/sql/executor/scan.rs`, `src/sql/type_inference.rs`).
+- **`JSON_TABLE` paths, subqueries & SQLSTATE `21000` (`N3`):** Added double-quoted `PATH "..."` unquoting (`PATH "$.tags[0]"`, `EXISTS PATH "..."`, `NESTED PATH "..."`, root `"$[*]"`), wired argument & correlated subquery materialization for `LogicalPlan::TableFunction` (`JSON_TABLE((SELECT ...), ...)`), and enforced PostgreSQL SQLSTATE `21000` (`"more than one row returned by a subquery used as an expression"`) for multi-row scalar subqueries (`src/sql/executor/mod.rs`, `src/lib.rs`).
+- **`heliosdb-nano shard slot` CLI alignment (`N4`):** Switched `heliosdb-nano shard slot <table> <key>` (`src/admin/commands.rs`, `docs/reference/admin-commands.md`) to call table-aware `hdb_shard_slot_for` instead of literal `hdb_shard_slot`, matching `HeliosProxy` `EXPLAIN SHARD`.
+- **Pipe SQL (`|>`) wire & CLI result sets (`N5`):** Classified `FROM ... |> ...` queries as row-returning across PG-wire (simple and extended protocols), MySQL-wire, and CLI batch/pipe execution (`src/lib.rs`, `src/protocol/postgres/`, `src/protocol/mysql/handler.rs`).
+- **`Interval` arithmetic & type inference (`N6`):** Added `interval * float8`, `float8 * interval`, `interval / float8` (SQLSTATE `22012` on zero divisor), unary `-`/`+`, and `DataType::Interval` (OID `1186`) type inference (`src/sql/evaluator.rs`, `src/sql/type_inference.rs`), unblocking `HeliosProxy` MCP `memory_put` TTL expressions.
+- **Windows (`x86_64-pc-windows-msvc`) build compatibility:** Replaced Unix-only `libc::posix_memalign`/`libc::free`/`std::os::unix::fs::FileExt` calls in `DirectRedoLgwr` (`src/storage/redo_lgwr.rs`) with cross-platform `std::alloc` aligned allocation, `#[cfg(unix)]` `sync_dir`, and `std::os::windows::fs::FileExt` positioned I/O, and added a non-Unix `AdminClient` stub (`src/admin/client.rs`).
+
 ## [5.0.0] - 2026-12-08
 
 Full release notes: [`docs/release-notes/v5.0.0.md`](docs/release-notes/v5.0.0.md).

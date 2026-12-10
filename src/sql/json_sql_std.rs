@@ -446,6 +446,15 @@ fn unquote_sql_string_literal(raw: &str) -> Option<String> {
     None
 }
 
+fn unquote_sql_path_literal(raw: &str) -> Option<String> {
+    if let Some(s) = unquote_sql_string_literal(raw) {
+        return Some(s);
+    }
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
+    Some(rest.replace("\\\"", "\"").replace("\"\"", "\""))
+}
+
 fn strip_trailing_format_json<'a>(sql: &str, tokens: &'a [SqlTok]) -> &'a [SqlTok] {
     if tokens.len() >= 4 {
         let n = tokens.len();
@@ -1436,7 +1445,7 @@ fn parse_json_table_columns(cols_sql: &str) -> Option<Vec<JsonTableColSpec>> {
                 p += 1;
             }
             let path_tok = item_tokens.get(p)?;
-            let path = unquote_sql_string_literal(path_tok.text(cols_sql))?;
+            let path = unquote_sql_path_literal(path_tok.text(cols_sql))?;
             p += 1;
             if item_tokens
                 .get(p)
@@ -1504,7 +1513,7 @@ fn parse_json_table_columns(cols_sql: &str) -> Option<Vec<JsonTableColSpec>> {
                     .is_some_and(|t| t.depth == 0 && t.is_word(cols_sql, "PATH"))
                 {
                     if let Some(pt) = item_tokens.get(p + 1) {
-                        if let Some(unq) = unquote_sql_string_literal(pt.text(cols_sql)) {
+                        if let Some(unq) = unquote_sql_path_literal(pt.text(cols_sql)) {
                             path = unq;
                         }
                         p += 2;
@@ -1551,7 +1560,7 @@ fn parse_json_table_columns(cols_sql: &str) -> Option<Vec<JsonTableColSpec>> {
                 .is_some_and(|t| t.depth == 0 && t.is_word(cols_sql, "PATH"))
             {
                 if let Some(pt) = item_tokens.get(p + 1) {
-                    if let Some(unq) = unquote_sql_string_literal(pt.text(cols_sql)) {
+                    if let Some(unq) = unquote_sql_path_literal(pt.text(cols_sql)) {
                         path = unq;
                     }
                     p += 2;
@@ -1610,7 +1619,26 @@ fn rewrite_json_table(inner: &str) -> Option<String> {
     while pos < tokens.len() && !is_after_path(inner, &tokens, pos) {
         pos += 1;
     }
-    let path_sql = slice_tokens(inner, tokens.get(path_start..pos).unwrap_or(&[]));
+    let path_toks = tokens.get(path_start..pos).unwrap_or(&[]);
+    let path_expr_sql: Cow<'_, str> = if let [tok] = path_toks {
+        if tok.kind == TokKind::Quoted {
+            if let Some(unq) = unquote_sql_path_literal(tok.text(inner)) {
+                let u_trim = unq.trim_start();
+                let u_lower = u_trim.to_ascii_lowercase();
+                if u_trim.starts_with('$') || u_lower.starts_with("lax ") || u_lower.starts_with("strict ") {
+                    Cow::Owned(sql_quote_literal(&unq))
+                } else {
+                    preprocess_sql_json_std(slice_tokens(inner, path_toks))
+                }
+            } else {
+                preprocess_sql_json_std(slice_tokens(inner, path_toks))
+            }
+        } else {
+            preprocess_sql_json_std(slice_tokens(inner, path_toks))
+        }
+    } else {
+        preprocess_sql_json_std(slice_tokens(inner, path_toks))
+    };
 
     // Optional `AS path_name`
     if tokens.get(pos).is_some_and(|t| t.depth == 0 && t.is_word(inner, "AS")) {
@@ -1666,7 +1694,7 @@ fn rewrite_json_table(inner: &str) -> Option<String> {
     let mut out = format!(
         "__hdb_json_table({}, {}, {}",
         preprocess_sql_json_std(doc_sql),
-        preprocess_sql_json_std(path_sql),
+        path_expr_sql,
         sql_quote_literal(&spec_json)
     );
     for (name, val) in passing {
@@ -1876,9 +1904,15 @@ struct JsonPathExpr {
 }
 
 #[derive(Debug, Clone)]
+enum JsonPathBody {
+    Path(JsonPathExpr),
+    Predicate(FilterExpr),
+}
+
+#[derive(Debug, Clone)]
 struct JsonPathProgram {
     mode: PathMode,
-    expr: JsonPathExpr,
+    body: JsonPathBody,
 }
 
 #[derive(Debug, Clone)]
@@ -1963,16 +1997,67 @@ impl<'a> PathParser<'a> {
         } else {
             PathMode::Lax
         };
-        let expr = self.parse_path_expr()?;
         self.skip_ws();
-        if self.pos < self.bytes.len() {
-            return Err(Error::query_execution(format!(
-                "Unexpected trailing characters in JSON path at offset {}: {:?}",
-                self.pos,
-                self.src.get(self.pos..).unwrap_or("")
-            )));
-        }
-        Ok(JsonPathProgram { mode, expr })
+        let body_start = self.pos;
+        let starts_exists_call = self.starts_with_ci_word("exists") && {
+            let saved = self.pos;
+            self.pos += 6;
+            self.skip_ws();
+            let has_paren = self.peek() == Some(b'(');
+            self.pos = saved;
+            has_paren
+        };
+        let is_not = self.peek() == Some(b'!') && self.src.get(self.pos..self.pos + 2) != Some("!=");
+        let body = if is_not || self.peek() == Some(b'(') || starts_exists_call {
+            let filter = self.parse_filter_or()?;
+            self.skip_ws();
+            if self.pos < self.bytes.len() {
+                return Err(Error::query_execution(format!(
+                    "Unexpected trailing characters in JSON path at offset {}: {:?}",
+                    self.pos,
+                    self.src.get(self.pos..).unwrap_or("")
+                )));
+            }
+            JsonPathBody::Predicate(filter)
+        } else {
+            let expr = self.parse_path_expr()?;
+            self.skip_ws();
+            if self.pos == self.bytes.len() {
+                JsonPathBody::Path(expr)
+            } else {
+                let tail = self.src.get(self.pos..).unwrap_or("");
+                let starts_cmp_or_logic = tail.starts_with("==")
+                    || tail.starts_with("!=")
+                    || tail.starts_with("<>")
+                    || tail.starts_with("<=")
+                    || tail.starts_with(">=")
+                    || tail.starts_with('<')
+                    || tail.starts_with('>')
+                    || tail.starts_with("&&")
+                    || tail.starts_with("||")
+                    || self.starts_with_ci_word("starts");
+                if starts_cmp_or_logic {
+                    self.pos = body_start;
+                    let filter = self.parse_filter_or()?;
+                    self.skip_ws();
+                    if self.pos < self.bytes.len() {
+                        return Err(Error::query_execution(format!(
+                            "Unexpected trailing characters in JSON path at offset {}: {:?}",
+                            self.pos,
+                            self.src.get(self.pos..).unwrap_or("")
+                        )));
+                    }
+                    JsonPathBody::Predicate(filter)
+                } else {
+                    return Err(Error::query_execution(format!(
+                        "Unexpected trailing characters in JSON path at offset {}: {:?}",
+                        self.pos,
+                        tail
+                    )));
+                }
+            }
+        };
+        Ok(JsonPathProgram { mode, body })
     }
 
     fn parse_ident(&mut self) -> Result<String> {
@@ -2885,9 +2970,161 @@ fn eval_path_expr(
     Ok(items)
 }
 
+fn eval_path_program(
+    prog: &JsonPathProgram,
+    doc: &JsonValue,
+    passing: &HashMap<String, JsonValue>,
+) -> Result<Vec<JsonValue>> {
+    match &prog.body {
+        JsonPathBody::Path(expr) => eval_path_expr(expr, doc, doc, passing, prog.mode),
+        JsonPathBody::Predicate(filter) => match eval_filter(filter, doc, doc, passing, prog.mode)? {
+            Some(b) => Ok(vec![JsonValue::Bool(b)]),
+            None => Ok(vec![JsonValue::Null]),
+        },
+    }
+}
+
 fn evaluate_json_path(doc: &JsonValue, path_str: &str, passing: &HashMap<String, JsonValue>) -> Result<Vec<JsonValue>> {
     let prog = parse_json_path(path_str)?;
-    eval_path_expr(&prog.expr, doc, doc, passing, prog.mode)
+    eval_path_program(&prog, doc, passing)
+}
+
+fn starts_with_ci_keyword(src: &str, kw: &str) -> bool {
+    let Some(prefix) = src.get(..kw.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(kw) {
+        return false;
+    }
+    match src.as_bytes().get(kw.len()).copied() {
+        Some(next) => !(next.is_ascii_alphanumeric() || next == b'_'),
+        None => true,
+    }
+}
+
+fn strip_dot_before_bracket(s: &str) -> Cow<'_, str> {
+    if !s.contains(".[") {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.char_indices().peekable();
+    let mut quote: Option<char> = None;
+    while let Some((_, ch)) = chars.next() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some((_, esc)) = chars.next() {
+                    out.push(esc);
+                }
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            out.push(ch);
+            continue;
+        }
+        if ch == '.' && chars.peek().is_some_and(|&(_, next)| next == '[') {
+            continue;
+        }
+        out.push(ch);
+    }
+    Cow::Owned(out)
+}
+
+fn normalize_pg_jsonpath_input(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return Cow::Borrowed(trimmed);
+    };
+    if matches!(first, b'$' | b'@' | b'!' | b'(' | b'\'' | b'"' | b'+' | b'-' | b'0'..=b'9')
+        || starts_with_ci_keyword(trimmed, "lax")
+        || starts_with_ci_keyword(trimmed, "strict")
+        || starts_with_ci_keyword(trimmed, "exists")
+        || starts_with_ci_keyword(trimmed, "true")
+        || starts_with_ci_keyword(trimmed, "false")
+        || starts_with_ci_keyword(trimmed, "null")
+    {
+        return Cow::Borrowed(trimmed);
+    }
+    let stripped = strip_dot_before_bracket(trimmed);
+    let Some(&lead) = stripped.as_bytes().first() else {
+        return Cow::Borrowed(trimmed);
+    };
+    if lead == b'[' {
+        Cow::Owned(format!("${stripped}"))
+    } else if is_ident_start(lead) {
+        Cow::Owned(format!("$.{stripped}"))
+    } else {
+        stripped
+    }
+}
+
+/// Evaluates PostgreSQL `jsonb_path_query` / `jsonb_path_exists` / `jsonb_path_match`
+/// `(target, path [, vars [, silent]])` using the full SQL/JSON path engine while
+/// preserving legacy dollar-less dot paths (`'user.name'`, `'a.[0].b'`).
+/// Returns `Ok(None)` for SQL `NULL` propagation (STRICT or suppressed error with `silent=true`).
+pub fn eval_pg_jsonpath_items(args: &[Value], fn_name: &str) -> Result<Option<(Vec<JsonValue>, bool)>> {
+    if args.len() < 2 || args.len() > 4 {
+        return Err(Error::query_execution(format!(
+            "{fn_name} requires 2 to 4 arguments"
+        )));
+    }
+    if args.iter().any(|v| matches!(v, Value::Null)) {
+        return Ok(None);
+    }
+    let Some(doc) = args.first().map(parse_json_doc).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    let path_raw = match args.get(1) {
+        Some(Value::String(s) | Value::Json(s)) => s.as_str(),
+        Some(other) => {
+            return Err(Error::query_execution(format!(
+                "{fn_name} second argument must be string (JSON path), got {other:?}"
+            )));
+        }
+        None => return Ok(None),
+    };
+    let passing = match args.get(2) {
+        None => HashMap::new(),
+        Some(val) => {
+            let Some(jval) = parse_json_doc(val)? else {
+                return Ok(None);
+            };
+            match jval {
+                JsonValue::Object(map) => map.into_iter().collect::<HashMap<String, JsonValue>>(),
+                _ => {
+                    return Err(Error::query_execution(format!(
+                        "{fn_name} vars argument must be a JSON object"
+                    )));
+                }
+            }
+        }
+    };
+    let silent = match args.get(3) {
+        None => false,
+        Some(Value::Boolean(b)) => *b,
+        Some(other) => {
+            return Err(Error::query_execution(format!(
+                "{fn_name} silent argument must be boolean, got {other:?}"
+            )));
+        }
+    };
+
+    let normalized = normalize_pg_jsonpath_input(path_raw);
+    let prog = parse_json_path(&normalized)?;
+    match eval_path_program(&prog, &doc, &passing) {
+        Ok(items) => Ok(Some((items, silent))),
+        Err(e) => {
+            if silent {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 // ============================================================================
