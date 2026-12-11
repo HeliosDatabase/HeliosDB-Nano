@@ -1,16 +1,26 @@
 # Performance — what's fast, and where we're still improving
 
-We'd rather you trust our numbers than be dazzled by them. HeliosDB-Nano v5.0.0 is fast
+We'd rather you trust our numbers than be dazzled by them. HeliosDB-Nano v5.x (`v5.0.0`–`v5.2.0`) is fast
 and production-useful across embedded, single-node PG/MySQL wire, durable group-commit OLTP,
 and sharded deployments — and where physical limits or narrow gaps remain, this page
 states them plainly.
 
-Full reproducible v5.0.0 tables: [`docs/benchmarks/RELEASE_5_0_0.md`](benchmarks/RELEASE_5_0_0.md)
-(comparing v5.0.0 against pre-5.0 / `v4.42.0` and PostgreSQL 18.4 on the same host).
+Full reproducible benchmark tables: [`docs/benchmarks/RELEASE_5_2_0.md`](benchmarks/RELEASE_5_2_0.md)
+(comparing `v5.2.0` default, `--profile oltp`, `--profile read_heavy`, and `--profile fast` against normal & tuned PostgreSQL 18.4),
+[`docs/benchmarks/RELEASE_5_1_0.md`](benchmarks/RELEASE_5_1_0.md), [`docs/benchmarks/RELEASE_5_0_0.md`](benchmarks/RELEASE_5_0_0.md)
+(comparing `v5.0.0` against pre-5.0 / `v4.42.0` and PostgreSQL 18.4), and historical Oracle 26ai [`docs/benchmarks/ORA35_BENCHMARK.md`](benchmarks/ORA35_BENCHMARK.md).
 
 ---
 
-## Where Nano v5.0.0 is genuinely strong
+## Where Nano v5.x is genuinely strong
+
+- **Controlled `v5.2.0` 4-profile matrix vs. normal & tuned PostgreSQL 18.4 (`pgbench -s 10 -F 90`).**
+  Under an equal 10-CPU / 28 GiB envelope and `Commit-Sync ON` (`durable_commit = on`,
+  `result_cache = off` on `default` and `--profile oltp`), Nano `v5.2.0` wins **13 / 14 (`92.9%`)**
+  categories against both normal and tuned PG 18.4 (**13 / 13 = `100%`** live query/OLTP categories:
+  up to **`5,544 tps` / `7.90×` tuned PG** at `c=128` TPC-B and **`333,384 qps` / `1.74×` tuned PG**
+  at `c=128` `-S`), plus **4 / 4 (`100%`)** under `Commit-Sync OFF` (`--profile fast` **`33,712 tps` /
+  `1.94×` tuned PG** at `c=64`). See [`RELEASE_5_2_0.md`](benchmarks/RELEASE_5_2_0.md).
 
 - **High-concurrency OLTP & durable group commit (`c = 1 .. 128+`).** On official `pgbench`
   (`-M prepared`), Nano v5.0.0 scales past `c=32`: **345,136 qps** on `-S` at `c=128`
@@ -41,11 +51,17 @@ Full reproducible v5.0.0 tables: [`docs/benchmarks/RELEASE_5_0_0.md`](benchmarks
 
 ## Where we're competitive or bounded
 
-- **`SET / SHOW / RESET` over loopback TCP.** In the Wire `pg35` release gate,
-  `pg35_set_show_reset_us` runs at **`291.12 µs`** vs PostgreSQL 18.4 **`252.54 µs`**
-  (`0.87×`, improved from pre-5.0 `299.39 µs`; `1.01×` in the CI gate at `252.49 µs` vs
-  `256.16 µs`). Because each iteration issues minimal 3-statement utility traffic, loopback
-  socket framing dominates.
+- **`SET / SHOW / RESET` over loopback TCP.** In the `v5.0.0` Wire `pg35` release gate,
+  `pg35_set_show_reset_us` ran at **`291.12 µs`** vs PostgreSQL 18.4 **`252.54 µs`**
+  (`0.87×`, improved from pre-5.0 `299.39 µs`); starting in `v5.1.0`, it improved to
+  **`247.32 µs`** (`36 / 36` Wire `pg35` wins vs PG `252.54 µs`).
+- **`pgbench -i -s 10` bulk init, cold full-table scans & single-row `M4`/`nextval` edges (`v5.2.0`).**
+  Even after the transactional `COPY` fast path cut `pgbench -i -s 10` from `27.26 s` to `8.56–9.08 s`,
+  PostgreSQL 18.4 stays ahead on initial `pgbench -i` load (`3.69–4.50 s`, or `4.12 s` on Nano `--profile fast`).
+  On `de_bench_1m` (`Commit-Sync ON`), PG 18.4 still leads uncached cold 1M sequential scans before
+  zone-map warm-up (`61.89 ms` vs `38.67 ms`; warm repeats run in `0.335 ms` / `90.4×` PG with
+  `result_cache = off`), indexed `M4` `ORDER BY abalance DESC LIMIT 20` (`10,075` vs `14,936 q/s`),
+  and contended `nextval()` `INSERT` at `c=32` (`1,073` vs `1,526 tps`).
 - **Single-client durable autocommit (`c=1`, `durable_commit = true`).** At `c=1`, there is
   no concurrent cohort for `nano-lgwr` to coalesce, so throughput is bounded by physical
   `fdatasync` latency (`92.05 tps` / `10.864 ms` on Nano vs `88.62 tps` / `11.285 ms` on PG

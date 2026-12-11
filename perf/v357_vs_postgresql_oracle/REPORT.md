@@ -91,7 +91,7 @@ run. For that reason, the table keeps both Nano paired measurements:
 
 ## Reproduction
 
-From `/home/gpc/HDB/Nano`:
+From the repository root:
 
 ```bash
 # Oracle 26ai Free

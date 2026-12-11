@@ -90,3 +90,5 @@ HeliosDB-Nano v5.2.0 supports standard `pgbench -i` (`ANALYZE`, `CREATE UNLOGGED
   ```
 
 - **Max raw ingestion / CI staging (`--profile fast` or `--no-durable`):** Disables per-`COMMIT` `fsync` (`durable_commit = false`) when testing non-durable crash-safe throughput or ephemeral CI fixtures.
+
+In controlled 10-CPU / 28 GiB `pgbench -s 10 -F 90` testing against normal and tuned PostgreSQL 18.4 (`0` failed transactions), `default` (`safe`), `--profile oltp`, and `--profile read_heavy` win **13 / 14 (`92.9%`)** `Commit-Sync ON` categories (scaling to `5,544 tps` / `7.90×` tuned PG at `c=128` TPC-B and `333,384 qps` / `1.74×` at `c=128` `-S`), while `--profile fast` wins **4 / 4 (`100%`)** `Commit-Sync OFF` categories (`33,712 tps` / `1.94×` tuned PG at `c=64`). Full tables and PostgreSQL tuning parameters: [`../benchmarks/RELEASE_5_2_0.md`](../benchmarks/RELEASE_5_2_0.md).

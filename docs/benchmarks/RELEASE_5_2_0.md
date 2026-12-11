@@ -77,8 +77,69 @@ Same container (`postgres:18.4-bookworm pgbench -M prepared -n`, `-T 5`), identi
 | **`M12` Mixed 80/20 (`c=32`)** | **15,042.04 ops/s** *(11,928 rd @ `0.099 ms` / 2,910 wr @ `10.151 ms`)* | 5,499.50 ops/s *(4,353 rd @ `0.132 ms` / 1,092 wr @ `27.734 ms`)* | 2.127 ms | 5.819 ms | **2.74×** |
 | **`RAW` In-Txn Read-after-Write (`c=1`)** | **105.87 tps** *(UPDATE `0.065 ms`, SELECT `0.047 ms`, COMMIT `9.280 ms`)* | 81.11 tps *(UPDATE `0.120 ms`, SELECT `0.061 ms`, COMMIT `12.093 ms`)* | 9.446 ms | 12.329 ms | **1.31×** |
 
-### Key Takeaways
+### Section 2–3 Takeaways
 
 - **Production safety without giving up PG-wire wins:** Out of the box (`durable_commit = on`, `result_cache = off`), default `heliosdb-nano start` wins every `pgbench -s 10` category (`1.11×–7.96×` across `-M simple` and `-M prepared`) and cuts `pgbench -i -s 10` init time by **~3.0×** (`27.26 s -> 9.04 s`); switching to `--profile oltp` raises `max_connections` to `256` and scales `-S c=128` to **`317,863 qps`** (`0` failed). On `de_bench_1m`, default Nano wins `M12` mixed 80/20 (`2.74×`), `M5` range-Top-K (`11.07×`), `M10` concurrent updates (`2.41×`), and `RAW` (`1.31×`, `47 µs` in-txn read).
 - **`PkValueBuckets` + decimal LCP sharding:** Cold uncached 1M scan (`M3`) on clean `de_bench_1m` improved from `90.09 ms` (pre-5.2) to **`61.89 ms`**, warm zone-map aggregation runs in **`0.335 ms`** (`90.4×` PG 18.4 with `result_cache = off`) on `de_bench_1m` / **`1.568 ms`** (`24.7×` PG) post-OLTP on `pgbench_accounts`, and range-filtered aggregates (`BETWEEN 100001 AND 900000`) run in **`2.700 ms`** (`15.6×` PG) on `de_bench_1m` / **`11.080 ms`** (`4.09×` PG) post-write on `pgbench_accounts`.
 - **Where PG 18.4 still leads:** On an uncached cold 1M sequential scan before zone-map warm-up (`61.89 ms` vs `38.67 ms`), indexed `M4` single-row `ORDER BY abalance DESC LIMIT 20` (`10,075` vs `14,936 q/s`), and contended `nextval()` inserts at `c=32` (`1,073` vs `1,526 tps`).
+
+---
+
+## 4. Controlled 4-Profile Matrix vs. Normal & Tuned PostgreSQL 18.4 (`pgbench -s 10 -F 90`)
+
+> **Controlled Envelope & Fairness:** Executed on Linux `x86_64` with an equal **10-CPU / 28 GiB RAM** resource cap on both engines (`systemd` cgroup quota for Nano; `--cpus=10 --memory=28g --shm-size=6g --network host` for ephemeral `postgres:18.4-bookworm` containers) on the same local XFS volume. Every run initialized a clean `1,000,000`-row `pgbench -i -s 10 -F 90` dataset followed by `ANALYZE pgbench_accounts;`, ran `pgbench -n -T 10`, and completed with **`0` failed transactions** across every cell.
+
+### Scorecard Headline
+
+- **Durable `Commit-Sync ON`:** HeliosDB-Nano `v5.2.0` wins **13 / 14 (`92.9%`)** categories against both normal and tuned PostgreSQL 18.4 (**13 / 13 = `100.0%`** across every live OLTP and read query category; PostgreSQL leads only initial `pgbench -i -s 10` table load at `3.69 s` / `4.50 s` vs. Nano's best `8.56 s`). Even zero-config `default` (`safe`) alone wins **10 / 12 (`83.3%`)** of the cells it ran vs. tuned PG and **11 / 12 (`91.7%`)** vs. normal PG (`c=128` requires `max_connections > 100`, tested via `--profile oltp`, `--profile read_heavy`, and PG Tuned).
+- **Non-Durable `Commit-Sync OFF` (`--profile fast` vs. Tuned PG `synchronous_commit = off`):** **4 / 4 (`100.0%`)** wins (`1.11×–1.94×`).
+- **Combined Matrix:** **17 / 18 (`94.4%`)** categories won.
+
+### Configurations Tested
+
+| Engine / Configuration | Key Runtime Settings |
+|---|---|
+| **Nano `v5.2.0` `default` (`safe`)** | Zero custom TOML: `wal_sync_mode = "sync"`, `durable_commit = on`, `result_cache = off`, `max_connections = 100`, `512 MiB` block/row cache |
+| **Nano `v5.2.0` `--profile oltp`** | `wal_sync_mode = "group_commit"`, `durable_commit = on`, `result_cache = off`, `max_connections = 256`, `1 GiB` cache, `rocksdb_max_subcompactions = 2` |
+| **Nano `v5.2.0` `--profile read_heavy`** | `wal_sync_mode = "group_commit"`, `durable_commit = on`, `max_connections = 256`, `2 GiB` cache, `64 MiB` `result_cache` (`2 MiB` max entry) |
+| **Nano `v5.2.0` `--profile fast`** | `wal_sync_mode = "group_commit"`, `durable_commit = off`, `time_travel = off`, `max_connections = 100`, `512 MiB` cache |
+| **PostgreSQL 18.4 Normal** | Stock container defaults: `synchronous_commit = on`, `fsync = on`, `max_connections = 100`, `shared_buffers = 128MB`, `max_wal_size = 1GB` |
+| **PostgreSQL 18.4 Tuned** | `shared_buffers = 4GB`, `effective_cache_size = 16GB`, `work_mem = 64MB`, `maintenance_work_mem = 1GB`, `max_wal_size = 4GB`, `min_wal_size = 1GB`, `wal_buffers = 64MB`, `checkpoint_completion_target = 0.9`, `random_page_cost = 1.1`, `effective_io_concurrency = 200`, `synchronous_commit = on` *(or `off` in §4.2)*, `max_connections = 200` |
+
+### 4.1 Durable `Commit-Sync ON` Matrix (`13 / 14 = 92.9%` Wins vs. PG Normal & PG Tuned)
+
+| Category (`-s 10 -F 90`, `sync_on`) | Nano `default` | Nano `--profile oltp` | Nano `--profile read_heavy` | PG 18.4 Normal | PG 18.4 Tuned | `oltp` / PG Tuned *(Best / PG Tuned)* |
+|---|---:|---:|---:|---:|---:|---:|
+| `pgbench -i -s 10 -F 90` *(init)* | `8.82 s` | `8.56 s` | `9.08 s` | **`3.69 s`** | `4.50 s` | `0.53×` *(PG leads)* |
+| `simple_tpcb_c1` *(tps / lat)* | `98.02` (`10.202 ms`) | `97.97` (`10.207 ms`) | **`98.99`** (`10.102 ms`) | `92.99` (`10.754 ms`) | `96.18` (`10.397 ms`) | **`1.02×`** *(`1.03×`)* |
+| `simple_tpcb_c32` *(tps / lat)* | **`2,806.02`** (`11.404 ms`) | `2,605.23` (`12.283 ms`) | `2,518.52` (`12.706 ms`) | `425.04` (`75.287 ms`) | `461.05` (`69.407 ms`) | **`5.65×`** *(`6.09×`)* |
+| `extended_tpcb_c32` *(tps / lat)* | `2,709.39` (`11.811 ms`) | **`2,758.20`** (`11.602 ms`) | `1,966.38` (`16.274 ms`) | `418.50` (`76.464 ms`) | `460.83` (`69.440 ms`) | **`5.99×`** |
+| `prepared_tpcb_c1` *(tps / lat)* | **`102.34`** (`9.772 ms`) | `100.97` (`9.904 ms`) | `102.14` (`9.791 ms`) | `90.20` (`11.086 ms`) | `98.75` (`10.126 ms`) | **`1.02×`** *(`1.04×`)* |
+| `prepared_tpcb_c16` *(tps / lat)* | **`1,521.59`** (`10.515 ms`) | `1,492.56` (`10.720 ms`) | `1,412.32` (`11.329 ms`) | `344.35` (`46.464 ms`) | `381.02` (`41.993 ms`) | **`3.92×`** *(`3.99×`)* |
+| `prepared_tpcb_c32` *(tps / lat)* | `2,099.89` (`15.239 ms`) | `2,625.91` (`12.186 ms`) | **`2,755.74`** (`11.612 ms`) | `405.57` (`78.901 ms`) | `681.66` (`46.944 ms`) | **`3.85×`** *(`4.04×`)* |
+| `prepared_tpcb_c64` *(tps / lat)* | `3,206.29` (`19.961 ms`) | **`3,400.99`** (`18.818 ms`) | `2,680.44` (`23.877 ms`) | `417.67` (`153.229 ms`) | `601.37` (`106.423 ms`) | **`5.66×`** |
+| `prepared_tpcb_c128` *(tps / lat)* | `—` *(`max_conn=100`)* | `5,376.34` (`23.808 ms`) | **`5,544.15`** (`23.087 ms`) | `—` *(`max_conn=100`)* | `702.11` (`182.308 ms`) | **`7.66×`** *(`7.90×`)* |
+| `prepared_n_c32` (`-N`, *tps / lat*) | `2,184.99` (`14.645 ms`) | `2,618.71` (`12.220 ms`) | **`2,800.43`** (`11.427 ms`) | `863.41` (`37.062 ms`) | `2,364.20` (`13.535 ms`) | **`1.11×`** *(`1.18×`)* |
+| `prepared_s_c1` (`-S`, *qps / lat*) | `25,417.70` (`0.039 ms`) | `25,584.28` (`0.039 ms`) | **`26,206.75`** (`0.038 ms`) | `15,458.85` (`0.065 ms`) | `16,383.03` (`0.061 ms`) | **`1.56×`** *(`1.60×`)* |
+| `prepared_s_c32` (`-S`, *qps / lat*) | **`199,122.54`** (`0.161 ms`) | `194,972.63` (`0.164 ms`) | `194,235.44` (`0.165 ms`) | `169,193.48` (`0.189 ms`) | `170,262.30` (`0.188 ms`) | **`1.15×`** *(`1.17×`)* |
+| `prepared_s_c64` (`-S`, *qps / lat*) | `314,002.20` (`0.204 ms`) | `318,528.80` (`0.201 ms`) | **`324,157.03`** (`0.197 ms`) | `188,422.23` (`0.340 ms`) | `199,974.29` (`0.320 ms`) | **`1.59×`** *(`1.62×`)* |
+| `prepared_s_c128` (`-S`, *qps / lat*) | `—` *(`max_conn=100`)* | `318,979.69` (`0.401 ms`) | **`333,383.56`** (`0.384 ms`) | `—` *(`max_conn=100`)* | `191,370.34` (`0.669 ms`) | **`1.67×`** *(`1.74×`)* |
+
+> **Profile Notes:** Both Nano `default` (`safe`) and PG 18.4 Normal ship with `max_connections = 100`, so `c=128` targets `--profile oltp`, `--profile read_heavy`, and PG Tuned (`max_connections = 200`). On `-N c=32`, `default` (`2,184.99 tps`) trails PG Tuned (`2,364.20 tps`) while `--profile oltp` (`2,618.71 tps`) and `--profile read_heavy` (`2,800.43 tps`) both lead.
+
+### 4.2 Non-Durable `Commit-Sync OFF` (`--profile fast` vs. Tuned PG 18.4, `4 / 4 = 100%` Wins)
+
+| Category (`-s 10 -F 90`, `sync_off`) | Nano `--profile fast` | PG 18.4 Tuned (`synchronous_commit=off`) | `--profile fast` / PG Tuned |
+|---|---:|---:|---:|
+| `prepared_tpcb_c1` *(tps / lat)* | **`2,757.93`** (`0.363 ms`) | `2,491.05` (`0.401 ms`) | **`1.11×`** |
+| `prepared_tpcb_c32` *(tps / lat)* | **`27,673.93`** (`1.156 ms`) | `23,114.24` (`1.384 ms`) | **`1.20×`** |
+| `prepared_tpcb_c64` *(tps / lat)* | **`33,712.34`** (`1.898 ms`) | `17,389.62` (`3.680 ms`) | **`1.94×`** |
+| `prepared_n_c32` (`-N`, *tps / lat*) | **`40,539.18`** (`0.789 ms`) | `35,189.97` (`0.909 ms`) | **`1.15×`** |
+
+*(Additional `--profile fast` reference cells under the same 10-CPU / 28 GiB envelope: `pgbench -i -s 10 -F 90` in `4.12 s`; `simple_tpcb_c1` `2,609.70 tps`, `simple_tpcb_c32` `24,799.31 tps`, `extended_tpcb_c32` `26,118.35 tps`, `prepared_tpcb_c16` `22,944.30 tps`, `prepared_s_c1` `24,212.29 qps`, `prepared_s_c32` `201,752.93 qps`, `prepared_s_c64` `311,094.65 qps`.)*
+
+---
+
+### Overall Key Takeaways
+
+- **Controlled 4-profile scaling vs. tuned PG 18.4:** Under identical 10-core / 28 GiB bounds and `Commit-Sync ON`, Nano `v5.2.0` wins **13 / 14 (`92.9%`)** categories against both stock and tuned PG 18.4 (**`13 / 13` live query workloads**, scaling to **`5,544 tps` / `7.90×` tuned PG** at `c=128` TPC-B and **`333,384 qps` / `1.74×` tuned PG** at `c=128` `-S`), plus **4 / 4 (`100%`)** under `Commit-Sync OFF` (`--profile fast` at `33,712 tps` / `1.94×` tuned PG at `c=64`). Only `pgbench -i -s 10` bulk init stays faster on PG (`3.69–4.50 s` vs. Nano `8.56 s`).

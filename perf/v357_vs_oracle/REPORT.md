@@ -13,7 +13,7 @@ No publish, push, tag, or release operation was performed.
 
 ## Environment
 
-- Repo: `/home/gpc/HDB/Nano`
+- Repo: HeliosDB-Nano repository root
 - HeliosDB-Nano: v3.57.0
 - Oracle image: `container-registry.oracle.com/database/free:latest`
 - Oracle image digest: `sha256:696eee2ee8985af25ef0dc4cbcac14cdaadfd4545150a87d82d9724ce43c7a77`
