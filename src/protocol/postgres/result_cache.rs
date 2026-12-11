@@ -242,6 +242,37 @@ fn session_cache_context(db: &EmbeddedDatabase, session_id: SessionId) -> Option
 }
 
 #[inline]
+pub(super) fn effective_result_cache_bounds(db: &EmbeddedDatabase, session_id: SessionId) -> Option<(usize, usize)> {
+    let perf = &db.storage.config().performance;
+    match db.session_result_cache_override(session_id) {
+        Some(false) => None,
+        Some(true) => {
+            let max_total = if perf.result_cache_max_bytes == 0 {
+                16 * 1024 * 1024
+            } else {
+                perf.result_cache_max_bytes
+            };
+            let max_entry = if perf.result_cache_max_entry_bytes == 0 {
+                256 * 1024
+            } else {
+                perf.result_cache_max_entry_bytes
+            };
+            Some((max_total, max_entry.min(max_total)))
+        }
+        None => {
+            if perf.result_cache_max_bytes == 0 || perf.result_cache_max_entry_bytes == 0 {
+                None
+            } else {
+                Some((
+                    perf.result_cache_max_bytes,
+                    perf.result_cache_max_entry_bytes.min(perf.result_cache_max_bytes),
+                ))
+            }
+        }
+    }
+}
+
+#[inline]
 fn is_session_and_sql_eligible(
     db: &EmbeddedDatabase,
     session_id: SessionId,
@@ -249,9 +280,7 @@ fn is_session_and_sql_eligible(
     implicit_txn: bool,
     sql: &str,
 ) -> bool {
-    let perf = &db.storage.config().performance;
-    perf.result_cache_max_bytes != 0
-        && perf.result_cache_max_entry_bytes != 0
+    effective_result_cache_bounds(db, session_id).is_some()
         && txn_status == TransactionStatus::Idle
         && !implicit_txn
         && !db.session_in_transaction(session_id)
@@ -384,12 +413,9 @@ impl LocalWireCache {
         if db.result_cache_epoch() != epoch_before {
             return;
         }
-        let perf = &db.storage.config().performance;
-        let max_total = perf.result_cache_max_bytes;
-        let max_entry = perf.result_cache_max_entry_bytes.min(max_total);
-        if max_entry == 0 {
+        let Some((max_total, max_entry)) = effective_result_cache_bounds(db, session_id) else {
             return;
-        }
+        };
         let schema_overhead = schema.columns.len().saturating_mul(48);
         let approx =
             EmbeddedDatabase::approx_rows_bytes(rows, max_entry.saturating_add(1)).saturating_add(schema_overhead);
@@ -655,12 +681,9 @@ fn store_arc_global(
     if db.result_cache_epoch() != epoch_before {
         return;
     }
-    let perf = &db.storage.config().performance;
-    let max_total = perf.result_cache_max_bytes;
-    let max_entry = perf.result_cache_max_entry_bytes.min(max_total);
-    if max_entry == 0 {
+    let Some((max_total, max_entry)) = effective_result_cache_bounds(db, session_id) else {
         return;
-    }
+    };
 
     let c = global_cache();
     let schema_overhead = schema.columns.len().saturating_mul(48);

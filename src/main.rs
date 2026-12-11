@@ -717,19 +717,128 @@ impl ConnectionPolicyArgs {
     }
 }
 
-/// GH#29 (c7, M3): CLI overrides for the `[performance]` keys that bound a
-/// query's memory. `None` means "not given", so the config file's value (and
-/// then the built-in default) stands — CLI > config file > default, the same
-/// precedence as [`ConnectionPolicyArgs`].
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CliProfileArg {
+    #[value(name = "safe")]
+    Safe,
+    #[value(name = "oltp")]
+    Oltp,
+    #[value(name = "balanced")]
+    Balanced,
+    #[value(name = "read_heavy", alias = "read-heavy", alias = "web")]
+    ReadHeavy,
+    #[value(name = "analytics", alias = "olap", alias = "htap")]
+    Analytics,
+    #[value(name = "vector", alias = "rag")]
+    Vector,
+    #[value(name = "agent")]
+    Agent,
+    #[value(name = "edge", alias = "low_memory", alias = "low-memory")]
+    Edge,
+    #[value(name = "fast")]
+    Fast,
+    #[value(name = "fast_ingest", alias = "fast-ingest")]
+    FastIngest,
+}
+
+impl From<CliProfileArg> for heliosdb_nano::config::ProfileConfig {
+    fn from(arg: CliProfileArg) -> Self {
+        match arg {
+            CliProfileArg::Safe => Self::Safe,
+            CliProfileArg::Oltp => Self::Oltp,
+            CliProfileArg::Balanced => Self::Balanced,
+            CliProfileArg::ReadHeavy => Self::ReadHeavy,
+            CliProfileArg::Analytics => Self::Analytics,
+            CliProfileArg::Vector => Self::Vector,
+            CliProfileArg::Agent => Self::Agent,
+            CliProfileArg::Edge => Self::Edge,
+            CliProfileArg::Fast => Self::Fast,
+            CliProfileArg::FastIngest => Self::FastIngest,
+        }
+    }
+}
+
+/// Resolve startup profile with CLI `--profile` > `HELIOSDB_PROFILE` > unset.
+fn resolve_profile_arg(
+    cli_profile: Option<CliProfileArg>,
+    env_profile: Option<&std::ffi::OsStr>,
+) -> Result<Option<heliosdb_nano::config::ProfileConfig>> {
+    use heliosdb_nano::config::ProfileConfig;
+    if let Some(p) = cli_profile {
+        return Ok(Some(p.into()));
+    }
+    let Some(raw) = env_profile else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| Error::config("HELIOSDB_PROFILE is not valid UTF-8".to_string()))?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    ProfileConfig::parse(text).map(Some).ok_or_else(|| {
+        let valid = ProfileConfig::ALL
+            .iter()
+            .map(ProfileConfig::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Error::config(format!("Unknown HELIOSDB_PROFILE '{text}'. Expected one of: {valid}"))
+    })
+}
+
+/// GH#29 (c7, M3): CLI overrides for `[performance]` and persistent server
+/// durability/result-cache profiles. `None` means "not given", so the config
+/// file's value (or persistent server default) stands — CLI > explicit TOML > profile > default.
 struct PerformanceArgs {
     join_memory_limit_mb: Option<usize>,
+    profile: Option<heliosdb_nano::config::ProfileConfig>,
+    durable: Option<bool>,
+    result_cache: Option<bool>,
 }
 
 impl PerformanceArgs {
-    /// Overlay the flags that were given onto the loaded `[performance]` section.
-    fn apply_to(&self, performance: &mut heliosdb_nano::config::PerformanceConfig) {
+    /// Overlay the flags that were given onto `config`, plus v5.2.0 persistent
+    /// server defaults (`durable_commit = true`, `result_cache = off` unless
+    /// explicitly configured by TOML, profile, or CLI).
+    fn apply_to_config(&self, config: &mut Config, memory_mode: bool) {
+        if let Some(profile) = self.profile {
+            let explicit_storage_keys = config.storage.explicit_storage_keys.clone();
+            let explicit_config_paths = config.explicit_config_paths.clone();
+            config.profile = Some(profile);
+            config.apply_profile_defaults_for_sections(profile, |section, key| {
+                (section == "storage" && explicit_storage_keys.iter().any(|k| k == key))
+                    || explicit_config_paths
+                        .iter()
+                        .any(|p| p.split_once('.') == Some((section, key)))
+            });
+        }
         if let Some(v) = self.join_memory_limit_mb {
-            performance.join_memory_limit_mb = v;
+            config.performance.join_memory_limit_mb = v;
+        }
+        if !memory_mode {
+            if !config.storage.durable_commit_explicit {
+                config.storage.durable_commit = true;
+            }
+            if !config.performance.result_cache_explicit {
+                config.performance.result_cache_max_bytes = 0;
+            }
+        }
+        if let Some(durable) = self.durable {
+            if !memory_mode {
+                config.storage.durable_commit = durable;
+            }
+        }
+        match self.result_cache {
+            Some(true) => {
+                if config.performance.result_cache_max_bytes == 0 {
+                    config.performance.result_cache_max_bytes = 16 * 1024 * 1024;
+                }
+            }
+            Some(false) => {
+                config.performance.result_cache_max_bytes = 0;
+            }
+            None => {}
         }
     }
 
@@ -738,6 +847,20 @@ impl PerformanceArgs {
         if let Some(v) = self.join_memory_limit_mb {
             args.push("--join-memory-limit-mb".to_string());
             args.push(v.to_string());
+        }
+        if let Some(profile) = self.profile {
+            args.push("--profile".to_string());
+            args.push(profile.as_str().to_string());
+        }
+        match self.durable {
+            Some(true) => args.push("--durable".to_string()),
+            Some(false) => args.push("--no-durable".to_string()),
+            None => {}
+        }
+        match self.result_cache {
+            Some(true) => args.push("--result-cache".to_string()),
+            Some(false) => args.push("--no-result-cache".to_string()),
+            None => {}
         }
     }
 }
@@ -1304,6 +1427,15 @@ enum ConfigCommand {
         #[arg(long)]
         json: bool,
     },
+    /// List built-in deployment workload profiles or emit a starter heliosdb.toml
+    Profiles {
+        /// Print as structured JSON
+        #[arg(long)]
+        json: bool,
+        /// Emit a starter heliosdb.toml snippet for this profile
+        #[arg(long, value_enum, value_name = "PROFILE")]
+        toml: Option<CliProfileArg>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1624,6 +1756,27 @@ enum Commands {
         /// index nested loop's own result buffer, which is still uncapped.
         #[arg(long, value_name = "MB")]
         join_memory_limit_mb: Option<usize>,
+
+        /// Named deployment workload profile (`safe`, `oltp`, `balanced`, `read_heavy`,
+        /// `analytics`, `vector`, `agent`, `edge`, `fast`, `fast_ingest`; or `HELIOSDB_PROFILE`).
+        #[arg(long, value_enum, value_name = "PROFILE")]
+        profile: Option<CliProfileArg>,
+
+        /// Flush redo/WAL at every COMMIT for power-loss durability (default for persistent servers).
+        #[arg(long, conflicts_with = "no_durable")]
+        durable: bool,
+
+        /// Disable per-COMMIT fsync (process-crash-safe `RocksDB` WAL only; faster for bulk loads).
+        #[arg(long, conflicts_with = "durable")]
+        no_durable: bool,
+
+        /// Enable the server-wide wire/query result cache by default (`16 MiB` unless configured).
+        #[arg(long, conflicts_with = "no_result_cache")]
+        result_cache: bool,
+
+        /// Disable the server-wide wire/query result cache by default (default for persistent servers).
+        #[arg(long, conflicts_with = "result_cache")]
+        no_result_cache: bool,
 
         // ========== Connection-lifetime options (GH#28) ==========
         /// PostgreSQL `authentication_timeout`: bound on the WHOLE client
@@ -2160,6 +2313,7 @@ fn logs_to_stderr(cli: &Cli) -> bool {
     matches!(
         cli.command,
         Commands::Mcp { .. }
+            | Commands::Config { .. }
             | Commands::Admin(_)
             | Commands::Completions { .. }
             | Commands::Doctor(_)
@@ -2172,7 +2326,8 @@ fn logs_to_stderr(cli: &Cli) -> bool {
 fn logs_to_stderr(cli: &Cli) -> bool {
     matches!(
         cli.command,
-        Commands::Admin(_)
+        Commands::Config { .. }
+            | Commands::Admin(_)
             | Commands::Completions { .. }
             | Commands::Doctor(_)
             | Commands::Bench(_)
@@ -2230,6 +2385,11 @@ async fn run(cli: Cli) -> Result<()> {
             pg_socket_dir,
             max_connections,
             join_memory_limit_mb,
+            profile,
+            durable,
+            no_durable,
+            result_cache,
+            no_result_cache,
             authentication_timeout,
             idle_session_timeout,
             idle_in_transaction_session_timeout,
@@ -2553,8 +2713,26 @@ async fn run(cli: Cli) -> Result<()> {
                 pg_socket_mode,
                 mysql_socket_mode,
             };
-            // GH#29 (c7, M3): `[performance]` overrides, same precedence.
-            let performance_args = PerformanceArgs { join_memory_limit_mb };
+            // GH#29 (c7, M3): `[performance]` overrides, same precedence (--profile > HELIOSDB_PROFILE).
+            let resolved_profile = resolve_profile_arg(profile, std::env::var_os("HELIOSDB_PROFILE").as_deref())?;
+            let performance_args = PerformanceArgs {
+                join_memory_limit_mb,
+                profile: resolved_profile,
+                durable: if durable {
+                    Some(true)
+                } else if no_durable {
+                    Some(false)
+                } else {
+                    None
+                },
+                result_cache: if result_cache {
+                    Some(true)
+                } else if no_result_cache {
+                    Some(false)
+                } else {
+                    None
+                },
+            };
 
             if daemon {
                 start_server_daemon(
@@ -2685,6 +2863,11 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Config { ref command } => match command {
             ConfigCommand::Check { config, strict, json } => {
                 let code = run_config_check(config.as_deref(), *strict, *json);
+                exit_with(code);
+                Ok(())
+            }
+            ConfigCommand::Profiles { json, toml } => {
+                let code = run_config_profiles(*json, *toml);
                 exit_with(code);
                 Ok(())
             }
@@ -2866,9 +3049,17 @@ fn durability_contract(config: &Config) -> String {
         .profile
         .map(|p| format!("profile: {}; ", p.as_str()))
         .unwrap_or_default();
+    let rc = if config.performance.result_cache_max_bytes != 0 && config.performance.result_cache_max_entry_bytes != 0
+    {
+        "on"
+    } else {
+        "off"
+    };
 
     if s.memory_only || !s.wal_enabled {
-        return format!("{profile}durability: none (in-memory / WAL disabled) — data does not survive process exit");
+        return format!(
+            "{profile}durability: none (in-memory / WAL disabled) — data does not survive process exit; result_cache={rc}"
+        );
     }
 
     let sync_mode = match s.wal_sync_mode {
@@ -2879,11 +3070,11 @@ fn durability_contract(config: &Config) -> String {
 
     if s.durable_commit {
         format!(
-            "{profile}durability: power-loss durable commits (fsync at COMMIT, storage.durable_commit=on; wal_sync_mode={sync_mode})"
+            "{profile}durability: power-loss durable commits (fsync at COMMIT, storage.durable_commit=on; wal_sync_mode={sync_mode}); result_cache={rc}"
         )
     } else {
         format!(
-            "{profile}durability: process-crash-safe (RocksDB WAL, wal_sync_mode={sync_mode}); power-loss durable commits: off (storage.durable_commit)"
+            "{profile}durability: process-crash-safe (RocksDB WAL, wal_sync_mode={sync_mode}); power-loss durable commits: off (storage.durable_commit); result_cache={rc}"
         )
     }
 }
@@ -3093,10 +3284,14 @@ async fn start_server(
         db_config.storage.path = Some(data_dir.clone());
     }
 
-    // GH#28: connection-lifetime policy — CLI > config file > default, resolved
-    // ONCE here and shared by the PostgreSQL TCP / Unix-socket listeners, the
-    // MySQL listeners and (keepalive only) the replication listener. This also
-    // makes `[server] max_connections` live: it used to be read by nothing.
+    // v5.2.0: apply `--profile` and persistent server defaults (`durable_commit=on`,
+    // `result_cache=off`) BEFORE explicit CLI `--max-connections`/timeout overrides so
+    // explicit CLI flags always win over profiles and TOML defaults.
+    performance_args.apply_to_config(&mut db_config, memory_mode);
+
+    // GH#28: connection-lifetime policy — CLI > config file > profile > default,
+    // resolved ONCE here and shared by the PostgreSQL TCP / Unix-socket listeners,
+    // the MySQL listeners and (keepalive only) the replication listener.
     policy_args.apply_to(&mut db_config.server);
     db_config.server.validate_connection_policy()?;
     let pg_socket_mode = db_config.server.pg_socket_mode_bits()?;
@@ -3114,9 +3309,6 @@ async fn start_server(
         tls_post_quantum,
         &db_config.server,
     )?;
-    // GH#29 (c7, M3): the join materialization cap, CLI > config > default.
-    // `EmbeddedDatabase` installs it process-wide when it takes `db_config`.
-    performance_args.apply_to(&mut db_config.performance);
     let max_connections = db_config.server.max_connections;
     let connection_policy = ConnectionTimeouts::from_server_config(&db_config.server);
     if ConnectionTimeouts::legacy_idle_alias_in_effect(&db_config.server) {
@@ -6128,6 +6320,135 @@ fn run_config_check(path: Option<&std::path::Path>, strict: bool, json: bool) ->
         println!("result: FAILED");
     }
     code
+}
+
+fn effective_persistent_profile_config(profile: heliosdb_nano::config::ProfileConfig) -> Config {
+    let mut cfg = Config::with_profile(profile);
+    let no_flags = PerformanceArgs {
+        join_memory_limit_mb: None,
+        profile: None,
+        durable: None,
+        result_cache: None,
+    };
+    no_flags.apply_to_config(&mut cfg, false);
+    cfg
+}
+
+fn render_config_profiles_json() -> serde_json::Value {
+    use heliosdb_nano::config::{ProfileConfig, WalSyncModeConfig};
+
+    let entries: Vec<serde_json::Value> = ProfileConfig::ALL
+        .iter()
+        .map(|&profile| {
+            let cfg = effective_persistent_profile_config(profile);
+            let wal_sync_mode = match cfg.storage.wal_sync_mode {
+                WalSyncModeConfig::Sync => "sync",
+                WalSyncModeConfig::GroupCommit => "group_commit",
+                WalSyncModeConfig::Async => "async",
+            };
+            serde_json::json!({
+                "profile": profile.as_str(),
+                "aliases": profile.aliases(),
+                "workload": profile.workload_class(),
+                "summary": profile.summary(),
+                "durable_commit": cfg.storage.durable_commit,
+                "wal_sync_mode": wal_sync_mode,
+                "time_travel_enabled": cfg.storage.time_travel_enabled,
+                "cache_size_mb": cfg.storage.cache_size / (1024 * 1024),
+                "max_connections": cfg.server.max_connections,
+                "result_cache_max_mb": cfg.performance.result_cache_max_bytes / (1024 * 1024),
+                "join_memory_limit_mb": cfg.performance.join_memory_limit_mb,
+                "version_retention": cfg.storage.version_retention,
+                "hnsw_m": cfg.vector.hnsw_m,
+                "hnsw_ef_construction": cfg.vector.hnsw_ef_construction,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(entries)
+}
+
+fn render_config_profiles_table() -> String {
+    use heliosdb_nano::config::{ProfileConfig, WalSyncModeConfig};
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "PROFILE       DURABLE  WAL_SYNC      CACHE    CONNS  RESULT_CACHE  WORKLOAD"
+    );
+    let _ = writeln!(
+        out,
+        "------------  -------  ------------  -------  -----  ------------  -----------------------------------------------"
+    );
+    for &profile in ProfileConfig::ALL {
+        let cfg = effective_persistent_profile_config(profile);
+        let durable = if cfg.storage.durable_commit { "on" } else { "off" };
+        let wal_sync = match cfg.storage.wal_sync_mode {
+            WalSyncModeConfig::Sync => "sync",
+            WalSyncModeConfig::GroupCommit => "group_commit",
+            WalSyncModeConfig::Async => "async",
+        };
+        let cache_mb = cfg.storage.cache_size / (1024 * 1024);
+        let cache = if cache_mb >= 1024 && cache_mb.is_multiple_of(1024) {
+            format!("{} GiB", cache_mb / 1024)
+        } else {
+            format!("{cache_mb} MiB")
+        };
+        let rc = if cfg.performance.result_cache_max_bytes == 0 {
+            "off".to_string()
+        } else {
+            format!("{} MiB", cfg.performance.result_cache_max_bytes / (1024 * 1024))
+        };
+        let aliases = if profile.aliases().is_empty() {
+            String::new()
+        } else {
+            format!(" [aliases: {}]", profile.aliases().join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "{:<12}  {:<7}  {:<12}  {:<7}  {:<5}  {:<12}  {}{}",
+            profile.as_str(),
+            durable,
+            wal_sync,
+            cache,
+            cfg.server.max_connections,
+            rc,
+            profile.workload_class(),
+            aliases
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\nUsage: heliosdb-nano start --data-dir ./helios-data --profile <name>  (or HELIOSDB_PROFILE=<name>)"
+    );
+    let _ = writeln!(
+        out,
+        "Starter TOML: heliosdb-nano config profiles --toml <name> > heliosdb.toml"
+    );
+    out
+}
+
+fn run_config_profiles(json: bool, toml_profile: Option<CliProfileArg>) -> i32 {
+    if let Some(p) = toml_profile {
+        let profile = heliosdb_nano::config::ProfileConfig::from(p);
+        print!("{}", profile.render_starter_toml());
+        return 0;
+    }
+    if json {
+        match serde_json::to_string_pretty(&render_config_profiles_json()) {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: failed to serialize profiles: {e}");
+                1
+            }
+        }
+    } else {
+        print!("{}", render_config_profiles_table());
+        0
+    }
 }
 
 // ========== HA Helper Functions ==========
@@ -15523,6 +15844,209 @@ mod listen_resolution_tests {
             let address = parse_listen_address(literal, Some(5433), 5432).unwrap();
             assert_eq!(address.port(), 5433);
             assert!(address.is_ipv6());
+        }
+    }
+
+    #[test]
+    fn v520_start_defaults_and_cli_overrides() {
+        // Bare persistent server gets durable_commit=on, result_cache=off
+        let mut persistent = Config::default();
+        let no_flags = PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: None,
+            durable: None,
+            result_cache: None,
+        };
+        no_flags.apply_to_config(&mut persistent, false);
+        assert!(persistent.storage.durable_commit);
+        assert_eq!(persistent.performance.result_cache_max_bytes, 0);
+        assert!(durability_contract(&persistent).contains("storage.durable_commit=on"));
+        assert!(durability_contract(&persistent).ends_with("result_cache=off"));
+
+        // Explicit --profile fast sets durable_commit=off; --durable flips it back on
+        let mut profiled = Config::default();
+        let fast_profile = PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: Some(heliosdb_nano::config::ProfileConfig::Fast),
+            durable: None,
+            result_cache: Some(true),
+        };
+        fast_profile.apply_to_config(&mut profiled, false);
+        assert!(!profiled.storage.durable_commit);
+        assert!(profiled.performance.result_cache_max_bytes > 0);
+        assert!(durability_contract(&profiled).ends_with("result_cache=on"));
+
+        // Daemon forwarding + fast-ingest alias
+        let parsed = Cli::try_parse_from([
+            "nano",
+            "start",
+            "--profile",
+            "fast-ingest",
+            "--durable",
+            "--result-cache",
+        ])
+        .unwrap();
+        let Commands::Start {
+            profile,
+            durable,
+            no_durable,
+            result_cache,
+            no_result_cache,
+            ..
+        } = parsed.command
+        else {
+            panic!("expected start");
+        };
+        assert_eq!(profile, Some(CliProfileArg::FastIngest));
+        assert!(durable && !no_durable && result_cache && !no_result_cache);
+        let perf_args = PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: profile.map(Into::into),
+            durable: Some(durable),
+            result_cache: Some(result_cache),
+        };
+        let mut forwarded = Vec::new();
+        perf_args.push_cli_args(&mut forwarded);
+        assert_eq!(forwarded, ["--profile", "fast_ingest", "--durable", "--result-cache"]);
+
+        // Conflicting pairs must fail
+        assert!(Cli::try_parse_from(["nano", "start", "--durable", "--no-durable"]).is_err());
+        assert!(Cli::try_parse_from(["nano", "start", "--result-cache", "--no-result-cache"]).is_err());
+
+        // Workload deployment profiles + precedence over profile defaults
+        let mut oltp_cfg = Config::default();
+        let oltp_args = PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: Some(heliosdb_nano::config::ProfileConfig::Oltp),
+            durable: None,
+            result_cache: None,
+        };
+        oltp_args.apply_to_config(&mut oltp_cfg, false);
+        assert!(oltp_cfg.storage.durable_commit);
+        assert_eq!(oltp_cfg.storage.cache_size, 1024 * 1024 * 1024);
+        assert_eq!(oltp_cfg.performance.result_cache_max_bytes, 0);
+        assert_eq!(oltp_cfg.server.max_connections, 256);
+
+        // --max-connections CLI flag applied after performance_args beats oltp's 256
+        let policy_override = ConnectionPolicyArgs {
+            max_connections: Some(500),
+            authentication_timeout: None,
+            idle_session_timeout: None,
+            idle_in_transaction_session_timeout: None,
+            tcp_keepalives_idle: None,
+            tcp_keepalives_interval: None,
+            tcp_keepalives_count: None,
+            max_connections_warn_percent: None,
+            admin_socket: None,
+            pg_socket_mode: None,
+            mysql_socket_mode: None,
+        };
+        policy_override.apply_to(&mut oltp_cfg.server);
+        assert_eq!(oltp_cfg.server.max_connections, 500);
+
+        // --profile read_heavy enables 64 MiB result cache on persistent server,
+        // and --no-result-cache overrides it cleanly
+        let mut read_heavy_cfg = Config::default();
+        PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: Some(heliosdb_nano::config::ProfileConfig::ReadHeavy),
+            durable: None,
+            result_cache: None,
+        }
+        .apply_to_config(&mut read_heavy_cfg, false);
+        assert_eq!(read_heavy_cfg.performance.result_cache_max_bytes, 64 * 1024 * 1024);
+        assert_eq!(read_heavy_cfg.server.max_connections, 256);
+        let mut read_heavy_no_rc = Config::default();
+        PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: Some(heliosdb_nano::config::ProfileConfig::ReadHeavy),
+            durable: None,
+            result_cache: Some(false),
+        }
+        .apply_to_config(&mut read_heavy_no_rc, false);
+        assert_eq!(read_heavy_no_rc.performance.result_cache_max_bytes, 0);
+
+        // --profile analytics sets join_memory_limit_mb = 4096; CLI flag beats it
+        let mut analytics_cfg = Config::default();
+        PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: Some(heliosdb_nano::config::ProfileConfig::Analytics),
+            durable: None,
+            result_cache: None,
+        }
+        .apply_to_config(&mut analytics_cfg, false);
+        assert_eq!(analytics_cfg.performance.join_memory_limit_mb, 4096);
+        let mut analytics_cli_override = Config::default();
+        PerformanceArgs {
+            join_memory_limit_mb: Some(2048),
+            profile: Some(heliosdb_nano::config::ProfileConfig::Analytics),
+            durable: None,
+            result_cache: None,
+        }
+        .apply_to_config(&mut analytics_cli_override, false);
+        assert_eq!(analytics_cli_override.performance.join_memory_limit_mb, 2048);
+
+        // --profile edge & --profile vector
+        let mut edge_cfg = Config::default();
+        PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: Some(heliosdb_nano::config::ProfileConfig::Edge),
+            durable: None,
+            result_cache: None,
+        }
+        .apply_to_config(&mut edge_cfg, false);
+        assert_eq!(edge_cfg.storage.cache_size, 64 * 1024 * 1024);
+        assert_eq!(edge_cfg.storage.version_retention.as_deref(), Some("24h"));
+        assert_eq!(edge_cfg.server.max_connections, 64);
+
+        let mut vec_cfg = Config::default();
+        PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: Some(heliosdb_nano::config::ProfileConfig::Vector),
+            durable: None,
+            result_cache: None,
+        }
+        .apply_to_config(&mut vec_cfg, false);
+        assert_eq!(vec_cfg.vector.hnsw_m, 32);
+        assert_eq!(vec_cfg.vector.hnsw_ef_construction, 400);
+
+        // HELIOSDB_PROFILE fallback and --profile precedence
+        assert_eq!(
+            resolve_profile_arg(Some(CliProfileArg::Oltp), Some(std::ffi::OsStr::new("edge"))).unwrap(),
+            Some(heliosdb_nano::config::ProfileConfig::Oltp)
+        );
+        assert_eq!(
+            resolve_profile_arg(None, Some(std::ffi::OsStr::new("web"))).unwrap(),
+            Some(heliosdb_nano::config::ProfileConfig::ReadHeavy)
+        );
+        assert_eq!(
+            resolve_profile_arg(None, Some(std::ffi::OsStr::new("  "))).unwrap(),
+            None
+        );
+        assert!(resolve_profile_arg(None, Some(std::ffi::OsStr::new("bogus"))).is_err());
+
+        // `config profiles` subcommand parsing & output rendering
+        assert!(matches!(
+            Cli::try_parse_from(["nano", "config", "profiles", "--json"]).unwrap().command,
+            Commands::Config {
+                command: ConfigCommand::Profiles { json: true, toml: None }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["nano", "config", "profiles", "--toml", "rag"]).unwrap().command,
+            Commands::Config {
+                command: ConfigCommand::Profiles {
+                    json: false,
+                    toml: Some(CliProfileArg::Vector)
+                }
+            }
+        ));
+        let table = render_config_profiles_table();
+        let json_vals = render_config_profiles_json();
+        let arr = json_vals.as_array().expect("json array");
+        assert_eq!(arr.len(), heliosdb_nano::config::ProfileConfig::ALL.len());
+        for p in heliosdb_nano::config::ProfileConfig::ALL {
+            assert!(table.contains(p.as_str()), "table missing {}", p.as_str());
         }
     }
 }

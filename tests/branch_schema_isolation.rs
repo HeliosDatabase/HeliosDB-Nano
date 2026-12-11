@@ -1268,7 +1268,10 @@ fn merge_after_main_truncated_brings_back_only_the_branchs_changes() {
         );
         db.execute("USE BRANCH main").unwrap();
         db.execute("TRUNCATE TABLE orders").unwrap();
-        db.execute("MERGE BRANCH r INTO main").unwrap();
+        let err = db.execute("MERGE BRANCH r INTO main").unwrap_err();
+        assert!(err.to_string().contains("1 conflicting row(s)"), "[{family:?}] {err}");
+        db.execute("MERGE BRANCH r INTO main WITH (strategy = 'source_wins')")
+            .unwrap();
         assert_eq!(order_rows(&db, family), vec![usd(1, 11)], "[{family:?}]");
     }
 }

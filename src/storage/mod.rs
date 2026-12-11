@@ -24,6 +24,7 @@ pub(crate) mod branch_freeze;
 // a table on a branch. An ordinary module (it used to be a `#[path]` child of
 // `engine`), so the write-gate funnel scan checks its writes like any other.
 pub(crate) mod branch_view;
+mod branch_worker;
 mod catalog;
 pub mod catalog_history;
 pub mod commit_bus;
@@ -145,12 +146,15 @@ pub mod parallel_filter;
 pub mod speculative_filter;
 
 pub use branch::{
-    BranchCloseGuard, BranchDrainState, BranchDrains, BranchExclusiveGuard, BranchHold, BranchId, BranchManager,
-    BranchMetadata, BranchOptions, BranchRegistry, BranchState, BranchStats, BranchTransaction, GitLinkMetadata,
-    MergeConflict, MergeResult, MergeStrategy, BRANCH_DRAIN_TIMEOUT, GIT_COMMIT_PREFIX, GIT_CONFIG_KEY,
-    GIT_DDL_HISTORY_PREFIX, GIT_LINK_PREFIX, GIT_PR_PREFIX, GIT_SCHEMA_SNAPSHOT_PREFIX,
+    BranchCloseGuard, BranchDrainState, BranchDrains, BranchExclusiveGuard, BranchHold, BranchId,
+    BranchLiveStorageStats, BranchManager, BranchMetadata, BranchOptions, BranchRegistry, BranchState, BranchStats,
+    BranchStorageMode, BranchStorageTelemetry, BranchTransaction, GitLinkMetadata, MergeConflict, MergeResult,
+    MergeStrategy, BRANCH_CREATED_AT_UNIX_MS, BRANCH_DETACH_RATE_LIMIT_MB_SEC, BRANCH_DETACH_STATE,
+    BRANCH_DETACH_TABLES, BRANCH_DETACH_WAIT, BRANCH_DRAIN_TIMEOUT, BRANCH_EPHEMERAL_EXPIRED_HORIZON,
+    BRANCH_EXPIRES_AT_UNIX_MS, BRANCH_HYDRATE_THRESHOLD_ROWS, BRANCH_LABEL, BRANCH_MVCC_FORK_TS,
+    BRANCH_STORAGE_MODE, GIT_COMMIT_PREFIX, GIT_CONFIG_KEY, GIT_DDL_HISTORY_PREFIX, GIT_LINK_PREFIX,
+    GIT_PR_PREFIX, GIT_SCHEMA_SNAPSHOT_PREFIX,
 };
-pub use branch::{BRANCH_CREATED_AT_UNIX_MS, BRANCH_EXPIRES_AT_UNIX_MS, BRANCH_LABEL};
 pub(crate) use branch_view::OverlayCacheScope;
 pub use branch_view::{
     branch_row_key, branch_tombstone_key, BranchArbitration, BranchKeyClaim, BranchStagedWrites, BranchUniqueConflict,

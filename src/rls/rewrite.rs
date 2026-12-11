@@ -1104,6 +1104,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::AlterTableMulti { .. }
             | sql::LogicalPlan::CreateBranch { .. }
             | sql::LogicalPlan::DropBranch { .. }
+            | sql::LogicalPlan::AlterBranch { .. }
             | sql::LogicalPlan::MergeBranch { .. }
             | sql::LogicalPlan::UseBranch { .. }
             | sql::LogicalPlan::ShowBranches

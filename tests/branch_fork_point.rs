@@ -259,23 +259,50 @@ fn mains_later_writes_do_not_show_on_a_branch() {
     }
 }
 
-/// A row the branch changed itself is not overwritten by a later copy; a row main wrote
-/// twice is frozen once, as it was at the fork.
+/// Default MVCC branches avoid eager copy-on-parent-write altogether (`bfrz:` stays
+/// empty); with `time_travel_enabled = false`, the fallback eager hook freezes each row
+/// the child hasn't modified once as of the fork.
 #[test]
 fn a_row_is_frozen_once_as_it_was_at_the_fork() {
-    let db = EmbeddedDatabase::new_in_memory().unwrap();
-    seed(&db);
-    fork(&db, "r");
-    db.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
-    db.execute("UPDATE t SET v = 12 WHERE id = 1").unwrap();
-    on(&db, "r", Family::Text, "UPDATE t SET v = 200 WHERE id = 2", &[]);
-    db.execute("UPDATE t SET v = 21 WHERE id = 2").unwrap();
-    assert_eq!(
-        pairs(&rows_on(&db, "r", Family::Text, "SELECT id, v FROM t")),
-        vec![(1, 10), (2, 200), (3, 30)]
-    );
-    let id = branch_id(&db, "r");
-    assert_eq!(keys_with_prefix(&db, &format!("bfrz:{id}:t:")).len(), 1, "row 1 only");
+    // 1. Default Zero-Hook MVCC mode: zero freeze runs, zero `bfrz:` copies, full isolation.
+    {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        seed(&db);
+        fork(&db, "r");
+        let before = db.storage.write_gate().debug_freeze_runs();
+        db.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+        db.execute("UPDATE t SET v = 12 WHERE id = 1").unwrap();
+        on(&db, "r", Family::Text, "UPDATE t SET v = 200 WHERE id = 2", &[]);
+        db.execute("UPDATE t SET v = 21 WHERE id = 2").unwrap();
+        assert_eq!(
+            pairs(&rows_on(&db, "r", Family::Text, "SELECT id, v FROM t")),
+            vec![(1, 10), (2, 200), (3, 30)]
+        );
+        let id = branch_id(&db, "r");
+        assert_eq!(keys_with_prefix(&db, &format!("bfrz:{id}:t:")).len(), 0);
+        assert_eq!(db.storage.write_gate().debug_freeze_runs(), before);
+    }
+
+    // 2. Fallback eager freeze (`time_travel_enabled = false`): freezes untouched row 1 once.
+    {
+        let mut config = Config::in_memory();
+        config.storage.time_travel_enabled = false;
+        let db = EmbeddedDatabase::with_config(config).unwrap();
+        seed(&db);
+        fork(&db, "r");
+        let before = db.storage.write_gate().debug_freeze_runs();
+        db.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+        db.execute("UPDATE t SET v = 12 WHERE id = 1").unwrap();
+        on(&db, "r", Family::Text, "UPDATE t SET v = 200 WHERE id = 2", &[]);
+        db.execute("UPDATE t SET v = 21 WHERE id = 2").unwrap();
+        assert_eq!(
+            pairs(&rows_on(&db, "r", Family::Text, "SELECT id, v FROM t")),
+            vec![(1, 10), (2, 200), (3, 30)]
+        );
+        let id = branch_id(&db, "r");
+        assert_eq!(keys_with_prefix(&db, &format!("bfrz:{id}:t:")).len(), 1, "row 1 only");
+        assert!(db.storage.write_gate().debug_freeze_runs() > before);
+    }
 }
 
 /// A statement that writes a row twice in one batch: one copy, the pre-image.
@@ -3339,12 +3366,11 @@ fn the_open_keeps_the_keys_of_an_unfinished_merge() {
 // The cost
 // ---------------------------------------------------------------------------
 
-/// With no live branch a write takes the gate's one load and never reaches the hook;
-/// the first branch brings it in, and the last one takes it out again.
+/// With no branch (or only Zero-Hook MVCC main-parented branches), main's write path
+/// never enters the freeze hook; a child branch of a branch or eager mode brings it in,
+/// and dropping/merging takes it out again.
 #[test]
 fn no_branch_no_hook() {
-    let db = EmbeddedDatabase::new_in_memory().unwrap();
-    let runs = || db.storage.write_gate().debug_freeze_runs();
     let writes = |db: &EmbeddedDatabase| {
         db.execute("INSERT INTO c VALUES (1, 1)").unwrap();
         db.execute("UPDATE c SET v = 2 WHERE id = 1").unwrap();
@@ -3353,25 +3379,62 @@ fn no_branch_no_hook() {
         db.execute("COMMIT").unwrap();
         db.execute("DELETE FROM c WHERE id = 1").unwrap();
     };
-    db.execute("CREATE TABLE c (id INT PRIMARY KEY, v INT)").unwrap();
-    writes(&db);
-    assert_eq!(runs(), 0, "a store that never had a branch");
 
-    fork(&db, "r");
-    let before = runs();
-    writes(&db);
-    assert!(runs() > before, "with a live child it is the funnel");
+    // 1. Default Zero-Hook MVCC mode: main stays hook-free across main-parented branches,
+    //    only activating the write-gate hook when a sub-branch of a branch exists.
+    {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        let runs = || db.storage.write_gate().debug_freeze_runs();
+        db.execute("CREATE TABLE c (id INT PRIMARY KEY, v INT)").unwrap();
+        writes(&db);
+        assert_eq!(runs(), 0, "a store that never had a branch");
 
-    db.execute("DROP BRANCH r").unwrap();
-    let after = runs();
-    writes(&db);
-    assert_eq!(runs(), after, "and out again with the last one");
+        fork(&db, "r");
+        writes(&db);
+        assert_eq!(runs(), 0, "main-parented MVCC branch stays Zero-Hook");
 
-    fork(&db, "m");
-    db.execute("MERGE BRANCH m INTO main").unwrap();
-    let merged = runs();
-    writes(&db);
-    assert_eq!(runs(), merged, "a merged branch is written by nobody");
+        db.execute("CREATE BRANCH child FROM r AS OF NOW").unwrap();
+        let before = runs();
+        on(&db, "r", Family::Text, "INSERT INTO c VALUES (2, 2)", &[]);
+        on(&db, "r", Family::Text, "UPDATE c SET v = 3 WHERE id = 2", &[]);
+        on(&db, "r", Family::Text, "DELETE FROM c WHERE id = 2", &[]);
+        assert!(runs() > before, "grandchild branch activates write-gate freeze hook");
+
+        db.execute("DROP BRANCH child").unwrap();
+        let after = runs();
+        writes(&db);
+        assert_eq!(runs(), after, "back to Zero-Hook once grandchild is dropped");
+        db.execute("DROP BRANCH r").unwrap();
+        assert_eq!(runs(), after);
+    }
+
+    // 2. Fallback eager mode (`time_travel_enabled = false`): main activates the hook for
+    //    direct children and drops it on DROP/MERGE.
+    {
+        let mut config = Config::in_memory();
+        config.storage.time_travel_enabled = false;
+        let db = EmbeddedDatabase::with_config(config).unwrap();
+        let runs = || db.storage.write_gate().debug_freeze_runs();
+        db.execute("CREATE TABLE c (id INT PRIMARY KEY, v INT)").unwrap();
+        writes(&db);
+        assert_eq!(runs(), 0, "a store that never had a branch");
+
+        fork(&db, "r");
+        let before = runs();
+        writes(&db);
+        assert!(runs() > before, "with a live eager child it is the funnel");
+
+        db.execute("DROP BRANCH r").unwrap();
+        let after = runs();
+        writes(&db);
+        assert_eq!(runs(), after, "and out again with the last one");
+
+        fork(&db, "m");
+        db.execute("MERGE BRANCH m INTO main").unwrap();
+        let merged = runs();
+        writes(&db);
+        assert_eq!(runs(), merged, "a merged branch is written by nobody");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3482,5 +3545,176 @@ fn an_anchor_after_a_rename_is_accepted_after_a_reopen() {
     assert_eq!(
         pairs(&rows_on(&db, "after", Family::Text, "SELECT id, v FROM big")),
         vec![(1, 10)]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Hook MVCC branch coverage (ART deltas, grandchild freeze, VersionGC, reopen)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mvcc_branch_indexed_lookup_handles_post_fork_key_moving_update_and_delete() {
+    for family in FAMILIES {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute("CREATE TABLE idx_t (id INT PRIMARY KEY, code INT UNIQUE, v TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO idx_t VALUES (1, 101, 'a'), (2, 102, 'b'), (3, 103, 'c')")
+            .unwrap();
+        fork(&db, "r");
+
+        // Post-fork key-moving UPDATE (moves PK & UNIQUE) and DELETE on main.
+        ok(&db, family, "UPDATE idx_t SET id = $1, code = $2 WHERE id = $3", &[i(10), i(999), i(1)]);
+        ok(&db, family, "DELETE FROM idx_t WHERE id = $1", &[i(2)]);
+        ok(&db, family, "INSERT INTO idx_t VALUES ($1, $2, 'd')", &[i(4), i(104)]);
+
+        // Probe by old PK and old UNIQUE key on branch -> must still find (1, 101) and (2, 102)!
+        assert_eq!(
+            rows_on(&db, "r", family, "SELECT id, code FROM idx_t WHERE id = 1")
+                .iter()
+                .map(|r| (int(r.values.first()), int(r.values.get(1))))
+                .collect::<Vec<_>>(),
+            vec![(1, 101)],
+            "[{family:?}] moved PK still resolved on branch"
+        );
+        assert_eq!(
+            rows_on(&db, "r", family, "SELECT id, code FROM idx_t WHERE code = 102")
+                .iter()
+                .map(|r| (int(r.values.first()), int(r.values.get(1))))
+                .collect::<Vec<_>>(),
+            vec![(2, 102)],
+            "[{family:?}] deleted UNIQUE key still resolved on branch"
+        );
+        // Key inserted/moved into on main after fork is NOT on branch.
+        assert!(rows_on(&db, "r", family, "SELECT id FROM idx_t WHERE id = 10").is_empty());
+        assert!(rows_on(&db, "r", family, "SELECT id FROM idx_t WHERE code = 999").is_empty());
+        assert!(rows_on(&db, "r", family, "SELECT id FROM idx_t WHERE code = 104").is_empty());
+
+        // Branch can claim the post-fork main key (999) and is blocked on old key (102).
+        on(&db, "r", family, "INSERT INTO idx_t VALUES ($1, $2, 'br')", &[i(10), i(999)]);
+        let dup = db
+            .with_request_branch_scope("r", || {
+                exec(&db, family, "INSERT INTO idx_t VALUES ($1, $2, 'dup')", &[i(20), i(102)])
+            })
+            .expect_err("deleted-on-main key 102 is still taken on branch");
+        assert!(dup.to_string().contains("Duplicate key"), "[{family:?}] {dup}");
+    }
+}
+
+#[test]
+fn grandchild_of_mvcc_branch_freezes_parents_fork_point() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    seed(&db);
+    fork(&db, "b1");
+
+    // Mutate main after b1 forked: main now has (1, 999), (2, 888).
+    db.execute("UPDATE t SET v = 999 WHERE id = 1").unwrap();
+    db.execute("UPDATE t SET v = 888 WHERE id = 2").unwrap();
+
+    // Fork grandchild b2 from b1, then mutate b1.
+    db.execute("CREATE BRANCH b2 FROM b1 AS OF NOW").unwrap();
+    on(&db, "b1", Family::Text, "UPDATE t SET v = 100 WHERE id = 1", &[]);
+    on(&db, "b1", Family::Text, "DELETE FROM t WHERE id = 2", &[]);
+
+    assert_eq!(
+        pairs(&rows_on(&db, "b2", Family::Text, "SELECT id, v FROM t")),
+        vec![(1, 10), (2, 20), (3, 30)],
+        "b2 must freeze b1's fork-point image (main AS OF b1.fork_ts), not live main or b1's new writes"
+    );
+    assert_eq!(
+        pairs(&rows_on(&db, "b1", Family::Text, "SELECT id, v FROM t")),
+        vec![(1, 100), (3, 30)]
+    );
+    assert_eq!(
+        pairs(&rows(&db, Family::Text, "SELECT id, v FROM t")),
+        vec![(1, 999), (2, 888), (3, 30)]
+    );
+}
+
+#[test]
+fn version_gc_lazily_materializes_mvcc_branch_before_horizon_advance() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.storage.path = Some(dir.path().to_path_buf());
+    config.storage.memory_only = false;
+    config.storage.version_retention = Some("1s".to_string());
+    config.storage.version_gc_interval_secs = Some(0);
+    let db = EmbeddedDatabase::with_config(config).unwrap();
+
+    seed(&db);
+    fork(&db, "r");
+    let r_id = branch_id(&db, "r");
+    assert!(db.storage.get_branch("r").unwrap().mvcc_fork_ts().is_some());
+
+    // Mutate main via transactional commits so full `v:`/`v_idx:` chains exist before GC.
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+    db.execute("DELETE FROM t WHERE id = 2").unwrap();
+    db.execute("INSERT INTO t VALUES (4, 40)").unwrap();
+    db.execute("COMMIT").unwrap();
+    on(&db, "r", Family::Text, "UPDATE t SET v = 300 WHERE id = 3", &[]);
+
+    assert_eq!(
+        keys_with_prefix(&db, &format!("bfrz:{r_id}:t:")).len(),
+        0,
+        "before VersionGc, Zero-Hook MVCC keeps bfrz empty"
+    );
+
+    // Wait past retention window and advance snapshots so VersionGc horizon passes r's fork_ts.
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE t SET v = 12 WHERE id = 1").unwrap();
+    db.execute("COMMIT").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    let collected = db.vacuum_versions().unwrap();
+    assert!(collected > 0, "VersionGc must collect old main versions past retention");
+    assert!(
+        db.storage.get_branch("r").unwrap().mvcc_fork_ts().is_none(),
+        "lazy migration must clear mvcc_fork_ts before horizon advances past fork"
+    );
+    assert!(
+        !keys_with_prefix(&db, &format!("bfrz:{r_id}:t:")).is_empty(),
+        "lazy migration must materialize forked deltas into bfrz"
+    );
+
+    // Branch r still reads exact fork-point rows + its own update, and merges cleanly.
+    assert_eq!(
+        pairs(&rows_on(&db, "r", Family::Text, "SELECT id, v FROM t")),
+        vec![(1, 10), (2, 20), (3, 300)]
+    );
+    db.execute("MERGE BRANCH r INTO main WITH (strategy = 'source_wins')")
+        .unwrap();
+    assert_eq!(
+        pairs(&rows(&db, Family::Text, "SELECT id, v FROM t")),
+        vec![(1, 12), (3, 300), (4, 40)],
+        "bfrz-marked copies do not overwrite main's rows 1/2/4 during merge; only r's change on row 3 lands"
+    );
+}
+
+#[test]
+fn mvcc_branch_reopen_keeps_zero_hook_and_fork_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path());
+        seed(&db);
+        fork(&db, "r");
+        let before = db.storage.write_gate().debug_freeze_runs();
+        db.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+        assert_eq!(db.storage.write_gate().debug_freeze_runs(), before);
+    }
+    let db = on_disk(dir.path());
+    assert!(db.storage.get_branch("r").unwrap().mvcc_fork_ts().is_some());
+    let before = db.storage.write_gate().debug_freeze_runs();
+    assert_eq!(before, 0, "reopen with only Zero-Hook MVCC branches keeps freeze inactive");
+    db.execute("UPDATE t SET v = 22 WHERE id = 2").unwrap();
+    db.execute("INSERT INTO t VALUES (4, 40)").unwrap();
+    assert_eq!(db.storage.write_gate().debug_freeze_runs(), before);
+    assert_eq!(
+        pairs(&rows_on(&db, "r", Family::Text, "SELECT id, v FROM t")),
+        vec![(1, 10), (2, 20), (3, 30)]
+    );
+    assert_eq!(
+        pairs(&rows(&db, Family::Text, "SELECT id, v FROM t")),
+        vec![(1, 11), (2, 22), (3, 30), (4, 40)]
     );
 }

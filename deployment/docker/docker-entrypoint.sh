@@ -37,6 +37,10 @@
 #     (--allow-insecure-http does not cover authenticated traffic), so widen it
 #     only behind a TLS terminator.
 #
+#   * Workload profile. When no `--profile` flag is given and HELIOSDB_PROFILE
+#     is set (e.g. `oltp`, `read_heavy`, `analytics`, `vector`, `agent`,
+#     `edge`, `fast`, `fast_ingest`), the entrypoint appends `--profile $HELIOSDB_PROFILE`.
+#
 #   * TLS. When no `--tls-cert` flag is given, a self-signed certificate is
 #     generated once under $HELIOSDB_TLS_DIR (default /data/tls) and the server
 #     offers TLS, so `sslmode=require` works out of the box. Bring your own
@@ -70,7 +74,7 @@ for arg in "$@"; do
 done
 
 # ── inspect the `start` arguments ─────────────────────────────────────────
-has_auth=0; has_password=0; has_literal_password=0; has_tls=0; has_http_listen=0; has_listen=0
+has_auth=0; has_password=0; has_literal_password=0; has_tls=0; has_http_listen=0; has_listen=0; has_profile=0
 listen=""; memory=0; data_dir=""
 prev=""
 for arg in "$@"; do
@@ -84,6 +88,7 @@ for arg in "$@"; do
     --password-file|--password-file=*) has_password=1 ;;
     --tls-cert|--tls-cert=*) has_tls=1 ;;
     --http-listen|--http-listen=*) has_http_listen=1 ;;
+    --profile|--profile=*) has_profile=1 ;;
     --listen) has_listen=1 ;;
     --listen=*) has_listen=1; listen="${arg#--listen=}" ;;
     --data-dir=*) data_dir="${arg#--data-dir=}" ;;
@@ -91,6 +96,10 @@ for arg in "$@"; do
   esac
   prev="$arg"
 done
+
+if [ "$has_profile" -eq 0 ] && [ -n "${HELIOSDB_PROFILE:-}" ]; then
+  set -- "$@" --profile "$HELIOSDB_PROFILE"
+fi
 
 if [ "$has_literal_password" -eq 1 ]; then
   echo "entrypoint: warning: --password puts the value on the command line, where 'ps' and 'docker inspect' can read it. Prefer HELIOSDB_PASSWORD_FILE (a Docker secret) or HELIOSDB_PASSWORD." >&2

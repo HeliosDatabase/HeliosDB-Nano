@@ -512,6 +512,100 @@ pub const BRANCH_EXPIRES_AT_UNIX_MS: &str = "expires_at_unix_ms";
 /// v10.7: the metadata key of a branch's free-text label.
 pub const BRANCH_LABEL: &str = "label";
 
+/// Metadata key storing a Zero-Hook MVCC child branch's fork timestamp on `main`.
+pub const BRANCH_MVCC_FORK_TS: &str = "mvcc_fork_ts";
+
+/// Metadata key storing the branch's storage mode (`soft`, `hard`, `eager`, `adaptive`, `ephemeral`).
+pub const BRANCH_STORAGE_MODE: &str = "branch_mode";
+
+/// Metadata key storing `adaptive` mode's post-fork changed row threshold before hydrating a table.
+pub const BRANCH_HYDRATE_THRESHOLD_ROWS: &str = "hydrate_threshold_rows";
+
+/// Metadata key storing a comma-separated table filter for partial `hard` / `DETACH TABLE` isolation.
+pub const BRANCH_DETACH_TABLES: &str = "detach_tables";
+
+/// Metadata key storing per-branch background detach throughput limit in MiB/s (`0` = unlimited).
+pub const BRANCH_DETACH_RATE_LIMIT_MB_SEC: &str = "detach_rate_limit_mb_sec";
+
+/// Metadata key marking synchronous `CREATE HARD BRANCH ... WITH (detach_wait = true)`.
+pub const BRANCH_DETACH_WAIT: &str = "detach_wait";
+
+/// Metadata key tracking background detach lifecycle state (`queued`, `detaching`, `detached`, `partial`).
+pub const BRANCH_DETACH_STATE: &str = "detach_state";
+
+/// Metadata key set (`"1"`) when an `ephemeral` branch passes `VersionGc` low watermark without rescue materialization.
+pub const BRANCH_EPHEMERAL_EXPIRED_HORIZON: &str = "ephemeral_horizon_expired";
+
+/// RocksDB key prefix persisting each branch's live byte high-water mark (`branch:hwm:{branch_id}`).
+pub const BRANCH_HWM_PREFIX: &str = "branch:hwm:";
+
+/// RocksDB key prefix persisting each branch's commit count (`branch:cnt:{branch_id}`).
+pub const BRANCH_CNT_PREFIX: &str = "branch:cnt:";
+
+/// Per-branch storage mode controlling parent write hooks, branch scan work, and deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchStorageMode {
+    /// Zero-hook MVCC fork-point branching (`mvcc` alias). Zero parent write overhead.
+    #[default]
+    Soft,
+    /// Background full-copy detachment (`detached` alias). Zero parent hooks + zero shared reads once detached.
+    Hard,
+    /// Cached copy-on-parent-write (`eager_cow` alias). Native branch scan speed with untouched deduplication.
+    Eager,
+    /// Zero-hook MVCC fork with read/churn-triggered per-table background hydration.
+    Adaptive,
+    /// Zero-hook MVCC TTL sandbox that expires cleanly at TTL or VersionGc horizon without materialization.
+    Ephemeral,
+}
+
+impl BranchStorageMode {
+    /// Parse a user-facing verb or setting string (including canonical aliases).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "soft" | "mvcc" => Some(Self::Soft),
+            "hard" | "detached" => Some(Self::Hard),
+            "eager" | "eager_cow" => Some(Self::Eager),
+            "adaptive" => Some(Self::Adaptive),
+            "ephemeral" => Some(Self::Ephemeral),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name used in config, metadata, and views.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Soft => "soft",
+            Self::Hard => "hard",
+            Self::Eager => "eager",
+            Self::Adaptive => "adaptive",
+            Self::Ephemeral => "ephemeral",
+        }
+    }
+}
+
+/// Live overlay byte & row breakdown computed for a branch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BranchLiveStorageStats {
+    pub live_bytes: u64,
+    pub delta_bytes: u64,
+    pub frozen_bytes: u64,
+    pub modified_rows: u64,
+}
+
+/// Combined ad-hoc + persisted branch telemetry returned by `SHOW BRANCHES` and `hdb_branches`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchStorageTelemetry {
+    pub branch_mode: &'static str,
+    pub storage_status: String,
+    pub live_bytes: u64,
+    pub delta_bytes: Option<u64>,
+    pub frozen_bytes: Option<u64>,
+    pub hwm_bytes: u64,
+    pub modified_rows: Option<u64>,
+    pub commit_count: Option<u64>,
+}
+
 impl BranchMetadata {
     /// The wall-clock creation time, or `None` for a branch created before it
     /// was recorded (and for `main`). `created_at` itself is a logical counter
@@ -548,6 +642,79 @@ impl BranchMetadata {
             return false;
         }
         now_ms >= expires
+    }
+
+    /// Logical fork timestamp recorded when this branch opened in Zero-Hook MVCC mode.
+    pub fn mvcc_fork_ts(&self) -> Option<u64> {
+        self.options
+            .metadata
+            .get(BRANCH_MVCC_FORK_TS)
+            .and_then(|ts| ts.parse::<u64>().ok())
+    }
+
+    /// Effective branch storage mode recorded at fork or transition.
+    pub fn storage_mode(&self) -> BranchStorageMode {
+        if let Some(raw) = self.options.metadata.get(BRANCH_STORAGE_MODE) {
+            if let Some(mode) = BranchStorageMode::parse(raw) {
+                return mode;
+            }
+        }
+        if self.mvcc_fork_ts().is_some() {
+            BranchStorageMode::Soft
+        } else if self.parent_id.is_some() {
+            BranchStorageMode::Eager
+        } else {
+            BranchStorageMode::Soft
+        }
+    }
+
+    /// Per-branch `adaptive` hydration threshold override, if specified.
+    pub fn hydrate_threshold_rows(&self) -> Option<usize> {
+        self.options
+            .metadata
+            .get(BRANCH_HYDRATE_THRESHOLD_ROWS)
+            .and_then(|v| v.parse::<usize>().ok())
+    }
+
+    /// Optional subset of table names configured for selective detach.
+    pub fn detach_tables_filter(&self) -> Option<Vec<String>> {
+        let raw = self.options.metadata.get(BRANCH_DETACH_TABLES)?;
+        let tables: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!tables.is_empty()).then_some(tables)
+    }
+
+    /// Per-branch background detach throughput limit override in MiB/s.
+    pub fn detach_rate_limit_mb_sec(&self) -> Option<u64> {
+        self.options
+            .metadata
+            .get(BRANCH_DETACH_RATE_LIMIT_MB_SEC)
+            .and_then(|v| v.parse::<u64>().ok())
+    }
+
+    /// Whether `CREATE HARD BRANCH ...` requested synchronous detach completion.
+    pub fn detach_wait(&self) -> bool {
+        self.options
+            .metadata
+            .get(BRANCH_DETACH_WAIT)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on"))
+    }
+
+    /// Background detach progress state (`"queued"`, `"detaching"`, `"detached"`, `"partial"`).
+    pub fn detach_state(&self) -> Option<&str> {
+        self.options.metadata.get(BRANCH_DETACH_STATE).map(String::as_str)
+    }
+
+    /// True when an `ephemeral` branch outlived the VersionGc horizon without materializing.
+    pub fn is_ephemeral_horizon_expired(&self) -> bool {
+        self.options
+            .metadata
+            .get(BRANCH_EPHEMERAL_EXPIRED_HORIZON)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     }
 }
 
@@ -682,6 +849,34 @@ pub struct BranchManager {
 
     /// See [`Self::debug_catalog_listings`].
     catalog_listings: std::sync::atomic::AtomicU64,
+
+    /// Serializes read-modify-write metadata entry updates for existing branches.
+    meta_update_lock: parking_lot::Mutex<()>,
+
+    /// Per-branch runtime write generation, commit count, and cached live storage stats.
+    runtime_counters: dashmap::DashMap<BranchId, Arc<BranchRuntimeCounters>>,
+}
+
+struct BranchRuntimeCounters {
+    write_gen: std::sync::atomic::AtomicU64,
+    commit_count: std::sync::atomic::AtomicU64,
+    commit_loaded: std::sync::atomic::AtomicBool,
+    cached_stats: parking_lot::Mutex<(u64, Option<BranchLiveStorageStats>)>,
+    hwm_checked_gen: std::sync::atomic::AtomicU64,
+    peak_hwm_bytes: std::sync::atomic::AtomicU64,
+}
+
+impl Default for BranchRuntimeCounters {
+    fn default() -> Self {
+        Self {
+            write_gen: std::sync::atomic::AtomicU64::new(1),
+            commit_count: std::sync::atomic::AtomicU64::new(0),
+            commit_loaded: std::sync::atomic::AtomicBool::new(false),
+            cached_stats: parking_lot::Mutex::new((u64::MAX, None)),
+            hwm_checked_gen: std::sync::atomic::AtomicU64::new(0),
+            peak_hwm_bytes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
 }
 
 /// One batch of a level's reclaim, in keys.
@@ -711,6 +906,8 @@ impl BranchManager {
             drains: Arc::new(BranchDrains::default()),
             freeze: OnceLock::new(),
             catalog_listings: std::sync::atomic::AtomicU64::new(0),
+            meta_update_lock: parking_lot::Mutex::new(()),
+            runtime_counters: dashmap::DashMap::new(),
         })
     }
 
@@ -757,6 +954,8 @@ impl BranchManager {
             drains: Arc::new(BranchDrains::default()),
             freeze: OnceLock::new(),
             catalog_listings: std::sync::atomic::AtomicU64::new(0),
+            meta_update_lock: parking_lot::Mutex::new(()),
+            runtime_counters: dashmap::DashMap::new(),
         })
     }
 
@@ -793,20 +992,469 @@ impl BranchManager {
     }
 
     /// Sprinter 6bc4a4040eb7 (B4): every level the freeze hook must know at open, as
-    /// `(id, parent, live)`: Active, or merged with an unfinished merge, which an
-    /// `ABORT` puts back, are live; a merged one stays in its descendants' chains.
-    pub(crate) fn levels_for_freeze(&self) -> Result<Vec<(BranchId, BranchId, bool)>> {
+    /// `(id, parent, live, mvcc_fork_ts)`: Active, or merged with an unfinished merge,
+    /// which an `ABORT` puts back, are live; a merged one stays in its descendants' chains.
+    pub(crate) fn levels_for_freeze(
+        &self,
+        time_travel_enabled: bool,
+    ) -> Result<Vec<(BranchId, BranchId, bool, Option<u64>, bool)>> {
         let main_id = self.registry.read().main_branch;
         let unfinished = self.unfinished_merge_sources()?;
-        Ok(self
-            .list_branches_for_catalog()?
-            .into_iter()
-            .filter(|branch| branch.branch_id != main_id)
-            .map(|branch| {
-                let live = branch.state == BranchState::Active || unfinished.contains(&branch.branch_id);
-                (branch.branch_id, branch.parent_id.unwrap_or(main_id), live)
-            })
-            .collect())
+        let mut levels = Vec::new();
+        for branch in self.list_branches_for_catalog()? {
+            if branch.branch_id == main_id {
+                continue;
+            }
+            let live = branch.state == BranchState::Active || unfinished.contains(&branch.branch_id);
+            let parent = branch.parent_id.unwrap_or(main_id);
+            let mvcc_fork_ts = if parent == main_id && time_travel_enabled {
+                match branch.mvcc_fork_ts() {
+                    Some(ts) => {
+                        let has_fork = self
+                            .db
+                            .get_pinned(super::branch_catalog::branch_fork_key(branch.branch_id))
+                            .map_err(|e| Error::storage(format!("Get failed: {e}")))?
+                            .is_some();
+                        has_fork.then_some(ts)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let detached_no_freeze = parent == main_id
+                && (branch.detach_state() == Some("detached") || branch.is_ephemeral_horizon_expired());
+            levels.push((branch.branch_id, parent, live, mvcc_fork_ts, detached_no_freeze));
+        }
+        Ok(levels)
+    }
+
+    /// Return `branch_id`'s Zero-Hook MVCC fork timestamp when active and `main`-parented.
+    pub(crate) fn branch_mvcc_fork_ts(&self, branch_id: BranchId, time_travel_enabled: bool) -> Option<u64> {
+        if !time_travel_enabled {
+            return None;
+        }
+        let main_id = self.registry.read().main_branch;
+        let meta = self.get_branch_by_id(branch_id).ok()?;
+        if meta.parent_id != Some(main_id) {
+            return None;
+        }
+        let fork_ts = meta.mvcc_fork_ts()?;
+        let has_fork = self
+            .db
+            .get_pinned(super::branch_catalog::branch_fork_key(branch_id))
+            .ok()
+            .flatten()
+            .is_some();
+        has_fork.then_some(fork_ts)
+    }
+
+    /// Clear `BRANCH_MVCC_FORK_TS` once lazy materialization has transitioned this branch to eager overlays.
+    pub(crate) fn clear_branch_mvcc_fork_ts(&self, branch_id: BranchId) -> Result<()> {
+        self.update_branch_metadata_entries(branch_id, &[(BRANCH_MVCC_FORK_TS, None)])
+    }
+
+    /// Atomically update or remove entries in `BranchMetadata.options.metadata` for `branch_id`.
+    pub(crate) fn update_branch_metadata_entries(
+        &self,
+        branch_id: BranchId,
+        updates: &[(&str, Option<String>)],
+    ) -> Result<()> {
+        let _guard = self.meta_update_lock.lock();
+        let name = {
+            let registry = self.registry.read();
+            registry.get_name(branch_id).map(str::to_string)
+        };
+        let Some(name) = name else {
+            return Ok(());
+        };
+        let mut meta = match self.get_branch_by_name(&name) {
+            Ok(meta) if meta.branch_id == branch_id => meta,
+            _ => return Ok(()),
+        };
+        let mut changed = false;
+        for (key, value) in updates {
+            match value {
+                Some(v) => {
+                    if meta.options.metadata.get(*key).map(String::as_str) != Some(v.as_str()) {
+                        meta.options.metadata.insert((*key).to_string(), v.clone());
+                        changed = true;
+                    }
+                }
+                None => {
+                    if meta.options.metadata.remove(*key).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            let meta_key = encode_branch_meta_key(&meta.name);
+            let meta_value =
+                bincode::serialize(&meta).map_err(|e| Error::storage(format!("Failed to serialize metadata: {}", e)))?;
+            self.gate
+                .put(&self.db, &meta_key, &meta_value, None)
+                .map_err(|e| Error::storage(format!("Failed to save branch metadata: {}", e)))?;
+            self.metadata_cache.write().insert(branch_id, meta);
+        }
+        Ok(())
+    }
+
+    fn counters_for(&self, id: BranchId) -> Arc<BranchRuntimeCounters> {
+        if let Some(entry) = self.runtime_counters.get(&id) {
+            return Arc::clone(entry.value());
+        }
+        Arc::clone(
+            self.runtime_counters
+                .entry(id)
+                .or_insert_with(|| Arc::new(BranchRuntimeCounters::default()))
+                .value(),
+        )
+    }
+
+    /// Advance the write generation for `id` so the next telemetry query or HWM sweep refreshes it.
+    pub(crate) fn bump_branch_write_gen(&self, id: BranchId) {
+        self.counters_for(id)
+            .write_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn hwm_key(id: BranchId) -> Vec<u8> {
+        format!("{BRANCH_HWM_PREFIX}{id}").into_bytes()
+    }
+
+    fn commit_cnt_key(id: BranchId) -> Vec<u8> {
+        format!("{BRANCH_CNT_PREFIX}{id}").into_bytes()
+    }
+
+    /// Read durable peak live-byte HWM for `id` (`0` if unrecorded).
+    pub(crate) fn read_branch_hwm(&self, id: BranchId) -> u64 {
+        let Ok(Some(bytes)) = self.db.get_pinned(Self::hwm_key(id)) else {
+            return 0;
+        };
+        if let Ok(arr) = <[u8; 8]>::try_from(bytes.as_ref()) {
+            u64::from_le_bytes(arr)
+        } else {
+            0
+        }
+    }
+
+    fn maybe_persist_hwm(&self, id: BranchId, live_bytes: u64) -> u64 {
+        let counters = self.counters_for(id);
+        let in_mem_peak = counters
+            .peak_hwm_bytes
+            .fetch_max(live_bytes, std::sync::atomic::Ordering::AcqRel)
+            .max(live_bytes);
+        let stored = self.read_branch_hwm(id);
+        let peak = stored.max(in_mem_peak);
+        if peak > stored {
+            counters
+                .peak_hwm_bytes
+                .fetch_max(peak, std::sync::atomic::Ordering::AcqRel);
+            if self.gate.is_open() {
+                let _ = self.gate.put(&self.db, Self::hwm_key(id), peak.to_le_bytes(), None);
+            }
+        }
+        peak
+    }
+
+    /// Read durable commit count for `id`.
+    pub(crate) fn read_branch_commit_count(&self, id: BranchId) -> u64 {
+        let counters = self.counters_for(id);
+        if counters.commit_loaded.load(std::sync::atomic::Ordering::Acquire) {
+            return counters.commit_count.load(std::sync::atomic::Ordering::Acquire);
+        }
+        let disk = self
+            .db
+            .get_pinned(Self::commit_cnt_key(id))
+            .ok()
+            .flatten()
+            .and_then(|b| <[u8; 8]>::try_from(b.as_ref()).ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or(0);
+        let current = counters
+            .commit_count
+            .fetch_max(disk, std::sync::atomic::Ordering::AcqRel)
+            .max(disk);
+        counters
+            .commit_loaded
+            .store(true, std::sync::atomic::Ordering::Release);
+        current
+    }
+
+    /// Increment `id`'s commit counter and persist `branch:cnt:{id}`.
+    pub(crate) fn record_branch_commit(&self, id: BranchId) {
+        let main_id = self.registry.read().main_branch;
+        if id == main_id {
+            return;
+        }
+        let prev = self.read_branch_commit_count(id);
+        let counters = self.counters_for(id);
+        let next = counters
+            .commit_count
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .saturating_add(1)
+            .max(prev.saturating_add(1));
+        counters
+            .commit_count
+            .fetch_max(next, std::sync::atomic::Ordering::AcqRel);
+        if self.gate.is_open() {
+            let _ = self
+                .gate
+                .put(&self.db, Self::commit_cnt_key(id), next.to_le_bytes(), None);
+        }
+    }
+
+    #[inline]
+    fn effective_write_gen(&self, id: BranchId, main_id: BranchId) -> u64 {
+        if id == main_id {
+            self.current_timestamp()
+        } else {
+            let engine_id = self.freeze.get().map_or(0, |f| f.engine_id());
+            self.counters_for(id)
+                .write_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+                .wrapping_add(super::branch_view::branch_level_write_gen(engine_id, id))
+        }
+    }
+
+    /// Compute or return cached ad-hoc live storage statistics for branch `id`.
+    pub(crate) fn live_storage_stats(&self, id: BranchId) -> Result<BranchLiveStorageStats> {
+        let main_id = self.registry.read().main_branch;
+        let counters = self.counters_for(id);
+        let gen = self.effective_write_gen(id, main_id);
+        {
+            let guard = counters.cached_stats.lock();
+            if guard.0 == gen {
+                if let Some(stats) = guard.1 {
+                    return Ok(stats);
+                }
+            }
+        }
+        let stats = self.scan_branch_live_stats(id, main_id)?;
+        let mut guard = counters.cached_stats.lock();
+        if self.effective_write_gen(id, main_id) == gen {
+            *guard = (gen, Some(stats));
+        }
+        Ok(stats)
+    }
+
+    fn scan_branch_live_stats(&self, id: BranchId, main_id: BranchId) -> Result<BranchLiveStorageStats> {
+        if id == main_id {
+            let mut live_bytes = 0u64;
+            for prefix in [b"data:".as_slice(), b"col:".as_slice()] {
+                let iter = self.db.iterator_opt(
+                    rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward),
+                    super::time_travel::bounded_read_options(prefix),
+                );
+                for item in iter {
+                    let (key, val) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+                    if !key.starts_with(prefix) {
+                        break;
+                    }
+                    live_bytes = live_bytes.saturating_add((key.len() + val.len()) as u64);
+                }
+            }
+            return Ok(BranchLiveStorageStats {
+                live_bytes,
+                delta_bytes: 0,
+                frozen_bytes: 0,
+                modified_rows: 0,
+            });
+        }
+
+        let mut frozen_suffixes: HashSet<Vec<u8>> = HashSet::new();
+        let mut delta_suffixes: HashSet<Vec<u8>> = HashSet::new();
+        let mut live_bytes = 0u64;
+        let mut delta_bytes = 0u64;
+        let mut frozen_bytes = 0u64;
+
+        let bfrz_prefix = format!("bfrz:{id}:");
+        for item in self.db.iterator_opt(
+            rocksdb::IteratorMode::From(bfrz_prefix.as_bytes(), rocksdb::Direction::Forward),
+            super::time_travel::bounded_read_options(bfrz_prefix.as_bytes()),
+        ) {
+            let (key, val) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+            if !key.starts_with(bfrz_prefix.as_bytes()) {
+                break;
+            }
+            let kv_bytes = (key.len() + val.len()) as u64;
+            live_bytes = live_bytes.saturating_add(kv_bytes);
+            frozen_bytes = frozen_bytes.saturating_add(kv_bytes);
+            if let Some(suffix) = key.get(bfrz_prefix.len()..) {
+                frozen_suffixes.insert(suffix.to_vec());
+            }
+        }
+
+        for fam in ["bdata:", "bdel:"] {
+            let prefix = format!("{fam}{id}:");
+            for item in self.db.iterator_opt(
+                rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
+                super::time_travel::bounded_read_options(prefix.as_bytes()),
+            ) {
+                let (key, val) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+                if !key.starts_with(prefix.as_bytes()) {
+                    break;
+                }
+                let kv_bytes = (key.len() + val.len()) as u64;
+                live_bytes = live_bytes.saturating_add(kv_bytes);
+                let suffix = key.get(prefix.len()..).unwrap_or(&[]);
+                if frozen_suffixes.contains(suffix) {
+                    frozen_bytes = frozen_bytes.saturating_add(kv_bytes);
+                } else {
+                    delta_bytes = delta_bytes.saturating_add(kv_bytes);
+                    delta_suffixes.insert(suffix.to_vec());
+                }
+            }
+        }
+
+        for fam in ["bv:", "bmeta:", "bkey:"] {
+            let prefix = format!("{fam}{id}:");
+            for item in self.db.iterator_opt(
+                rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
+                super::time_travel::bounded_read_options(prefix.as_bytes()),
+            ) {
+                let (key, val) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+                if !key.starts_with(prefix.as_bytes()) {
+                    break;
+                }
+                live_bytes = live_bytes.saturating_add((key.len() + val.len()) as u64);
+            }
+        }
+
+        Ok(BranchLiveStorageStats {
+            live_bytes,
+            delta_bytes,
+            frozen_bytes,
+            modified_rows: delta_suffixes.len() as u64,
+        })
+    }
+
+    /// Recompute if needed and update durable `branch:hwm:{id}` for `id`.
+    pub(crate) fn refresh_branch_hwm(&self, id: BranchId) -> Result<u64> {
+        let main_id = self.registry.read().main_branch;
+        let stats = self.live_storage_stats(id)?;
+        let peak = self.maybe_persist_hwm(id, stats.live_bytes);
+        let counters = self.counters_for(id);
+        let gen = self.effective_write_gen(id, main_id);
+        counters
+            .hwm_checked_gen
+            .store(gen, std::sync::atomic::Ordering::Release);
+        Ok(peak)
+    }
+
+    /// Periodic sweep for background worker: warm live stats & track in-memory HWM
+    /// peak only for active child branches written since the last sweep (without
+    /// writing unprompted keys to the replicated default CF during quiescent periods).
+    pub(crate) fn refresh_stale_branch_hwms(&self) -> Result<()> {
+        let main_id = self.registry.read().main_branch;
+        let branches = self.list_branches()?;
+        for meta in branches {
+            let id = meta.branch_id;
+            if id == main_id {
+                continue;
+            }
+            let current_gen = self.effective_write_gen(id, main_id);
+            let counters = self.counters_for(id);
+            let checked_gen = counters.hwm_checked_gen.load(std::sync::atomic::Ordering::Acquire);
+            if current_gen != checked_gen {
+                let stats = self.live_storage_stats(id)?;
+                counters
+                    .peak_hwm_bytes
+                    .fetch_max(stats.live_bytes, std::sync::atomic::Ordering::AcqRel);
+                counters
+                    .hwm_checked_gen
+                    .store(current_gen, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    /// Inspect table isolation progress (`isolated_count`, `total_fork_tables`) for `id`.
+    fn inspect_branch_table_progress(&self, id: BranchId) -> (usize, usize) {
+        let total = super::branch_catalog::read_fork_record_from_db(&self.db, self.key_manager.as_deref(), id)
+            .ok()
+            .flatten()
+            .map_or(0, |f| f.len());
+        let mut isolated = 0usize;
+        let prefix = format!("bmeta:{id}:table:");
+        for item in self.db.iterator_opt(
+            rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
+            super::time_travel::bounded_read_options(prefix.as_bytes()),
+        ) {
+            let Ok((key, raw)) = item else { break };
+            if !key.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            let suffix_bytes = key.get(prefix.len()..).unwrap_or(&[]);
+            let table = String::from_utf8_lossy(suffix_bytes);
+            if let Ok(plain) = super::tde::open(self.key_manager.as_deref(), &raw) {
+                if let Ok(record) = super::branch_catalog::BranchTableRecord::decode(&table, &plain) {
+                    if record.isolated || matches!(record.state, super::branch_catalog::BranchTableState::Dropped) {
+                        isolated += 1;
+                    }
+                }
+            }
+        }
+        (isolated, total.max(isolated))
+    }
+
+    /// Full ad-hoc storage telemetry + HWM for `SHOW BRANCHES` and `hdb_branches`.
+    pub(crate) fn telemetry_for_branch(&self, meta: &BranchMetadata) -> Result<BranchStorageTelemetry> {
+        let id = meta.branch_id;
+        let main_id = self.registry.read().main_branch;
+        let stats = self.live_storage_stats(id)?;
+        let hwm_bytes = self.maybe_persist_hwm(id, stats.live_bytes);
+
+        if id == main_id {
+            return Ok(BranchStorageTelemetry {
+                branch_mode: "base",
+                storage_status: "base".to_string(),
+                live_bytes: stats.live_bytes,
+                delta_bytes: None,
+                frozen_bytes: None,
+                hwm_bytes,
+                modified_rows: None,
+                commit_count: None,
+            });
+        }
+
+        let mode = meta.storage_mode();
+        let (isolated_count, total_tables) = self.inspect_branch_table_progress(id);
+        let storage_status = if !matches!(meta.state, BranchState::Active) && stats.live_bytes == 0 {
+            "reclaimed".to_string()
+        } else if meta.is_ephemeral_horizon_expired() {
+            "expired_gc".to_string()
+        } else if matches!(meta.detach_state(), Some("detaching") | Some("queued")) {
+            format!("detaching({isolated_count}/{total_tables})")
+        } else if mode == BranchStorageMode::Hard
+            && (meta.detach_state() == Some("detached")
+                || (meta.mvcc_fork_ts().is_none() && total_tables > 0 && isolated_count >= total_tables))
+        {
+            "detached".to_string()
+        } else if meta.mvcc_fork_ts().is_some() {
+            if isolated_count > 0 {
+                format!("dedup_hydrated({isolated_count}/{total_tables})")
+            } else {
+                "dedup_mvcc".to_string()
+            }
+        } else if total_tables > 0 && isolated_count >= total_tables {
+            "detached".to_string()
+        } else {
+            "dedup_cow".to_string()
+        };
+
+        let commits = self.read_branch_commit_count(id);
+        Ok(BranchStorageTelemetry {
+            branch_mode: mode.as_str(),
+            storage_status,
+            live_bytes: stats.live_bytes,
+            delta_bytes: Some(stats.delta_bytes),
+            frozen_bytes: Some(stats.frozen_bytes),
+            hwm_bytes,
+            modified_rows: Some(stats.modified_rows),
+            commit_count: Some(commits),
+        })
     }
 
     /// A branch just left `Active` (dropped, or merged by a writer outside
@@ -1299,14 +1947,17 @@ impl BranchManager {
     /// caller knows nothing reads or writes the level any more. A prefix match on the
     /// decimal id and its `:`. Returns the keys deleted.
     pub(crate) fn reclaim_branch_keys(&self, id: BranchId) -> Result<u64> {
+        let _ = self.refresh_branch_hwm(id);
         let mut deleted = 0u64;
         for family in LEVEL_FAMILIES {
             deleted += self.delete_prefix_in_batches(format!("{family}{id}:").as_bytes())?;
         }
         if let Some(freeze) = self.freeze.get() {
+            freeze.forget_level(id);
             super::branch_view::forget_level(freeze.engine_id(), id);
             super::StorageEngine::forget_level_records(freeze.engine_id(), id);
         }
+        self.bump_branch_write_gen(id);
         Ok(deleted)
     }
 
@@ -1909,6 +2560,30 @@ pub fn decode_branch_data_key(key: &[u8]) -> Option<(BranchId, String)> {
     let user_key = String::from_utf8(remaining.to_vec()).ok()?;
 
     Some((branch_id, user_key))
+}
+
+impl Drop for BranchManager {
+    fn drop(&mut self) {
+        if !self.gate.is_open() {
+            return;
+        }
+        let main_id = self.registry.read().main_branch;
+        let peaks: Vec<(BranchId, u64)> = self
+            .runtime_counters
+            .iter()
+            .filter_map(|entry| {
+                let id = *entry.key();
+                if id == main_id {
+                    return None;
+                }
+                let peak = entry.value().peak_hwm_bytes.load(std::sync::atomic::Ordering::Acquire);
+                (peak > 0).then_some((id, peak))
+            })
+            .collect();
+        for (id, peak) in peaks {
+            let _ = self.maybe_persist_hwm(id, peak);
+        }
+    }
 }
 
 #[cfg(test)]

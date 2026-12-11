@@ -742,6 +742,8 @@ pub struct SessionScopedState {
     login_identity_mirror: parking_lot::RwLock<Option<Arc<str>>>,
     /// Lock-free durability override (`0` = inherit, `1` = off, `2` = on).
     durability_override_code: AtomicU8,
+    /// Lock-free per-session `result_cache` override (`0` = inherit server default, `1` = off, `2` = on).
+    result_cache_override_code: AtomicU8,
     /// Lock-free login superuser classification (`0` = none, `1` = reserved non-PUBLIC role, `2` = named role/operator).
     login_superuser_code: AtomicU8,
 }
@@ -857,6 +859,7 @@ impl SessionScopedState {
             has_login_identity: AtomicBool::new(false),
             login_identity_mirror: parking_lot::RwLock::new(None),
             durability_override_code: AtomicU8::new(0),
+            result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
@@ -946,6 +949,7 @@ impl SessionScopedState {
             has_login_identity: AtomicBool::new(false),
             login_identity_mirror: parking_lot::RwLock::new(None),
             durability_override_code: AtomicU8::new(0),
+            result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
         })
     }
@@ -1186,6 +1190,7 @@ impl SessionScopedState {
         self.default_isolation_code.store(init, Ordering::Relaxed);
         self.default_read_only.store(false, Ordering::Relaxed);
         self.durability_override_code.store(0, Ordering::Release);
+        self.result_cache_override_code.store(0, Ordering::Release);
         self.reset_wire_format();
     }
 
@@ -1925,6 +1930,25 @@ impl SessionScopedState {
     #[inline]
     pub fn durability_override(&self) -> Option<bool> {
         match self.durability_override_code.load(Ordering::Acquire) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn set_result_cache_override(&self, value: Option<bool>) {
+        let code = match value {
+            Some(false) => 1,
+            Some(true) => 2,
+            None => 0,
+        };
+        self.result_cache_override_code.store(code, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn result_cache_override(&self) -> Option<bool> {
+        match self.result_cache_override_code.load(Ordering::Acquire) {
             1 => Some(false),
             2 => Some(true),
             _ => None,

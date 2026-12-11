@@ -700,6 +700,12 @@ fn custom_schema(registry: &SystemViewRegistry, name: &str) -> Option<Schema> {
                 ("modified_keys", st("modified_keys")?),
                 ("commit_count", st("commit_count")?),
                 ("last_modified_at", st("last_modified")?),
+                ("branch_mode", t.clone()),
+                ("storage_status", t),
+                ("live_bytes", DataType::Int8),
+                ("delta_bytes", DataType::Int8),
+                ("frozen_bytes", DataType::Int8),
+                ("hwm_bytes", DataType::Int8),
             ]
         }
         "hdb_storage_stats" => vec![("component", t.clone()), ("metric", t.clone()), ("value", t.clone())],
@@ -1375,11 +1381,15 @@ fn tenants(ctx: &DictContext<'_>) -> Vec<Tuple> {
 fn branches(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
     let list = Rel::read(registry, "pg_database_branches", ctx)?;
     let stats = Rel::read(registry, "pg_branch_stats", ctx)?;
+    let storage = ctx.storage();
+    let catalog_branches = storage.list_branches_for_catalog()?;
+    let to_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     Ok(list
         .rows
         .iter()
         .map(|row| {
             let name = list.get(row, "branch_name");
+            let branch_name_str = text(&name);
             let parent_id = list.get(row, "parent_id");
             let parent = if parent_id == Value::Null {
                 Value::Null
@@ -1392,8 +1402,12 @@ fn branches(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> Result<Vec<
             let stat = stats
                 .rows
                 .iter()
-                .find(|s| text(&stats.get(s, "branch_name")) == text(&name));
+                .find(|s| text(&stats.get(s, "branch_name")) == branch_name_str);
             let from = |column: &str| stat.map_or(Value::Null, |s| stats.get(s, column));
+            let tel = catalog_branches
+                .iter()
+                .find(|b| b.name == branch_name_str)
+                .and_then(|meta| storage.branch_telemetry(meta).ok());
             Tuple::new(vec![
                 name,
                 list.get(row, "branch_id"),
@@ -1407,6 +1421,24 @@ fn branches(registry: &SystemViewRegistry, ctx: &DictContext<'_>) -> Result<Vec<
                 from("modified_keys"),
                 from("commit_count"),
                 from("last_modified"),
+                tel.as_ref()
+                    .map(|t| Value::String(t.branch_mode.to_string()))
+                    .unwrap_or(Value::Null),
+                tel.as_ref()
+                    .map(|t| Value::String(t.storage_status.clone()))
+                    .unwrap_or(Value::Null),
+                tel.as_ref()
+                    .map(|t| Value::Int8(to_i64(t.live_bytes)))
+                    .unwrap_or(Value::Null),
+                tel.as_ref()
+                    .and_then(|t| t.delta_bytes.map(|b| Value::Int8(to_i64(b))))
+                    .unwrap_or(Value::Null),
+                tel.as_ref()
+                    .and_then(|t| t.frozen_bytes.map(|b| Value::Int8(to_i64(b))))
+                    .unwrap_or(Value::Null),
+                tel.as_ref()
+                    .map(|t| Value::Int8(to_i64(t.hwm_bytes)))
+                    .unwrap_or(Value::Null),
             ])
         })
         .collect())

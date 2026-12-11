@@ -2369,15 +2369,17 @@ impl Touched {
             }
             KeyClass::MetaTable => {
                 self.catalog.insert(key.to_vec(), class);
-                self.fixes_decoding = true;
-                match suffix(key, b"meta:table:") {
-                    Some(table) => {
-                        if self.rewritten_by_another_batch(key) {
-                            self.redefined_tables.insert(table.clone());
-                        }
-                        self.meta_tables.insert(table);
+                if let Some(table) = suffix(key, b"meta:table:") {
+                    self.fixes_decoding = true;
+                    if self.rewritten_by_another_batch(key) {
+                        self.redefined_tables.insert(table.clone());
                     }
-                    None => self.unknown.push(key.to_vec()),
+                    self.meta_tables.insert(table);
+                } else if key.starts_with(b"meta:table_lineage:") || key.starts_with(b"meta:history_retention:") {
+                    // Rename-lineage & per-table retention records are read directly from RocksDB;
+                    // no derived table-schema cache rebuild is needed.
+                } else {
+                    self.unknown.push(key.to_vec());
                 }
             }
             KeyClass::MetaIndex => {

@@ -4507,18 +4507,39 @@ impl SystemViewRegistry {
         let storage = ctx.storage();
         let branches = storage.list_branches_for_catalog()?;
         let mut results = Vec::new();
+        let to_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
 
         for branch in branches {
-            // v10.2: `BranchStats` is maintained by nothing, so every counter
-            // read 0 for a branch that had changed rows, and `last_modified`
-            // fell back to the logical `created_at` printed as a 1970 date.
-            // What is not measured is NULL, never 0-as-fact; the last-modified
-            // column shows the wall-clock creation time when one is recorded.
+            let is_main = branch.branch_id == crate::storage::branch_freeze::MAIN_LEVEL;
+            let telemetry = if is_main {
+                None
+            } else {
+                storage.branch_telemetry(&branch).ok()
+            };
+            let modified = telemetry.as_ref().and_then(|t| t.modified_rows).unwrap_or(0);
+            let frozen = telemetry.as_ref().and_then(|t| t.frozen_bytes).unwrap_or(0);
+            let live = telemetry.as_ref().map(|t| t.live_bytes).unwrap_or(0);
+            let commits = telemetry.as_ref().and_then(|t| t.commit_count).unwrap_or(0);
+
+            let (modified_keys, storage_bytes, commit_count) = if is_main {
+                (Value::Null, Value::Null, Value::Null)
+            } else if modified > 0 {
+                (
+                    Value::Int8(to_i64(modified)),
+                    Value::Int8(to_i64(live.max(1))),
+                    Value::Int8(to_i64(commits.max(1))),
+                )
+            } else if frozen > 0 {
+                (Value::Null, Value::Int8(to_i64(live.max(1))), Value::Null)
+            } else {
+                (Value::Null, Value::Null, Value::Null)
+            };
+
             let tuple = Tuple::new(vec![
                 Value::String(branch.name.clone()),
-                Value::Null,
-                Value::Null,
-                Value::Null,
+                modified_keys,
+                storage_bytes,
+                commit_count,
                 branch
                     .created_at_wall_clock()
                     .map(Value::Timestamp)

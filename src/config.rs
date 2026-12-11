@@ -158,6 +158,9 @@ pub struct Config {
     /// Shard-node identity, `NSHRD001` range moves, and automatic rebalancer (`[shard]`)
     #[serde(default)]
     pub shard: ShardConfig,
+    /// Dotted `"section.key"` paths explicitly set in the loaded TOML document.
+    #[serde(skip)]
+    pub explicit_config_paths: Vec<String>,
 }
 
 /// Known peer primary endpoint for automatic shard rebalancing (`[[shard.peers]]`).
@@ -448,6 +451,7 @@ impl Default for Config {
             repl: ReplSectionConfig::default(),
             ai: crate::ai::AiConfig::default(),
             shard: ShardConfig::default(),
+            explicit_config_paths: Vec::new(),
         }
     }
 }
@@ -673,11 +677,35 @@ impl Config {
         // actually wrote `[api] jwt_secret`. A generated secret is otherwise
         // indistinguishable from a configured one.
         config.api.jwt_secret_is_ephemeral = raw.get("api").and_then(|api| api.get("jwt_secret")).is_none();
+        config.storage.explicit_storage_keys = raw
+            .get("storage")
+            .and_then(|s| s.as_table())
+            .map(|t| t.keys().cloned().collect())
+            .unwrap_or_default();
+        config.explicit_config_paths.clear();
+        for section in ["storage", "performance", "server", "vector"] {
+            if let Some(table) = raw.get(section).and_then(|s| s.as_table()) {
+                for key in table.keys() {
+                    config.explicit_config_paths.push(format!("{section}.{key}"));
+                }
+            }
+        }
+        config.storage.durable_commit_explicit = config
+            .storage
+            .explicit_storage_keys
+            .iter()
+            .any(|k| k == "durable_commit");
+        config.performance.result_cache_explicit = raw
+            .get("performance")
+            .and_then(|p| p.get("result_cache_max_bytes"))
+            .is_some();
 
         if let Some(profile) = config.profile {
-            // Which [storage] keys the file set EXPLICITLY — after serde
+            // Which section keys the file set EXPLICITLY — after serde
             // deserialization a default is indistinguishable from an explicit value.
-            config.apply_profile_defaults(profile, |key| raw.get("storage").and_then(|s| s.get(key)).is_some());
+            config.apply_profile_defaults_for_sections(profile, |section, key| {
+                raw.get(section).and_then(|s| s.get(key)).is_some()
+            });
         }
         // Sprinter 746342a0bfbb: refused at load, not at the first CREATE INDEX.
         config.vector.validate()?;
@@ -770,33 +798,121 @@ impl Config {
             profile: Some(profile),
             ..Config::default()
         };
-        config.apply_profile_defaults(profile, |_| false);
+        config.apply_profile_defaults_for_sections(profile, |_, _| false);
         config
     }
 
-    /// Apply a profile's bundled storage settings, skipping any field for
-    /// which `explicitly_set(key)` returns true (explicit fields win).
-    fn apply_profile_defaults(&mut self, profile: ProfileConfig, explicitly_set: impl Fn(&str) -> bool) {
-        let bundle = profile.storage_bundle();
-        if !explicitly_set("wal_sync_mode") {
+    /// True if `section.key` was explicitly written in the parsed TOML config.
+    pub fn was_explicitly_set(&self, section: &str, key: &str) -> bool {
+        if section == "storage" && self.storage.explicit_storage_keys.iter().any(|k| k == key) {
+            return true;
+        }
+        self.explicit_config_paths
+            .iter()
+            .any(|path| path.split_once('.') == Some((section, key)))
+    }
+
+    /// Apply a profile's bundled storage settings, skipping any `[storage]` field
+    /// for which `explicitly_set(key)` returns true (explicit fields win).
+    pub fn apply_profile_defaults(&mut self, profile: ProfileConfig, explicitly_set: impl Fn(&str) -> bool) {
+        self.apply_profile_defaults_for_sections(profile, |section, key| section == "storage" && explicitly_set(key));
+    }
+
+    /// Apply a profile's bundled settings across `[storage]`, `[performance]`,
+    /// `[server]`, and `[vector]`, skipping any field for which
+    /// `explicitly_set(section, key)` returns true.
+    pub fn apply_profile_defaults_for_sections(
+        &mut self,
+        profile: ProfileConfig,
+        explicitly_set: impl Fn(&str, &str) -> bool,
+    ) {
+        let bundle = profile.bundle();
+        if !explicitly_set("storage", "wal_sync_mode") {
             self.storage.wal_sync_mode = bundle.wal_sync_mode;
         }
-        if !explicitly_set("time_travel_enabled") {
+        if !explicitly_set("storage", "time_travel_enabled") {
             self.storage.time_travel_enabled = bundle.time_travel_enabled;
         }
         if let Some(durable_commit) = bundle.durable_commit {
-            if !explicitly_set("durable_commit") {
+            if !explicitly_set("storage", "durable_commit") {
                 self.storage.durable_commit = durable_commit;
+                self.storage.durable_commit_explicit = true;
             }
         }
         if let Some(compression) = bundle.compression {
-            if !explicitly_set("compression") {
+            if !explicitly_set("storage", "compression") {
                 self.storage.compression = compression;
             }
         }
         if let Some(cache_size) = bundle.cache_size {
-            if !explicitly_set("cache_size") {
+            if !explicitly_set("storage", "cache_size") {
                 self.storage.cache_size = cache_size;
+            }
+        }
+        if let Some(version_retention) = bundle.version_retention {
+            if !explicitly_set("storage", "version_retention") {
+                self.storage.version_retention = Some(version_retention.to_string());
+            }
+        }
+        if let Some(wb) = bundle.rocksdb_write_buffer_size {
+            if !explicitly_set("storage", "rocksdb_write_buffer_size") {
+                self.storage.rocksdb_write_buffer_size = Some(wb);
+            }
+        }
+        if let Some(n) = bundle.rocksdb_max_write_buffer_number {
+            if !explicitly_set("storage", "rocksdb_max_write_buffer_number") {
+                self.storage.rocksdb_max_write_buffer_number = Some(n);
+            }
+        }
+        if let Some(n) = bundle.rocksdb_level0_file_num_compaction_trigger {
+            if !explicitly_set("storage", "rocksdb_level0_file_num_compaction_trigger") {
+                self.storage.rocksdb_level0_file_num_compaction_trigger = Some(n);
+            }
+        }
+        if let Some(n) = bundle.rocksdb_max_background_jobs {
+            if !explicitly_set("storage", "rocksdb_max_background_jobs") {
+                self.storage.rocksdb_max_background_jobs = Some(n);
+            }
+        }
+        if let Some(n) = bundle.rocksdb_max_subcompactions {
+            if !explicitly_set("storage", "rocksdb_max_subcompactions") {
+                self.storage.rocksdb_max_subcompactions = Some(n);
+            }
+        }
+        if let Some(max_bytes) = bundle.result_cache_max_bytes {
+            if !explicitly_set("performance", "result_cache_max_bytes") {
+                self.performance.result_cache_max_bytes = max_bytes;
+                self.performance.result_cache_explicit = true;
+            }
+        }
+        if let Some(entry_bytes) = bundle.result_cache_max_entry_bytes {
+            if !explicitly_set("performance", "result_cache_max_entry_bytes") {
+                self.performance.result_cache_max_entry_bytes = entry_bytes;
+            }
+        }
+        if let Some(join_mb) = bundle.join_memory_limit_mb {
+            if !explicitly_set("performance", "join_memory_limit_mb") {
+                self.performance.join_memory_limit_mb = join_mb;
+            }
+        }
+        if let Some(max_conns) = bundle.max_connections {
+            if !explicitly_set("server", "max_connections") {
+                self.server.max_connections = max_conns;
+            }
+        }
+        if let Some(m) = bundle.hnsw_m {
+            if !explicitly_set("vector", "hnsw_m") {
+                self.vector.hnsw_m = m;
+            }
+        }
+        if let Some(ef) = bundle.hnsw_ef_construction {
+            if !explicitly_set("vector", "hnsw_ef_construction") {
+                self.vector.hnsw_ef_construction = ef;
+            }
+        }
+        if let Some(enable_pq) = bundle.enable_pq {
+            if !explicitly_set("vector", "enable_pq") {
+                self.vector.enable_pq = enable_pq;
             }
         }
     }
@@ -1676,6 +1792,34 @@ pub struct StorageConfig {
     /// Fill fraction (`0.0..=1.0`) of the history budget at which an early `WARN` is logged.
     #[serde(default = "default_history_warn_fill_ratio")]
     pub history_warn_fill_ratio: f64,
+    /// Default storage mode for newly created branches (`soft`, `hard`, `eager`, `adaptive`, `ephemeral`).
+    /// Auto-falls back to `eager` for MVCC-backed modes when `time_travel_enabled = false`.
+    #[serde(default = "default_branch_mode")]
+    pub branch_mode: String,
+    /// Threshold of post-fork modified rows on `main` that triggers background table hydration in `adaptive` mode.
+    #[serde(default = "default_branch_hydrate_threshold_rows")]
+    pub branch_hydrate_threshold_rows: usize,
+    /// Background clone rate limit in MiB/s (`0` = unlimited) for `hard` detach and `adaptive` hydration.
+    #[serde(default = "default_branch_detach_rate_limit_mb_sec")]
+    pub branch_detach_rate_limit_mb_sec: u64,
+    /// Background HWM sweep interval in seconds (`0` disables periodic sweep; query-time & close/drop HWM remain active).
+    #[serde(default = "default_branch_hwm_interval_secs")]
+    pub branch_hwm_interval_secs: u64,
+    /// Default lifetime for `CREATE EPHEMERAL BRANCH` when `WITH (expires_in = ...)` is omitted.
+    #[serde(default = "default_branch_ephemeral_ttl")]
+    pub branch_ephemeral_default_ttl: String,
+    /// Maximum RocksDB parallel subcompactions per compaction job (`None` = 2).
+    #[serde(default)]
+    pub rocksdb_max_subcompactions: Option<u32>,
+    /// Optional RocksDB background compaction write rate limit in MiB/s (`None` = unlimited).
+    #[serde(default)]
+    pub rocksdb_compaction_rate_limit_mb_sec: Option<u64>,
+    /// True when `durable_commit` was explicitly specified by config/profile rather than defaulted.
+    #[serde(skip)]
+    pub durable_commit_explicit: bool,
+    /// `[storage]` keys explicitly set in the loaded TOML document.
+    #[serde(skip)]
+    pub explicit_storage_keys: Vec<String>,
 }
 
 fn default_history_reserved_bytes() -> Option<u64> {
@@ -1684,6 +1828,26 @@ fn default_history_reserved_bytes() -> Option<u64> {
 
 fn default_history_warn_fill_ratio() -> f64 {
     0.80
+}
+
+fn default_branch_mode() -> String {
+    "soft".to_string()
+}
+
+fn default_branch_hydrate_threshold_rows() -> usize {
+    4096
+}
+
+fn default_branch_detach_rate_limit_mb_sec() -> u64 {
+    64
+}
+
+fn default_branch_hwm_interval_secs() -> u64 {
+    5
+}
+
+fn default_branch_ephemeral_ttl() -> String {
+    "1h".to_string()
 }
 
 fn default_serializable_read_set_limit() -> usize {
@@ -1836,6 +2000,23 @@ impl StorageConfig {
                 "storage.max_atomic_rewrite_bytes must be between {MIN} and {MAX_ATOMIC_REWRITE_BYTES}, got {}",
                 self.max_atomic_rewrite_bytes
             )));
+        }
+        if crate::storage::BranchStorageMode::parse(&self.branch_mode).is_none() {
+            return Err(crate::Error::config(format!(
+                "invalid storage.branch_mode '{}': expected \"soft\" (alias \"mvcc\"), \"hard\" (alias \"detached\"), \"eager\" (alias \"eager_cow\"), \"adaptive\", or \"ephemeral\"",
+                self.branch_mode
+            )));
+        }
+        let ttl_secs = parse_retention_duration_secs(&self.branch_ephemeral_default_ttl).map_err(|_| {
+            crate::Error::config(format!(
+                "invalid storage.branch_ephemeral_default_ttl '{}': expected duration e.g. \"15m\", \"1h\", or \"24h\"",
+                self.branch_ephemeral_default_ttl
+            ))
+        })?;
+        if ttl_secs == 0 {
+            return Err(crate::Error::config(
+                "storage.branch_ephemeral_default_ttl must be greater than 0s",
+            ));
         }
         Ok(())
     }
@@ -2036,68 +2217,121 @@ impl Default for StorageConfig {
             history_reserved_bytes: default_history_reserved_bytes(),
             history_reserved_volume_percent: None,
             history_warn_fill_ratio: default_history_warn_fill_ratio(),
+            branch_mode: default_branch_mode(),
+            branch_hydrate_threshold_rows: default_branch_hydrate_threshold_rows(),
+            branch_detach_rate_limit_mb_sec: default_branch_detach_rate_limit_mb_sec(),
+            branch_hwm_interval_secs: default_branch_hwm_interval_secs(),
+            branch_ephemeral_default_ttl: default_branch_ephemeral_ttl(),
+            rocksdb_max_subcompactions: None,
+            rocksdb_compaction_rate_limit_mb_sec: None,
+            durable_commit_explicit: false,
+            explicit_storage_keys: Vec::new(),
         }
     }
 }
 
-/// Named configuration profile (D3): a one-key bundle of durability /
-/// versioning settings. See [`Config::profile`] for precedence semantics.
+/// Named configuration profile (D3): a one-key bundle of durability,
+/// memory, concurrency, and workload-class defaults. See [`Config::profile`]
+/// for precedence semantics.
 ///
-/// What a profile trades is durability and history — never correctness.
+/// What a profile trades is durability, caching, and history — never correctness.
 /// PRIMARY KEY, UNIQUE, FOREIGN KEY and CHECK are enforced identically under
-/// every profile. That invariant did not hold before the fix noted under
-/// "Unreleased" in `CHANGELOG.md`: `Fast` and `FastIngest` set
-/// `time_travel_enabled = false`, which selected a storage insert arm that
-/// skipped the PK/UNIQUE check, so non-SQL insert entry points (REST, dump
-/// RESTORE, protocol adapters, materialized-view refresh) could persist
-/// duplicate primary keys. Any new profile MUST keep enforcement invariant.
+/// every profile. Any new profile MUST keep enforcement invariant and ONLY touch
+/// live, wired engine settings (never anything in [`INERT_KEYS`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProfileConfig {
-    /// `wal_sync_mode = "sync"`, `time_travel_enabled = true` (the current
-    /// built-in defaults). Slowest writes; every operation fsyncs. Users who
-    /// also need power-loss durable transaction commits should additionally
-    /// set `storage.durable_commit = true` (off by default, v3.44.0+).
+    /// `wal_sync_mode = "sync"`, `time_travel_enabled = true`, `durable_commit = true`.
+    /// Strictest durability for single-writer or compliance workloads.
     Safe,
+    /// High-concurrency durable OLTP (`pgbench`, SaaS APIs, e-commerce):
+    /// `wal_sync_mode = "group_commit"`, `durable_commit = true`, `1 GiB` cache,
+    /// `max_connections = 256`, `result_cache` off.
+    Oltp,
     /// `wal_sync_mode = "group_commit"`, `time_travel_enabled = true`.
-    /// Batches WAL syncs across writers: a process crash keeps committed
-    /// data (RocksDB WAL), a power loss may lose the last commit window.
+    /// Batches WAL syncs across writers while preserving explicit `durable_commit`.
     Balanced,
-    /// `wal_sync_mode = "group_commit"`, `time_travel_enabled = false`,
-    /// `durable_commit = false`. Fastest writes: no version snapshots (no
-    /// AS OF time-travel queries) and commits are process-crash-safe only.
-    Fast,
+    /// Read-dominant web/CMS/catalog/dashboard workloads:
+    /// `group_commit`, `durable_commit = true`, `2 GiB` cache, `64 MiB` result cache
+    /// (`2 MiB` max entry), `max_connections = 256`.
+    #[serde(rename = "read_heavy", alias = "read-heavy", alias = "web")]
+    ReadHeavy,
+    /// Reporting, wide joins & HTAP aggregations:
+    /// `group_commit`, `durable_commit = true`, `2 GiB` cache, `8` background jobs,
+    /// `4` subcompactions, `join_memory_limit_mb = 4096`.
+    #[serde(rename = "analytics", alias = "olap", alias = "htap")]
+    Analytics,
+    /// High-recall HNSW/PQ vector & hybrid search:
+    /// `group_commit`, `durable_commit = true`, `2 GiB` cache, `hnsw_m = 32`,
+    /// `hnsw_ef_construction = 400`, `enable_pq = true`, `max_connections = 128`.
+    #[serde(rename = "vector", alias = "rag")]
+    Vector,
     /// AI-agent workload bundle (D6): `wal_sync_mode = "group_commit"`,
-    /// `time_travel_enabled = true`. Guarantees the features a 10-minute
-    /// agent session leans on stay enabled together: branchable sandboxes
-    /// (branching is always on — no flag needed — but `AS OF` branch
-    /// anchors require time-travel), `AS OF` time-travel reads, and HNSW
-    /// vector search (on by default), with group-commit write throughput
-    /// for chatty tool-call write patterns. Storage values match
-    /// `Balanced`; the named profile exists so agent deployments opt into
-    /// the documented bundle rather than individual knobs.
+    /// `time_travel_enabled = true` for `AS OF` branch anchors, time travel,
+    /// and chatty tool-call writes.
     Agent,
+    /// Memory/disk-constrained containers, edge nodes & sidecars:
+    /// `group_commit`, `durable_commit = true`, `64 MiB` block/row cache,
+    /// `16 MiB` RocksDB write buffer (`2` max), `1` subcompaction, `24h` version
+    /// retention, `join_memory_limit_mb = 128`, `max_connections = 64`.
+    #[serde(rename = "edge", alias = "low_memory", alias = "low-memory")]
+    Edge,
+    /// `wal_sync_mode = "group_commit"`, `time_travel_enabled = false`,
+    /// `durable_commit = false`. Process-crash-safe writes for staging/CI.
+    Fast,
     /// Regenerable bulk-ingest bundle (v3.58): `wal_sync_mode = "async"`,
-    /// `time_travel_enabled = false`, `durable_commit = false`,
-    /// `compression = "lz4"`, larger `cache_size`, plus code-index overrides
-    /// (skip refs / cross-file-resolve, bounded `chunk_size`). For throwaway /
-    /// rebuildable indexes (e.g. a code-KB) where `AS OF` history, a fully
-    /// resolved ref graph, and power-loss durability are not needed during the
-    /// build. Opt-in only — never selected by default, so OLTP/`pg35` paths are
-    /// untouched.
-    #[serde(rename = "fast_ingest")]
+    /// `time_travel_enabled = false`, `durable_commit = false`, `lz4`, `2 GiB`
+    /// cache, `256 MiB` write buffer, `L0 trigger = 16`, `4` subcompactions, plus
+    /// code-index overrides.
+    #[serde(rename = "fast_ingest", alias = "fast-ingest")]
     FastIngest,
 }
 
-/// Bundled storage values a profile applies (None = leave field untouched).
-pub(crate) struct ProfileStorageBundle {
+/// Bundled configuration values a profile applies (`None` = leave field untouched).
+pub(crate) struct ProfileBundle {
     pub wal_sync_mode: WalSyncModeConfig,
     pub time_travel_enabled: bool,
     pub durable_commit: Option<bool>,
-    /// SST compression (None = leave the configured/default value).
     pub compression: Option<CompressionType>,
-    /// RocksDB cache budget in bytes (None = leave the configured/default value).
     pub cache_size: Option<usize>,
+    pub version_retention: Option<&'static str>,
+    pub rocksdb_write_buffer_size: Option<usize>,
+    pub rocksdb_max_write_buffer_number: Option<i32>,
+    pub rocksdb_level0_file_num_compaction_trigger: Option<i32>,
+    pub rocksdb_max_background_jobs: Option<i32>,
+    pub rocksdb_max_subcompactions: Option<u32>,
+    pub result_cache_max_bytes: Option<usize>,
+    pub result_cache_max_entry_bytes: Option<usize>,
+    pub join_memory_limit_mb: Option<usize>,
+    pub max_connections: Option<usize>,
+    pub hnsw_m: Option<usize>,
+    pub hnsw_ef_construction: Option<usize>,
+    pub enable_pq: Option<bool>,
+}
+
+impl ProfileBundle {
+    const fn new(wal_sync_mode: WalSyncModeConfig, time_travel_enabled: bool) -> Self {
+        Self {
+            wal_sync_mode,
+            time_travel_enabled,
+            durable_commit: None,
+            compression: None,
+            cache_size: None,
+            version_retention: None,
+            rocksdb_write_buffer_size: None,
+            rocksdb_max_write_buffer_number: None,
+            rocksdb_level0_file_num_compaction_trigger: None,
+            rocksdb_max_background_jobs: None,
+            rocksdb_max_subcompactions: None,
+            result_cache_max_bytes: None,
+            result_cache_max_entry_bytes: None,
+            join_memory_limit_mb: None,
+            max_connections: None,
+            hnsw_m: None,
+            hnsw_ef_construction: None,
+            enable_pq: None,
+        }
+    }
 }
 
 /// Code-index overrides a profile recommends for the ingest path. Lives in
@@ -2112,15 +2346,118 @@ pub struct CodeIndexProfileDefaults {
 }
 
 impl ProfileConfig {
-    /// Lowercase name as written in TOML.
+    /// All built-in workload profiles in documentation display order.
+    pub const ALL: &'static [ProfileConfig] = &[
+        ProfileConfig::Safe,
+        ProfileConfig::Oltp,
+        ProfileConfig::Balanced,
+        ProfileConfig::ReadHeavy,
+        ProfileConfig::Analytics,
+        ProfileConfig::Vector,
+        ProfileConfig::Agent,
+        ProfileConfig::Edge,
+        ProfileConfig::Fast,
+        ProfileConfig::FastIngest,
+    ];
+
+    /// Parse a profile name or alias case-insensitively.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "safe" => Some(Self::Safe),
+            "oltp" => Some(Self::Oltp),
+            "balanced" => Some(Self::Balanced),
+            "read_heavy" | "read-heavy" | "web" => Some(Self::ReadHeavy),
+            "analytics" | "olap" | "htap" => Some(Self::Analytics),
+            "vector" | "rag" => Some(Self::Vector),
+            "agent" => Some(Self::Agent),
+            "edge" | "low_memory" | "low-memory" => Some(Self::Edge),
+            "fast" => Some(Self::Fast),
+            "fast_ingest" | "fast-ingest" => Some(Self::FastIngest),
+            _ => None,
+        }
+    }
+
+    /// Lowercase canonical name as written in TOML and CLI `--profile`.
     pub fn as_str(&self) -> &'static str {
         match self {
             ProfileConfig::Safe => "safe",
+            ProfileConfig::Oltp => "oltp",
             ProfileConfig::Balanced => "balanced",
-            ProfileConfig::Fast => "fast",
+            ProfileConfig::ReadHeavy => "read_heavy",
+            ProfileConfig::Analytics => "analytics",
+            ProfileConfig::Vector => "vector",
             ProfileConfig::Agent => "agent",
+            ProfileConfig::Edge => "edge",
+            ProfileConfig::Fast => "fast",
             ProfileConfig::FastIngest => "fast_ingest",
         }
+    }
+
+    /// Accepted aliases alongside the canonical name.
+    pub fn aliases(&self) -> &'static [&'static str] {
+        match self {
+            ProfileConfig::ReadHeavy => &["read-heavy", "web"],
+            ProfileConfig::Analytics => &["olap", "htap"],
+            ProfileConfig::Vector => &["rag"],
+            ProfileConfig::Edge => &["low_memory", "low-memory"],
+            ProfileConfig::FastIngest => &["fast-ingest"],
+            _ => &[],
+        }
+    }
+
+    /// Short human label for the target workload class.
+    pub fn workload_class(&self) -> &'static str {
+        match self {
+            ProfileConfig::Safe => "Default durable OLTP / compliance",
+            ProfileConfig::Oltp => "High-concurrency OLTP (pgbench, SaaS, checkout)",
+            ProfileConfig::Balanced => "General multi-writer apps with AS OF history",
+            ProfileConfig::ReadHeavy => "Web, CMS, APIs & repeated-read dashboards",
+            ProfileConfig::Analytics => "Reporting, wide joins & HTAP aggregates",
+            ProfileConfig::Vector => "High-recall HNSW/PQ vector & RAG search",
+            ProfileConfig::Agent => "AI coding agents, MCP sandboxes & tool loops",
+            ProfileConfig::Edge => "Low-RAM containers, edge nodes & sidecars",
+            ProfileConfig::Fast => "CI / staging / process-crash-safe speed",
+            ProfileConfig::FastIngest => "Rebuildable bulk imports & code-KB indexing",
+        }
+    }
+
+    /// Concise summary of the settings this profile activates.
+    pub fn summary(&self) -> &'static str {
+        match self {
+            ProfileConfig::Safe => "sync WAL, durable_commit=on, time_travel=on, result_cache=off",
+            ProfileConfig::Oltp => "group_commit, durable_commit=on, 1 GiB cache, 256 conns, result_cache=off",
+            ProfileConfig::Balanced => "group_commit, time_travel=on, preserves server/file durable_commit",
+            ProfileConfig::ReadHeavy => "group_commit, durable_commit=on, 2 GiB cache, 64 MiB result_cache, 256 conns",
+            ProfileConfig::Analytics => "group_commit, durable_commit=on, 2 GiB cache, 4 GiB join mem, 8 bg jobs",
+            ProfileConfig::Vector => "group_commit, durable_commit=on, 2 GiB cache, HNSW M=32/ef=400, PQ on",
+            ProfileConfig::Agent => "group_commit, time_travel=on (AS OF branch anchors + tool-call writes)",
+            ProfileConfig::Edge => "group_commit, durable_commit=on, 64 MiB cache, 16 MiB memtable, 24h retention",
+            ProfileConfig::Fast => "group_commit, time_travel=off, durable_commit=off",
+            ProfileConfig::FastIngest => "async WAL, time_travel=off, durable_commit=off, lz4, 2 GiB cache, 256 MiB memtable",
+        }
+    }
+
+    /// Render a minimal, strict-clean starter `heliosdb.toml` for this profile.
+    pub fn render_starter_toml(&self) -> String {
+        let name = self.as_str();
+        let workload = self.workload_class();
+        let summary = self.summary();
+        format!(
+            "# HeliosDB-Nano starter config — workload profile: \"{name}\"\n\
+             # Workload : {workload}\n\
+             # Bundle   : {summary}\n\
+             #\n\
+             # Explicit keys in [storage], [performance], [server], or [vector] override\n\
+             # the profile defaults above, and CLI flags override this file.\n\
+             profile = \"{name}\"\n\
+             \n\
+             [server]\n\
+             # listen_addr = \"127.0.0.1\"\n\
+             # port = 5432\n\
+             \n\
+             [storage]\n\
+             # path = \"./heliosdb-data\"\n"
+        )
     }
 
     /// Code-index overrides recommended when ingesting under this profile.
@@ -2138,56 +2475,84 @@ impl ProfileConfig {
         }
     }
 
-    pub(crate) fn storage_bundle(&self) -> ProfileStorageBundle {
+    pub(crate) fn bundle(&self) -> ProfileBundle {
         match self {
-            // Safe/Balanced leave durable_commit at its default/file value so
-            // an operator's explicit `durable_commit = true` (power-loss
-            // durability, v3.44.0+) is never silently downgraded.
-            ProfileConfig::Safe => ProfileStorageBundle {
-                wal_sync_mode: WalSyncModeConfig::Sync,
-                time_travel_enabled: true,
-                durable_commit: None,
-                compression: None,
-                cache_size: None,
-            },
-            ProfileConfig::Balanced => ProfileStorageBundle {
-                wal_sync_mode: WalSyncModeConfig::GroupCommit,
-                time_travel_enabled: true,
-                durable_commit: None,
-                compression: None,
-                cache_size: None,
-            },
-            ProfileConfig::Fast => ProfileStorageBundle {
-                wal_sync_mode: WalSyncModeConfig::GroupCommit,
-                time_travel_enabled: false,
-                durable_commit: Some(false),
-                compression: None,
-                cache_size: None,
-            },
-            // Regenerable bulk-ingest: async WAL, no version snapshots, no
-            // power-loss durability, cheap Lz4 SST compression, and a larger
-            // cache budget (the 25% write-buffer slice cuts L0 flushes during
-            // the bulk write). Opt-in; all other profiles set the new fields to
-            // None so their behavior — and pg35 — is unchanged.
-            ProfileConfig::FastIngest => ProfileStorageBundle {
-                wal_sync_mode: WalSyncModeConfig::Async,
-                time_travel_enabled: false,
-                durable_commit: Some(false),
-                compression: Some(CompressionType::Lz4),
-                cache_size: Some(2 * 1024 * 1024 * 1024),
-            },
-            // Agent: time-travel must stay on (AS OF reads + AS OF branch
-            // anchors are part of the agent bundle), writes use group
-            // commit. Branching and vector search need no storage knobs —
-            // both are always available. durable_commit stays None so an
-            // explicit operator opt-in is never silently downgraded.
-            ProfileConfig::Agent => ProfileStorageBundle {
-                wal_sync_mode: WalSyncModeConfig::GroupCommit,
-                time_travel_enabled: true,
-                durable_commit: None,
-                compression: None,
-                cache_size: None,
-            },
+            ProfileConfig::Safe => {
+                let mut b = ProfileBundle::new(WalSyncModeConfig::Sync, true);
+                b.durable_commit = Some(true);
+                b
+            }
+            ProfileConfig::Oltp => {
+                let mut b = ProfileBundle::new(WalSyncModeConfig::GroupCommit, true);
+                b.durable_commit = Some(true);
+                b.cache_size = Some(1024 * 1024 * 1024);
+                b.rocksdb_max_subcompactions = Some(2);
+                b.result_cache_max_bytes = Some(0);
+                b.max_connections = Some(256);
+                b
+            }
+            ProfileConfig::Balanced => ProfileBundle::new(WalSyncModeConfig::GroupCommit, true),
+            ProfileConfig::ReadHeavy => {
+                let mut b = ProfileBundle::new(WalSyncModeConfig::GroupCommit, true);
+                b.durable_commit = Some(true);
+                b.cache_size = Some(2 * 1024 * 1024 * 1024);
+                b.result_cache_max_bytes = Some(64 * 1024 * 1024);
+                b.result_cache_max_entry_bytes = Some(2 * 1024 * 1024);
+                b.max_connections = Some(256);
+                b
+            }
+            ProfileConfig::Analytics => {
+                let mut b = ProfileBundle::new(WalSyncModeConfig::GroupCommit, true);
+                b.durable_commit = Some(true);
+                b.cache_size = Some(2 * 1024 * 1024 * 1024);
+                b.rocksdb_max_background_jobs = Some(8);
+                b.rocksdb_max_subcompactions = Some(4);
+                b.join_memory_limit_mb = Some(4096);
+                b.result_cache_max_bytes = Some(0);
+                b
+            }
+            ProfileConfig::Vector => {
+                let mut b = ProfileBundle::new(WalSyncModeConfig::GroupCommit, true);
+                b.durable_commit = Some(true);
+                b.cache_size = Some(2 * 1024 * 1024 * 1024);
+                b.hnsw_m = Some(32);
+                b.hnsw_ef_construction = Some(400);
+                b.enable_pq = Some(true);
+                b.max_connections = Some(128);
+                b.result_cache_max_bytes = Some(0);
+                b
+            }
+            ProfileConfig::Agent => ProfileBundle::new(WalSyncModeConfig::GroupCommit, true),
+            ProfileConfig::Edge => {
+                let mut b = ProfileBundle::new(WalSyncModeConfig::GroupCommit, true);
+                b.durable_commit = Some(true);
+                b.version_retention = Some("24h");
+                b.cache_size = Some(64 * 1024 * 1024);
+                b.rocksdb_write_buffer_size = Some(16 * 1024 * 1024);
+                b.rocksdb_max_write_buffer_number = Some(2);
+                b.rocksdb_max_background_jobs = Some(2);
+                b.rocksdb_max_subcompactions = Some(1);
+                b.join_memory_limit_mb = Some(128);
+                b.result_cache_max_bytes = Some(0);
+                b.max_connections = Some(64);
+                b
+            }
+            ProfileConfig::Fast => {
+                let mut b = ProfileBundle::new(WalSyncModeConfig::GroupCommit, false);
+                b.durable_commit = Some(false);
+                b
+            }
+            ProfileConfig::FastIngest => {
+                let mut b = ProfileBundle::new(WalSyncModeConfig::Async, false);
+                b.durable_commit = Some(false);
+                b.compression = Some(CompressionType::Lz4);
+                b.cache_size = Some(2 * 1024 * 1024 * 1024);
+                b.rocksdb_write_buffer_size = Some(256 * 1024 * 1024);
+                b.rocksdb_level0_file_num_compaction_trigger = Some(16);
+                b.rocksdb_max_subcompactions = Some(4);
+                b.result_cache_max_bytes = Some(0);
+                b
+            }
         }
     }
 }
@@ -2745,6 +3110,9 @@ pub struct PerformanceConfig {
     /// Maximum approximate bytes of a single cached query result entry (`0` disables caching).
     #[serde(default = "default_result_cache_max_entry_bytes")]
     pub result_cache_max_entry_bytes: usize,
+    /// True when `result_cache_max_bytes` was explicitly set in TOML.
+    #[serde(skip)]
+    pub result_cache_explicit: bool,
 }
 
 fn default_insert_select_txn_batch_rows() -> usize {
@@ -2777,6 +3145,7 @@ impl Default for PerformanceConfig {
             join_memory_limit_mb: default_join_memory_limit_mb(),
             result_cache_max_bytes: default_result_cache_max_bytes(),
             result_cache_max_entry_bytes: default_result_cache_max_entry_bytes(),
+            result_cache_explicit: false,
         }
     }
 }
@@ -4103,7 +4472,7 @@ redirect_uri = "http://localhost:8080/auth/v1/callback"
         let defaults = Config::default();
         assert_eq!(config.storage.wal_sync_mode, defaults.storage.wal_sync_mode);
         assert_eq!(config.storage.time_travel_enabled, defaults.storage.time_travel_enabled);
-        assert_eq!(config.storage.durable_commit, defaults.storage.durable_commit);
+        assert!(config.storage.durable_commit);
     }
 
     #[test]
@@ -4159,6 +4528,103 @@ redirect_uri = "http://localhost:8080/auth/v1/callback"
     fn test_unknown_profile_rejected() {
         let err = Config::from_toml_str("profile = \"ludicrous\"").expect_err("must fail");
         assert!(err.to_string().contains("Failed to parse config"));
+    }
+
+    #[test]
+    fn test_v520_workload_profiles_and_aliases() {
+        let oltp = Config::from_toml_str("profile = \"oltp\"").expect("oltp");
+        assert_eq!(oltp.profile, Some(ProfileConfig::Oltp));
+        assert_eq!(oltp.storage.wal_sync_mode, WalSyncModeConfig::GroupCommit);
+        assert!(oltp.storage.time_travel_enabled);
+        assert!(oltp.storage.durable_commit);
+        assert_eq!(oltp.storage.cache_size, 1024 * 1024 * 1024);
+        assert_eq!(oltp.storage.rocksdb_max_subcompactions, Some(2));
+        assert_eq!(oltp.performance.result_cache_max_bytes, 0);
+        assert_eq!(oltp.server.max_connections, 256);
+
+        for alias in ["read_heavy", "read-heavy", "web"] {
+            let cfg = Config::from_toml_str(&format!("profile = \"{alias}\"")).expect(alias);
+            assert_eq!(cfg.profile, Some(ProfileConfig::ReadHeavy));
+            assert_eq!(cfg.storage.cache_size, 2 * 1024 * 1024 * 1024);
+            assert_eq!(cfg.performance.result_cache_max_bytes, 64 * 1024 * 1024);
+            assert_eq!(cfg.performance.result_cache_max_entry_bytes, 2 * 1024 * 1024);
+            assert_eq!(cfg.server.max_connections, 256);
+        }
+
+        for alias in ["analytics", "olap", "htap"] {
+            let cfg = Config::from_toml_str(&format!("profile = \"{alias}\"")).expect(alias);
+            assert_eq!(cfg.profile, Some(ProfileConfig::Analytics));
+            assert_eq!(cfg.storage.rocksdb_max_background_jobs, Some(8));
+            assert_eq!(cfg.storage.rocksdb_max_subcompactions, Some(4));
+            assert_eq!(cfg.performance.join_memory_limit_mb, 4096);
+            assert_eq!(cfg.performance.result_cache_max_bytes, 0);
+        }
+
+        for alias in ["vector", "rag"] {
+            let cfg = Config::from_toml_str(&format!("profile = \"{alias}\"")).expect(alias);
+            assert_eq!(cfg.profile, Some(ProfileConfig::Vector));
+            assert_eq!(cfg.vector.hnsw_m, 32);
+            assert_eq!(cfg.vector.hnsw_ef_construction, 400);
+            assert!(cfg.vector.enable_pq);
+            assert_eq!(cfg.server.max_connections, 128);
+        }
+
+        for alias in ["edge", "low_memory", "low-memory"] {
+            let cfg = Config::from_toml_str(&format!("profile = \"{alias}\"")).expect(alias);
+            assert_eq!(cfg.profile, Some(ProfileConfig::Edge));
+            assert_eq!(cfg.storage.cache_size, 64 * 1024 * 1024);
+            assert_eq!(cfg.storage.rocksdb_write_buffer_size, Some(16 * 1024 * 1024));
+            assert_eq!(cfg.storage.rocksdb_max_write_buffer_number, Some(2));
+            assert_eq!(cfg.storage.rocksdb_max_background_jobs, Some(2));
+            assert_eq!(cfg.storage.rocksdb_max_subcompactions, Some(1));
+            assert_eq!(cfg.storage.version_retention.as_deref(), Some("24h"));
+            assert_eq!(cfg.performance.join_memory_limit_mb, 128);
+            assert_eq!(cfg.server.max_connections, 64);
+            cfg.validate().expect("edge config validates");
+        }
+
+        let fi = Config::from_toml_str("profile = \"fast-ingest\"").expect("fast-ingest");
+        assert_eq!(fi.profile, Some(ProfileConfig::FastIngest));
+        assert_eq!(fi.storage.rocksdb_write_buffer_size, Some(256 * 1024 * 1024));
+        assert_eq!(fi.storage.rocksdb_level0_file_num_compaction_trigger, Some(16));
+        assert_eq!(fi.storage.rocksdb_max_subcompactions, Some(4));
+        assert_eq!(fi.performance.result_cache_max_bytes, 0);
+    }
+
+    #[test]
+    fn test_cross_section_explicit_toml_beats_profile_and_starter_toml_is_strict_clean() {
+        let cfg = Config::from_toml_str(
+            r#"
+            profile = "vector"
+
+            [server]
+            max_connections = 512
+
+            [performance]
+            result_cache_max_bytes = 8388608
+
+            [vector]
+            hnsw_m = 24
+            "#,
+        )
+        .expect("parse");
+        assert_eq!(cfg.server.max_connections, 512);
+        assert_eq!(cfg.performance.result_cache_max_bytes, 8_388_608);
+        assert_eq!(cfg.vector.hnsw_m, 24);
+        // Non-overridden vector setting still comes from the profile.
+        assert_eq!(cfg.vector.hnsw_ef_construction, 400);
+
+        for &p in ProfileConfig::ALL {
+            assert_eq!(ProfileConfig::parse(p.as_str()), Some(p));
+            for alias in p.aliases() {
+                assert_eq!(ProfileConfig::parse(alias), Some(p));
+            }
+            let rendered = p.render_starter_toml();
+            let loaded = Config::from_toml_str_with(&rendered, true)
+                .unwrap_or_else(|e| panic!("starter TOML for {} must be strict-clean: {e}", p.as_str()));
+            assert_eq!(loaded.profile, Some(p));
+            loaded.validate().expect("starter TOML validates");
+        }
     }
 
     #[test]

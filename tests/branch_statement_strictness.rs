@@ -102,7 +102,7 @@ fn with_option_without_value_is_refused() {
 fn with_unknown_option_is_refused() {
     let db = seeded();
     assert!(db.execute("CREATE BRANCH y FROM main WITH (colour = 'red')").is_err());
-    assert!(db.execute("MERGE BRANCH dev INTO main WITH (dry_run = true)").is_err());
+    assert!(db.execute("MERGE BRANCH dev INTO main WITH (colour = 'red')").is_err());
     assert_eq!(main_ids(&db), 1);
 }
 

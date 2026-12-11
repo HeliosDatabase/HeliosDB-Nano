@@ -93,7 +93,11 @@ container; Kubernetes Secrets mount `0444` by default.
 The entrypoint (`deployment/docker/docker-entrypoint.sh`):
 
 - starts the server with `--data-dir $HELIOSDB_DATA_DIR` (default `/data`) and
-  `--listen 0.0.0.0` unless you pass those flags yourself. Mount a named
+  `--listen 0.0.0.0` unless you pass those flags yourself. If `HELIOSDB_PROFILE`
+  is set (for example `oltp`, `read_heavy`, `analytics`, `vector`, `agent`,
+  `edge`, `fast`, `fast_ingest`) and no `--profile` flag is passed, the
+  entrypoint forwards `--profile "$HELIOSDB_PROFILE"` ([all profiles](deployment-profiles.md)).
+  Mount a named
   volume at `/data`: it is the only mount point the image pre-creates for
   uid 999, and Docker makes a named volume mounted at any other new path
   root-owned. To keep the database in a subdirectory, set

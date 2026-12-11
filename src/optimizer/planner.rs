@@ -386,6 +386,7 @@ impl Planner {
             | LogicalPlan::TruncateTables { .. }
             | LogicalPlan::CreateBranch { .. }
             | LogicalPlan::DropBranch { .. }
+            | LogicalPlan::AlterBranch { .. }
             | LogicalPlan::MergeBranch { .. }
             | LogicalPlan::UseBranch { .. }
             | LogicalPlan::ShowBranches

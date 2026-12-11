@@ -5,6 +5,39 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.2.0] - 2026-12-11
+
+Full release notes: [`docs/release-notes/v5.2.0.md`](docs/release-notes/v5.2.0.md).
+Deployment profiles: [`docs/guides/deployment-profiles.md`](docs/guides/deployment-profiles.md).
+Release benchmarks: [`docs/benchmarks/RELEASE_5_2_0.md`](docs/benchmarks/RELEASE_5_2_0.md) · 5-mode branching scaling: [`docs/benchmarks/RELEASE_5_1_0.md`](docs/benchmarks/RELEASE_5_1_0.md).
+Branching guides: [`docs/guides/branching.md`](docs/guides/branching.md) · [`docs/guides/branching-modes.md`](docs/guides/branching-modes.md) · [`docs/guides/branching-comparison.md`](docs/guides/branching-comparison.md).
+
+### Changed
+
+- **Safe Persistent Server Defaults, 10 Workload Profiles & CLI/Docker Discovery:** `heliosdb-nano start` (persistent `--data-dir`) now defaults `storage.durable_commit = true` and `performance.result_cache_max_bytes = 0` (`result_cache = off`) while keeping embedded `Config::default()` unchanged; `ProfileConfig::Safe` enables `durable_commit = true`. Expanded `ProfileConfig` to 10 workload-class bundles (`safe`, `oltp`, `balanced`, `read_heavy`/`read-heavy`/`web`, `analytics`/`olap`/`htap`, `vector`/`rag`, `agent`, `edge`/`low_memory`/`low-memory`, `fast`, `fast_ingest`/`fast-ingest`), added cross-section explicit TOML key tracking, `HELIOSDB_PROFILE` support (CLI + Docker `deployment/docker/docker-entrypoint.sh`), `heliosdb-nano config profiles [--json | --toml <name>]`, fixed `start_server` precedence so explicit CLI flags (`--max-connections`, `--join-memory-limit-mb`, `--durable`/`--no-durable`, `--result-cache`/`--no-result-cache`) override profile defaults, and added `SHOW durable_commit` (read-only `SET`/`RESET` returns SQLSTATE `55P02`) and per-session `SET/SHOW/RESET result_cache` across Simple/Extended/Embedded (`src/config.rs`, `src/main.rs`, `src/session/scoped.rs`, `src/lib.rs`, `src/protocol/postgres/{handler.rs,handler_extended.rs,result_cache.rs}`).
+
+### Added
+
+- **Transactional `COPY FROM STDIN` Typed Fast Path (`pgbench -i` / `pg_restore`):** Added `EmbeddedDatabase::copy_bulk_insert_in_session_txn_owned`, `decode_and_check_copy_tuples`, and `validate_fast_insert_batch_for_txn` + `RowState::NotStored` in `insert_validated_tuples_in_transaction_ids` (`src/lib.rs`, `src/protocol/postgres/handler.rs`), cutting `pgbench -i -s 10` total init time from `27.26 s` to `9.04 s` (`8.89 s` under `--profile oltp`) while preserving atomic rollback and `25P02` error semantics.
+
+- **PostgreSQL `ANALYZE` & `CREATE UNLOGGED TABLE` Parity:** Full parser/executor support for `ANALYZE`/`ANALYSE` (table lists, `VERBOSE`, `(opts)` lists, `(col1, col2)` column lists, `VACUUM ANALYZE`) with isolated transaction stats and standby read-only checks, plus `CREATE [LOCAL|GLOBAL] UNLOGGED TABLE` preprocessing (`src/sql/parser.rs`, `src/lib.rs`, `src/protocol/postgres/handler_extended.rs`).
+- **Uncached `M3` Scan Speedup & Sustained Compaction/Redo Backpressure:** Added `sum_i64_to_i128_batch` (`Int8` widening SIMD batching in `src/storage/simd_agg.rs`), uniform `live_files()` + LCP key-interpolated `prefix_shard_bounds_smart`, MVCC/branch/NULL-safe `numeric_agg_cache` + `SegmentZoneMap` range pruning (`src/storage/implicit_smfi.rs`, `src/storage/engine.rs`), RocksDB `max_subcompactions = 2` / `max_background_jobs = clamp(4, 8)` / optional `rocksdb_compaction_rate_limit_mb_sec` (`src/storage/engine.rs`), `DirectRedoLgwr::ensure_checkpoint_headroom` (`src/storage/redo_lgwr.rs`), and `scripts/perf_gate.sh --pro-user`.
+- **`-M simple` Fast-Path Parity & Durable Async DML:** Added parenthesized delta arithmetic (`+ (-42)` / `- (-42)`), `NULL`, `''`-escaped strings, and `CURRENT_TIMESTAMP`/`NOW()` in simple `INSERT`, `public.`/`"public".` stripping in `in_txn_fast_dml.rs`, and `try_pgwire_autocommit_fast_dml_async_with_stmt_id` under `durable_commit` with async durability barrier + `TransactionLockHold::bind` (`src/protocol/postgres/simple_fast.rs`, `src/in_txn_fast_dml.rs`, `src/storage/table_locks.rs`, `src/storage/engine.rs`, `src/lib.rs`).
+- **Zero-Hook MVCC `O(1)` Branch Scaling (`0` -> `100+` Live Branches):**
+  MVCC fork-timestamp pinning on `CREATE BRANCH ... FROM main [AS OF NOW]` (`~0.45 ms`/branch) with zero write-gate freeze hook overhead on `main` (`~1.00×` full OLTP throughput, `~62.7k TPS` at `c=8` with `100` live branches; `0%` Merkle write tax), lazy post-fork delta materialization before `VersionGc` advances, `4 KiB`-partitioned RocksDB Ribbon filters, and generation-cached catalog records / `CompactRowBitset` for sub-branches and `time_travel_enabled = false`.
+- **5 Online Branching Storage Modes (Zero Server Restart):**
+  Added SQL verb syntax `CREATE [SOFT | HARD | EAGER | ADAPTIVE | EPHEMERAL] [DATABASE] BRANCH ... [WITH (...)]` (with aliases `mvcc`, `detached`, `eager_cow`), online `ALTER [DATABASE] BRANCH <name> DETACH [TABLE t1, ...] [WAIT]` and `ALTER BRANCH <name> SET (...)`, session GUC `SET/SHOW/RESET branch_mode` (`heliosdb.branch_mode` and `hdb.branch_mode` aliases), `[storage]` configuration parameters (`branch_mode`, `branch_hydrate_threshold_rows`, `branch_detach_rate_limit_mb_sec`, `branch_hwm_interval_secs`, `branch_ephemeral_default_ttl`), automatic fallback to `eager` when `time_travel_enabled = false`, per-table `DROP TABLE` / `RENAME TABLE` isolation on `main` for MVCC branches, and the demand-spawned background worker (`helios-branch-bg`; zero threads on `0`-branch stores).
+- **Live Ad-Hoc + Durable Peak HWM Storage Telemetry:**
+  Extended `SHOW BRANCHES` (`5 -> 11` columns) and `hdb_branches` (`12 -> 18` columns) with `branch_mode`, `storage_status`, query-time `live_bytes`, `delta_bytes`, `frozen_bytes`, `modified_rows`, and durable `hwm_bytes` (`branch:hwm:` / `branch:cnt:` RocksDB keys surviving deletes, restarts, and `MERGE BRANCH`), while preserving `pg_database_branches()` (`9` columns) and `pg_branch_stats()` (`6` columns).
+- **Branching Documentation & Dictionary Reference:**
+  Added [`docs/guides/branching-modes.md`](docs/guides/branching-modes.md) and [`docs/guides/branching-comparison.md`](docs/guides/branching-comparison.md), updated [`docs/guides/branching.md`](docs/guides/branching.md), [`README.md`](README.md), [`docs/llms.txt`](docs/llms.txt), and [`.claude/skills/heliosdb-nano-branches/SKILL.md`](.claude/skills/heliosdb-nano-branches/SKILL.md), and regenerated [`docs/reference/dictionary.md`](docs/reference/dictionary.md).
+
+### Fixed
+
+- **Physical standby branch clock & lineage classification:** `StorageEngine::reload_branch_manager` (`src/storage/engine.rs`) now raises the live standby's logical MVCC timestamp past replicated branch `mvcc_fork_ts` / `created_from_snapshot` timestamps identically to initial open, and `PhysicalApplier` (`src/replication/physical_applier.rs`) handles `meta:table_lineage:` and `meta:history_retention:` keys in `KeyClass::MetaTable` without falsely marking `derived_state_suspect = true` on `DROP TABLE`.
+- Updated `heliosdb-nano doctor` (`src/cli_dev_doctor.rs`) recommendations to cite `SET synchronous_commit = off` and `--profile oltp` / `config profiles` instead of the non-existent `helios.durable_commit` GUC.
+- Updated the stale unknown-option check in `tests/branch_statement_strictness.rs` (`dry_run = true` -> `colour = 'red'`) so it exercises an actual unknown `MERGE BRANCH` option cleanly alongside `MERGE BRANCH ... WITH (dry_run = true)`.
+
 ## [5.0.1] - 2026-12-10
 
 Full release notes: [`docs/release-notes/v5.0.1.md`](docs/release-notes/v5.0.1.md).

@@ -5500,7 +5500,16 @@ impl Transaction {
         };
         if let Some(staged) = staged {
             if result.is_ok() {
+                let levels: std::collections::BTreeSet<u64> =
+                    staged.touched_tables().into_iter().map(|(lvl, _)| lvl).collect();
                 staged.publish();
+                if let Some(engine) = engine_ref {
+                    if let Some(mgr) = engine.branch_manager() {
+                        for lvl in levels {
+                            mgr.record_branch_commit(lvl);
+                        }
+                    }
+                }
             } else {
                 staged.invalidate();
             }

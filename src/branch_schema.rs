@@ -183,6 +183,18 @@ pub fn schema_statement_name(plan: &LogicalPlan) -> Option<&'static str> {
         LogicalPlan::DropRole { .. } => "DROP ROLE",
         LogicalPlan::GrantPrivileges { .. } => "GRANT",
         LogicalPlan::RevokePrivileges { .. } => "REVOKE",
+        LogicalPlan::AccessControl(stmt) => match stmt.as_ref() {
+            crate::privileges::statement::AccessStatement::Grant(_)
+            | crate::privileges::statement::AccessStatement::GrantRole { .. } => "GRANT",
+            crate::privileges::statement::AccessStatement::Revoke(_)
+            | crate::privileges::statement::AccessStatement::RevokeRole { .. } => "REVOKE",
+            crate::privileges::statement::AccessStatement::AlterOwner { .. } => "ALTER OWNER",
+            crate::privileges::statement::AccessStatement::RenameRole { .. }
+            | crate::privileges::statement::AccessStatement::SetRoleLimits { .. }
+            | crate::privileges::statement::AccessStatement::ResetRoleLimits { .. } => "ALTER ROLE",
+            crate::privileges::statement::AccessStatement::SetRole(_)
+            | crate::privileges::statement::AccessStatement::SetSessionAuthorization(_) => return None,
+        },
         LogicalPlan::RowSecurity(command) => command.tag(),
         _ => return None,
     })

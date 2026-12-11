@@ -3528,7 +3528,9 @@ where
                 || starts_with_icase(trimmed, "SET ROLE")
                 || starts_with_icase(trimmed, "SET LOCAL")
                 || EmbeddedDatabase::is_branch_binding_statement(trimmed)
+                || EmbeddedDatabase::readonly_durable_commit_error(trimmed).is_some()
                 || !matches!(EmbeddedDatabase::parse_synchronous_commit_statement(trimmed), Ok(None))
+                || !matches!(EmbeddedDatabase::parse_result_cache_statement(trimmed), Ok(None))
                 || !matches!(
                     EmbeddedDatabase::parse_helios_fast_autocommit_statement(trimmed),
                     Ok(None)
@@ -3541,11 +3543,14 @@ where
             true
         } else if starts_with_icase(trimmed, "RESET ") {
             let tail = trimmed.get(6..).unwrap_or("").trim();
+            let tail_clean = tail.trim_end_matches(';').trim();
             if starts_with_icase(trimmed, "RESET ALL")
                 || starts_with_icase(trimmed, "RESET ROLE")
                 || starts_with_icase(trimmed, "RESET SESSION")
-                || tail.eq_ignore_ascii_case("synchronous_commit")
-                || tail.eq_ignore_ascii_case("helios.fast_autocommit")
+                || tail_clean.eq_ignore_ascii_case("synchronous_commit")
+                || tail_clean.eq_ignore_ascii_case("result_cache")
+                || tail_clean.eq_ignore_ascii_case("durable_commit")
+                || tail_clean.eq_ignore_ascii_case("helios.fast_autocommit")
                 || EmbeddedDatabase::is_branch_binding_statement(trimmed)
                 || EmbeddedDatabase::is_search_path_statement(trimmed)
                 || EmbeddedDatabase::is_session_isolation_guc_statement(trimmed)
@@ -4906,10 +4911,30 @@ where
                 self.send_ready_for_query().await?;
                 return Ok(());
             }
+            if let Some(msg) = EmbeddedDatabase::readonly_durable_commit_error(trimmed) {
+                self.send_error("ERROR", "55P02", msg, None, None).await?;
+                return Ok(());
+            }
             // R1.3-p2: session-scoped synchronous_commit (PG-compatible).
             match EmbeddedDatabase::parse_synchronous_commit_statement(trimmed) {
                 Ok(Some(value)) => {
                     if let Err(e) = self.database.set_session_synchronous_commit(self.session_id, value) {
+                        self.send_error("ERROR", "22023", &e.to_string(), None, None).await?;
+                        return Ok(());
+                    }
+                    self.send_command_complete("SET").await?;
+                    self.send_ready_for_query().await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.send_error("ERROR", "22023", &e.to_string(), None, None).await?;
+                    return Ok(());
+                }
+                Ok(None) => {}
+            }
+            match EmbeddedDatabase::parse_result_cache_statement(trimmed) {
+                Ok(Some(value)) => {
+                    if let Err(e) = self.database.set_session_result_cache(self.session_id, value) {
                         self.send_error("ERROR", "22023", &e.to_string(), None, None).await?;
                         return Ok(());
                     }
@@ -5126,6 +5151,26 @@ where
             if let Err(e) = self.database.execute_for_session(self.session_id, trimmed) {
                 self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
                     .await?;
+                return Ok(());
+            }
+            self.send_command_complete("RESET").await?;
+            self.send_ready_for_query().await?;
+            return Ok(());
+        } else if let Some(msg) = starts_with_icase(trimmed, "RESET ")
+            .then(|| EmbeddedDatabase::readonly_durable_commit_error(trimmed))
+            .flatten()
+        {
+            self.send_error("ERROR", "55P02", msg, None, None).await?;
+            return Ok(());
+        } else if starts_with_icase(trimmed, "RESET ")
+            && trimmed[6..]
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .eq_ignore_ascii_case("result_cache")
+        {
+            if let Err(e) = self.database.set_session_result_cache(self.session_id, None) {
+                self.send_error("ERROR", "22023", &e.to_string(), None, None).await?;
                 return Ok(());
             }
             self.send_command_complete("RESET").await?;
@@ -6566,11 +6611,15 @@ where
 
         // R-B1: typed fast path — apply the whole COPY as one atomic batch
         // through the fast insert-batch machinery, skipping the per-chunk
-        // render-to-SQL → parse → generic-plan-arm round-trip. Only for
-        // autocommit COPY (no open session transaction); returns None for
-        // shapes it does not cover (triggers, FK/CHECK, RLS, …), in which case
-        // we fall through to the generic SQL path below with identical
+        // render-to-SQL → parse → generic-plan-arm round-trip. Covers both
+        // autocommit COPY and clean in-transaction COPY (e.g. `pgbench -i`,
+        // `pg_restore`); declines safely for shapes it does not cover, in which
+        // case we fall through to the generic SQL path below with identical
         // semantics.
+        let fast_table = match copy.schema.as_deref() {
+            Some(schema) if !schema.eq_ignore_ascii_case("public") => copy.relation_name(),
+            _ => copy.table.clone(),
+        };
         let rows = if !self.database.session_in_transaction(self.session_id) {
             // HDB-009: `_for_session`, so a `DEFAULT current_user` column this
             // path evaluates itself records THIS connection's login — the
@@ -6578,14 +6627,23 @@ where
             // `execute_for_session`), and the two must not disagree.
             match self
                 .database
-                .copy_bulk_insert_owned_for_session(self.session_id, &copy.table, &copy.columns, rows)
+                .copy_bulk_insert_owned_for_session(self.session_id, &fast_table, &copy.columns, rows)
             {
                 Ok(Ok(_)) => return Ok(Ok(total)),
                 Ok(Err(e)) => return Ok(Err(e)),
                 Err(rows) => rows, // fall back to the generic SQL path
             }
         } else {
-            rows
+            match self.database.copy_bulk_insert_in_session_txn_owned(
+                self.session_id,
+                &fast_table,
+                &copy.columns,
+                rows,
+            ) {
+                Ok(Ok(_)) => return Ok(Ok(total)),
+                Ok(Err(e)) => return Ok(Err(e)),
+                Err(rows) => rows,
+            }
         };
 
         // R-B4: route the generic fallback through the SESSION so that COPY
@@ -7716,6 +7774,20 @@ where
                 .unwrap_or(false);
             return Ok((
                 "synchronous_commit".to_string(),
+                if effective { "on".to_string() } else { "off".to_string() },
+            ));
+        }
+        if param_lower == "durable_commit" {
+            let durable = self.database.storage.config().storage.durable_commit;
+            return Ok((
+                "durable_commit".to_string(),
+                if durable { "on".to_string() } else { "off".to_string() },
+            ));
+        }
+        if param_lower == "result_cache" {
+            let effective = self.database.session_result_cache_effective(self.session_id);
+            return Ok((
+                "result_cache".to_string(),
                 if effective { "on".to_string() } else { "off".to_string() },
             ));
         }

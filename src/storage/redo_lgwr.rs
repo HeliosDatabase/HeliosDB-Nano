@@ -1487,6 +1487,7 @@ impl DirectRedoLgwr {
             return self.stage_oversized_batch(raw_batch);
         }
         self.maybe_trigger_async_checkpoint();
+        self.ensure_checkpoint_headroom()?;
         self.ring.stage_bytes(raw_batch)
     }
 
@@ -1505,6 +1506,7 @@ impl DirectRedoLgwr {
             return self.stage_oversized_batch(batch.data());
         }
         self.maybe_trigger_async_checkpoint();
+        self.ensure_checkpoint_headroom()?;
         self.ring.stage_point_op(is_put, key, value)
     }
 
@@ -1577,6 +1579,51 @@ impl DirectRedoLgwr {
             });
         if spawned.is_err() {
             self.checkpoint_in_progress.store(false, Ordering::Release);
+        }
+    }
+
+    /// Backpressure writers when uncheckpointed redo blocks reach 7/8 of pool capacity.
+    fn ensure_checkpoint_headroom(&self) -> Result<()> {
+        if self.self_weak.get().is_none() || self.db_ref.upgrade().is_none() {
+            return Ok(());
+        }
+        let total = self.pool.total_blocks;
+        if total == 0 {
+            return Ok(());
+        }
+        let threshold = (total.saturating_mul(7) / 8).max(1);
+        let used = self
+            .ring
+            .durable_next_block
+            .load(Ordering::Acquire)
+            .saturating_sub(self.ring.checkpoint_start_block.load(Ordering::Acquire));
+        if used < threshold {
+            return Ok(());
+        }
+        self.maybe_trigger_async_checkpoint();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            self.ring.check_error()?;
+            if self.ring.lgwr.stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let cur_used = self
+                .ring
+                .durable_next_block
+                .load(Ordering::Acquire)
+                .saturating_sub(self.ring.checkpoint_start_block.load(Ordering::Acquire));
+            if cur_used < threshold {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                if cur_used >= total.saturating_sub(4) {
+                    return Err(Error::storage(format!(
+                        "DirectRedoLgwr checkpoint headroom exhausted ({cur_used}/{total} blocks used after 10s)"
+                    )));
+                }
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -2321,6 +2368,58 @@ mod tests {
                 "missing cross-segment key {i}"
             );
         }
+        drop(redo);
+    }
+
+    #[test]
+    fn ensure_checkpoint_headroom_fast_path_and_backpressure_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_bytes = 512 * 1024;
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        let db = Arc::new(DB::open(&opts, dir.path()).unwrap());
+        let redo = DirectRedoLgwr::open_and_recover(dir.path(), &db, Some(seg_bytes)).unwrap();
+
+        // Fast path: empty/healthy pool returns immediately.
+        redo.ensure_checkpoint_headroom().unwrap();
+
+        let total = redo.pool.total_blocks;
+        assert!(total >= 8);
+        let orig_next = redo.ring.durable_next_block.load(Ordering::Acquire);
+        let orig_ckpt = redo.ring.checkpoint_start_block.load(Ordering::Acquire);
+        // Simulate near-full uncheckpointed pool while holding off background ckpt thread.
+        redo.checkpoint_in_progress.store(true, Ordering::Release);
+        redo.ring
+            .durable_next_block
+            .store(orig_ckpt + total - 2, Ordering::Release);
+
+        let released = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let redo_bg = Arc::clone(&redo);
+        let released_bg = Arc::clone(&released);
+        let finished_bg = Arc::clone(&finished);
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            assert!(
+                !finished_bg.load(Ordering::Acquire),
+                "ensure_checkpoint_headroom returned prematurely under full pool"
+            );
+            released_bg.store(true, Ordering::Release);
+            redo_bg
+                .ring
+                .checkpoint_start_block
+                .store(orig_ckpt + total - 4, Ordering::Release);
+        });
+
+        redo.ensure_checkpoint_headroom().unwrap();
+        finished.store(true, Ordering::Release);
+        assert!(released.load(Ordering::Acquire));
+        releaser.join().unwrap();
+
+        // Restore original counters cleanly before drop.
+        redo.ring.durable_next_block.store(orig_next, Ordering::Release);
+        redo.ring.checkpoint_start_block.store(orig_ckpt, Ordering::Release);
+        redo.checkpoint_in_progress.store(false, Ordering::Release);
         drop(redo);
     }
 }

@@ -176,6 +176,8 @@ pub struct VersionStorageStats {
 }
 
 /// Shared version-GC state and collector. One per `StorageEngine`.
+pub(crate) type BeforeHorizonAdvanceHook = Arc<dyn Fn(u64, Option<&str>) -> Result<()> + Send + Sync>;
+
 pub struct VersionGc {
     db: Arc<DB>,
     /// The write gate of the engine that owns `db`. The collector only ever
@@ -197,6 +199,8 @@ pub struct VersionGc {
     effective_budget: RwLock<Option<u64>>,
     /// Recent warning/purge diagnostic lines for tests and admin views.
     recent_events: Mutex<Vec<String>>,
+    /// Hook invoked before advancing the durable GC low watermark or per-table purge horizon.
+    before_horizon_advance: RwLock<Option<BeforeHorizonAdvanceHook>>,
 }
 
 impl VersionGc {
@@ -263,7 +267,20 @@ impl VersionGc {
             memory_anchors: Mutex::new(Vec::new()),
             effective_budget: RwLock::new(base_budget),
             recent_events: Mutex::new(Vec::new()),
+            before_horizon_advance: RwLock::new(None),
         }
+    }
+
+    pub(crate) fn set_before_horizon_advance_hook(&self, hook: BeforeHorizonAdvanceHook) {
+        *self.before_horizon_advance.write() = Some(hook);
+    }
+
+    fn notify_before_horizon_advance(&self, horizon: u64, only_table: Option<&str>) -> Result<()> {
+        let hook = self.before_horizon_advance.read().clone();
+        if let Some(hook) = hook {
+            hook(horizon, only_table)?;
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> &VersionGcConfig {
@@ -528,6 +545,7 @@ impl VersionGc {
                     continue;
                 }
                 if candidate_horizon > max_purged_horizon {
+                    self.notify_before_horizon_advance(candidate_horizon, None)?;
                     max_purged_horizon = candidate_horizon;
                     self.gate
                         .put(&self.db, LOW_WATERMARK_KEY, max_purged_horizon.to_be_bytes(), None)
@@ -635,6 +653,7 @@ impl VersionGc {
             if queue.is_empty() {
                 continue;
             }
+            self.notify_before_horizon_advance(horizon, Some(&table))?;
             let mut batch = WriteBatch::default();
             for (purge_ts, row_prefix, keep_ts) in queue {
                 if keep_ts > horizon || purge_ts > horizon {
@@ -734,6 +753,7 @@ impl VersionGc {
         //    a crash, "error too eagerly" is safe; "read a pruned chain"
         //    is not). Monotonic.
         if horizon > self.snapshot_manager.gc_low_watermark() {
+            self.notify_before_horizon_advance(horizon, None)?;
             self.gate
                 .put(&self.db, LOW_WATERMARK_KEY, horizon.to_be_bytes(), None)
                 .map_err(|e| Error::storage(format!("version-gc: failed to persist watermark: {}", e)))?;

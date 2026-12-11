@@ -59,9 +59,19 @@ pub(crate) trait CurrentRowHistoryCodec: Send + Sync {
     fn dictionary_writer_lock(&self) -> parking_lot::ReentrantMutexGuard<'_, ()>;
     fn validate_staged_dictionary(&self, key: &[u8], proposed: &[u8]) -> Result<()>;
     fn table_uses_side_storage(&self, table: &str) -> Result<bool>;
-    /// A retained tuple is ALREADY in today's layout. Only immutable dictionary
-    /// IDs and CAS hashes may be resolved; historical columnar slots never are.
-    fn logical_retained_tuple(&self, table: &str, row: u64, tuple: &mut crate::Tuple) -> Result<()>;
+    /// A retained tuple is ALREADY in today's layout (or an explicit historical `schema_override`).
+    /// Only immutable dictionary IDs and CAS hashes may be resolved; historical columnar slots never are.
+    fn logical_retained_tuple_with_schema(
+        &self,
+        table: &str,
+        row: u64,
+        schema_override: Option<&crate::Schema>,
+        tuple: &mut crate::Tuple,
+    ) -> Result<()>;
+
+    fn logical_retained_tuple(&self, table: &str, row: u64, tuple: &mut crate::Tuple) -> Result<()> {
+        self.logical_retained_tuple_with_schema(table, row, None, tuple)
+    }
 
     /// `None` preserves the caller's bytes (the row is already logical).
     fn logical_row(
@@ -890,6 +900,9 @@ pub struct SnapshotManager {
     /// registered by a read-only COMMIT on it must stay in memory (see
     /// [`Self::set_persistence`]).
     persist_metadata: bool,
+    /// Last timestamp staged by `stage_rewrite_snapshot` (so in-memory DBs with
+    /// `persist_metadata == false` do not allocate a duplicate SCN for the same write).
+    last_staged_rewrite_ts: AtomicU64,
     /// R4.3: version-GC low watermark — the highest GC horizon ever applied
     /// (persisted as `vgc:low_watermark` by the collector). Historical reads
     /// (`AS OF` / `VERSIONS BETWEEN` starts / branch anchors) BELOW this
@@ -1038,6 +1051,7 @@ impl SnapshotManager {
             non_durable_writes: false,
             gc_low_watermark: AtomicU64::new(0),
             persist_metadata: true,
+            last_staged_rewrite_ts: AtomicU64::new(0),
             copy_markers: crate::storage::copy_marker::CopyMarkers::new(),
             elide_latest_version: AtomicBool::new(false),
             maybe_elided_rows: AtomicBool::new(false),
@@ -1085,6 +1099,7 @@ impl SnapshotManager {
             non_durable_writes: false,
             gc_low_watermark: AtomicU64::new(0),
             persist_metadata: true,
+            last_staged_rewrite_ts: AtomicU64::new(0),
             copy_markers: crate::storage::copy_marker::CopyMarkers::new(),
             elide_latest_version: AtomicBool::new(false),
             maybe_elided_rows: AtomicBool::new(false),
@@ -1123,6 +1138,7 @@ impl SnapshotManager {
             non_durable_writes: false,
             gc_low_watermark: AtomicU64::new(0),
             persist_metadata: true,
+            last_staged_rewrite_ts: AtomicU64::new(0),
             copy_markers: crate::storage::copy_marker::CopyMarkers::new(),
             elide_latest_version: AtomicBool::new(false),
             maybe_elided_rows: AtomicBool::new(false),
@@ -1418,7 +1434,8 @@ impl SnapshotManager {
         tde::open_opt(self.key_manager.as_deref(), storage_key, raw)
     }
 
-    /// Normalize a decoded snapshot image AFTER bringing it into today's layout.
+    /// Normalize a decoded snapshot image AFTER bringing it into today's layout
+    /// (or into `schema_override` when bringing forward only up to an anchor timestamp).
     /// A dropped physical field is therefore gone before it could refuse a read.
     /// Current-source images may use current sidecars; retained versions may use
     /// only immutable dictionary/CAS payloads and never mutable columnar slots.
@@ -1429,6 +1446,17 @@ impl SnapshotManager {
         source: ImageSource,
         tuple: &mut crate::Tuple,
     ) -> Result<bool> {
+        self.normalize_snapshot_tuple_with_schema(table, row, source, None, tuple)
+    }
+
+    pub(crate) fn normalize_snapshot_tuple_with_schema(
+        &self,
+        table: &str,
+        row: u64,
+        source: ImageSource,
+        schema_override: Option<&crate::Schema>,
+        tuple: &mut crate::Tuple,
+    ) -> Result<bool> {
         if !super::table_layout::has_physical_storage_refs(tuple) {
             return Ok(false);
         }
@@ -1436,7 +1464,7 @@ impl SnapshotManager {
             return super::table_layout::refuse_physical_version(table, row, tuple).map(|()| false);
         };
         match source {
-            ImageSource::Version(_) => codec.logical_retained_tuple(table, row, tuple)?,
+            ImageSource::Version(_) => codec.logical_retained_tuple_with_schema(table, row, schema_override, tuple)?,
             ImageSource::Current => {
                 let plain = bincode::serialize(tuple)
                     .map_err(|e| Error::storage(format!("snapshot current tuple does not encode: {e}")))?;
@@ -2350,6 +2378,37 @@ impl SnapshotManager {
         Ok(Some(tuple))
     }
 
+    /// Reconstruct and normalize a single row's `Tuple` as of `snapshot_ts`,
+    /// bringing columns forward only across layout changes up to `bring_until_ts`.
+    pub(crate) fn read_row_tuple_at_snapshot_until(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        snapshot_ts: u64,
+        bring_until_ts: u64,
+        schema_override: Option<&crate::Schema>,
+    ) -> Result<Option<crate::Tuple>> {
+        let layout = self.table_layout(table_name)?;
+        if let Some(layout) = layout.as_deref() {
+            self.refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
+        }
+        let Some((source, value)) = self.read_at_snapshot_sourced(table_name, row_id, snapshot_ts)? else {
+            return Ok(None);
+        };
+        let mut tuple: crate::Tuple =
+            bincode::deserialize(&value).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        tuple.row_id = Some(row_id);
+        tuple.branch_id = None;
+        if let (Some(layout), ImageSource::Version(written)) = (layout.as_deref(), source) {
+            if layout.changed_since(written) {
+                let time = self.version_layout_time(table_name, row_id, written)?;
+                layout.bring_forward_until(table_name, time, bring_until_ts, &mut tuple)?;
+            }
+        }
+        self.normalize_snapshot_tuple_with_schema(table_name, row_id, source, schema_override, &mut tuple)?;
+        Ok(Some(tuple))
+    }
+
     /// Read a versioned value without using cache (internal method)
     ///
     /// This is the core implementation that performs the actual database lookup.
@@ -2972,6 +3031,132 @@ impl SnapshotManager {
         Ok(rows)
     }
 
+    /// Rows of `table` modified after `after`, returning `(row_id, existed_at_after)` for each
+    /// row whose newest `v_idx:` event occurred strictly after `after`.
+    ///
+    /// Stops early with `Ok(None)` if `limit` is specified and the number of matching
+    /// pre-existing rows (`existed_at == true`) exceeds `limit`.
+    fn scan_row_changes_after(
+        &self,
+        table_name: &str,
+        after: u64,
+        preexisting_limit: Option<usize>,
+    ) -> Result<Option<Vec<(u64, bool)>>> {
+        let prefix = format!("v_idx:{}:", table_name);
+        let mut iter = self.db.raw_iterator_opt(bounded_read_options(prefix.as_bytes()));
+        iter.seek(prefix.as_bytes());
+        let mut changes = Vec::new();
+        let mut preexisting_count = 0usize;
+        while iter.valid() {
+            let (Some(key), Some(value)) = (iter.key(), iter.value()) else {
+                break;
+            };
+            let Some(rest) = key.strip_prefix(prefix.as_bytes()) else {
+                break;
+            };
+            let Some(colon) = rest.iter().position(|byte| *byte == b':') else {
+                iter.next();
+                continue;
+            };
+            let row_prefix = key.get(..prefix.len() + colon + 1).unwrap_or_default().to_vec();
+            let mut past_row = row_prefix.clone();
+            if let Some(last) = past_row.last_mut() {
+                *last = b';';
+            }
+            let skip_rest_of_row = |it: &mut rocksdb::DBRawIteratorWithThreadMode<'_, DB>| {
+                if it.valid() && it.key().is_some_and(|next| next.starts_with(&row_prefix)) {
+                    it.seek(&past_row);
+                }
+            };
+
+            let changed_after = decode_version_index_value(value).is_some_and(|(event_ts, _)| event_ts > after);
+            let row_id_opt = if changed_after {
+                rest.get(..colon)
+                    .and_then(|row| std::str::from_utf8(row).ok())
+                    .and_then(|text| text.parse::<u64>().ok())
+            } else {
+                None
+            };
+
+            iter.next();
+            let Some(row_id) = row_id_opt else {
+                skip_rest_of_row(&mut iter);
+                continue;
+            };
+
+            let existed_at = if !iter.valid() || !iter.key().is_some_and(|next| next.starts_with(&row_prefix)) {
+                // Only one `v_idx:` entry existed (pure post-fork mutation/insert).
+                // `iter` already points at the next row (or EOF).
+                self.copy_markers
+                    .covering_ts(table_name, row_id)
+                    .is_some_and(|marker_ts| marker_ts <= after)
+            } else {
+                let next_ts = iter
+                    .value()
+                    .and_then(decode_version_index_value)
+                    .map_or(u64::MAX, |(ts, _)| ts);
+                if next_ts <= after {
+                    let existed = iter.value().is_some_and(|val| !is_delete_event(val));
+                    iter.next();
+                    skip_rest_of_row(&mut iter);
+                    existed
+                } else {
+                    let target = version_index_key(table_name, row_id, after);
+                    iter.seek(target.as_bytes());
+                    if iter.valid() && iter.key().is_some_and(|k| k.starts_with(&row_prefix)) {
+                        let existed = iter.value().is_some_and(|val| !is_delete_event(val));
+                        iter.next();
+                        skip_rest_of_row(&mut iter);
+                        existed
+                    } else {
+                        // Seek landed past `row_prefix` (`iter` already sits at the next row).
+                        self.copy_markers
+                            .covering_ts(table_name, row_id)
+                            .is_some_and(|marker_ts| marker_ts <= after)
+                    }
+                }
+            };
+
+            if existed_at {
+                preexisting_count += 1;
+                if preexisting_limit.is_some_and(|limit| preexisting_count > limit) {
+                    iter.status()
+                        .map_err(|e| Error::storage(format!("Version index scan failed: {e}")))?;
+                    return Ok(None);
+                }
+            }
+            changes.push((row_id, existed_at));
+        }
+        iter.status()
+            .map_err(|e| Error::storage(format!("Version index scan failed: {e}")))?;
+        Ok(Some(changes))
+    }
+
+    /// Pre-existing rows of `table` (present at or before `after`) whose newest `v_idx:` event
+    /// occurred strictly after `after`.
+    ///
+    /// Used by Zero-Hook MVCC branches to detect rows whose indexed columns on `main`
+    /// may have changed or been deleted since `fork_ts`, ignoring rows created purely after
+    /// `fork_ts`. Returns `Ok(None)` when more than `limit` pre-existing rows changed.
+    pub(crate) fn rows_modified_after(&self, table_name: &str, after: u64, limit: usize) -> Result<Option<Vec<u64>>> {
+        Ok(self
+            .scan_row_changes_after(table_name, after, Some(limit))?
+            .map(|changes| {
+                changes
+                    .into_iter()
+                    .filter_map(|(row_id, existed)| existed.then_some(row_id))
+                    .collect()
+            }))
+    }
+
+    /// Every row of `table` whose newest `v_idx:` event occurred strictly after `after`, paired
+    /// with whether the row existed at `after`.
+    pub(crate) fn changes_since_snapshot(&self, table_name: &str, after: u64) -> Result<Vec<(u64, bool)>> {
+        Ok(self
+            .scan_row_changes_after(table_name, after, None)?
+            .unwrap_or_default())
+    }
+
     fn allocate_snapshot_metadata(&self, timestamp: u64, lsn: Option<u64>) -> (SnapshotMetadata, TransactionId, Scn) {
         let txn_id = match lsn {
             Some(lsn) => {
@@ -3589,10 +3774,16 @@ impl SnapshotManager {
     /// [`Self::publish_rewrite_snapshot`] after the group is written.
     pub(crate) fn stage_rewrite_snapshot(&self, batch: &mut WriteBatch, timestamp: u64) -> Result<SnapshotMetadata> {
         let (metadata, _, _) = self.allocate_snapshot_metadata(timestamp, None);
+        self.last_staged_rewrite_ts.store(timestamp, Ordering::Release);
         if self.persist_metadata {
             Self::put_snapshot_record(batch, &metadata)?;
         }
         Ok(metadata)
+    }
+
+    #[inline]
+    pub(crate) fn has_staged_rewrite_snapshot(&self, timestamp: u64) -> bool {
+        timestamp != 0 && self.last_staged_rewrite_ts.load(Ordering::Acquire) == timestamp
     }
 
     /// A rewrite's group is durable: its snapshot exists, and what a reader cached

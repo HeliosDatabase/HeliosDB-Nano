@@ -1870,6 +1870,12 @@ pub struct TransactionLockHold {
     owner: Option<Arc<LockOwner>>,
 }
 
+impl TransactionLockHold {
+    pub(crate) fn bind(&self) -> Option<BoundLockOwner> {
+        self.owner.as_ref().map(|owner| bind_owner(Arc::clone(owner)))
+    }
+}
+
 impl Drop for TransactionLockHold {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {

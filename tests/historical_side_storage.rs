@@ -206,7 +206,7 @@ fn rewrite_materializes_a_logical_preimage_for_a_row_created_without_history() {
     assert_anchor(&db, Family::Text, before, &payload);
 }
 
-fn capped_side_storage(children: bool) -> EmbeddedDatabase {
+fn capped_side_storage(children: bool, eager_anchor: bool) -> EmbeddedDatabase {
     let mut config = Config::in_memory();
     config.storage.max_atomic_rewrite_bytes = 1024 * 1024;
     let db = EmbeddedDatabase::with_config(config).unwrap();
@@ -239,8 +239,16 @@ fn capped_side_storage(children: bool) -> EmbeddedDatabase {
     assert!(matches!(stored.values[3], Value::CasRef { .. }));
     assert!(matches!(stored.values[4], Value::ColumnarRef));
     if children {
-        db.execute("CREATE BRANCH child_a FROM main").unwrap();
-        db.execute("CREATE BRANCH child_b FROM main").unwrap();
+        if eager_anchor {
+            let scn = db.storage.snapshot_manager().current_scn().saturating_sub(1);
+            db.execute(&format!("CREATE BRANCH child_a FROM main AS OF SCN {scn}"))
+                .unwrap();
+            db.execute(&format!("CREATE BRANCH child_b FROM main AS OF SCN {scn}"))
+                .unwrap();
+        } else {
+            db.execute("CREATE BRANCH child_a FROM main").unwrap();
+            db.execute("CREATE BRANCH child_b FROM main").unwrap();
+        }
     }
     db
 }
@@ -253,11 +261,12 @@ fn rewrite_cap_counts_expanded_frozen_rows_and_refuses_without_changing_parent_o
             "ALTER TABLE cap ADD COLUMN z UUID DEFAULT gen_random_uuid()",
         ] {
             // The primary's own new logical versions fit the cap. It is the two
-            // children's expanded copies that put the combined group above it.
-            let control = capped_side_storage(false);
+            // children's expanded copies (when eager copy-on-write is active)
+            // that put the combined group above it.
+            let control = capped_side_storage(false, false);
             execute(&control, family, alter);
 
-            let db = capped_side_storage(true);
+            let db = capped_side_storage(true, true);
             let before = values(query(&db, family, "SELECT * FROM cap ORDER BY id"));
             assert_eq!(before.len(), 60);
             let error = match family {
@@ -276,6 +285,17 @@ fn rewrite_cap_counts_expanded_frozen_rows_and_refuses_without_changing_parent_o
                     .with_request_branch_scope(child, || Ok(query(&db, family, "SELECT * FROM cap ORDER BY id")))
                     .unwrap();
                 assert_eq!(values(rows), before, "{child} changed after refused {alter}");
+            }
+
+            // Default Zero-Hook MVCC branches avoid eager copy bloat during ALTER
+            // while still preserving each child's pre-ALTER rows.
+            let mvcc_db = capped_side_storage(true, false);
+            execute(&mvcc_db, family, alter);
+            for child in ["child_a", "child_b"] {
+                let rows = mvcc_db
+                    .with_request_branch_scope(child, || Ok(query(&mvcc_db, family, "SELECT * FROM cap ORDER BY id")))
+                    .unwrap();
+                assert_eq!(values(rows), before, "MVCC {child} changed after {alter}");
             }
         }
     }
@@ -616,7 +636,9 @@ fn legacy_columnar_version_refuses_instead_of_using_todays_slot_and_new_logical_
 
 #[test]
 fn dropping_an_unrecoverable_legacy_field_preserves_the_readable_columns() {
-    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    let mut config = Config::in_memory();
+    config.storage.snapshot_schema_evolution = heliosdb_nano::SnapshotSchemaEvolution::NullPad;
+    let db = EmbeddedDatabase::with_config(config).unwrap();
     db.execute("CREATE TABLE dead (id INT PRIMARY KEY, gone BIGINT STORAGE COLUMNAR, kept TEXT STORAGE DICTIONARY)")
         .unwrap();
     db.storage

@@ -7997,6 +7997,7 @@ impl<'a> Executor<'a> {
             } => ddl::handle_truncate_tables(self, table_names, *restart_identity, *cascade),
             LogicalPlan::CreateBranch { .. }
             | LogicalPlan::DropBranch { .. }
+            | LogicalPlan::AlterBranch { .. }
             | LogicalPlan::MergeBranch { .. }
             | LogicalPlan::UseBranch { .. }
             | LogicalPlan::ShowBranches

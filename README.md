@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/heliosdb-v5.0-header.jpg" alt="HeliosDB v5.0" width="100%"></p>
+<p align="center"><img src="docs/assets/heliosdb-v5-header.jpg" alt="HeliosDB v5" width="100%"></p>
 
 # HeliosDB Nano
 
@@ -12,16 +12,16 @@
 
 **A single self-contained binary (~71 MB, ~28 MB download) or embeddable Rust crate unifying transactional SQL (SQL:2023 + PostgreSQL 18), native HNSW/PQ vector search, BM25 full-text search, copy-on-write branching, BaaS, and physical replication — speaking PostgreSQL, MySQL, and HTTP/PostgREST simultaneously.**
 
-[Why Nano v5.0](#key-differentiators--features) · [How It Compares](#how-it-compares) · [Quickstart](#quickstart) · [Agent Skills Bundle](#3-deploy-the-agent-skills-bundle--mcp) · [Documentation Index](#documentation--feature-reference) · [Release Notes](docs/release-notes/v5.0.0.md)
+[Why Nano v5](#key-differentiators--features) · [How It Compares](#how-it-compares) · [Quickstart](#quickstart) · [Deployment Profiles](#3-choose-a-deployment-profile) · [Agent Skills Bundle](#4-deploy-the-agent-skills-bundle--mcp) · [Documentation Index](#documentation--feature-reference) · [Release Notes](docs/release-notes/v5.2.0.md)
 
 ---
 
 ## Key Differentiators & Features
 
-- **Triple-Protocol Engine in One Process:** PostgreSQL wire (`psql`, `psycopg2`, `pgx`, Prisma, Drizzle, JDBC), MySQL wire (`--mysql`, `mysql2`, WordPress/PDO with shared roles & `caching_sha2_password`), and HTTP (`8080`: PostgREST, `/auth/v1`, `/realtime/v1`, Hrana/libSQL `/v2/pipeline`) all query and mutate the same ACID store — or embed cleanly via Rust (`heliosdb-nano = "5.0"`).
-- **Adaptive OLTP Concurrency & `nano-lgwr` Group Commit:** Dynamic `DirectRedoLgwr` (`"nano-lgwr"`), write-combiner stripes, and L3-CCX PG-wire I/O shards scale from `c=1..128+` and hibernate at zero CPU when idle. Verified on official `pgbench` (`-s 1 -M prepared`): **345,136 qps** (`-S`, `c=128`), **35,547 tps** (`tpcb-like` `sync_off`, **7.98×** PG 18.4 at `c=64`), **5,731–6,042 tps** durable `sync_on` (`60.2×–66.1×` PG 18.4), and **56/57** PG-Wire release gate wins ([`docs/benchmarks/RELEASE_5_0_0.md`](docs/benchmarks/RELEASE_5_0_0.md)).
+- **Triple-Protocol Engine in One Process:** PostgreSQL wire (`psql`, `psycopg2`, `pgx`, Prisma, Drizzle, JDBC), MySQL wire (`--mysql`, `mysql2`, WordPress/PDO with shared roles & `caching_sha2_password`), and HTTP (`8080`: PostgREST, `/auth/v1`, `/realtime/v1`, Hrana/libSQL `/v2/pipeline`) all query and mutate the same ACID store — or embed cleanly via Rust (`heliosdb-nano = "5.2"`).
+- **Adaptive OLTP Concurrency & `nano-lgwr` Group Commit:** Dynamic `DirectRedoLgwr` (`"nano-lgwr"`), write-combiner stripes, and L3-CCX PG-wire I/O shards scale from `c=1..128+` and hibernate at zero CPU when idle, with safe persistent server defaults (`durable_commit = on`, `result_cache = off`) out of the box and `--profile` / `--durable` / `--no-durable` / `SET result_cache` controls. Verified on official `pgbench` (`-s 1 -M prepared`): **345,136 qps** (`-S`, `c=128`), **35,547 tps** (`tpcb-like` `sync_off`, **7.98×** PG 18.4 at `c=64`), **5,731–6,042 tps** durable `sync_on` (`60.2×–66.1×` PG 18.4), and **56/57** PG-Wire release gate wins ([`docs/benchmarks/RELEASE_5_2_0.md`](docs/benchmarks/RELEASE_5_2_0.md) · [`RELEASE_5_0_0.md`](docs/benchmarks/RELEASE_5_0_0.md)).
 - **SMFI 3.0 Zero-DDL Indexing & Per-Column Storage:** Self-maintaining Bloom, ZoneMap, and hash accelerators speed up unindexed lookups automatically (`pg_stat_smfi`), alongside Zstd, `STORAGE DICTIONARY` / `COLUMNAR` / `CAS`, and live `EXPLAIN (STORAGE)`.
-- **Git-Like Zero-Copy Branching & Time Travel:** Fork production data in an instant (`CREATE BRANCH … AS OF`), run destructive migrations or parallel AI-agent/human experiments without touching `main`, merge 3-way (`MERGE BRANCH`), and query history (`AS OF TIMESTAMP / TRANSACTION`).
+- **Zero-Tax `O(1)` Git-Like Branching & Time Travel:** Fork `1` or `100+` isolated sandboxes in `~0.45 ms` each (`CREATE [SOFT|HARD|EAGER|ADAPTIVE|EPHEMERAL] BRANCH … AS OF`, `ALTER BRANCH … DETACH`, `SET branch_mode`) while `main` sustains **`~1.00×` full OLTP speed (`~62.7k TPS` at `c=8` with `100` live branches)** — zero Dolt-style Merkle write tax on `main`, zero Neon/Xata per-branch compute VMs — with live/HWM telemetry in `SHOW BRANCHES`, SQL 3-way `MERGE BRANCH`, `hdb_branch_diff`, and `AS OF` history ([branching guide](docs/guides/branching.md) · [modes guide](docs/guides/branching-modes.md) · [competitor comparison](docs/guides/branching-comparison.md)).
 - **Native Persistent Vectors (`0 B` RAM, `32×` PQ Savings) & BM25 FTS:** Run in-RAM `float32` HNSW or persistent RocksDB PQ-HNSW (`ProductPersistent` with **0 B pinned index RAM**), combined in one query with relational filters and `tsvector`/`ts_rank_cd` full-text scoring — zero extensions.
 - **Constant-Time Deep Pagination:** Indexed keyset seeks (`WHERE id > $1`) scale `O(log N)` across any table size (`10M+` rows); ART dense-PK `LIMIT … OFFSET` stays `O(1)` up to `2M` rows (**0.51 ms** at `OFFSET 999,990` on 1M rows; **17.5–26.3 µs** embedded across all 5 shapes in [pagination guide](docs/guides/pagination.md)).
 - **Built-in BaaS, 3-Level Multi-Tenancy & TDE Security:** JWT `/auth/v1`, `/rest/v1` CRUD, `/rest/v1/rpc/:fn`, Realtime WebSockets; `SharedSchema+RLS`, `SchemaPerTenant`, `DatabasePerTenant`; AES-256-GCM encryption at rest (+ FIPS 140-3 build), `GRANT`/`REVOKE`, and hash-chained audit logs.
@@ -37,7 +37,7 @@ Competitor columns reflect documented defaults as of 2026-10:
 | Wire protocols | PG + MySQL + HTTP | None (library) | None (library/CLI) | PG (add-on proxy) | PostgreSQL |
 | Vector search | Built-in HNSW & PQ | Extension (`sqlite-vec`) | Extension (`vss`) | Bundled `pgvector` | Extension |
 | Full-text search | Built-in BM25 (`tsvector`) | FTS5 | Extension | Postgres FTS | Postgres FTS |
-| Branching / time travel | Yes (CoW + `AS OF`) | No | No | No | Managed vendors only |
+| Branching / time travel | Yes (`O(1)` zero-tax @ 100+ branches, 3-way `MERGE`, `AS OF`) | No | No | No | Managed vendors only |
 | Embedded + Server | Both (1 binary / crate) | Embedded only | Embedded only | Embedded / WASM | Server only |
 | HA & 16K-slot sharding | Built-in physical + shard | Add-ons | No | No | Replication + Citus |
 | Built-in BaaS & MCP | Yes (`/auth`, `/rest`, MCP) | No | No | No | Separate stack |
@@ -87,7 +87,31 @@ SELECT id, body, emb <-> '[0.1,0.2,0.9]' AS dist FROM docs ORDER BY dist LIMIT 5
 CREATE BRANCH exp_1 FROM main AS OF NOW; USE BRANCH exp_1;
 ```
 
-### 3. Deploy the Agent Skills Bundle & MCP
+### 3. Choose a Deployment Profile
+
+Persistent servers start in the `safe` durable posture out of the box (`durable_commit = on`, `result_cache = off`). Pick a workload profile via `--profile`, `HELIOSDB_PROFILE`, or `profile = "..."` in `heliosdb.toml`:
+
+```bash
+heliosdb-nano start --data-dir ./helios-data --profile oltp
+heliosdb-nano config profiles                     # list effective settings; --toml <name> emits starter TOML
+```
+
+| Profile *(aliases)* | Workload Class | Key Settings *(Persistent Server)* |
+|---|---|---|
+| `safe` *(default)* | Strict durable OLTP / compliance | `sync` WAL, `durable_commit=on`, `result_cache=off`, `512 MiB` cache |
+| `oltp` | High-concurrency OLTP (`pgbench`, SaaS, APIs) | `group_commit`, `durable_commit=on`, `1 GiB` cache, `256` conns, `result_cache=off` |
+| `balanced` | General multi-writer apps with `AS OF` | `group_commit`, `time_travel=on`, keeps durable defaults |
+| `read_heavy` (`read-heavy`, `web`) | Web, CMS, catalogs & dashboards | `group_commit`, `durable_commit=on`, `2 GiB` cache, `64 MiB` `result_cache`, `256` conns |
+| `analytics` (`olap`, `htap`) | Reporting, wide joins & HTAP aggregates | `group_commit`, `durable_commit=on`, `2 GiB` cache, `4 GiB` join mem, `8` bg jobs |
+| `vector` (`rag`) | High-recall HNSW/PQ vector & RAG | `group_commit`, `durable_commit=on`, `2 GiB` cache, `hnsw_m=32`, `ef=400`, PQ on |
+| `agent` | AI coding agents & MCP sandboxes | `group_commit`, `time_travel=on` (`AS OF` branch anchors + tool loops) |
+| `edge` (`low_memory`, `low-memory`) | Low-RAM containers, IoT & sidecars | `group_commit`, `durable_commit=on`, `64 MiB` cache, `16 MiB` memtable, `24h` retention |
+| `fast` | CI / staging / crash-safe speed | `group_commit`, `time_travel=off`, `durable_commit=off` |
+| `fast_ingest` (`fast-ingest`) | Rebuildable bulk imports & code-KB | `async` WAL, `lz4`, `durable_commit=off`, `2 GiB` cache, `256 MiB` memtable |
+
+*Precedence: CLI flags (`--durable`, `--max-connections`, `--join-memory-limit-mb`, …) > explicit TOML keys > `--profile` / `HELIOSDB_PROFILE` > server defaults.* Full matrix & `pgbench` recipes: **[Deployment Profiles Guide](docs/guides/deployment-profiles.md)**.
+
+### 4. Deploy the Agent Skills Bundle & MCP
 
 HeliosDB-Nano bundles **19 [Agent Skills (`SKILL.md`)](https://agentskills.io)** inside the repo (`.claude/skills/`) and inside the crates.io package (`cargo install` cache):
 
@@ -113,8 +137,9 @@ Full agent setup, MCP privileges, `profile = "agent"`, and all 19 skill descript
 
 | Topic | Document | Summary |
 |---|---|---|
+| **Deployment Profiles** | [Workload Deployment Profiles](docs/guides/deployment-profiles.md) | 10 workload bundles (`oltp`, `read_heavy`, `analytics`, `vector`, `agent`, `edge`, `fast`, …), CLI/Docker/TOML precedence & `pgbench` guide |
 | **Ecosystem & SDKs** | [Ecosystem Short Table Reference](docs/guides/ecosystem.md) | `HeliosDB-SDKs`, `Any2HeliosDB` (`a2h`), `HeliosProxy`, `Proxy-Plugins`, `CodeKB-MCP`, `@heliosdb/client` |
-| **Branching** | [Git-Like Branching Sandboxes](docs/guides/branching.md) | CoW `CREATE/USE/DROP BRANCH`, 3-way `MERGE BRANCH`, schema isolation, `hdb_branch_diff`, write costs |
+| **Branching** | [Git-Like Branching](docs/guides/branching.md) · [Modes Guide](docs/guides/branching-modes.md) · [vs. Dolt/Neon/Turso](docs/guides/branching-comparison.md) | `O(1)` zero-hook scaling (`100+` live branches, `0%` main slowdown), 5 online modes (`SOFT`/`HARD`/`EAGER`/`ADAPTIVE`/`EPHEMERAL`), live/HWM stats, 3-way `MERGE` |
 | **Multi-Protocol Wire & CLI** | [Triple Compatibility — Same Data, Any Client](docs/guides/triple-compatibility.md) | `psql`, `mysql`, REPL/`sql` CLI, REST, Unix sockets, `max_connections` & PG timeouts |
 | **Vector Search & PQ** | [Native Vector Search & Persistent HNSW/PQ](docs/guides/vector_persistent_indexes.md) | In-RAM `f32` vs `ProductPersistent` (`0 B` RAM, up to `32×`–`192×` code savings), `<->`/`<=>`/`<#>`, hybrid SQL |
 | **Full-Text Search** | [Full-Text Search (BM25 + `tsvector`)](docs/compatibility/fts.md) | `tsvector`, `tsquery`, `@@`, `ts_rank_cd`, persistent GIN-style DDL, hybrid ranking & caveats |
@@ -129,7 +154,7 @@ Full agent setup, MCP privileges, `profile = "agent"`, and all 19 skill descript
 | **Routing & Load Balancing** | [Connection Routing & `HeliosProxy`](docs/guides/connection-routing.md) | Read/write splitting (`heliosdb_require_ready()`), pooling, TLS termination, HA & shard topologies |
 | **Agentic Operations** | [Agentic Operations & 19-Skill Bundle](docs/guides/agentic-operations.md) | Role-bound MCP (`mcp serve` / `/mcp`), `profile = "agent"`, `docs/llms.txt`, code-graph & skill install |
 
-**More resources:** [Install & Feature Flags](docs/guides/install-channels.md) · [v5.0.0 Benchmarks](docs/benchmarks/RELEASE_5_0_0.md) · [Honest Limits (`PERFORMANCE.md`)](docs/PERFORMANCE.md) · [Authentication](docs/guides/authentication.md) · [Audit Logging](docs/guides/audit.md) · [`v5.0.0` Release Notes](docs/release-notes/v5.0.0.md) · [Hosted Docs](https://heliosdb.com/nano.html)
+**More resources:** [Install & Feature Flags](docs/guides/install-channels.md) · [v5.2.0 Benchmarks](docs/benchmarks/RELEASE_5_2_0.md) · [v5.0.0 Benchmarks](docs/benchmarks/RELEASE_5_0_0.md) · [Honest Limits (`PERFORMANCE.md`)](docs/PERFORMANCE.md) · [Authentication](docs/guides/authentication.md) · [Audit Logging](docs/guides/audit.md) · [`v5.2.0` Release Notes](docs/release-notes/v5.2.0.md) · [Hosted Docs](https://heliosdb.com/nano.html)
 
 ## License
 

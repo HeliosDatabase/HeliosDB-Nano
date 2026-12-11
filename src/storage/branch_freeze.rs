@@ -195,9 +195,53 @@ use dashmap::DashMap;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rocksdb::{WriteBatch, WriteBatchIterator, DB};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Upper bound on cached catalog `(level, table)` records on [`BranchFreeze`].
+const RECORD_CACHE_MAX_ENTRIES: usize = 8_192;
+/// 256 rows (`4 * 64` bits) per compact bitset page (32 bytes per page).
+const ROW_BITSET_PAGE_SHIFT: u32 = 8;
+const ROW_BITSET_PAGE_WORDS: usize = 4;
+/// Upper bound on bitset pages cached per `(level, table)`.
+const MAX_ROW_BITSET_PAGES: usize = 65_536;
+
+/// Bounded per-`(level, table)` positive membership tracker for committed `bdata:`/`bdel:` rows.
+#[derive(Default)]
+struct CompactRowBitset {
+    pages: HashMap<u64, [u64; ROW_BITSET_PAGE_WORDS]>,
+}
+
+impl CompactRowBitset {
+    #[inline]
+    fn contains(&self, row: u64) -> bool {
+        let page = row >> ROW_BITSET_PAGE_SHIFT;
+        let Some(words) = self.pages.get(&page) else {
+            return false;
+        };
+        let offset = (row as usize) & 255;
+        let word_idx = offset >> 6;
+        let bit = 1u64 << (offset & 63);
+        words.get(word_idx).is_some_and(|w| (*w & bit) != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, row: u64) {
+        let page = row >> ROW_BITSET_PAGE_SHIFT;
+        if !self.pages.contains_key(&page) && self.pages.len() >= MAX_ROW_BITSET_PAGES {
+            // Eviction stays sound: missing a bit only falls back to RocksDB `get_pinned`.
+            self.pages.clear();
+        }
+        let offset = (row as usize) & 255;
+        let word_idx = offset >> 6;
+        let bit = 1u64 << (offset & 63);
+        let words = self.pages.entry(page).or_insert([0u64; ROW_BITSET_PAGE_WORDS]);
+        if let Some(slot) = words.get_mut(word_idx) {
+            *slot |= bit;
+        }
+    }
+}
 
 /// Main's id in the branch registry (`BranchRegistry::new`). `data:` keys are its
 /// rows; it has no `bdata:` level of its own.
@@ -237,6 +281,10 @@ struct Node {
     /// Written to, and read as a branch: Active, or merged with an intent (an
     /// `ABORT` puts it back, so it must not have moved).
     live: bool,
+    /// Zero-Hook MVCC child of `MAIN_LEVEL`: parent writes do not freeze rows for it.
+    mvcc_no_freeze: bool,
+    /// `AS OF` fork timestamp on `main` while this root branch (or its descendants) read via MVCC.
+    mvcc_fork_ts: Option<u64>,
 }
 
 /// A live branch that reads through a level.
@@ -253,7 +301,8 @@ pub struct LiveChild {
 #[derive(Debug, Default)]
 pub struct Registry {
     nodes: HashMap<u64, Node>,
-    children: HashMap<u64, Arc<[LiveChild]>>,
+    all_children: HashMap<u64, Arc<[LiveChild]>>,
+    row_freeze_children: HashMap<u64, Arc<[LiveChild]>>,
     chains: HashMap<u64, Arc<[u64]>>,
 }
 
@@ -300,7 +349,30 @@ impl Registry {
             }
             children.entry(parent).or_default().push(LiveChild { id, path });
         }
-        self.children = children.into_iter().map(|(id, kids)| (id, Arc::from(kids))).collect();
+        let mut row_freeze_children = HashMap::new();
+        for (&parent, kids) in &children {
+            let filtered: Vec<LiveChild> = if parent == MAIN_LEVEL {
+                kids.iter()
+                    .filter(|kid| {
+                        let root_id = kid
+                            .path
+                            .iter()
+                            .copied()
+                            .find(|&lvl| lvl != MAIN_LEVEL)
+                            .unwrap_or(kid.id);
+                        !self.nodes.get(&root_id).is_some_and(|n| n.mvcc_no_freeze)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                kids.clone()
+            };
+            if !filtered.is_empty() {
+                row_freeze_children.insert(parent, Arc::from(filtered));
+            }
+        }
+        self.all_children = children.into_iter().map(|(id, kids)| (id, Arc::from(kids))).collect();
+        self.row_freeze_children = row_freeze_children;
         self.chains = chains;
     }
 
@@ -308,14 +380,27 @@ impl Registry {
         self.nodes.values().any(|node| node.live)
     }
 
-    /// The live branches that read through `level`.
+    fn needs_row_freeze(&self) -> bool {
+        !self.row_freeze_children.is_empty()
+    }
+
+    /// All live branches reading through `level` (for DDL definition freezing & cleanup).
     pub(crate) fn children_of(&self, level: u64) -> Option<&Arc<[LiveChild]>> {
-        self.children.get(&level)
+        self.all_children.get(&level)
+    }
+
+    /// Live branches requiring eager row copy-on-parent-write when `level` mutates rows.
+    pub(crate) fn row_freeze_children_of(&self, level: u64) -> Option<&Arc<[LiveChild]>> {
+        self.row_freeze_children.get(&level)
     }
 
     /// `level`'s chain, oldest first, ending with it; main is not in it.
     pub(crate) fn chain_of(&self, level: u64) -> Option<&Arc<[u64]>> {
         self.chains.get(&level)
+    }
+
+    pub(crate) fn mvcc_fork_ts(&self, level: u64) -> Option<u64> {
+        self.nodes.get(&level).and_then(|node| node.mvcc_fork_ts)
     }
 
     fn knows(&self, level: u64) -> bool {
@@ -335,6 +420,8 @@ struct TableTouches {
     /// Rows this batch marks as copies (`bfrz:` puts). They do not change what the
     /// level sees: see [`BranchFreeze::stage`].
     copies: BTreeSet<u64>,
+    /// Committed `bdata:`/`bdel:` puts to record into `known_rows` once applied.
+    row_puts: BTreeSet<u64>,
 }
 
 impl RowTouches {
@@ -364,7 +451,7 @@ impl TouchCollector {
         if first == Some(b'd') {
             if let Some(rest) = key.strip_prefix(b"data:".as_slice()) {
                 if let Some((table, row)) = table_and_row(rest) {
-                    self.touch(MAIN_LEVEL, table, row);
+                    self.touch(MAIN_LEVEL, table, row, false);
                 }
             }
             return;
@@ -398,19 +485,18 @@ impl TouchCollector {
             }
             return;
         }
-        self.touch(level, table, row);
+        self.touch(level, table, row, put);
     }
 
-    fn touch(&mut self, level: u64, table: &str, row: u64) {
+    fn touch(&mut self, level: u64, table: &str, row: u64, put_branch_entry: bool) {
         if crate::sql::temp_tables::is_temp_key(table) {
             return;
         }
-        self.0
-            .groups
-            .entry((level, table.to_string()))
-            .or_default()
-            .rows
-            .insert(row);
+        let group = self.0.groups.entry((level, table.to_string())).or_default();
+        group.rows.insert(row);
+        if put_branch_entry {
+            group.row_puts.insert(row);
+        }
     }
 }
 
@@ -470,7 +556,10 @@ pub struct BranchFreeze {
     engine_id: u64,
     key_manager: Option<Arc<KeyManager>>,
     dictionaries: Arc<DictionaryManager>,
+    snapshots: Option<std::sync::Weak<super::time_travel::SnapshotManager>>,
+    schema_generation: Arc<AtomicU64>,
     active: Arc<AtomicBool>,
+    any_live: AtomicBool,
     registry: RwLock<Registry>,
     /// One creation at a time, through its drain.
     creating: Mutex<()>,
@@ -484,6 +573,10 @@ pub struct BranchFreeze {
     /// (level, table) with a copy on its way; see the module docs.
     in_flight: DashMap<(u64, String), usize>,
     in_flight_total: AtomicUsize,
+    /// Generation-stamped catalog state cache per `(level, table)`.
+    record_cache: DashMap<(u64, String), (u64, Option<Arc<BranchTableRecord>>)>,
+    /// Bounded positive membership tracker of committed `bdata:`/`bdel:` rows per `(level, table)`.
+    known_rows: DashMap<(u64, String), RwLock<CompactRowBitset>>,
 }
 
 /// See [`BranchFreeze::schema_statements`].
@@ -531,13 +624,18 @@ impl BranchFreeze {
         engine_id: u64,
         key_manager: Option<Arc<KeyManager>>,
         dictionaries: Arc<DictionaryManager>,
+        snapshots: Option<std::sync::Weak<super::time_travel::SnapshotManager>>,
+        schema_generation: Arc<AtomicU64>,
         active: Arc<AtomicBool>,
     ) -> Self {
         Self {
             engine_id,
             key_manager,
             dictionaries,
+            snapshots,
+            schema_generation,
             active,
+            any_live: AtomicBool::new(false),
             registry: RwLock::new(Registry::default()),
             creating: Mutex::new(()),
             schema_statements: Mutex::new(SchemaStatements::default()),
@@ -547,6 +645,8 @@ impl BranchFreeze {
             definition_stripes: (0..DEFINITION_STRIPES).map(|_| Mutex::new(())).collect(),
             in_flight: DashMap::new(),
             in_flight_total: AtomicUsize::new(0),
+            record_cache: DashMap::new(),
+            known_rows: DashMap::new(),
         }
     }
 
@@ -555,17 +655,168 @@ impl BranchFreeze {
         self.engine_id
     }
 
+    fn sync_flags(&self, registry: &Registry) -> bool {
+        self.any_live.store(registry.any_live(), Ordering::SeqCst);
+        self.active.swap(registry.needs_row_freeze(), Ordering::SeqCst)
+    }
+
+    pub(crate) fn has_any_live(&self) -> bool {
+        self.any_live.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn root_mvcc_fork_ts(&self, root_id: u64) -> Option<u64> {
+        self.registry.read().mvcc_fork_ts(root_id)
+    }
+
+    pub(crate) fn mvcc_roots_below(&self, horizon: u64) -> Vec<(u64, u64)> {
+        let registry = self.registry.read();
+        registry
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                node.mvcc_fork_ts
+                    .filter(|&fork_ts| fork_ts < horizon)
+                    .map(|fork_ts| (id, fork_ts))
+            })
+            .collect()
+    }
+
+    /// Enable eager copy-on-parent-write for `root_id` while keeping `mvcc_fork_ts` intact
+    /// until background materialization finishes. Returns prior `active` flag state.
+    pub(crate) fn enable_eager_freeze_for_mvcc_root(&self, root_id: u64) -> bool {
+        let mut registry = self.registry.write();
+        if let Some(node) = registry.nodes.get_mut(&root_id) {
+            node.mvcc_no_freeze = false;
+        }
+        registry.recompute();
+        self.sync_flags(&registry)
+    }
+
+    /// Finish transitioning `root_id` out of MVCC fork-point reads once all diffs are materialized.
+    pub(crate) fn clear_mvcc_fork_ts(&self, root_id: u64) {
+        let mut registry = self.registry.write();
+        if let Some(node) = registry.nodes.get_mut(&root_id) {
+            node.mvcc_fork_ts = None;
+            node.mvcc_no_freeze = false;
+        }
+        registry.recompute();
+        self.sync_flags(&registry);
+    }
+
+    /// Keep `root_id` in lineage with zero `main` write-freeze hooks once fully detached or expired.
+    pub(crate) fn mark_detached_no_freeze(&self, root_id: u64) {
+        let mut registry = self.registry.write();
+        if let Some(node) = registry.nodes.get_mut(&root_id) {
+            if node.parent == MAIN_LEVEL {
+                node.mvcc_fork_ts = None;
+                node.mvcc_no_freeze = true;
+            }
+        }
+        registry.recompute();
+        self.sync_flags(&registry);
+    }
+
+    #[inline]
+    fn known_row_present(&self, level: u64, table: &str, row: u64) -> bool {
+        let key = (level, table.to_string());
+        self.known_rows
+            .get(&key)
+            .is_some_and(|bitset| bitset.read().contains(row))
+    }
+
+    pub(crate) fn note_row_present(&self, level: u64, table: &str, row: u64) {
+        let key = (level, table.to_string());
+        if let Some(bitset) = self.known_rows.get(&key) {
+            bitset.write().insert(row);
+            return;
+        }
+        let bitset = self.known_rows.entry(key).or_insert_with(|| RwLock::new(CompactRowBitset::default()));
+        bitset.write().insert(row);
+    }
+
+    pub(crate) fn note_rows_present(&self, level: u64, table: &str, rows: impl IntoIterator<Item = u64>) {
+        let mut iter = rows.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let key = (level, table.to_string());
+        let bitset = self.known_rows.entry(key).or_insert_with(|| RwLock::new(CompactRowBitset::default()));
+        let mut guard = bitset.write();
+        for row in iter {
+            guard.insert(row);
+        }
+    }
+
+    fn note_rows_present_batch(&self, entries: &[(u64, String, u64)]) {
+        if entries.is_empty() {
+            return;
+        }
+        for (level, table, row) in entries {
+            self.note_row_present(*level, table, *row);
+        }
+    }
+
+    pub(crate) fn invalidate_record_cache(&self, level: u64, table: &str) {
+        self.record_cache.remove(&(level, table.to_string()));
+    }
+
+    pub(crate) fn forget_table_rows(&self, level: u64, table: &str) {
+        let key = (level, table.to_string());
+        self.known_rows.remove(&key);
+        self.record_cache.remove(&key);
+    }
+
+    pub(crate) fn forget_level(&self, level: u64) {
+        self.known_rows.retain(|(cached_level, _), _| *cached_level != level);
+        self.record_cache.retain(|(cached_level, _), _| *cached_level != level);
+    }
+
     // ---- the registry ----
 
     /// Rebuild from the branch registry, at open: `(id, parent, live)`.
+    #[allow(dead_code)]
     pub(crate) fn rebuild(&self, levels: impl IntoIterator<Item = (u64, u64, bool)>) {
+        self.rebuild_with_mvcc_detached(
+            levels
+                .into_iter()
+                .map(|(id, parent, live)| (id, parent, live, None, false)),
+        );
+    }
+
+    /// Rebuild from the branch registry, at open: `(id, parent, live, mvcc_fork_ts)`.
+    #[allow(dead_code)]
+    pub(crate) fn rebuild_with_mvcc(&self, levels: impl IntoIterator<Item = (u64, u64, bool, Option<u64>)>) {
+        self.rebuild_with_mvcc_detached(
+            levels
+                .into_iter()
+                .map(|(id, parent, live, mvcc_fork_ts)| (id, parent, live, mvcc_fork_ts, false)),
+        );
+    }
+
+    /// Rebuild from the branch registry, at open: `(id, parent, live, mvcc_fork_ts, detached_no_freeze)`.
+    pub(crate) fn rebuild_with_mvcc_detached(
+        &self,
+        levels: impl IntoIterator<Item = (u64, u64, bool, Option<u64>, bool)>,
+    ) {
         let mut registry = self.registry.write();
         registry.nodes = levels
             .into_iter()
-            .map(|(id, parent, live)| (id, Node { parent, live }))
+            .map(|(id, parent, live, mvcc_fork_ts, detached_no_freeze)| {
+                (
+                    id,
+                    Node {
+                        parent,
+                        live,
+                        mvcc_no_freeze: (mvcc_fork_ts.is_some() || detached_no_freeze) && parent == MAIN_LEVEL,
+                        mvcc_fork_ts: mvcc_fork_ts.filter(|_| parent == MAIN_LEVEL),
+                    },
+                )
+            })
             .collect();
         registry.recompute();
-        self.active.store(registry.any_live(), Ordering::SeqCst);
+        self.sync_flags(&registry);
+        self.known_rows.clear();
+        self.record_cache.clear();
     }
 
     /// One creation at a time: `register` and the drain that follows it.
@@ -573,16 +824,36 @@ impl BranchFreeze {
         self.creating.try_lock_for(timeout)
     }
 
-    /// A branch is being created: from when this returns, every write of its
-    /// parent freezes for it, and no write that read the registry without it is
-    /// still running. Returns whether the flag was already up: if it was not, the
-    /// writers that had not seen it hold no registry, and the caller waits for them
-    /// (`WriteGate::wait_for_unhooked_writes`). `None`: the time ran out.
+    /// Register a branch that requires eager row copy-on-parent-write.
     pub(crate) fn register(&self, id: u64, parent: u64, timeout: Duration) -> Option<bool> {
+        self.register_with_mvcc(id, parent, None, timeout)
+    }
+
+    /// A branch is being created: from when this returns, every write of its
+    /// parent freezes for it (unless `mvcc_fork_ts` is `Some(_)` and `parent == MAIN_LEVEL`),
+    /// and no write that read the registry without it is still running.
+    /// Returns whether `active` was already up: if it was not and `active` is now set,
+    /// the caller waits for unhooked writes (`WriteGate::wait_for_unhooked_writes`). `None`: timed out.
+    pub(crate) fn register_with_mvcc(
+        &self,
+        id: u64,
+        parent: u64,
+        mvcc_fork_ts: Option<u64>,
+        timeout: Duration,
+    ) -> Option<bool> {
         let mut registry = self.registry.try_write_for(timeout)?;
-        registry.nodes.insert(id, Node { parent, live: true });
+        let mvcc = mvcc_fork_ts.filter(|_| parent == MAIN_LEVEL);
+        registry.nodes.insert(
+            id,
+            Node {
+                parent,
+                live: true,
+                mvcc_no_freeze: mvcc.is_some(),
+                mvcc_fork_ts: mvcc,
+            },
+        );
         registry.recompute();
-        Some(self.active.swap(true, Ordering::SeqCst))
+        Some(self.sync_flags(&registry))
     }
 
     /// A branch published without a drain (a manager with no engine in front of
@@ -592,9 +863,17 @@ impl BranchFreeze {
         if registry.nodes.contains_key(&id) {
             return;
         }
-        registry.nodes.insert(id, Node { parent, live: true });
+        registry.nodes.insert(
+            id,
+            Node {
+                parent,
+                live: true,
+                mvcc_no_freeze: false,
+                mvcc_fork_ts: None,
+            },
+        );
         registry.recompute();
-        self.active.store(true, Ordering::SeqCst);
+        self.sync_flags(&registry);
     }
 
     /// A branch is gone. When this returns, no write that could still freeze into
@@ -603,7 +882,8 @@ impl BranchFreeze {
         let mut registry = self.registry.write();
         registry.nodes.remove(&id);
         registry.recompute();
-        self.active.store(registry.any_live(), Ordering::SeqCst);
+        self.sync_flags(&registry);
+        self.forget_level(id);
     }
 
     /// A merge of `id` finished. It stays in its live descendants' chains, read and
@@ -614,10 +894,10 @@ impl BranchFreeze {
             node.live = false;
         }
         registry.recompute();
-        self.active.store(registry.any_live(), Ordering::SeqCst);
+        self.sync_flags(&registry);
     }
 
-    /// The live branches that read through `level`, and `level`'s own chain.
+    /// All live branches that read through `level`, and `level`'s own chain.
     pub(crate) fn children_and_chain(&self, level: u64) -> (Vec<LiveChild>, Vec<u64>) {
         let registry = self.registry.read();
         let children = registry
@@ -626,6 +906,15 @@ impl BranchFreeze {
             .unwrap_or_default();
         let chain = registry.chain_of(level).map(|chain| chain.to_vec()).unwrap_or_default();
         (children, chain)
+    }
+
+    /// Live branches requiring eager row freeze from `level`.
+    pub(crate) fn row_freeze_children(&self, level: u64) -> Vec<LiveChild> {
+        let registry = self.registry.read();
+        registry
+            .row_freeze_children_of(level)
+            .map(|kids| kids.to_vec())
+            .unwrap_or_default()
     }
 
     /// The registry, shared, for one write. See the module docs.
@@ -784,7 +1073,16 @@ impl BranchFreeze {
             shared_tables: Vec::new(),
             alone_tables: Vec::new(),
             stripes: Vec::new(),
+            inline_present: Vec::new(),
+            side_present: Vec::new(),
         };
+        for ((level, table), rows) in &touches.groups {
+            if *level != MAIN_LEVEL && registry.knows(*level) {
+                for &row in &rows.row_puts {
+                    work.inline_present.push((*level, table.clone(), row));
+                }
+            }
+        }
         // (group, table hash, row, copy), only levels something depends on.
         let groups: Vec<(&(u64, String), &TableTouches, u64)> = touches
             .groups
@@ -829,22 +1127,23 @@ impl BranchFreeze {
                 if rows.copies.contains(row) {
                     continue;
                 }
-                let target: &mut WriteBatch = if inline && inline_bytes < INLINE_COPIES_LIMIT {
-                    &mut *batch
-                } else {
-                    &mut side
-                };
+                let is_inline_target = inline && inline_bytes < INLINE_COPIES_LIMIT;
+                let target: &mut WriteBatch = if is_inline_target { &mut *batch } else { &mut side };
                 let before = target.size_in_bytes();
-                context.freeze_row(&mut work, *level, table, *row, target)?;
+                context.freeze_row(&mut work, *level, table, *row, target, is_inline_target)?;
                 if inline {
                     inline_bytes = inline_bytes.saturating_add(target.size_in_bytes().saturating_sub(before));
                 }
                 if side.size_in_bytes() >= FREEZE_CHUNK_BYTES {
                     flush(std::mem::take(&mut side))?;
+                    self.note_rows_present_batch(&work.side_present);
+                    work.side_present.clear();
                 }
             }
             if !side.is_empty() {
                 flush(std::mem::take(&mut side))?;
+                self.note_rows_present_batch(&work.side_present);
+                work.side_present.clear();
             }
         }
         Ok(work)
@@ -858,6 +1157,21 @@ pub struct FreezeWork<'f> {
     shared_tables: Vec<RwLockReadGuard<'f, ()>>,
     alone_tables: Vec<RwLockWriteGuard<'f, ()>>,
     stripes: Vec<MutexGuard<'f, ()>>,
+    inline_present: Vec<(u64, String, u64)>,
+    side_present: Vec<(u64, String, u64)>,
+}
+
+impl FreezeWork<'_> {
+    pub(crate) fn finish(mut self, applied_ok: bool) {
+        if !self.side_present.is_empty() {
+            self.freeze.note_rows_present_batch(&self.side_present);
+            self.side_present.clear();
+        }
+        if applied_ok && !self.inline_present.is_empty() {
+            self.freeze.note_rows_present_batch(&self.inline_present);
+        }
+        self.inline_present.clear();
+    }
 }
 
 impl Drop for FreezeWork<'_> {
@@ -922,6 +1236,14 @@ impl<'a> FreezeContext<'a> {
         if let Some(record) = self.records.get(&cache_key) {
             return Ok(record.clone());
         }
+        let gen = self.freeze.schema_generation.load(Ordering::Acquire);
+        if let Some(entry) = self.freeze.record_cache.get(&cache_key) {
+            if entry.0 == gen {
+                let record = entry.1.clone();
+                self.records.insert(cache_key, record.clone());
+                return Ok(record);
+            }
+        }
         let key = branch_table_key(level, table);
         let raw = self
             .db
@@ -934,6 +1256,14 @@ impl<'a> FreezeContext<'a> {
             }
             None => None,
         };
+        if self.freeze.schema_generation.load(Ordering::Acquire) == gen {
+            if self.freeze.record_cache.len() >= RECORD_CACHE_MAX_ENTRIES {
+                self.freeze.record_cache.clear();
+            }
+            self.freeze
+                .record_cache
+                .insert(cache_key.clone(), (gen, record.clone()));
+        }
         self.records.insert(cache_key, record.clone());
         Ok(record)
     }
@@ -955,9 +1285,13 @@ impl<'a> FreezeContext<'a> {
     /// end reads it from there.
     fn path_holds_row(&self, path: &[u64], table: &str, row: u64) -> Result<bool> {
         for level in path {
+            if self.freeze.known_row_present(*level, table, row) {
+                return Ok(true);
+            }
             if self.present(&branch_tombstone_key(*level, table, row))?
                 || self.present(&branch_row_key(*level, table, row))?
             {
+                self.freeze.note_row_present(*level, table, row);
                 return Ok(true);
             }
         }
@@ -997,6 +1331,27 @@ impl<'a> FreezeContext<'a> {
         Ok(scope)
     }
 
+    fn main_row_at_fork(&mut self, root_level: u64, table: &str, row: u64, fork_ts: u64) -> Result<Option<Vec<u8>>> {
+        let fork_schema = self
+            .record(root_level, table)?
+            .and_then(|rec| rec.definition().map(|d| d.schema.clone()));
+        let Some(snapshots) = self.freeze.snapshots.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return Err(Error::storage(
+                "SnapshotManager unavailable for MVCC branch pre-image lookup",
+            ));
+        };
+        let Some(mut tuple) =
+            snapshots.read_row_tuple_at_snapshot_until(table, row, fork_ts, fork_ts, fork_schema.as_ref())?
+        else {
+            return Ok(None);
+        };
+        tuple.row_id = None;
+        tuple.branch_id = None;
+        bincode::serialize(&tuple)
+            .map(Some)
+            .map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))
+    }
+
     /// `level`'s view of the row before the batch, as logical row bytes.
     fn parent_view(&mut self, level: u64, table: &str, row: u64, scope: &ViewScope) -> Result<Option<Vec<u8>>> {
         if level != MAIN_LEVEL {
@@ -1021,6 +1376,14 @@ impl<'a> FreezeContext<'a> {
             if !scope.include_main {
                 return Ok(None);
             }
+            if let Some((root, fork_ts)) = chain
+                .iter()
+                .copied()
+                .find(|&lvl| lvl != MAIN_LEVEL)
+                .and_then(|root| self.registry.mvcc_fork_ts(root).map(|ts| (root, ts)))
+            {
+                return self.main_row_at_fork(root, table, row, fork_ts);
+            }
         }
         self.main_row(table, row)
     }
@@ -1043,25 +1406,7 @@ impl<'a> FreezeContext<'a> {
             return Ok(Some(plain));
         }
         let schema = self.schema_for_references(table)?;
-        for (position, column) in schema.columns.iter().enumerate() {
-            let Some(value) = tuple.values.get(position) else {
-                break;
-            };
-            let resolved = match value {
-                Value::DictRef { dict_id } => Some(Value::String(self.freeze.dictionaries.decode(
-                    self.db,
-                    table,
-                    &column.name,
-                    *dict_id,
-                )?)),
-                Value::CasRef { hash } => Some(ContentAddressedStore::resolve(self.db, hash, &column.data_type)?),
-                Value::ColumnarRef => ColumnarStore::get(self.db, table, &column.name, row)?,
-                _ => None,
-            };
-            if let (Some(resolved), Some(slot)) = (resolved, tuple.values.get_mut(position)) {
-                *slot = resolved;
-            }
-        }
+        resolve_tuple_references(self.db, &self.freeze.dictionaries, table, row, &schema, &mut tuple)?;
         Ok(Some(bincode::serialize(&tuple).map_err(|e| {
             Error::storage(format!("Failed to serialize tuple: {e}"))
         })?))
@@ -1073,20 +1418,7 @@ impl<'a> FreezeContext<'a> {
         if let Some(schema) = self.main_schemas.get(table) {
             return Ok(Arc::clone(schema));
         }
-        let key = format!("meta:table:{table}").into_bytes();
-        let raw = self
-            .db
-            .get(&key)
-            .map_err(|e| Error::storage(format!("Get failed: {e}")))?
-            .ok_or_else(|| {
-                Error::storage(format!(
-                    "a row of table '{table}' holds a reference into side storage, and the table has no definition"
-                ))
-            })?;
-        let plain = tde::open_ref(self.key_manager(), &key, &raw)?;
-        let schema: Schema =
-            bincode::deserialize(&plain).map_err(|e| Error::storage(format!("Failed to deserialize schema: {e}")))?;
-        let schema = Arc::new(schema);
+        let schema = load_schema_for_references(self.db, self.key_manager(), table)?;
         self.main_schemas.insert(table.to_string(), Arc::clone(&schema));
         Ok(schema)
     }
@@ -1099,12 +1431,14 @@ impl<'a> FreezeContext<'a> {
         table: &str,
         row: u64,
         target: &mut WriteBatch,
+        inline_target: bool,
     ) -> Result<()> {
-        let Some(children) = self.registry.children_of(level).map(Arc::clone) else {
+        let Some(children) = self.registry.row_freeze_children_of(level).map(Arc::clone) else {
             return Ok(());
         };
         let mut scope: Option<ViewScope> = None;
-        let mut pre_image: Option<Option<Vec<u8>>> = None;
+        let mut parent_pre_image: Option<Option<Vec<u8>>> = None;
+        let mut mvcc_pre_images: HashMap<(u64, u64), Option<Vec<u8>>> = HashMap::new();
         for child in children.iter() {
             if self.path_hides_table(&child.path, table)? || self.path_holds_row(&child.path, table, row)? {
                 continue;
@@ -1115,19 +1449,87 @@ impl<'a> FreezeContext<'a> {
             let Some(view) = scope.clone() else {
                 continue;
             };
-            if pre_image.is_none() {
-                pre_image = Some(self.parent_view(level, table, row, &view)?);
-            }
-            let Some(pre) = pre_image.as_ref() else {
-                continue;
+            let pre: Option<Vec<u8>> = if level == MAIN_LEVEL {
+                if let Some((root, fork_ts)) = child
+                    .path
+                    .iter()
+                    .copied()
+                    .find(|&lvl| lvl != MAIN_LEVEL)
+                    .and_then(|root| self.registry.mvcc_fork_ts(root).map(|ts| (root, ts)))
+                {
+                    if let Some(cached) = mvcc_pre_images.get(&(root, fork_ts)) {
+                        cached.clone()
+                    } else {
+                        let loaded = self.main_row_at_fork(root, table, row, fork_ts)?;
+                        mvcc_pre_images.insert((root, fork_ts), loaded.clone());
+                        loaded
+                    }
+                } else {
+                    if parent_pre_image.is_none() {
+                        parent_pre_image = Some(self.parent_view(level, table, row, &view)?);
+                    }
+                    parent_pre_image.clone().flatten()
+                }
+            } else {
+                if parent_pre_image.is_none() {
+                    parent_pre_image = Some(self.parent_view(level, table, row, &view)?);
+                }
+                parent_pre_image.clone().flatten()
             };
             if work.marked.insert((child.id, table.to_string())) {
                 self.freeze.mark_in_flight(child.id, table);
             }
             stage_copy(self.key_manager(), target, child.id, table, row, pre.as_deref(), &view)?;
+            let present = if inline_target {
+                &mut work.inline_present
+            } else {
+                &mut work.side_present
+            };
+            present.push((child.id, table.to_string(), row));
         }
         Ok(())
     }
+}
+
+fn load_schema_for_references(db: &DB, key_manager: Option<&KeyManager>, table: &str) -> Result<Arc<Schema>> {
+    let key = format!("meta:table:{table}").into_bytes();
+    let raw = db
+        .get(&key)
+        .map_err(|e| Error::storage(format!("Get failed: {e}")))?
+        .ok_or_else(|| {
+            Error::storage(format!(
+                "a row of table '{table}' holds a reference into side storage, and the table has no definition"
+            ))
+        })?;
+    let plain = tde::open_ref(key_manager, &key, &raw)?;
+    let schema: Schema =
+        bincode::deserialize(&plain).map_err(|e| Error::storage(format!("Failed to deserialize schema: {e}")))?;
+    Ok(Arc::new(schema))
+}
+
+fn resolve_tuple_references(
+    db: &DB,
+    dictionaries: &DictionaryManager,
+    table: &str,
+    row: u64,
+    schema: &Schema,
+    tuple: &mut Tuple,
+) -> Result<()> {
+    for (position, column) in schema.columns.iter().enumerate() {
+        let Some(value) = tuple.values.get(position) else {
+            break;
+        };
+        let resolved = match value {
+            Value::DictRef { dict_id } => Some(Value::String(dictionaries.decode(db, table, &column.name, *dict_id)?)),
+            Value::CasRef { hash } => Some(ContentAddressedStore::resolve(db, hash, &column.data_type)?),
+            Value::ColumnarRef => ColumnarStore::get(db, table, &column.name, row)?,
+            _ => None,
+        };
+        if let (Some(resolved), Some(slot)) = (resolved, tuple.values.get_mut(position)) {
+            *slot = resolved;
+        }
+    }
+    Ok(())
 }
 
 /// A reference into side storage, which only a main row can hold.
@@ -1203,12 +1605,16 @@ fn frozen_record(definition: Option<(BranchTableDefinition, u64)>, isolated: boo
 impl StorageEngine {
     /// Build this engine's hook from the branch registry and hand it to the gate
     /// and the manager. `None` when branching is unavailable.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn install_branch_freeze(
         engine_id: u64,
         gate: &WriteGate,
         key_manager: Option<&Arc<KeyManager>>,
         dictionaries: &Arc<DictionaryManager>,
         manager: &RwLock<Option<Arc<BranchManager>>>,
+        snapshots: &Arc<super::time_travel::SnapshotManager>,
+        schema_generation: &Arc<AtomicU64>,
+        time_travel_enabled: bool,
     ) -> Result<Option<Arc<BranchFreeze>>> {
         let guard = manager.read();
         let Some(manager) = guard.as_ref() else {
@@ -1218,9 +1624,11 @@ impl StorageEngine {
             engine_id,
             key_manager.cloned(),
             Arc::clone(dictionaries),
+            Some(Arc::downgrade(snapshots)),
+            Arc::clone(schema_generation),
             gate.freeze_flag(),
         ));
-        freeze.rebuild(manager.levels_for_freeze()?);
+        freeze.rebuild_with_mvcc_detached(manager.levels_for_freeze(time_travel_enabled)?);
         manager.install_freeze(Arc::clone(&freeze));
         gate.install_freeze(Arc::clone(&freeze));
         Ok(Some(freeze))
@@ -1230,7 +1638,7 @@ impl StorageEngine {
     /// first and then asks the levels (the module docs). On a standby the applier's
     /// groups do the same to it. One atomic load on a store with no branch.
     pub(crate) fn branch_reads_may_race(&self) -> bool {
-        self.write_gate().active_freeze().is_some() || self.is_physical_standby()
+        self.branch_freeze().is_some_and(|freeze| freeze.has_any_live()) || self.is_physical_standby()
     }
 
     /// Sprinter 6bc4a4040eb7 (B4), merged-tree review M12: raise the clock past every
@@ -1273,8 +1681,7 @@ impl StorageEngine {
 
     /// Is a copy of `table` on its way into one of `levels`?
     pub(crate) fn branch_freeze_in_flight(&self, levels: &[u64], table: &str) -> bool {
-        self.write_gate()
-            .active_freeze()
+        self.branch_freeze()
             .is_some_and(|freeze| freeze.in_flight(levels, table))
     }
 
@@ -1295,7 +1702,7 @@ impl StorageEngine {
         } else {
             gate.write_without_freeze(&self.db, copies, None)
         };
-        drop(work);
+        work.finish(applied.is_ok());
         applied
     }
 
@@ -1305,10 +1712,10 @@ impl StorageEngine {
     /// bound: a child already holding a row takes no copy of it. A rewrite's cap counts
     /// them (`StorageEngine::stage_added_column_rows`).
     pub(crate) fn branches_copying_main_rows(&self, table: &str) -> Result<u64> {
-        let Some(freeze) = self.write_gate().active_freeze() else {
+        let Some(freeze) = self.branch_freeze() else {
             return Ok(0);
         };
-        let (children, _) = freeze.children_and_chain(MAIN_LEVEL);
+        let children = freeze.row_freeze_children(MAIN_LEVEL);
         let mut copying = 0u64;
         'children: for child in &children {
             for level in &child.path {
@@ -1418,7 +1825,7 @@ impl StorageEngine {
     /// statements out across its registration, so either this sees the branch, or the
     /// statement finished before the branch existed.
     pub(crate) fn freeze_definitions_for_children(&self, tables: &[&str]) -> Result<()> {
-        let Some(freeze) = self.write_gate().active_freeze() else {
+        let Some(freeze) = self.branch_freeze() else {
             return Ok(());
         };
         let (children, _) = freeze.children_and_chain(MAIN_LEVEL);
@@ -1468,7 +1875,7 @@ impl StorageEngine {
     /// one of them holding staged writes of the table refuses this 55006), like a
     /// schema statement of its own. Its children read through it and see the same.
     pub(crate) fn freeze_table_into_children(&self, level: u64, table: &str) -> Result<()> {
-        let Some(freeze) = self.write_gate().active_freeze() else {
+        let Some(freeze) = self.branch_freeze() else {
             return Ok(());
         };
         let (children, chain) = freeze.children_and_chain(level);
@@ -1779,6 +2186,306 @@ impl StorageEngine {
         self.write_batch_through_gate(std::mem::take(&mut chunk.batch))
     }
 
+    /// Transition one MVCC root branch into eager copy-on-parent-write overlays across inherited tables.
+    pub(crate) fn transition_mvcc_root_to_eager(
+        &self,
+        freeze: &BranchFreeze,
+        manager: &super::branch::BranchManager,
+        root_id: u64,
+        fork_ts: u64,
+    ) -> Result<()> {
+        let tables: Vec<String> = Catalog::new(self)
+            .list_main_tables()?
+            .into_iter()
+            .filter(|t| !crate::sql::temp_tables::is_temp_key(t))
+            .collect();
+        let _side = super::ddl_batch::allow_side_write(
+            "materializing MVCC branch fork-point rows before history horizon or mode transition",
+        );
+        let _unlocked = super::table_locks::allow_unlocked_row_writes(
+            "materializing MVCC branch fork-point rows under BranchFreeze table lock",
+        );
+
+        let deadline = Instant::now() + BRANCH_DRAIN_TIMEOUT;
+        let was_active = freeze.enable_eager_freeze_for_mvcc_root(root_id);
+        if !was_active && !self.write_gate().wait_for_unhooked_writes(deadline) {
+            let name = manager
+                .get_branch_name(root_id)
+                .unwrap_or_else(|| root_id.to_string());
+            return Err(Error::branch_create_busy(&name, "main"));
+        }
+        for table in &tables {
+            self.materialize_mvcc_table_for_root(freeze, root_id, fork_ts, table)?;
+        }
+        manager.clear_branch_mvcc_fork_ts(root_id)?;
+        freeze.clear_mvcc_fork_ts(root_id);
+        Ok(())
+    }
+
+    /// Lazy transition helper: materialize Zero-Hook MVCC root branches before VersionGc
+    /// advances `LOW_WATERMARK_KEY` (`only_table = None`), or isolate just `only_table`
+    /// when `main` runs `DROP TABLE` / `RENAME TABLE` (`only_table = Some(table)`).
+    pub(crate) fn materialize_mvcc_branches_up_to(&self, horizon: u64, only_table: Option<&str>) -> Result<()> {
+        if !self.engine_may_write() || !self.write_gate().is_open() {
+            return Ok(());
+        }
+        let Some(freeze) = self.branch_freeze() else {
+            return Ok(());
+        };
+        let mut roots = freeze.mvcc_roots_below(horizon);
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let Some(manager) = self.branch_manager() else {
+            return Ok(());
+        };
+        roots.sort_by_key(|&(root_id, fork_ts)| (fork_ts, root_id));
+
+        if let Some(table) = only_table {
+            for (root_id, _fork_ts) in roots {
+                let meta = match manager.get_branch_by_id(root_id) {
+                    Ok(m) if m.state == super::branch::BranchState::Active => m,
+                    _ => continue,
+                };
+                if meta.is_ephemeral_horizon_expired()
+                    || meta.is_expired_at(chrono::Utc::now().timestamp_millis())
+                {
+                    continue;
+                }
+                if let Some(existing) = self.branch_table_record(root_id, table)? {
+                    if existing.isolated || matches!(existing.state, BranchTableState::Dropped) {
+                        continue;
+                    }
+                }
+                let in_fork = self
+                    .branch_fork_record(root_id)?
+                    .is_none_or(|f| f.contains_key(table));
+                if !in_fork {
+                    let record = frozen_record(None, true);
+                    self.put_branch_table_record(root_id, table, &record, Default::default(), false)?;
+                } else {
+                    let _ = self.hydrate_single_branch_table(root_id, table, true, None)?;
+                }
+            }
+            return Ok(());
+        }
+
+        for (root_id, fork_ts) in roots {
+            if let Ok(meta) = manager.get_branch_by_id(root_id) {
+                if meta.storage_mode() == super::branch::BranchStorageMode::Ephemeral {
+                    manager.update_branch_metadata_entries(
+                        root_id,
+                        &[
+                            (super::branch::BRANCH_EPHEMERAL_EXPIRED_HORIZON, Some("1".to_string())),
+                            (super::branch::BRANCH_MVCC_FORK_TS, None),
+                        ],
+                    )?;
+                    freeze.mark_detached_no_freeze(root_id);
+                    manager.note_branch_left_active();
+                    continue;
+                }
+            }
+            self.transition_mvcc_root_to_eager(freeze, &manager, root_id, fork_ts)?;
+        }
+        Ok(())
+    }
+
+    fn materialize_mvcc_table_for_root(
+        &self,
+        freeze: &BranchFreeze,
+        root_id: u64,
+        fork_ts: u64,
+        table: &str,
+    ) -> Result<()> {
+        let fork_record = self.branch_table_record(root_id, table)?;
+        let hides = fork_record
+            .as_ref()
+            .is_some_and(|record| record.isolated || matches!(record.state, BranchTableState::Dropped));
+        if hides {
+            return Ok(());
+        }
+        let fork_schema = fork_record
+            .as_ref()
+            .and_then(|record| record.definition().map(|d| d.schema.clone()));
+
+        let tlock_idx = table_lock(fnv1a(table.as_bytes()));
+        let _tlock = freeze.table_locks.get(tlock_idx).map(|lock| lock.write());
+
+        let scope = ViewScope {
+            first_level: 0,
+            include_main: true,
+            isolated: None,
+        };
+        let snapshots = self.snapshot_manager();
+        let mut schema: Option<Arc<Schema>> = None;
+        let mut chunk_batch = WriteBatch::default();
+        let mut staged_rows: Vec<u64> = Vec::new();
+        let mut marked_in_flight = false;
+
+        let flush_chunk = |batch: &mut WriteBatch, rows: &mut Vec<u64>| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            self.write_gate()
+                .write_without_freeze(&self.db, std::mem::take(batch), None)?;
+            freeze.note_rows_present(root_id, table, rows.drain(..));
+            Ok(())
+        };
+
+        let row_already_held = |row: u64| -> Result<bool> {
+            if freeze.known_row_present(root_id, table, row) {
+                return Ok(true);
+            }
+            let held = self
+                .db
+                .get_pinned(branch_row_key(root_id, table, row))
+                .map_err(|e| Error::storage(format!("Get failed: {e}")))?
+                .is_some()
+                || self
+                    .db
+                    .get_pinned(branch_tombstone_key(root_id, table, row))
+                    .map_err(|e| Error::storage(format!("Get failed: {e}")))?
+                    .is_some();
+            if held {
+                freeze.note_row_present(root_id, table, row);
+            }
+            Ok(held)
+        };
+
+        let stage_diff = |batch: &mut WriteBatch,
+                          rows: &mut Vec<u64>,
+                          marked: &mut bool,
+                          row: u64,
+                          at_fork: Option<&Tuple>|
+         -> Result<()> {
+            if !*marked {
+                freeze.mark_in_flight(root_id, table);
+                *marked = true;
+            }
+            let image = match at_fork {
+                Some(tuple) => {
+                    let mut owned = tuple.clone();
+                    owned.row_id = None;
+                    owned.branch_id = None;
+                    Some(
+                        bincode::serialize(&owned)
+                            .map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?,
+                    )
+                }
+                None => None,
+            };
+            stage_copy(
+                self.key_manager_ref(),
+                batch,
+                root_id,
+                table,
+                row,
+                image.as_deref(),
+                &scope,
+            )?;
+            rows.push(row);
+            if rows.len() >= branch_view::materialize_chunk_rows()
+                || batch.size_in_bytes() >= branch_view::MATERIALIZE_CHUNK_BYTES
+            {
+                flush_chunk(batch, rows)?;
+            }
+            Ok(())
+        };
+
+        let result: Result<()> = (|| {
+            let prefix = format!("data:{table}:");
+            let iter = self.db.iterator_opt(
+                rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
+                super::time_travel::bounded_read_options(prefix.as_bytes()),
+            );
+            for item in iter {
+                let (key, raw) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+                if !key.starts_with(prefix.as_bytes()) {
+                    break;
+                }
+                let Some(row) = StorageEngine::parse_row_id_after_prefix(&key, prefix.len()) else {
+                    continue;
+                };
+                if row_already_held(row)? {
+                    continue;
+                }
+                let plain = tde::open_ref(self.key_manager_ref(), &key, &raw)?;
+                let mut current_tuple: Tuple = bincode::deserialize(&plain)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                if current_tuple.values.iter().any(is_storage_reference) {
+                    let loaded = match &schema {
+                        Some(cached) => Arc::clone(cached),
+                        None => {
+                            let s = load_schema_for_references(&self.db, self.key_manager_ref(), table)?;
+                            schema = Some(Arc::clone(&s));
+                            s
+                        }
+                    };
+                    resolve_tuple_references(&self.db, &freeze.dictionaries, table, row, &loaded, &mut current_tuple)?;
+                }
+                let at_fork = snapshots.read_row_tuple_at_snapshot_until(
+                    table,
+                    row,
+                    fork_ts,
+                    fork_ts,
+                    fork_schema.as_ref(),
+                )?;
+                if at_fork
+                    .as_ref()
+                    .is_some_and(|fork_tuple| fork_tuple.values == current_tuple.values)
+                {
+                    continue;
+                }
+                stage_diff(
+                    &mut chunk_batch,
+                    &mut staged_rows,
+                    &mut marked_in_flight,
+                    row,
+                    at_fork.as_ref(),
+                )?;
+            }
+
+            let deleted_after = snapshots.rows_deleted_after(table, fork_ts)?;
+            for row in deleted_after {
+                if self
+                    .db
+                    .get_pinned(StorageEngine::build_data_key(table, row))
+                    .map_err(|e| Error::storage(format!("Get failed: {e}")))?
+                    .is_some()
+                {
+                    continue;
+                }
+                if row_already_held(row)? {
+                    continue;
+                }
+                if let Some(at_fork) = snapshots.read_row_tuple_at_snapshot_until(
+                    table,
+                    row,
+                    fork_ts,
+                    fork_ts,
+                    fork_schema.as_ref(),
+                )? {
+                    stage_diff(
+                        &mut chunk_batch,
+                        &mut staged_rows,
+                        &mut marked_in_flight,
+                        row,
+                        Some(&at_fork),
+                    )?;
+                }
+            }
+
+            flush_chunk(&mut chunk_batch, &mut staged_rows)?;
+            Ok(())
+        })();
+
+        if marked_in_flight {
+            branch_view::bump_write_generation(freeze.engine_id(), root_id, table);
+            freeze.unmark_in_flight(root_id, table);
+        }
+        result
+    }
+
     /// A merge of `id` finished. Nothing can bind it, and nothing is left to finish
     /// it: its keys go, unless a live branch still reads through it, and then they go
     /// when the last of those does.
@@ -1845,6 +2552,8 @@ mod tests {
             u64::MAX,
             None,
             Arc::new(DictionaryManager::new()),
+            None,
+            Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(false)),
         )
     }

@@ -3206,6 +3206,9 @@ impl<'a> Catalog<'a> {
         if !self.main_table_exists(table_name)? {
             return Err(Error::query_execution(format!("Table '{}' does not exist", table_name)));
         }
+        if !crate::sql::temp_tables::is_temp_key(table_name) {
+            self.storage.materialize_mvcc_branches_up_to(u64::MAX, Some(table_name))?;
+        }
 
         // #90: a dropped table's user-created INDEXES die with it — the live ART
         // or HNSW structure, the durable vector artefacts (`vecsnap:` blob,
@@ -5393,6 +5396,9 @@ impl<'a> Catalog<'a> {
         // Check that old table exists
         if !self.main_table_exists(old_name)? {
             return Err(Error::query_execution(format!("Table '{}' does not exist", old_name)));
+        }
+        if !crate::sql::temp_tables::is_temp_key(old_name) {
+            self.storage.materialize_mvcc_branches_up_to(u64::MAX, Some(old_name))?;
         }
 
         // Get the schema from old table

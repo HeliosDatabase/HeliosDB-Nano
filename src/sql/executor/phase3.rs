@@ -289,6 +289,7 @@ pub(super) fn handle_phase3_operation(
             options,
         } => handle_create_branch(executor, branch_name, *if_not_exists, parent, as_of, options),
         LogicalPlan::DropBranch { branch_name, if_exists } => handle_drop_branch(executor, branch_name, *if_exists),
+        LogicalPlan::AlterBranch { branch_name, action } => handle_alter_branch(executor, branch_name, action),
         LogicalPlan::MergeBranch {
             source,
             target,
@@ -457,6 +458,27 @@ fn handle_create_branch(
     }
 
     // Return empty result set for DDL
+    Ok(empty_phase3_result(executor))
+}
+
+/// Handle ALTER [DATABASE] BRANCH
+fn handle_alter_branch(
+    executor: &Executor,
+    branch_name: &str,
+    action: &crate::sql::logical_plan::AlterBranchAction,
+) -> Result<Box<dyn PhysicalOperator>> {
+    use crate::sql::logical_plan::AlterBranchAction;
+    let storage = executor
+        .storage()
+        .ok_or_else(|| Error::execution("No storage engine available"))?;
+    match action {
+        AlterBranchAction::Detach { tables, wait } => {
+            storage.alter_branch_detach(branch_name, tables.clone(), *wait)?;
+        }
+        AlterBranchAction::Set(options) => {
+            storage.alter_branch_set_options(branch_name, options)?;
+        }
+    }
     Ok(empty_phase3_result(executor))
 }
 
@@ -1370,6 +1392,9 @@ fn handle_show_branches(executor: &Executor) -> Result<Box<dyn PhysicalOperator>
                 None
             };
 
+            let telemetry = storage.branch_telemetry(&branch_meta)?;
+            let to_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+
             let tuple = crate::Tuple::new(vec![
                 crate::Value::String(branch_meta.name.clone()),
                 crate::Value::Int8(branch_meta.branch_id as i64),
@@ -1379,68 +1404,47 @@ fn handle_show_branches(executor: &Executor) -> Result<Box<dyn PhysicalOperator>
                     .map(crate::Value::Timestamp)
                     .unwrap_or(crate::Value::Null),
                 crate::Value::String(state_str),
+                crate::Value::String(telemetry.branch_mode.to_string()),
+                crate::Value::String(telemetry.storage_status),
+                crate::Value::Int8(to_i64(telemetry.live_bytes)),
+                telemetry
+                    .delta_bytes
+                    .map(|b| crate::Value::Int8(to_i64(b)))
+                    .unwrap_or(crate::Value::Null),
+                crate::Value::Int8(to_i64(telemetry.hwm_bytes)),
+                telemetry
+                    .modified_rows
+                    .map(|r| crate::Value::Int8(to_i64(r)))
+                    .unwrap_or(crate::Value::Null),
             ]);
             tuples.push(tuple);
         }
 
         // Create schema for SHOW BRANCHES output
+        let col = |name: &str, data_type: crate::DataType, nullable: bool| crate::Column {
+            name: name.to_string(),
+            data_type,
+            nullable,
+            primary_key: false,
+            source_table: None,
+            source_table_name: None,
+            default_expr: None,
+            unique: false,
+            storage_mode: crate::ColumnStorageMode::Default,
+        };
         let schema = Arc::new(crate::Schema {
             columns: vec![
-                crate::Column {
-                    name: "branch_name".to_string(),
-                    data_type: crate::DataType::Text,
-                    nullable: false,
-                    primary_key: false,
-                    source_table: None,
-                    source_table_name: None,
-                    default_expr: None,
-                    unique: false,
-                    storage_mode: crate::ColumnStorageMode::Default,
-                },
-                crate::Column {
-                    name: "branch_id".to_string(),
-                    data_type: crate::DataType::Int8,
-                    nullable: false,
-                    primary_key: false,
-                    source_table: None,
-                    source_table_name: None,
-                    default_expr: None,
-                    unique: false,
-                    storage_mode: crate::ColumnStorageMode::Default,
-                },
-                crate::Column {
-                    name: "parent_branch".to_string(),
-                    data_type: crate::DataType::Text,
-                    nullable: true,
-                    primary_key: false,
-                    source_table: None,
-                    source_table_name: None,
-                    default_expr: None,
-                    unique: false,
-                    storage_mode: crate::ColumnStorageMode::Default,
-                },
-                crate::Column {
-                    name: "created_at".to_string(),
-                    data_type: crate::DataType::Timestamp,
-                    nullable: true,
-                    primary_key: false,
-                    source_table: None,
-                    source_table_name: None,
-                    default_expr: None,
-                    unique: false,
-                    storage_mode: crate::ColumnStorageMode::Default,
-                },
-                crate::Column {
-                    name: "state".to_string(),
-                    data_type: crate::DataType::Text,
-                    nullable: false,
-                    primary_key: false,
-                    source_table: None,
-                    source_table_name: None,
-                    default_expr: None,
-                    unique: false,
-                    storage_mode: crate::ColumnStorageMode::Default,
-                },
+                col("branch_name", crate::DataType::Text, false),
+                col("branch_id", crate::DataType::Int8, false),
+                col("parent_branch", crate::DataType::Text, true),
+                col("created_at", crate::DataType::Timestamp, true),
+                col("state", crate::DataType::Text, false),
+                col("branch_mode", crate::DataType::Text, false),
+                col("storage_status", crate::DataType::Text, false),
+                col("live_bytes", crate::DataType::Int8, false),
+                col("delta_bytes", crate::DataType::Int8, true),
+                col("hwm_bytes", crate::DataType::Int8, false),
+                col("modified_rows", crate::DataType::Int8, true),
             ],
         });
 

@@ -12,6 +12,7 @@ pub fn check_plan_allowed_in_transaction_block(plan: &LogicalPlan) -> Result<()>
         LogicalPlan::DropDatabase { .. } => Err(refuse("DROP DATABASE", "database removal commits on its own")),
         LogicalPlan::CreateBranch { .. } => Err(refuse("CREATE BRANCH", "a branch operation is committed on its own")),
         LogicalPlan::DropBranch { .. } => Err(refuse("DROP BRANCH", "a branch operation is committed on its own")),
+        LogicalPlan::AlterBranch { .. } => Err(refuse("ALTER BRANCH", "a branch operation is committed on its own")),
         LogicalPlan::MergeBranch { .. } => Err(refuse("MERGE BRANCH", "a branch operation is committed on its own")),
         LogicalPlan::UseBranch { .. } => Err(refuse(
             "USE BRANCH",
@@ -67,6 +68,12 @@ pub fn check_sql_allowed_in_transaction_block(sql: &str) -> Result<()> {
                 }
             }
         }
+    }
+    if crate::sql::Parser::is_create_branch(sql) {
+        return Err(refuse("CREATE BRANCH", "a branch operation is committed on its own"));
+    }
+    if crate::sql::Parser::is_alter_branch(sql) {
+        return Err(refuse("ALTER BRANCH", "a branch operation is committed on its own"));
     }
     let tokens = leading_upper_tokens(sql, 6);
     let t0 = tokens.first().map(String::as_str).unwrap_or("");

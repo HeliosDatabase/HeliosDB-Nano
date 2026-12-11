@@ -259,7 +259,10 @@ fn real_b4_inline_copies_are_included_in_the_point_group_ceiling() {
         db.execute("CREATE TABLE point_cap_rows (id INT PRIMARY KEY, v INT)")
             .unwrap();
         db.execute("INSERT INTO point_cap_rows VALUES (1, 7)").unwrap();
-        db.execute("CREATE DATABASE BRANCH cap_child FROM main AS OF NOW")
+        // Use EAGER mode so inline B4 write-gate freeze copies run under both
+        // time_travel_enabled = false and time_travel_enabled = true (default
+        // SOFT mode uses zero-hook MVCC when time travel is enabled).
+        db.execute("CREATE EAGER DATABASE BRANCH cap_child FROM main AS OF NOW")
             .unwrap();
         let table_scope = db.storage.lock_main_table_for_write("point_cap_rows").unwrap();
         let raw = db.storage.db();

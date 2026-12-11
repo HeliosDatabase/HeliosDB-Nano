@@ -196,6 +196,7 @@ pub fn is_user_settable(name: &str) -> bool {
 pub const REGISTERED_PARAMETERS: &[&str] = &[
     "application_name",
     "authentication_timeout",
+    "branch_mode",
     "bulk_load_mode",
     "check_function_bodies",
     "client_encoding",
@@ -329,8 +330,9 @@ impl SessionSettings {
         );
         settings.insert("transaction_read_only".to_string(), SettingValue::Boolean(false));
 
-        // Time-travel settings
+        // Time-travel & branching settings
         settings.insert("time_travel_enabled".to_string(), SettingValue::Boolean(true));
+        settings.insert("branch_mode".to_string(), SettingValue::String("soft".to_string()));
 
         // Compression settings
         settings.insert(
@@ -542,6 +544,28 @@ impl SessionSettings {
                         format!(
                             "invalid value for parameter \"{name}\": \"{}\" (expected non-negative integer)",
                             value.as_string()
+                        ),
+                    ));
+                }
+            }
+            "branch_mode" => {
+                let raw = match value {
+                    SettingValue::String(s) => s.as_str(),
+                    other => {
+                        return Err(Error::sql_state(
+                            "22023",
+                            format!(
+                                "invalid value for parameter \"branch_mode\": \"{}\" (expected 'soft', 'hard', 'eager', 'adaptive', or 'ephemeral')",
+                                other.as_string()
+                            ),
+                        ));
+                    }
+                };
+                if crate::storage::BranchStorageMode::parse(raw).is_none() {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"branch_mode\": \"{raw}\" (expected 'soft', 'hard', 'eager', 'adaptive', or 'ephemeral')"
                         ),
                     ));
                 }

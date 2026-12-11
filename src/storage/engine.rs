@@ -309,7 +309,13 @@ impl super::time_travel::CurrentRowHistoryCodec for EngineCurrentRowHistoryCodec
         Ok(schema_uses_column_storage(&schema))
     }
 
-    fn logical_retained_tuple(&self, table: &str, row: u64, tuple: &mut Tuple) -> Result<()> {
+    fn logical_retained_tuple_with_schema(
+        &self,
+        table: &str,
+        row: u64,
+        schema_override: Option<&crate::Schema>,
+        tuple: &mut Tuple,
+    ) -> Result<()> {
         let unreadable = |why: &str| {
             Error::history_before_layout_change(
                 table,
@@ -325,17 +331,23 @@ impl super::time_travel::CurrentRowHistoryCodec for EngineCurrentRowHistoryCodec
             .db
             .upgrade()
             .ok_or_else(|| Error::storage("row history database is closed"))?;
-        let schema = match self.schemas.get(table) {
-            Some(schema) => schema.value().clone(),
-            None => {
-                let key = format!("meta:table:{table}");
-                let raw = db
-                    .get(key.as_bytes())?
-                    .ok_or_else(|| unreadable("table schema is missing"))?;
-                let plain = super::tde::open_ref(self.key_manager.as_deref(), key.as_bytes(), &raw)?;
-                bincode::deserialize::<crate::Schema>(&plain)
-                    .map_err(|e| unreadable(&format!("table schema does not decode: {e}")))?
-            }
+        let owned_schema;
+        let schema: &crate::Schema = if let Some(s) = schema_override {
+            s
+        } else {
+            owned_schema = match self.schemas.get(table) {
+                Some(schema) => schema.value().clone(),
+                None => {
+                    let key = format!("meta:table:{table}");
+                    let raw = db
+                        .get(key.as_bytes())?
+                        .ok_or_else(|| unreadable("table schema is missing"))?;
+                    let plain = super::tde::open_ref(self.key_manager.as_deref(), key.as_bytes(), &raw)?;
+                    bincode::deserialize::<crate::Schema>(&plain)
+                        .map_err(|e| unreadable(&format!("table schema does not decode: {e}")))?
+                }
+            };
+            &owned_schema
         };
         for (position, value) in tuple.values.iter_mut().enumerate() {
             if !matches!(value, Value::DictRef { .. } | Value::CasRef { .. }) {
@@ -899,37 +911,157 @@ fn row_values_match_filters(values: &[Value], predicates: &[FilterPredicate], po
 }
 
 #[derive(Clone, Copy)]
-struct IntegerFilterCandidate {
+struct IntRangeFilter {
     column_index: usize,
-    op: FilterOp,
-    value: i64,
+    lo: Option<(i64, bool)>,
+    hi: Option<(i64, bool)>,
+    always_false: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SimdSumMode {
+    None,
+    SafeI64,
+    WideningI128,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentRangeClass {
+    Disjoint,
+    Contained,
+    Partial,
+}
+
+impl IntRangeFilter {
+    #[inline]
+    fn matches(self, value: i64) -> bool {
+        if self.always_false {
+            return false;
+        }
+        let lo_ok = match self.lo {
+            Some((l, true)) => value >= l,
+            Some((l, false)) => value > l,
+            None => true,
+        };
+        let hi_ok = match self.hi {
+            Some((h, true)) => value <= h,
+            Some((h, false)) => value < h,
+            None => true,
+        };
+        lo_ok && hi_ok
+    }
+
+    fn classify_segment(
+        self,
+        row_count: u64,
+        stat: Option<&super::implicit_smfi::NumericColSummary>,
+    ) -> SegmentRangeClass {
+        if row_count == 0 || self.always_false {
+            return SegmentRangeClass::Disjoint;
+        }
+        let Some(stat) = stat else {
+            return SegmentRangeClass::Partial;
+        };
+        if stat.non_null == 0 {
+            return SegmentRangeClass::Disjoint;
+        }
+        let (Some(smin), Some(smax)) = (stat.min_i64, stat.max_i64) else {
+            return SegmentRangeClass::Partial;
+        };
+        if let Some((l, inc)) = self.lo {
+            if smax < l || (!inc && smax == l) {
+                return SegmentRangeClass::Disjoint;
+            }
+        }
+        if let Some((h, inc)) = self.hi {
+            if smin > h || (!inc && smin == h) {
+                return SegmentRangeClass::Disjoint;
+            }
+        }
+        // Only fold a segment in O(1) when EVERY row in the segment is non-null for
+        // the filtered column — a NULL row satisfies neither range nor equality filters.
+        if stat.non_null == row_count {
+            let lo_ok = match self.lo {
+                Some((l, true)) => smin >= l,
+                Some((l, false)) => smin > l,
+                None => true,
+            };
+            let hi_ok = match self.hi {
+                Some((h, true)) => smax <= h,
+                Some((h, false)) => smax < h,
+                None => true,
+            };
+            if lo_ok && hi_ok {
+                return SegmentRangeClass::Contained;
+            }
+        }
+        SegmentRangeClass::Partial
+    }
 }
 
 struct SingleColRawSpec<'a> {
     agg_col: Option<usize>,
     agg_layout: Option<&'a super::simd_agg::FixedNumericColumnLayout>,
-    filter: Option<IntegerFilterCandidate>,
+    filter: Option<IntRangeFilter>,
     filter_layout: Option<&'a super::simd_agg::FixedNumericColumnLayout>,
     missing: Option<&'a super::row_shape::MissingValues>,
-    use_simd_sum: bool,
+    simd_sum_mode: SimdSumMode,
     needs_sum: bool,
+    collect_zone_stats: bool,
+    col0_extra_kind: Option<super::simd_agg::FixedFieldKind>,
+    collect_filter_zone: bool,
+    pk_bucket_bounds: Option<(i64, i64)>,
 }
 
-#[derive(Default)]
 struct SingleColRawAcc {
+    scanned_rows: u64,
     count: i64,
     non_null: u64,
     sum_i128: i128,
-    sum_acc: i64,
-    sum_seen: bool,
     avg_sum: f64,
     avg_count: u64,
+    min_i64: Option<i64>,
+    max_i64: Option<i64>,
+    col0_stats: super::implicit_smfi::NumericColSummary,
+    col0_complete: bool,
+    filter_stats: super::implicit_smfi::NumericColSummary,
+    filter_stats_complete: bool,
+    pk_buckets: Option<super::implicit_smfi::PkValueBuckets>,
+    pk_buckets_complete: bool,
+}
+
+impl Default for SingleColRawAcc {
+    fn default() -> Self {
+        Self {
+            scanned_rows: 0,
+            count: 0,
+            non_null: 0,
+            sum_i128: 0,
+            avg_sum: 0.0,
+            avg_count: 0,
+            min_i64: None,
+            max_i64: None,
+            col0_stats: super::implicit_smfi::NumericColSummary::default(),
+            col0_complete: true,
+            filter_stats: super::implicit_smfi::NumericColSummary::default(),
+            filter_stats_complete: true,
+            pk_buckets: None,
+            pk_buckets_complete: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct StringEqFilterCandidate<'a> {
     column_index: usize,
     value: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct IntegerFilterCandidate {
+    column_index: usize,
+    op: FilterOp,
+    value: i64,
 }
 
 fn integer_filter_candidate(schema: &crate::Schema, predicates: &[FilterPredicate]) -> Option<IntegerFilterCandidate> {
@@ -946,16 +1078,122 @@ fn integer_filter_candidate(schema: &crate::Schema, predicates: &[FilterPredicat
     if !primitive_integer_data_type(&column.data_type) {
         return None;
     }
-    let value = match predicate.value {
-        Value::Int2(value) => i64::from(value),
-        Value::Int4(value) => i64::from(value),
-        Value::Int8(value) => value,
-        _ => return None,
-    };
+    let value = int_value_as_i64(&predicate.value)?;
     Some(IntegerFilterCandidate {
         column_index: predicate.column_index,
         op: predicate.op,
         value,
+    })
+}
+
+fn decoded_integer_matches_filter(
+    decoded: crate::storage::prefix_decode::DecodedNumericValue,
+    filter: IntegerFilterCandidate,
+) -> Option<bool> {
+    let value = match decoded {
+        crate::storage::prefix_decode::DecodedNumericValue::Null => return Some(false),
+        crate::storage::prefix_decode::DecodedNumericValue::Int(value) => value,
+        crate::storage::prefix_decode::DecodedNumericValue::Float(_) => return None,
+    };
+    Some(match filter.op {
+        FilterOp::Eq => value == filter.value,
+        FilterOp::Lt => value < filter.value,
+        FilterOp::LtEq => value <= filter.value,
+        FilterOp::Gt => value > filter.value,
+        FilterOp::GtEq => value >= filter.value,
+        _ => return None,
+    })
+}
+
+fn int_value_as_i64(val: &Value) -> Option<i64> {
+    match *val {
+        Value::Int2(v) => Some(i64::from(v)),
+        Value::Int4(v) => Some(i64::from(v)),
+        Value::Int8(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn int_range_filter_candidate(schema: &crate::Schema, predicates: &[FilterPredicate]) -> Option<IntRangeFilter> {
+    let first = predicates.first()?;
+    let column_index = first.column_index;
+    let column = schema.columns.get(column_index)?;
+    if !primitive_integer_data_type(&column.data_type) {
+        return None;
+    }
+    let mut lo: Option<(i64, bool)> = None;
+    let mut hi: Option<(i64, bool)> = None;
+    let mut always_false = false;
+
+    let apply_lo = |cur: &mut Option<(i64, bool)>, val: i64, inc: bool| {
+        *cur = Some(match *cur {
+            None => (val, inc),
+            Some((cval, cinc)) => match val.cmp(&cval) {
+                std::cmp::Ordering::Greater => (val, inc),
+                std::cmp::Ordering::Less => (cval, cinc),
+                std::cmp::Ordering::Equal => (val, cinc && inc),
+            },
+        });
+    };
+    let apply_hi = |cur: &mut Option<(i64, bool)>, val: i64, inc: bool| {
+        *cur = Some(match *cur {
+            None => (val, inc),
+            Some((cval, cinc)) => match val.cmp(&cval) {
+                std::cmp::Ordering::Less => (val, inc),
+                std::cmp::Ordering::Greater => (cval, cinc),
+                std::cmp::Ordering::Equal => (val, cinc && inc),
+            },
+        });
+    };
+
+    for predicate in predicates {
+        if predicate.column_index != column_index {
+            return None;
+        }
+        match predicate.op {
+            FilterOp::Eq => {
+                let v = int_value_as_i64(&predicate.value)?;
+                apply_lo(&mut lo, v, true);
+                apply_hi(&mut hi, v, true);
+            }
+            FilterOp::Gt => {
+                let v = int_value_as_i64(&predicate.value)?;
+                apply_lo(&mut lo, v, false);
+            }
+            FilterOp::GtEq => {
+                let v = int_value_as_i64(&predicate.value)?;
+                apply_lo(&mut lo, v, true);
+            }
+            FilterOp::Lt => {
+                let v = int_value_as_i64(&predicate.value)?;
+                apply_hi(&mut hi, v, false);
+            }
+            FilterOp::LtEq => {
+                let v = int_value_as_i64(&predicate.value)?;
+                apply_hi(&mut hi, v, true);
+            }
+            FilterOp::Between => {
+                let low = int_value_as_i64(&predicate.value)?;
+                let high = predicate.value2.as_ref().and_then(int_value_as_i64)?;
+                if low > high {
+                    always_false = true;
+                }
+                apply_lo(&mut lo, low, true);
+                apply_hi(&mut hi, high, true);
+            }
+            _ => return None,
+        }
+    }
+    if let (Some((l, linc)), Some((h, hinc))) = (lo, hi) {
+        if l > h || (l == h && !(linc && hinc)) {
+            always_false = true;
+        }
+    }
+    Some(IntRangeFilter {
+        column_index,
+        lo,
+        hi,
+        always_false,
     })
 }
 
@@ -1021,23 +1259,15 @@ fn string_eq_filter_candidate<'a>(
     })
 }
 
-fn decoded_integer_matches_filter(
+fn decoded_integer_matches_range_filter(
     decoded: crate::storage::prefix_decode::DecodedNumericValue,
-    filter: IntegerFilterCandidate,
+    filter: IntRangeFilter,
 ) -> Option<bool> {
-    let value = match decoded {
-        crate::storage::prefix_decode::DecodedNumericValue::Null => return Some(false),
-        crate::storage::prefix_decode::DecodedNumericValue::Int(value) => value,
-        crate::storage::prefix_decode::DecodedNumericValue::Float(_) => return None,
-    };
-    Some(match filter.op {
-        FilterOp::Eq => value == filter.value,
-        FilterOp::Lt => value < filter.value,
-        FilterOp::LtEq => value <= filter.value,
-        FilterOp::Gt => value > filter.value,
-        FilterOp::GtEq => value >= filter.value,
-        _ => return None,
-    })
+    match decoded {
+        crate::storage::prefix_decode::DecodedNumericValue::Null => Some(false),
+        crate::storage::prefix_decode::DecodedNumericValue::Int(value) => Some(filter.matches(value)),
+        crate::storage::prefix_decode::DecodedNumericValue::Float(_) => None,
+    }
 }
 
 /// Read one columnar cell. R3.4: returns an OWNED value built on the fly
@@ -1333,6 +1563,219 @@ fn prefix_shard_bounds_coalesced(prefix: &str, max_shards: usize) -> Vec<(Vec<u8
         }
     }
     coalesced
+}
+
+impl StorageEngine {
+    #[inline]
+    fn int_value_for_data_type(value: i64, data_type: &crate::DataType) -> Value {
+        match data_type {
+            crate::DataType::Int2 => i16::try_from(value).map_or(Value::Int8(value), Value::Int2),
+            crate::DataType::Int4 => i32::try_from(value).map_or(Value::Int8(value), Value::Int4),
+            _ => Value::Int8(value),
+        }
+    }
+
+    fn prefix_shard_bounds_smart(&self, prefix: &str, max_shards: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let prefix_bytes = prefix.as_bytes();
+        debug_assert_eq!(prefix_bytes.last().copied(), Some(b':'));
+        let mut prefix_end = prefix_bytes.to_vec();
+        if let Some(last) = prefix_end.last_mut() {
+            *last += 1;
+        }
+        let target = max_shards.max(1);
+        let mut splits: Vec<Vec<u8>> = Vec::with_capacity(target.saturating_mul(2).max(16));
+        splits.push(prefix_bytes.to_vec());
+        splits.push(prefix_end.clone());
+
+        if let Ok(live) = self.db.live_files() {
+            let l1_overlapping: Vec<_> = live
+                .iter()
+                .filter(|f| {
+                    (f.column_family_name == "default" || f.column_family_name.is_empty())
+                        && f.level >= 1
+                        && f.end_key.as_ref().is_some_and(|e| e.as_slice() >= prefix_bytes)
+                        && f.start_key
+                            .as_ref()
+                            .is_some_and(|s| s.as_slice() < prefix_end.as_slice())
+                })
+                .collect();
+            let chosen: Vec<_> = if l1_overlapping.len() >= 2 {
+                l1_overlapping
+            } else {
+                live.iter()
+                    .filter(|f| {
+                        (f.column_family_name == "default" || f.column_family_name.is_empty())
+                            && f.end_key.as_ref().is_some_and(|e| e.as_slice() >= prefix_bytes)
+                            && f.start_key
+                                .as_ref()
+                                .is_some_and(|s| s.as_slice() < prefix_end.as_slice())
+                    })
+                    .collect()
+            };
+            if chosen.len() >= 2 {
+                for f in chosen {
+                    if let Some(start) = f.start_key.as_ref() {
+                        let s = if start.as_slice() > prefix_bytes {
+                            start.clone()
+                        } else {
+                            prefix_bytes.to_vec()
+                        };
+                        if s.as_slice() > prefix_bytes && s.as_slice() < prefix_end.as_slice() {
+                            splits.push(s);
+                        }
+                    }
+                    if let Some(end) = f.end_key.as_ref() {
+                        let mut ex = end.clone();
+                        ex.push(0);
+                        if ex.as_slice() > prefix_bytes && ex.as_slice() < prefix_end.as_slice() {
+                            splits.push(ex);
+                        }
+                    }
+                }
+            }
+        }
+
+        splits.sort_unstable();
+        splits.dedup();
+
+        // When data lives mostly in memtables or fewer than `target` SST intervals,
+        // sample the exact min/max key under `prefix:` and interpolate uniform
+        // split points within decimal/hex alphabets (or raw u16 otherwise) at LCP.
+        if splits.len().saturating_sub(1) < target && target >= 2 {
+            let mut min_opts = ReadOptions::default();
+            min_opts.set_total_order_seek(true);
+            min_opts.fill_cache(false);
+            let mut min_iter = self.db.raw_iterator_opt(min_opts);
+            min_iter.seek(prefix_bytes);
+            let min_k = min_iter
+                .key()
+                .filter(|k| k.starts_with(prefix_bytes))
+                .map(|k| k.to_vec());
+
+            let mut max_opts = ReadOptions::default();
+            max_opts.set_total_order_seek(true);
+            max_opts.fill_cache(false);
+            let mut max_iter = self.db.raw_iterator_opt(max_opts);
+            max_iter.seek_for_prev(&prefix_end);
+            if max_iter.key() == Some(prefix_end.as_slice()) {
+                max_iter.prev();
+            }
+            let max_k = max_iter
+                .key()
+                .filter(|k| k.starts_with(prefix_bytes))
+                .map(|k| k.to_vec());
+
+            if let (Some(lo_k), Some(hi_k)) = (min_k, max_k) {
+                if lo_k < hi_k {
+                    let lcp = lo_k
+                        .iter()
+                        .zip(&hi_k)
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                        .max(prefix_bytes.len());
+                    if let Some(shared) = lo_k.get(..lcp) {
+                        let b0_lo = lo_k.get(lcp).copied().unwrap_or(0);
+                        let b1_lo = lo_k.get(lcp + 1).copied().unwrap_or(0);
+                        let b0_hi = hi_k.get(lcp).copied().unwrap_or(0);
+                        let b1_hi = hi_k.get(lcp + 1).copied().unwrap_or(0);
+                        if b0_lo.is_ascii_digit() && b0_hi.is_ascii_digit() && b0_lo <= b0_hi {
+                            for d0 in b0_lo..=b0_hi {
+                                for d1 in b'0'..=b'9' {
+                                    let mut cand = Vec::with_capacity(shared.len() + 2);
+                                    cand.extend_from_slice(shared);
+                                    cand.push(d0);
+                                    cand.push(d1);
+                                    if cand.as_slice() > prefix_bytes && cand.as_slice() < prefix_end.as_slice() {
+                                        splits.push(cand);
+                                    }
+                                }
+                            }
+                        } else if b0_lo.is_ascii_hexdigit() && b0_hi.is_ascii_hexdigit() {
+                            let use_upper = b0_lo.is_ascii_uppercase() || b0_hi.is_ascii_uppercase();
+                            let alphabet: &[u8; 16] = if use_upper {
+                                b"0123456789ABCDEF"
+                            } else {
+                                b"0123456789abcdef"
+                            };
+                            let lo_canon = if use_upper {
+                                b0_lo.to_ascii_uppercase()
+                            } else {
+                                b0_lo.to_ascii_lowercase()
+                            };
+                            let hi_canon = if use_upper {
+                                b0_hi.to_ascii_uppercase()
+                            } else {
+                                b0_hi.to_ascii_lowercase()
+                            };
+                            if lo_canon <= hi_canon {
+                                for &d0 in alphabet {
+                                    if d0 >= lo_canon && d0 <= hi_canon {
+                                        for &d1 in alphabet {
+                                            let mut cand = Vec::with_capacity(shared.len() + 2);
+                                            cand.extend_from_slice(shared);
+                                            cand.push(d0);
+                                            cand.push(d1);
+                                            if cand.as_slice() > prefix_bytes
+                                                && cand.as_slice() < prefix_end.as_slice()
+                                            {
+                                                splits.push(cand);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let lo16 = u32::from(u16::from_be_bytes([b0_lo, b1_lo]));
+                            let hi16 = u32::from(u16::from_be_bytes([b0_hi, b1_hi]));
+                            if hi16 > lo16 {
+                                let step_count = u32::try_from(target).unwrap_or(24);
+                                for idx in 1..step_count {
+                                    let mid = lo16 + ((hi16 - lo16).saturating_mul(idx)) / step_count;
+                                    let mut cand = Vec::with_capacity(shared.len() + 2);
+                                    cand.extend_from_slice(shared);
+                                    cand.extend_from_slice(&(mid as u16).to_be_bytes());
+                                    if cand.as_slice() > prefix_bytes && cand.as_slice() < prefix_end.as_slice() {
+                                        splits.push(cand);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    return vec![(prefix_bytes.to_vec(), prefix_end)];
+                }
+            }
+            splits.sort_unstable();
+            splits.dedup();
+        }
+
+        if splits.len().saturating_sub(1) < 2 {
+            return prefix_shard_bounds_coalesced(prefix, target);
+        }
+
+        let mut intervals: Vec<(Vec<u8>, Vec<u8>)> = splits
+            .windows(2)
+            .filter_map(|w| match w {
+                [s, e] if s < e => Some((s.clone(), e.clone())),
+                _ => None,
+            })
+            .collect();
+        if intervals.is_empty() {
+            return vec![(prefix_bytes.to_vec(), prefix_end)];
+        }
+        if intervals.len() <= target {
+            return intervals;
+        }
+        let chunk_size = intervals.len().div_ceil(target);
+        let mut coalesced = Vec::with_capacity(target);
+        for chunk in intervals.chunks(chunk_size) {
+            if let (Some((start, _)), Some((_, end))) = (chunk.first(), chunk.last()) {
+                coalesced.push((start.clone(), end.clone()));
+            }
+        }
+        intervals = coalesced;
+        intervals
+    }
 }
 
 /// R3.2: merge a chunk's per-group count/sum partials into the running map.
@@ -1866,12 +2309,16 @@ enum PrimitiveRowAggregate {
     Count { position: usize },
     SumInt { position: usize },
     Avg { position: usize },
+    MinInt { position: usize, out_width: u8 },
+    MaxInt { position: usize, out_width: u8 },
 }
 
 enum PrimitiveRowAggregateState {
     Count(i64),
     SumInt { sum: i64, seen: bool },
     Avg { sum: f64, count: u64 },
+    MinInt { val: Option<i64>, out_width: u8 },
+    MaxInt { val: Option<i64>, out_width: u8 },
 }
 
 impl PrimitiveRowAggregateState {
@@ -1880,6 +2327,8 @@ impl PrimitiveRowAggregateState {
             PrimitiveRowAggregate::CountStar | PrimitiveRowAggregate::Count { .. } => Self::Count(0),
             PrimitiveRowAggregate::SumInt { .. } => Self::SumInt { sum: 0, seen: false },
             PrimitiveRowAggregate::Avg { .. } => Self::Avg { sum: 0.0, count: 0 },
+            PrimitiveRowAggregate::MinInt { out_width, .. } => Self::MinInt { val: None, out_width },
+            PrimitiveRowAggregate::MaxInt { out_width, .. } => Self::MaxInt { val: None, out_width },
         }
     }
 
@@ -1925,6 +2374,18 @@ impl PrimitiveRowAggregateState {
                 }
                 Ok(())
             }
+            (Self::MinInt { val, .. }, PrimitiveRowAggregate::MinInt { position, .. }) => {
+                if let Some(crate::storage::prefix_decode::DecodedNumericValue::Int(v)) = values.get(position) {
+                    *val = Some(val.map_or(*v, |cur| cur.min(*v)));
+                }
+                Ok(())
+            }
+            (Self::MaxInt { val, .. }, PrimitiveRowAggregate::MaxInt { position, .. }) => {
+                if let Some(crate::storage::prefix_decode::DecodedNumericValue::Int(v)) = values.get(position) {
+                    *val = Some(val.map_or(*v, |cur| cur.max(*v)));
+                }
+                Ok(())
+            }
             _ => Err(Error::query_execution("Invalid primitive row aggregate state")),
         }
     }
@@ -1962,6 +2423,18 @@ impl PrimitiveRowAggregateState {
                 *count += other_count;
                 Ok(())
             }
+            (Self::MinInt { val, .. }, Self::MinInt { val: other_val, .. }) => {
+                if let Some(ov) = other_val {
+                    *val = Some(val.map_or(ov, |cur| cur.min(ov)));
+                }
+                Ok(())
+            }
+            (Self::MaxInt { val, .. }, Self::MaxInt { val: other_val, .. }) => {
+                if let Some(ov) = other_val {
+                    *val = Some(val.map_or(ov, |cur| cur.max(ov)));
+                }
+                Ok(())
+            }
             _ => Err(Error::query_execution("Invalid primitive row aggregate merge")),
         }
     }
@@ -1983,6 +2456,14 @@ impl PrimitiveRowAggregateState {
                     Value::Float8(sum / count as f64)
                 }
             }
+            Self::MinInt { val, out_width } | Self::MaxInt { val, out_width } => match val {
+                None => Value::Null,
+                Some(v) => match out_width {
+                    2 => i16::try_from(v).map_or(Value::Int8(v), Value::Int2),
+                    4 => i32::try_from(v).map_or(Value::Int8(v), Value::Int4),
+                    _ => Value::Int8(v),
+                },
+            },
         }
     }
 }
@@ -2769,6 +3250,8 @@ pub struct StorageEngine {
     /// R4.3: background version-GC thread; joined on engine drop. None
     /// when retention is infinite or the interval resolves to 0.
     version_gc_worker: Option<super::version_gc::VersionGcWorker>,
+    /// Demand-spawned background branch worker (`HARD` detach, `ADAPTIVE` hydration, HWM sweeps).
+    pub(super) branch_bg: super::branch_worker::BranchBgCoordinator,
     /// Branch manager for database branching
     branch_manager: Arc<RwLock<Option<Arc<BranchManager>>>>,
     /// Sprinter 6bc4a4040eb7 (B4): the freeze hook of the write gate; `None` on a
@@ -3240,7 +3723,7 @@ impl StorageEngine {
     {
         use rayon::prelude::*;
         let snapshot = self.db.snapshot();
-        prefix_shard_bounds(prefix)
+        self.prefix_shard_bounds_smart(prefix, 24)
             .par_iter()
             .map(|(start, end)| {
                 let mut read_opts = ReadOptions::default();
@@ -3250,6 +3733,45 @@ impl StorageEngine {
                 let iter = self
                     .db
                     .iterator_opt(IteratorMode::From(start, rocksdb::Direction::Forward), read_opts);
+                per_shard(iter)
+            })
+            .collect()
+    }
+
+    fn par_prefix_shard_raw_bounds<T, F>(&self, bounds: &[(Vec<u8>, Vec<u8>)], per_shard: F) -> Result<Vec<T>>
+    where
+        T: Send,
+        F: for<'a> Fn(rocksdb::DBRawIteratorWithThreadMode<'a, DB>) -> Result<T> + Sync,
+    {
+        use rayon::prelude::*;
+        let snapshot = self.db.snapshot();
+        if bounds.len() <= 1 {
+            return bounds
+                .iter()
+                .map(|(start, end)| {
+                    let mut read_opts = ReadOptions::default();
+                    read_opts.set_total_order_seek(true);
+                    read_opts.set_iterate_upper_bound(end.clone());
+                    read_opts.set_snapshot(&snapshot);
+                    read_opts.set_readahead_size(2 * 1024 * 1024);
+                    read_opts.set_async_io(true);
+                    let mut iter = self.db.raw_iterator_opt(read_opts);
+                    iter.seek(start);
+                    per_shard(iter)
+                })
+                .collect();
+        }
+        bounds
+            .par_iter()
+            .map(|(start, end)| {
+                let mut read_opts = ReadOptions::default();
+                read_opts.set_total_order_seek(true);
+                read_opts.set_iterate_upper_bound(end.clone());
+                read_opts.set_snapshot(&snapshot);
+                read_opts.set_readahead_size(2 * 1024 * 1024);
+                read_opts.set_async_io(true);
+                let mut iter = self.db.raw_iterator_opt(read_opts);
+                iter.seek(start);
                 per_shard(iter)
             })
             .collect()
@@ -3267,22 +3789,28 @@ impl StorageEngine {
         T: Send,
         F: for<'a> Fn(rocksdb::DBRawIteratorWithThreadMode<'a, DB>) -> Result<T> + Sync,
     {
-        use rayon::prelude::*;
-        let snapshot = self.db.snapshot();
-        prefix_shard_bounds_coalesced(prefix, max_shards)
-            .par_iter()
-            .map(|(start, end)| {
-                let mut read_opts = ReadOptions::default();
-                read_opts.set_total_order_seek(true);
-                read_opts.set_iterate_upper_bound(end.clone());
-                read_opts.set_snapshot(&snapshot);
-                read_opts.set_readahead_size(2 * 1024 * 1024);
-                read_opts.set_async_io(true);
-                let mut iter = self.db.raw_iterator_opt(read_opts);
-                iter.seek(start);
-                per_shard(iter)
-            })
-            .collect()
+        let bounds = self.prefix_shard_bounds_smart(prefix, max_shards);
+        self.par_prefix_shard_raw_bounds(&bounds, per_shard)
+    }
+
+    /// Same as [`Self::par_prefix_shard_raw_results`], also returning each shard's `[start, end)` bounds.
+    fn par_prefix_shard_raw_results_with_bounds<T, F>(
+        &self,
+        prefix: &str,
+        max_shards: usize,
+        per_shard: F,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, T)>>
+    where
+        T: Send,
+        F: for<'a> Fn(rocksdb::DBRawIteratorWithThreadMode<'a, DB>) -> Result<T> + Sync,
+    {
+        let bounds = self.prefix_shard_bounds_smart(prefix, max_shards);
+        let results = self.par_prefix_shard_raw_bounds(&bounds, per_shard)?;
+        Ok(bounds
+            .into_iter()
+            .zip(results)
+            .map(|((start, end), partial)| (start, end, partial))
+            .collect())
     }
 
     /// Open a storage engine
@@ -3723,6 +4251,50 @@ impl StorageEngine {
         &self.version_gc
     }
 
+    /// Configured instance default branch storage mode, falling back to `eager`
+    /// for MVCC-backed modes when `time_travel_enabled = false`.
+    pub fn effective_default_branch_mode(&self) -> super::BranchStorageMode {
+        let configured = super::BranchStorageMode::parse(&self.config.storage.branch_mode).unwrap_or_default();
+        if !self.config.storage.time_travel_enabled
+            && matches!(
+                configured,
+                super::BranchStorageMode::Soft
+                    | super::BranchStorageMode::Adaptive
+                    | super::BranchStorageMode::Ephemeral
+            )
+        {
+            super::BranchStorageMode::Eager
+        } else {
+            configured
+        }
+    }
+
+    /// Default adaptive hydration row threshold from `[storage] branch_hydrate_threshold_rows`.
+    pub fn branch_hydrate_threshold_rows(&self) -> usize {
+        self.config.storage.branch_hydrate_threshold_rows
+    }
+
+    /// Default background detach rate limit in bytes/s (`0` = unlimited).
+    pub fn branch_detach_rate_limit_bytes_per_sec(&self) -> u64 {
+        self.config
+            .storage
+            .branch_detach_rate_limit_mb_sec
+            .saturating_mul(1024 * 1024)
+    }
+
+    /// Background HWM sweep interval in seconds (`0` disables periodic sweep).
+    pub fn branch_hwm_interval_secs(&self) -> u64 {
+        self.config.storage.branch_hwm_interval_secs
+    }
+
+    /// Default TTL duration for `ephemeral` branches when `expires_in` is omitted.
+    pub fn branch_ephemeral_default_ttl_ms(&self) -> i64 {
+        let secs = crate::config::parse_retention_duration_secs(&self.config.storage.branch_ephemeral_default_ttl)
+            .unwrap_or(3600)
+            .max(1);
+        i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX)
+    }
+
     /// Spec R1 §3 (plan `PHYSICAL_STANDBY_REPLICATION.md` §D5): this store's
     /// standing in physical replication, from its OWN state: its open mode
     /// (a physical standby's — every other mode of a standby's directory is
@@ -4154,7 +4726,7 @@ impl StorageEngine {
             };
             super::catalog_history::stage_history_record(self, batch, &key, prev, plain_new, commit_ts)?;
         }
-        if !collector.has_snapshot {
+        if !collector.has_snapshot && !self.snapshot_manager.has_staged_rewrite_snapshot(commit_ts) {
             let meta = self.snapshot_manager.stage_snapshot_record(batch, commit_ts, None)?;
             return Ok(Some(meta));
         }
@@ -4456,6 +5028,13 @@ impl StorageEngine {
         // Whole-key filtering: bloom checks exact key, not just 5-byte "data:" prefix
         // A prefix-only bloom matches ALL rows (zero selectivity for Get())
         block_opts.set_whole_key_filtering(true);
+        // Partition index & filter blocks into 4 KiB chunks so large L1+ SST Ribbon
+        // filters never exceed a single LRU block-cache shard (4 MiB by default).
+        block_opts.set_index_type(rocksdb::BlockBasedIndexType::TwoLevelIndexSearch);
+        block_opts.set_partition_filters(true);
+        block_opts.set_metadata_block_size(4 * 1024);
+        block_opts.set_pin_top_level_index_and_filter(true);
+        block_opts.set_optimize_filters_for_memory(true);
 
         // Prefix extractor still used for prefix-based iteration (table scans)
         opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
@@ -4471,7 +5050,16 @@ impl StorageEngine {
         opts.set_level_zero_file_num_compaction_trigger(sc.rocksdb_level0_file_num_compaction_trigger.unwrap_or(8));
         opts.set_level_zero_slowdown_writes_trigger(24);
         opts.set_level_zero_stop_writes_trigger(36);
-        opts.set_max_background_jobs(sc.rocksdb_max_background_jobs.unwrap_or(4)); // compaction/flush threads
+        let default_bg_jobs = std::thread::available_parallelism()
+            .map(|n| n.get() as i32)
+            .unwrap_or(4)
+            .clamp(4, 8);
+        opts.set_max_background_jobs(sc.rocksdb_max_background_jobs.unwrap_or(default_bg_jobs)); // compaction/flush threads
+        opts.set_max_subcompactions(sc.rocksdb_max_subcompactions.unwrap_or(2));
+        if let Some(mb) = sc.rocksdb_compaction_rate_limit_mb_sec.filter(|&mb| mb > 0) {
+            let bytes_per_sec = (mb.min(i64::MAX as u64 / (1024 * 1024)) as i64) * 1024 * 1024;
+            opts.set_ratelimiter(bytes_per_sec, 100_000, 10);
+        }
         opts.set_bytes_per_sync(sc.rocksdb_bytes_per_sync.unwrap_or(4 * 1024 * 1024)); // stream SST writeback every 4MB
         if let Some(wal_bps) = sc.rocksdb_bytes_per_sync {
             opts.set_wal_bytes_per_sync(wal_bps);
@@ -5074,6 +5662,20 @@ impl StorageEngine {
                 manager.set_key_manager(key_manager.clone());
                 manager.set_registry_generation(Arc::clone(&branch_registry_generation));
                 manager.set_branch_drains(Arc::clone(&branch_drains));
+                if let Ok(branches) = manager.list_branches_for_catalog() {
+                    let max_branch_ts = branches
+                        .iter()
+                        .map(|b| {
+                            b.created_at
+                                .max(b.created_from_snapshot)
+                                .max(b.mvcc_fork_ts().unwrap_or(0))
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    if max_branch_ts > 0 {
+                        timestamp.raise_to(max_branch_ts);
+                    }
+                }
                 info!("BranchManager initialized successfully");
                 Arc::new(RwLock::new(Some(Arc::new(manager))))
             }
@@ -5221,7 +5823,16 @@ impl StorageEngine {
         // Sprinter 6bc4a4040eb7 (B4): before anything can write, WAL replay
         // included: a replayed row is a write a live branch must not see either.
         let branch_freeze = if writes {
-            Self::install_branch_freeze(instance_id, &gate, key_manager.as_ref(), &dict_manager, &branch_manager)?
+            Self::install_branch_freeze(
+                instance_id,
+                &gate,
+                key_manager.as_ref(),
+                &dict_manager,
+                &branch_manager,
+                &snapshot_manager,
+                &schema_generation,
+                config.storage.time_travel_enabled,
+            )?
         } else {
             None
         };
@@ -5249,6 +5860,7 @@ impl StorageEngine {
             layout_epochs: Arc::new(super::layout_epochs::LayoutEpochs::new()),
             version_gc,
             version_gc_worker,
+            branch_bg: super::branch_worker::BranchBgCoordinator::new(config.storage.branch_hwm_interval_secs),
             branch_manager,
             branch_freeze,
             wal,
@@ -5471,6 +6083,7 @@ impl StorageEngine {
         let block_cache = Cache::new_lru_cache(64 * 1024 * 1024);
         let mut block_opts = BlockBasedOptions::default();
         block_opts.set_block_cache(&block_cache);
+        block_opts.set_block_size(16 * 1024);
         block_opts.set_hybrid_ribbon_filter(14.0, 1);
         block_opts.set_whole_key_filtering(true);
         block_opts.set_cache_index_and_filter_blocks(true);
@@ -5480,6 +6093,11 @@ impl StorageEngine {
         // decompressed them again for each iterator — once per UPDATE and DELETE,
         // whose row-history check is an iterator.
         block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+        block_opts.set_index_type(rocksdb::BlockBasedIndexType::TwoLevelIndexSearch);
+        block_opts.set_partition_filters(true);
+        block_opts.set_metadata_block_size(4 * 1024);
+        block_opts.set_pin_top_level_index_and_filter(true);
+        block_opts.set_optimize_filters_for_memory(true);
         opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
         opts.set_block_based_table_factory(&block_opts);
 
@@ -5642,8 +6260,16 @@ impl StorageEngine {
             config.storage.statement_timeout_ms.or(config.storage.query_timeout_ms),
             Arc::clone(&schema_generation),
         );
-        let branch_freeze =
-            Self::install_branch_freeze(instance_id, &gate, key_manager.as_ref(), &dict_manager, &branch_manager)?;
+        let branch_freeze = Self::install_branch_freeze(
+            instance_id,
+            &gate,
+            key_manager.as_ref(),
+            &dict_manager,
+            &branch_manager,
+            &snapshot_manager,
+            &schema_generation,
+            config.storage.time_travel_enabled,
+        )?;
 
         let row_counters = Arc::new(dashmap::DashMap::new());
         gate.install_counter_values(Arc::clone(&row_counters));
@@ -5672,6 +6298,7 @@ impl StorageEngine {
             layout_epochs: Arc::new(super::layout_epochs::LayoutEpochs::new()),
             version_gc,
             version_gc_worker,
+            branch_bg: super::branch_worker::BranchBgCoordinator::new(config.storage.branch_hwm_interval_secs),
             branch_manager,
             branch_freeze,
             wal,
@@ -6790,7 +7417,7 @@ impl StorageEngine {
         // encryption off `seal` borrows the caller's slice and the `put` below
         // is byte-for-byte the call this function made before.
         let stored = super::tde::seal(self.key_manager.as_deref(), value)?;
-        match attempt {
+        let res = match attempt {
             Some(attempt) => {
                 let mut batch = WriteBatch::default();
                 batch.put(key, stored.as_ref());
@@ -6803,7 +7430,12 @@ impl StorageEngine {
                 .gate
                 .put(&self.db, key, stored.as_ref(), self.memory_write_options.as_ref())
                 .map_err(|e| Error::storage(format!("Put failed: {}", e))),
+        };
+        if res.is_ok() && key.starts_with(b"data:") {
+            let table_name = Self::extract_table_from_key(key);
+            self.row_locks.note_rows_changed(&table_name);
         }
+        res
     }
 
     /// Delete a key
@@ -6827,12 +7459,13 @@ impl StorageEngine {
                     let barrier = self.write_direct_batch(
                         batch,
                         Some(WalOperation::Delete {
-                            table: table_name,
+                            table: table_name.clone(),
                             key: key.clone(),
                         }),
                         self.memory_write_options.as_ref(),
                     )?;
                     Self::wait_for_direct_replication(barrier);
+                    self.row_locks.note_rows_changed(&table_name);
                     return Ok(());
                 }
             }
@@ -6841,7 +7474,12 @@ impl StorageEngine {
         // Then delete from main database
         self.gate
             .delete(&self.db, key, self.memory_write_options.as_ref())
-            .map_err(|e| Error::storage(format!("Delete failed: {}", e)))
+            .map_err(|e| Error::storage(format!("Delete failed: {}", e)))?;
+        if key.starts_with(b"data:") {
+            let table_name = Self::extract_table_from_key(key);
+            self.row_locks.note_rows_changed(&table_name);
+        }
+        Ok(())
     }
 
     /// Record explicit logical INSERT history.
@@ -7618,6 +8256,15 @@ impl StorageEngine {
         let _ = this.self_weak.set(Arc::downgrade(this));
         this.gate.install_shard_engine(this);
         crate::sql::params::publish_storage_engine(this.instance_id(), this);
+        let weak = Arc::downgrade(this);
+        this.version_gc
+            .set_before_horizon_advance_hook(Arc::new(move |horizon, only_table| {
+                if let Some(engine) = weak.upgrade() {
+                    engine.materialize_mvcc_branches_up_to(horizon, only_table)?;
+                }
+                Ok(())
+            }));
+        this.maybe_resume_pending_branch_work();
     }
 
     /// Obtain the installed `Weak<StorageEngine>` handle, if present.
@@ -11215,18 +11862,25 @@ impl StorageEngine {
         for aggregate in aggregates {
             match aggregate.op {
                 ColumnarAggregateOp::CountStar => {}
-                ColumnarAggregateOp::Count | ColumnarAggregateOp::Avg | ColumnarAggregateOp::Sum => {
+                ColumnarAggregateOp::Count
+                | ColumnarAggregateOp::Avg
+                | ColumnarAggregateOp::Sum
+                | ColumnarAggregateOp::Min
+                | ColumnarAggregateOp::Max => {
                     let idx = aggregate.column_index?;
                     let column = schema.columns.get(idx)?;
                     match aggregate.op {
                         ColumnarAggregateOp::Count | ColumnarAggregateOp::Avg
                             if primitive_numeric_data_type(&column.data_type) => {}
-                        ColumnarAggregateOp::Sum if primitive_integer_data_type(&column.data_type) => {}
+                        ColumnarAggregateOp::Sum
+                        | ColumnarAggregateOp::Min
+                        | ColumnarAggregateOp::Max
+                            if primitive_integer_data_type(&column.data_type) => {}
                         _ => return None,
                     }
                     requested.push(idx);
                 }
-                ColumnarAggregateOp::CountDistinct | ColumnarAggregateOp::Min | ColumnarAggregateOp::Max => {
+                ColumnarAggregateOp::CountDistinct => {
                     return None;
                 }
             }
@@ -11259,7 +11913,27 @@ impl StorageEngine {
                     let position = requested.binary_search(&aggregate.column_index?).ok()?;
                     plan.push(PrimitiveRowAggregate::Avg { position });
                 }
-                ColumnarAggregateOp::CountDistinct | ColumnarAggregateOp::Min | ColumnarAggregateOp::Max => {
+                ColumnarAggregateOp::Min => {
+                    let col_idx = aggregate.column_index?;
+                    let position = requested.binary_search(&col_idx).ok()?;
+                    let out_width = match schema.columns.get(col_idx).map(|c| &c.data_type) {
+                        Some(crate::DataType::Int2) => 2,
+                        Some(crate::DataType::Int4) => 4,
+                        _ => 8,
+                    };
+                    plan.push(PrimitiveRowAggregate::MinInt { position, out_width });
+                }
+                ColumnarAggregateOp::Max => {
+                    let col_idx = aggregate.column_index?;
+                    let position = requested.binary_search(&col_idx).ok()?;
+                    let out_width = match schema.columns.get(col_idx).map(|c| &c.data_type) {
+                        Some(crate::DataType::Int2) => 2,
+                        Some(crate::DataType::Int4) => 4,
+                        _ => 8,
+                    };
+                    plan.push(PrimitiveRowAggregate::MaxInt { position, out_width });
+                }
+                ColumnarAggregateOp::CountDistinct => {
                     return None;
                 }
             }
@@ -11276,6 +11950,120 @@ impl StorageEngine {
                 .flatten()
                 .and_then(|stats| usize::try_from(stats.row_count).ok())
         })
+    }
+
+    fn try_answer_from_numeric_agg_cache(
+        schema: &crate::Schema,
+        aggregates: &[ColumnarAggregateSpec],
+        cached: &super::implicit_smfi::TableNumericAggCache,
+    ) -> Result<Option<Tuple>> {
+        let mut out = Vec::with_capacity(aggregates.len());
+        for aggregate in aggregates {
+            match aggregate.op {
+                ColumnarAggregateOp::CountStar => {
+                    let Ok(cnt) = i64::try_from(cached.row_count) else {
+                        return Ok(None);
+                    };
+                    out.push(Value::Int8(cnt));
+                }
+                ColumnarAggregateOp::Count => {
+                    let Some(idx) = aggregate.column_index else {
+                        return Ok(None);
+                    };
+                    let Some(col) = schema.columns.get(idx) else {
+                        return Ok(None);
+                    };
+                    if !primitive_integer_data_type(&col.data_type) {
+                        return Ok(None);
+                    }
+                    let Some(stat) = cached.cols.get(&idx) else {
+                        return Ok(None);
+                    };
+                    let Ok(nn) = i64::try_from(stat.non_null) else {
+                        return Ok(None);
+                    };
+                    out.push(Value::Int8(nn));
+                }
+                ColumnarAggregateOp::Sum => {
+                    let Some(idx) = aggregate.column_index else {
+                        return Ok(None);
+                    };
+                    let Some(col) = schema.columns.get(idx) else {
+                        return Ok(None);
+                    };
+                    if !primitive_integer_data_type(&col.data_type) {
+                        return Ok(None);
+                    }
+                    let Some(stat) = cached.cols.get(&idx) else {
+                        return Ok(None);
+                    };
+                    if stat.non_null == 0 {
+                        out.push(Value::Null);
+                    } else {
+                        let s = i64::try_from(stat.sum_i128)
+                            .map_err(|_| Error::query_execution("integer overflow: BIGINT SUM"))?;
+                        out.push(Value::Int8(s));
+                    }
+                }
+                ColumnarAggregateOp::Avg => {
+                    let Some(idx) = aggregate.column_index else {
+                        return Ok(None);
+                    };
+                    let Some(col) = schema.columns.get(idx) else {
+                        return Ok(None);
+                    };
+                    if !primitive_integer_data_type(&col.data_type) {
+                        return Ok(None);
+                    }
+                    let Some(stat) = cached.cols.get(&idx) else {
+                        return Ok(None);
+                    };
+                    if stat.non_null == 0 {
+                        out.push(Value::Null);
+                    } else {
+                        out.push(Value::Float8((stat.sum_i128 as f64) / stat.non_null as f64));
+                    }
+                }
+                ColumnarAggregateOp::Min => {
+                    let Some(idx) = aggregate.column_index else {
+                        return Ok(None);
+                    };
+                    let Some(col) = schema.columns.get(idx) else {
+                        return Ok(None);
+                    };
+                    if !primitive_integer_data_type(&col.data_type) {
+                        return Ok(None);
+                    }
+                    let Some(stat) = cached.cols.get(&idx) else {
+                        return Ok(None);
+                    };
+                    out.push(
+                        stat.min_i64
+                            .map_or(Value::Null, |v| Self::int_value_for_data_type(v, &col.data_type)),
+                    );
+                }
+                ColumnarAggregateOp::Max => {
+                    let Some(idx) = aggregate.column_index else {
+                        return Ok(None);
+                    };
+                    let Some(col) = schema.columns.get(idx) else {
+                        return Ok(None);
+                    };
+                    if !primitive_integer_data_type(&col.data_type) {
+                        return Ok(None);
+                    }
+                    let Some(stat) = cached.cols.get(&idx) else {
+                        return Ok(None);
+                    };
+                    out.push(
+                        stat.max_i64
+                            .map_or(Value::Null, |v| Self::int_value_for_data_type(v, &col.data_type)),
+                    );
+                }
+                ColumnarAggregateOp::CountDistinct => return Ok(None),
+            }
+        }
+        Ok(Some(Tuple::new(out)))
     }
 
     fn try_aggregate_primitive_row_columns(
@@ -11391,6 +12179,32 @@ impl StorageEngine {
         )]))
     }
 
+    fn flush_single_col_int_batch(
+        acc: &mut SingleColRawAcc,
+        batch: &[i64],
+        simd_sum_mode: SimdSumMode,
+        collect_zone_stats: bool,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        if collect_zone_stats {
+            let mut b_min = acc.min_i64.unwrap_or(i64::MAX);
+            let mut b_max = acc.max_i64.unwrap_or(i64::MIN);
+            for &x in batch {
+                b_min = b_min.min(x);
+                b_max = b_max.max(x);
+            }
+            acc.min_i64 = Some(b_min);
+            acc.max_i64 = Some(b_max);
+        }
+        acc.sum_i128 += match simd_sum_mode {
+            SimdSumMode::SafeI64 => super::simd_agg::sum_safe_i64_batch(batch),
+            SimdSumMode::WideningI128 => super::simd_agg::sum_i64_to_i128_batch(batch),
+            SimdSumMode::None => 0,
+        };
+    }
+
     fn scan_primitive_single_col_iter(
         &self,
         iter: &mut rocksdb::DBRawIteratorWithThreadMode<'_, DB>,
@@ -11399,7 +12213,13 @@ impl StorageEngine {
     ) -> Result<Option<SingleColRawAcc>> {
         use crate::storage::prefix_decode::DecodedNumericValue;
 
-        let mut acc = SingleColRawAcc::default();
+        let mut acc = SingleColRawAcc {
+            pk_buckets: spec
+                .pk_bucket_bounds
+                .and_then(|(lo, hi)| super::implicit_smfi::PkValueBuckets::new(lo, hi)),
+            ..SingleColRawAcc::default()
+        };
+        acc.pk_buckets_complete = acc.pk_buckets.is_some();
         let mut batch = [0_i64; 1024];
         let mut batch_len = 0usize;
         let mut values = Vec::with_capacity(2);
@@ -11417,6 +12237,7 @@ impl StorageEngine {
                     break;
                 }
             }
+            acc.scanned_rows = acc.scanned_rows.saturating_add(1);
 
             let mut stored_opt: Option<std::borrow::Cow<'_, [u8]>> = None;
             let mut predecoded_agg: Option<DecodedNumericValue> = None;
@@ -11455,7 +12276,14 @@ impl StorageEngine {
                         fv
                     }
                 };
-                match decoded_integer_matches_filter(filter_val, f) {
+                if spec.collect_filter_zone {
+                    match filter_val {
+                        DecodedNumericValue::Int(fv) => acc.filter_stats.record(fv),
+                        DecodedNumericValue::Null => {}
+                        DecodedNumericValue::Float(_) => acc.filter_stats_complete = false,
+                    }
+                }
+                match decoded_integer_matches_range_filter(filter_val, f) {
                     Some(true) => {
                         if spec.agg_col == Some(f.column_index) {
                             predecoded_agg = Some(filter_val);
@@ -11469,15 +12297,64 @@ impl StorageEngine {
             if matched {
                 acc.count += 1;
                 if let Some(col_idx) = spec.agg_col {
+                    let fast_agg_val = if predecoded_agg.is_none() {
+                        spec.agg_layout.and_then(|layout| layout.extract(raw_value))
+                    } else {
+                        None
+                    };
+                    let mut pk_val_for_bucket: Option<i64> = None;
                     let agg_val = if let Some(v) = predecoded_agg {
                         v
-                    } else if let Some(v) = spec.agg_layout.and_then(|layout| layout.extract(raw_value)) {
+                    } else if let Some(v) = fast_agg_val {
+                        if let Some(kind) = spec.col0_extra_kind {
+                            let c0 = match kind {
+                                super::simd_agg::FixedFieldKind::Int4 => raw_value
+                                    .get(12..16)
+                                    .and_then(|s| s.try_into().ok())
+                                    .map(|b| i64::from(i32::from_le_bytes(b))),
+                                super::simd_agg::FixedFieldKind::Int8 => raw_value
+                                    .get(12..20)
+                                    .and_then(|s| s.try_into().ok())
+                                    .map(i64::from_le_bytes),
+                                super::simd_agg::FixedFieldKind::Int2 => raw_value
+                                    .get(12..14)
+                                    .and_then(|s| s.try_into().ok())
+                                    .map(|b| i64::from(i16::from_le_bytes(b))),
+                                _ => None,
+                            };
+                            if let Some(c0_val) = c0 {
+                                acc.col0_stats.record(c0_val);
+                                pk_val_for_bucket = Some(c0_val);
+                            } else {
+                                acc.col0_complete = false;
+                                acc.pk_buckets_complete = false;
+                            }
+                        } else if col_idx == 0 {
+                            if let DecodedNumericValue::Int(pv) = v {
+                                pk_val_for_bucket = Some(pv);
+                            }
+                        }
                         v
                     } else {
                         let stored = match stored_opt {
                             Some(s) => s,
                             None => self.decode_stored_ref(row_key, raw_value)?,
                         };
+                        if spec.col0_extra_kind.is_some() {
+                            if let Some(DecodedNumericValue::Int(pv)) =
+                                crate::storage::prefix_decode::decode_tuple_numeric_column_value(
+                                    &stored,
+                                    0,
+                                    spec.missing,
+                                )
+                            {
+                                acc.col0_stats.record(pv);
+                                pk_val_for_bucket = Some(pv);
+                            } else {
+                                acc.col0_complete = false;
+                                acc.pk_buckets_complete = false;
+                            }
+                        }
                         let Some(v) = crate::storage::prefix_decode::decode_tuple_numeric_column_value(
                             &stored,
                             col_idx,
@@ -11485,10 +12362,41 @@ impl StorageEngine {
                         ) else {
                             return Ok(None);
                         };
+                        if col_idx == 0 {
+                            if let DecodedNumericValue::Int(pv) = v {
+                                pk_val_for_bucket = Some(pv);
+                            }
+                        }
                         v
                     };
 
-                    if spec.use_simd_sum {
+                    if acc.pk_buckets_complete {
+                        if let Some(ref mut bkts) = acc.pk_buckets {
+                            match agg_val {
+                                DecodedNumericValue::Null => {
+                                    if let Some(pkv) = pk_val_for_bucket {
+                                        if !bkts.record(pkv, None) {
+                                            acc.pk_buckets_complete = false;
+                                        }
+                                    } else {
+                                        acc.pk_buckets_complete = false;
+                                    }
+                                }
+                                DecodedNumericValue::Int(v) => {
+                                    if let Some(pkv) = pk_val_for_bucket {
+                                        if !bkts.record(pkv, Some(v)) {
+                                            acc.pk_buckets_complete = false;
+                                        }
+                                    } else {
+                                        acc.pk_buckets_complete = false;
+                                    }
+                                }
+                                DecodedNumericValue::Float(_) => acc.pk_buckets_complete = false,
+                            }
+                        }
+                    }
+
+                    if spec.simd_sum_mode != SimdSumMode::None {
                         match agg_val {
                             DecodedNumericValue::Null => {}
                             DecodedNumericValue::Int(v) => {
@@ -11498,7 +12406,12 @@ impl StorageEngine {
                                     batch_len += 1;
                                 }
                                 if batch_len == batch.len() {
-                                    acc.sum_i128 += super::simd_agg::sum_safe_i64_batch(&batch);
+                                    Self::flush_single_col_int_batch(
+                                        &mut acc,
+                                        &batch,
+                                        spec.simd_sum_mode,
+                                        spec.collect_zone_stats,
+                                    );
                                     batch_len = 0;
                                 }
                             }
@@ -11510,14 +12423,14 @@ impl StorageEngine {
                             DecodedNumericValue::Int(v) => {
                                 acc.non_null += 1;
                                 if spec.needs_sum {
-                                    acc.sum_acc = acc
-                                        .sum_acc
-                                        .checked_add(v)
-                                        .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
-                                    acc.sum_seen = true;
+                                    acc.sum_i128 = acc.sum_i128.saturating_add(i128::from(v));
                                 }
                                 acc.avg_sum += v as f64;
                                 acc.avg_count += 1;
+                                if spec.collect_zone_stats {
+                                    acc.min_i64 = Some(acc.min_i64.map_or(v, |m| m.min(v)));
+                                    acc.max_i64 = Some(acc.max_i64.map_or(v, |m| m.max(v)));
+                                }
                             }
                             DecodedNumericValue::Float(v) => {
                                 acc.non_null += 1;
@@ -11532,13 +12445,138 @@ impl StorageEngine {
             iter.next();
         }
 
-        if spec.use_simd_sum && batch_len > 0 {
+        if spec.simd_sum_mode != SimdSumMode::None && batch_len > 0 {
             if let Some(tail) = batch.get(..batch_len) {
-                acc.sum_i128 += super::simd_agg::sum_safe_i64_batch(tail);
+                Self::flush_single_col_int_batch(&mut acc, tail, spec.simd_sum_mode, spec.collect_zone_stats);
             }
         }
 
         Ok(Some(acc))
+    }
+
+    fn merge_single_col_raw_acc(total: &mut SingleColRawAcc, chunk: &SingleColRawAcc) {
+        total.scanned_rows = total.scanned_rows.saturating_add(chunk.scanned_rows);
+        total.count += chunk.count;
+        total.non_null += chunk.non_null;
+        total.sum_i128 += chunk.sum_i128;
+        total.avg_sum += chunk.avg_sum;
+        total.avg_count += chunk.avg_count;
+        if let Some(cmin) = chunk.min_i64 {
+            total.min_i64 = Some(total.min_i64.map_or(cmin, |m| m.min(cmin)));
+        }
+        if let Some(cmax) = chunk.max_i64 {
+            total.max_i64 = Some(total.max_i64.map_or(cmax, |m| m.max(cmax)));
+        }
+    }
+
+    fn finalize_single_col_raw_plan(
+        total: &SingleColRawAcc,
+        plan: &[PrimitiveRowAggregate],
+        is_integer_agg: bool,
+        schema: &crate::Schema,
+        agg_col: Option<usize>,
+    ) -> Result<Tuple> {
+        let mut out = Vec::with_capacity(plan.len());
+        for &agg in plan {
+            match agg {
+                PrimitiveRowAggregate::CountStar => out.push(Value::Int8(total.count)),
+                PrimitiveRowAggregate::Count { .. } => out.push(Value::Int8(total.non_null as i64)),
+                PrimitiveRowAggregate::SumInt { .. } => {
+                    if total.non_null == 0 {
+                        out.push(Value::Null);
+                    } else {
+                        let s = i64::try_from(total.sum_i128)
+                            .map_err(|_| Error::query_execution("integer overflow: BIGINT SUM"))?;
+                        out.push(Value::Int8(s));
+                    }
+                }
+                PrimitiveRowAggregate::Avg { .. } => {
+                    if is_integer_agg {
+                        if total.non_null == 0 {
+                            out.push(Value::Null);
+                        } else {
+                            out.push(Value::Float8((total.sum_i128 as f64) / total.non_null as f64));
+                        }
+                    } else if total.avg_count == 0 {
+                        out.push(Value::Null);
+                    } else {
+                        out.push(Value::Float8(total.avg_sum / total.avg_count as f64));
+                    }
+                }
+                PrimitiveRowAggregate::MinInt { .. } => {
+                    let v = match (total.min_i64, agg_col.and_then(|i| schema.columns.get(i))) {
+                        (Some(m), Some(col)) => Self::int_value_for_data_type(m, &col.data_type),
+                        (Some(m), None) => Value::Int8(m),
+                        (None, _) => Value::Null,
+                    };
+                    out.push(v);
+                }
+                PrimitiveRowAggregate::MaxInt { .. } => {
+                    let v = match (total.max_i64, agg_col.and_then(|i| schema.columns.get(i))) {
+                        (Some(m), Some(col)) => Self::int_value_for_data_type(m, &col.data_type),
+                        (Some(m), None) => Value::Int8(m),
+                        (None, _) => Value::Null,
+                    };
+                    out.push(v);
+                }
+            }
+        }
+        Ok(Tuple::new(out))
+    }
+
+    fn build_single_col_raw_spec<'a>(
+        &self,
+        schema: &'a crate::Schema,
+        agg_col: Option<usize>,
+        agg_layout: Option<&'a super::simd_agg::FixedNumericColumnLayout>,
+        filter: Option<IntRangeFilter>,
+        filter_layout: Option<&'a super::simd_agg::FixedNumericColumnLayout>,
+        missing: Option<&'a super::row_shape::MissingValues>,
+        needs_sum: bool,
+        collect_zone_stats: bool,
+        collect_filter_zone: bool,
+        pk_bucket_bounds: Option<(i64, i64)>,
+    ) -> (SingleColRawSpec<'a>, bool) {
+        let agg_dtype = agg_col.and_then(|idx| schema.columns.get(idx)).map(|c| &c.data_type);
+        let is_integer_agg = agg_dtype.is_some_and(primitive_integer_data_type);
+        let simd_sum_mode = match agg_dtype {
+            Some(crate::DataType::Int2 | crate::DataType::Int4) => SimdSumMode::SafeI64,
+            Some(crate::DataType::Int8) => SimdSumMode::WideningI128,
+            _ => SimdSumMode::None,
+        };
+        let col0_extra_kind = if filter.is_none()
+            && agg_col.is_some_and(|c| c != 0)
+            && agg_layout.is_some()
+            && collect_zone_stats
+        {
+            schema.columns.first().and_then(|col0| {
+                if col0.storage_mode != ColumnStorageMode::Default {
+                    return None;
+                }
+                match col0.data_type {
+                    crate::DataType::Int2 => Some(super::simd_agg::FixedFieldKind::Int2),
+                    crate::DataType::Int4 => Some(super::simd_agg::FixedFieldKind::Int4),
+                    crate::DataType::Int8 => Some(super::simd_agg::FixedFieldKind::Int8),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+        let spec = SingleColRawSpec {
+            agg_col,
+            agg_layout,
+            filter,
+            filter_layout,
+            missing,
+            simd_sum_mode,
+            needs_sum,
+            collect_zone_stats,
+            col0_extra_kind,
+            collect_filter_zone,
+            pk_bucket_bounds,
+        };
+        (spec, is_integer_agg)
     }
 
     fn try_aggregate_primitive_single_col(
@@ -11547,16 +12585,22 @@ impl StorageEngine {
         schema: &crate::Schema,
         agg_col: Option<usize>,
         plan: &[PrimitiveRowAggregate],
-        filter: Option<IntegerFilterCandidate>,
+        filter: Option<IntRangeFilter>,
     ) -> Result<Option<Tuple>> {
         let mut needs_sum = false;
-        let mut needs_avg = false;
+        let mut needs_minmax = false;
         for &agg in plan {
             match agg {
                 PrimitiveRowAggregate::CountStar => {}
                 PrimitiveRowAggregate::Count { position: 0 } if agg_col.is_some() => {}
                 PrimitiveRowAggregate::SumInt { position: 0 } if agg_col.is_some() => needs_sum = true,
-                PrimitiveRowAggregate::Avg { position: 0 } if agg_col.is_some() => needs_avg = true,
+                PrimitiveRowAggregate::Avg { position: 0 } if agg_col.is_some() => {}
+                PrimitiveRowAggregate::MinInt { position: 0, .. }
+                | PrimitiveRowAggregate::MaxInt { position: 0, .. }
+                    if agg_col.is_some() =>
+                {
+                    needs_minmax = true;
+                }
                 _ => return Ok(None),
             }
         }
@@ -11565,11 +12609,18 @@ impl StorageEngine {
         let missing = missing.as_deref();
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
+        let mut prefix_end = prefix_bytes.to_vec();
+        if let Some(last) = prefix_end.last_mut() {
+            *last += 1;
+        }
 
-        let is_safe_simd_int = agg_col
-            .and_then(|idx| schema.columns.get(idx))
-            .is_some_and(|col| matches!(col.data_type, crate::DataType::Int2 | crate::DataType::Int4));
-        let use_simd_sum = is_safe_simd_int && (needs_sum || needs_avg);
+        let clean_stamp = if self.key_manager.is_none() && !self.is_branch_active() {
+            super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name)
+        } else {
+            None
+        };
+        let collect_agg_zone = (clean_stamp.is_some() && filter.is_none()) || needs_minmax;
+        let collect_filter_zone = clean_stamp.is_some() && filter.is_some();
 
         let unencrypted = self.key_manager.is_none();
         let filter_layout = if unencrypted {
@@ -11585,99 +12636,433 @@ impl StorageEngine {
             None
         };
 
-        let spec = SingleColRawSpec {
-            agg_col,
-            agg_layout: agg_layout.as_ref(),
-            filter,
-            filter_layout: filter_layout.as_ref(),
-            missing,
-            use_simd_sum,
-            needs_sum,
+        let single_int_pk = filter.is_none()
+            && clean_stamp.is_some()
+            && agg_col.is_some_and(|idx| {
+                schema
+                    .columns
+                    .get(idx)
+                    .is_some_and(|c| primitive_integer_data_type(&c.data_type))
+            })
+            && schema
+                .columns
+                .first()
+                .is_some_and(|c| c.primary_key && primitive_integer_data_type(&c.data_type))
+            && schema.columns.iter().filter(|c| c.primary_key).count() == 1;
+        let pk_bucket_bounds = if single_int_pk {
+            schema
+                .columns
+                .first()
+                .and_then(|c| self.art_indexes().pk_index_int_min_max(table_name, &c.data_type))
+                .filter(|(lo, hi)| lo <= hi)
+        } else {
+            None
         };
+
+        let (spec, is_integer_agg) = self.build_single_col_raw_spec(
+            schema,
+            agg_col,
+            agg_layout.as_ref(),
+            filter,
+            filter_layout.as_ref(),
+            missing,
+            needs_sum,
+            collect_agg_zone,
+            collect_filter_zone,
+            pk_bucket_bounds,
+        );
 
         let mut total = SingleColRawAcc::default();
         let row_count_hint = self.agg_row_count_hint(table_name);
-        if row_count_hint.is_some_and(row_agg_parallel_rows_met) {
-            let partials = self.par_prefix_shard_raw_results(&prefix, 24, |mut iter| {
+        let shard_segments: Option<Vec<(Vec<u8>, Vec<u8>, SingleColRawAcc)>> =
+            if row_count_hint.is_some_and(row_agg_parallel_rows_met) {
+                let partials = self.par_prefix_shard_raw_results_with_bounds(&prefix, 24, |mut iter| {
+                    self.scan_primitive_single_col_iter(&mut iter, None, &spec)
+                })?;
+                let mut collected = Vec::with_capacity(partials.len());
+                for (start, end, partial) in partials {
+                    let Some(chunk) = partial else {
+                        return Ok(None);
+                    };
+                    Self::merge_single_col_raw_acc(&mut total, &chunk);
+                    collected.push((start, end, chunk));
+                }
+                Some(collected)
+            } else {
+                let mut read_opts = ReadOptions::default();
+                read_opts.set_total_order_seek(true);
+                read_opts.fill_cache(false);
+                let mut iter = self.db.raw_iterator_opt(read_opts);
+                iter.seek(prefix_bytes);
+                let Some(acc) = self.scan_primitive_single_col_iter(&mut iter, Some(prefix_bytes), &spec)? else {
+                    return Ok(None);
+                };
+                Self::merge_single_col_raw_acc(&mut total, &acc);
+                if clean_stamp.is_some() {
+                    Some(vec![(prefix_bytes.to_vec(), prefix_end, acc)])
+                } else {
+                    None
+                }
+            };
+
+        if let (Some(stamp), Some(chunks)) = (clean_stamp, shard_segments) {
+            let mut table_cols: HashMap<usize, super::implicit_smfi::NumericColSummary> = HashMap::new();
+            let mut segments: Vec<super::implicit_smfi::SegmentZoneMap> = Vec::with_capacity(chunks.len());
+            if filter.is_none() && is_integer_agg {
+                if let Some(col_idx) = agg_col {
+                    let whole_agg = super::implicit_smfi::NumericColSummary {
+                        non_null: total.non_null,
+                        sum_i128: total.sum_i128,
+                        min_i64: total.min_i64,
+                        max_i64: total.max_i64,
+                    };
+                    table_cols.insert(col_idx, whole_agg);
+
+                    let track_col0 = spec.col0_extra_kind.is_some()
+                        && chunks.iter().all(|(_, _, c)| c.col0_complete);
+                    let mut whole_col0 = super::implicit_smfi::NumericColSummary::default();
+                    let mut merged_pk_opt =
+                        pk_bucket_bounds.and_then(|(lo, hi)| super::implicit_smfi::PkValueBuckets::new(lo, hi));
+                    let mut pk_complete = merged_pk_opt.is_some();
+
+                    for (start_key, end_key, chunk) in chunks {
+                        let mut seg_cols = HashMap::new();
+                        seg_cols.insert(
+                            col_idx,
+                            super::implicit_smfi::NumericColSummary {
+                                non_null: chunk.non_null,
+                                sum_i128: chunk.sum_i128,
+                                min_i64: chunk.min_i64,
+                                max_i64: chunk.max_i64,
+                            },
+                        );
+                        if track_col0 {
+                            whole_col0.merge_from(&chunk.col0_stats);
+                            seg_cols.insert(0, chunk.col0_stats);
+                        }
+                        if pk_complete {
+                            match (&mut merged_pk_opt, chunk.pk_buckets) {
+                                (Some(dst), Some(src)) if chunk.pk_buckets_complete => {
+                                    if !dst.merge_from(&src) {
+                                        pk_complete = false;
+                                    }
+                                }
+                                _ => pk_complete = false,
+                            }
+                        }
+                        segments.push(super::implicit_smfi::SegmentZoneMap {
+                            start_key,
+                            end_key,
+                            row_count: chunk.scanned_rows,
+                            col_stats: seg_cols,
+                        });
+                    }
+                    if track_col0 {
+                        table_cols.insert(0, whole_col0);
+                    }
+                    let mut pk_buckets = HashMap::new();
+                    if pk_complete {
+                        if let Some(merged_pk) = merged_pk_opt {
+                            pk_buckets.insert(col_idx, merged_pk);
+                        }
+                    }
+                    self.implicit_smfi.store_numeric_agg_cache(
+                        self,
+                        table_name,
+                        stamp,
+                        super::implicit_smfi::TableNumericAggCache {
+                            stamp,
+                            row_count: total.scanned_rows,
+                            cols: table_cols,
+                            segments,
+                            pk_buckets,
+                        },
+                    );
+                }
+            } else if let Some(f) = filter {
+                if chunks.iter().all(|(_, _, c)| c.filter_stats_complete) {
+                    let mut whole_f = super::implicit_smfi::NumericColSummary::default();
+                    for (start_key, end_key, chunk) in chunks {
+                        whole_f.merge_from(&chunk.filter_stats);
+                        let mut seg_cols = HashMap::new();
+                        seg_cols.insert(f.column_index, chunk.filter_stats);
+                        segments.push(super::implicit_smfi::SegmentZoneMap {
+                            start_key,
+                            end_key,
+                            row_count: chunk.scanned_rows,
+                            col_stats: seg_cols,
+                        });
+                    }
+                    table_cols.insert(f.column_index, whole_f);
+                    self.implicit_smfi.store_numeric_agg_cache(
+                        self,
+                        table_name,
+                        stamp,
+                        super::implicit_smfi::TableNumericAggCache {
+                            stamp,
+                            row_count: total.scanned_rows,
+                            cols: table_cols,
+                            segments,
+                            pk_buckets: HashMap::new(),
+                        },
+                    );
+                }
+            }
+        }
+
+        Self::finalize_single_col_raw_plan(&total, plan, is_integer_agg, schema, agg_col).map(Some)
+    }
+
+    fn try_aggregate_range_filtered_with_zone_map(
+        &self,
+        table_name: &str,
+        schema: &crate::Schema,
+        agg_col: Option<usize>,
+        plan: &[PrimitiveRowAggregate],
+        range_filter: IntRangeFilter,
+    ) -> Result<Option<Tuple>> {
+        if self.key_manager.is_some() || self.is_branch_active() {
+            return Ok(None);
+        }
+        let Some((stamp, cached)) = self.implicit_smfi.lookup_numeric_agg_cache(self, table_name) else {
+            return Ok(None);
+        };
+        let is_integer_agg = agg_col.is_none_or(|idx| {
+            schema
+                .columns
+                .get(idx)
+                .is_some_and(|c| primitive_integer_data_type(&c.data_type))
+        });
+        if !is_integer_agg {
+            return Ok(None);
+        }
+
+        // Fast logical PK-bucket folding + ART boundary slice lookups when filtering on an integer PK (`col0`),
+        // avoiding non-monotonic decimal/ASCII RocksDB key interleaving (e.g. `"2"` inside `"100001..900000"`).
+        let single_int_pk_type = schema
+            .columns
+            .first()
+            .filter(|c| c.primary_key && primitive_integer_data_type(&c.data_type))
+            .filter(|_| schema.columns.iter().filter(|c| c.primary_key).count() == 1)
+            .map(|c| &c.data_type);
+        let pk_bkts = if range_filter.column_index == 0 && single_int_pk_type.is_some() {
+            match agg_col {
+                Some(ac) => cached.pk_buckets.get(&ac),
+                None => cached.pk_buckets.values().next(),
+            }
+        } else {
+            None
+        };
+        if let (Some(pk_type), Some(bkts)) = (single_int_pk_type, pk_bkts) {
+            let mut empty_range = range_filter.always_false;
+            let q_lo = match range_filter.lo {
+                None => i64::MIN,
+                Some((v, true)) => v,
+                Some((v, false)) => match v.checked_add(1) {
+                    Some(next) => next,
+                    None => {
+                        empty_range = true;
+                        i64::MAX
+                    }
+                },
+            };
+            let q_hi = match range_filter.hi {
+                None => i64::MAX,
+                Some((v, true)) => v,
+                Some((v, false)) => match v.checked_sub(1) {
+                    Some(prev) => prev,
+                    None => {
+                        empty_range = true;
+                        i64::MIN
+                    }
+                },
+            };
+            if q_lo > q_hi {
+                empty_range = true;
+            }
+            if empty_range {
+                if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp) {
+                    return Ok(None);
+                }
+                return Self::finalize_single_col_raw_plan(&SingleColRawAcc::default(), plan, is_integer_agg, schema, agg_col)
+                    .map(Some);
+            }
+
+            let mut total = SingleColRawAcc::default();
+            let mut boundary_pk_ranges: Vec<(i64, i64)> = Vec::new();
+            for (idx, bkt) in bkts.buckets.iter().enumerate() {
+                if bkt.row_count == 0 {
+                    continue;
+                }
+                let (b_lo, b_hi) = bkts.bucket_bounds(idx);
+                if b_hi < q_lo || b_lo > q_hi {
+                    continue;
+                }
+                if b_lo >= q_lo && b_hi <= q_hi {
+                    let Ok(rc) = i64::try_from(bkt.row_count) else {
+                        return Ok(None);
+                    };
+                    total.scanned_rows = total.scanned_rows.saturating_add(bkt.row_count);
+                    total.count = total.count.saturating_add(rc);
+                    if agg_col.is_some() {
+                        total.non_null = total.non_null.saturating_add(bkt.non_null);
+                        total.sum_i128 += bkt.sum_i128;
+                        if let Some(bmin) = bkt.min_i64 {
+                            total.min_i64 = Some(total.min_i64.map_or(bmin, |m| m.min(bmin)));
+                        }
+                        if let Some(bmax) = bkt.max_i64 {
+                            total.max_i64 = Some(total.max_i64.map_or(bmax, |m| m.max(bmax)));
+                        }
+                    }
+                } else {
+                    boundary_pk_ranges.push((b_lo.max(q_lo), b_hi.min(q_hi)));
+                }
+            }
+
+            if !boundary_pk_ranges.is_empty() {
+                use std::fmt::Write;
+                let missing = self.missing_values(table_name)?;
+                let missing = missing.as_deref();
+                let agg_layout =
+                    agg_col.and_then(|idx| super::simd_agg::FixedNumericColumnLayout::for_column(schema, idx));
+                let mut key_buf = format!("data:{table_name}:");
+                let base_len = key_buf.len();
+                for (sub_lo, sub_hi) in boundary_pk_ranges {
+                    let Some(row_ids) = self
+                        .art_indexes()
+                        .pk_index_int_range_row_ids(table_name, pk_type, sub_lo, sub_hi)
+                    else {
+                        return Ok(None);
+                    };
+                    match agg_col {
+                        None => {
+                            let Ok(cnt) = i64::try_from(row_ids.len()) else {
+                                return Ok(None);
+                            };
+                            total.scanned_rows = total.scanned_rows.saturating_add(row_ids.len() as u64);
+                            total.count = total.count.saturating_add(cnt);
+                        }
+                        Some(ac) => {
+                            for row_id in row_ids {
+                                key_buf.truncate(base_len);
+                                let _ = write!(&mut key_buf, "{row_id}");
+                                let Some(raw_val) = self.db.get_pinned(key_buf.as_bytes())? else {
+                                    return Ok(None);
+                                };
+                                let agg_val = if let Some(v) = agg_layout.as_ref().and_then(|l| l.extract(&raw_val)) {
+                                    v
+                                } else {
+                                    let stored = self.decode_stored_ref(key_buf.as_bytes(), &raw_val)?;
+                                    let Some(v) = crate::storage::prefix_decode::decode_tuple_numeric_column_value(
+                                        &stored, ac, missing,
+                                    ) else {
+                                        return Ok(None);
+                                    };
+                                    v
+                                };
+                                total.scanned_rows = total.scanned_rows.saturating_add(1);
+                                total.count += 1;
+                                match agg_val {
+                                    crate::storage::prefix_decode::DecodedNumericValue::Null => {}
+                                    crate::storage::prefix_decode::DecodedNumericValue::Int(v) => {
+                                        total.non_null += 1;
+                                        total.sum_i128 += i128::from(v);
+                                        total.min_i64 = Some(total.min_i64.map_or(v, |m| m.min(v)));
+                                        total.max_i64 = Some(total.max_i64.map_or(v, |m| m.max(v)));
+                                    }
+                                    crate::storage::prefix_decode::DecodedNumericValue::Float(_) => return Ok(None),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp) {
+                return Ok(None);
+            }
+            return Self::finalize_single_col_raw_plan(&total, plan, is_integer_agg, schema, agg_col).map(Some);
+        }
+
+        if cached.segments.is_empty() {
+            return Ok(None);
+        }
+        let segs_have_cols = cached.segments.iter().all(|seg| {
+            seg.col_stats.contains_key(&range_filter.column_index)
+                && agg_col.is_none_or(|ac| seg.col_stats.contains_key(&ac))
+        });
+        if !segs_have_cols {
+            return Ok(None);
+        }
+
+        let mut total = SingleColRawAcc::default();
+        let mut boundary_ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for seg in &cached.segments {
+            match range_filter.classify_segment(seg.row_count, seg.col_stats.get(&range_filter.column_index)) {
+                SegmentRangeClass::Disjoint => {}
+                SegmentRangeClass::Contained => {
+                    let Ok(rc) = i64::try_from(seg.row_count) else {
+                        return Ok(None);
+                    };
+                    total.scanned_rows = total.scanned_rows.saturating_add(seg.row_count);
+                    total.count += rc;
+                    if let Some(ac) = agg_col {
+                        let Some(stat) = seg.col_stats.get(&ac) else {
+                            return Ok(None);
+                        };
+                        total.non_null += stat.non_null;
+                        total.sum_i128 += stat.sum_i128;
+                        if let Some(smin) = stat.min_i64 {
+                            total.min_i64 = Some(total.min_i64.map_or(smin, |m| m.min(smin)));
+                        }
+                        if let Some(smax) = stat.max_i64 {
+                            total.max_i64 = Some(total.max_i64.map_or(smax, |m| m.max(smax)));
+                        }
+                    }
+                }
+                SegmentRangeClass::Partial => {
+                    boundary_ranges.push((seg.start_key.clone(), seg.end_key.clone()));
+                }
+            }
+        }
+
+        if !boundary_ranges.is_empty() {
+            let missing = self.missing_values(table_name)?;
+            let missing = missing.as_deref();
+            let filter_layout = super::simd_agg::FixedNumericColumnLayout::for_column(schema, range_filter.column_index);
+            let agg_layout = agg_col
+                .filter(|&idx| idx != range_filter.column_index)
+                .and_then(|idx| super::simd_agg::FixedNumericColumnLayout::for_column(schema, idx));
+            let needs_sum = plan
+                .iter()
+                .any(|p| matches!(p, PrimitiveRowAggregate::SumInt { .. }));
+            let (spec, _) = self.build_single_col_raw_spec(
+                schema,
+                agg_col,
+                agg_layout.as_ref(),
+                Some(range_filter),
+                filter_layout.as_ref(),
+                missing,
+                needs_sum,
+                true,
+                false,
+                None,
+            );
+            let partials = self.par_prefix_shard_raw_bounds(&boundary_ranges, |mut iter| {
                 self.scan_primitive_single_col_iter(&mut iter, None, &spec)
             })?;
             for partial in partials {
                 let Some(chunk) = partial else {
                     return Ok(None);
                 };
-                total.count += chunk.count;
-                total.non_null += chunk.non_null;
-                if use_simd_sum {
-                    total.sum_i128 += chunk.sum_i128;
-                } else {
-                    if chunk.sum_seen && needs_sum {
-                        total.sum_acc = total
-                            .sum_acc
-                            .checked_add(chunk.sum_acc)
-                            .ok_or_else(|| Error::query_execution("integer overflow: BIGINT SUM"))?;
-                        total.sum_seen = true;
-                    }
-                    total.avg_sum += chunk.avg_sum;
-                    total.avg_count += chunk.avg_count;
-                }
+                Self::merge_single_col_raw_acc(&mut total, &chunk);
             }
-        } else {
-            let mut read_opts = ReadOptions::default();
-            read_opts.set_total_order_seek(true);
-            read_opts.fill_cache(false);
-            let mut iter = self.db.raw_iterator_opt(read_opts);
-            iter.seek(prefix_bytes);
-            let Some(acc) = self.scan_primitive_single_col_iter(&mut iter, Some(prefix_bytes), &spec)? else {
-                return Ok(None);
-            };
-            total = acc;
         }
-        let SingleColRawAcc {
-            count,
-            non_null,
-            sum_i128,
-            sum_acc,
-            sum_seen,
-            avg_sum,
-            avg_count,
-        } = total;
 
-        let mut out = Vec::with_capacity(plan.len());
-        for &agg in plan {
-            match agg {
-                PrimitiveRowAggregate::CountStar => out.push(Value::Int8(count)),
-                PrimitiveRowAggregate::Count { .. } => out.push(Value::Int8(non_null as i64)),
-                PrimitiveRowAggregate::SumInt { .. } => {
-                    if use_simd_sum {
-                        if non_null == 0 {
-                            out.push(Value::Null);
-                        } else {
-                            let s = i64::try_from(sum_i128)
-                                .map_err(|_| Error::query_execution("integer overflow: BIGINT SUM"))?;
-                            out.push(Value::Int8(s));
-                        }
-                    } else if sum_seen {
-                        out.push(Value::Int8(sum_acc));
-                    } else {
-                        out.push(Value::Null);
-                    }
-                }
-                PrimitiveRowAggregate::Avg { .. } => {
-                    if use_simd_sum {
-                        if non_null == 0 {
-                            out.push(Value::Null);
-                        } else {
-                            out.push(Value::Float8((sum_i128 as f64) / non_null as f64));
-                        }
-                    } else if avg_count == 0 {
-                        out.push(Value::Null);
-                    } else {
-                        out.push(Value::Float8(avg_sum / avg_count as f64));
-                    }
-                }
-            }
+        if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp) {
+            return Ok(None);
         }
-        Ok(Some(Tuple::new(out)))
+        Self::finalize_single_col_raw_plan(&total, plan, is_integer_agg, schema, agg_col).map(Some)
     }
 
     pub(crate) fn try_aggregate_row_columns(
@@ -11720,6 +13105,17 @@ impl StorageEngine {
                 .ok_or_else(|| Error::storage(format!("Column index {} out of bounds for {}", idx, table_name)))?;
             if column.storage_mode != ColumnStorageMode::Default {
                 return Ok(None);
+            }
+        }
+
+        if group_by_columns.is_empty() && predicates.is_empty() && !aggregates.is_empty() && self.key_manager.is_none()
+        {
+            if let Some((stamp, cached)) = self.implicit_smfi.lookup_numeric_agg_cache(self, table_name) {
+                if let Some(tuple) = Self::try_answer_from_numeric_agg_cache(schema, aggregates, &cached)? {
+                    if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) == Some(stamp) {
+                        return Ok(Some((vec![tuple], false)));
+                    }
+                }
             }
         }
 
@@ -11767,8 +13163,8 @@ impl StorageEngine {
             }
         }
 
-        if group_by_columns.is_empty() && filter_predicates.len() == 1 {
-            if let Some(filter) = integer_filter_candidate(schema, &filter_predicates) {
+        if group_by_columns.is_empty() && !filter_predicates.is_empty() {
+            if let Some(filter) = int_range_filter_candidate(schema, &filter_predicates) {
                 if let Some((agg_requested, plan)) = Self::primitive_row_aggregate_plan(schema, aggregates) {
                     let single_int_agg = agg_requested.len() <= 1
                         && agg_requested.first().is_none_or(|&idx| {
@@ -11778,10 +13174,27 @@ impl StorageEngine {
                                 .is_some_and(|column| primitive_integer_data_type(&column.data_type))
                         });
                     if single_int_agg {
+                        let agg_col = agg_requested.first().copied();
+                        if let Some(tuple) = self.try_aggregate_range_filtered_with_zone_map(
+                            table_name,
+                            schema,
+                            agg_col,
+                            &plan,
+                            filter,
+                        )? {
+                            tracing::debug!(
+                                phase = "storage_row_aggregate_zonemap_pruned",
+                                table = table_name,
+                                predicates = filter_predicates.len(),
+                                duration_us = scan_start.elapsed().as_micros() as u64,
+                                "Zone-map pruned row-store aggregate complete"
+                            );
+                            return Ok(Some((vec![tuple], false)));
+                        }
                         if let Some(tuple) = self.try_aggregate_primitive_single_col(
                             table_name,
                             schema,
-                            agg_requested.first().copied(),
+                            agg_col,
                             &plan,
                             Some(filter),
                         )? {
@@ -14623,6 +16036,7 @@ impl StorageEngine {
 
     /// Close the storage engine
     pub fn close(self) -> Result<()> {
+        self.stop_branch_bg_worker();
         // RocksDB will be dropped and closed automatically
         Ok(())
     }
@@ -15498,11 +16912,71 @@ impl StorageEngine {
         parent_id: BranchId,
         parent_chain: &[u64],
         anchor: Option<u64>,
-        options: BranchOptions,
+        mut options: BranchOptions,
         deadline: std::time::Instant,
     ) -> Result<BranchId> {
+        use super::branch::{
+            BranchStorageMode, BRANCH_DETACH_RATE_LIMIT_MB_SEC, BRANCH_DETACH_STATE, BRANCH_DETACH_TABLES,
+            BRANCH_DETACH_WAIT, BRANCH_EXPIRES_AT_UNIX_MS, BRANCH_STORAGE_MODE,
+        };
         let budget = || deadline.saturating_duration_since(std::time::Instant::now());
         let parent = parent_name.unwrap_or("main");
+        let requested_mode = options
+            .metadata
+            .get(BRANCH_STORAGE_MODE)
+            .and_then(|raw| BranchStorageMode::parse(raw))
+            .or_else(crate::session_branch_mode_tls)
+            .unwrap_or_else(|| self.effective_default_branch_mode());
+        let effective_mode = if !self.config.storage.time_travel_enabled
+            && matches!(
+                requested_mode,
+                BranchStorageMode::Soft | BranchStorageMode::Adaptive | BranchStorageMode::Ephemeral
+            ) {
+            BranchStorageMode::Eager
+        } else {
+            requested_mode
+        };
+        options.metadata.insert(
+            BRANCH_STORAGE_MODE.to_string(),
+            effective_mode.as_str().to_string(),
+        );
+        if requested_mode == BranchStorageMode::Ephemeral && !options.metadata.contains_key(BRANCH_EXPIRES_AT_UNIX_MS)
+        {
+            let at = chrono::Utc::now()
+                .timestamp_millis()
+                .saturating_add(self.branch_ephemeral_default_ttl_ms());
+            options
+                .metadata
+                .insert(BRANCH_EXPIRES_AT_UNIX_MS.to_string(), at.to_string());
+        }
+        let detach_wait = options.metadata.get(BRANCH_DETACH_WAIT).is_some_and(|v| {
+            v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on")
+        });
+        let detach_tables: Option<Vec<String>> = options.metadata.get(BRANCH_DETACH_TABLES).and_then(|raw| {
+            let list: Vec<String> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            (!list.is_empty()).then_some(list)
+        });
+        let detach_rate_mb = options
+            .metadata
+            .get(BRANCH_DETACH_RATE_LIMIT_MB_SEC)
+            .and_then(|v| v.parse::<u64>().ok());
+        if effective_mode == BranchStorageMode::Hard {
+            options
+                .metadata
+                .insert(BRANCH_DETACH_STATE.to_string(), "queued".to_string());
+        }
+
+        let want_mvcc_fork = parent_id == super::branch_freeze::MAIN_LEVEL
+            && self.config.storage.time_travel_enabled
+            && anchor.is_none()
+            && effective_mode != BranchStorageMode::Eager;
+        let mut mvcc_fork: Option<u64> = None;
+        let mut _mvcc_pin = None;
         // The fork record still reads main's unfrozen definitions after the
         // child registers. Keep schema exclusion until that record is durable:
         // otherwise it can collect the old main epoch, then race an ALTER that
@@ -15524,10 +16998,20 @@ impl StorageEngine {
             let creating = freeze
                 .creation_lock(budget())
                 .ok_or_else(|| Error::branch_create_busy(name, parent))?;
+            if want_mvcc_fork {
+                let ts = self.next_timestamp();
+                let pin = self.pin_historical_snapshot(ts)?;
+                self.conflict_registry.repeatable_snapshot_barrier(ts);
+                options
+                    .metadata
+                    .insert(super::branch::BRANCH_MVCC_FORK_TS.to_string(), ts.to_string());
+                mvcc_fork = Some(ts);
+                _mvcc_pin = Some(pin);
+            }
             let was_active = freeze
-                .register(branch_id, parent_id, budget())
+                .register_with_mvcc(branch_id, parent_id, mvcc_fork, budget())
                 .ok_or_else(|| Error::branch_create_busy(name, parent))?;
-            if !was_active && !self.gate.wait_for_unhooked_writes(deadline) {
+            if !was_active && mvcc_fork.is_none() && !self.gate.wait_for_unhooked_writes(deadline) {
                 return Err(Error::branch_create_busy(name, parent));
             }
             drop(creating);
@@ -15546,10 +17030,21 @@ impl StorageEngine {
         let mut fork_chain = parent_chain.to_vec();
         fork_chain.push(branch_id);
         let forked = self.fork_entries(&fork_chain)?;
-        let snapshot = anchor.unwrap_or_else(|| self.next_timestamp());
-        mgr.create_reserved_branch(branch_id, name, parent_name, snapshot, options, |id, batch| {
+        let snapshot = anchor.or(mvcc_fork).unwrap_or_else(|| self.next_timestamp());
+        let created_id = mgr.create_reserved_branch(branch_id, name, parent_name, snapshot, options, |id, batch| {
             self.stage_branch_fork_record(id, &forked, batch)
-        })
+        })?;
+        drop(_mvcc_pin);
+        drop(_schema_statements);
+        self.ensure_branch_bg_worker();
+        if effective_mode == BranchStorageMode::Hard {
+            if detach_wait {
+                self.detach_branch_now(created_id, detach_tables, detach_rate_mb)?;
+            } else {
+                self.enqueue_branch_detach(created_id, detach_tables);
+            }
+        }
+        Ok(created_id)
     }
 
     /// Drop a branch
@@ -19326,6 +20821,20 @@ impl StorageEngine {
         manager.set_key_manager(self.key_manager.clone());
         manager.set_registry_generation(Arc::clone(&self.branch_registry_generation));
         manager.set_branch_drains(Arc::clone(&self.branch_drains));
+        if let Ok(branches) = manager.list_branches_for_catalog() {
+            let max_branch_ts = branches
+                .iter()
+                .map(|b| {
+                    b.created_at
+                        .max(b.created_from_snapshot)
+                        .max(b.mvcc_fork_ts().unwrap_or(0))
+                })
+                .max()
+                .unwrap_or(0);
+            if max_branch_ts > 0 {
+                self.timestamp.raise_to(max_branch_ts);
+            }
+        }
         *self.branch_manager.write() = Some(Arc::new(manager));
         // sprinter 6bc4a4040eb7 (B1): the registry changed underneath this
         // standby (a primary's DROP or MERGE BRANCH can be among the records
@@ -22305,6 +23814,7 @@ impl StorageEngine {
         schema: &crate::Schema,
         schema_gen: u64,
         affected_manual_indexes: &[String],
+        table_lock: Option<&super::table_locks::TransactionLockHold>,
     ) -> Result<Option<u64>> {
         if self.key_manager.is_some()
             || self.is_branch_active()
@@ -22504,6 +24014,7 @@ impl StorageEngine {
         }
 
         let (write_launch, mut metadata, published_by_gate) = {
+            let _lock_bind = table_lock.and_then(super::table_locks::TransactionLockHold::bind);
             let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Update);
             let mut batch = WriteBatch::default();
             if let Some(ts) = timestamp {
@@ -22726,29 +24237,34 @@ impl StorageEngine {
         // through its snapshot (`scan_table_at_transaction_snapshot`), not from the
         // current `data:`, which no longer has it: raise the table's watermark before
         // the delete is visible, as a commit does (W2.5).
-        self.note_committed_write(&Self::extract_table_from_key(key), timestamp);
+        let table_name = Self::extract_table_from_key(key);
+        self.note_committed_write(&table_name, timestamp);
         let mut batch = WriteBatch::default();
         batch.delete(key);
         batch.put(event_key.as_bytes(), super::time_travel::encode_delete_event(timestamp));
         if !self.is_replaying.load(Ordering::Acquire) {
             if self.wal.is_some() {
-                let table_name = Self::extract_table_from_key(key);
                 let _locks = self.lock_main_table_for_write(&table_name)?;
                 let barrier = self.write_direct_batch(
                     batch,
                     Some(WalOperation::Delete {
-                        table: table_name,
+                        table: table_name.clone(),
                         key: key.clone(),
                     }),
                     self.memory_write_options.as_ref(),
                 )?;
                 Self::wait_for_direct_replication(barrier);
+                self.row_locks.note_rows_changed(&table_name);
                 return Ok(());
             }
         }
         self.gate
             .write(&self.db, batch, self.memory_write_options.as_ref())
-            .map_err(|e| Error::storage(format!("Delete failed: {}", e)))
+            .map_err(|e| Error::storage(format!("Delete failed: {}", e)))?;
+        if key.starts_with(b"data:") {
+            self.row_locks.note_rows_changed(&table_name);
+        }
+        Ok(())
     }
 
     /// Sprinter 6bc4a4040eb7 (B4): main's autocommit TRUNCATE takes `keys`, each with
@@ -23022,8 +24538,13 @@ impl StorageEngine {
                     let time = self.snapshot_manager.version_layout_time(table_name, row_id, written)?;
                     layout.bring_forward_until(table_name, time, snapshot_ts, &mut tuple)?;
                 }
-                self.snapshot_manager
-                    .normalize_snapshot_tuple(table_name, row_id, source, &mut tuple)?;
+                self.snapshot_manager.normalize_snapshot_tuple_with_schema(
+                    table_name,
+                    row_id,
+                    source,
+                    Some(&hist_schema),
+                    &mut tuple,
+                )?;
                 super::row_shape::shape_tuple(&mut tuple, target_width, missing.as_ref());
                 tuples.push(tuple);
             }
@@ -25243,6 +26764,15 @@ impl StorageEngine {
         }
         match self.get_branch(&binding.name) {
             Ok(meta) if meta.branch_id == binding.branch_id && meta.state == super::BranchState::Active => {
+                if meta.is_ephemeral_horizon_expired() {
+                    return Err(Error::sql_state(
+                        "55000",
+                        format!(
+                            "ephemeral branch \"{}\" fork history was collected by VersionGc; recreate the branch or use SOFT/EAGER/HARD mode",
+                            meta.name
+                        ),
+                    ));
+                }
                 if meta.is_expired_at(chrono::Utc::now().timestamp_millis()) {
                     return Err(Error::branch_expired(
                         &binding.name,
@@ -25334,6 +26864,14 @@ impl StorageEngine {
             _ => return Err(Error::branch_not_active(name)),
         };
         // v10.7: an expired branch cannot be bound, even before it is reaped.
+        if meta.is_ephemeral_horizon_expired() {
+            return Err(Error::sql_state(
+                "55000",
+                format!(
+                    "ephemeral branch \"{name}\" fork history was collected by VersionGc; recreate the branch or use SOFT/EAGER/HARD mode"
+                ),
+            ));
+        }
         if meta.is_expired_at(chrono::Utc::now().timestamp_millis()) {
             return Err(Error::branch_expired(name, meta.expires_at_unix_ms().unwrap_or(0)));
         }
@@ -25411,7 +26949,7 @@ impl StorageEngine {
     /// For example, if current is branch3 with parent branch2 with parent branch1:
     /// Returns [branch1_id, branch2_id, branch3_id]
     /// (main is not included as it uses different key format)
-    fn get_branch_chain(&self, current_branch_id: u64) -> Result<Vec<u64>> {
+    pub(super) fn get_branch_chain(&self, current_branch_id: u64) -> Result<Vec<u64>> {
         let branch_manager = self
             .branch_manager()
             .ok_or_else(|| Error::storage("Branch manager not available"))?;

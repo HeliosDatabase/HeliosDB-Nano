@@ -3015,6 +3015,85 @@ impl ArtIndexManager {
         )
     }
 
+    /// Inverse of `decode_int_key` (`encode_value_into` order-preserving integer keys).
+    fn encode_int_key(val: i64, width: usize) -> Option<Vec<u8>> {
+        match width {
+            2 => i16::try_from(val)
+                .ok()
+                .map(|v| ((v as u16) ^ 0x8000).to_be_bytes().to_vec()),
+            4 => i32::try_from(val)
+                .ok()
+                .map(|v| ((v as u32) ^ 0x8000_0000).to_be_bytes().to_vec()),
+            8 => Some(((val as u64) ^ 0x8000_0000_0000_0000).to_be_bytes().to_vec()),
+            _ => None,
+        }
+    }
+
+    fn resolve_single_int_pk_entry<'a>(
+        indexes: &'a HashMap<String, IndexEntry>,
+        pk_indexes: &HashMap<String, String>,
+        table: &str,
+        pk_type: &DataType,
+    ) -> Option<(usize, &'a IndexEntry)> {
+        let key_width = match pk_type {
+            DataType::Int2 => 2,
+            DataType::Int4 => 4,
+            DataType::Int8 => 8,
+            _ => return None,
+        };
+        let pk_name = pk_indexes.get(table)?;
+        let entry = indexes.get(pk_name)?;
+        if entry.columns.len() != 1 || entry.hold_count.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        Some((key_width, entry))
+    }
+
+    /// Return `(min_pk, max_pk)` for a table's single-column integer PK index in O(depth).
+    pub fn pk_index_int_min_max(&self, table: &str, pk_type: &DataType) -> Option<(i64, i64)> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let (key_width, entry) = Self::resolve_single_int_pk_entry(&indexes, &pk_indexes, table, pk_type)?;
+        let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
+        let min_entry = tree.range_scan(None, None, Some(1));
+        let max_entry = tree.range_scan_rev(None, None, Some(1));
+        let min_k = min_entry.first().and_then(|(k, _)| decode_int_key(k, key_width))?;
+        let max_k = max_entry.first().and_then(|(k, _)| decode_int_key(k, key_width))?;
+        Some((min_k, max_k))
+    }
+
+    /// Return all `RowId`s in `[lo, hi]` (inclusive) from a single-column integer PK ART index.
+    pub fn pk_index_int_range_row_ids(
+        &self,
+        table: &str,
+        pk_type: &DataType,
+        lo: i64,
+        hi: i64,
+    ) -> Option<Vec<RowId>> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let (key_width, entry) = Self::resolve_single_int_pk_entry(&indexes, &pk_indexes, table, pk_type)?;
+        let (type_min, type_max) = match key_width {
+            2 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            4 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            8 => (i64::MIN, i64::MAX),
+            _ => return None,
+        };
+        let clamped_lo = lo.max(type_min);
+        let clamped_hi = hi.min(type_max);
+        if clamped_lo > clamped_hi {
+            return Some(Vec::new());
+        }
+        let start = Self::encode_int_key(clamped_lo, key_width)?;
+        let end = Self::encode_int_key(clamped_hi, key_width)?;
+        let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
+        Some(tree.range_scan_row_ids(Some((&start, true)), Some((&end, true)), true, None))
+    }
+
     /// List indexes for a specific table
     pub fn list_table_indexes(&self, table: &str) -> Vec<(String, ArtIndexType, Vec<String>)> {
         let resolved = super::ddl_journal::resolve_private_art_table(table);

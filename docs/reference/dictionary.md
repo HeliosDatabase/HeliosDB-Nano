@@ -43,7 +43,7 @@ Columns: `backup_id`, `started_at`, `finished_at`, `format`, `path`, `status`, `
 
 One row per branch, with its parent, state and statistics
 
-Columns: `branch_name`, `branch_id`, `parent_branch`, `created_at`, `state`, `expires_at`, `label`, `fork_point_lsn`, `size_bytes`, `modified_keys`, `commit_count`, `last_modified_at`
+Columns: `branch_name`, `branch_id`, `parent_branch`, `created_at`, `state`, `expires_at`, `label`, `fork_point_lsn`, `size_bytes`, `modified_keys`, `commit_count`, `last_modified_at`, `branch_mode`, `storage_status`, `live_bytes`, `delta_bytes`, `frozen_bytes`, `hwm_bytes`
 
 ## `hdb_code_languages`
 

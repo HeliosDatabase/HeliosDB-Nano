@@ -20,9 +20,9 @@ impl BranchingParser {
     ///
     /// Syntax:
     /// ```sql
-    /// CREATE DATABASE BRANCH <branch_name>
-    /// FROM {CURRENT | <parent_branch>}
-    /// AS OF {NOW | TIMESTAMP <ts> | TRANSACTION <txn> | SCN <scn>}
+    /// CREATE [SOFT | HARD | EAGER | ADAPTIVE | EPHEMERAL] [DATABASE] BRANCH <branch_name>
+    /// [FROM {CURRENT | <parent_branch>}]
+    /// [AS OF {NOW | TIMESTAMP <ts> | TRANSACTION <txn> | SCN <scn>}]
     /// [WITH (<option> = <value>, ...)]
     /// ```
     pub fn parse_create_branch(
@@ -32,15 +32,53 @@ impl BranchingParser {
         options_str: Option<&str>,
         if_not_exists: bool,
     ) -> Result<LogicalPlan> {
+        Self::parse_create_branch_with_mode(branch_name, parent, as_of_str, options_str, if_not_exists, None)
+    }
+
+    /// Parse CREATE [VERB] BRANCH with an optional explicit storage-mode verb.
+    pub fn parse_create_branch_with_mode(
+        branch_name: String,
+        parent: Option<String>,
+        as_of_str: &str,
+        options_str: Option<&str>,
+        if_not_exists: bool,
+        verb_mode: Option<crate::storage::BranchStorageMode>,
+    ) -> Result<LogicalPlan> {
         // Parse AS OF clause
         let as_of = Self::parse_as_of_clause(as_of_str)?;
 
         // Parse options
-        let options = if let Some(opts) = options_str {
+        let mut options = if let Some(opts) = options_str {
             Self::parse_branch_options(opts)?
         } else {
             vec![]
         };
+
+        if let Some(verb) = verb_mode {
+            let existing = options.iter().find_map(|opt| match opt {
+                BranchOption::Metadata(k, v) if k == crate::storage::BRANCH_STORAGE_MODE => {
+                    crate::storage::BranchStorageMode::parse(v)
+                }
+                _ => None,
+            });
+            if let Some(mode_opt) = existing {
+                if mode_opt != verb {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "CREATE BRANCH: conflicting storage modes: verb specifies '{}' while WITH specifies '{}'",
+                            verb.as_str(),
+                            mode_opt.as_str()
+                        ),
+                    ));
+                }
+            } else {
+                options.push(BranchOption::Metadata(
+                    crate::storage::BRANCH_STORAGE_MODE.to_string(),
+                    verb.as_str().to_string(),
+                ));
+            }
+        }
 
         Ok(LogicalPlan::CreateBranch {
             branch_name,
@@ -103,12 +141,21 @@ impl BranchingParser {
         )))
     }
 
-    /// Parse branch options from WITH clause
+    /// Parse branch options from WITH clause (`CREATE BRANCH ... WITH (...)`).
     fn parse_branch_options(options_str: &str) -> Result<Vec<BranchOption>> {
+        Self::parse_branch_options_for("CREATE BRANCH", options_str)
+    }
+
+    /// Parse branch options from `ALTER BRANCH ... SET (...)`.
+    pub fn parse_alter_branch_options(options_str: &str) -> Result<Vec<BranchOption>> {
+        Self::parse_branch_options_for("ALTER BRANCH", options_str)
+    }
+
+    fn parse_branch_options_for(statement: &str, options_str: &str) -> Result<Vec<BranchOption>> {
         let mut options = Vec::new();
         let options_str = Self::strip_option_parens(options_str);
 
-        for (key, value) in Self::split_option_pairs("CREATE BRANCH", options_str)? {
+        for (key, value) in Self::split_option_pairs(statement, options_str)? {
             let value = value.as_str();
 
             match key.as_str() {
@@ -131,6 +178,64 @@ impl BranchingParser {
                     options.push(BranchOption::Metadata(
                         crate::storage::BRANCH_LABEL.to_string(),
                         value.to_string(),
+                    ));
+                }
+                "mode" => {
+                    let parsed = crate::storage::BranchStorageMode::parse(value).ok_or_else(|| {
+                        Error::sql_state(
+                            "22023",
+                            format!(
+                                "Invalid branch mode '{value}': expected 'soft', 'hard', 'eager', 'adaptive', or 'ephemeral'"
+                            ),
+                        )
+                    })?;
+                    options.push(BranchOption::Metadata(
+                        crate::storage::BRANCH_STORAGE_MODE.to_string(),
+                        parsed.as_str().to_string(),
+                    ));
+                }
+                "hydrate_threshold_rows" => {
+                    let rows = value.parse::<usize>().map_err(|_| {
+                        Error::sql_state(
+                            "22023",
+                            format!("Invalid hydrate_threshold_rows '{value}': expected non-negative integer"),
+                        )
+                    })?;
+                    options.push(BranchOption::Metadata(
+                        crate::storage::BRANCH_HYDRATE_THRESHOLD_ROWS.to_string(),
+                        rows.to_string(),
+                    ));
+                }
+                "detach_tables" => {
+                    let normalized: Vec<&str> = value.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                    if normalized.is_empty() {
+                        return Err(Error::sql_state(
+                            "22023",
+                            "detach_tables must list at least one table name",
+                        ));
+                    }
+                    options.push(BranchOption::Metadata(
+                        crate::storage::BRANCH_DETACH_TABLES.to_string(),
+                        normalized.join(","),
+                    ));
+                }
+                "detach_rate_limit_mb_sec" => {
+                    let mb = value.parse::<u64>().map_err(|_| {
+                        Error::sql_state(
+                            "22023",
+                            format!("Invalid detach_rate_limit_mb_sec '{value}': expected non-negative integer"),
+                        )
+                    })?;
+                    options.push(BranchOption::Metadata(
+                        crate::storage::BRANCH_DETACH_RATE_LIMIT_MB_SEC.to_string(),
+                        mb.to_string(),
+                    ));
+                }
+                "detach_wait" => {
+                    let wait = Self::parse_option_bool(&key, value)?;
+                    options.push(BranchOption::Metadata(
+                        crate::storage::BRANCH_DETACH_WAIT.to_string(),
+                        wait.to_string(),
                     ));
                 }
                 _ => {

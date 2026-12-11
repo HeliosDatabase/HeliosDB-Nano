@@ -422,6 +422,9 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"branch:merge:", KeyClass::Branch),
     // Versioned merge FK policy, atomic with its intent, separate from intent enumeration.
     (b"branch:merge_fk_policy:", KeyClass::Branch),
+    // storage/branch.rs `BRANCH_HWM_PREFIX` / `BRANCH_CNT_PREFIX`
+    (b"branch:hwm:", KeyClass::Branch),
+    (b"branch:cnt:", KeyClass::Branch),
     // storage/branch.rs:26 `BRANCH_DATA_PREFIX`; storage/engine.rs:15711 `branch_aware_data_key`
     (b"bdata:", KeyClass::BranchData),
     // storage/engine.rs:16379 `format!("bdel:{}:{}:{}")`

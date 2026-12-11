@@ -215,3 +215,49 @@ unsafe fn sum_i64_avx2(values: &[i64]) -> i128 {
     }
     total
 }
+
+/// Widen-sum arbitrary `i64` values (`Int8` / `BIGINT`) directly in `i128` using
+/// 4 independent dependency chains (`ILP`) so intermediate 64-bit wrap never
+/// occurs and LLVM can emit wide integer vector/unrolled loops safely.
+#[inline]
+pub fn sum_i64_to_i128_batch(values: &[i64]) -> i128 {
+    let mut acc0 = 0_i128;
+    let mut acc1 = 0_i128;
+    let mut acc2 = 0_i128;
+    let mut acc3 = 0_i128;
+    let (chunks, remainder) = values.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        acc0 += i128::from(a);
+        acc1 += i128::from(b);
+        acc2 += i128::from(c);
+        acc3 += i128::from(d);
+    }
+    let mut total = (acc0 + acc1) + (acc2 + acc3);
+    for &rem in remainder {
+        total += i128::from(rem);
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sum_i64_to_i128_handles_extremes_and_cancellation() {
+        assert_eq!(sum_i64_to_i128_batch(&[]), 0);
+        assert_eq!(sum_i64_to_i128_batch(&[42]), 42);
+        assert_eq!(
+            sum_i64_to_i128_batch(&[i64::MAX, i64::MAX, i64::MIN, i64::MIN, 7]),
+            i128::from(i64::MAX) * 2 + i128::from(i64::MIN) * 2 + 7
+        );
+        let canceling = [i64::MAX, 1, -1, 0, i64::MIN, i64::MAX, 1];
+        assert_eq!(
+            sum_i64_to_i128_batch(&canceling),
+            i128::from(i64::MAX) + i128::from(i64::MAX) + i128::from(i64::MIN) + 1
+        );
+        // Sum exceeds i64::MAX without wrapping i128
+        let big = [i64::MAX; 11];
+        assert_eq!(sum_i64_to_i128_batch(&big), i128::from(i64::MAX) * 11);
+    }
+}

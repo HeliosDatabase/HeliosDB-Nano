@@ -2157,6 +2157,171 @@ struct OrderPermSliceCache {
 
 const MAX_ORDER_PERM_ROWS: u64 = 250_000;
 const MAX_LIVE_ROW_IDS_CACHE_ROWS: u64 = 500_000;
+const MAX_NUMERIC_AGG_CACHE_TABLES: usize = 128;
+
+/// Exact integer column summary over either a whole table or a single shard segment.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NumericColSummary {
+    pub non_null: u64,
+    pub sum_i128: i128,
+    pub min_i64: Option<i64>,
+    pub max_i64: Option<i64>,
+}
+
+impl NumericColSummary {
+    #[inline]
+    pub fn record(&mut self, value: i64) {
+        self.non_null = self.non_null.saturating_add(1);
+        self.sum_i128 = self.sum_i128.saturating_add(i128::from(value));
+        self.min_i64 = Some(match self.min_i64 {
+            Some(prev) => prev.min(value),
+            None => value,
+        });
+        self.max_i64 = Some(match self.max_i64 {
+            Some(prev) => prev.max(value),
+            None => value,
+        });
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        self.non_null = self.non_null.saturating_add(other.non_null);
+        self.sum_i128 = self.sum_i128.saturating_add(other.sum_i128);
+        if let Some(omin) = other.min_i64 {
+            self.min_i64 = Some(match self.min_i64 {
+                Some(prev) => prev.min(omin),
+                None => omin,
+            });
+        }
+        if let Some(omax) = other.max_i64 {
+            self.max_i64 = Some(match self.max_i64 {
+                Some(prev) => prev.max(omax),
+                None => omax,
+            });
+        }
+    }
+}
+
+/// Per-shard RocksDB `[start_key, end_key)` zone map for integer columns.
+#[derive(Clone, Debug)]
+pub(crate) struct SegmentZoneMap {
+    pub start_key: Vec<u8>,
+    pub end_key: Vec<u8>,
+    pub row_count: u64,
+    pub col_stats: HashMap<usize, NumericColSummary>,
+}
+
+/// Equi-width logical integer PK bucket summary (`512` buckets max) for `O(1)`
+/// folding + boundary-only ART range lookups across non-monotonic RocksDB key order.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PkValueBucket {
+    pub row_count: u64,
+    pub non_null: u64,
+    pub sum_i128: i128,
+    pub min_i64: Option<i64>,
+    pub max_i64: Option<i64>,
+}
+
+impl PkValueBucket {
+    #[inline]
+    pub fn record_row(&mut self, agg_val: Option<i64>) {
+        self.row_count = self.row_count.saturating_add(1);
+        if let Some(value) = agg_val {
+            self.non_null = self.non_null.saturating_add(1);
+            self.sum_i128 = self.sum_i128.saturating_add(i128::from(value));
+            self.min_i64 = Some(self.min_i64.map_or(value, |prev| prev.min(value)));
+            self.max_i64 = Some(self.max_i64.map_or(value, |prev| prev.max(value)));
+        }
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        self.row_count = self.row_count.saturating_add(other.row_count);
+        self.non_null = self.non_null.saturating_add(other.non_null);
+        self.sum_i128 = self.sum_i128.saturating_add(other.sum_i128);
+        if let Some(omin) = other.min_i64 {
+            self.min_i64 = Some(self.min_i64.map_or(omin, |prev| prev.min(omin)));
+        }
+        if let Some(omax) = other.max_i64 {
+            self.max_i64 = Some(self.max_i64.map_or(omax, |prev| prev.max(omax)));
+        }
+    }
+}
+
+/// Table-wide logical PK bucket partition map (`pk_min..=pk_max` split into `<= 512` buckets).
+#[derive(Clone, Debug)]
+pub(crate) struct PkValueBuckets {
+    pub pk_min: i64,
+    pub pk_max: i64,
+    pub bucket_width: u64,
+    pub buckets: Vec<PkValueBucket>,
+}
+
+impl PkValueBuckets {
+    pub const NUM_BUCKETS: usize = 512;
+
+    pub fn new(pk_min: i64, pk_max: i64) -> Option<Self> {
+        if pk_min > pk_max {
+            return None;
+        }
+        let span = (i128::from(pk_max) - i128::from(pk_min)).saturating_add(1);
+        let target = Self::NUM_BUCKETS as i128;
+        let width_i128 = ((span + target - 1) / target).max(1);
+        let bucket_width = u64::try_from(width_i128).ok()?;
+        let count_u128 =
+            ((span as u128).saturating_add(u128::from(bucket_width) - 1)) / u128::from(bucket_width);
+        let count = usize::try_from(count_u128).ok()?.clamp(1, Self::NUM_BUCKETS);
+        Some(Self {
+            pk_min,
+            pk_max,
+            bucket_width,
+            buckets: vec![PkValueBucket::default(); count],
+        })
+    }
+
+    #[inline]
+    pub fn record(&mut self, pk_val: i64, agg_val: Option<i64>) -> bool {
+        if pk_val < self.pk_min || pk_val > self.pk_max {
+            return false;
+        }
+        let offset = (i128::from(pk_val) - i128::from(self.pk_min)) as u128;
+        let idx = (offset / u128::from(self.bucket_width)) as usize;
+        let Some(bucket) = self.buckets.get_mut(idx) else {
+            return false;
+        };
+        bucket.record_row(agg_val);
+        true
+    }
+
+    #[inline]
+    pub fn bucket_bounds(&self, idx: usize) -> (i64, i64) {
+        let lo_128 = i128::from(self.pk_min) + i128::from(idx as u64) * i128::from(self.bucket_width);
+        let hi_128 = (lo_128 + i128::from(self.bucket_width) - 1).min(i128::from(self.pk_max));
+        (lo_128 as i64, hi_128 as i64)
+    }
+
+    pub fn merge_from(&mut self, other: &Self) -> bool {
+        if self.pk_min != other.pk_min
+            || self.pk_max != other.pk_max
+            || self.bucket_width != other.bucket_width
+            || self.buckets.len() != other.buckets.len()
+        {
+            return false;
+        }
+        for (dst, src) in self.buckets.iter_mut().zip(&other.buckets) {
+            dst.merge_from(src);
+        }
+        true
+    }
+}
+
+/// Epoch-validated numeric aggregate & zone-map cache for uncached `M3` / range scans.
+#[derive(Clone, Debug)]
+pub(crate) struct TableNumericAggCache {
+    pub stamp: (u64, u64),
+    pub row_count: u64,
+    pub cols: HashMap<usize, NumericColSummary>,
+    pub segments: Vec<SegmentZoneMap>,
+    pub pk_buckets: HashMap<usize, PkValueBuckets>,
+}
 
 struct TlsSmfiProjEntry {
     smfi_id: u64,
@@ -2183,6 +2348,7 @@ pub struct ImplicitSmfiManager {
     int_agg_slices: DashMap<String, IntAggSliceCache>,
     live_row_ids_slices: DashMap<String, LiveRowIdsCache>,
     order_slices: DashMap<(String, usize, usize), OrderPermSliceCache>,
+    numeric_agg_cache: DashMap<String, Arc<TableNumericAggCache>>,
     active_table_count: AtomicUsize,
     table_bloom: AtomicU64,
     dir_lock: Mutex<()>,
@@ -2264,6 +2430,7 @@ impl ImplicitSmfiManager {
             int_agg_slices: DashMap::new(),
             live_row_ids_slices: DashMap::new(),
             order_slices: DashMap::new(),
+            numeric_agg_cache: DashMap::new(),
             active_table_count: AtomicUsize::new(0),
             table_bloom: AtomicU64::new(0),
             dir_lock: Mutex::new(()),
@@ -2351,6 +2518,74 @@ impl ImplicitSmfiManager {
                 slice: RwLock::new(None),
             });
         *entry.slice.write() = Some(CleanDecodedIntSlice { stamp, columns, rows });
+    }
+
+    pub(crate) fn lookup_numeric_agg_cache(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+    ) -> Option<((u64, u64), Arc<TableNumericAggCache>)> {
+        let stamp = Self::current_clean_stamp(engine, table_name)?;
+        let entry = Arc::clone(self.numeric_agg_cache.get(table_name)?.value());
+        if entry.stamp != stamp || Self::current_clean_stamp(engine, table_name) != Some(stamp) {
+            return None;
+        }
+        Some((stamp, entry))
+    }
+
+    pub(crate) fn store_numeric_agg_cache(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        pre_stamp: (u64, u64),
+        mut incoming: TableNumericAggCache,
+    ) {
+        if incoming.stamp != pre_stamp || Self::current_clean_stamp(engine, table_name) != Some(pre_stamp) {
+            return;
+        }
+        if self.numeric_agg_cache.len() >= MAX_NUMERIC_AGG_CACHE_TABLES
+            && !self.numeric_agg_cache.contains_key(table_name)
+        {
+            self.numeric_agg_cache.clear();
+        }
+        if let Some(existing_ref) = self.numeric_agg_cache.get(table_name) {
+            let existing = existing_ref.value();
+            if existing.stamp == pre_stamp
+                && existing.row_count == incoming.row_count
+                && existing.segments.len() == incoming.segments.len()
+                && existing
+                    .segments
+                    .iter()
+                    .zip(&incoming.segments)
+                    .all(|(a, b)| a.start_key == b.start_key && a.end_key == b.end_key && a.row_count == b.row_count)
+            {
+                for (&col_idx, &summary) in &existing.cols {
+                    incoming.cols.entry(col_idx).or_insert(summary);
+                }
+                for (seg_in, seg_ex) in incoming.segments.iter_mut().zip(&existing.segments) {
+                    for (&col_idx, &summary) in &seg_ex.col_stats {
+                        seg_in.col_stats.entry(col_idx).or_insert(summary);
+                    }
+                }
+                for (&col_idx, buckets) in &existing.pk_buckets {
+                    incoming
+                        .pk_buckets
+                        .entry(col_idx)
+                        .or_insert_with(|| buckets.clone());
+                }
+            } else if existing.stamp == pre_stamp && existing.row_count == incoming.row_count {
+                for (&col_idx, buckets) in &existing.pk_buckets {
+                    incoming
+                        .pk_buckets
+                        .entry(col_idx)
+                        .or_insert_with(|| buckets.clone());
+                }
+            }
+        }
+        if Self::current_clean_stamp(engine, table_name) == Some(pre_stamp) {
+            self.numeric_agg_cache
+                .insert(table_name.to_string(), Arc::new(incoming));
+        }
     }
 
     fn stats_for(&self, table: &str, col: &str) -> Arc<ColumnWorkloadStats> {
@@ -4036,6 +4271,7 @@ impl ImplicitSmfiManager {
         self.int_agg_slices.remove(table_name);
         self.live_row_ids_slices.remove(table_name);
         self.order_slices.retain(|(tbl, _, _), _| tbl != table_name);
+        self.numeric_agg_cache.remove(table_name);
     }
 
     /// Build requested column accelerators in a single sequential pass over `data:{table}:`.

@@ -236,6 +236,8 @@ impl GateServer {
         let mut cfg = Config::default();
         cfg.storage.path = Some(db_dir.clone());
         cfg.storage.memory_only = memory_only;
+        cfg.storage.durable_commit = false;
+        cfg.performance.result_cache_max_bytes = 16 * 1024 * 1024;
         cfg.server.max_connections = 128;
 
         let db =

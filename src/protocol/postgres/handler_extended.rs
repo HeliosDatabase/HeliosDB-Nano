@@ -276,6 +276,10 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         if crate::privileges::statement::is_access_statement(&query)
             || crate::EmbeddedDatabase::try_preparse_executor_ddl(&query)?.is_some()
             || crate::sql::Parser::try_parse_alter_column_storage(&query)?.is_some()
+            || crate::sql::Parser::is_vacuum_statement(&query)
+            || crate::sql::Parser::is_analyze_statement(&query)
+            || crate::EmbeddedDatabase::readonly_durable_commit_error(&query).is_some()
+            || !matches!(crate::EmbeddedDatabase::parse_result_cache_statement(&query), Ok(None))
             || super::copy::parse_copy(&query).is_some()
         {
             let planned = self
@@ -824,6 +828,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 || is_timeout_guc
                 || is_application_name_set
                 || is_session_guc_set
+                || crate::EmbeddedDatabase::readonly_durable_commit_error(trimmed_query).is_some()
                 || is_branch_set
                 || is_wire_format_guc
                 || is_failed_savepoint_recovery
@@ -2945,7 +2950,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     .with_search_path(current_search_path.clone());
 
                 // Convert statement to logical plan
-                let logical_plan = planner.statement_to_plan(statement.clone())?;
+                let logical_plan = planner.statement_to_plan_unchecked(statement.clone())?;
 
                 // Extract schema from the logical plan
                 let schema_arc = logical_plan.schema();
@@ -2966,7 +2971,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     let planner = crate::sql::planner::Planner::with_catalog(&catalog)
                         .with_current_schema(current_schema.clone())
                         .with_search_path(current_search_path.clone());
-                    let plan = planner.statement_to_plan(statement.clone())?;
+                    let plan = planner.statement_to_plan_unchecked(statement.clone())?;
                     if let crate::sql::LogicalPlan::Insert {
                         table_name,
                         returning: Some(ref items),
@@ -2993,7 +2998,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     let planner = crate::sql::planner::Planner::with_catalog(&catalog)
                         .with_current_schema(current_schema.clone())
                         .with_search_path(current_search_path.clone());
-                    let plan = planner.statement_to_plan(statement.clone())?;
+                    let plan = planner.statement_to_plan_unchecked(statement.clone())?;
                     if let crate::sql::LogicalPlan::Update {
                         table_name,
                         returning: Some(ref items),
@@ -3015,7 +3020,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     let planner = crate::sql::planner::Planner::with_catalog(&catalog)
                         .with_current_schema(current_schema.clone())
                         .with_search_path(current_search_path.clone());
-                    let plan = planner.statement_to_plan(statement.clone())?;
+                    let plan = planner.statement_to_plan_unchecked(statement.clone())?;
                     if let crate::sql::LogicalPlan::Delete {
                         table_name,
                         returning: Some(ref items),

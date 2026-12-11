@@ -127,6 +127,14 @@ pub static PARAMS: &[ParamDef] = &[
         Some("ms"),
     ),
     p(
+        "branch_mode",
+        "HeliosDB / Branching",
+        "Default storage mode for newly created branches (soft, hard, eager, adaptive, ephemeral).",
+        User,
+        "enum",
+        None,
+    ),
+    p(
         "bulk_load_mode",
         "HeliosDB",
         "Defers index and constraint maintenance for bulk inserts on this session.",

@@ -29,26 +29,26 @@ CREATE DATABASE BRANCH dev FROM main AS OF NOW;
 CREATE DATABASE BRANCH rewind FROM main AS OF TIMESTAMP '2026-08-24 09:00:00';
 ```
 
-How it works, for what it costs: the parent's write copies what a live child sees into the
-child's own overlay, marked as a copy, in the same write. So reads stay what they were (an overlay
-over the parent), and a branch pins no version history.
+How it works, for what it costs:
 
-Per write of the level with live children, for each row and each of those children:
-
-- **A row the child still reads from its parent:** two point reads to see it holds nothing, one for the
-  pre-image, and two keys in the write's batch. Once per row and child: then the child holds it.
-- **A row the child already holds:** at most two point reads. Every write of the row, every child: this does
-  not get cheaper after the first touch. At 100 live branches of main an `UPDATE` by primary key was about 16
-  times slower, first touch or not (1.4 times with one, 2.6 with ten; debug build, as ratios). **Keep few
-  branches live.** Dropping them all restores the speed with none.
-- **A table the child owns:** none, past one read of the table's record per batch.
-- **Any other key** (indexes, versions, catalog): a prefix comparison.
-- **A large batch** (`DROP TABLE`, a large transaction, over 64 rows): the copies are written first, in chunks
-  of 10,000 rows or 64 MiB, so memory does not grow with the table. Writers of its tables wait until it is
-  applied; writers of other tables do not.
-- **No branch at all:** the hook is one atomic load per write. That is the hook only: with time travel on,
-  `DELETE` writes a delete event per row, branch or no branch, and an autocommit `DELETE` by primary key a
-  snapshot record too, so `AS OF` can return the row (about 15% fewer such `DELETE`s per second, debug build).
+- **Zero-hook MVCC fork-point branching (`time_travel_enabled = true`, default for `CREATE BRANCH … FROM main [AS OF NOW]`):**
+  `CREATE BRANCH` pins an MVCC fork timestamp (`~0.45 ms`) and leaves `main`'s write-gate freeze hook **inactive (`0`
+  per-write hook overhead)**. Point and bulk `UPDATE` throughput on `main` stays flat (`~1.00×`, `~62.7k TPS` at `c=8`,
+  `~84 ms` per 10,000-row bulk `UPDATE`) across `0, 1, 10`, and `100+` concurrent live branches and across `2.0M+`
+  writes/compactions — so parallel multi-agent swarms can hold dozens or hundreds of live branches simultaneously without
+  taxing `main`.
+- **Automatic lazy delta materialization & per-table `DROP`/`RENAME` isolation:** Before `VersionGc` advances the retention horizon past a branch's fork point, only the post-fork delta is lazily materialized in chunks of `10,000` rows or `64 MiB` into the branch overlay. When `main` runs `DROP TABLE` or `RENAME TABLE`, MVCC branches isolate only that affected table (`dedup_hydrated(k/n)`) and keep remaining tables in zero-hook MVCC.
+- **5 per-branch storage modes (no restart required):**
+  - `CREATE SOFT BRANCH ...` (`mvcc`, default): zero-hook MVCC fork pin; auto-falls back to `eager` if `time_travel_enabled = false`.
+  - `CREATE ADAPTIVE BRANCH ... WITH (hydrate_threshold_rows = N)`: zero-hook MVCC that background-hydrates individual tables when scans hit `>= N` post-fork `main` mutations.
+  - `CREATE EAGER BRANCH ...` (`eager_cow`): generation-cached copy-on-parent-write with `4 KiB`-partitioned Ribbon filters (`~49k–55.4k TPS`).
+  - `CREATE HARD BRANCH ... [WITH (detach_tables = 't1,t2', detach_rate_limit_mb_sec = 64, detach_wait = true)]` (`detached`): throttled background full copy into `bfrz:`, immune to parent DDL and `VersionGc` once `detached`, while still supporting `hdb_branch_diff` and 3-way `MERGE BRANCH`.
+  - `CREATE EPHEMERAL BRANCH ... [WITH (expires_in = '1h')]`: auto-TTL MVCC sandbox that never triggers `VersionGc` rescue copies and fails closed (`55000`) once `VersionGc` passes its fork horizon.
+  - Online controls: `ALTER BRANCH <name> DETACH [TABLE t1, t2] [WAIT]`, `ALTER BRANCH <name> SET (...)`, `SET branch_mode = '...'`, `SHOW branch_mode`, `RESET branch_mode`.
+- **Live + HWM telemetry on `SHOW BRANCHES` & `hdb_branches`:** Exposes `branch_mode`, `storage_status` (`base`, `dedup_mvcc`, `dedup_hydrated(k/n)`, `dedup_cow`, `detaching(done/total)`, `detached`, `expired_gc`, `reclaimed`), query-time `live_bytes`/`delta_bytes`/`frozen_bytes`/`modified_rows`, and durable lifetime peak `hwm_bytes`.
+- **Time-travel delete accounting (branch or no branch):** With time travel on, `DELETE` writes a delete event per row,
+  and an autocommit `DELETE` by primary key writes a snapshot record so `AS OF` can return the row (about 15% fewer
+  such `DELETE`s per second, debug build).
 
 **A schema statement on main is wholly before a fork of main or wholly after it**, never across one, and so
 are `CREATE` and `REFRESH MATERIALIZED VIEW` and a `CREATE SCHEMA` with elements: `CREATE BRANCH` waits for the ones
@@ -425,6 +425,8 @@ should fork, test, and discard. If an agent merges, it should dry-run first
 When these disagree with `CHANGELOG.md` and the test suite, the changelog and tests win.
 
 ## See also
+- `docs/guides/branching-modes.md` — full 5-mode pros/cons matrix, `[storage]` tuning parameters, and live/HWM telemetry queries.
+- `docs/guides/branching-comparison.md` — best branch mode per scenario and comparison vs. Dolt, Doltgres, Neon, Xata & Turso.
 - `heliosdb-nano-time-travel` — point-in-time queries; required for `AS OF TIMESTAMP` forks.
 - `heliosdb-nano-transactions` — an alternative isolation surface for multi-step work.
 - `tests/branch_sql_integration_tests.rs`, `tests/branch_merge_surface_tests.rs` — the behavior matrix.

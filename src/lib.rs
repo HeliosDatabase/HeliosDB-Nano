@@ -1072,6 +1072,7 @@ pub(crate) fn statement_started_tls() -> Option<std::time::Instant> {
 /// [`EmbeddedDatabase::embedded_catalog_scope`]). Restores what was installed
 /// before on `Drop`. `!Send`, like the guard it wraps.
 pub(crate) struct SessionCatalogProbeScope {
+    _identity: Option<SessionLoginUserOverrideGuard>,
     _scoped: SessionScopedStateGuard,
     _ddl_journal: Option<storage::ddl_journal::JournalBindGuard>,
 }
@@ -1153,6 +1154,19 @@ pub(crate) fn session_backend_pid_tls() -> i32 {
 /// would put an increment+decrement pair on every inserted row.
 pub(crate) fn session_bulk_load_mode_tls() -> Option<bool> {
     SESSION_SCOPED_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.bulk_load_mode()))
+}
+
+/// Active session's `SET branch_mode` override, if any.
+pub(crate) fn session_branch_mode_tls() -> Option<crate::storage::BranchStorageMode> {
+    SESSION_SCOPED_STATE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|s| s.guc("branch_mode"))
+            .and_then(|v| match v {
+                sql::SettingValue::String(raw) => crate::storage::BranchStorageMode::parse(&raw),
+                _ => None,
+            })
+    })
 }
 
 /// sprinter a3077a3f68d8: this session's `SET statement_timeout` override in
@@ -3504,6 +3518,7 @@ impl EmbeddedDatabase {
         };
         let name = match raw {
             "helios.bulk_load_mode" => "bulk_load_mode",
+            "heliosdb.branch_mode" | "hdb.branch_mode" => "branch_mode",
             // The config file's spelling, which it would be a trap to accept and ignore.
             "lock_timeout_ms" => "lock_timeout",
             // MySQL's two, which its clients send (in seconds).
@@ -3633,6 +3648,19 @@ impl EmbeddedDatabase {
                 // fails closed on a bad value exactly as the registry write did.
                 crate::shard::pins::check_superuser_for_shard_guc(&self.storage, name)?;
                 sql::SessionSettings::validate(name, &parsed)?;
+                let parsed = if name == "branch_mode" {
+                    match &parsed {
+                        sql::SettingValue::String(s) => {
+                            let canonical = crate::storage::BranchStorageMode::parse(s)
+                                .map(|m| m.as_str().to_string())
+                                .unwrap_or_else(|| s.clone());
+                            sql::SettingValue::String(canonical)
+                        }
+                        _ => parsed,
+                    }
+                } else {
+                    parsed
+                };
                 if let Some(state) = state {
                     if Self::set_statement_is_local(sql) {
                         // PostgreSQL: `SET LOCAL` outside a transaction block
@@ -3783,6 +3811,7 @@ impl EmbeddedDatabase {
                         | "application_name"
                         | "search_path"
                         | "synchronous_commit"
+                        | "result_cache"
                         | "statement_timeout"
                         | "query_timeout"
                         | "lock_timeout"
@@ -3897,6 +3926,19 @@ impl EmbeddedDatabase {
         if let Err(e) = sql::SessionSettings::validate(canon_name, &parsed) {
             return Some(Err(e));
         }
+        let parsed = if canon_name == "branch_mode" {
+            match &parsed {
+                sql::SettingValue::String(s) => {
+                    let canonical = crate::storage::BranchStorageMode::parse(s)
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_else(|| s.clone());
+                    sql::SettingValue::String(canonical)
+                }
+                _ => parsed,
+            }
+        } else {
+            parsed
+        };
         if let Some(scoped) = scoped_opt {
             scoped.set_guc(canon_name, parsed);
         } else {
@@ -4319,6 +4361,10 @@ impl EmbeddedDatabase {
         let settings = sql::SessionSettings::new();
         let limit = i64::try_from(config.server.max_connections).unwrap_or(i64::MAX);
         settings.seed("max_connections", sql::SettingValue::Integer(limit));
+        settings.seed(
+            "branch_mode",
+            sql::SettingValue::String(storage.effective_default_branch_mode().as_str().to_string()),
+        );
         sql::params::publish_server_settings(storage.instance_id(), &settings);
         settings
     }
@@ -4357,6 +4403,7 @@ impl EmbeddedDatabase {
     fn show_guc_name(name: &str) -> Option<&'static str> {
         let name = match name {
             "helios.bulk_load_mode" => "bulk_load_mode",
+            "heliosdb.branch_mode" | "hdb.branch_mode" => "branch_mode",
             "lock_timeout_ms" => "lock_timeout",
             other if Self::is_mysql_lock_wait_timeout(other) => "lock_timeout",
             other => other,
@@ -4607,6 +4654,21 @@ impl EmbeddedDatabase {
 
         match statement {
             DbSettingStatement::Set { name, value } => {
+                if name.eq_ignore_ascii_case("durable_commit") {
+                    return Err(Error::query_execution(
+                        "parameter \"durable_commit\" cannot be changed now (cannot be changed without restarting the server; use SET synchronous_commit = on|off for per-session durability)",
+                    ));
+                }
+                if name.eq_ignore_ascii_case("result_cache") {
+                    let parsed = match Self::parse_result_cache_statement(sql)? {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    };
+                    if let Some(scoped) = crate::session_scoped_state_tls() {
+                        scoped.set_result_cache_override(parsed);
+                    }
+                    return Ok(Some((Vec::new(), Self::empty_result_schema())));
+                }
                 if crate::shard::pins::read_only_param_default(&name).is_some() {
                     return Err(Error::query_execution(format!(
                         "parameter \"{name}\" cannot be changed now"
@@ -4629,6 +4691,36 @@ impl EmbeddedDatabase {
                 if name == "all" {
                     return Ok(Some(Self::show_all_result()));
                 }
+                if name.eq_ignore_ascii_case("durable_commit") {
+                    let val = if self.storage.config().storage.durable_commit {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    return Ok(Some((
+                        vec![Tuple {
+                            values: vec![Value::String(val.to_string())],
+                            row_id: None,
+                            branch_id: None,
+                        }],
+                        Self::typed_result_schema(&name, DataType::Text),
+                    )));
+                }
+                if name.eq_ignore_ascii_case("result_cache") {
+                    let default_on = self.storage.config().performance.result_cache_max_bytes != 0
+                        && self.storage.config().performance.result_cache_max_entry_bytes != 0;
+                    let on = crate::session_scoped_state_tls()
+                        .and_then(|s| s.result_cache_override())
+                        .unwrap_or(default_on);
+                    return Ok(Some((
+                        vec![Tuple {
+                            values: vec![Value::String(if on { "on" } else { "off" }.to_string())],
+                            row_id: None,
+                            branch_id: None,
+                        }],
+                        Self::typed_result_schema(&name, DataType::Text),
+                    )));
+                }
                 let value = match self.session_settings.get(&name) {
                     Some(value) if sql::is_server_level(&name) => sql::render_value(&value),
                     _ => match sql::params::current_value(&name) {
@@ -4646,6 +4738,17 @@ impl EmbeddedDatabase {
                 )))
             }
             DbSettingStatement::Reset { name } => {
+                if name.eq_ignore_ascii_case("durable_commit") {
+                    return Err(Error::query_execution(
+                        "parameter \"durable_commit\" cannot be changed now (cannot be changed without restarting the server; use SET synchronous_commit = on|off for per-session durability)",
+                    ));
+                }
+                if name.eq_ignore_ascii_case("result_cache") {
+                    if let Some(scoped) = crate::session_scoped_state_tls() {
+                        scoped.set_result_cache_override(None);
+                    }
+                    return Ok(Some((Vec::new(), Self::empty_result_schema())));
+                }
                 if self.session_settings.get(&name).is_none() {
                     return Ok(None);
                 }
@@ -6126,6 +6229,19 @@ impl EmbeddedDatabase {
     /// Both are one atomic load on the common (main, no tenant) path.
     #[inline]
     fn result_cache_bypassed(&self) -> bool {
+        let session_rc = SESSION_SCOPED_STATE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|s| s.result_cache_override())
+        });
+        let cache_disabled = match session_rc {
+            Some(false) => true,
+            Some(true) => false,
+            None => {
+                self.storage.config().performance.result_cache_max_bytes == 0
+                    || self.storage.config().performance.result_cache_max_entry_bytes == 0
+            }
+        };
         self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || crate::privileges::access::role_override_active()
@@ -6133,8 +6249,7 @@ impl EmbeddedDatabase {
             || !sql::params::null_ordering_is_postgres()
             || !sql::params::row_security_enabled()
             || !crate::session_search_path_tls().is_empty()
-            || self.storage.config().performance.result_cache_max_bytes == 0
-            || self.storage.config().performance.result_cache_max_entry_bytes == 0
+            || cache_disabled
     }
 
     /// True if `sql` is non-deterministic, row-locking, or inspects live session/lock/audit state
@@ -6633,14 +6748,84 @@ impl EmbeddedDatabase {
         if !sql::Parser::is_vacuum_statement(sql) {
             return Ok(None);
         }
-        let tables = sql::Parser::parse_vacuum_tables(sql);
+        let (tables, with_analyze) = sql::Parser::parse_vacuum_tables_with_flags(sql);
         if tables.is_empty() {
             self.storage.vacuum()?;
+            if with_analyze {
+                self.analyze_tables_fast(&[])?;
+            }
         } else {
             for table in &tables {
                 self.storage.vacuum_table(table)?;
             }
+            if with_analyze {
+                self.analyze_tables_fast(&tables)?;
+            }
         }
+        Ok(Some(0))
+    }
+
+    /// Refresh table statistics without full-table tuple deserialization on
+    /// large tables: for `<= 20,000` rows delegates to `Catalog::analyze_table`
+    /// (full column stats), and for larger tables updates `row_count` /
+    /// estimated `total_size` directly from the ART PK index or fast RocksDB
+    /// count so `ANALYZE pgbench_accounts` after `pgbench -i -s 10` finishes
+    /// cleanly in milliseconds.
+    fn analyze_tables_fast(&self, requested: &[String]) -> Result<()> {
+        let catalog = self.storage.catalog();
+        let targets: Vec<String> = if requested.is_empty() {
+            catalog
+                .list_tables()?
+                .into_iter()
+                .filter(|t| {
+                    storage::internal_relations::is_internal_relation(t)
+                        != Some(storage::internal_relations::InternalKind::LegacyBookkeeping)
+                })
+                .collect()
+        } else {
+            for table in requested {
+                let _ = catalog.get_table_schema(table)?;
+            }
+            requested.to_vec()
+        };
+
+        for table in &targets {
+            let schema = catalog.get_table_schema(table)?;
+            let row_count = match self.storage.art_indexes().pk_index_len(table) {
+                Some(n) => n as u64,
+                None => self.storage.count_table_rows(table)? as u64,
+            };
+            if row_count <= 20_000 {
+                catalog.analyze_table(table)?;
+            } else {
+                let mut stats = catalog
+                    .get_table_statistics(table)?
+                    .unwrap_or_else(|| storage::statistics::TableStatistics::new(table.clone()));
+                let est_row_bytes = if stats.avg_row_size > 0 {
+                    stats.avg_row_size
+                } else {
+                    (schema.columns.len() as u64).saturating_mul(16).max(32)
+                };
+                stats.update(row_count, row_count.saturating_mul(est_row_bytes));
+                let _ = self.storage.statistics_cache().invalidate(table);
+                catalog.set_table_statistics(table, &stats)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle standard PostgreSQL `ANALYZE` / `ANALYSE` (bare, `(VERBOSE, ...)`,
+    /// `VERBOSE`, `ANALYZE TABLE ...`, or named table list with optional column lists).
+    fn try_handle_analyze_statement(&self, sql: &str) -> Result<Option<u64>> {
+        if !sql::Parser::is_analyze_statement(sql) {
+            return Ok(None);
+        }
+        self.refuse_write_on_physical_standby("ANALYZE")?;
+        if !self.storage.engine_may_write() {
+            return Err(Error::read_only_sql_transaction("ANALYZE"));
+        }
+        let tables = sql::Parser::parse_analyze_tables(sql);
+        self.analyze_tables_fast(&tables)?;
         Ok(Some(0))
     }
 
@@ -6977,6 +7162,11 @@ impl EmbeddedDatabase {
             return Ok(Some(count));
         }
 
+        // Standard PostgreSQL ANALYZE / ANALYSE (bare, VERBOSE, or table list).
+        if let Some(count) = self.try_handle_analyze_statement(sql)? {
+            return Ok(Some(count));
+        }
+
         // Priority #7: CREATE TABLESPACE accept-and-ignore no-op.
         if let Some(count) = self.try_handle_create_tablespace_statement(sql)? {
             return Ok(Some(count));
@@ -7054,6 +7244,11 @@ impl EmbeddedDatabase {
             return Ok(Some((Vec::new(), Self::empty_result_schema())));
         }
 
+        // Standard PostgreSQL ANALYZE / ANALYSE over the result-set surface.
+        if let Some(_count) = self.try_handle_analyze_statement(sql)? {
+            return Ok(Some((Vec::new(), Self::empty_result_schema())));
+        }
+
         // Priority #7: CREATE TABLESPACE accept-and-ignore no-op.
         if let Some(_count) = self.try_handle_create_tablespace_statement(sql)? {
             return Ok(Some((Vec::new(), Self::empty_result_schema())));
@@ -7110,27 +7305,20 @@ impl EmbeddedDatabase {
     /// wait; `on|true|1|yes` and the replication-oriented `local`,
     /// `remote_write`, `remote_apply` all wait (we have no standby levels
     /// to distinguish).
-    pub(crate) fn parse_synchronous_commit_statement(sql: &str) -> Result<Option<Option<bool>>> {
+    fn parse_guc_assignment<'a>(sql: &'a str, param: &str) -> Option<(bool, Option<&'a str>)> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if let Some(rest) = strip_prefix_icase(trimmed, "RESET ") {
-            if rest.trim().eq_ignore_ascii_case("synchronous_commit") {
-                return Ok(Some(None));
+            if rest.trim().trim_matches('"').eq_ignore_ascii_case(param) {
+                return Some((true, None));
             }
-            return Ok(None);
+            return None;
         }
-        let Some(mut body) = strip_prefix_icase(trimmed, "SET ") else {
-            return Ok(None);
-        };
-        body = body.trim();
+        let mut body = strip_prefix_icase(trimmed, "SET ")?.trim();
         if let Some(rest) = strip_prefix_icase(body, "LOCAL ") {
-            // SET LOCAL is transaction-scoped in PostgreSQL; we apply it to
-            // the session (documented simplification, matching the existing
-            // SET LOCAL handling for helios.* settings).
             body = rest.trim();
         } else if let Some(rest) = strip_prefix_icase(body, "SESSION ") {
             body = rest.trim();
         }
-        // `SET name = value` or `SET name TO value`.
         let (name, value) = if let Some(eq_pos) = body.find('=') {
             (body[..eq_pos].trim(), body[eq_pos + 1..].trim())
         } else {
@@ -7139,13 +7327,25 @@ impl EmbeddedDatabase {
             let to = parts.next().unwrap_or("");
             let value = parts.next().unwrap_or("").trim();
             if !to.eq_ignore_ascii_case("TO") {
-                return Ok(None);
+                return None;
             }
             (name, value)
         };
-        if !name.eq_ignore_ascii_case("synchronous_commit") {
-            return Ok(None);
+        if !name.trim_matches('"').eq_ignore_ascii_case(param) {
+            return None;
         }
+        Some((false, Some(value)))
+    }
+
+    #[allow(clippy::option_option)]
+    pub(crate) fn parse_synchronous_commit_statement(sql: &str) -> Result<Option<Option<bool>>> {
+        let Some((is_reset, value_opt)) = Self::parse_guc_assignment(sql, "synchronous_commit") else {
+            return Ok(None);
+        };
+        if is_reset {
+            return Ok(Some(None));
+        }
+        let value = value_opt.unwrap_or("");
         let normalized = value.trim_matches('\'').trim_matches('"').to_ascii_lowercase();
         match normalized.as_str() {
             "off" | "false" | "0" | "no" => Ok(Some(Some(false))),
@@ -7155,6 +7355,35 @@ impl EmbeddedDatabase {
                 value
             ))),
         }
+    }
+
+    /// Parse `SET [LOCAL|SESSION] result_cache {=|TO} <val>` and `RESET result_cache`.
+    #[allow(clippy::option_option)]
+    pub(crate) fn parse_result_cache_statement(sql: &str) -> Result<Option<Option<bool>>> {
+        let Some((is_reset, value_opt)) = Self::parse_guc_assignment(sql, "result_cache") else {
+            return Ok(None);
+        };
+        if is_reset {
+            return Ok(Some(None));
+        }
+        let value = value_opt.unwrap_or("");
+        let normalized = value.trim_matches('\'').trim_matches('"').to_ascii_lowercase();
+        match normalized.as_str() {
+            "default" => Ok(Some(None)),
+            "off" | "false" | "0" | "no" => Ok(Some(Some(false))),
+            "on" | "true" | "1" | "yes" => Ok(Some(Some(true))),
+            _ => Err(Error::query_execution(format!(
+                "invalid value for parameter \"result_cache\": \"{}\"",
+                value
+            ))),
+        }
+    }
+
+    /// Return SQLSTATE 55P02 error text if `sql` attempts to `SET` or `RESET` read-only `durable_commit`.
+    pub(crate) fn readonly_durable_commit_error(sql: &str) -> Option<&'static str> {
+        Self::parse_guc_assignment(sql, "durable_commit").map(|_| {
+            "parameter \"durable_commit\" cannot be changed now (cannot be changed without restarting the server; use SET synchronous_commit = on|off for per-session durability)"
+        })
     }
 
     /// Item 9: parse `SET/RESET helios.fast_autocommit`. Returns:
@@ -11644,16 +11873,19 @@ impl EmbeddedDatabase {
         let plan = if let Some(plan) = self.try_plan_access_statement(sql)? {
             plan
         } else if sql::Parser::is_create_branch(sql) {
-            // Parse CREATE DATABASE BRANCH statement
-            let (branch_name, parent, as_of_clause, with_options, if_not_exists) =
-                sql::Parser::parse_create_branch_sql(sql)?;
-            sql::phase3::branching::BranchingParser::parse_create_branch(
+            // Parse CREATE [SOFT|HARD|EAGER|ADAPTIVE|EPHEMERAL] [DATABASE] BRANCH statement
+            let (branch_name, parent, as_of_clause, with_options, if_not_exists, verb_mode) =
+                sql::Parser::parse_create_branch_sql_with_mode(sql)?;
+            sql::phase3::branching::BranchingParser::parse_create_branch_with_mode(
                 branch_name,
                 parent,
                 &as_of_clause,
                 with_options.as_deref(),
                 if_not_exists,
+                verb_mode,
             )?
+        } else if sql::Parser::is_alter_branch(sql) {
+            sql::Parser::parse_alter_branch_sql(sql)?
         } else if sql::Parser::is_drop_branch(sql) {
             // Parse DROP DATABASE BRANCH statement
             let (branch_name, if_exists) = sql::Parser::parse_drop_branch_sql(sql)?;
@@ -16511,6 +16743,138 @@ impl EmbeddedDatabase {
         }
     }
 
+    /// Transactional fast-path counterpart to [`Self::copy_bulk_insert_owned_for_session`]:
+    /// validates and stages `COPY FROM STDIN` batches directly into an open session
+    /// transaction without serializing intermediate SQL `INSERT` strings.
+    ///
+    /// Declines (`Err(rows)`) for savepoints, read-only/already-aborted transactions,
+    /// foreign keys, triggers, partitions, shards, branches, tenant/RLS context,
+    /// vector indexes, or tables with pre-existing staged writes alongside PK/UNIQUE
+    /// constraints so the generic SQL fallback handles those shapes identically.
+    pub(crate) fn copy_bulk_insert_in_session_txn_owned(
+        &self,
+        session_id: crate::session::SessionId,
+        table_name: &str,
+        columns: &[String],
+        rows: Vec<Vec<Option<String>>>,
+    ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
+        let _identity_override = match self.session_statement_context_guard(session_id) {
+            Ok(guard) => guard,
+            Err(e) => return Ok(Err(e)),
+        };
+        let _session_bound = SessionBoundStatementGuard::bind();
+        let _wv = write_volume::stmt_scope(write_volume::StmtClass::Copy);
+
+        let Some(slot) = self.session_txn_slot(session_id) else {
+            return Err(rows);
+        };
+        let guard = slot.read();
+        let Some(txn) = guard.as_ref() else {
+            return Err(rows);
+        };
+        if txn.is_sql_aborted() || txn.is_read_only_mode() || txn.has_savepoints() {
+            return Err(rows);
+        }
+        if let Err(e) = self.refuse_write_on_physical_standby("COPY FROM") {
+            txn.mark_sql_aborted();
+            return Ok(Err(e));
+        }
+        if let Err(e) = crate::privileges::gate::check_relation(&self.storage, table_name, "INSERT", columns) {
+            txn.mark_sql_aborted();
+            return Ok(Err(e));
+        }
+        if rows.is_empty() {
+            return Ok(Ok(0));
+        }
+        if self.has_effective_tenant_context()
+            || self.storage.is_branch_active()
+            || self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
+            || self.shard_declines_fast_write(table_name)
+            || self.storage.fast_dml_requires_logical_wal()
+            || self.partition_involved(table_name)
+            || self.vector_dml_gate(table_name)
+        {
+            return Err(rows);
+        }
+
+        let explicit_columns: Option<Vec<&str>> =
+            (!columns.is_empty()).then(|| columns.iter().map(String::as_str).collect());
+        let spec = match self.fast_literal_insert_spec(table_name, explicit_columns.as_deref(), None, false) {
+            Some(Ok(spec)) => spec,
+            Some(Err(e)) => {
+                txn.mark_sql_aborted();
+                return Ok(Err(e));
+            }
+            None => return Err(rows),
+        };
+        if !Self::fast_insert_batch_can_use_direct_write(&spec.schema) {
+            return Err(rows);
+        }
+        if spec
+            .constraints
+            .as_deref()
+            .is_some_and(|c| !c.foreign_keys.is_empty())
+        {
+            return Err(rows);
+        }
+        let has_uniqueness_checks = spec.schema.columns.iter().any(|c| c.primary_key || c.unique)
+            || spec
+                .constraints
+                .as_deref()
+                .is_some_and(|c| !c.unique_constraints.is_empty())
+            || self
+                .storage
+                .art_indexes()
+                .list_table_indexes(&spec.table_name)
+                .into_iter()
+                .any(|(_, index_type, _)| {
+                    matches!(
+                        index_type,
+                        crate::storage::art_index::ArtIndexType::PrimaryKey
+                            | crate::storage::art_index::ArtIndexType::Unique
+                    )
+                });
+        if has_uniqueness_checks
+            && (self.storage.has_uncommitted_writes_for_table(&spec.table_name)
+                || self.storage.has_uncommitted_index_removals_for_table(&spec.table_name)
+                || txn.has_staged_inserts_for_table(&spec.table_name))
+        {
+            return Err(rows);
+        }
+
+        let _bound_locks = txn.bind_table_locks();
+        let _locks = match self.storage.lock_main_table_for_write(&spec.table_name) {
+            Ok(locks) => locks,
+            Err(e) => {
+                txn.mark_sql_aborted();
+                return Ok(Err(e));
+            }
+        };
+
+        let tuples = match self.decode_and_check_copy_tuples(&spec, CopyBatchRows::Owned(rows)) {
+            Ok(tuples) => tuples,
+            Err(e) => {
+                txn.mark_sql_aborted();
+                return Ok(Err(e));
+            }
+        };
+
+        let snap = txn.savepoint_snapshot();
+        let art_undo_len = self.art_undo_len_for(txn);
+        match self.insert_validated_tuples_in_transaction(&spec.table_name, tuples, &spec.schema, txn) {
+            Ok(inserted) => Ok(Ok(inserted)),
+            Err(e) => {
+                txn.rollback_to_savepoint_with_index_undo(&snap, || {
+                    self.rollback_art_undo_to(txn, art_undo_len);
+                });
+                txn.release_row_locks_after_savepoint(&snap);
+                txn.mark_sql_aborted();
+                Ok(Err(e))
+            }
+        }
+    }
+
     pub(crate) fn copy_bulk_insert(
         &self,
         table_name: &str,
@@ -16592,54 +16956,10 @@ impl EmbeddedDatabase {
         let row_count = rows.len();
         let _cps_total = copy_phase_stats::time(copy_phase_stats::Phase::Total, row_count as u64);
 
-        // Decode every row up front. Any malformed row or failed cast rejects
-        // the whole COPY before a single write (atomicity).
-        let mut tuples = Vec::with_capacity(row_count);
-        {
-            let _cps = copy_phase_stats::time(copy_phase_stats::Phase::TypeConvert, row_count as u64);
-            match rows {
-                CopyBatchRows::Borrowed(rows) => {
-                    for row in rows {
-                        match Self::materialize_copy_tuple(&spec, row) {
-                            Ok(tuple) => tuples.push(tuple),
-                            Err(e) => return Ok(Err(e)),
-                        }
-                    }
-                }
-                CopyBatchRows::Owned(rows) => {
-                    for row in rows {
-                        match Self::materialize_copy_tuple_owned(&spec, row) {
-                            Ok(tuple) => tuples.push(tuple),
-                            Err(e) => return Ok(Err(e)),
-                        }
-                    }
-                }
-            }
-        }
-
-        // W2.1: CHECK validation on the decoded (pre-PK-fill) tuples, exactly
-        // as the slow path evaluates `final_values_vec` before the SERIAL/PK
-        // auto-fill (lib.rs `Insert` arm). W3.4: compile the CHECK expression(s)
-        // ONCE (parse + plan + column-bind hoisted out of the per-row loop),
-        // then evaluate the bound form per row against the tuple directly (no
-        // per-row Tuple clone) — semantics byte-identical to
-        // `validate_check_constraints`, including SQL three-valued logic.
-        if let Some(constraints) = spec.constraints.as_deref() {
-            if !constraints.check_constraints.is_empty() {
-                let _cps = copy_phase_stats::time(copy_phase_stats::Phase::CheckConstraint, tuples.len() as u64);
-                let compiled = match self.compile_check_constraints(constraints, &spec.schema) {
-                    Ok(compiled) => compiled,
-                    Err(e) => return Ok(Err(e)),
-                };
-                if !compiled.is_empty() {
-                    for tuple in &tuples {
-                        if let Err(e) = compiled.validate(tuple) {
-                            return Ok(Err(e));
-                        }
-                    }
-                }
-            }
-        }
+        let tuples = match self.decode_and_check_copy_tuples(&spec, rows) {
+            Ok(tuples) => tuples,
+            Err(e) => return Ok(Err(e)),
+        };
 
         // Suspend SMFI delta tracking for the whole load (one rebuild after,
         // not one per row), matching the other bulk-insert entry points.
@@ -16686,6 +17006,41 @@ impl EmbeddedDatabase {
         self.storage.increment_lsn();
         self.invalidate_result_cache();
         Ok(Ok(inserted))
+    }
+
+    fn decode_and_check_copy_tuples(
+        &self,
+        spec: &FastLiteralInsertSpec,
+        rows: CopyBatchRows<'_>,
+    ) -> Result<Vec<Tuple>> {
+        let mut tuples = Vec::with_capacity(rows.len());
+        {
+            let _cps = copy_phase_stats::time(copy_phase_stats::Phase::TypeConvert, rows.len() as u64);
+            match rows {
+                CopyBatchRows::Borrowed(rows) => {
+                    for row in rows {
+                        tuples.push(Self::materialize_copy_tuple(spec, row)?);
+                    }
+                }
+                CopyBatchRows::Owned(rows) => {
+                    for row in rows {
+                        tuples.push(Self::materialize_copy_tuple_owned(spec, row)?);
+                    }
+                }
+            }
+        }
+        if let Some(constraints) = spec.constraints.as_deref() {
+            if !constraints.check_constraints.is_empty() {
+                let _cps = copy_phase_stats::time(copy_phase_stats::Phase::CheckConstraint, tuples.len() as u64);
+                let compiled = self.compile_check_constraints(constraints, &spec.schema)?;
+                if !compiled.is_empty() {
+                    for tuple in &tuples {
+                        compiled.validate(tuple)?;
+                    }
+                }
+            }
+        }
+        Ok(tuples)
     }
 
     /// W2.1: decide whether the COPY batch path can validate `table`'s FK
@@ -20170,6 +20525,23 @@ impl EmbeddedDatabase {
     /// - No triggers defined for the table
     ///
     /// Returns `None` to fall through to the normal path for anything complex.
+    #[inline]
+    fn strip_public_schema_qualifier(raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        let Some((schema_part, table_part)) = trimmed.split_once('.') else {
+            return Some(trimmed.trim_matches('"'));
+        };
+        let schema_unquoted = schema_part.trim().trim_matches('"');
+        if !schema_unquoted.eq_ignore_ascii_case("public") {
+            return None;
+        }
+        let table = table_part.trim().trim_matches('"');
+        if table.is_empty() || table.contains('.') {
+            return None;
+        }
+        Some(table)
+    }
+
     fn fast_literal_insert_shape(sql: &str) -> Option<FastLiteralInsertShape<'_>> {
         let trimmed = sql.trim();
 
@@ -20195,7 +20567,7 @@ impl EmbeddedDatabase {
         let after_into = after_insert.get(4..)?.trim_start();
 
         let table_end = after_into.find(|c: char| c == '(' || c.is_whitespace())?;
-        let table_name = after_into.get(..table_end)?.trim().trim_matches('"');
+        let table_name = Self::strip_public_schema_qualifier(after_into.get(..table_end)?)?;
         if table_name.is_empty() {
             return None;
         }
@@ -20335,7 +20707,7 @@ impl EmbeddedDatabase {
         let after_into = after_insert.get(4..)?.trim_start();
 
         let table_end = after_into.find(|c: char| c == '(' || c.is_whitespace())?;
-        let table_name = after_into.get(..table_end)?.trim().trim_matches('"');
+        let table_name = Self::strip_public_schema_qualifier(after_into.get(..table_end)?)?;
         if table_name.is_empty() {
             return None;
         }
@@ -20444,6 +20816,25 @@ impl EmbeddedDatabase {
     }
 
     fn validate_fast_insert_batch(&self, table_name: &str, schema: &Schema, prepared: &[(u64, Tuple)]) -> Result<()> {
+        self.validate_fast_insert_batch_inner(table_name, schema, prepared, false)
+    }
+
+    fn validate_fast_insert_batch_for_txn(
+        &self,
+        table_name: &str,
+        schema: &Schema,
+        prepared: &[(u64, Tuple)],
+    ) -> Result<()> {
+        self.validate_fast_insert_batch_inner(table_name, schema, prepared, true)
+    }
+
+    fn validate_fast_insert_batch_inner(
+        &self,
+        table_name: &str,
+        schema: &Schema,
+        prepared: &[(u64, Tuple)],
+        enforce_all_unique: bool,
+    ) -> Result<()> {
         if let Some((_, tuple)) = prepared.first() {
             if prepared.len() == 1 {
                 if let Err(e) = self
@@ -20508,13 +20899,17 @@ impl EmbeddedDatabase {
             .map_or(true, |len| len != 0);
 
         let mut form_keys = storage::index_form::FormBatchKeys::for_table(&self.storage, table_name);
-        if self
-            .storage
-            .art_indexes()
-            .all_unique_specs_enforced_by_art(table_name, schema, &unique_specs)
+        if (!enforce_all_unique || unique_specs.is_empty())
+            && self
+                .storage
+                .art_indexes()
+                .all_unique_specs_enforced_by_art(table_name, schema, &unique_specs)
         {
-            // Every plain PK/UNIQUE column set is enforced atomically pre-write by
-            // `BatchIndexClaim::acquire`; only validate partial/expression index forms here.
+            // Direct-write callers rely on `BatchIndexClaim::acquire` to enforce
+            // plain PK/UNIQUE column sets atomically pre-write; transactional
+            // batch callers pass `enforce_all_unique = true` whenever any plain
+            // PK/UNIQUE index exists, while tables without PK/UNIQUE only need
+            // partial/expression index form checks here.
             for (_, tuple) in prepared {
                 form_keys.admit(schema, tuple)?;
             }
@@ -20594,7 +20989,7 @@ impl EmbeddedDatabase {
 
         let prepared = self.prepare_fast_insert_batch(table_name, tuples, schema)?;
 
-        self.validate_fast_insert_batch(table_name, schema, &prepared)?;
+        self.validate_fast_insert_batch_for_txn(table_name, schema, &prepared)?;
 
         // R3.3: stage columnar side-data grouped by (column, batch) — one
         // staged read-modify-write per touched batch per statement instead of
@@ -20607,7 +21002,7 @@ impl EmbeddedDatabase {
 
         let mut ids = Vec::with_capacity(prepared.len());
         for (row_id, tuple) in prepared {
-            self.insert_prepared_tuple_in_transaction(table_name, row_id, tuple, schema, txn, true, false)?;
+            self.insert_prepared_tuple_in_transaction(table_name, row_id, tuple, schema, txn, false, false)?;
             ids.push(row_id);
         }
         if let Some(row_id) = ids.last() {
@@ -23465,6 +23860,52 @@ impl EmbeddedDatabase {
             }
         }
 
+        // Timestamp expressions (`CURRENT_TIMESTAMP`, `NOW()`) for fast INSERT parity.
+        if matches!(target_type, DataType::Timestamp | DataType::Timestamptz) {
+            if s.len() >= 17 && s.as_bytes().get(..17)?.eq_ignore_ascii_case(b"CURRENT_TIMESTAMP") {
+                let rest = s.get(17..)?;
+                if rest.is_empty() || rest.starts_with([',', ')', ' ', '\t', '\r', '\n']) {
+                    return Some((Value::Timestamp(chrono::Utc::now()), rest));
+                }
+            }
+            if s.len() >= 3 && s.as_bytes().get(..3)?.eq_ignore_ascii_case(b"NOW") {
+                let after_now = s.get(3..)?.trim_start();
+                if let Some(inside) = after_now.strip_prefix('(') {
+                    if let Some(rest) = inside.trim_start().strip_prefix(')') {
+                        if rest.is_empty() || rest.starts_with([',', ')', ' ', '\t', '\r', '\n']) {
+                            return Some((Value::Timestamp(chrono::Utc::now()), rest));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Parenthesized signed integer/numeric literal, e.g. `(-42)`.
+        if *first == b'(' {
+            if let Some(close) = s.find(')') {
+                let inner = s.get(1..close)?.trim();
+                if !inner.is_empty() && !inner.contains('(') && !inner.contains(',') && !inner.contains('\'') {
+                    let rest = s.get(close + 1..)?;
+                    if matches!(
+                        target_type,
+                        DataType::Int2
+                            | DataType::Int4
+                            | DataType::Int8
+                            | DataType::Float4
+                            | DataType::Float8
+                            | DataType::Numeric
+                    ) {
+                        if let Some((val, tail)) = Self::fast_parse_one_value(inner, target_type) {
+                            if tail.trim().is_empty() {
+                                return Some((val, rest));
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
         // Number: integer or float (possibly negative)
         if first.is_ascii_digit() || *first == b'-' || *first == b'+' || *first == b'.' {
             let end = s.find([',', ')', ' ']).unwrap_or(s.len());
@@ -25114,6 +25555,14 @@ impl EmbeddedDatabase {
         }
         if let Some(count) = self.try_handle_set_constraints(sql)? {
             return Ok((count, Vec::new()));
+        }
+        if params.is_empty() {
+            if let Some(count) = self.try_handle_vacuum_statement(sql)? {
+                return Ok((count, Vec::new()));
+            }
+            if let Some(count) = self.try_handle_analyze_statement(sql)? {
+                return Ok((count, Vec::new()));
+            }
         }
         let plan = self.parameterized_plan_cached(sql)?;
 
@@ -28240,6 +28689,11 @@ impl EmbeddedDatabase {
             return Ok(Vec::new());
         }
 
+        // Standard PostgreSQL ANALYZE / ANALYSE — command-tag-only, no rows.
+        if let Some(_count) = self.try_handle_analyze_statement(sql)? {
+            return Ok(Vec::new());
+        }
+
         // Priority #7: CREATE TABLESPACE accept-and-ignore no-op.
         if let Some(_count) = self.try_handle_create_tablespace_statement(sql)? {
             return Ok(Vec::new());
@@ -31034,6 +31488,9 @@ impl EmbeddedDatabase {
         if let Some(handled) = self.try_handle_session_synchronous_commit(session_id, sql)? {
             return Ok(handled);
         }
+        if let Some(handled) = self.try_handle_session_result_cache(session_id, sql)? {
+            return Ok(handled);
+        }
         if let Some(handled) = self.try_handle_session_fast_autocommit(session_id, sql)? {
             return Ok(handled);
         }
@@ -32150,6 +32607,44 @@ impl EmbeddedDatabase {
         }
     }
 
+    /// Set the session's per-session `result_cache` override (`None` inherits the server default).
+    pub fn set_session_result_cache(&self, session_id: crate::session::SessionId, value: Option<bool>) -> Result<()> {
+        let session_lock = self.session_manager.get_session(session_id)?;
+        let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+        scoped.set_result_cache_override(value);
+        Ok(())
+    }
+
+    /// Read the session's raw `result_cache` override (`None` = inherit server default).
+    pub fn session_result_cache_override(&self, session_id: crate::session::SessionId) -> Option<bool> {
+        let Ok(session_lock) = self.session_manager.get_session(session_id) else {
+            return None;
+        };
+        let val = session_lock.read().scoped.result_cache_override();
+        val
+    }
+
+    /// Read the session's effective `result_cache` state (`override` if set, else server default).
+    pub fn session_result_cache_effective(&self, session_id: crate::session::SessionId) -> bool {
+        let perf = &self.storage.config().performance;
+        let server_on = perf.result_cache_max_bytes != 0 && perf.result_cache_max_entry_bytes != 0;
+        self.session_result_cache_override(session_id).unwrap_or(server_on)
+    }
+
+    /// Intercept session `SET/RESET result_cache` and reject read-only `SET/RESET durable_commit`.
+    fn try_handle_session_result_cache(&self, session_id: crate::session::SessionId, sql: &str) -> Result<Option<u64>> {
+        if let Some(msg) = Self::readonly_durable_commit_error(sql) {
+            return Err(Error::query_execution(msg));
+        }
+        match Self::parse_result_cache_statement(sql)? {
+            Some(value) => {
+                self.set_session_result_cache(session_id, value)?;
+                Ok(Some(0))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Item 9: set the session's `helios.fast_autocommit` opt-in. When `true`,
     /// single-statement autocommit on this session commits non-blocking (see
     /// the field doc on [`crate::session::Session`]).
@@ -32461,12 +32956,20 @@ impl EmbeddedDatabase {
             return None;
         }
         let session_lock = self.session_manager.get_session(session_id).ok()?;
-        let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+        let (login_user, scoped) = {
+            let session = session_lock.read();
+            let login_user = match session.login_identity.as_ref() {
+                Some(name) if !name.is_empty() => Some(std::sync::Arc::clone(name)),
+                _ => None,
+            };
+            (login_user, std::sync::Arc::clone(&session.scoped))
+        };
         let ddl_guard = self.session_ddl_journal_bind_guard(session_id);
         if !scoped.on_branch_of(self.storage.instance_id()) && !scoped.holds_temp_tables() && ddl_guard.is_none() {
             return None;
         }
         Some(SessionCatalogProbeScope {
+            _identity: login_user.map(SessionLoginUserOverrideGuard::install),
             _scoped: SessionScopedStateGuard::install(scoped),
             _ddl_journal: ddl_guard,
         })
@@ -32489,6 +32992,7 @@ impl EmbeddedDatabase {
             None
         };
         SessionScopedStateGuard::install_if_absent(&self.embedded_scoped).map(|guard| SessionCatalogProbeScope {
+            _identity: None,
             _scoped: guard,
             _ddl_journal: ddl_guard,
         })
@@ -33132,6 +33636,9 @@ impl EmbeddedDatabase {
         if let Some(handled) = self.try_handle_session_synchronous_commit(session_id, sql)? {
             return Ok(handled);
         }
+        if let Some(handled) = self.try_handle_session_result_cache(session_id, sql)? {
+            return Ok(handled);
+        }
         if let Some(handled) = self.try_handle_session_fast_autocommit(session_id, sql)? {
             return Ok(handled);
         }
@@ -33444,6 +33951,9 @@ impl EmbeddedDatabase {
         if let Some(handled) = self.try_handle_session_synchronous_commit(session_id, sql)? {
             return Ok((handled, Vec::new()));
         }
+        if let Some(handled) = self.try_handle_session_result_cache(session_id, sql)? {
+            return Ok((handled, Vec::new()));
+        }
         if let Some(handled) = self.try_handle_session_search_path(session_id, sql)? {
             return Ok((handled, Vec::new()));
         }
@@ -33632,6 +34142,9 @@ impl EmbeddedDatabase {
         if let Some(handled) = self.try_handle_session_synchronous_commit(session_id, sql)? {
             return Ok((handled, Vec::new()));
         }
+        if let Some(handled) = self.try_handle_session_result_cache(session_id, sql)? {
+            return Ok((handled, Vec::new()));
+        }
         if let Some(handled) = self.try_handle_session_fast_autocommit(session_id, sql)? {
             return Ok((handled, Vec::new()));
         }
@@ -33791,6 +34304,9 @@ impl EmbeddedDatabase {
                 return self.handle_transaction_control_for_session(session_id, sql);
             }
             if let Some(handled) = self.try_handle_session_synchronous_commit(session_id, sql)? {
+                return Ok(handled);
+            }
+            if let Some(handled) = self.try_handle_session_result_cache(session_id, sql)? {
                 return Ok(handled);
             }
             if let Some(handled) = self.try_handle_session_fast_autocommit(session_id, sql)? {
@@ -34549,10 +35065,6 @@ impl EmbeddedDatabase {
         plan_override: Option<&PinnedPlan>,
         stmt_id: u64,
     ) -> Option<Result<u64>> {
-        let durable_default = !self.storage.config().storage.memory_only && self.storage.durable_commit_enabled();
-        if handles.1.durability_override().unwrap_or(durable_default) {
-            return None;
-        }
         let trimmed = sql.trim_start();
         let prefix = trimmed.as_bytes().get(..6)?;
         if !prefix.eq_ignore_ascii_case(b"UPDATE") {
@@ -34687,11 +35199,20 @@ impl EmbeddedDatabase {
                 &spec.schema,
                 generation,
                 &esc.affected_manual_indexes,
+                Some(&_table_hold),
             )
             .await
         {
             Ok(Some(count)) => {
                 if count > 0 {
+                    if let Err(e) = self
+                        .storage
+                        .durable_autocommit_barrier_async(handles.1.durability_override())
+                        .await
+                    {
+                        handles.1.note_fast_query_executed();
+                        return Some(Err(e));
+                    }
                     self.invalidate_result_cache_after_seqcst_write();
                     self.storage.increment_lsn();
                 }

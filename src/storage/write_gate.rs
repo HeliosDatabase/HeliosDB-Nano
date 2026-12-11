@@ -2799,7 +2799,7 @@ impl WriteGate {
         let applied = self.apply(db, batch, opts, floors, attempt);
         // Bumps what the frozen rows' readers cache, also after a failure: the
         // write may have reached RocksDB.
-        drop(work);
+        work.finish(applied.is_ok());
         drop(registry);
         applied
     }

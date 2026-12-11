@@ -16,40 +16,32 @@
 # ============================================================================
 # PROFILE (top-level key — must appear before any [section])
 # ============================================================================
-# Named settings bundle. One-line tradeoffs:
-# - "safe":     wal_sync_mode=sync, time_travel on — slowest writes, fsync per
-#               operation (the built-in defaults).
-# - "balanced": wal_sync_mode=group_commit, time_travel on — process-crash
-#               safe; a power loss can lose the last commit window.
-# - "fast":     group_commit, time_travel OFF, durable_commit off — fastest
-#               writes; no AS OF time-travel queries, power loss can lose
-#               recent commits.
-# - "fast_ingest": async WAL, time_travel OFF, durable_commit off, Lz4 SSTs and
-#               a larger cache — opt-in bulk-load bundle for REGENERABLE data.
-#               Everything "fast" gives up, plus a crash can lose more than the
-#               last commit window (async WAL).
-# - "agent":    wal_sync_mode=group_commit, time_travel on — for AI-agent
-#               workloads: branchable sandboxes (CREATE DATABASE BRANCH —
-#               branching is always available; AS OF branch anchors need
-#               time_travel), AS OF time-travel queries, and HNSW vector
-#               search, with group-commit throughput for chatty tool-call
-#               write patterns. Storage values match "balanced"; the named
-#               profile pins the agent feature bundle. See docs/llms.txt.
-# Precedence: a profile only fills in [storage] keys you do NOT set
-# explicitly below — explicit per-field values always win.
-# WHAT A PROFILE NEVER CHANGES: constraint enforcement. PRIMARY KEY, UNIQUE,
-# FOREIGN KEY and CHECK are enforced identically under every profile — what you
-# trade for speed is durability and history, never correctness. (Before the fix
-# noted in CHANGELOG "Unreleased", this was not true: with time_travel OFF —
-# i.e. under "fast" and "fast_ingest" — the storage engine's non-versioned
-# insert arm skipped the PK/UNIQUE check, so REST writes, dump RESTORE, the
-# protocol adapters and materialized-view refresh could persist duplicate
-# primary keys. SQL and wire clients were never affected.)
-# NOTE: none of the profiles force power-loss durable commits. If you need
-# commits to survive power loss (not just process crashes), also set
-# storage.durable_commit = true (available since v3.44.0; "safe" profile
-# users typically want this).
-# profile = "balanced"
+# Named workload deployment bundle (CLI `--profile`, env `HELIOSDB_PROFILE`, or TOML).
+# Run `heliosdb-nano config profiles` for exact values or `--toml <name>` for a snippet.
+# - "safe":       wal_sync_mode=sync, time_travel=on, durable_commit=true — strict
+#                 single-writer compliance durability.
+# - "oltp":       wal_sync_mode=group_commit, durable_commit=true, 1 GiB cache,
+#                 256 max_connections, result_cache=off — high-concurrency OLTP & pgbench.
+# - "balanced":   wal_sync_mode=group_commit, time_travel=on — preserves server/file durable_commit.
+# - "read_heavy"  (aliases: "read-heavy", "web"): group_commit, durable_commit=true,
+#                 2 GiB cache, 64 MiB result_cache (2 MiB max entry), 256 max_connections.
+# - "analytics"   (aliases: "olap", "htap"): group_commit, durable_commit=true,
+#                 2 GiB cache, 4 GiB join_memory_limit_mb, 8 bg jobs, 4 subcompactions.
+# - "vector"      (alias: "rag"): group_commit, durable_commit=true, 2 GiB cache,
+#                 hnsw_m=32, hnsw_ef_construction=400, enable_pq=true, 128 max_connections.
+# - "agent":      wal_sync_mode=group_commit, time_travel=on — AI-agent sandboxes
+#                 (AS OF branch anchors, AS OF reads, vector search, tool-call writes).
+# - "edge"        (aliases: "low_memory", "low-memory"): group_commit, durable_commit=true,
+#                 64 MiB cache, 16 MiB write buffer (2 max), 1 subcompaction, 24h
+#                 version_retention, 128 MiB join limit, 64 max_connections.
+# - "fast":       group_commit, time_travel OFF, durable_commit=false — crash-safe speed.
+# - "fast_ingest" (alias: "fast-ingest"): async WAL, time_travel OFF, durable_commit=false,
+#                 lz4, 2 GiB cache, 256 MiB write buffer, L0 trigger 16, 4 subcompactions,
+#                 plus code-index overrides for rebuildable bulk imports.
+# Precedence: CLI flags > explicit [storage]/[performance]/[server]/[vector] TOML keys >
+#             --profile / HELIOSDB_PROFILE / TOML profile > persistent server defaults.
+# WHAT A PROFILE NEVER CHANGES: constraint enforcement (PK, UNIQUE, FK, CHECK are invariant).
+# profile = "oltp"
 
 # ============================================================================
 # STORAGE CONFIGURATION

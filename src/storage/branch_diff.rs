@@ -214,7 +214,9 @@ impl StorageEngine {
                 crate::error::BRANCH_STATEMENT_UNSUPPORTED_MARKER
             )));
         }
-        let three_way = source_meta.parent_id == Some(target_meta.branch_id) && self.time_travel_enabled();
+        let three_way = source_meta.parent_id == Some(target_meta.branch_id)
+            && self.time_travel_enabled()
+            && source_meta.created_from_snapshot >= self.snapshot_manager().gc_low_watermark();
         let fork = source_meta.created_from_snapshot;
         let source_id = source_meta.branch_id;
 
@@ -270,7 +272,12 @@ impl StorageEngine {
                 continue;
             }
             let tombstones = self.branch_tombstone_row_ids(source_id, &table)?;
-            let base: Option<HashMap<u64, Tuple>> = if three_way {
+            let base: Option<HashMap<u64, Tuple>> = if three_way
+                && catalog
+                    .durable_table_layout(&table)?
+                    .and_then(|layout| layout.first_cut_after_versioned(fork))
+                    .is_none()
+            {
                 Some(
                     self.scan_table_at_snapshot(&table, fork)?
                         .into_iter()

@@ -122,7 +122,28 @@ fn parse_pk_select_shape(sql: &str) -> Option<(Option<Vec<&str>>, &str, &str, &s
         .get(from_pos + 4..)?
         .strip_prefix(char::is_whitespace)?
         .trim_start();
-    let (table_name, rest) = EmbeddedDatabase::fast_split_table_name(after_from)?;
+    let after_from_trimmed = after_from.trim_start();
+    let after_from_unqualified = if let Some(after_q) = after_from_trimmed.strip_prefix('"') {
+        if let Some(dot_rest) = after_q
+            .get(..8)
+            .filter(|p| p.eq_ignore_ascii_case("public\"."))
+            .and_then(|_| after_q.get(8..))
+        {
+            dot_rest.trim_start()
+        } else {
+            after_from_trimmed
+        }
+    } else if after_from_trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"public."))
+    {
+        after_from_trimmed.get(7..)?.trim_start()
+    } else {
+        after_from_trimmed
+    };
+    let (raw_table_name, rest) = EmbeddedDatabase::fast_split_table_name(after_from_unqualified)?;
+    let table_name = strip_ident_quotes(raw_table_name)?;
     if table_name.is_empty()
         || table_name.contains('.')
         || table_name.eq_ignore_ascii_case("pg_stat_activity")

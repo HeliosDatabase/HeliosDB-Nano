@@ -45,6 +45,90 @@ fn parse_signed_i64(s: &str) -> Option<i64> {
     t.parse::<i64>().ok()
 }
 
+/// Accept either a bare signed integer (`-42`) or one balanced parenthesized
+/// signed integer literal (`(-42)`), matching `pgbench -M simple` deltas.
+#[inline]
+fn parse_parenthesized_signed_i64(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Some(inner) = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        if inner.contains('(') || inner.contains(')') {
+            return None;
+        }
+        parse_signed_i64(inner)
+    } else {
+        parse_signed_i64(t)
+    }
+}
+
+fn split_top_level_values_args(values_inner: &str) -> Option<Vec<&str>> {
+    let mut args = Vec::with_capacity(6);
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut paren_depth = 0usize;
+    let bytes = values_inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = *bytes.get(i)?;
+        if in_quote {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_quote = true,
+                b'(' => paren_depth = paren_depth.saturating_add(1),
+                b')' => {
+                    if paren_depth == 0 {
+                        return None;
+                    }
+                    paren_depth -= 1;
+                }
+                b',' if paren_depth == 0 => {
+                    args.push(values_inner.get(start..i)?);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if in_quote || paren_depth != 0 {
+        return None;
+    }
+    args.push(values_inner.get(start..)?);
+    Some(args)
+}
+
+fn parse_single_quoted_literal(arg: &str) -> Option<String> {
+    let inner = arg.strip_prefix('\'')?.strip_suffix('\'')?;
+    if !inner.contains('\'') {
+        return Some(inner.to_string());
+    }
+    let bytes = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0usize;
+    let mut seg = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'\'') {
+            if bytes.get(i + 1) != Some(&b'\'') {
+                return None;
+            }
+            out.push_str(inner.get(seg..i)?);
+            out.push('\'');
+            i += 2;
+            seg = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(inner.get(seg..)?);
+    Some(out)
+}
+
 #[inline]
 fn is_valid_simple_ident_token(tok: &str) -> bool {
     let t = tok.trim();
@@ -170,7 +254,7 @@ fn parse_update_pk_literals(sql: &str) -> Option<(String, [Value; 2])> {
         return None;
     }
     let set_body = after_set.get(..where_start)?.trim();
-    if set_body.is_empty() || set_body.contains(',') || set_body.contains('(') || set_body.contains(')') {
+    if set_body.is_empty() || set_body.contains(',') {
         return None;
     }
     let (lhs_col, rhs_expr) = set_body.split_once('=')?;
@@ -183,7 +267,7 @@ fn parse_update_pk_literals(sql: &str) -> Option<(String, [Value; 2])> {
         return None;
     }
 
-    let (rhs_template, val1) = if let Some(v) = parse_signed_i64(rhs_expr) {
+    let (rhs_template, val1) = if let Some(v) = parse_parenthesized_signed_i64(rhs_expr) {
         ("$1".to_string(), int_to_value(v))
     } else {
         let rhs_bytes = rhs_expr.as_bytes();
@@ -205,7 +289,7 @@ fn parse_update_pk_literals(sql: &str) -> Option<(String, [Value; 2])> {
         if op_byte != b'+' && op_byte != b'-' {
             return None;
         }
-        let delta = parse_signed_i64(std::str::from_utf8(op_rest).ok()?)?;
+        let delta = parse_parenthesized_signed_i64(std::str::from_utf8(op_rest).ok()?)?;
         let op_char = if op_byte == b'+' { '+' } else { '-' };
         (format!("{col_ref} {op_char} $1"), int_to_value(delta))
     };
@@ -241,17 +325,10 @@ fn is_now_call(arg: &str) -> bool {
 }
 
 fn parse_insert_simple_literals(sql: &str) -> Option<(String, Vec<Value>)> {
-    if sql.contains('\'') || sql.len() < 20 || !sql.as_bytes().get(..6)?.eq_ignore_ascii_case(b"INSERT") {
+    if sql.len() < 20 || !sql.as_bytes().get(..6)?.eq_ignore_ascii_case(b"INSERT") {
         return None;
     }
     if !sql.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace) {
-        return None;
-    }
-    if EmbeddedDatabase::contains_sql_keyword(sql, b"RETURNING")
-        || EmbeddedDatabase::contains_sql_keyword(sql, b"ON")
-        || EmbeddedDatabase::contains_sql_keyword(sql, b"SELECT")
-        || EmbeddedDatabase::contains_sql_keyword(sql, b"DEFAULT")
-    {
         return None;
     }
     let after_insert = sql.get(6..)?.trim_start();
@@ -269,6 +346,14 @@ fn parse_insert_simple_literals(sql: &str) -> Option<(String, Vec<Value>)> {
     let rest = after_into.get(table_end..)?.trim_start();
     let (col_clause, after_cols) = if rest.starts_with('(') {
         let close = rest.find(')')?;
+        let col_body = rest.get(1..close)?;
+        if col_body.contains('\'')
+            || col_body
+                .split(',')
+                .any(|c| !is_valid_simple_ident_token(c))
+        {
+            return None;
+        }
         (Some(rest.get(..=close)?), rest.get(close + 1..)?.trim_start())
     } else {
         (None, rest)
@@ -279,7 +364,40 @@ fn parse_insert_simple_literals(sql: &str) -> Option<(String, Vec<Value>)> {
     }
     let after_values = after_cols.get(val_end..)?.trim_start();
     let values_inner_all = after_values.strip_prefix('(')?;
-    let last_close = values_inner_all.rfind(')')?;
+
+    // Walk to matching closing ')' outside quotes; anything after it rejects ON CONFLICT / RETURNING / multi-row.
+    let inner_bytes = values_inner_all.as_bytes();
+    let mut in_quote = false;
+    let mut paren_depth = 1usize;
+    let mut i = 0usize;
+    let mut close_idx = None;
+    while i < inner_bytes.len() {
+        let b = *inner_bytes.get(i)?;
+        if in_quote {
+            if b == b'\'' {
+                if inner_bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_quote = true,
+                b'(' => paren_depth += 1,
+                b')' => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        close_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let last_close = close_idx?;
     if !values_inner_all.get(last_close + 1..)?.trim().is_empty() {
         return None;
     }
@@ -297,9 +415,10 @@ fn parse_insert_simple_literals(sql: &str) -> Option<(String, Vec<Value>)> {
     }
     template.push_str(" VALUES (");
 
-    let mut params = Vec::with_capacity(6);
+    let args = split_top_level_values_args(values_inner)?;
+    let mut params = Vec::with_capacity(args.len());
     let mut itoa_buf = itoa::Buffer::new();
-    for (idx, raw_arg) in values_inner.split(',').enumerate() {
+    for (idx, raw_arg) in args.into_iter().enumerate() {
         if idx > 0 {
             template.push_str(", ");
         }
@@ -307,7 +426,16 @@ fn parse_insert_simple_literals(sql: &str) -> Option<(String, Vec<Value>)> {
         if arg.is_empty() {
             return None;
         }
-        if let Some(v) = parse_signed_i64(arg) {
+        if arg.starts_with('\'') {
+            let text = parse_single_quoted_literal(arg)?;
+            params.push(Value::String(text));
+            template.push('$');
+            template.push_str(itoa_buf.format(params.len()));
+        } else if arg.eq_ignore_ascii_case("NULL") {
+            params.push(Value::Null);
+            template.push('$');
+            template.push_str(itoa_buf.format(params.len()));
+        } else if let Some(v) = parse_parenthesized_signed_i64(arg) {
             params.push(int_to_value(v));
             template.push('$');
             template.push_str(itoa_buf.format(params.len()));

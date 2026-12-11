@@ -762,6 +762,14 @@ pub enum LogicalPlan {
         if_exists: bool,
     },
 
+    /// Action for `ALTER [DATABASE] BRANCH <name> ...`
+    AlterBranch {
+        /// Branch name
+        branch_name: String,
+        /// Operation to apply (`DETACH ...` or `SET (...)`)
+        action: AlterBranchAction,
+    },
+
     /// Merge a branch into another
     MergeBranch {
         /// Source branch
@@ -2527,7 +2535,18 @@ pub enum QuantizationType {
     Auto,
 }
 
-/// Branch creation options
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AlterBranchAction {
+    /// Background (or synchronous with `wait = true`) full isolation of tables onto the branch.
+    Detach {
+        tables: Option<Vec<String>>,
+        wait: bool,
+    },
+    /// Online option/mode update (`ALTER BRANCH <name> SET (<k> = <v>, ...)`).
+    Set(Vec<BranchOption>),
+}
+
+/// Branch creation/configuration options
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BranchOption {
     /// replication_factor = 3
@@ -2654,6 +2673,7 @@ impl LogicalPlan {
             Self::With { .. } => "CTE",
             Self::Truncate { .. } | Self::TruncateTables { .. } => "Truncate",
             Self::CreateBranch { .. } => "CreateBranch",
+            Self::AlterBranch { .. } => "AlterBranch",
             Self::MergeBranch { .. } => "MergeBranch",
             Self::MergeInto { .. } => "MergeInto",
             Self::SystemView { .. } => "SystemView",
@@ -2829,8 +2849,8 @@ impl LogicalPlan {
                 // CreateBranch doesn't have output schema
                 Arc::new(Schema { columns: vec![] })
             }
-            LogicalPlan::DropBranch { .. } => {
-                // DropBranch doesn't have output schema
+            LogicalPlan::DropBranch { .. } | LogicalPlan::AlterBranch { .. } => {
+                // DropBranch / AlterBranch don't have output schema
                 Arc::new(Schema { columns: vec![] })
             }
             LogicalPlan::MergeBranch { .. } => {
@@ -2842,65 +2862,32 @@ impl LogicalPlan {
                 Arc::new(Schema { columns: vec![] })
             }
             LogicalPlan::ShowBranches => {
-                // ShowBranches returns a table with branch information
+                // ShowBranches returns a table with branch metadata + live/HWM storage telemetry
                 use crate::DataType;
+                let col = |name: &str, data_type: DataType, nullable: bool| crate::Column {
+                    name: name.to_string(),
+                    data_type,
+                    nullable,
+                    primary_key: false,
+                    source_table: None,
+                    source_table_name: None,
+                    default_expr: None,
+                    unique: false,
+                    storage_mode: Default::default(),
+                };
                 Arc::new(Schema {
                     columns: vec![
-                        crate::Column {
-                            name: "branch_name".to_string(),
-                            data_type: DataType::Text,
-                            nullable: false,
-                            primary_key: false,
-                            source_table: None,
-                            source_table_name: None,
-                            default_expr: None,
-                            unique: false,
-                            storage_mode: Default::default(),
-                        },
-                        crate::Column {
-                            name: "branch_id".to_string(),
-                            data_type: DataType::Int8,
-                            nullable: false,
-                            primary_key: false,
-                            source_table: None,
-                            source_table_name: None,
-                            default_expr: None,
-                            unique: false,
-                            storage_mode: Default::default(),
-                        },
-                        crate::Column {
-                            name: "parent_branch".to_string(),
-                            data_type: DataType::Text,
-                            nullable: true,
-                            primary_key: false,
-                            source_table: None,
-                            source_table_name: None,
-                            default_expr: None,
-                            unique: false,
-                            storage_mode: Default::default(),
-                        },
-                        crate::Column {
-                            name: "created_at".to_string(),
-                            data_type: DataType::Timestamp,
-                            nullable: false,
-                            primary_key: false,
-                            source_table: None,
-                            source_table_name: None,
-                            default_expr: None,
-                            unique: false,
-                            storage_mode: Default::default(),
-                        },
-                        crate::Column {
-                            name: "state".to_string(),
-                            data_type: DataType::Text,
-                            nullable: false,
-                            primary_key: false,
-                            source_table: None,
-                            source_table_name: None,
-                            default_expr: None,
-                            unique: false,
-                            storage_mode: Default::default(),
-                        },
+                        col("branch_name", DataType::Text, false),
+                        col("branch_id", DataType::Int8, false),
+                        col("parent_branch", DataType::Text, true),
+                        col("created_at", DataType::Timestamp, true),
+                        col("state", DataType::Text, false),
+                        col("branch_mode", DataType::Text, false),
+                        col("storage_status", DataType::Text, false),
+                        col("live_bytes", DataType::Int8, false),
+                        col("delta_bytes", DataType::Int8, true),
+                        col("hwm_bytes", DataType::Int8, false),
+                        col("modified_rows", DataType::Int8, true),
                     ],
                 })
             }

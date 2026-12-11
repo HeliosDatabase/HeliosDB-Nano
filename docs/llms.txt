@@ -63,18 +63,22 @@ db.execute("CREATE TABLE t (id SERIAL PRIMARY KEY, x TEXT)")?;
 let rows = db.query("SELECT * FROM t WHERE x = $1", &["a".into()])?;
 ```
 
-## Agent profile
+## Workload & agent profiles
 
 ```toml
-# config.toml — pass via: heliosdb-nano start --config config.toml
+# config.toml — or pass --profile <name> / HELIOSDB_PROFILE=<name>
 profile = "agent"   # group_commit WAL + time-travel ON: branch sandboxes,
                     # AS OF queries, and HNSW vector search guaranteed enabled
 ```
 
-Other profiles: `safe` (fsync everything), `balanced`, `fast` (no time-travel).
-A profile only fills in `[storage]` keys you do not set explicitly; add
-`durable_commit = true` if commits must survive power loss (not just crashes).
-See config.example.toml for every section.
+All 10 profiles (`heliosdb-nano config profiles`):
+`safe` (default persistent: `sync` WAL, `durable_commit=on`), `oltp` (`group_commit`,
+`1 GiB` cache, `256` conns), `balanced`, `read_heavy` (`read-heavy`, `web`: `64 MiB`
+`result_cache`), `analytics` (`olap`, `htap`: `4 GiB` join mem), `vector` (`rag`:
+`hnsw_m=32`, `ef=400`), `agent`, `edge` (`low_memory`, `low-memory`: `64 MiB` cache,
+`24h` retention), `fast` (`durable_commit=off`), and `fast_ingest` (`fast-ingest`:
+`async` WAL, `lz4`). Explicit TOML keys and CLI flags override profiles.
+See `docs/guides/deployment-profiles.md` and `config.example.toml`.
 
 ## MCP — the canonical agent path
 
@@ -263,10 +267,18 @@ care about. A later anchor is refused too if a row's last version at it is from 
 changed since. For such a statement run before 4.42.0 no record exists and it is not refused: the rows read by
 position, wrongly. `ADD COLUMN` and a table dropped or created since are fine, and `AS OF NOW` always works.
 
-Cost per row written, per live child of the level written: one or two point reads, on every write of the row,
-plus a read and two keys the first time. So keep few branches live: 100 live branches of main made a primary-key
-`UPDATE` about 16 times slower. With none, one atomic load per write. Separately, `DELETE` with time travel on now
-writes a delete event per row, branch or no branch, so `AS OF` can return it.
+Write cost on `main` with live branches: under `time_travel_enabled = true` (default, including `profile = "agent"`),
+`CREATE BRANCH … FROM main [AS OF NOW]` pins an MVCC fork timestamp (`~0.45 ms`) with ZERO write-gate hook overhead on
+`main` — `main` sustains `~1.00×` full OLTP throughput (`~62.7k TPS` at `c=8`) across `0, 1, 10, 100+` concurrent live
+branches (no Dolt-style Merkle write tax on `main`, no per-branch cloud compute VMs). Before `VersionGc` advances past a
+branch's fork point or `main` runs `DROP`/`RENAME TABLE`, only the post-fork delta is lazily materialized into the branch
+overlay (`DROP`/`RENAME TABLE` isolates only the affected table per-table on `SOFT`/`ADAPTIVE` branches); sub-branches and `time_travel_enabled = false` use cached copy-on-write with partitioned SST Ribbon filters.
+Separately, `DELETE` with time travel on records a delete event per row, branch or no branch, so `AS OF` can return it.
+
+5 selectable storage modes (zero server restart; see `docs/guides/branching-modes.md` & `docs/guides/branching-comparison.md`):
+- `CREATE [SOFT | HARD | EAGER | ADAPTIVE | EPHEMERAL] [DATABASE] BRANCH ... [WITH (...)]` (`SOFT`/`mvcc` default; `HARD`/`detached` runs background throttled full copy to `bfrz:` while keeping `hdb_branch_diff` and 3-way `MERGE BRANCH`; `ADAPTIVE` hydrates individual tables in background when scans hit `>= hydrate_threshold_rows`; `EAGER`/`eager_cow` is automatic fallback when `time_travel_enabled = false`; `EPHEMERAL` sets default TTL via `[storage].branch_ephemeral_default_ttl` and fails closed `55000` with 0 rescue bytes if `VersionGc` passes fork horizon).
+- Online control: `ALTER [DATABASE] BRANCH <name> DETACH [TABLE t1, t2] [WAIT]`, `ALTER [DATABASE] BRANCH <name> SET (...)`, `SET branch_mode = '...'` (`SHOW branch_mode`, `RESET branch_mode`), `[storage]` keys (`branch_mode`, `branch_hydrate_threshold_rows`, `branch_detach_rate_limit_mb_sec`, `branch_hwm_interval_secs`, `branch_ephemeral_default_ttl`).
+- Storage telemetry on `SHOW BRANCHES` & `hdb_branches`: `branch_mode`, `storage_status`, query-time `live_bytes`, `delta_bytes`, `frozen_bytes`, `modified_rows`, and durable background + persistent peak `hwm_bytes`.
 
 > MERGE — three-way into main. `SELECT * FROM hdb_branch_diff('x', 'main')` lists the rows
 > the branch changed, with the row at the fork point, the branch's and main's, and whether it

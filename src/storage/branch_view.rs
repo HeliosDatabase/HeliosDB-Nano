@@ -453,11 +453,24 @@ fn current_generation(engine: u64, level: u64, table: &str) -> u64 {
         .map_or(0, |generation| *generation)
 }
 
+static BRANCH_LEVEL_GENS: LazyLock<DashMap<(u64, u64), u64>> = LazyLock::new(DashMap::new);
+
+/// Monotonic write generation across all tables for `(engine, level)` (used to invalidate
+/// ad-hoc branch telemetry & HWM caches without locking table maps).
+pub(super) fn branch_level_write_gen(engine: u64, level: u64) -> u64 {
+    BRANCH_LEVEL_GENS
+        .get(&(engine, level))
+        .map_or(0, |generation| *generation)
+}
+
 /// Bump the write generation of `table` on `level` (and return the new
 /// value) — for every writer that makes branch overlay writes visible outside
 /// the view's own bookkeeping (MERGE into a branch; phase B4's freeze hook, for
 /// every child level it writes).
 pub fn bump_write_generation(engine: u64, level: u64, table: &str) -> u64 {
+    let mut level_gen = BRANCH_LEVEL_GENS.entry((engine, level)).or_insert(0);
+    *level_gen += 1;
+    drop(level_gen);
     let mut generation = GENERATIONS.entry((engine, level, table.to_string())).or_insert(0);
     *generation += 1;
     *generation
@@ -467,6 +480,7 @@ pub fn bump_write_generation(engine: u64, level: u64, table: &str) -> u64 {
 /// long-lived server does not keep an entry per branch it ever had. A level's id is
 /// never reused.
 pub fn forget_level(engine: u64, level: u64) {
+    BRANCH_LEVEL_GENS.remove(&(engine, level));
     GENERATIONS.retain(|(owner, cached_level, _), _| !(*owner == engine && *cached_level == level));
     let mut cache = COMMITTED.lock();
     let gone: Vec<CommittedKey> = cache
@@ -816,6 +830,7 @@ pub struct BranchStagedWrites {
     tables: HashMap<GenerationKey, RowSet>,
     /// Every (level, table) this transaction ever staged a write for.
     touched: HashSet<GenerationKey>,
+    freeze: Option<Arc<super::branch_freeze::BranchFreeze>>,
     /// Set by ROLLBACK TO SAVEPOINT: `tables` was cleared, and a table is
     /// rebuilt from the write set on its next use (`fresh` lists the rebuilt).
     stale: bool,
@@ -858,6 +873,9 @@ impl BranchStagedWrites {
                 continue;
             }
             if let Some(set) = self.tables.get(key) {
+                if let Some(freeze) = &self.freeze {
+                    freeze.note_rows_present(*level, table, set.rows.keys().copied());
+                }
                 fast_forward(
                     *engine,
                     *level,
@@ -888,6 +906,7 @@ struct MainMemoKey {
     table: String,
     /// Sorted column positions.
     positions: Vec<usize>,
+    fork_ts: Option<u64>,
 }
 
 type MainMemo = HashMap<MainMemoKey, HashMap<Vec<u8>, Vec<Tuple>>>;
@@ -1505,10 +1524,147 @@ impl<'a> BranchView<'a> {
         })
     }
 
+    fn mvcc_main_fork_ts(&self) -> Option<u64> {
+        if self.branch_id == super::branch_freeze::MAIN_LEVEL {
+            return None;
+        }
+        let root = *self
+            .chain
+            .iter()
+            .find(|&&lvl| lvl != super::branch_freeze::MAIN_LEVEL)?;
+        if let Some(freeze) = self.engine.branch_freeze() {
+            return freeze.root_mvcc_fork_ts(root);
+        }
+        self.engine
+            .branch_manager()
+            .and_then(|mgr| mgr.branch_mvcc_fork_ts(root, self.engine.time_travel_enabled()))
+    }
+
+    fn main_row_at_fork(&self, table: &str, row_id: u64, schema: &Schema, fork_ts: u64) -> Result<Option<Tuple>> {
+        let Some(mut tuple) = self.engine.snapshot_manager().read_row_tuple_at_snapshot_until(
+            table,
+            row_id,
+            fork_ts,
+            fork_ts,
+            Some(schema),
+        )?
+        else {
+            return Ok(None);
+        };
+        tuple.row_id = Some(row_id);
+        tuple.branch_id = None;
+        self.shape_row(table, schema.columns.len(), &mut tuple)?;
+        Ok(Some(tuple))
+    }
+
+    fn scan_main_at_fork(&self, table: &str, schema: &Schema, fork_ts: u64) -> Result<MainScan> {
+        self.engine.check_table_readable(table)?;
+        if self.engine.table_unchanged_since(table, fork_ts) {
+            self.engine.maybe_enqueue_adaptive_hydration(self.branch_id, table, 0);
+            let missing = self.missing_values(table)?;
+            if let Ok(rows) = self
+                .engine
+                .scan_table_with_schema_shaped_by(table, schema, missing.as_deref())
+            {
+                if self.engine.table_unchanged_since(table, fork_ts) {
+                    return Ok(MainScan {
+                        rows,
+                        ..MainScan::default()
+                    });
+                }
+            }
+        }
+        let snapshots = self.engine.snapshot_manager();
+        let layout_ok = snapshots
+            .table_layout(table)?
+            .is_none_or(|layout| layout.newest() <= fork_ts);
+        if !snapshots.table_has_copy_markers(table) && layout_ok {
+            let mut by_row = std::collections::BTreeMap::new();
+            let mut failures = std::collections::BTreeMap::new();
+            let prefix = format!("data:{table}:");
+            self.for_each_with_prefix(prefix.as_bytes(), |key, raw| {
+                let Some(row_id) = StorageEngine::parse_row_id_after_prefix(key, prefix.len()) else {
+                    return Ok(());
+                };
+                match self.decode_main_row(table, key, raw, row_id, schema) {
+                    Ok(tuple) => {
+                        by_row.insert(row_id, tuple);
+                    }
+                    Err(error) => match self.main_row_at_fork(table, row_id, schema, fork_ts) {
+                        Ok(Some(tuple)) => {
+                            by_row.insert(row_id, tuple);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            failures.insert(row_id, error);
+                        }
+                    },
+                }
+                Ok(())
+            })?;
+            // Must run AFTER scanning `data:` so every post-`fork_ts` write observed
+            // in `data:` already has its `v_idx:` entry visible here.
+            let changes = snapshots.changes_since_snapshot(table, fork_ts)?;
+            let changed_count = changes.len();
+            for (row_id, existed_at) in changes {
+                failures.remove(&row_id);
+                if !existed_at {
+                    by_row.remove(&row_id);
+                    continue;
+                }
+                match self.main_row_at_fork(table, row_id, schema, fork_ts) {
+                    Ok(Some(tuple)) => {
+                        by_row.insert(row_id, tuple);
+                    }
+                    Ok(None) => {
+                        by_row.remove(&row_id);
+                    }
+                    Err(error) => {
+                        by_row.remove(&row_id);
+                        failures.insert(row_id, error);
+                    }
+                }
+            }
+            self.engine
+                .maybe_enqueue_adaptive_hydration(self.branch_id, table, changed_count);
+            return Ok(MainScan {
+                rows: by_row.into_values().collect(),
+                failures,
+            });
+        }
+        let mut seen_rows = std::collections::BTreeSet::new();
+        let prefix = format!("data:{table}:");
+        self.for_each_with_prefix(prefix.as_bytes(), |key, _| {
+            if let Some(row_id) = StorageEngine::parse_row_id_after_prefix(key, prefix.len()) {
+                seen_rows.insert(row_id);
+            }
+            Ok(())
+        })?;
+        let deleted_after = snapshots.rows_deleted_after(table, fork_ts)?;
+        let changed_estimate = deleted_after.len();
+        seen_rows.extend(deleted_after);
+        let mut scan = MainScan::default();
+        for row_id in seen_rows {
+            match self.main_row_at_fork(table, row_id, schema, fork_ts) {
+                Ok(Some(tuple)) => scan.rows.push(tuple),
+                Ok(None) => {}
+                Err(error) => {
+                    scan.failures.insert(row_id, error);
+                }
+            }
+        }
+        self.engine
+            .maybe_enqueue_adaptive_hydration(self.branch_id, table, changed_estimate);
+        Ok(scan)
+    }
+
     /// Main's committed rows of `table`, decoded as main's scan decodes them and shaped
     /// by this view's funnel (phase B4 with spec R5.2: a frozen record's missing values,
     /// not main's current ones, which may have moved or gone since).
     fn scan_main(&self, table: &str, schema: &Schema) -> Result<MainScan> {
+        if let Some(fork_ts) = self.mvcc_main_fork_ts() {
+            return self.scan_main_at_fork(table, schema, fork_ts);
+        }
         let missing = self.missing_values(table)?;
         match self
             .engine
@@ -1921,7 +2077,11 @@ impl<'a> BranchView<'a> {
         schema: &Schema,
         first_level: usize,
     ) -> Result<Option<Tuple>> {
-        let row = self.main_row(table, row_id, schema);
+        let row = if let Some(fork_ts) = self.mvcc_main_fork_ts() {
+            self.main_row_at_fork(table, row_id, schema, fork_ts)
+        } else {
+            self.main_row(table, row_id, schema)
+        };
         if self.engine.branch_reads_may_race() || row.is_err() {
             let width = schema.columns.len();
             for &level in self.chain.iter().skip(first_level).rev() {
@@ -2015,6 +2175,7 @@ impl<'a> BranchView<'a> {
             engine: self.engine_id(),
             table: table.to_string(),
             positions: sorted_positions.to_vec(),
+            fork_ts: self.mvcc_main_fork_ts(),
         };
         // Outer `None`: no statement scope; inner `None`: not built yet.
         #[allow(clippy::option_option)]
@@ -2095,13 +2256,31 @@ impl<'a> BranchView<'a> {
         sorted_positions: &[usize],
         encoded: &[u8],
     ) -> Result<MainCandidates> {
+        let fork_ts = self.mvcc_main_fork_ts();
+        let inherited = fork_ts.is_none()
+            || matches!(
+                self.engine.resolve_branch_table(&self.chain, table)?,
+                super::branch_catalog::BranchTableResolution::Inherited
+            );
         let art = self.engine.art_indexes();
-        if !self.engine.has_uncommitted_index_removals_for_table(table) {
+        if inherited && !self.engine.has_uncommitted_index_removals_for_table(table) {
             if let Some((index_name, index_columns)) = art.index_covering_columns(table, columns) {
                 let ordered = reorder_values(columns, key, &index_columns)
                     .ok_or_else(|| Error::internal("index columns do not match the probed columns"))?;
-                let ids = art.index_get_all(&index_name, &ArtIndexManager::encode_key(&ordered));
-                if !self.engine.has_uncommitted_index_removals_for_table(table) {
+                let unchanged_before = fork_ts.is_some_and(|ts| self.engine.table_unchanged_since(table, ts));
+                let mut ids = art.index_get_all(&index_name, &ArtIndexManager::encode_key(&ordered));
+                let extra_ok = match fork_ts {
+                    Some(ts) if unchanged_before && self.engine.table_unchanged_since(table, ts) => true,
+                    Some(ts) => match self.engine.snapshot_manager().rows_modified_after(table, ts, 1024)? {
+                        Some(modified) => {
+                            ids.extend(modified);
+                            true
+                        }
+                        None => false,
+                    },
+                    None => true,
+                };
+                if extra_ok && !self.engine.has_uncommitted_index_removals_for_table(table) {
                     return Ok(MainCandidates::Ids(ids));
                 }
             }
@@ -2486,10 +2665,17 @@ impl<'a> BranchView<'a> {
         table: &str,
         writes: impl IntoIterator<Item = (u64, Option<&'t Tuple>)>,
     ) -> Result<()> {
+        let items: Vec<(u64, Option<&'t Tuple>)> = writes.into_iter().collect();
+        if let Some(freeze) = self.engine.branch_freeze() {
+            freeze.note_rows_present(self.branch_id, table, items.iter().map(|(row_id, _)| *row_id));
+        }
         let engine = self.engine_id();
         let generation = bump_write_generation(engine, self.branch_id, table);
-        fast_forward(engine, self.branch_id, table, generation, writes);
+        fast_forward(engine, self.branch_id, table, generation, items);
         if !self.defer_durability {
+            if let Some(mgr) = self.engine.branch_manager() {
+                mgr.record_branch_commit(self.branch_id);
+            }
             self.engine.durable_autocommit_barrier()?;
         }
         Ok(())
@@ -2566,6 +2752,9 @@ impl<'a> BranchView<'a> {
                 }
                 let key: GenerationKey = (self.engine_id(), self.branch_id, table.to_string());
                 let mut staged = txn.branch_staged();
+                if staged.freeze.is_none() {
+                    staged.freeze = self.engine.branch_freeze().cloned();
+                }
                 if staged.touched.insert(key.clone()) {
                     staged.tokens.push(PendingWriteToken::new(key.clone()));
                 }
@@ -2839,6 +3028,18 @@ impl<'a> BranchView<'a> {
         record: &super::branch_catalog::BranchTableRecord,
         backfill: &dyn Fn() -> Result<Vec<Value>>,
     ) -> Result<u64> {
+        self.materialize_with_rate_limit(table, current, record, backfill, 0)
+    }
+
+    /// Chunked materialization with optional throughput cap in bytes per second (`0` = unlimited).
+    pub(crate) fn materialize_with_rate_limit(
+        &self,
+        table: &str,
+        current: &Schema,
+        record: &super::branch_catalog::BranchTableRecord,
+        backfill: &dyn Fn() -> Result<Vec<Value>>,
+        rate_limit_bytes_per_sec: u64,
+    ) -> Result<u64> {
         let level = self.branch_id;
         let width = current.columns.len();
         let scope = self.scope(table)?;
@@ -2849,7 +3050,11 @@ impl<'a> BranchView<'a> {
         // Phase B4, in this order: a parent's write the iterator sees brought its copy
         // of the old row to this level before the overlay below is read, and one it
         // does not see is a row this rewrites as what it read, which is that copy.
-        let main_rows = scope.include_main.then(|| {
+        let mvcc_scan = match scope.include_main.then(|| self.mvcc_main_fork_ts()).flatten() {
+            Some(fork_ts) => Some(self.scan_main_at_fork(table, current, fork_ts)?),
+            None => None,
+        };
+        let main_rows = (scope.include_main && mvcc_scan.is_none()).then(|| {
             let prefix = format!("data:{table}:");
             self.engine.db.iterator_opt(
                 IteratorMode::From(prefix.as_bytes(), Direction::Forward),
@@ -2897,14 +3102,38 @@ impl<'a> BranchView<'a> {
             written += 1;
             in_batch += 1;
             if in_batch >= materialize_chunk_rows() || copies.size_in_bytes() >= MATERIALIZE_CHUNK_BYTES {
+                let bytes = copies.size_in_bytes();
                 self.engine.write_batch_through_gate(std::mem::take(&mut copies))?;
                 self.engine
                     .merge_failpoint_tick(super::branch_catalog::MergeFailSite::Materialize)?;
                 in_batch = 0;
+                if rate_limit_bytes_per_sec > 0 && bytes > 0 {
+                    let sleep_us = (bytes as u128).saturating_mul(1_000_000) / (rate_limit_bytes_per_sec as u128).max(1);
+                    if sleep_us > 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(
+                            u64::try_from(sleep_us.min(250_000)).unwrap_or(250_000),
+                        ));
+                    }
+                }
             }
             Ok(())
         };
-        if let Some(main_rows) = main_rows {
+        if let Some(scanned) = mvcc_scan {
+            for (row_id, error) in scanned.failures {
+                if !overlay.contains_key(&row_id) {
+                    return Err(error);
+                }
+            }
+            for tuple in scanned.rows {
+                let Some(row_id) = tuple.row_id else {
+                    continue;
+                };
+                if overlay.contains_key(&row_id) {
+                    continue;
+                }
+                emit_copy(row_id, tuple.values)?;
+            }
+        } else if let Some(main_rows) = main_rows {
             let prefix = format!("data:{table}:");
             for item in main_rows {
                 let (key, raw) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
@@ -3461,7 +3690,9 @@ mod tests {
     /// Its old logical copy must win even if decoding current main now errors.
     #[test]
     fn a_point_read_rechecks_its_frozen_copy_after_a_racing_sidecar_move_error() {
-        let engine = Arc::new(engine());
+        let mut config = Config::in_memory();
+        config.storage.time_travel_enabled = false;
+        let engine = Arc::new(StorageEngine::open_in_memory(&config).unwrap());
         let mut before = schema();
         before.columns[1].storage_mode = crate::ColumnStorageMode::Dictionary;
         engine.catalog().create_table("t", before.clone()).unwrap();
@@ -3517,6 +3748,51 @@ mod tests {
         assert!(child
             .rows_with_key(None, "t", &before, &key, &[Value::String("absent".into())])
             .is_err());
+    }
+
+    #[test]
+    fn mvcc_branch_point_read_survives_a_racing_sidecar_move_without_frozen_copy() {
+        let engine = Arc::new(engine());
+        let mut before = schema();
+        before.columns[1].storage_mode = crate::ColumnStorageMode::Dictionary;
+        engine.catalog().create_table("t", before.clone()).unwrap();
+        assert_eq!(engine.insert_tuple_versioned("t", row(1, "old")).unwrap(), 1);
+        let raw = engine.db().get(b"data:t:1").unwrap().unwrap();
+        let level = engine.create_branch("child", Some("main"), Default::default()).unwrap();
+        let writer = Arc::clone(&engine);
+        let mut after = before.clone();
+        after.columns[1].name = "moved".into();
+        AFTER_OWN_ENTRY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let dictionary = writer
+                    .db()
+                    .get(b"dict:t:v")
+                    .unwrap()
+                    .expect("original dictionary is durable");
+                let mut batch = WriteBatch::default();
+                batch.put(b"data:t:1", raw);
+                batch.put(b"meta:table:t", bincode::serialize(&after).unwrap());
+                batch.delete(b"dict:t:v");
+                batch.put(b"dict:t:moved", dictionary);
+                writer.write_batch_through_gate(batch).unwrap();
+                writer
+                    .dictionary_manager()
+                    .forget_column_renames("t", &[("v".into(), "moved".into())]);
+            }));
+        });
+        let child = BranchView::for_chain(&engine, "child", vec![level]).unwrap();
+        let found = child
+            .get(None, "t", 1, &before)
+            .unwrap()
+            .expect("the historical row exists");
+        assert_eq!(found.values, row(1, "old").values);
+        assert!(engine.get(&branch_row_key(level, "t", 1)).unwrap().is_none());
+        let _memo = OverlayCacheScope::enter();
+        let key = ["v".to_string()];
+        let found = child
+            .rows_with_key(None, "t", &before, &key, &[Value::String("old".into())])
+            .unwrap();
+        assert_eq!(ids(&found), vec![1]);
     }
 
     /// `rows_with_key` with no index over the columns falls back to scanning

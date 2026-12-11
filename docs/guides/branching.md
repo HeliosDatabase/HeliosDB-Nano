@@ -27,12 +27,66 @@ Forking from historical state (requires time-travel enabled, which `profile = "a
 CREATE DATABASE BRANCH rewind FROM main AS OF TIMESTAMP '2026-08-24 09:00:00';
 ```
 
-## Copy-on-Write Mechanics & Performance Characteristics
+## Zero-Hook MVCC Forking, Copy-on-Write & `O(1)` Scaling
 
 - **A branch is a fork.** It sees its parent as it stood at its fork point (its `AS OF` anchor, or creation time). Writes the parent performs afterwards — rows, `ADD COLUMN`, `DROP TABLE`, or new tables — do not appear on existing child branches.
-- **Copy on parent write.** When a parent writes or drops a row/table with live child branches, the engine copies what the live child needs to keep seeing into the child's overlay in the same write. Reads stay just as cheap as before and no parent history is pinned. (Dropping a million-row table while a live child exists performs a million chunked overlay copies.)
-- **Per-write overhead scales with live children.** On every write to a table on a branched parent, the engine performs one or two point reads per live child of that level (plus, on first touch, one read and two overlay keys). Debug-build measured `UPDATE` ratios on `main`: `~1.4×` with 1 live child branch, `~2.6×` with 10, and `~16×` with 100 — continuing after first touch. **Drop branches when finished.** When zero child branches exist, the hook reduces to a single atomic load per write.
+- **Zero-hook MVCC fork-point branching (`time_travel_enabled = true`, default):** `CREATE BRANCH ... FROM main [AS OF NOW]` pins an MVCC fork timestamp (`O(1)`, `~0.45 ms`) with **zero write-gate freeze hook overhead** on `main` DML regardless of live branch count (`1, 10, 100+` branches stay at `0`-branch `main` throughput). Before `VersionGc` advances the retention horizon past a branch's fork point (or before `main` runs `DROP TABLE` / `RENAME TABLE`), only the post-fork delta is lazily materialized in chunks (`10,000` rows or `64 MiB`) into the branch overlay.
+- **Cached copy-on-parent-write & partitioned filters (`branch -> sub_branch`, past `AS OF` anchors, or `time_travel_enabled = false`):** Sub-branches, historical-anchor forks, and non-time-travel databases use generation-cached catalog records, bounded row-membership bitsets (`CompactRowBitset`), and `4 KiB`-partitioned RocksDB Ribbon filters so `main` and branch throughput remain flat across L0->L1 SST compactions without compaction-driven read amplification.
 - **Time-travel delete accounting.** Independent of branches, keeping time travel ON causes row `DELETE`s to record delete events in the version index so `AS OF` can reconstruct prior states (and autocommit PK `DELETE` writes a snapshot record). In debug measurements, this lowered autocommit PK `DELETE` throughput by `~15%` and lengthened a 10,000-row `DELETE` by `~30%`.
+
+### Measured `main` Write Scaling by Live Branch Count (`--release`, 16-CPU Linux x86_64, `10,000` rows, TCP wire)
+
+| Live Child Branches (`N`) | Fork Time (All `N`) | `c=1` Point `UPDATE` | `c=8` Point `UPDATE` | Bulk `10,000`-Row `UPDATE` (1st / Repeat) | `main` Throughput vs `0` Branches |
+|---:|---:|---:|---:|---:|---:|
+| **0** | — | `11,715 TPS` (`0.085 ms`) | `61,764 TPS` (`0.130 ms`) | `86.5 ms` / `91.9 ms` | **`1.00×` (baseline)** |
+| **1** | `1 ms` | `12,577 TPS` (`0.080 ms`) | `62,979 TPS` (`0.127 ms`) | `83.6 ms` / `94.1 ms` | **`~1.00×` (no slowdown)** |
+| **10** | `3 ms` | `11,906 TPS` (`0.084 ms`) | `62,708 TPS` (`0.128 ms`) | `76.2 ms` / `93.9 ms` | **`~1.00×` (no slowdown)** |
+| **100** | `45 ms` (`0.45 ms`/branch) | `12,017 TPS` (`0.083 ms`) | `62,724 TPS` (`0.128 ms`) | `84.0 ms` / `94.8 ms` | **`~1.00×` (no slowdown)** |
+
+Sustained across `2,000,000+` cumulative point `UPDATE`s and server restarts (`~56.8k–62.1k TPS` at `c=8` in default MVCC mode; `~49.0k–55.4k TPS` even with `time_travel_enabled = false` eager copy-on-write), with zero L0->L1 SST compaction cliff. Drop disposable branches (`DROP BRANCH` or `WITH (expires_in = '…')`) once finished to reclaim overlay and version-history disk space.
+
+## Branching Modes & Storage Telemetry (`SHOW BRANCHES` / `hdb_branches`)
+
+Choose per-branch storage behavior online with zero server restart:
+
+```sql
+-- Pick a mode verb directly (default is SOFT when omitted):
+CREATE [SOFT | HARD | EAGER | ADAPTIVE | EPHEMERAL] [DATABASE] BRANCH <name>
+  FROM main [WITH (hydrate_threshold_rows = 1000, detach_wait = true, expires_in = '1h')];
+
+-- Upgrade or tune a live branch online:
+ALTER BRANCH dev DETACH TABLE orders WAIT;
+ALTER BRANCH exp SET (mode = 'adaptive', hydrate_threshold_rows = 500);
+SET branch_mode = 'adaptive';
+```
+
+- **5 Modes:** `SOFT` (`mvcc`, zero-hook default), `ADAPTIVE` (auto-hydrates only churned tables `>= hydrate_threshold_rows`), `EAGER` (`eager_cow`, also automatic fallback when `time_travel_enabled = false`), `HARD` (`detached`, throttled background full copy with `hdb_branch_diff` & 3-way `MERGE BRANCH` preserved), and `EPHEMERAL` (auto-TTL, zero GC rescue writes; fails closed `55000` if collected).
+- **Live + HWM Storage Telemetry:** `SHOW BRANCHES` (`11` cols) and `hdb_branches` (`18` cols) compute ad-hoc `live_bytes`, `delta_bytes`, `frozen_bytes`, `modified_rows`, and `storage_status` at query time alongside a background + durable peak High-Water Mark (`hwm_bytes`) that survives shrinks, restarts, and `MERGE BRANCH`.
+
+Full mode pros/cons, `[storage]` tuning keys, and diagnostic queries: **[Branching Modes Guide](branching-modes.md)** · **[Competitor Comparison vs. Dolt, Doltgres, Neon, Xata & Turso](branching-comparison.md)**.
+
+## Why Nano's Branching Is Unique vs. Dolt, Neon/Xata & Turso
+
+Other branching databases force a trade-off between paying a permanent `2.0–3.4×` Merkle-tree hashing tax on every `main` write even at `0` branches (Dolt / Doltgres), provisioning separate cloud compute VMs and connection URLs per branch (Neon / Xata / Turso Cloud), or giving up in-SQL 3-way row diff and `MERGE BRANCH`. HeliosDB-Nano keeps `1.00×` native LSM + `nano-lgwr` OLTP speed from `0` to `100+` live branches in a single binary or embedded crate:
+
+### Branching Architecture & `main` OLTP Cost
+
+| Database | Branching Mechanism | `CREATE BRANCH` Cost | `main` Write Tax (`0` Branches) | `main` Slowdown (`100` Branches) | Endpoint / Switching |
+|---|---|---|---|---|---|
+| **HeliosDB-Nano** | MVCC Fork Pin + Lazy Delta Overlay | **`O(1)` (`~0.45 ms`)** | **`0%` (native LSM + LGWR)** | **`~1.00×` (flat `O(1)`)** | Same port/process (`USE BRANCH`, `db@branch`, or embedded) |
+| **Dolt / Doltgres** | Content-Addressed Prolly Tree (Merkle DAG) | `O(1)` pointer | **`~2.0–3.4×` write latency tax** | `~1.00×` (paid upfront on all writes) | Same server (`dolt_checkout` / `USE db/branch`) + `dolt_gc()` |
+| **Neon / Xata** | Cloud Storage Page-Server CoW | `~0.5–2 s` (control plane) | `0%` local; network page-server hop | `~1.00×` until page history splits | Separate cloud compute endpoint & connection string per branch |
+| **Turso (libSQL)** | Cloud Bottomless / Frame-Log Fork | Seconds (control plane) | Single-writer SQLite lock | N/A (separate DB instances) | Separate cloud DB URL & auth token per branch (no local SQL branch/merge) |
+
+### Capabilities Competitors Structurally Cannot Offer Simultaneously
+
+| Capability | HeliosDB-Nano | Dolt / Doltgres | Turso (libSQL) | Neon / Xata |
+|---|:---:|:---:|:---:|:---:|
+| **High-Concurrency OLTP without Merkle or Single-Writer Tax** | **Yes** | No (Merkle CoW tax) | No (single-writer SQLite) | Yes (cloud-only) |
+| **`100+` Live Sandboxes in One Single Binary (Zero Extra VMs)** | **Yes** | Yes | No (cloud multi-DB) | No (1 compute VM/branch) |
+| **In-SQL Row Diff (`hdb_branch_diff`) & 3-Way `MERGE BRANCH` with Conflict Detection** | **Yes** | Yes | No (schema/dump only) | No (external diff tools) |
+| **Triple Protocol on Same ACID Data (PostgreSQL + MySQL + Embedded)** | **Yes** | No (MySQL *or* PG build) | No (SQLite/HTTP) | No (PostgreSQL only) |
+| **Native Persistent HNSW/PQ Vectors + Constant-Time Deep Pagination + AES-256-GCM TDE** | **Yes** | No | Basic F32/DiskANN only | Via extensions (`pgvector`) |
 
 ## Session Scoping & Wire Binding
 
@@ -50,7 +104,7 @@ Sessions bind to a branch via any of four mechanisms:
 
 - **Constraints & `TRUNCATE`:** `PRIMARY KEY`, `UNIQUE`, and `FOREIGN KEY` constraints are enforced over the rows visible to the active branch. `TRUNCATE` clears rows on the active branch only.
 - **Sequences are shared:** calling `nextval()` on a branch advances `main`'s sequence.
-- **Table DDL:** `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE … ADD COLUMN` apply only to the branch where executed (`USE BRANCH ...`). All other DDL forms on a branch are refused (`0A000`). If a live child exists when `main` runs table DDL, the child synchronously captures its view in chunks (`55006` if the child holds staged uncommitted writes on that table). Schema DDL and `CREATE` / `REFRESH MATERIALIZED VIEW` serialize cleanly before or after any `CREATE BRANCH` fork point.
+- **Table DDL:** `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE … ADD COLUMN` apply only to the branch where executed (`USE BRANCH ...`). All other DDL forms on a branch are refused (`0A000`). If a live child exists when `main` runs `DROP TABLE` or `RENAME TABLE`, MVCC children isolate **only the dropped/renamed table** per-table (`dedup_hydrated(k/n)`) instead of dropping out of zero-hook MVCC across untouched tables (or synchronously capture chunks under `EAGER`; `55006` if the child holds staged uncommitted writes on that table). Schema DDL and `CREATE` / `REFRESH MATERIALIZED VIEW` serialize cleanly before or after any `CREATE BRANCH` fork point.
 - **Views, materialized-view definitions, functions & procedures are shared (not forked):** all branches share these definitions just as they share sequences. What `main` changes shows immediately on every branch:
 
   ```sql

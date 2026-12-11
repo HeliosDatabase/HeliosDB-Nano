@@ -369,6 +369,10 @@ fn check_config_and_durability(config_path: Option<&Path>, data_dir: Option<&Pat
         ("built-in defaults".to_string(), Config::default(), Vec::new(), None)
     };
 
+    let profile_label = loaded_cfg
+        .profile
+        .map(|p| format!("profile={}, ", p.as_str()))
+        .unwrap_or_default();
     let wal_sync = wal_sync_mode_label(loaded_cfg.storage.wal_sync_mode);
     let durable_commit = loaded_cfg.storage.durable_commit;
     let isolation = isolation_label(loaded_cfg.storage.transaction_isolation);
@@ -377,7 +381,7 @@ fn check_config_and_durability(config_path: Option<&Path>, data_dir: Option<&Pat
     let max_connections = loaded_cfg.server.max_connections;
 
     let mut detail = format!(
-        "source={source_label}; storage.wal_sync_mode={wal_sync}, storage.durable_commit={durable_commit}, \
+        "source={source_label}; {profile_label}storage.wal_sync_mode={wal_sync}, storage.durable_commit={durable_commit}, \
          storage.transaction_isolation={isolation}, storage.elide_latest_version={elide_latest}, \
          performance.result_cache_max_bytes={result_cache_bytes}, server.max_connections={max_connections}"
     );
@@ -403,15 +407,15 @@ fn check_config_and_durability(config_path: Option<&Path>, data_dir: Option<&Pat
         ))
     } else if loaded_cfg.storage.wal_sync_mode != WalSyncModeConfig::GroupCommit || durable_commit {
         Some(
-            "When durable throughput matters, prefer `storage.wal_sync_mode = \"group_commit\"` with \
-             `server.max_connections >= client_pool` / connection pooling; for bulk or ephemeral sessions \
-             use `storage.durable_commit = false` or `SET helios.durable_commit = off`."
+            "For concurrent OLTP deployments use `--profile oltp` (durable group_commit, max_connections=256); \
+             run `heliosdb-nano config profiles` for all workload bundles, `--no-durable` / `--profile fast` \
+             for crash-safe-only runs, or `SET synchronous_commit = off` per session for bulk loads."
                 .to_string(),
         )
     } else {
         Some(
-            "Ensure `server.max_connections >= client_pool` with connection pooling; use \
-             `SET helios.durable_commit = off` for bulk/ephemeral sessions if fsync overhead is not needed."
+            "Ensure `server.max_connections >= client_pool` (or `--profile oltp`); use \
+             `SET synchronous_commit = off` per session or `--no-durable` when per-COMMIT fsync is not required."
                 .to_string(),
         )
     };

@@ -530,7 +530,7 @@ pub(crate) fn encode_fork_record(entries: &BTreeMap<String, ForkEntry>) -> Resul
     Ok(out)
 }
 
-fn decode_fork_record(bytes: &[u8]) -> Result<BTreeMap<String, ForkEntry>> {
+pub(crate) fn decode_fork_record(bytes: &[u8]) -> Result<BTreeMap<String, ForkEntry>> {
     let body = bytes
         .strip_prefix(FORK_MAGIC.as_slice())
         .and_then(<[u8]>::split_first)
@@ -538,6 +538,22 @@ fn decode_fork_record(bytes: &[u8]) -> Result<BTreeMap<String, ForkEntry>> {
         .map(|(_, body)| body)
         .ok_or_else(|| Error::storage("a branch fork record has an unknown format"))?;
     bincode::deserialize(body).map_err(|e| Error::storage(format!("a branch fork record does not decode: {e}")))
+}
+
+/// Read and decode `bmeta:{level}:fork` directly from `db` (`tde::open`).
+pub(crate) fn read_fork_record_from_db(
+    db: &rocksdb::DB,
+    key_manager: Option<&crate::crypto::KeyManager>,
+    level: u64,
+) -> Result<Option<BTreeMap<String, ForkEntry>>> {
+    let key = branch_fork_key(level);
+    match db.get(&key).map_err(|e| Error::storage(format!("Get failed: {e}")))? {
+        Some(raw) => {
+            let plain = super::tde::open(key_manager, &raw)?;
+            Ok(Some(decode_fork_record(&plain)?))
+        }
+        None => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,7 +1231,7 @@ impl StorageEngine {
         Ok(out)
     }
 
-    /// Level `level`'s fork record; `None` for a branch created without one.
+/// Level `level`'s fork record; `None` for a branch created without one.
     pub(crate) fn branch_fork_record(&self, level: u64) -> Result<Option<BTreeMap<String, ForkEntry>>> {
         match self.get(&branch_fork_key(level))? {
             Some(bytes) => Ok(Some(decode_fork_record(&bytes)?)),
@@ -1794,6 +1810,9 @@ impl StorageEngine {
                 Ok(())
             })?;
         }
+        if let Some(freeze) = self.branch_freeze() {
+            freeze.forget_table_rows(level, table);
+        }
         Ok(count)
     }
 
@@ -1894,7 +1913,7 @@ impl StorageEngine {
     ) -> Result<()> {
         // Phase B4: a parent's copy into this level checks for a record and then
         // writes one: not between the two.
-        let freeze = self.write_gate().active_freeze();
+        let freeze = self.branch_freeze();
         let definition = freeze.map(|freeze| freeze.lock_definition(table));
         if clear_own_rows {
             self.stage_branch_rows_delete(level, table, &mut batch)?;
@@ -1903,7 +1922,17 @@ impl StorageEngine {
         let sealed = super::tde::seal(self.key_manager_ref(), &value)?;
         batch.put(branch_table_key(level, table), sealed.as_ref());
         self.write_batch_through_gate(batch)?;
+        if clear_own_rows {
+            if let Some(freeze) = freeze {
+                freeze.forget_table_rows(level, table);
+            }
+        }
         drop(definition);
+        if !record.frozen {
+            if let Some(mgr) = self.branch_manager() {
+                mgr.record_branch_commit(level);
+            }
+        }
         self.after_branch_catalog_write(level, table)
     }
 
@@ -1918,7 +1947,7 @@ impl StorageEngine {
         previous: Option<&BranchTableRecord>,
         clear_own_rows: bool,
     ) -> Result<()> {
-        let freeze = self.write_gate().active_freeze();
+        let freeze = self.branch_freeze();
         let definition = freeze.map(|freeze| freeze.lock_definition(table));
         let mut batch = WriteBatch::default();
         if clear_own_rows {
@@ -1933,6 +1962,11 @@ impl StorageEngine {
             None => batch.delete(branch_table_key(level, table)),
         }
         self.write_batch_through_gate(batch)?;
+        if clear_own_rows {
+            if let Some(freeze) = freeze {
+                freeze.forget_table_rows(level, table);
+            }
+        }
         drop(definition);
         self.after_branch_catalog_write(level, table)
     }
@@ -1964,6 +1998,9 @@ impl StorageEngine {
     /// durability barrier runs.
     pub(crate) fn after_branch_catalog_write(&self, level: u64, table: &str) -> Result<()> {
         self.bump_schema_generation();
+        if let Some(freeze) = self.branch_freeze() {
+            freeze.invalidate_record_cache(level, table);
+        }
         super::branch_view::bump_write_generation(self.instance_id(), level, table);
         RECORDS.remove(&(self.instance_id(), level, table.to_string()));
         FROZEN_MISSING.remove(&(self.instance_id(), level, table.to_string()));

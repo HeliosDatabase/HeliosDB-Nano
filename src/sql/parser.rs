@@ -501,6 +501,13 @@ impl Parser {
         // Preprocess DECIMAL to NUMERIC for sqlparser compatibility
         processed_sql = Self::preprocess_decimal_to_numeric(&processed_sql);
 
+        // Strip PostgreSQL `UNLOGGED` table modifier (`CREATE UNLOGGED TABLE ...` ->
+        // `CREATE TABLE ...`) before CREATE TABLE preprocessors run so pgbench -i
+        // and dump scripts parse cleanly while keeping ACID durability intact.
+        if let std::borrow::Cow::Owned(rewritten) = Self::preprocess_strip_create_unlogged(&processed_sql) {
+            processed_sql = rewritten;
+        }
+
         // Normalize PostgreSQL `FOR NO KEY UPDATE` / `FOR KEY SHARE` and MySQL
         // `LOCK IN SHARE MODE` into `FOR UPDATE` / `FOR SHARE` for sqlparser 0.53.
         processed_sql = Self::preprocess_row_lock_clauses(&processed_sql);
@@ -685,10 +692,84 @@ impl Parser {
             .ok_or_else(|| Error::sql_parse("Unexpected: statement vector empty after length check"))
     }
 
-    /// Check if SQL is a CREATE DATABASE BRANCH statement
+    /// Extract `(optional_verb_mode, remainder_after_BRANCH)` when `sql` starts with
+    /// `CREATE [SOFT | HARD | EAGER | ADAPTIVE | EPHEMERAL] [DATABASE] BRANCH`.
+    fn strip_create_branch_prefix(sql: &str) -> Option<(Option<crate::storage::BranchStorageMode>, &str)> {
+        let mut rest = Self::skip_branch_blanks(sql);
+        let word_end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+        let first = rest.get(..word_end)?;
+        if !first.eq_ignore_ascii_case("CREATE") {
+            return None;
+        }
+        rest = Self::skip_branch_blanks(rest.get(word_end..)?);
+
+        let w2_end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+        let w2 = rest.get(..w2_end)?;
+        let mut verb_mode = None;
+        if let Some(mode) = Self::parse_create_branch_verb_keyword(w2) {
+            verb_mode = Some(mode);
+            rest = Self::skip_branch_blanks(rest.get(w2_end..)?);
+        }
+
+        let w_next_end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+        let w_next = rest.get(..w_next_end)?;
+        if w_next.eq_ignore_ascii_case("DATABASE") {
+            rest = Self::skip_branch_blanks(rest.get(w_next_end..)?);
+        }
+
+        let w_branch_end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+        let w_branch = rest.get(..w_branch_end)?;
+        if !w_branch.eq_ignore_ascii_case("BRANCH") {
+            return None;
+        }
+        Some((verb_mode, rest.get(w_branch_end..).unwrap_or("")))
+    }
+
+    fn parse_create_branch_verb_keyword(word: &str) -> Option<crate::storage::BranchStorageMode> {
+        if word.eq_ignore_ascii_case("SOFT") {
+            Some(crate::storage::BranchStorageMode::Soft)
+        } else if word.eq_ignore_ascii_case("HARD") {
+            Some(crate::storage::BranchStorageMode::Hard)
+        } else if word.eq_ignore_ascii_case("EAGER") {
+            Some(crate::storage::BranchStorageMode::Eager)
+        } else if word.eq_ignore_ascii_case("ADAPTIVE") {
+            Some(crate::storage::BranchStorageMode::Adaptive)
+        } else if word.eq_ignore_ascii_case("EPHEMERAL") {
+            Some(crate::storage::BranchStorageMode::Ephemeral)
+        } else {
+            None
+        }
+    }
+
+    /// Check if SQL is a CREATE [SOFT|HARD|EAGER|ADAPTIVE|EPHEMERAL] [DATABASE] BRANCH statement.
     pub fn is_create_branch(sql: &str) -> bool {
-        let upper = sql.trim().to_uppercase();
-        upper.starts_with("CREATE DATABASE BRANCH") || upper.starts_with("CREATE BRANCH")
+        Self::strip_create_branch_prefix(sql).is_some()
+    }
+
+    /// Check if SQL is an `ALTER [DATABASE] BRANCH ...` statement.
+    pub fn is_alter_branch(sql: &str) -> bool {
+        Self::strip_alter_branch_prefix(sql).is_some()
+    }
+
+    fn strip_alter_branch_prefix(sql: &str) -> Option<&str> {
+        let mut rest = Self::skip_branch_blanks(sql);
+        let word_end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+        let first = rest.get(..word_end)?;
+        if !first.eq_ignore_ascii_case("ALTER") {
+            return None;
+        }
+        rest = Self::skip_branch_blanks(rest.get(word_end..)?);
+        let w2_end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+        let w2 = rest.get(..w2_end)?;
+        if w2.eq_ignore_ascii_case("DATABASE") {
+            rest = Self::skip_branch_blanks(rest.get(w2_end..)?);
+        }
+        let wb_end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+        let wb = rest.get(..wb_end)?;
+        if !wb.eq_ignore_ascii_case("BRANCH") {
+            return None;
+        }
+        Some(rest.get(wb_end..).unwrap_or(""))
     }
 
     /// Check if SQL is a DROP DATABASE BRANCH statement
@@ -780,43 +861,163 @@ impl Parser {
         crate::starts_with_icase(trimmed, "VACUUM") && !Self::is_vacuum_versions(trimmed)
     }
 
+    /// Strip leading `-- ...` and `/* ... */` SQL comments plus ASCII whitespace,
+    /// returning the remaining statement slice without allocating.
+    fn skip_leading_ws_and_comments(mut s: &str) -> &str {
+        loop {
+            s = s.trim_start();
+            if let Some(rest) = s.strip_prefix("--") {
+                match rest.find('\n') {
+                    Some(nl) => s = &rest[nl + 1..],
+                    None => return "",
+                }
+            } else if let Some(rest) = s.strip_prefix("/*") {
+                match rest.find("*/") {
+                    Some(end) => s = &rest[end + 2..],
+                    None => return "",
+                }
+            } else {
+                return s;
+            }
+        }
+    }
+
+    /// Normalize PostgreSQL `CREATE UNLOGGED TABLE ...` to `CREATE TABLE ...`
+    /// while leaving `SELECT ... INTO UNLOGGED ...` and string literals untouched.
+    pub fn preprocess_strip_create_unlogged(sql: &str) -> std::borrow::Cow<'_, str> {
+        let trimmed = Self::skip_leading_ws_and_comments(sql);
+        let Some(after_create) = Self::strip_kw(trimmed, "CREATE") else {
+            return std::borrow::Cow::Borrowed(sql);
+        };
+        let Some(after_unlogged) = Self::strip_kw(after_create, "UNLOGGED") else {
+            return std::borrow::Cow::Borrowed(sql);
+        };
+        if !Self::starts_kw(after_unlogged, "TABLE") {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        let leading_ws_len = sql.len().saturating_sub(trimmed.len());
+        let mut out = String::with_capacity(sql.len());
+        out.push_str(&sql[..leading_ws_len]);
+        out.push_str("CREATE ");
+        out.push_str(after_unlogged);
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Fold unquoted identifiers to lowercase and strip optional `public.` prefix,
+    /// matching Nano's PostgreSQL identifier rules across `VACUUM` / `ANALYZE`.
+    fn parse_maintenance_table_list(after_options: &str) -> Vec<String> {
+        if after_options.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut entries = Vec::new();
+        let mut start = 0usize;
+        let mut paren_depth = 0usize;
+        let mut in_quotes = false;
+        let mut prev_escaped_quote = false;
+        let bytes = after_options.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let Some(&b) = bytes.get(i) else {
+                break;
+            };
+            if in_quotes {
+                if b == b'"' {
+                    if prev_escaped_quote {
+                        prev_escaped_quote = false;
+                    } else if bytes.get(i + 1) == Some(&b'"') {
+                        prev_escaped_quote = true;
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+            } else {
+                match b {
+                    b'"' => in_quotes = true,
+                    b'(' => paren_depth = paren_depth.saturating_add(1),
+                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                    b',' if paren_depth == 0 => {
+                        entries.push(&after_options[start..i]);
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        entries.push(&after_options[start..]);
+
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let mut trimmed = entry.trim();
+                if let Some(after_only) = Self::strip_kw(trimmed, "ONLY") {
+                    trimmed = after_only.trim_start();
+                }
+                let before_paren = trimmed.split('(').next().unwrap_or(trimmed).trim();
+                let name_part = before_paren.split_whitespace().next()?.trim();
+                if name_part.is_empty() {
+                    return None;
+                }
+                if let Some((schema_part, table_part)) = name_part.split_once('.') {
+                    let schema_norm = if schema_part.starts_with('"') && schema_part.ends_with('"') && schema_part.len() >= 2
+                    {
+                        schema_part[1..schema_part.len() - 1].to_string()
+                    } else {
+                        schema_part.to_lowercase()
+                    };
+                    if schema_norm == "public" && !table_part.is_empty() {
+                        if table_part.starts_with('"') && table_part.ends_with('"') && table_part.len() >= 2 {
+                            return Some(table_part[1..table_part.len() - 1].to_string());
+                        }
+                        return Some(table_part.to_lowercase());
+                    }
+                }
+                if name_part.starts_with('"') && name_part.ends_with('"') && name_part.len() >= 2 {
+                    Some(name_part[1..name_part.len() - 1].to_string())
+                } else {
+                    Some(name_part.to_lowercase())
+                }
+            })
+            .collect()
+    }
+
     /// Hand-parse the optional FULL/FREEZE/VERBOSE/ANALYZE flags (either the
     /// modern `VACUUM (option [, ...])` parenthesized form or the older
     /// bare-keyword form) and an optional comma-separated table list off a
-    /// statement already confirmed by `is_vacuum_statement`. Per-table
-    /// column lists (`VACUUM t (col1, col2)`) are accepted and ignored --
-    /// Nano's `vacuum_table` operates on the whole table.
-    ///
-    /// Returns the requested table names (already case-folded per the
-    /// unquoted-lowercase / quoted-preserved rule used elsewhere in the
-    /// planner). An empty vec means "no table list" (whole-database
-    /// VACUUM). Flags themselves are deliberately not returned: this pass
-    /// accepts-and-ignores FULL/FREEZE/VERBOSE/ANALYZE, matching Postgres's
-    /// own idempotent, safe-anytime VACUUM semantics -- a real
-    /// ANALYZE-driven stats refresh is a reasonable fast-follow, not a
-    /// blocker.
+    /// statement already confirmed by `is_vacuum_statement`.
     pub fn parse_vacuum_tables(sql: &str) -> Vec<String> {
-        let cleaned = sql.trim().trim_end_matches(';').trim();
-        // Strip the leading VACUUM keyword.
-        let after_vacuum = cleaned.get(6..).unwrap_or("").trim_start();
+        Self::parse_vacuum_tables_with_flags(sql).0
+    }
 
-        // Modern parenthesized option list: `VACUUM (FULL, ANALYZE) t1, t2`.
+    /// Same as [`Self::parse_vacuum_tables`], also returning whether `ANALYZE` /
+    /// `ANALYSE` was requested (for `VACUUM ANALYZE ...` stats refresh).
+    pub(crate) fn parse_vacuum_tables_with_flags(sql: &str) -> (Vec<String>, bool) {
+        let cleaned = sql.trim().trim_end_matches(';').trim();
+        let after_vacuum = cleaned.get(6..).unwrap_or("").trim_start();
+        let mut with_analyze = false;
+
         let after_options = if let Some(rest) = after_vacuum.strip_prefix('(') {
             match rest.find(')') {
-                Some(close) => rest[close + 1..].trim_start(),
-                None => "", // Malformed options list; nothing usable follows.
+                Some(close) => {
+                    let opts = &rest[..close];
+                    with_analyze = opts
+                        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                        .any(|w| w.eq_ignore_ascii_case("ANALYZE") || w.eq_ignore_ascii_case("ANALYSE"));
+                    rest[close + 1..].trim_start()
+                }
+                None => "",
             }
         } else {
-            // Older bare-keyword flags: `VACUUM FULL ANALYZE t1, t2`.
             let mut rest = after_vacuum;
             loop {
                 let word_end = rest.find(|c: char| c.is_whitespace() || c == ',').unwrap_or(rest.len());
                 let word = &rest[..word_end];
-                if word.eq_ignore_ascii_case("FULL")
+                if word.eq_ignore_ascii_case("ANALYZE") || word.eq_ignore_ascii_case("ANALYSE") {
+                    with_analyze = true;
+                    rest = rest[word_end..].trim_start();
+                } else if word.eq_ignore_ascii_case("FULL")
                     || word.eq_ignore_ascii_case("FREEZE")
                     || word.eq_ignore_ascii_case("VERBOSE")
-                    || word.eq_ignore_ascii_case("ANALYZE")
-                    || word.eq_ignore_ascii_case("ANALYSE")
                 {
                     rest = rest[word_end..].trim_start();
                 } else {
@@ -826,34 +1027,52 @@ impl Parser {
             rest
         };
 
-        if after_options.is_empty() {
-            return Vec::new();
-        }
+        (Self::parse_maintenance_table_list(after_options), with_analyze)
+    }
 
-        // Comma-separated `table_and_columns` list. Each entry is a table
-        // name optionally followed by a parenthesized column list, which we
-        // accept and discard.
-        after_options
-            .split(',')
-            .filter_map(|entry| {
-                let name_part = entry
-                    .trim()
-                    .split(|c: char| c.is_whitespace() || c == '(')
-                    .next()?
-                    .trim();
-                if name_part.is_empty() {
-                    return None;
-                }
-                // Preserve double-quoted identifiers as written; fold
-                // unquoted identifiers to lowercase, matching
-                // `Planner::normalize_ident`'s PostgreSQL rule.
-                if name_part.starts_with('"') && name_part.ends_with('"') && name_part.len() >= 2 {
-                    Some(name_part[1..name_part.len() - 1].to_string())
-                } else {
-                    Some(name_part.to_lowercase())
-                }
-            })
-            .collect()
+    /// Returns `true` when `sql` is a top-level PostgreSQL `ANALYZE` / `ANALYSE`
+    /// statement (bare, parenthesized options, `VERBOSE`, or `ANALYZE TABLE ...`).
+    /// Does not match `EXPLAIN ANALYZE`.
+    pub fn is_analyze_statement(sql: &str) -> bool {
+        let trimmed = Self::skip_leading_ws_and_comments(sql);
+        let rest = if Self::starts_kw(trimmed, "ANALYZE") {
+            trimmed.get(7..).unwrap_or("")
+        } else if Self::starts_kw(trimmed, "ANALYSE") {
+            trimmed.get(7..).unwrap_or("")
+        } else {
+            return false;
+        };
+        rest.is_empty()
+            || matches!(
+                rest.as_bytes().first().copied(),
+                Some(b' ' | b'\t' | b'\n' | b'\r' | b';' | b'(')
+            )
+    }
+
+    /// Extract optional table names from a statement confirmed by
+    /// [`Self::is_analyze_statement`], ignoring `(VERBOSE, ...)`, `VERBOSE`,
+    /// optional `TABLE` keyword, and trailing column lists `t (col1, col2)`.
+    pub fn parse_analyze_tables(sql: &str) -> Vec<String> {
+        let cleaned = Self::skip_leading_ws_and_comments(sql).trim_end_matches(';').trim();
+        let after_analyze = cleaned.get(7..).unwrap_or("").trim_start();
+        let mut rest = if let Some(after_paren) = after_analyze.strip_prefix('(') {
+            match after_paren.find(')') {
+                Some(close) => after_paren[close + 1..].trim_start(),
+                None => "",
+            }
+        } else {
+            after_analyze
+        };
+        while Self::starts_kw(rest, "VERBOSE") || Self::starts_kw(rest, "TABLE") {
+            if let Some(next) = Self::strip_kw(rest, "VERBOSE") {
+                rest = next;
+            } else if let Some(next) = Self::strip_kw(rest, "TABLE") {
+                rest = next;
+            } else {
+                break;
+            }
+        }
+        Self::parse_maintenance_table_list(rest)
     }
 
     /// Priority #7 of the pgrust-corpus diagnosis: does this statement begin
@@ -4214,23 +4433,68 @@ impl Parser {
     /// - CREATE BRANCH `<name>` AS OF NOW
     /// - CREATE DATABASE BRANCH IF NOT EXISTS `<name>` FROM `<parent>` AS OF NOW
     /// - CREATE DATABASE BRANCH `<name>` WITH (option = value)
-    pub fn parse_create_branch_sql(sql: &str) -> Result<(String, Option<String>, String, Option<String>, bool)> {
-        let cleaned = sql.trim().to_string();
-        let upper = cleaned.to_uppercase();
-
-        // Extract branch name - first identifier after CREATE [DATABASE] BRANCH
-        let name_start = if upper.starts_with("CREATE DATABASE BRANCH") {
-            "CREATE DATABASE BRANCH".len()
+    fn parse_branch_name_token<'a>(input: &'a str, err_msg: &str) -> Result<(String, &'a str)> {
+        let after = Self::skip_branch_blanks(input);
+        let (name, used) = if let Some(rest) = after.strip_prefix('\'') {
+            let close = rest
+                .find('\'')
+                .ok_or_else(|| Error::query_execution("BRANCH: unterminated quoted branch name"))?;
+            (rest.get(..close).unwrap_or("").to_string(), 1 + close + 1)
+        } else if let Some(rest) = after.strip_prefix('"') {
+            let close = rest
+                .find('"')
+                .ok_or_else(|| Error::query_execution("BRANCH: unterminated double-quoted branch name"))?;
+            (rest.get(..close).unwrap_or("").to_string(), 1 + close + 1)
         } else {
-            "CREATE BRANCH".len()
+            let end = after
+                .find(|c: char| c.is_whitespace() || c == ';' || c == '(')
+                .unwrap_or(after.len());
+            (after.get(..end).unwrap_or("").to_string(), end)
         };
+        if name.is_empty() {
+            return Err(Error::query_execution(err_msg));
+        }
+        Ok((name, after.get(used..).unwrap_or("")))
+    }
 
-        let mut after_create = cleaned[name_start..].trim_start();
-        let if_not_exists = if after_create.to_uppercase().starts_with("IF NOT EXISTS") {
-            let after_clause = &after_create["IF NOT EXISTS".len()..];
-            if !after_clause.is_empty() && after_clause.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
-                after_create = after_clause.trim_start();
-                true
+    pub fn parse_create_branch_sql(sql: &str) -> Result<(String, Option<String>, String, Option<String>, bool)> {
+        let (branch_name, parent, as_of_clause, with_options, if_not_exists, _) =
+            Self::parse_create_branch_sql_with_mode(sql)?;
+        Ok((branch_name, parent, as_of_clause, with_options, if_not_exists))
+    }
+
+    /// Parse `CREATE [SOFT|HARD|EAGER|ADAPTIVE|EPHEMERAL] [DATABASE] BRANCH ...`,
+    /// also returning any optional leading mode verb.
+    #[allow(clippy::type_complexity)]
+    pub fn parse_create_branch_sql_with_mode(
+        sql: &str,
+    ) -> Result<(
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        bool,
+        Option<crate::storage::BranchStorageMode>,
+    )> {
+        let (verb_mode, after_branch) = Self::strip_create_branch_prefix(sql)
+            .ok_or_else(|| Error::query_execution("Expected CREATE BRANCH statement"))?;
+
+        let mut after_create = Self::skip_branch_blanks(after_branch);
+        let if_not_exists = if crate::starts_with_icase(after_create, "IF ") {
+            let after_if = Self::skip_branch_blanks(after_create.get(3..).unwrap_or(""));
+            if crate::starts_with_icase(after_if, "NOT ") {
+                let after_not = Self::skip_branch_blanks(after_if.get(4..).unwrap_or(""));
+                if crate::starts_with_icase(after_not, "EXISTS") {
+                    let after_clause = after_not.get(6..).unwrap_or("");
+                    if !after_clause.is_empty() && after_clause.chars().next().is_some_and(|c| c.is_whitespace()) {
+                        after_create = Self::skip_branch_blanks(after_clause);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -4238,40 +4502,142 @@ impl Parser {
             false
         };
 
-        // Branch names accept three forms:
-        //   - bare identifier:           CREATE BRANCH foo AS OF NOW
-        //   - single-quoted string:      CREATE BRANCH 'foo' AS OF NOW
-        //   - double-quoted identifier:  CREATE BRANCH "foo" AS OF NOW
-        // Strip the surrounding quotes when present so the branch is
-        // stored under its intended bare name (Quirk C from the
-        // dashboard cutover: 'verify-branch' was being stored verbatim
-        // including the quotes, making the branch unfindable).
-        let (branch_name, name_end) = if after_create.starts_with('\'') {
-            let rest = &after_create[1..];
-            let close = rest
-                .find('\'')
-                .ok_or_else(|| Error::query_execution("CREATE BRANCH: unterminated quoted branch name"))?;
-            (rest[..close].to_string(), 1 + close + 1)
-        } else if after_create.starts_with('"') {
-            let rest = &after_create[1..];
-            let close = rest
-                .find('"')
-                .ok_or_else(|| Error::query_execution("CREATE BRANCH: unterminated double-quoted branch name"))?;
-            (rest[..close].to_string(), 1 + close + 1)
-        } else {
-            let end = after_create
-                .find(|c: char| c.is_whitespace() || c == ';')
-                .unwrap_or(after_create.len());
-            (after_create[..end].to_string(), end)
-        };
+        let (branch_name, remainder) =
+            Self::parse_branch_name_token(after_create, "CREATE BRANCH requires a branch name")?;
 
-        if branch_name.is_empty() {
-            return Err(Error::query_execution("CREATE BRANCH requires a branch name"));
+        let (parent, as_of_clause, with_options) = Self::parse_create_branch_clauses(remainder)?;
+
+        Ok((
+            branch_name,
+            parent,
+            as_of_clause,
+            with_options,
+            if_not_exists,
+            verb_mode,
+        ))
+    }
+
+    /// Parse `ALTER [DATABASE] BRANCH <name> {DETACH [TABLE t1, ...] [WAIT] | SET (...)}`.
+    pub fn parse_alter_branch_sql(sql: &str) -> Result<super::logical_plan::LogicalPlan> {
+        use super::logical_plan::{AlterBranchAction, LogicalPlan};
+        let after_branch = Self::strip_alter_branch_prefix(sql)
+            .ok_or_else(|| Error::sql_parse("Expected ALTER BRANCH statement"))?;
+        let (branch_name, remainder) =
+            Self::parse_branch_name_token(after_branch, "ALTER BRANCH requires a branch name")?;
+        let mut rest = Self::skip_branch_blanks(remainder);
+        let word_end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+        let verb = rest.get(..word_end).unwrap_or("");
+        rest = Self::skip_branch_blanks(rest.get(word_end..).unwrap_or(""));
+
+        if verb.eq_ignore_ascii_case("DETACH") {
+            let mut tables: Option<Vec<String>> = None;
+            let mut wait = false;
+            loop {
+                rest = Self::skip_branch_blanks(rest);
+                if rest.is_empty() || rest.starts_with(';') {
+                    Self::refuse_branch_statement_tail("ALTER BRANCH", rest)?;
+                    break;
+                }
+                let kw_end = rest.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(rest.len());
+                let kw = rest.get(..kw_end).unwrap_or("");
+                if kw.eq_ignore_ascii_case("WAIT") {
+                    if wait {
+                        return Err(Error::sql_parse("ALTER BRANCH DETACH: duplicate WAIT"));
+                    }
+                    wait = true;
+                    rest = Self::skip_branch_blanks(rest.get(kw_end..).unwrap_or(""));
+                    Self::refuse_branch_statement_tail("ALTER BRANCH", rest)?;
+                    break;
+                } else if kw.eq_ignore_ascii_case("TABLE") || kw.eq_ignore_ascii_case("TABLES") {
+                    if tables.is_some() {
+                        return Err(Error::sql_parse("ALTER BRANCH DETACH: duplicate TABLE clause"));
+                    }
+                    let mut parsed_tables = Vec::new();
+                    rest = Self::skip_branch_blanks(rest.get(kw_end..).unwrap_or(""));
+                    loop {
+                        rest = Self::skip_branch_blanks(rest);
+                        if rest.is_empty() || rest.starts_with(';') {
+                            break;
+                        }
+                        let (tok, after_tok) = if let Some(inner_rest) = rest.strip_prefix('"') {
+                            let close = inner_rest
+                                .find('"')
+                                .ok_or_else(|| Error::sql_parse("ALTER BRANCH DETACH: unterminated identifier"))?;
+                            let t = inner_rest.get(..close).unwrap_or("").trim().to_string();
+                            (t, inner_rest.get(close + 1..).unwrap_or(""))
+                        } else if let Some(inner_rest) = rest.strip_prefix('\'') {
+                            let close = inner_rest
+                                .find('\'')
+                                .ok_or_else(|| Error::sql_parse("ALTER BRANCH DETACH: unterminated string"))?;
+                            let t = inner_rest.get(..close).unwrap_or("").trim().to_string();
+                            (t, inner_rest.get(close + 1..).unwrap_or(""))
+                        } else {
+                            let tend = rest
+                                .find(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                                .unwrap_or(rest.len());
+                            let t = rest.get(..tend).unwrap_or("").trim().to_string();
+                            (t, rest.get(tend..).unwrap_or(""))
+                        };
+                        if tok.eq_ignore_ascii_case("WAIT") && parsed_tables.is_empty() {
+                            return Err(Error::sql_parse("ALTER BRANCH DETACH TABLE requires at least one table name"));
+                        }
+                        if tok.eq_ignore_ascii_case("WAIT") {
+                            break;
+                        }
+                        if tok.is_empty() {
+                            return Err(Error::sql_parse("ALTER BRANCH DETACH TABLE requires at least one table name"));
+                        }
+                        parsed_tables.push(tok);
+                        let after_comma = Self::skip_branch_blanks(after_tok);
+                        if let Some(next_item) = after_comma.strip_prefix(',') {
+                            rest = Self::skip_branch_blanks(next_item);
+                            if rest.is_empty() || rest.starts_with(';') {
+                                return Err(Error::sql_parse("ALTER BRANCH DETACH TABLE: trailing comma"));
+                            }
+                            continue;
+                        }
+                        rest = after_comma;
+                        break;
+                    }
+                    if parsed_tables.is_empty() {
+                        return Err(Error::sql_parse("ALTER BRANCH DETACH TABLE requires at least one table name"));
+                    }
+                    tables = Some(parsed_tables);
+                } else {
+                    return Err(Error::sql_parse(format!(
+                        "ALTER BRANCH DETACH: unexpected '{kw}' (expected TABLE or WAIT)"
+                    )));
+                }
+            }
+            return Ok(LogicalPlan::AlterBranch {
+                branch_name,
+                action: AlterBranchAction::Detach { tables, wait },
+            });
         }
 
-        let (parent, as_of_clause, with_options) = Self::parse_create_branch_clauses(&after_create[name_end..])?;
+        if verb.eq_ignore_ascii_case("SET") {
+            let options = Self::skip_branch_blanks(rest);
+            let end = if options.starts_with('(') {
+                Self::find_matching_paren(options)
+                    .map(|close| close + 1)
+                    .ok_or_else(|| Error::sql_parse("ALTER BRANCH SET: unmatched parenthesis"))?
+            } else {
+                let trimmed = options.trim_end();
+                trimmed.strip_suffix(';').unwrap_or(trimmed).len()
+            };
+            let list = options.get(..end).unwrap_or("").trim();
+            if list.is_empty() {
+                return Err(Error::sql_parse("ALTER BRANCH SET requires options"));
+            }
+            Self::refuse_branch_statement_tail("ALTER BRANCH", options.get(end..).unwrap_or(""))?;
+            let parsed_opts = super::phase3::branching::BranchingParser::parse_alter_branch_options(list)?;
+            return Ok(LogicalPlan::AlterBranch {
+                branch_name,
+                action: AlterBranchAction::Set(parsed_opts),
+            });
+        }
 
-        Ok((branch_name, parent, as_of_clause, with_options, if_not_exists))
+        Err(Error::sql_parse("ALTER BRANCH: expected DETACH or SET (...)"))
     }
 
     /// What follows the name in CREATE [DATABASE] BRANCH, word by word, separated by
