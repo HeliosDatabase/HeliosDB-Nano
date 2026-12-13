@@ -1163,6 +1163,7 @@ enum ScalarPagePayload {
 struct ScalarPage {
     present_bits: Box<[AtomicU64; SCALAR_PAGE_WORDS]>,
     null_bits: Box<[AtomicU64; SCALAR_PAGE_WORDS]>,
+    all_present_non_null: AtomicBool,
     payload: ScalarPagePayload,
 }
 
@@ -1190,6 +1191,7 @@ impl ScalarPage {
         Self {
             present_bits: empty_page_bitmap(),
             null_bits: empty_page_bitmap(),
+            all_present_non_null: AtomicBool::new(false),
             payload: ScalarPagePayload::AllNull,
         }
     }
@@ -1208,6 +1210,7 @@ impl ScalarPage {
         Self {
             present_bits,
             null_bits: empty_page_bitmap(),
+            all_present_non_null: AtomicBool::new(false),
             payload: ScalarPagePayload::Words64(arr),
         }
     }
@@ -1226,6 +1229,7 @@ impl ScalarPage {
         Self {
             present_bits,
             null_bits: empty_page_bitmap(),
+            all_present_non_null: AtomicBool::new(false),
             payload: ScalarPagePayload::Words128(RwLock::new(arr)),
         }
     }
@@ -1255,6 +1259,7 @@ impl ScalarPage {
         Self {
             present_bits,
             null_bits,
+            all_present_non_null: AtomicBool::new(false),
             payload: ScalarPagePayload::Words64(arr),
         }
     }
@@ -1280,12 +1285,14 @@ impl ScalarPage {
         Self {
             present_bits,
             null_bits,
+            all_present_non_null: AtomicBool::new(false),
             payload: ScalarPagePayload::Words128(RwLock::new(arr)),
         }
     }
 
     #[inline]
     fn set_null_atomic(&self, slot: usize) {
+        self.all_present_non_null.store(false, Ordering::Release);
         let wi = slot >> 6;
         let mask = 1u64 << (slot & 63);
         if let Some(n) = self.null_bits.get(wi) {
@@ -1339,6 +1346,7 @@ impl ScalarPage {
 
     #[inline]
     fn clear_atomic(&self, slot: usize) {
+        self.all_present_non_null.store(false, Ordering::Release);
         let wi = slot >> 6;
         let mask = 1u64 << (slot & 63);
         if let Some(p) = self.present_bits.get(wi) {
@@ -1351,6 +1359,13 @@ impl ScalarPage {
 
     #[inline]
     fn read_int_atomic(&self, slot: usize) -> DenseIntSlot {
+        if self.all_present_non_null.load(Ordering::Acquire) {
+            if let ScalarPagePayload::Words64(arr) = &self.payload {
+                return arr.get(slot).map_or(DenseIntSlot::Missing, |cell| {
+                    DenseIntSlot::Int(cell.load(Ordering::Acquire) as i64)
+                });
+            }
+        }
         let wi = slot >> 6;
         let mask = 1u64 << (slot & 63);
         if self
@@ -1368,6 +1383,7 @@ impl ScalarPage {
             return DenseIntSlot::Null;
         }
         match &self.payload {
+            ScalarPagePayload::AllNull => DenseIntSlot::Null,
             ScalarPagePayload::Words64(arr) => arr.get(slot).map_or(DenseIntSlot::Missing, |cell| {
                 DenseIntSlot::Int(cell.load(Ordering::Acquire) as i64)
             }),
@@ -1626,6 +1642,112 @@ impl PagedScalarColumn {
         }
     }
 
+    /// Scan a contiguous affine PK `row_id` span (`start_row_id .. start_row_id + count`)
+    /// with a single page snapshot (`O(1)` per row) and emit `(offset, row_id, DenseIntSlot)`.
+    #[inline]
+    pub fn for_each_int_affine_pk_range(
+        &self,
+        start_row_id: u64,
+        count: usize,
+        mut visit: impl FnMut(usize, u64, DenseIntSlot),
+    ) {
+        if count == 0 {
+            return;
+        }
+        if let Some((_, pages)) = self.shared_dense_pages_for_epoch(self.page_epoch.load(Ordering::Acquire)) {
+            let mut offset = 0usize;
+            while offset < count {
+                let cur_rid = start_row_id + offset as u64;
+                let page_id = cur_rid / SCALAR_PAGE_ROWS;
+                let start_slot = (cur_rid % SCALAR_PAGE_ROWS) as usize;
+                let page_rem = (SCALAR_PAGE_ROWS as usize) - start_slot;
+                let take = page_rem.min(count - offset);
+                let page_opt = usize::try_from(page_id)
+                    .ok()
+                    .and_then(|idx| pages.get(idx))
+                    .and_then(Option::as_ref);
+                match page_opt {
+                    Some(page) => {
+                        for local in 0..take {
+                            let slot = start_slot + local;
+                            visit(offset + local, cur_rid + local as u64, page.read_int_atomic(slot));
+                        }
+                    }
+                    None => {
+                        for local in 0..take {
+                            visit(offset + local, cur_rid + local as u64, DenseIntSlot::Missing);
+                        }
+                    }
+                }
+                offset += take;
+            }
+            return;
+        }
+        for offset in 0..count {
+            let rid = start_row_id + offset as u64;
+            visit(offset, rid, self.get_int(rid));
+        }
+    }
+
+    /// Scan an explicit mapped slice of `row_ids` (skipping holes `rid == 0`) with a single
+    /// page snapshot and emit `(offset_from_start, row_id, DenseIntSlot)`.
+    #[inline]
+    pub fn for_each_int_mapped_pk_range(
+        &self,
+        row_ids: &[u64],
+        mut visit: impl FnMut(usize, u64, DenseIntSlot),
+    ) {
+        if row_ids.is_empty() {
+            return;
+        }
+        if let Some((_, pages)) = self.shared_dense_pages_for_epoch(self.page_epoch.load(Ordering::Acquire)) {
+            let mut last_page: Option<(usize, &ScalarPage)> = None;
+            for (offset, &row_id) in row_ids.iter().enumerate() {
+                if row_id == 0 {
+                    continue;
+                }
+                let Ok(page_idx) = usize::try_from(row_id / SCALAR_PAGE_ROWS) else {
+                    visit(offset, row_id, DenseIntSlot::Missing);
+                    continue;
+                };
+                let slot = (row_id % SCALAR_PAGE_ROWS) as usize;
+                let page_opt = match last_page {
+                    Some((cached_idx, page)) if cached_idx == page_idx => Some(page),
+                    _ => pages.get(page_idx).and_then(Option::as_deref).map(|p| {
+                        last_page = Some((page_idx, p));
+                        p
+                    }),
+                };
+                let val = page_opt.map_or(DenseIntSlot::Missing, |page| page.read_int_atomic(slot));
+                visit(offset, row_id, val);
+            }
+            return;
+        }
+        for (offset, &row_id) in row_ids.iter().enumerate() {
+            if row_id == 0 {
+                continue;
+            }
+            visit(offset, row_id, self.get_int(row_id));
+        }
+    }
+
+    /// Seal any completely filled non-NULL `Words64` page so subsequent `read_int_atomic`
+    /// probes skip bitmap checks and go straight to the value array.
+    pub fn seal_full_non_null_pages(&self) {
+        for stripe in self.stripes.iter() {
+            let map = stripe.read();
+            for page in map.values() {
+                if let ScalarPagePayload::Words64(_) = &page.payload {
+                    let full = page.present_bits.iter().all(|w| w.load(Ordering::Acquire) == u64::MAX)
+                        && page.null_bits.iter().all(|w| w.load(Ordering::Acquire) == 0);
+                    if full {
+                        page.all_present_non_null.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
     /// Look up `row_id` as a typed SQL `Value` (`None` when `row_id` is absent/untracked).
     #[inline]
     pub fn get_value(&self, row_id: u64) -> Option<Value> {
@@ -1725,6 +1847,380 @@ impl PagedScalarColumn {
     #[inline]
     pub fn pages(&self) -> u64 {
         self.page_count.load(Ordering::Relaxed)
+    }
+
+    /// Aggregate all present rows across every stripe in this `PagedScalarColumn`
+    /// when `self.kind` is an integer column (`Int2`/`Int4`/`Int8`).
+    /// Returns `(present_rows, non_null_rows, sum_i128, min_i64, max_i64)`.
+    pub fn aggregate_int_pages(&self) -> Option<(u64, u64, i128, Option<i64>, Option<i64>)> {
+        if !matches!(self.kind, ScalarKind::Int2 | ScalarKind::Int4 | ScalarKind::Int8) {
+            return None;
+        }
+        let mut present_rows = 0u64;
+        let mut non_null = 0u64;
+        let mut sum_i128 = 0i128;
+        let mut min_i64: Option<i64> = None;
+        let mut max_i64: Option<i64> = None;
+
+        for stripe in self.stripes.iter() {
+            let map = stripe.read();
+            for page in map.values() {
+                for wi in 0..SCALAR_PAGE_WORDS {
+                    let p = page.present_bits.get(wi).map_or(0, |w| w.load(Ordering::Acquire));
+                    if p == 0 {
+                        continue;
+                    }
+                    let n = page.null_bits.get(wi).map_or(0, |w| w.load(Ordering::Acquire)) & p;
+                    present_rows = present_rows.checked_add(u64::from(p.count_ones()))?;
+                    let mut valid = p & !n;
+                    if valid == 0 {
+                        continue;
+                    }
+                    let ScalarPagePayload::Words64(ref arr) = page.payload else {
+                        return None;
+                    };
+                    non_null = non_null.checked_add(u64::from(valid.count_ones()))?;
+                    let base = wi * 64;
+                    if valid == u64::MAX {
+                        let chunk = arr.get(base..base + 64)?;
+                        for cell in chunk {
+                            let v = cell.load(Ordering::Acquire) as i64;
+                            sum_i128 = sum_i128.checked_add(i128::from(v))?;
+                            min_i64 = Some(min_i64.map_or(v, |m| m.min(v)));
+                            max_i64 = Some(max_i64.map_or(v, |m| m.max(v)));
+                        }
+                    } else {
+                        while valid != 0 {
+                            let bit = valid.trailing_zeros() as usize;
+                            valid &= valid - 1;
+                            let v = arr.get(base + bit)?.load(Ordering::Acquire) as i64;
+                            sum_i128 = sum_i128.checked_add(i128::from(v))?;
+                            min_i64 = Some(min_i64.map_or(v, |m| m.min(v)));
+                            max_i64 = Some(max_i64.map_or(v, |m| m.max(v)));
+                        }
+                    }
+                }
+            }
+        }
+
+        Some((present_rows, non_null, sum_i128, min_i64, max_i64))
+    }
+
+    #[inline]
+    fn accumulate_scalar_page_word_range(
+        page: &ScalarPage,
+        first_wi: usize,
+        last_wi: usize,
+        first_slot: usize,
+        last_slot: usize,
+        present_rows: &mut u64,
+        non_null: &mut u64,
+        sum_i128: &mut i128,
+        min_i64: &mut Option<i64>,
+        max_i64: &mut Option<i64>,
+    ) -> Option<()> {
+        let words64 = match &page.payload {
+            ScalarPagePayload::AllNull => None,
+            ScalarPagePayload::Words64(arr) => Some(arr),
+            ScalarPagePayload::Words128(_) => return None,
+        };
+        for wi in first_wi..=last_wi {
+            let lo_bit = if wi == first_wi { first_slot & 63 } else { 0 };
+            let hi_bit = if wi == last_wi { last_slot & 63 } else { 63 };
+            let lo_mask = u64::MAX << lo_bit;
+            let hi_mask = if hi_bit == 63 {
+                u64::MAX
+            } else {
+                (1u64 << (hi_bit + 1)) - 1
+            };
+            let mask = lo_mask & hi_mask;
+
+            let p = page.present_bits.get(wi).map_or(0, |w| w.load(Ordering::Acquire)) & mask;
+            if p == 0 {
+                continue;
+            }
+            let n = page.null_bits.get(wi).map_or(0, |w| w.load(Ordering::Acquire)) & p;
+            *present_rows = present_rows.checked_add(u64::from(p.count_ones()))?;
+            let mut valid = p & !n;
+            if valid == 0 {
+                continue;
+            }
+            let arr = words64?;
+            *non_null = non_null.checked_add(u64::from(valid.count_ones()))?;
+            let base = wi * 64;
+            if valid == u64::MAX {
+                let chunk = arr.get(base..base + 64)?;
+                for cell in chunk {
+                    let v = cell.load(Ordering::Acquire) as i64;
+                    *sum_i128 = sum_i128.checked_add(i128::from(v))?;
+                    *min_i64 = Some(min_i64.map_or(v, |m| m.min(v)));
+                    *max_i64 = Some(max_i64.map_or(v, |m| m.max(v)));
+                }
+            } else {
+                while valid != 0 {
+                    let bit = valid.trailing_zeros() as usize;
+                    valid &= valid - 1;
+                    let v = arr.get(base + bit)?.load(Ordering::Acquire) as i64;
+                    *sum_i128 = sum_i128.checked_add(i128::from(v))?;
+                    *min_i64 = Some(min_i64.map_or(v, |m| m.min(v)));
+                    *max_i64 = Some(max_i64.map_or(v, |m| m.max(v)));
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Aggregate a contiguous inclusive `[start_row_id, end_row_id]` span directly across
+    /// `ScalarPage` bitmaps and 64-bit integer arrays with zero RocksDB reads or allocations.
+    pub fn aggregate_int_contiguous_row_ids(
+        &self,
+        start_row_id: u64,
+        end_row_id: u64,
+    ) -> Option<(u64, u64, i128, Option<i64>, Option<i64>)> {
+        if !matches!(self.kind, ScalarKind::Int2 | ScalarKind::Int4 | ScalarKind::Int8) {
+            return None;
+        }
+        if start_row_id > end_row_id {
+            return Some((0, 0, 0, None, None));
+        }
+        let first_page = start_row_id / SCALAR_PAGE_ROWS;
+        let last_page = end_row_id / SCALAR_PAGE_ROWS;
+        let last_page_idx = usize::try_from(last_page).ok()?;
+        let dense_snap = (!self.has_oversized_page.load(Ordering::Acquire) && last_page_idx < DENSE_PAGE_SNAP_LIMIT)
+            .then(|| self.shared_dense_pages_for_epoch(self.page_epoch.load(Ordering::Acquire)))
+            .flatten();
+
+        let mut present_rows = 0u64;
+        let mut non_null = 0u64;
+        let mut sum_i128 = 0i128;
+        let mut min_i64: Option<i64> = None;
+        let mut max_i64: Option<i64> = None;
+
+        for page_id in first_page..=last_page {
+            let first_slot = if page_id == first_page {
+                (start_row_id % SCALAR_PAGE_ROWS) as usize
+            } else {
+                0
+            };
+            let last_slot = if page_id == last_page {
+                (end_row_id % SCALAR_PAGE_ROWS) as usize
+            } else {
+                SCALAR_PAGE_ROWS as usize - 1
+            };
+            let first_wi = first_slot >> 6;
+            let last_wi = last_slot >> 6;
+
+            if let Some((_, ref pages)) = dense_snap {
+                let Some(Some(page)) = pages.get(page_id as usize) else {
+                    continue;
+                };
+                Self::accumulate_scalar_page_word_range(
+                    page,
+                    first_wi,
+                    last_wi,
+                    first_slot,
+                    last_slot,
+                    &mut present_rows,
+                    &mut non_null,
+                    &mut sum_i128,
+                    &mut min_i64,
+                    &mut max_i64,
+                )?;
+            } else {
+                let stripe = self.stripe_of(page_id)?;
+                let map = stripe.read();
+                let Some(page) = map.get(&page_id) else {
+                    continue;
+                };
+                Self::accumulate_scalar_page_word_range(
+                    page,
+                    first_wi,
+                    last_wi,
+                    first_slot,
+                    last_slot,
+                    &mut present_rows,
+                    &mut non_null,
+                    &mut sum_i128,
+                    &mut min_i64,
+                    &mut max_i64,
+                )?;
+            }
+        }
+        Some((present_rows, non_null, sum_i128, min_i64, max_i64))
+    }
+
+    /// Aggregate an explicit list of `row_ids` from this integer `PagedScalarColumn`.
+    pub fn aggregate_int_selected_row_ids(&self, row_ids: &[u64]) -> Option<(u64, u64, i128, Option<i64>, Option<i64>)> {
+        let (expected, present, non_null, sum_i128, min_i64, max_i64) =
+            self.aggregate_int_dense_map_slice(row_ids, false)?;
+        if present != expected {
+            return None;
+        }
+        Some((present, non_null, sum_i128, min_i64, max_i64))
+    }
+
+    /// Aggregate a slice from [`DenseIntRowMap`] (`has_holes` skips zero `row_id` slots),
+    /// returning `(expected_rows, present_rows, non_null, sum_i128, min_i64, max_i64)`.
+    /// Uses an L2-resident selection bitmap + sequential `ScalarPage` sweep when `row_ids.len() >= 4_096`
+    /// to eliminate random DRAM cache misses and `Value` boxing on non-affine bulk tables.
+    pub fn aggregate_int_dense_map_slice(
+        &self,
+        row_ids: &[u64],
+        has_holes: bool,
+    ) -> Option<(u64, u64, u64, i128, Option<i64>, Option<i64>)> {
+        if !matches!(self.kind, ScalarKind::Int2 | ScalarKind::Int4 | ScalarKind::Int8) {
+            return None;
+        }
+        if row_ids.is_empty() {
+            return Some((0, 0, 0, 0, None, None));
+        }
+        if row_ids.len() >= 4_096 && !self.has_oversized_page.load(Ordering::Acquire) {
+            if let Some((_, pages)) = self.shared_dense_pages_for_epoch(self.page_epoch.load(Ordering::Acquire)) {
+                let total_words = pages.len().checked_mul(SCALAR_PAGE_WORDS)?;
+                if total_words > 0 && total_words <= DENSE_PAGE_SNAP_LIMIT * SCALAR_PAGE_WORDS {
+                    let mut sel_bits = vec![0u64; total_words];
+                    let mut expected_rows = 0u64;
+                    let mut min_page = usize::MAX;
+                    let mut max_page = 0usize;
+                    let mut ok_bitmap = true;
+                    for &rid in row_ids {
+                        if rid == 0 {
+                            if has_holes {
+                                continue;
+                            }
+                            return None;
+                        }
+                        let Some(wi) = usize::try_from(rid >> 6).ok() else {
+                            ok_bitmap = false;
+                            break;
+                        };
+                        let Some(slot_word) = sel_bits.get_mut(wi) else {
+                            ok_bitmap = false;
+                            break;
+                        };
+                        let bit = 1u64 << (rid & 63);
+                        if (*slot_word & bit) != 0 {
+                            ok_bitmap = false;
+                            break;
+                        }
+                        *slot_word |= bit;
+                        expected_rows += 1;
+                        let pid = wi >> 6;
+                        if pid < min_page {
+                            min_page = pid;
+                        }
+                        if pid > max_page {
+                            max_page = pid;
+                        }
+                    }
+                    if ok_bitmap {
+                        if expected_rows == 0 {
+                            return Some((0, 0, 0, 0, None, None));
+                        }
+                        let mut present_rows = 0u64;
+                        let mut non_null = 0u64;
+                        let mut sum_i128 = 0i128;
+                        let mut min_i64: Option<i64> = None;
+                        let mut max_i64: Option<i64> = None;
+                        for pid in min_page..=max_page {
+                            let page_base = pid * SCALAR_PAGE_WORDS;
+                            let mut page_opt: Option<&ScalarPage> = None;
+                            for wi in 0..SCALAR_PAGE_WORDS {
+                                let mask = *sel_bits.get(page_base + wi)?;
+                                if mask == 0 {
+                                    continue;
+                                }
+                                let page = match page_opt {
+                                    Some(p) => p,
+                                    None => {
+                                        let p = pages.get(pid).and_then(Option::as_ref)?.as_ref();
+                                        page_opt = Some(p);
+                                        p
+                                    }
+                                };
+                                let p = page.present_bits.get(wi)?.load(Ordering::Acquire) & mask;
+                                if p != mask {
+                                    return None;
+                                }
+                                let n = page.null_bits.get(wi)?.load(Ordering::Acquire) & mask;
+                                present_rows = present_rows.checked_add(u64::from(mask.count_ones()))?;
+                                let mut valid = mask & !n;
+                                if valid == 0 {
+                                    continue;
+                                }
+                                let ScalarPagePayload::Words64(arr) = &page.payload else {
+                                    return None;
+                                };
+                                non_null = non_null.checked_add(u64::from(valid.count_ones()))?;
+                                let base = wi * 64;
+                                if valid == u64::MAX {
+                                    let chunk = arr.get(base..base + 64)?;
+                                    for cell in chunk {
+                                        let v = cell.load(Ordering::Acquire) as i64;
+                                        sum_i128 = sum_i128.checked_add(i128::from(v))?;
+                                        min_i64 = Some(min_i64.map_or(v, |m| m.min(v)));
+                                        max_i64 = Some(max_i64.map_or(v, |m| m.max(v)));
+                                    }
+                                } else {
+                                    while valid != 0 {
+                                        let bit = valid.trailing_zeros() as usize;
+                                        valid &= valid - 1;
+                                        let v = arr.get(base + bit)?.load(Ordering::Acquire) as i64;
+                                        sum_i128 = sum_i128.checked_add(i128::from(v))?;
+                                        min_i64 = Some(min_i64.map_or(v, |m| m.min(v)));
+                                        max_i64 = Some(max_i64.map_or(v, |m| m.max(v)));
+                                    }
+                                }
+                            }
+                        }
+                        return Some((expected_rows, present_rows, non_null, sum_i128, min_i64, max_i64));
+                    }
+                }
+            }
+        }
+        let snap = (!self.has_oversized_page.load(Ordering::Acquire))
+            .then(|| self.shared_dense_pages_for_epoch(self.page_epoch.load(Ordering::Acquire)))
+            .flatten();
+        let mut expected_rows = 0u64;
+        let mut present_rows = 0u64;
+        let mut non_null = 0u64;
+        let mut sum_i128 = 0i128;
+        let mut min_i64: Option<i64> = None;
+        let mut max_i64: Option<i64> = None;
+        for &rid in row_ids {
+            if rid == 0 {
+                if has_holes {
+                    continue;
+                }
+                return None;
+            }
+            expected_rows += 1;
+            let slot_val = if let Some((_, ref pages)) = snap {
+                let page_id = rid / SCALAR_PAGE_ROWS;
+                let slot = (rid % SCALAR_PAGE_ROWS) as usize;
+                usize::try_from(page_id)
+                    .ok()
+                    .and_then(|idx| pages.get(idx))
+                    .and_then(Option::as_ref)
+                    .map_or(DenseIntSlot::Missing, |page| page.read_int_atomic(slot))
+            } else {
+                self.get_int(rid)
+            };
+            match slot_val {
+                DenseIntSlot::Missing => return None,
+                DenseIntSlot::Null => {
+                    present_rows += 1;
+                }
+                DenseIntSlot::Int(v) => {
+                    present_rows += 1;
+                    non_null += 1;
+                    sum_i128 = sum_i128.checked_add(i128::from(v))?;
+                    min_i64 = Some(min_i64.map_or(v, |m| m.min(v)));
+                    max_i64 = Some(max_i64.map_or(v, |m| m.max(v)));
+                }
+            }
+        }
+        Some((expected_rows, present_rows, non_null, sum_i128, min_i64, max_i64))
     }
 }
 
@@ -2014,7 +2510,7 @@ impl TableSmfiState {
     #[inline]
     fn matches_engine_for_point_pk(&self, engine: &StorageEngine) -> bool {
         !self.invalidated.load(Ordering::Acquire)
-            && self.schema_gen.load(Ordering::Acquire) == engine.schema_generation()
+            && self.schema_gen.load(Ordering::Acquire) == engine.smfi_table_ddl_generation_by_hash(self.table_hash)
             && self.base_untracked_epoch.load(Ordering::Acquire)
                 == engine.row_locks().untracked_table_epoch_by_hash(self.row_lock_hash)
     }
@@ -2024,7 +2520,7 @@ impl TableSmfiState {
         if self.invalidated.load(Ordering::Acquire) {
             return false;
         }
-        let s_gen = engine.schema_generation();
+        let s_gen = engine.smfi_table_ddl_generation_by_hash(self.table_hash);
         if self.schema_gen.load(Ordering::Acquire) != s_gen {
             return false;
         }
@@ -2574,6 +3070,9 @@ impl ImplicitSmfiManager {
                         .or_insert_with(|| buckets.clone());
                 }
             } else if existing.stamp == pre_stamp && existing.row_count == incoming.row_count {
+                if incoming.segments.is_empty() && !existing.segments.is_empty() {
+                    incoming.segments = existing.segments.clone();
+                }
                 for (&col_idx, buckets) in &existing.pk_buckets {
                     incoming
                         .pk_buckets
@@ -2586,6 +3085,179 @@ impl ImplicitSmfiManager {
             self.numeric_agg_cache
                 .insert(table_name.to_string(), Arc::new(incoming));
         }
+    }
+
+    /// Answer an unfiltered integer column aggregate directly from an in-RAM,
+    /// incrementally maintained [`PagedScalarColumn`] when clean and complete.
+    pub(crate) fn try_aggregate_from_dense_scalar(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        col_name: &str,
+    ) -> Option<((u64, u64), u64, NumericColSummary)> {
+        if engine.key_manager_ref().is_some() || !self.may_have_table(table_name) {
+            return None;
+        }
+        let stamp = Self::current_clean_stamp(engine, table_name)?;
+        let table_entry = Arc::clone(self.tables.get(table_name)?.value());
+        if !table_entry.matches_engine(engine, table_name) {
+            return None;
+        }
+        let dense_scalar = {
+            let guard = table_entry.columns.read();
+            let acc = guard.get(col_name)?;
+            Arc::clone(acc.dense_scalar.as_ref()?)
+        };
+        let (present_rows, non_null, sum_i128, min_i64, max_i64) = dense_scalar.aggregate_int_pages()?;
+        if let Some(pk_len) = engine.art_indexes().pk_index_len(table_name) {
+            if u64::try_from(pk_len).ok() != Some(present_rows) {
+                return None;
+            }
+        }
+        if !table_entry.matches_engine(engine, table_name)
+            || Self::current_clean_stamp(engine, table_name) != Some(stamp)
+        {
+            return None;
+        }
+        Some((
+            stamp,
+            present_rows,
+            NumericColSummary {
+                non_null,
+                sum_i128,
+                min_i64,
+                max_i64,
+            },
+        ))
+    }
+
+    /// Answer an integer PK-range-filtered aggregate directly from an in-RAM, incrementally
+    /// maintained [`PagedScalarColumn`] combined with [`ArtIndexManager::pk_index_int_range_resolved`].
+    pub(crate) fn try_aggregate_dense_scalar_pk_range(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        col_name: &str,
+        pk_type: &DataType,
+        q_lo: i64,
+        q_hi: i64,
+    ) -> Option<((u64, u64), u64, NumericColSummary)> {
+        if engine.key_manager_ref().is_some() || !self.may_have_table(table_name) {
+            return None;
+        }
+        let stamp = Self::current_clean_stamp(engine, table_name)?;
+        let table_entry = Arc::clone(self.tables.get(table_name)?.value());
+        if !table_entry.matches_engine(engine, table_name) {
+            return None;
+        }
+        let dense_scalar = {
+            let guard = table_entry.columns.read();
+            let acc = guard.get(col_name)?;
+            Arc::clone(acc.dense_scalar.as_ref()?)
+        };
+        let resolved = engine
+            .art_indexes()
+            .pk_index_int_range_resolved(table_name, pk_type, q_lo, q_hi)?;
+        let (expected_count, (present_rows, non_null, sum_i128, min_i64, max_i64)) = match resolved {
+            super::art_index::PkIntRangeRowIds::Empty => (0, (0, 0, 0, None, None)),
+            super::art_index::PkIntRangeRowIds::Contiguous {
+                start_row_id,
+                end_row_id,
+            } => {
+                let count = end_row_id.checked_sub(start_row_id)?.checked_add(1)?;
+                (count, dense_scalar.aggregate_int_contiguous_row_ids(start_row_id, end_row_id)?)
+            }
+            super::art_index::PkIntRangeRowIds::DenseMapSlice {
+                map,
+                start_idx,
+                end_idx,
+                has_holes,
+            } => {
+                let slice = map.row_ids.get(start_idx..=end_idx)?;
+                let (exp, pres, nn, s, mn, mx) = dense_scalar.aggregate_int_dense_map_slice(slice, has_holes)?;
+                (exp, (pres, nn, s, mn, mx))
+            }
+            super::art_index::PkIntRangeRowIds::RowIds(ids) => {
+                let count = ids.len() as u64;
+                (count, dense_scalar.aggregate_int_selected_row_ids(&ids)?)
+            }
+        };
+        if present_rows != expected_count {
+            return None;
+        }
+        if !table_entry.matches_engine(engine, table_name)
+            || Self::current_clean_stamp(engine, table_name) != Some(stamp)
+        {
+            return None;
+        }
+        Some((
+            stamp,
+            present_rows,
+            NumericColSummary {
+                non_null,
+                sum_i128,
+                min_i64,
+                max_i64,
+            },
+        ))
+    }
+
+    /// Pre-warm lock-free in-memory `PagedScalarColumn` slices for up to 4 non-PK
+    /// integer columns on `table_name` so subsequent cold and post-OLTP
+    /// `COUNT(*)` / `SUM` / `AVG` / `MIN` / `MAX` aggregates (and PK-range scans) stay sub-millisecond.
+    pub fn warm_int_scalar_slices_for_table(&self, engine: &StorageEngine, table_name: &str, schema: &Schema) {
+        if engine.key_manager_ref().is_some() || Self::current_clean_stamp(engine, table_name).is_none() {
+            return;
+        }
+        let Some(pk_len) = engine.art_indexes().pk_index_len(table_name) else {
+            return;
+        };
+        if pk_len == 0 || pk_len > 2_000_000 {
+            return;
+        }
+        let pk_cols: Vec<String> = engine
+            .art_indexes()
+            .pk_index_columns(table_name)
+            .unwrap_or_default();
+        let existing_table = self
+            .tables
+            .get(table_name)
+            .filter(|t| t.matches_engine(engine, table_name))
+            .map(|t| Arc::clone(t.value()));
+        let mut targets: Vec<BuildTarget> = Vec::new();
+        for (col_idx, col) in schema.columns.iter().enumerate() {
+            if col.primary_key
+                || pk_cols.iter().any(|c| c == &col.name)
+                || col.storage_mode != ColumnStorageMode::Default
+                || !matches!(col.data_type, DataType::Int2 | DataType::Int4 | DataType::Int8)
+            {
+                continue;
+            }
+            let already_has_scalar = existing_table.as_ref().is_some_and(|t| {
+                t.columns
+                    .read()
+                    .get(&col.name)
+                    .is_some_and(|acc| acc.dense_scalar.is_some())
+            });
+            if already_has_scalar {
+                continue;
+            }
+            targets.push(BuildTarget {
+                col_idx,
+                col_name: col.name.clone(),
+                want_filter: false,
+                want_point_dir: false,
+                want_scalar_slice: true,
+                want_dict_slice: false,
+            });
+            if targets.len() >= 4 {
+                break;
+            }
+        }
+        if !targets.is_empty() {
+            let _ = self.build_columns_for_table(engine, table_name, schema, &targets);
+        }
+        engine.art_indexes().warm_pk_dense_int_map(table_name);
     }
 
     fn stats_for(&self, table: &str, col: &str) -> Arc<ColumnWorkloadStats> {
@@ -2609,10 +3281,10 @@ impl ImplicitSmfiManager {
         if engine.is_branch_active() || engine.has_uncommitted_writes_for_table(table_name) {
             return None;
         }
-        let schema_gen = engine.schema_generation();
+        let table_hash = super::write_gate::WriteGate::counter_table_hash(table_name);
+        let schema_gen = engine.smfi_table_ddl_generation_by_hash(table_hash);
         let table_ep = engine.row_locks().table_epoch(table_name);
         let untracked_ep = engine.row_locks().untracked_table_epoch(table_name);
-        let table_hash = super::write_gate::WriteGate::counter_table_hash(table_name);
         let counter_ep = engine.counter_change_epoch_by_hash(table_hash);
         let row_cnt = engine.row_counter_high_water(table_name).unwrap_or(0);
         if engine.has_uncommitted_writes_for_table(table_name) {
@@ -3976,6 +4648,18 @@ impl ImplicitSmfiManager {
         true
     }
 
+    /// Return `true` when `table_name` currently holds an active column filter (`Bloom`/`ZoneMap`/etc.).
+    #[inline]
+    pub fn table_has_any_filter(&self, table_name: &str) -> bool {
+        if !self.may_have_table(table_name) {
+            return false;
+        }
+        self.tables.get(table_name).is_some_and(|t| {
+            !t.invalidated.load(Ordering::Acquire)
+                && t.columns.read().values().any(|acc| acc.has_filter.load(Ordering::Acquire))
+        })
+    }
+
     /// Incrementally maintain active SMFI accelerators for a single scalar `Int4`/`Int8` column
     /// updated in-place by the combiner / async autocommit binary-patch path.
     #[allow(clippy::too_many_arguments)]
@@ -3987,6 +4671,34 @@ impl ImplicitSmfiManager {
         col_idx: usize,
         is_int4: bool,
         old_val: i64,
+        new_val: i64,
+    ) -> bool {
+        self.on_fast_scalar_int_mutation_opt(engine, table_name, row_id, col_idx, is_int4, Some(old_val), new_val)
+    }
+
+    /// In-place `PagedScalarColumn` update for projection-only (`!has_filter`) SMFI tables
+    /// when `old_val` was not captured (e.g. non-escrow / mixed-batch transaction updates).
+    pub fn on_fast_scalar_int_upsert_no_old(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        row_id: u64,
+        col_idx: usize,
+        is_int4: bool,
+        new_val: i64,
+    ) -> bool {
+        self.on_fast_scalar_int_mutation_opt(engine, table_name, row_id, col_idx, is_int4, None, new_val)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_fast_scalar_int_mutation_opt(
+        &self,
+        engine: &StorageEngine,
+        table_name: &str,
+        row_id: u64,
+        col_idx: usize,
+        is_int4: bool,
+        old_val: Option<i64>,
         new_val: i64,
     ) -> bool {
         if !self.may_have_table(table_name) {
@@ -4012,13 +4724,14 @@ impl ImplicitSmfiManager {
                 return TlsMutOutcome::MissOrComplex;
             };
             if entry.table_state.invalidated.load(Ordering::Acquire)
-                || entry.table_state.schema_gen.load(Ordering::Acquire) != engine.schema_generation()
+                || entry.table_state.schema_gen.load(Ordering::Acquire)
+                    != engine.smfi_table_ddl_generation_by_hash(entry.table_state.table_hash)
                 || entry.table_state.base_untracked_epoch.load(Ordering::Acquire)
                     != engine.row_locks().untracked_table_epoch(table_name)
             {
                 entry.table_state.invalidated.store(true, Ordering::Release);
                 entries.remove(0);
-                return TlsMutOutcome::Done(false);
+                return TlsMutOutcome::MissOrComplex;
             }
             let cur_col_ep = entry.table_state.col_snap_epoch.load(Ordering::Acquire);
             if entry.col_snap_epoch != cur_col_ep {
@@ -4032,7 +4745,7 @@ impl ImplicitSmfiManager {
             if entry.col_by_idx.iter().all(Option::is_none) {
                 return TlsMutOutcome::Done(false);
             }
-            if old_val == new_val {
+            if old_val == Some(new_val) {
                 return TlsMutOutcome::Done(true);
             }
             let Some(Some(acc)) = entry.col_by_idx.get(col_idx) else {
@@ -4062,7 +4775,8 @@ impl ImplicitSmfiManager {
         let table_entry = Arc::clone(table_entry_ref.value());
         drop(table_entry_ref);
         if table_entry.invalidated.load(Ordering::Acquire)
-            || table_entry.schema_gen.load(Ordering::Acquire) != engine.schema_generation()
+            || table_entry.schema_gen.load(Ordering::Acquire)
+                != engine.smfi_table_ddl_generation_by_hash(table_entry.table_hash)
             || table_entry.base_untracked_epoch.load(Ordering::Acquire)
                 != engine.row_locks().untracked_table_epoch(table_name)
         {
@@ -4095,7 +4809,7 @@ impl ImplicitSmfiManager {
                 },
             );
         });
-        if old_val == new_val {
+        if old_val == Some(new_val) {
             return true;
         }
         let Some(Some(acc)) = by_idx.get(col_idx) else {
@@ -4114,10 +4828,13 @@ impl ImplicitSmfiManager {
             return false;
         }
 
+        let Some(old_v_raw) = old_val else {
+            return false;
+        };
         let old_v = if is_int4 {
-            Value::Int4(old_val as i32)
+            Value::Int4(old_v_raw as i32)
         } else {
-            Value::Int8(old_val)
+            Value::Int8(old_v_raw)
         };
         let new_v = if is_int4 {
             Value::Int4(new_val as i32)
@@ -4147,7 +4864,8 @@ impl ImplicitSmfiManager {
             return false;
         };
         if table_entry.invalidated.load(Ordering::Acquire)
-            || table_entry.schema_gen.load(Ordering::Acquire) != engine.schema_generation()
+            || table_entry.schema_gen.load(Ordering::Acquire)
+                != engine.smfi_table_ddl_generation_by_hash(table_entry.table_hash)
             || table_entry.base_untracked_epoch.load(Ordering::Acquire)
                 != engine.row_locks().untracked_table_epoch(table_name)
         {
@@ -4306,10 +5024,10 @@ impl ImplicitSmfiManager {
             }
         }
 
-        let schema_gen_before = engine.schema_generation();
+        let table_hash = super::write_gate::WriteGate::counter_table_hash(table_name);
+        let schema_gen_before = engine.smfi_table_ddl_generation_by_hash(table_hash);
         let total_ep_before = engine.row_locks().table_epoch(table_name);
         let untracked_ep_before = engine.row_locks().untracked_table_epoch(table_name);
-        let table_hash = super::write_gate::WriteGate::counter_table_hash(table_name);
         let counter_ep_before = engine.counter_change_epoch_by_hash(table_hash);
         let row_cnt_before = engine.row_counter_high_water(table_name).unwrap_or(0);
 
@@ -4359,8 +5077,8 @@ impl ImplicitSmfiManager {
         col_indices.sort_unstable();
         col_indices.dedup();
 
-        let single_fast_int = targets.len() == 1
-            && targets.first().is_some_and(|t| {
+        let all_fast_int = (1..=4).contains(&targets.len())
+            && targets.iter().all(|t| {
                 !t.want_point_dir
                     && matches!(
                         schema.columns.get(t.col_idx).map(|c| &c.data_type),
@@ -4428,57 +5146,71 @@ impl ImplicitSmfiManager {
             };
 
             let mut handled_fast = false;
-            if single_fast_int {
-                if let Some(b) = builders.first_mut() {
+            if all_fast_int {
+                let mut fast_vals = [DecodedNumericValue::Null; 4];
+                let mut all_ok = true;
+                for (i, b) in builders.iter().enumerate() {
                     let extracted = b.fast_int.as_ref().and_then(|l| l.extract(raw_val)).or_else(|| {
                         super::prefix_decode::decode_tuple_numeric_column_value(raw_val, b.target.col_idx, missing_ref)
                     });
-                    match extracted {
-                        Some(DecodedNumericValue::Int(v)) => {
-                            handled_fast = true;
-                            b.row_count += 1;
-                            if let Some(slice) = &b.dense_scalar {
-                                let _ = slice.upsert_int_fast(row_id, v);
-                            }
-                            if b.target.want_filter {
-                                let val_obj = Value::Int8(v);
-                                b.hll.add(&val_obj);
-                                if let Some(k) = canonical_smfi_key(&val_obj) {
-                                    b.table_bloom.insert_bytes(&k);
-                                    if let Some(lc) = &mut b.low_card {
-                                        let entry = lc
-                                            .value_groups
-                                            .entry(k)
-                                            .or_insert_with(|| (val_obj.clone(), CompressedRowBitmap::default()));
-                                        entry.1.insert(row_id);
-                                        if lc.value_groups.len() > LOW_CARD_RATIO_MAX_DISTINCT {
-                                            b.low_card = None;
+                    match (extracted, fast_vals.get_mut(i)) {
+                        (Some(v @ (DecodedNumericValue::Int(_) | DecodedNumericValue::Null)), Some(slot)) => {
+                            *slot = v;
+                        }
+                        _ => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok {
+                    handled_fast = true;
+                    for (b, &decoded_val) in builders.iter_mut().zip(fast_vals.iter()) {
+                        match decoded_val {
+                            DecodedNumericValue::Int(v) => {
+                                b.row_count += 1;
+                                if let Some(slice) = &b.dense_scalar {
+                                    let _ = slice.upsert_int_fast(row_id, v);
+                                }
+                                if b.target.want_filter {
+                                    let val_obj = Value::Int8(v);
+                                    b.hll.add(&val_obj);
+                                    if let Some(k) = canonical_smfi_key(&val_obj) {
+                                        b.table_bloom.insert_bytes(&k);
+                                        if let Some(lc) = &mut b.low_card {
+                                            let entry = lc
+                                                .value_groups
+                                                .entry(k)
+                                                .or_insert_with(|| (val_obj.clone(), CompressedRowBitmap::default()));
+                                            entry.1.insert(row_id);
+                                            if lc.value_groups.len() > LOW_CARD_RATIO_MAX_DISTINCT {
+                                                b.low_card = None;
+                                            }
                                         }
                                     }
+                                    let block_id = row_id / SMFI_MICRO_BLOCK_ROWS;
+                                    b.blocks.entry(block_id).or_default().observe_upsert(row_id, &val_obj);
                                 }
-                                let block_id = row_id / SMFI_MICRO_BLOCK_ROWS;
-                                b.blocks.entry(block_id).or_default().observe_upsert(row_id, &val_obj);
                             }
-                        }
-                        Some(DecodedNumericValue::Null) => {
-                            handled_fast = true;
-                            b.row_count += 1;
-                            b.null_count += 1;
-                            if let Some(slice) = &b.dense_scalar {
-                                let _ = slice.upsert_value(row_id, &Value::Null);
-                            }
-                            if b.target.want_filter {
-                                if let Some(lc) = &mut b.low_card {
-                                    lc.null_group.insert(row_id);
+                            DecodedNumericValue::Null => {
+                                b.row_count += 1;
+                                b.null_count += 1;
+                                if let Some(slice) = &b.dense_scalar {
+                                    let _ = slice.upsert_value(row_id, &Value::Null);
                                 }
-                                let block_id = row_id / SMFI_MICRO_BLOCK_ROWS;
-                                b.blocks
-                                    .entry(block_id)
-                                    .or_default()
-                                    .observe_upsert(row_id, &Value::Null);
+                                if b.target.want_filter {
+                                    if let Some(lc) = &mut b.low_card {
+                                        lc.null_group.insert(row_id);
+                                    }
+                                    let block_id = row_id / SMFI_MICRO_BLOCK_ROWS;
+                                    b.blocks
+                                        .entry(block_id)
+                                        .or_default()
+                                        .observe_upsert(row_id, &Value::Null);
+                                }
                             }
+                            DecodedNumericValue::Float(_) => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -4562,7 +5294,7 @@ impl ImplicitSmfiManager {
         // Verify zero concurrent mutations touched `table_name` while we scanned!
         if engine.is_branch_active()
             || engine.has_uncommitted_writes_for_table(table_name)
-            || engine.schema_generation() != schema_gen_before
+            || engine.smfi_table_ddl_generation_by_hash(table_hash) != schema_gen_before
             || engine.row_locks().table_epoch(table_name) != total_ep_before
             || engine.row_locks().untracked_table_epoch(table_name) != untracked_ep_before
             || engine.counter_change_epoch_by_hash(table_hash) != counter_ep_before
@@ -4646,6 +5378,7 @@ impl ImplicitSmfiManager {
 
             let merged_scalar = b
                 .dense_scalar
+                .inspect(|s| s.seal_full_non_null_pages())
                 .or_else(|| prev_acc.as_ref().and_then(|p| p.dense_scalar.clone()));
             let merged_dict = b
                 .paged_dict
@@ -4811,7 +5544,7 @@ impl ImplicitSmfiManager {
     }
 
     /// Collect diagnostic snapshots across all tracked `(table, column)` pairs for `pg_stat_smfi`.
-    pub fn stats_snapshot(&self) -> Vec<SmfiColumnStatSnapshot> {
+    pub fn stats_snapshot(&self, engine: &StorageEngine) -> Vec<SmfiColumnStatSnapshot> {
         let mut out = Vec::with_capacity(self.workload.len());
         for item in &self.workload {
             let (table_name, column_name) = item.key();
@@ -4819,7 +5552,7 @@ impl ImplicitSmfiManager {
             let (has_bloom, has_zone_map, has_point_index, has_dense_int, micro_blocks) = self
                 .tables
                 .get(table_name)
-                .filter(|t| !t.invalidated.load(Ordering::Acquire))
+                .filter(|t| t.matches_engine(engine, table_name))
                 .and_then(|t| {
                     let g = t.columns.read();
                     g.get(column_name).map(|acc| {

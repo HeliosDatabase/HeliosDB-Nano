@@ -6809,6 +6809,11 @@ impl EmbeddedDatabase {
                 stats.update(row_count, row_count.saturating_mul(est_row_bytes));
                 let _ = self.storage.statistics_cache().invalidate(table);
                 catalog.set_table_statistics(table, &stats)?;
+                if row_count <= 2_000_000 {
+                    self.storage
+                        .implicit_smfi()
+                        .warm_int_scalar_slices_for_table(&self.storage, table, &schema);
+                }
             }
         }
         Ok(())
@@ -16427,6 +16432,7 @@ impl EmbeddedDatabase {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
+        let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
         let tuple = match Self::materialize_fast_param_insert_tuple(&spec, params) {
             Ok(tuple) => tuple,
             Err(e) => return Some(Err(e)),
@@ -16505,6 +16511,7 @@ impl EmbeddedDatabase {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
         };
+        let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
         let tuple = match Self::materialize_fast_param_insert_tuple(&spec, params) {
             Ok(tuple) => tuple,
             Err(e) => return Some(Err(e)),
@@ -18121,6 +18128,12 @@ impl EmbeddedDatabase {
             sql::LogicalExpr::ScalarFunction { fun, args } if args.is_empty() => {
                 fun.eq_ignore_ascii_case("current_timestamp") || fun.eq_ignore_ascii_case("now")
             }
+            sql::LogicalExpr::ScalarFunction { fun, args }
+                if args.len() == 1
+                    && (fun.eq_ignore_ascii_case("nextval") || fun.eq_ignore_ascii_case("pg_catalog.nextval")) =>
+            {
+                Self::fast_param_insert_expr_supported(&args[0])
+            }
             _ => false,
         }
     }
@@ -18158,6 +18171,42 @@ impl EmbeddedDatabase {
                     && (fun.eq_ignore_ascii_case("current_timestamp") || fun.eq_ignore_ascii_case("now")) =>
             {
                 Some(Ok(Value::Timestamp(chrono::Utc::now())))
+            }
+            sql::LogicalExpr::ScalarFunction { fun, args }
+                if args.len() == 1
+                    && (fun.eq_ignore_ascii_case("nextval") || fun.eq_ignore_ascii_case("pg_catalog.nextval")) =>
+            {
+                let arg_val = match Self::fast_eval_param_expr(args.first()?, params)? {
+                    Ok(value) => value,
+                    Err(e) => return Some(Err(e)),
+                };
+                let name = match arg_val {
+                    Value::String(s) => s,
+                    Value::Null => return Some(Ok(Value::Null)),
+                    _ => {
+                        return Some(Err(Error::query_execution(
+                            "nextval() requires a text argument (sequence name)",
+                        )));
+                    }
+                };
+                if let Err(e) = crate::privileges::gate::check_sequence_call("nextval", &name) {
+                    return Some(Err(e));
+                }
+                let res = crate::sql::sequences::resolve_target(&name).and_then(|target| match target {
+                    crate::sql::sequences::SequenceTarget::Serial { table } => {
+                        crate::sql::sequences::next_serial_value(&table).map(|value| (name.clone(), value))
+                    }
+                    crate::sql::sequences::SequenceTarget::Named(stored) => {
+                        crate::sql::sequences::try_nextval(&stored).map(|value| (stored, value))
+                    }
+                });
+                match res {
+                    Ok((recorded_name, value)) => {
+                        crate::note_session_nextval(&recorded_name, value);
+                        Some(Ok(Value::Int8(value)))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
             }
             sql::LogicalExpr::DefaultValue => None,
             _ => None,
@@ -24437,6 +24486,11 @@ impl EmbeddedDatabase {
         }
         let (nsql, params) = sql::normalize::normalize_select_literals(sql)?;
         let plan = self.plan_cache.get(&nsql)?;
+        match self.try_direct_autocommit_indexed_topk(&plan, &params, true) {
+            Ok(Some((rows, Some(schema)))) => return Some(Ok((rows, schema))),
+            Ok(Some(_)) | Ok(None) => {}
+            Err(e) => return Some(Err(e)),
+        }
         if !self.plan_is_bounded_point_read(&plan, &params) {
             return None;
         }
@@ -24444,6 +24498,368 @@ impl EmbeddedDatabase {
             .with_parameters(params)
             .with_timeout(self.effective_statement_timeout_ms());
         Some(executor.execute_with_schema(&plan))
+    }
+
+    #[inline]
+    fn resolve_static_or_param_usize(sentinel: usize, param_idx: Option<usize>, params: &[Value]) -> Option<usize> {
+        match param_idx {
+            None => Some(sentinel),
+            Some(idx) => match params.get(idx.checked_sub(1)?)? {
+                Value::Int2(v) => usize::try_from(*v).ok(),
+                Value::Int4(v) => usize::try_from(*v).ok(),
+                Value::Int8(v) => usize::try_from(*v).ok(),
+                _ => None,
+            },
+        }
+    }
+
+    /// Direct autocommit wire/query shortcut for unfiltered single-column indexed Top-K
+    /// reads (`[Project ->] Limit -> [Project ->] Sort -> Scan`) on `main` without RLS/sharding,
+    /// bypassing `Executor`, `schema_with_source` clones, boxed operators, and AST evaluation.
+    fn try_direct_autocommit_indexed_topk(
+        &self,
+        plan: &sql::LogicalPlan,
+        params: &[Value],
+        need_schema: bool,
+    ) -> Result<Option<(Vec<Tuple>, Option<std::sync::Arc<Schema>>)>> {
+        if sql::executor::scan::index_range_fast_path_disabled()
+            || self.in_transaction()
+            || self.global_txn_visible()
+            || self.has_effective_tenant_context()
+            || self.storage.is_branch_active()
+            || self.tenant_manager.has_rls()
+            || self.storage.shard_state().is_sharded_node()
+            || self.shared_sql_cache_bypassed()
+            || !sql::params::null_ordering_is_postgres()
+        {
+            return Ok(None);
+        }
+
+        let (outer_project, limit_node) = match plan {
+            sql::LogicalPlan::Project {
+                input,
+                exprs,
+                aliases,
+                distinct: false,
+                distinct_on: None,
+                ..
+            } => (Some((exprs, aliases)), input.as_ref()),
+            other => (None, other),
+        };
+        let sql::LogicalPlan::Limit {
+            input: limit_input,
+            limit,
+            offset,
+            limit_param,
+            offset_param,
+        } = limit_node
+        else {
+            return Ok(None);
+        };
+        let (Some(eff_limit), Some(eff_offset)) = (
+            Self::resolve_static_or_param_usize(*limit, *limit_param, params),
+            Self::resolve_static_or_param_usize(*offset, *offset_param, params),
+        ) else {
+            return Ok(None);
+        };
+        if !(1..=Self::BOUNDED_TOPK_READ_ROWS).contains(&eff_limit) || eff_offset != 0 {
+            return Ok(None);
+        }
+
+        let (project_spec, sort_node) = match (outer_project, limit_input.as_ref()) {
+            (Some(outer), other) => (Some(outer), other),
+            (
+                None,
+                sql::LogicalPlan::Project {
+                    input,
+                    exprs,
+                    aliases,
+                    distinct: false,
+                    distinct_on: None,
+                    ..
+                },
+            ) => (Some((exprs, aliases)), input.as_ref()),
+            (None, other) => (None, other),
+        };
+        let sql::LogicalPlan::Sort {
+            exprs: sort_exprs,
+            asc: sort_asc,
+            input: sort_input,
+        } = sort_node
+        else {
+            return Ok(None);
+        };
+        let (sort_col_expr, ascending, nulls_first, had_mismatch_null_dir) =
+            match (sort_exprs.as_slice(), sort_asc.as_slice()) {
+                ([col_expr], [asc]) => (col_expr, *asc, *asc, false),
+                (
+                    [sql::LogicalExpr::IsNull {
+                        expr: inner,
+                        is_null: true,
+                    }, col_expr],
+                    [null_asc, val_asc],
+                ) if inner.as_ref() == col_expr => (col_expr, *val_asc, !*null_asc, null_asc != val_asc),
+                _ => return Ok(None),
+            };
+        let sql::LogicalExpr::Column {
+            table: sort_tbl,
+            name: sort_column,
+        } = sort_col_expr
+        else {
+            return Ok(None);
+        };
+        let (table_name, scan_alias, scan_schema, scan_projection, filter_pred): (
+            &String,
+            &Option<String>,
+            &std::sync::Arc<Schema>,
+            &Option<Vec<usize>>,
+            Option<&sql::LogicalExpr>,
+        ) = match sort_input.as_ref() {
+            sql::LogicalPlan::Scan {
+                table_name,
+                alias,
+                schema,
+                projection,
+                as_of: None,
+            } => (table_name, alias, schema, projection, None),
+            sql::LogicalPlan::FilteredScan {
+                table_name,
+                alias,
+                schema,
+                projection,
+                predicate,
+                as_of: None,
+            } => (table_name, alias, schema, projection, predicate.as_ref()),
+            sql::LogicalPlan::Filter { input, predicate } => match input.as_ref() {
+                sql::LogicalPlan::Scan {
+                    table_name,
+                    alias,
+                    schema,
+                    projection,
+                    as_of: None,
+                } => (table_name, alias, schema, projection, Some(predicate)),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+
+        let expected_qual = scan_alias.as_deref().unwrap_or(table_name.as_str());
+        if sort_tbl
+            .as_deref()
+            .is_some_and(|t| t != expected_qual && t != table_name.as_str())
+        {
+            return Ok(None);
+        }
+        if self.partition_is_parent(table_name)
+            || self.storage.has_uncommitted_writes_for_table(table_name)
+            || !matches!(self.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
+        {
+            return Ok(None);
+        }
+
+        let Some(sort_col_idx) = scan_schema.get_column_index(sort_column.as_str()) else {
+            return Ok(None);
+        };
+        let Some(sort_col) = scan_schema.columns.get(sort_col_idx) else {
+            return Ok(None);
+        };
+        if !sql::executor::scan::range_scannable_type(&sort_col.data_type) {
+            return Ok(None);
+        }
+
+        let proj_col_indices: Vec<usize> = match project_spec {
+            Some((exprs, aliases)) => {
+                if exprs.is_empty() || exprs.len() != aliases.len() {
+                    return Ok(None);
+                }
+                let mut indices = Vec::with_capacity(exprs.len());
+                for expr in exprs {
+                    let sql::LogicalExpr::Column { table, name } = expr else {
+                        return Ok(None);
+                    };
+                    if table
+                        .as_deref()
+                        .is_some_and(|t| t != expected_qual && t != table_name.as_str())
+                    {
+                        return Ok(None);
+                    }
+                    let Some(idx) = scan_schema.get_column_index(name.as_str()) else {
+                        return Ok(None);
+                    };
+                    if scan_projection.as_ref().is_some_and(|p| !p.contains(&idx)) {
+                        return Ok(None);
+                    }
+                    indices.push(idx);
+                }
+                indices
+            }
+            None => match scan_projection {
+                Some(p) if !p.is_empty() => p.clone(),
+                Some(_) => return Ok(None),
+                None => (0..scan_schema.columns.len()).collect(),
+            },
+        };
+        if proj_col_indices.is_empty() {
+            return Ok(None);
+        }
+
+        let mut same_col_bounds: Option<(Option<(Vec<u8>, bool)>, Option<(Vec<u8>, bool)>, String)> = None;
+        if let Some(pred) = filter_pred {
+            let Some(range_spec) =
+                sql::executor::scan::exact_indexed_range_for_topk(&self.storage, table_name, scan_schema.as_ref(), pred, params)?
+            else {
+                return Ok(None);
+            };
+            if range_spec.column_name == sort_col.name {
+                same_col_bounds = Some((range_spec.lower, range_spec.upper, range_spec.index_name));
+            } else {
+                if !matches!(sort_col.data_type, DataType::Int2 | DataType::Int4 | DataType::Int8) {
+                    return Ok(None);
+                }
+                if !self
+                    .storage
+                    .implicit_smfi()
+                    .has_synced_table_state(&self.storage, table_name)
+                {
+                    return Ok(None);
+                }
+                let Some(mut tuples) = self.storage.scan_index_range_topk_int_projected_columns(
+                    table_name,
+                    &range_spec.index_name,
+                    range_spec.lower.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+                    range_spec.upper.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+                    scan_schema.as_ref(),
+                    &proj_col_indices,
+                    sort_col_idx,
+                    ascending,
+                    Some(nulls_first),
+                    eff_limit,
+                )?
+                else {
+                    return Ok(None);
+                };
+                for t in &mut tuples {
+                    t.row_id = None;
+                }
+                let schema_opt = need_schema.then(|| plan.schema());
+                return Ok(Some((tuples, schema_opt)));
+            }
+        }
+
+        if !ascending
+            && sort_col.nullable
+            && !sort_col.primary_key
+            && matches!(
+                sort_col.data_type,
+                DataType::Boolean | DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Bytea
+            )
+        {
+            return Ok(None);
+        }
+
+        let art = self.storage.art_indexes();
+        let (index_name, lower_bound, upper_bound) = match same_col_bounds {
+            Some((lower, upper, idx_name)) => (idx_name, lower, upper),
+            None => {
+                let Some(index_name) = art.find_column_index(table_name, &sort_col.name) else {
+                    return Ok(None);
+                };
+                let (Some(entry_count), Some(pk_len)) = (art.index_entry_count(&index_name), art.pk_index_len(table_name))
+                else {
+                    return Ok(None);
+                };
+                let Ok(pk_len_u64) = u64::try_from(pk_len) else {
+                    return Ok(None);
+                };
+                if entry_count != pk_len_u64 {
+                    return Ok(None);
+                }
+                (index_name, None, None)
+            }
+        };
+
+        let sort_col_nullable = sort_col.nullable && !sort_col.primary_key;
+        let null_key_absent = !sort_col_nullable
+            || (matches!(
+                sort_col.data_type,
+                DataType::Int2
+                    | DataType::Int4
+                    | DataType::Int8
+                    | DataType::Float4
+                    | DataType::Float8
+                    | DataType::Date
+                    | DataType::Time
+                    | DataType::Timestamp
+                    | DataType::Timestamptz
+                    | DataType::Uuid
+            ) && !art.index_has_key(&index_name, &[0u8]));
+        if had_mismatch_null_dir && !null_key_absent {
+            return Ok(None);
+        }
+        if !null_key_absent {
+            return Ok(None);
+        }
+
+        let mut unique_cols = proj_col_indices.clone();
+        unique_cols.sort_unstable();
+        unique_cols.dedup();
+        let decode_cols = (unique_cols.len() < scan_schema.columns.len()).then_some(unique_cols.as_slice());
+
+        let row_ids = art.index_range_scan_row_ids_offset_limit(
+            &index_name,
+            lower_bound.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+            upper_bound.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+            ascending,
+            0,
+            eff_limit,
+        );
+        let batch_tuples =
+            self.storage
+                .get_rows_by_ids_projected_batch(table_name, &row_ids, scan_schema.as_ref(), decode_cols, None)?;
+        if batch_tuples.len() != row_ids.len() || batch_tuples.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+
+        let mut rows = Vec::with_capacity(batch_tuples.len());
+        if project_spec.is_none() && scan_projection.is_none() {
+            for tuple_opt in batch_tuples {
+                if let Some(mut tuple) = tuple_opt {
+                    tuple.row_id = None;
+                    rows.push(tuple);
+                }
+            }
+        } else if unique_cols.len() == proj_col_indices.len() {
+            for tuple_opt in batch_tuples {
+                let Some(mut tuple) = tuple_opt else {
+                    return Ok(None);
+                };
+                let mut vals = Vec::with_capacity(proj_col_indices.len());
+                for &idx in &proj_col_indices {
+                    let Some(slot) = tuple.values.get_mut(idx) else {
+                        return Ok(None);
+                    };
+                    vals.push(std::mem::replace(slot, Value::Null));
+                }
+                rows.push(Tuple::new(vals));
+            }
+        } else {
+            for tuple_opt in batch_tuples {
+                let Some(tuple) = tuple_opt else {
+                    return Ok(None);
+                };
+                let mut vals = Vec::with_capacity(proj_col_indices.len());
+                for &idx in &proj_col_indices {
+                    let Some(val) = tuple.values.get(idx) else {
+                        return Ok(None);
+                    };
+                    vals.push(val.clone());
+                }
+                rows.push(Tuple::new(vals));
+            }
+        }
+
+        let schema_opt = need_schema.then(|| plan.schema());
+        Ok(Some((rows, schema_opt)))
     }
 
     /// sprinter ccebc95977f1: is executing `plan` with `params` BOUNDED work,
@@ -24490,12 +24906,17 @@ impl EmbeddedDatabase {
             input,
             limit,
             offset,
-            limit_param: None,
-            offset_param: None,
+            limit_param,
+            offset_param,
         } = plan
         {
-            if (1..=Self::BOUNDED_TOPK_READ_ROWS).contains(limit) && *offset == 0 {
-                return self.plan_is_bounded_topk_read(input, params) || self.plan_is_bounded_smfi_limit_read(input);
+            if let (Some(eff_limit), Some(eff_offset)) = (
+                Self::resolve_static_or_param_usize(*limit, *limit_param, params),
+                Self::resolve_static_or_param_usize(*offset, *offset_param, params),
+            ) {
+                if (1..=Self::BOUNDED_TOPK_READ_ROWS).contains(&eff_limit) && eff_offset == 0 {
+                    return self.plan_is_bounded_topk_read(input, params) || self.plan_is_bounded_smfi_limit_read(input);
+                }
             }
             return false;
         }
@@ -24850,13 +25271,22 @@ impl EmbeddedDatabase {
     /// The probed side of `pk = <value>`: a non-NULL literal or a parameter,
     /// possibly cast (sprinter ccebc95977f1, `plan_is_bounded_point_read`).
     fn is_bound_value(expr: &sql::LogicalExpr) -> bool {
+        Self::is_bound_value_depth(expr, 0)
+    }
+
+    fn is_bound_value_depth(expr: &sql::LogicalExpr, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
         match expr {
             sql::LogicalExpr::Literal(value) => !matches!(value, Value::Null),
             sql::LogicalExpr::Parameter { .. } => true,
-            sql::LogicalExpr::Cast { expr, .. } => matches!(
-                expr.as_ref(),
-                sql::LogicalExpr::Literal(_) | sql::LogicalExpr::Parameter { .. }
-            ),
+            sql::LogicalExpr::Cast { expr, .. } => Self::is_bound_value_depth(expr, depth + 1),
+            sql::LogicalExpr::BinaryExpr {
+                left,
+                op: sql::BinaryOperator::Plus | sql::BinaryOperator::Minus | sql::BinaryOperator::Multiply,
+                right,
+            } => Self::is_bound_value_depth(left, depth + 1) && Self::is_bound_value_depth(right, depth + 1),
             _ => false,
         }
     }
@@ -34521,6 +34951,11 @@ impl EmbeddedDatabase {
         self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, stmt_id, true, false, |txn| {
             let is_insert = matches!(sql.trim_start().as_bytes().first(), Some(b'I' | b'i'));
             if is_insert {
+                let _identity_guard = handles
+                    .1
+                    .login_identity_arc()
+                    .map(SessionLoginUserOverrideGuard::install);
+                let _scoped_guard = SessionScopedStateGuard::install(std::sync::Arc::clone(&handles.1));
                 if let Some(res) = self.try_session_txn_fast_insert_params_cached(sql, params, txn) {
                     return res.map(Some);
                 }
@@ -35015,7 +35450,29 @@ impl EmbeddedDatabase {
             }
             if let Some(plan) = plan_override {
                 return self
-                    .query_params_autocommit_after_session_gates(sql, params, Some(plan))
+                    .query_params_autocommit_after_session_gates_inner(sql, params, Some(plan), false)
+                    .map(Some);
+            }
+            Ok(None)
+        })
+    }
+
+    pub(crate) fn try_pgwire_autocommit_fast_select_prechecked_with_plan(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+        params: &[Value],
+        sql_prechecked: bool,
+        mut load_plan: impl FnMut() -> Option<PinnedPlan>,
+    ) -> Option<Result<Vec<Tuple>>> {
+        self.run_pgwire_autocommit_fast_select_inner(session_id, handles, sql, 0, sql_prechecked, true, || {
+            if let Some(result) = self.try_fast_select_params(sql, params) {
+                return result.map(Some);
+            }
+            if let Some(plan) = load_plan() {
+                return self
+                    .query_params_autocommit_after_session_gates_inner(sql, params, Some(&plan), false)
                     .map(Some);
             }
             Ok(None)
@@ -35661,6 +36118,16 @@ impl EmbeddedDatabase {
         params: &[Value],
         plan_override: Option<&PinnedPlan>,
     ) -> Result<Vec<Tuple>> {
+        self.query_params_autocommit_after_session_gates_inner(sql, params, plan_override, true)
+    }
+
+    fn query_params_autocommit_after_session_gates_inner(
+        &self,
+        sql: &str,
+        params: &[Value],
+        plan_override: Option<&PinnedPlan>,
+        try_fast_select: bool,
+    ) -> Result<Vec<Tuple>> {
         let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
         #[cfg(feature = "code-graph")]
         let (rewritten_owned, _branch_guard) = self.rewrite_and_scope(sql, self.global_txn_visible())?;
@@ -35678,10 +36145,12 @@ impl EmbeddedDatabase {
         }
 
         let start = std::time::Instant::now();
-        if let Some(result) = self.try_fast_select_params(sql, params) {
-            let rows = result?;
-            self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
-            return Ok(rows);
+        if try_fast_select {
+            if let Some(result) = self.try_fast_select_params(sql, params) {
+                let rows = result?;
+                self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+                return Ok(rows);
+            }
         }
         if self.global_txn_visible() {
             let fast_in_global = {
@@ -35704,14 +36173,26 @@ impl EmbeddedDatabase {
             None => self.cached_parameterized_plan(sql),
         };
         match ready_plan {
-            Some(plan_arc) if self.plan_is_bounded_point_read(&plan_arc, params) => {
-                self.query_params_execute(sql, params, plan_arc, start)
+            Some(plan_arc) => {
+                if let Some((rows, _)) = self.try_direct_autocommit_indexed_topk(&plan_arc, params, false)? {
+                    self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+                    return Ok(rows);
+                }
+                if self.plan_is_bounded_point_read(&plan_arc, params) {
+                    self.query_params_execute(sql, params, plan_arc, start)
+                } else {
+                    offload_statement(|| -> Result<Vec<Tuple>> {
+                        tracing::debug!(
+                            phase = "plan",
+                            duration_us = plan_start.elapsed().as_micros() as u64,
+                            "Parameterized logical plan ready"
+                        );
+                        self.query_params_execute(sql, params, plan_arc, start)
+                    })
+                }
             }
-            ready_plan => offload_statement(|| -> Result<Vec<Tuple>> {
-                let plan_arc = match ready_plan {
-                    Some(plan_arc) => plan_arc,
-                    None => self.parameterized_plan_cached(sql)?,
-                };
+            None => offload_statement(|| -> Result<Vec<Tuple>> {
+                let plan_arc = self.parameterized_plan_cached(sql)?;
                 tracing::debug!(
                     phase = "plan",
                     duration_us = plan_start.elapsed().as_micros() as u64,
@@ -36037,6 +36518,7 @@ impl EmbeddedDatabase {
         params: &[Value],
         txn: &storage::Transaction,
     ) -> Option<Result<u64>> {
+        let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
         let tuple = match Self::materialize_fast_param_insert_tuple(spec, params) {
             Ok(tuple) => tuple,
             Err(e) => return Some(Err(e)),
@@ -36313,14 +36795,26 @@ impl EmbeddedDatabase {
             None => self.cached_parameterized_plan(sql),
         };
         match ready_plan {
-            Some(plan_arc) if self.plan_is_bounded_point_read(&plan_arc, params) => {
-                self.query_params_execute(sql, params, plan_arc, start)
+            Some(plan_arc) => {
+                if let Some((rows, _)) = self.try_direct_autocommit_indexed_topk(&plan_arc, params, false)? {
+                    self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+                    return Ok(rows);
+                }
+                if self.plan_is_bounded_point_read(&plan_arc, params) {
+                    self.query_params_execute(sql, params, plan_arc, start)
+                } else {
+                    offload_statement(|| -> Result<Vec<Tuple>> {
+                        tracing::debug!(
+                            phase = "plan",
+                            duration_us = plan_start.elapsed().as_micros() as u64,
+                            "Parameterized logical plan ready"
+                        );
+                        self.query_params_execute(sql, params, plan_arc, start)
+                    })
+                }
             }
-            ready_plan => offload_statement(|| -> Result<Vec<Tuple>> {
-                let plan_arc = match ready_plan {
-                    Some(plan_arc) => plan_arc,
-                    None => self.parameterized_plan_cached(sql)?,
-                };
+            None => offload_statement(|| -> Result<Vec<Tuple>> {
+                let plan_arc = self.parameterized_plan_cached(sql)?;
                 tracing::debug!(
                     phase = "plan",
                     duration_us = plan_start.elapsed().as_micros() as u64,

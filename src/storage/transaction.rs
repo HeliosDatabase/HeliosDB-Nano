@@ -5558,11 +5558,14 @@ impl Transaction {
                                     let mut all_ok = true;
                                     for mc in esc_guard.iter().filter(|mc| mc.table_name == *table) {
                                         any_mc = true;
-                                        let ok = mc.old_val.is_some_and(|old_v| {
-                                            engine.implicit_smfi().on_fast_scalar_int_mutation(
+                                        let ok = match mc.old_val {
+                                            Some(old_v) => engine.implicit_smfi().on_fast_scalar_int_mutation(
                                                 engine, table, mc.row_id, mc.col_idx, mc.is_int4, old_v, mc.new_val,
-                                            )
-                                        });
+                                            ),
+                                            None => engine.implicit_smfi().on_fast_scalar_int_upsert_no_old(
+                                                engine, table, mc.row_id, mc.col_idx, mc.is_int4, mc.new_val,
+                                            ),
+                                        };
                                         if !ok {
                                             engine.implicit_smfi().invalidate_table(table);
                                             all_ok = false;
@@ -5593,11 +5596,14 @@ impl Transaction {
                                 if let (Some(engine), Some(esc_guard)) = (small_smfi_engine, escrow_guard.as_ref()) {
                                     if engine.implicit_smfi().has_table(table) {
                                         for mc in esc_guard.iter().filter(|mc| mc.table_name == *table) {
-                                            let ok = mc.old_val.is_some_and(|old_v| {
-                                                engine.implicit_smfi().on_fast_scalar_int_mutation(
+                                            let ok = match mc.old_val {
+                                                Some(old_v) => engine.implicit_smfi().on_fast_scalar_int_mutation(
                                                     engine, table, mc.row_id, mc.col_idx, mc.is_int4, old_v, mc.new_val,
-                                                )
-                                            });
+                                                ),
+                                                None => engine.implicit_smfi().on_fast_scalar_int_upsert_no_old(
+                                                    engine, table, mc.row_id, mc.col_idx, mc.is_int4, mc.new_val,
+                                                ),
+                                            };
                                             if !ok {
                                                 engine.implicit_smfi().invalidate_table(table);
                                                 m = false;

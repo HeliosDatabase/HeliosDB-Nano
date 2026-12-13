@@ -763,18 +763,9 @@ pub(crate) fn index_type_tag(index_type: ArtIndexType) -> u8 {
 
 /// Decode a sign-flipped big-endian integer key (encoding v2 — the inverse of
 /// `ArtIndexManager::encode_value_into` for `Int2/Int4/Int8`).
+#[inline]
 fn decode_int_key(key: &[u8], width: usize) -> Option<i64> {
-    match width {
-        2 if key.len() == 2 => Some(i64::from((u16::from_be_bytes([key[0], key[1]]) ^ 0x8000) as i16)),
-        4 if key.len() == 4 => Some(i64::from(
-            (u32::from_be_bytes([key[0], key[1], key[2], key[3]]) ^ 0x8000_0000) as i32,
-        )),
-        8 if key.len() == 8 => Some(
-            (u64::from_be_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]])
-                ^ 0x8000_0000_0000_0000) as i64,
-        ),
-        _ => None,
-    }
+    super::art_index::decode_v2_int_key(key, width)
 }
 
 static NEXT_ART_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
@@ -2617,6 +2608,45 @@ impl ArtIndexManager {
         }
     }
 
+    /// Return `true` when `index_name` currently holds at least one entry for exact `key`.
+    pub fn index_has_key(&self, index_name: &str, key: &[u8]) -> bool {
+        self.resolve_index_tree_cached(index_name).is_some_and(|tree| {
+            let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+            guard.contains(key)
+        })
+    }
+
+    /// Aggregate a complete single-column integer (`Int2`/`Int4`/`Int8`, width `2`/`4`/`8`)
+    /// ART index covering every live row in `table`. Returns
+    /// `(total_rows, non_null_rows, sum_i128, min_i64, max_i64)`.
+    pub fn aggregate_int_column_index(
+        &self,
+        table: &str,
+        index_name: &str,
+        int_width: usize,
+    ) -> Option<(u64, i64, i128, Option<i64>, Option<i64>)> {
+        let pk_len = self.pk_index_len(table)?;
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let resolved_table = resolved.as_ref();
+        if Self::is_retired_for_caller(index_name) || self.is_index_hidden(index_name) {
+            return None;
+        }
+        let tree = {
+            let indexes = self.indexes_read();
+            let entry = indexes.get(index_name)?;
+            if entry.table != resolved_table || entry.columns.len() != 1 || entry.form.is_some() {
+                return None;
+            }
+            Arc::clone(&entry.tree)
+        };
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        let expected_rows = u64::try_from(pk_len).ok()?;
+        if guard.len() != expected_rows {
+            return None;
+        }
+        guard.aggregate_v2_int_keys(int_width)
+    }
+
     /// R4.4: ordered, bounded range scan over a named index.
     ///
     /// Bounds are ENCODED keys (`encode_key_from_values` of a single value of
@@ -3049,6 +3079,26 @@ impl ArtIndexManager {
         Some((key_width, entry))
     }
 
+    /// Pre-build the dense integer primary-key row-ID map in RAM during `ANALYZE` so the first
+    /// PK-range aggregate or Range-TopK query pays zero cold ART traversal cost.
+    pub fn warm_pk_dense_int_map(&self, table: &str) {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
+        let Some(pk_name) = pk_indexes.get(table) else {
+            return;
+        };
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = indexes.get(pk_name) else {
+            return;
+        };
+        if entry.columns.len() != 1 || entry.hold_count.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
+        let _ = tree.lookup_or_build_dense_int_map_eager();
+    }
+
     /// Return `(min_pk, max_pk)` for a table's single-column integer PK index in O(depth).
     pub fn pk_index_int_min_max(&self, table: &str, pk_type: &DataType) -> Option<(i64, i64)> {
         let resolved = super::ddl_journal::resolve_private_art_table(table);
@@ -3072,6 +3122,38 @@ impl ArtIndexManager {
         lo: i64,
         hi: i64,
     ) -> Option<Vec<RowId>> {
+        match self.pk_index_int_range_resolved(table, pk_type, lo, hi)? {
+            super::art_index::PkIntRangeRowIds::Empty => Some(Vec::new()),
+            super::art_index::PkIntRangeRowIds::Contiguous {
+                start_row_id,
+                end_row_id,
+            } => Some((start_row_id..=end_row_id).collect()),
+            super::art_index::PkIntRangeRowIds::DenseMapSlice {
+                map,
+                start_idx,
+                end_idx,
+                has_holes,
+            } => {
+                let slice = map.row_ids.get(start_idx..=end_idx)?;
+                Some(if has_holes {
+                    slice.iter().copied().filter(|&rid| rid != 0).collect()
+                } else {
+                    slice.to_vec()
+                })
+            }
+            super::art_index::PkIntRangeRowIds::RowIds(ids) => Some(ids),
+        }
+    }
+
+    /// Resolve `[lo, hi]` (inclusive) on a single-column integer PK index to an `O(1)`
+    /// contiguous `RowId` range whenever dense affine mapping holds, or explicit `RowId`s.
+    pub fn pk_index_int_range_resolved(
+        &self,
+        table: &str,
+        pk_type: &DataType,
+        lo: i64,
+        hi: i64,
+    ) -> Option<super::art_index::PkIntRangeRowIds> {
         let resolved = super::ddl_journal::resolve_private_art_table(table);
         let table = resolved.as_ref();
         let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
@@ -3086,12 +3168,37 @@ impl ArtIndexManager {
         let clamped_lo = lo.max(type_min);
         let clamped_hi = hi.min(type_max);
         if clamped_lo > clamped_hi {
-            return Some(Vec::new());
+            return Some(super::art_index::PkIntRangeRowIds::Empty);
         }
         let start = Self::encode_int_key(clamped_lo, key_width)?;
         let end = Self::encode_int_key(clamped_hi, key_width)?;
         let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
-        Some(tree.range_scan_row_ids(Some((&start, true)), Some((&end, true)), true, None))
+        tree.resolve_pk_int_range_row_ids(Some(&start), Some(&end))
+    }
+
+    /// Resolve a general (inclusive or exclusive) integer PK range for Range-TopK (`M5`)
+    /// directly from `DenseIntRowMap` when `index_name` is `table`'s single-column PK index.
+    pub fn try_resolve_table_pk_int_range_for_topk(
+        &self,
+        table: &str,
+        index_name: &str,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) -> Option<super::art_index::DensePkIntRangeForTopK> {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
+        let pk_index_name = pk_indexes.get(table)?;
+        if pk_index_name != index_name {
+            return None;
+        }
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let entry = indexes.get(index_name)?;
+        if entry.table != table || entry.columns.len() != 1 {
+            return None;
+        }
+        let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
+        tree.try_resolve_dense_pk_int_range_for_topk(lower, upper)
     }
 
     /// List indexes for a specific table

@@ -299,6 +299,39 @@ impl Clone for AdaptiveRadixTree {
     }
 }
 
+/// Result of resolving a contiguous single-column integer PK range `[lower, upper]` to row IDs.
+pub enum PkIntRangeRowIds {
+    Empty,
+    Contiguous { start_row_id: RowId, end_row_id: RowId },
+    DenseMapSlice {
+        map: Arc<DenseIntRowMap>,
+        start_idx: usize,
+        end_idx: usize,
+        has_holes: bool,
+    },
+    RowIds(Vec<RowId>),
+}
+
+/// Zero-copy PK-range descriptor for integer Range-TopK (`M5`) scans when the target
+/// index is a dense single-column integer PK backed by `DenseIntRowMap`.
+pub enum DensePkIntRangeForTopK {
+    Empty,
+    Affine {
+        start_key: i64,
+        start_row_id: RowId,
+        count: usize,
+        built_epoch: u64,
+        epoch_arc: Arc<AtomicU64>,
+    },
+    Mapped {
+        map: Arc<DenseIntRowMap>,
+        start_key: i64,
+        start_idx: usize,
+        end_idx: usize,
+        epoch_arc: Arc<AtomicU64>,
+    },
+}
+
 #[allow(clippy::indexing_slicing)] // SAFETY: key[depth] access bounded by depth < key.len() checks; node child access bounded by node type invariants
 impl AdaptiveRadixTree {
     /// Create a new ART index
@@ -398,6 +431,105 @@ impl AdaptiveRadixTree {
         }
     }
 
+    /// Stack-allocated zero-heap-allocation traversal of single-column integer PK entries
+    /// (key width in `{2, 4, 8}`, single `RowId != 0` per key).
+    fn visit_single_int_pk_entries<F>(&self, key_width: &mut usize, mut visit: F) -> bool
+    where
+        F: FnMut(i64, RowId) -> bool,
+    {
+        let Some(root) = &self.root else {
+            return self.size == 0;
+        };
+        let mut stack: Vec<(&ArtNode, [u8; 8], u8)> = Vec::with_capacity(64);
+        stack.push((root, [0u8; 8], 0));
+        while let Some((node, mut pfx, plen)) = stack.pop() {
+            match node {
+                ArtNode::Leaf(leaf) => {
+                    if !leaf.extra.is_empty() || leaf.primary == 0 {
+                        return false;
+                    }
+                    let kw = leaf.key.len();
+                    if *key_width == 0 {
+                        if !matches!(kw, 2 | 4 | 8) {
+                            return false;
+                        }
+                        *key_width = kw;
+                    } else if kw != *key_width {
+                        return false;
+                    }
+                    let Some(iv) = Self::decode_signed_be_int(&leaf.key) else {
+                        return false;
+                    };
+                    if !visit(iv, leaf.primary) {
+                        return false;
+                    }
+                }
+                other => {
+                    let hdr = other.header();
+                    let node_pfx_len = hdr.prefix_len as usize;
+                    let start = plen as usize;
+                    let Some(end) = start.checked_add(node_pfx_len) else {
+                        return false;
+                    };
+                    if end > 8 {
+                        return false;
+                    }
+                    let inline = hdr.get_prefix();
+                    if inline.len() < node_pfx_len {
+                        return false;
+                    }
+                    if let Some(dst) = pfx.get_mut(start..end) {
+                        dst.copy_from_slice(&inline[..node_pfx_len]);
+                    } else {
+                        return false;
+                    }
+                    if !hdr.values.is_empty() {
+                        if hdr.values.len() != 1 {
+                            return false;
+                        }
+                        let Some(&rid) = hdr.values.first() else {
+                            return false;
+                        };
+                        if rid == 0 {
+                            return false;
+                        }
+                        if *key_width == 0 {
+                            if !matches!(end, 2 | 4 | 8) {
+                                return false;
+                            }
+                            *key_width = end;
+                        } else if end != *key_width {
+                            return false;
+                        }
+                        let Some(key_slice) = pfx.get(..end) else {
+                            return false;
+                        };
+                        let Some(iv) = Self::decode_signed_be_int(key_slice) else {
+                            return false;
+                        };
+                        if !visit(iv, rid) {
+                            return false;
+                        }
+                    }
+                    if other.num_children() > 0 {
+                        if end >= 8 {
+                            return false;
+                        }
+                        let next_len = (end + 1) as u8;
+                        other.visit_children(|edge, child| {
+                            let mut child_pfx = pfx;
+                            if let Some(slot) = child_pfx.get_mut(end) {
+                                *slot = edge;
+                            }
+                            stack.push((child, child_pfx, next_len));
+                        });
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn build_dense_int_map(&self, cur_ep: u64) -> Option<Arc<DenseIntRowMap>> {
         if self.index_type != ArtIndexType::PrimaryKey
             || self.columns.len() != 1
@@ -410,30 +542,32 @@ impl AdaptiveRadixTree {
         let mut max_key = i64::MIN;
         let mut min_key_row_id = 0u64;
         let mut count = 0u64;
-        for (k, row_id) in self.iter() {
-            if row_id == 0 {
-                return None;
-            }
-            let kw = k.len();
-            if key_width == 0 {
-                if !matches!(kw, 2 | 4 | 8) {
-                    return None;
-                }
-                key_width = kw;
-            } else if kw != key_width {
-                return None;
-            }
-            let iv = Self::decode_signed_be_int(&k)?;
-            if count == 0 || iv < min_key {
+        let mut is_affine = true;
+        let mut affine_delta: i128 = 0;
+        if !self.visit_single_int_pk_entries(&mut key_width, |iv, row_id| {
+            if count == 0 {
                 min_key = iv;
-                min_key_row_id = row_id;
-            }
-            if count == 0 || iv > max_key {
                 max_key = iv;
+                min_key_row_id = row_id;
+                affine_delta = i128::from(row_id) - i128::from(iv);
+            } else {
+                if iv < min_key {
+                    min_key = iv;
+                    min_key_row_id = row_id;
+                }
+                if iv > max_key {
+                    max_key = iv;
+                }
+                if is_affine && i128::from(row_id) - i128::from(iv) != affine_delta {
+                    is_affine = false;
+                }
             }
             count += 1;
+            true
+        }) {
+            return None;
         }
-        if count == 0 || key_width == 0 {
+        if count == 0 || key_width == 0 || count != self.size {
             return None;
         }
         let span_i128 = i128::from(max_key) - i128::from(min_key) + 1;
@@ -441,44 +575,45 @@ impl AdaptiveRadixTree {
         if span_i128 <= 0 || span_i128 > 4_194_304 || span_i128 > budget {
             return None;
         }
-        if span_i128 == i128::from(count) && min_key_row_id != 0 {
-            let mut is_affine = true;
-            let mut checked = 0u64;
-            for (k, row_id) in self.iter() {
-                let iv = Self::decode_signed_be_int(&k)?;
-                let Ok(off) = u64::try_from(i128::from(iv) - i128::from(min_key)) else {
-                    is_affine = false;
-                    break;
-                };
-                if min_key_row_id.checked_add(off) != Some(row_id) {
-                    is_affine = false;
-                    break;
-                }
-                checked += 1;
+        if is_affine
+            && span_i128 == i128::from(count)
+            && min_key_row_id != 0
+            && u64::try_from(span_i128 - 1)
+                .ok()
+                .and_then(|off| min_key_row_id.checked_add(off))
+                .is_some()
+        {
+            if self.mutation_epoch.load(Ordering::Acquire) != cur_ep {
+                return None;
             }
-            if is_affine && checked == count {
-                if self.mutation_epoch.load(Ordering::Acquire) != cur_ep {
-                    return None;
-                }
-                return Some(Arc::new(DenseIntRowMap {
-                    built_epoch: cur_ep,
-                    key_width,
-                    min_key,
-                    max_key,
-                    affine_base_row_id: Some(min_key_row_id),
-                    row_ids: Box::new([]),
-                }));
-            }
+            return Some(Arc::new(DenseIntRowMap {
+                built_epoch: cur_ep,
+                key_width,
+                min_key,
+                max_key,
+                affine_base_row_id: Some(min_key_row_id),
+                row_ids: Box::new([]),
+            }));
         }
         let span = usize::try_from(span_i128).ok()?;
         let mut row_ids = vec![0u64; span].into_boxed_slice();
-        for (k, row_id) in self.iter() {
-            let iv = Self::decode_signed_be_int(&k)?;
-            let idx = usize::try_from(i128::from(iv) - i128::from(min_key)).ok()?;
-            let slot = row_ids.get_mut(idx)?;
+        let mut key_width2 = 0usize;
+        if !self.visit_single_int_pk_entries(&mut key_width2, |iv, row_id| {
+            let Some(idx) = usize::try_from(i128::from(iv) - i128::from(min_key)).ok() else {
+                return false;
+            };
+            let Some(slot) = row_ids.get_mut(idx) else {
+                return false;
+            };
+            if *slot != 0 {
+                return false;
+            }
             *slot = row_id;
+            true
+        }) {
+            return None;
         }
-        if self.mutation_epoch.load(Ordering::Acquire) != cur_ep {
+        if key_width2 != key_width || self.mutation_epoch.load(Ordering::Acquire) != cur_ep {
             return None;
         }
         Some(Arc::new(DenseIntRowMap {
@@ -1782,6 +1917,186 @@ impl AdaptiveRadixTree {
         Some(out)
     }
 
+    /// Resolve all live `RowId`s in `[lower, upper]` (both inclusive) for a single-column integer
+    /// primary-key index, returning an `O(1)` contiguous span whenever `affine_base_row_id` holds.
+    pub fn resolve_pk_int_range_row_ids(
+        &self,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Option<PkIntRangeRowIds> {
+        if self.index_type == ArtIndexType::PrimaryKey
+            && self.columns.len() == 1
+            && (8..=2_000_000).contains(&self.size)
+        {
+            let cur_ep = self.mutation_epoch.load(Ordering::Acquire);
+            let ready = {
+                let guard = self.dense_row_map.read();
+                match &*guard {
+                    DenseMapCacheState::Ready { epoch, map } if *epoch == cur_ep => {
+                        Some((Arc::clone(&self.mutation_epoch), Arc::clone(map)))
+                    }
+                    DenseMapCacheState::Ineligible { epoch } if *epoch == cur_ep => None,
+                    _ => None,
+                }
+            };
+            let map_pair = match ready {
+                Some(pair) => Some(pair),
+                None => self.lookup_or_build_dense_int_map_eager(),
+            };
+            if let Some((ep_arc, map)) = map_pair {
+                let mut lo = map.min_key;
+                if let Some(k) = lower {
+                    if k.len() == map.key_width {
+                        if let Some(bound) = Self::decode_signed_be_int(k) {
+                            lo = lo.max(bound);
+                        }
+                    }
+                }
+                let mut hi = map.max_key;
+                if let Some(k) = upper {
+                    if k.len() == map.key_width {
+                        if let Some(bound) = Self::decode_signed_be_int(k) {
+                            hi = hi.min(bound);
+                        }
+                    }
+                }
+                if lo > hi {
+                    if ep_arc.load(Ordering::Acquire) == map.built_epoch {
+                        return Some(PkIntRangeRowIds::Empty);
+                    }
+                    return None;
+                }
+                let start_u64 = u64::try_from(i128::from(lo) - i128::from(map.min_key)).ok();
+                let end_u64 = u64::try_from(i128::from(hi) - i128::from(map.min_key)).ok();
+                if let (Some(base), Some(su), Some(eu)) = (map.affine_base_row_id, start_u64, end_u64) {
+                    if let (Some(start_row_id), Some(end_row_id)) = (base.checked_add(su), base.checked_add(eu)) {
+                        if ep_arc.load(Ordering::Acquire) == map.built_epoch {
+                            return Some(PkIntRangeRowIds::Contiguous {
+                                start_row_id,
+                                end_row_id,
+                            });
+                        }
+                        return None;
+                    }
+                }
+                if let (Some(su), Some(eu)) = (start_u64, end_u64) {
+                    if let (Ok(si), Ok(ei)) = (usize::try_from(su), usize::try_from(eu)) {
+                        if si <= ei && ei < map.row_ids.len() {
+                            let has_holes = u64::try_from(map.row_ids.len()).ok() != Some(self.size);
+                            if ep_arc.load(Ordering::Acquire) == map.built_epoch {
+                                return Some(PkIntRangeRowIds::DenseMapSlice {
+                                    map,
+                                    start_idx: si,
+                                    end_idx: ei,
+                                    has_holes,
+                                });
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        let ids = self.range_scan_row_ids(lower.map(|k| (k, true)), upper.map(|k| (k, true)), true, None);
+        Some(if ids.is_empty() {
+            PkIntRangeRowIds::Empty
+        } else {
+            PkIntRangeRowIds::RowIds(ids)
+        })
+    }
+
+    /// Resolve a general (inclusive or exclusive) integer PK range for Range-TopK (`M5`)
+    /// directly from `DenseIntRowMap` with zero ART traversal or `Vec<RowId>` allocations.
+    pub fn try_resolve_dense_pk_int_range_for_topk(
+        &self,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) -> Option<DensePkIntRangeForTopK> {
+        if self.index_type != ArtIndexType::PrimaryKey
+            || self.columns.len() != 1
+            || !(8..=2_000_000).contains(&self.size)
+        {
+            return None;
+        }
+        let (ep_arc, map) = self.lookup_or_build_dense_int_map_eager()?;
+        let mut lo = map.min_key;
+        if let Some((k, inclusive)) = lower {
+            if k.len() != map.key_width {
+                return None;
+            }
+            let bound = Self::decode_signed_be_int(k)?;
+            let eff = if inclusive {
+                bound
+            } else {
+                match bound.checked_add(1) {
+                    Some(next) => next,
+                    None => {
+                        return (ep_arc.load(Ordering::Acquire) == map.built_epoch)
+                            .then_some(DensePkIntRangeForTopK::Empty);
+                    }
+                }
+            };
+            lo = lo.max(eff);
+        }
+        let mut hi = map.max_key;
+        if let Some((k, inclusive)) = upper {
+            if k.len() != map.key_width {
+                return None;
+            }
+            let bound = Self::decode_signed_be_int(k)?;
+            let eff = if inclusive {
+                bound
+            } else {
+                match bound.checked_sub(1) {
+                    Some(prev) => prev,
+                    None => {
+                        return (ep_arc.load(Ordering::Acquire) == map.built_epoch)
+                            .then_some(DensePkIntRangeForTopK::Empty);
+                    }
+                }
+            };
+            hi = hi.min(eff);
+        }
+        if lo > hi {
+            return (ep_arc.load(Ordering::Acquire) == map.built_epoch).then_some(DensePkIntRangeForTopK::Empty);
+        }
+        let start_u64 = u64::try_from(i128::from(lo) - i128::from(map.min_key)).ok()?;
+        let end_u64 = u64::try_from(i128::from(hi) - i128::from(map.min_key)).ok()?;
+        let si = usize::try_from(start_u64).ok()?;
+        let ei = usize::try_from(end_u64).ok()?;
+        if si > ei {
+            return None;
+        }
+        if let Some(base) = map.affine_base_row_id {
+            let count = ei.checked_sub(si)?.checked_add(1)?;
+            let start_row_id = base.checked_add(start_u64)?;
+            let built_epoch = map.built_epoch;
+            if ep_arc.load(Ordering::Acquire) == built_epoch {
+                return Some(DensePkIntRangeForTopK::Affine {
+                    start_key: lo,
+                    start_row_id,
+                    count,
+                    built_epoch,
+                    epoch_arc: ep_arc,
+                });
+            }
+            return None;
+        }
+        if ei >= map.row_ids.len() {
+            return None;
+        }
+        if ep_arc.load(Ordering::Acquire) == map.built_epoch {
+            return Some(DensePkIntRangeForTopK::Mapped {
+                map,
+                start_key: lo,
+                start_idx: si,
+                end_idx: ei,
+                epoch_arc: ep_arc,
+            });
+        }
+        None
+    }
+
     /// Zero-key-clone directional ART range scan returning only `RowId`s.
     pub fn range_scan_row_ids(
         &self,
@@ -2679,6 +2994,104 @@ impl AdaptiveRadixTree {
         self.size = 0;
         self.stats = ArtIndexStats::default();
         self.dense_int_stats = None;
+    }
+
+    /// Aggregate a complete single-column `Int2`/`Int4`/`Int8` (encoding v2) ART tree in RAM,
+    /// returning `(total_rows, non_null_rows, sum_i128, min_i64, max_i64)`.
+    /// Returns `None` if `int_width` is unsupported, any key deviates from v2/NULL `[0x00]` encoding,
+    /// or `i128` accumulation overflows.
+    pub fn aggregate_v2_int_keys(&self, int_width: usize) -> Option<(u64, i64, i128, Option<i64>, Option<i64>)> {
+        if !matches!(int_width, 2 | 4 | 8) {
+            return None;
+        }
+        let Some(root) = &self.root else {
+            return (self.size == 0).then_some((0, 0, 0, None, None));
+        };
+
+        let mut total_rows = 0u64;
+        let mut non_null = 0i64;
+        let mut sum_i128 = 0i128;
+        let mut min_i64: Option<i64> = None;
+        let mut max_i64: Option<i64> = None;
+
+        let mut stack: Vec<(&ArtNode, [u8; 8], u8)> = Vec::with_capacity(64);
+        stack.push((root, [0u8; 8], 0));
+
+        while let Some((node, mut pfx, plen)) = stack.pop() {
+            match node {
+                ArtNode::Leaf(leaf) => {
+                    let cnt = u64::try_from(leaf.values_count()).ok()?;
+                    total_rows = total_rows.checked_add(cnt)?;
+                    if leaf.key.as_slice() != [0u8] {
+                        let val = decode_v2_int_key(&leaf.key, int_width)?;
+                        let cnt_i64 = i64::try_from(cnt).ok()?;
+                        non_null = non_null.checked_add(cnt_i64)?;
+                        sum_i128 = sum_i128.checked_add(i128::from(val).checked_mul(i128::from(cnt))?)?;
+                        min_i64 = Some(min_i64.map_or(val, |m| m.min(val)));
+                        max_i64 = Some(max_i64.map_or(val, |m| m.max(val)));
+                    }
+                }
+                other => {
+                    let hdr = other.header();
+                    let node_pfx_len = hdr.prefix_len as usize;
+                    let start = plen as usize;
+                    let end = start.checked_add(node_pfx_len)?;
+                    if end > 8 {
+                        return None;
+                    }
+                    let inline = hdr.get_prefix();
+                    if inline.len() < node_pfx_len {
+                        return None;
+                    }
+                    if let Some(dst) = pfx.get_mut(start..end) {
+                        dst.copy_from_slice(&inline[..node_pfx_len]);
+                    } else {
+                        return None;
+                    }
+                    if !hdr.values.is_empty() {
+                        let key = pfx.get(..end)?;
+                        let cnt = u64::try_from(hdr.values.len()).ok()?;
+                        total_rows = total_rows.checked_add(cnt)?;
+                        if key != [0u8] {
+                            let val = decode_v2_int_key(key, int_width)?;
+                            let cnt_i64 = i64::try_from(cnt).ok()?;
+                            non_null = non_null.checked_add(cnt_i64)?;
+                            sum_i128 = sum_i128.checked_add(i128::from(val).checked_mul(i128::from(cnt))?)?;
+                            min_i64 = Some(min_i64.map_or(val, |m| m.min(val)));
+                            max_i64 = Some(max_i64.map_or(val, |m| m.max(val)));
+                        }
+                    }
+                    if other.num_children() > 0 && end >= 8 {
+                        return None;
+                    }
+                    let next_len = (end + 1) as u8;
+                    other.visit_children(|edge, child| {
+                        let mut child_pfx = pfx;
+                        if let Some(slot) = child_pfx.get_mut(end) {
+                            *slot = edge;
+                        }
+                        stack.push((child, child_pfx, next_len));
+                    });
+                }
+            }
+        }
+
+        if total_rows != self.size {
+            return None;
+        }
+        Some((total_rows, non_null, sum_i128, min_i64, max_i64))
+    }
+}
+
+/// Decode a sign-flipped big-endian integer key (encoding v2 for `Int2`/`Int4`/`Int8`).
+pub(crate) fn decode_v2_int_key(key: &[u8], width: usize) -> Option<i64> {
+    match (width, key) {
+        (2, &[b0, b1]) => Some(i64::from((u16::from_be_bytes([b0, b1]) ^ 0x8000) as i16)),
+        (4, &[b0, b1, b2, b3]) => Some(i64::from((u32::from_be_bytes([b0, b1, b2, b3]) ^ 0x8000_0000) as i32)),
+        (8, &[b0, b1, b2, b3, b4, b5, b6, b7]) => {
+            Some((u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) ^ 0x8000_0000_0000_0000) as i64)
+        }
+        _ => None,
     }
 }
 

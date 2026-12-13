@@ -239,15 +239,11 @@ impl ParamScope {
     fn apply_expr(&self, expr: &Expr, oids: &mut [Option<i32>]) {
         match expr {
             Expr::BinaryOp { left, op, right } if is_comparison(op) => {
-                if let Some(index) = placeholder_index(right) {
-                    if let Some(oid) = self.operand_oid(left) {
-                        set_oid(oids, index, oid);
-                    }
+                if let Some(oid) = self.operand_oid(left) {
+                    propagate_bound_oid(right, oid, oids);
                 }
-                if let Some(index) = placeholder_index(left) {
-                    if let Some(oid) = self.operand_oid(right) {
-                        set_oid(oids, index, oid);
-                    }
+                if let Some(oid) = self.operand_oid(right) {
+                    propagate_bound_oid(left, oid, oids);
                 }
             }
             Expr::BinaryOp { left, op, right } if is_safe_arith(op) => {
@@ -272,9 +268,7 @@ impl ParamScope {
             Expr::InList { expr: probe, list, .. } => {
                 if let Some(oid) = self.operand_oid(probe) {
                     for item in list {
-                        if let Some(index) = placeholder_index(item) {
-                            set_oid(oids, index, oid);
-                        }
+                        propagate_bound_oid(item, oid, oids);
                     }
                 }
             }
@@ -283,9 +277,7 @@ impl ParamScope {
             } => {
                 if let Some(oid) = self.operand_oid(probe) {
                     for bound in [low, high] {
-                        if let Some(index) = placeholder_index(bound) {
-                            set_oid(oids, index, oid);
-                        }
+                        propagate_bound_oid(bound, oid, oids);
                     }
                 }
             }
@@ -591,6 +583,34 @@ fn set_oid(oids: &mut [Option<i32>], index: usize, oid: i32) {
         if slot.is_none() {
             *slot = Some(oid);
         }
+    }
+}
+
+/// Propagate an expected comparison operand OID through direct placeholders and
+/// type-preserving numeric arithmetic against numeric literals (e.g. `BETWEEN $1 AND $2 + 5000`).
+fn propagate_bound_oid(expr: &Expr, oid: i32, oids: &mut [Option<i32>]) {
+    if let Some(index) = placeholder_index(expr) {
+        set_oid(oids, index, oid);
+        return;
+    }
+    if !is_numeric_oid(oid) {
+        return;
+    }
+    match expr {
+        Expr::Nested(inner) => propagate_bound_oid(inner, oid, oids),
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Plus | sqlparser::ast::UnaryOperator::Minus,
+            expr: inner,
+        } => propagate_bound_oid(inner, oid, oids),
+        Expr::BinaryOp { left, op, right } if is_safe_arith(op) => {
+            if is_numeric_literal(right) {
+                propagate_bound_oid(left, oid, oids);
+            }
+            if is_numeric_literal(left) {
+                propagate_bound_oid(right, oid, oids);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -906,6 +926,15 @@ mod tests {
         assert_eq!(
             infer("SELECT id FROM users WHERE id BETWEEN $1 AND $2", 2),
             vec![23, 23]
+        );
+        assert_eq!(
+            infer("SELECT id FROM users WHERE id BETWEEN $1 AND $2 + 5000", 2),
+            vec![23, 23]
+        );
+        assert_eq!(infer("SELECT id FROM users WHERE id <= 5000 + $1", 1), vec![23]);
+        assert_eq!(
+            infer("SELECT id FROM users WHERE id BETWEEN $1 AND $2 / 2", 2),
+            vec![23, UNKNOWN_OID]
         );
         assert_eq!(infer("SELECT id FROM users WHERE name LIKE $1", 1), vec![25]);
         assert_eq!(infer("SELECT $1::bigint", 1), vec![20]);

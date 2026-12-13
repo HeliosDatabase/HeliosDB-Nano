@@ -949,11 +949,11 @@ pub(super) fn try_index_in_list_for_scan(
 /// Detected index range scan: encoded bounds plus display strings for EXPLAIN.
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) struct IndexRangeSpec {
-    pub(super) index_name: String,
+    pub(crate) index_name: String,
     pub(crate) column_name: String,
     /// Encoded `(bound, inclusive)` — `None` = unbounded on that side.
-    pub(super) lower: Option<(Vec<u8>, bool)>,
-    pub(super) upper: Option<(Vec<u8>, bool)>,
+    pub(crate) lower: Option<(Vec<u8>, bool)>,
+    pub(crate) upper: Option<(Vec<u8>, bool)>,
     /// Human-readable bound description, e.g. `score > 10 AND score <= 90`.
     pub(super) display: String,
 }
@@ -1354,7 +1354,7 @@ pub(super) fn range_predicate_is_exact_for_column(
 /// Range lookup accepted ONLY when the entire `predicate` consists solely of
 /// comparisons / `BETWEEN` on the single chosen `NOT NULL` indexed column (no
 /// residual conjuncts left un-checked) and the index covers every row in the table.
-pub(super) fn exact_indexed_range_for_topk(
+pub(crate) fn exact_indexed_range_for_topk(
     storage: &crate::storage::StorageEngine,
     table_name: &str,
     schema: &Schema,
@@ -1374,10 +1374,19 @@ pub(super) fn exact_indexed_range_for_topk(
         return Ok(None);
     }
 
-    let Some(entry_count) = storage.art_indexes().index_entry_count(&spec.index_name) else {
+    let art = storage.art_indexes();
+    let Some(entry_count) = art.index_entry_count(&spec.index_name) else {
         return Ok(None);
     };
-    let table_rows = storage.count_table_rows(table_name)? as u64;
+    let table_rows = match (!storage.is_branch_active()
+        && !storage.has_uncommitted_writes_for_table(table_name)
+        && storage.cardinality_read_epoch(table_name).is_some())
+    .then(|| art.pk_index_len(table_name))
+    .flatten()
+    {
+        Some(n) => n as u64,
+        None => storage.count_table_rows(table_name)? as u64,
+    };
     if entry_count != table_rows {
         return Ok(None);
     }
@@ -1935,10 +1944,61 @@ fn equality_lookup_from_sides(
 }
 
 fn lookup_bound_value(expr: &LogicalExpr, parameters: &[Value]) -> Option<Value> {
+    use crate::sql::BinaryOperator;
+
     match expr {
         LogicalExpr::Literal(value) => Some(value.clone()),
         LogicalExpr::Parameter { index } if *index > 0 => parameters.get(index - 1).cloned(),
         LogicalExpr::Cast { expr, .. } => lookup_bound_value(expr, parameters),
+        LogicalExpr::BinaryExpr { left, op, right }
+            if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply) =>
+        {
+            let lv = lookup_bound_value(left, parameters)?;
+            let rv = lookup_bound_value(right, parameters)?;
+            match (&lv, &rv) {
+                (Value::Int2(_) | Value::Int4(_), Value::Int2(_) | Value::Int4(_)) => {
+                    let a = match lv {
+                        Value::Int2(v) => i32::from(v),
+                        Value::Int4(v) => v,
+                        _ => return None,
+                    };
+                    let b = match rv {
+                        Value::Int2(v) => i32::from(v),
+                        Value::Int4(v) => v,
+                        _ => return None,
+                    };
+                    let res = match op {
+                        BinaryOperator::Plus => a.checked_add(b)?,
+                        BinaryOperator::Minus => a.checked_sub(b)?,
+                        BinaryOperator::Multiply => a.checked_mul(b)?,
+                        _ => return None,
+                    };
+                    Some(Value::Int4(res))
+                }
+                (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), Value::Int2(_) | Value::Int4(_) | Value::Int8(_)) => {
+                    let a = match lv {
+                        Value::Int2(v) => i64::from(v),
+                        Value::Int4(v) => i64::from(v),
+                        Value::Int8(v) => v,
+                        _ => return None,
+                    };
+                    let b = match rv {
+                        Value::Int2(v) => i64::from(v),
+                        Value::Int4(v) => i64::from(v),
+                        Value::Int8(v) => v,
+                        _ => return None,
+                    };
+                    let res = match op {
+                        BinaryOperator::Plus => a.checked_add(b)?,
+                        BinaryOperator::Minus => a.checked_sub(b)?,
+                        BinaryOperator::Multiply => a.checked_mul(b)?,
+                        _ => return None,
+                    };
+                    Some(Value::Int8(res))
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

@@ -4,7 +4,9 @@
 
 use super::handler::{PgConnectionHandler, WireStreamIo};
 use super::messages::{BackendMessage, BackendMessageType};
-use super::prepared::{decode_parameter, substitute_parameters, Portal, PortalState, PreparedStatement, WirePlan};
+use super::prepared::{
+    decode_parameter, substitute_parameters, Portal, PortalState, PreparedStatement, PreparedStatementManager, WirePlan,
+};
 use crate::{Error, Result, Value};
 use bytes::BufMut;
 use std::sync::Arc;
@@ -1195,35 +1197,35 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             }
             let autocommit_idle =
                 self.transaction_status == super::messages::TransactionStatus::Idle && !self.implicit_transaction;
+            let mut resolved_pinned: Option<crate::PinnedPlan> = None;
             if autocommit_idle {
                 if let Some(handles) = &self.session_handles {
-                    if let Some(res) = self.database.try_pgwire_autocommit_fast_select_prechecked(
-                        self.session_id,
+                    let db = &self.database;
+                    let sid = self.session_id;
+                    let preps = &mut self.prepared_statements;
+                    let mut load_plan = || {
+                        let p = Self::resolve_pinned_plan(db, sid, preps, statement);
+                        if let Some(ref cp) = p {
+                            resolved_pinned = Some(cp.clone());
+                        }
+                        p
+                    };
+                    if let Some(res) = db.try_pgwire_autocommit_fast_select_prechecked_with_plan(
+                        sid,
                         handles,
                         exec_sql,
                         effective_params,
-                        None,
                         sql_fast_select_prechecked,
+                        &mut load_plan,
                     ) {
                         return res;
                     }
                 }
             }
-            let pinned = self.pinned_plan_for(statement);
-            if autocommit_idle && pinned.is_some() {
-                if let Some(handles) = &self.session_handles {
-                    if let Some(res) = self.database.try_pgwire_autocommit_fast_select_prechecked(
-                        self.session_id,
-                        handles,
-                        exec_sql,
-                        effective_params,
-                        pinned.as_ref(),
-                        sql_fast_select_prechecked,
-                    ) {
-                        return res;
-                    }
-                }
-            }
+            let pinned = match resolved_pinned {
+                Some(p) => Some(p),
+                None => self.pinned_plan_for(statement),
+            };
             match pinned {
                 Some(pinned) => self.database.query_params_for_session_with_plan(
                     self.session_id,
@@ -2434,26 +2436,31 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
     /// caller falls back to the legacy path, which either surfaces the real
     /// error or handles shapes that don't pre-plan (e.g. code-graph
     /// rewrites, SHOW BRANCHES).
-    fn pinned_plan_for(&mut self, statement: &PreparedStatement) -> Option<crate::PinnedPlan> {
+    fn resolve_pinned_plan(
+        database: &crate::EmbeddedDatabase,
+        session_id: crate::session::SessionId,
+        prepared_statements: &mut PreparedStatementManager,
+        statement: &PreparedStatement,
+    ) -> Option<crate::PinnedPlan> {
         // A pinned plan is built at Parse time against the SHARED (public) plan
         // cache with no per-session `search_path` installed, so under a
         // non-`public` session it would resolve bare names to the wrong schema.
         // Fall back (`None`) to `query_params_for_session` / `execute_params_…`,
         // which re-plan with THIS session's schema installed.
-        if self.database.session_schema_active(self.session_id) {
+        if database.session_schema_active(session_id) {
             return None;
         }
         // sprinter 6bc4a4040eb7 (phase B3): the same for a session on a
         // branch, whose catalog can define a table differently from main's —
         // the Execute path re-plans with the session's branch installed.
-        if self.database.session_on_branch(self.session_id) {
+        if database.session_on_branch(session_id) {
             return None;
         }
         // Spec R5.4 (P11): and for a session holding temp tables, whose bare names
         // resolve to its temp schema first. Planned here, with no session
         // installed, `INSERT INTO t` named the permanent `t` (or none at all).
-        if self.database.session_holds_temp_tables(self.session_id)
-            || self.database.session_null_ordering_is_legacy(self.session_id)
+        if database.session_holds_temp_tables(session_id)
+            || database.session_null_ordering_is_legacy(session_id)
         {
             return None;
         }
@@ -2461,7 +2468,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // schema change of one of its tables since (a statement pinned before an
         // `ADD COLUMN` read the new column NULL in every row after it) plans again.
         // The statement entry checks the stamp once more, inside its read set.
-        let current_epoch = self.database.wire_plan_epoch();
+        let current_epoch = database.wire_plan_epoch();
         if let Some(plan) = &statement.cached_plan {
             if statement.cached_plan_epoch == current_epoch && statement.cached_plan_layout.is_current() {
                 return Some(crate::PinnedPlan {
@@ -2471,14 +2478,18 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             }
         }
         let plan_sql = statement.normalized_sql.as_deref().unwrap_or(&statement.query);
-        let (pinned, epoch) = self.database.wire_parameterized_plan(plan_sql).ok()?;
-        let _ = self.prepared_statements.set_cached_plan(
+        let (pinned, epoch) = database.wire_parameterized_plan(plan_sql).ok()?;
+        let _ = prepared_statements.set_cached_plan(
             &statement.name,
             std::sync::Arc::clone(&pinned.plan),
             epoch,
             pinned.layout.clone(),
         );
         Some(pinned)
+    }
+
+    fn pinned_plan_for(&mut self, statement: &PreparedStatement) -> Option<crate::PinnedPlan> {
+        Self::resolve_pinned_plan(&self.database, self.session_id, &mut self.prepared_statements, statement)
     }
 
     /// W2.3: derive the Describe result schema for a plain row-returning query

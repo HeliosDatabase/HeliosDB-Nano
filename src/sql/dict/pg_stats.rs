@@ -255,7 +255,7 @@ fn pg_stat_smfi_tiers_rows(ctx: &DictContext<'_>) -> Vec<Tuple> {
 fn pg_stat_smfi_rows(ctx: &DictContext<'_>) -> Vec<Tuple> {
     ctx.storage()
         .implicit_smfi()
-        .stats_snapshot()
+        .stats_snapshot(ctx.storage())
         .into_iter()
         .map(|s| {
             Tuple::new(vec![

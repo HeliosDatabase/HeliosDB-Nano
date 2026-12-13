@@ -1433,6 +1433,13 @@ fn merge_columnar_group_map(
 /// layouts (`storage::layout_epochs::LayoutHook`). It holds the engine's caches, not
 /// the engine, and the store weakly: the gate outlives no engine, and a standby's
 /// handle must be free to close when its engine is gone.
+const SMFI_DDL_STRIPES: usize = 4096;
+
+fn new_smfi_ddl_stripes() -> Arc<[AtomicU64]> {
+    let vec: Vec<AtomicU64> = (0..SMFI_DDL_STRIPES).map(|_| AtomicU64::new(0)).collect();
+    Arc::from(vec.into_boxed_slice())
+}
+
 struct EngineLayoutHook {
     db: std::sync::Weak<DB>,
     snapshots: std::sync::Weak<super::time_travel::SnapshotManager>,
@@ -1442,6 +1449,7 @@ struct EngineLayoutHook {
     missing_values_cache: Arc<dashmap::DashMap<String, Option<Arc<super::row_shape::MissingValues>>>>,
     row_cache: Arc<super::RowCache>,
     schema_generation: Arc<AtomicU64>,
+    smfi_table_ddl_stripes: Arc<[AtomicU64]>,
     write_watermarks: Arc<dashmap::DashMap<String, AtomicU64>>,
 }
 
@@ -1464,6 +1472,7 @@ impl super::layout_epochs::LayoutHook for EngineLayoutHook {
     fn publish(&self, tables: &[String]) {
         publish_layout_change(
             &self.schema_generation,
+            &self.smfi_table_ddl_stripes,
             &self.write_watermarks,
             &self.schema_cache,
             &self.missing_values_cache,
@@ -1498,6 +1507,7 @@ impl super::layout_epochs::LayoutHook for EngineLayoutHook {
 /// every schema change (`StorageEngine::bump_schema_generation`).
 fn publish_layout_change(
     schema_generation: &AtomicU64,
+    smfi_table_ddl_stripes: &[AtomicU64],
     write_watermarks: &dashmap::DashMap<String, AtomicU64>,
     schema_cache: &dashmap::DashMap<String, crate::Schema>,
     missing_values_cache: &dashmap::DashMap<String, Option<Arc<super::row_shape::MissingValues>>>,
@@ -1507,6 +1517,11 @@ fn publish_layout_change(
     schema_generation.fetch_add(1, Ordering::Release);
     write_watermarks.clear();
     for table in tables {
+        let stripe_idx =
+            (super::write_gate::WriteGate::counter_table_hash(table) as usize) & (SMFI_DDL_STRIPES - 1);
+        if let Some(stripe) = smfi_table_ddl_stripes.get(stripe_idx) {
+            stripe.fetch_add(1, Ordering::Release);
+        }
         schema_cache.remove(table.as_str());
         missing_values_cache.remove(table.as_str());
         row_cache.invalidate_table(table);
@@ -3404,6 +3419,12 @@ pub struct StorageEngine {
     /// Monotonic schema generation backing `existence_cache`; bumped by
     /// `bump_schema_generation` on every catalog-existence change.
     schema_generation: Arc<AtomicU64>,
+    /// Monotonic DDL invalidation epoch for SMFI structures; bumped alongside
+    /// `schema_generation` on global layout-mutating DDL, while per-table DDL
+    /// (`create_table`, `EngineLayoutHook::publish`) bumps only that table's stripe.
+    smfi_ddl_generation: Arc<AtomicU64>,
+    /// Per-table striped DDL epoch counters for `ImplicitSmfiManager`.
+    smfi_table_ddl_stripes: Arc<[AtomicU64]>,
     /// Cold generic storage API mutations bypass EmbeddedDatabase's local
     /// result-cache invalidation. Keep their epoch separate from schema changes,
     /// which also refresh transaction snapshots and must never move for DML.
@@ -3723,7 +3744,8 @@ impl StorageEngine {
     {
         use rayon::prelude::*;
         let snapshot = self.db.snapshot();
-        self.prefix_shard_bounds_smart(prefix, 24)
+        let shard_cap = rayon::current_num_threads().clamp(1, 16);
+        self.prefix_shard_bounds_smart(prefix, shard_cap)
             .par_iter()
             .map(|(start, end)| {
                 let mut read_opts = ReadOptions::default();
@@ -5585,6 +5607,8 @@ impl StorageEngine {
         let dict_manager = Arc::new(DictionaryManager::new());
         let schema_cache = Arc::new(dashmap::DashMap::new());
         let schema_generation = Arc::new(AtomicU64::new(0));
+        let smfi_ddl_generation = Arc::new(AtomicU64::new(0));
+        let smfi_table_ddl_stripes = new_smfi_ddl_stripes();
 
         // Initialize snapshot manager. It builds its own `WriteBatch`es against
         // the same `Arc<DB>`, so it needs the same key manager the engine uses —
@@ -5907,6 +5931,8 @@ impl StorageEngine {
             missing_values_cache: Arc::new(dashmap::DashMap::new()),
             existence_cache: Arc::new(dashmap::DashMap::new()),
             schema_generation,
+            smfi_ddl_generation,
+            smfi_table_ddl_stripes,
             generic_mutation_generation: Arc::new(AtomicU64::new(0)),
             vector_row_context: std::sync::OnceLock::new(),
             write_watermarks: Arc::new(dashmap::DashMap::new()),
@@ -6117,6 +6143,8 @@ impl StorageEngine {
         let dict_manager = Arc::new(DictionaryManager::new());
         let schema_cache = Arc::new(dashmap::DashMap::new());
         let schema_generation = Arc::new(AtomicU64::new(0));
+        let smfi_ddl_generation = Arc::new(AtomicU64::new(0));
+        let smfi_table_ddl_stripes = new_smfi_ddl_stripes();
 
         // Initialize snapshot manager (see the on-disk StorageEngine::open for
         // why it carries the engine's key manager).
@@ -6346,6 +6374,8 @@ impl StorageEngine {
             missing_values_cache: Arc::new(dashmap::DashMap::new()),
             existence_cache: Arc::new(dashmap::DashMap::new()),
             schema_generation,
+            smfi_ddl_generation,
+            smfi_table_ddl_stripes,
             generic_mutation_generation: Arc::new(AtomicU64::new(0)),
             vector_row_context: std::sync::OnceLock::new(),
             write_watermarks: Arc::new(dashmap::DashMap::new()),
@@ -6456,6 +6486,7 @@ impl StorageEngine {
     /// against the post-mutation catalog state.
     pub fn bump_schema_generation(&self) {
         self.schema_generation.fetch_add(1, Ordering::Release);
+        self.smfi_ddl_generation.fetch_add(1, Ordering::Release);
         // W2.5: the same existence/visibility changes that invalidate the
         // existence cache also make the per-table committed-write watermarks
         // untrustworthy — DDL (DROP/RENAME/
@@ -6465,6 +6496,35 @@ impl StorageEngine {
         // tracked commit re-establishes a watermark. O(distinct tables), and
         // only on DDL — never on the DML hot path.
         self.write_watermarks.clear();
+    }
+
+    /// Combined global + per-table striped DDL generation for SMFI validation.
+    #[inline]
+    pub fn smfi_table_ddl_generation_by_hash(&self, table_hash: u64) -> u64 {
+        let global = self.smfi_ddl_generation.load(Ordering::Acquire);
+        let local = self
+            .smfi_table_ddl_stripes
+            .get((table_hash as usize) & (SMFI_DDL_STRIPES - 1))
+            .map_or(0, |s| s.load(Ordering::Acquire));
+        global.wrapping_add(local << 20)
+    }
+
+    /// Combined global + per-table striped DDL generation for `table_name`.
+    #[inline]
+    pub fn smfi_table_ddl_generation(&self, table_name: &str) -> u64 {
+        self.smfi_table_ddl_generation_by_hash(super::write_gate::WriteGate::counter_table_hash(table_name))
+    }
+
+    /// Bump `schema_generation` for `existence_cache` when creating a brand-new table
+    /// without invalidating other existing tables' SMFI accelerators or write watermarks.
+    pub fn bump_schema_generation_for_new_table(&self, new_table: &str) {
+        self.schema_generation.fetch_add(1, Ordering::Release);
+        let idx = (super::write_gate::WriteGate::counter_table_hash(new_table) as usize) & (SMFI_DDL_STRIPES - 1);
+        if let Some(stripe) = self.smfi_table_ddl_stripes.get(idx) {
+            stripe.fetch_add(1, Ordering::Release);
+        }
+        self.write_watermarks.remove(new_table);
+        self.implicit_smfi.invalidate_table(new_table);
     }
 
     /// W2.5: raise `table`'s committed-write watermark to `commit_ts`
@@ -7861,6 +7921,7 @@ impl StorageEngine {
             missing_values_cache: Arc::clone(&self.missing_values_cache),
             row_cache: Arc::clone(&self.row_cache),
             schema_generation: Arc::clone(&self.schema_generation),
+            smfi_table_ddl_stripes: Arc::clone(&self.smfi_table_ddl_stripes),
             write_watermarks: Arc::clone(&self.write_watermarks),
         });
         self.gate.install_layout(Arc::clone(&self.layout_epochs), hook);
@@ -7877,6 +7938,7 @@ impl StorageEngine {
     pub fn drop_layout_caches(&self, tables: &[String]) {
         publish_layout_change(
             &self.schema_generation,
+            &self.smfi_table_ddl_stripes,
             &self.write_watermarks,
             &self.schema_cache,
             &self.missing_values_cache,
@@ -12672,11 +12734,111 @@ impl StorageEngine {
             pk_bucket_bounds,
         );
 
+        if filter.is_none() && is_integer_agg {
+            if let (Some(col_idx), Some(stamp)) = (agg_col, clean_stamp) {
+                if let Some(col) = schema.columns.get(col_idx) {
+                    let int_width = match col.data_type {
+                        crate::DataType::Int2 => 2,
+                        crate::DataType::Int4 => 4,
+                        crate::DataType::Int8 => 8,
+                        _ => 0,
+                    };
+                    if let Some(index_name) = (int_width != 0)
+                        .then(|| self.art_indexes().find_column_index(table_name, &col.name))
+                        .flatten()
+                    {
+                        if let Some((scanned_rows, non_null, sum_i128, min_i64, max_i64)) = self
+                            .art_indexes()
+                            .aggregate_int_column_index(table_name, &index_name, int_width)
+                        {
+                            if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name)
+                                == Some(stamp)
+                            {
+                                let count_i64 = i64::try_from(scanned_rows).ok();
+                                let non_null_u64 = u64::try_from(non_null).ok();
+                                if let (Some(count), Some(non_null_cnt)) = (count_i64, non_null_u64) {
+                                    let mut table_cols = HashMap::new();
+                                    table_cols.insert(
+                                        col_idx,
+                                        super::implicit_smfi::NumericColSummary {
+                                            non_null: non_null_cnt,
+                                            sum_i128,
+                                            min_i64,
+                                            max_i64,
+                                        },
+                                    );
+                                    self.implicit_smfi.store_numeric_agg_cache(
+                                        self,
+                                        table_name,
+                                        stamp,
+                                        super::implicit_smfi::TableNumericAggCache {
+                                            stamp,
+                                            row_count: scanned_rows,
+                                            cols: table_cols,
+                                            segments: Vec::new(),
+                                            pk_buckets: HashMap::new(),
+                                        },
+                                    );
+                                    let total = SingleColRawAcc {
+                                        scanned_rows,
+                                        count,
+                                        non_null: non_null_cnt,
+                                        sum_i128,
+                                        min_i64,
+                                        max_i64,
+                                        ..Default::default()
+                                    };
+                                    return Self::finalize_single_col_raw_plan(&total, plan, true, schema, agg_col)
+                                        .map(Some);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((smfi_stamp, present_rows, summary)) =
+                        self.implicit_smfi
+                            .try_aggregate_from_dense_scalar(self, table_name, &col.name)
+                    {
+                        if smfi_stamp == stamp {
+                            if let Ok(count) = i64::try_from(present_rows) {
+                                let mut table_cols = HashMap::new();
+                                table_cols.insert(col_idx, summary);
+                                self.implicit_smfi.store_numeric_agg_cache(
+                                    self,
+                                    table_name,
+                                    stamp,
+                                    super::implicit_smfi::TableNumericAggCache {
+                                        stamp,
+                                        row_count: present_rows,
+                                        cols: table_cols,
+                                        segments: Vec::new(),
+                                        pk_buckets: HashMap::new(),
+                                    },
+                                );
+                                let total = SingleColRawAcc {
+                                    scanned_rows: present_rows,
+                                    count,
+                                    non_null: summary.non_null,
+                                    sum_i128: summary.sum_i128,
+                                    min_i64: summary.min_i64,
+                                    max_i64: summary.max_i64,
+                                    ..Default::default()
+                                };
+                                return Self::finalize_single_col_raw_plan(&total, plan, true, schema, agg_col)
+                                    .map(Some);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut total = SingleColRawAcc::default();
         let row_count_hint = self.agg_row_count_hint(table_name);
         let shard_segments: Option<Vec<(Vec<u8>, Vec<u8>, SingleColRawAcc)>> =
             if row_count_hint.is_some_and(row_agg_parallel_rows_met) {
-                let partials = self.par_prefix_shard_raw_results_with_bounds(&prefix, 24, |mut iter| {
+                let shard_cap = rayon::current_num_threads().clamp(1, 16);
+                let partials = self.par_prefix_shard_raw_results_with_bounds(&prefix, shard_cap, |mut iter| {
                     self.scan_primitive_single_col_iter(&mut iter, None, &spec)
                 })?;
                 let mut collected = Vec::with_capacity(partials.len());
@@ -12824,9 +12986,6 @@ impl StorageEngine {
         if self.key_manager.is_some() || self.is_branch_active() {
             return Ok(None);
         }
-        let Some((stamp, cached)) = self.implicit_smfi.lookup_numeric_agg_cache(self, table_name) else {
-            return Ok(None);
-        };
         let is_integer_agg = agg_col.is_none_or(|idx| {
             schema
                 .columns
@@ -12845,144 +13004,265 @@ impl StorageEngine {
             .filter(|c| c.primary_key && primitive_integer_data_type(&c.data_type))
             .filter(|_| schema.columns.iter().filter(|c| c.primary_key).count() == 1)
             .map(|c| &c.data_type);
-        let pk_bkts = if range_filter.column_index == 0 && single_int_pk_type.is_some() {
-            match agg_col {
-                Some(ac) => cached.pk_buckets.get(&ac),
-                None => cached.pk_buckets.values().next(),
-            }
-        } else {
-            None
-        };
-        if let (Some(pk_type), Some(bkts)) = (single_int_pk_type, pk_bkts) {
-            let mut empty_range = range_filter.always_false;
-            let q_lo = match range_filter.lo {
-                None => i64::MIN,
-                Some((v, true)) => v,
-                Some((v, false)) => match v.checked_add(1) {
-                    Some(next) => next,
-                    None => {
-                        empty_range = true;
-                        i64::MAX
-                    }
-                },
+
+        let cached_opt = self.implicit_smfi.lookup_numeric_agg_cache(self, table_name);
+        if let Some((stamp, ref cached)) = cached_opt {
+            let pk_bkts = if range_filter.column_index == 0 && single_int_pk_type.is_some() {
+                match agg_col {
+                    Some(ac) => cached.pk_buckets.get(&ac),
+                    None => cached.pk_buckets.values().next(),
+                }
+            } else {
+                None
             };
-            let q_hi = match range_filter.hi {
-                None => i64::MAX,
-                Some((v, true)) => v,
-                Some((v, false)) => match v.checked_sub(1) {
-                    Some(prev) => prev,
-                    None => {
-                        empty_range = true;
-                        i64::MIN
+            if let (Some(pk_type), Some(bkts)) = (single_int_pk_type, pk_bkts) {
+                let mut empty_range = range_filter.always_false;
+                let q_lo = match range_filter.lo {
+                    None => i64::MIN,
+                    Some((v, true)) => v,
+                    Some((v, false)) => match v.checked_add(1) {
+                        Some(next) => next,
+                        None => {
+                            empty_range = true;
+                            i64::MAX
+                        }
+                    },
+                };
+                let q_hi = match range_filter.hi {
+                    None => i64::MAX,
+                    Some((v, true)) => v,
+                    Some((v, false)) => match v.checked_sub(1) {
+                        Some(prev) => prev,
+                        None => {
+                            empty_range = true;
+                            i64::MIN
+                        }
+                    },
+                };
+                if q_lo > q_hi {
+                    empty_range = true;
+                }
+                if empty_range {
+                    if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp) {
+                        return Ok(None);
                     }
-                },
-            };
-            if q_lo > q_hi {
-                empty_range = true;
-            }
-            if empty_range {
+                    return Self::finalize_single_col_raw_plan(&SingleColRawAcc::default(), plan, is_integer_agg, schema, agg_col)
+                        .map(Some);
+                }
+
+                let mut total = SingleColRawAcc::default();
+                let mut boundary_pk_ranges: Vec<(i64, i64)> = Vec::new();
+                for (idx, bkt) in bkts.buckets.iter().enumerate() {
+                    if bkt.row_count == 0 {
+                        continue;
+                    }
+                    let (b_lo, b_hi) = bkts.bucket_bounds(idx);
+                    if b_hi < q_lo || b_lo > q_hi {
+                        continue;
+                    }
+                    if b_lo >= q_lo && b_hi <= q_hi {
+                        let Ok(rc) = i64::try_from(bkt.row_count) else {
+                            return Ok(None);
+                        };
+                        total.scanned_rows = total.scanned_rows.saturating_add(bkt.row_count);
+                        total.count = total.count.saturating_add(rc);
+                        if agg_col.is_some() {
+                            total.non_null = total.non_null.saturating_add(bkt.non_null);
+                            total.sum_i128 += bkt.sum_i128;
+                            if let Some(bmin) = bkt.min_i64 {
+                                total.min_i64 = Some(total.min_i64.map_or(bmin, |m| m.min(bmin)));
+                            }
+                            if let Some(bmax) = bkt.max_i64 {
+                                total.max_i64 = Some(total.max_i64.map_or(bmax, |m| m.max(bmax)));
+                            }
+                        }
+                    } else {
+                        boundary_pk_ranges.push((b_lo.max(q_lo), b_hi.min(q_hi)));
+                    }
+                }
+
+                if !boundary_pk_ranges.is_empty() {
+                    use std::fmt::Write;
+                    let missing = self.missing_values(table_name)?;
+                    let missing = missing.as_deref();
+                    let agg_layout =
+                        agg_col.and_then(|idx| super::simd_agg::FixedNumericColumnLayout::for_column(schema, idx));
+                    let mut key_buf = format!("data:{table_name}:");
+                    let base_len = key_buf.len();
+                    for (sub_lo, sub_hi) in boundary_pk_ranges {
+                        let Some(row_ids) = self
+                            .art_indexes()
+                            .pk_index_int_range_row_ids(table_name, pk_type, sub_lo, sub_hi)
+                        else {
+                            return Ok(None);
+                        };
+                        match agg_col {
+                            None => {
+                                let Ok(cnt) = i64::try_from(row_ids.len()) else {
+                                    return Ok(None);
+                                };
+                                total.scanned_rows = total.scanned_rows.saturating_add(row_ids.len() as u64);
+                                total.count = total.count.saturating_add(cnt);
+                            }
+                            Some(ac) => {
+                                for row_id in row_ids {
+                                    key_buf.truncate(base_len);
+                                    let _ = write!(&mut key_buf, "{row_id}");
+                                    let Some(raw_val) = self.db.get_pinned(key_buf.as_bytes())? else {
+                                        return Ok(None);
+                                    };
+                                    let agg_val = if let Some(v) = agg_layout.as_ref().and_then(|l| l.extract(&raw_val)) {
+                                        v
+                                    } else {
+                                        let stored = self.decode_stored_ref(key_buf.as_bytes(), &raw_val)?;
+                                        let Some(v) = crate::storage::prefix_decode::decode_tuple_numeric_column_value(
+                                            &stored, ac, missing,
+                                        ) else {
+                                            return Ok(None);
+                                        };
+                                        v
+                                    };
+                                    total.scanned_rows = total.scanned_rows.saturating_add(1);
+                                    total.count += 1;
+                                    match agg_val {
+                                        crate::storage::prefix_decode::DecodedNumericValue::Null => {}
+                                        crate::storage::prefix_decode::DecodedNumericValue::Int(v) => {
+                                            total.non_null += 1;
+                                            total.sum_i128 += i128::from(v);
+                                            total.min_i64 = Some(total.min_i64.map_or(v, |m| m.min(v)));
+                                            total.max_i64 = Some(total.max_i64.map_or(v, |m| m.max(v)));
+                                        }
+                                        crate::storage::prefix_decode::DecodedNumericValue::Float(_) => return Ok(None),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp) {
                     return Ok(None);
                 }
-                return Self::finalize_single_col_raw_plan(&SingleColRawAcc::default(), plan, is_integer_agg, schema, agg_col)
-                    .map(Some);
+                return Self::finalize_single_col_raw_plan(&total, plan, is_integer_agg, schema, agg_col).map(Some);
             }
+        }
 
-            let mut total = SingleColRawAcc::default();
-            let mut boundary_pk_ranges: Vec<(i64, i64)> = Vec::new();
-            for (idx, bkt) in bkts.buckets.iter().enumerate() {
-                if bkt.row_count == 0 {
-                    continue;
-                }
-                let (b_lo, b_hi) = bkts.bucket_bounds(idx);
-                if b_hi < q_lo || b_lo > q_hi {
-                    continue;
-                }
-                if b_lo >= q_lo && b_hi <= q_hi {
-                    let Ok(rc) = i64::try_from(bkt.row_count) else {
-                        return Ok(None);
-                    };
-                    total.scanned_rows = total.scanned_rows.saturating_add(bkt.row_count);
-                    total.count = total.count.saturating_add(rc);
-                    if agg_col.is_some() {
-                        total.non_null = total.non_null.saturating_add(bkt.non_null);
-                        total.sum_i128 += bkt.sum_i128;
-                        if let Some(bmin) = bkt.min_i64 {
-                            total.min_i64 = Some(total.min_i64.map_or(bmin, |m| m.min(bmin)));
+        if range_filter.column_index == 0 {
+            if let Some(pk_type) = single_int_pk_type {
+                let mut empty_range = range_filter.always_false;
+                let q_lo = match range_filter.lo {
+                    None => i64::MIN,
+                    Some((v, true)) => v,
+                    Some((v, false)) => match v.checked_add(1) {
+                        Some(next) => next,
+                        None => {
+                            empty_range = true;
+                            i64::MAX
                         }
-                        if let Some(bmax) = bkt.max_i64 {
-                            total.max_i64 = Some(total.max_i64.map_or(bmax, |m| m.max(bmax)));
+                    },
+                };
+                let q_hi = match range_filter.hi {
+                    None => i64::MAX,
+                    Some((v, true)) => v,
+                    Some((v, false)) => match v.checked_sub(1) {
+                        Some(prev) => prev,
+                        None => {
+                            empty_range = true;
+                            i64::MIN
+                        }
+                    },
+                };
+                if q_lo > q_hi {
+                    empty_range = true;
+                }
+                if empty_range {
+                    if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name).is_some() {
+                        return Self::finalize_single_col_raw_plan(
+                            &SingleColRawAcc::default(),
+                            plan,
+                            is_integer_agg,
+                            schema,
+                            agg_col,
+                        )
+                        .map(Some);
+                    }
+                } else if let Some(col_idx) = agg_col {
+                    if let Some(col) = schema.columns.get(col_idx) {
+                        if let Some((_smfi_stamp, present_rows, summary)) =
+                            self.implicit_smfi.try_aggregate_dense_scalar_pk_range(
+                                self,
+                                table_name,
+                                &col.name,
+                                pk_type,
+                                q_lo,
+                                q_hi,
+                            )
+                        {
+                            if let Ok(count) = i64::try_from(present_rows) {
+                                let total = SingleColRawAcc {
+                                    scanned_rows: present_rows,
+                                    count,
+                                    non_null: summary.non_null,
+                                    sum_i128: summary.sum_i128,
+                                    min_i64: summary.min_i64,
+                                    max_i64: summary.max_i64,
+                                    ..Default::default()
+                                };
+                                return Self::finalize_single_col_raw_plan(&total, plan, true, schema, agg_col)
+                                    .map(Some);
+                            }
                         }
                     }
-                } else {
-                    boundary_pk_ranges.push((b_lo.max(q_lo), b_hi.min(q_hi)));
-                }
-            }
-
-            if !boundary_pk_ranges.is_empty() {
-                use std::fmt::Write;
-                let missing = self.missing_values(table_name)?;
-                let missing = missing.as_deref();
-                let agg_layout =
-                    agg_col.and_then(|idx| super::simd_agg::FixedNumericColumnLayout::for_column(schema, idx));
-                let mut key_buf = format!("data:{table_name}:");
-                let base_len = key_buf.len();
-                for (sub_lo, sub_hi) in boundary_pk_ranges {
-                    let Some(row_ids) = self
+                } else if let Some(pre_stamp) =
+                    super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name)
+                {
+                    if let Some(resolved) = self
                         .art_indexes()
-                        .pk_index_int_range_row_ids(table_name, pk_type, sub_lo, sub_hi)
-                    else {
-                        return Ok(None);
-                    };
-                    match agg_col {
-                        None => {
-                            let Ok(cnt) = i64::try_from(row_ids.len()) else {
-                                return Ok(None);
-                            };
-                            total.scanned_rows = total.scanned_rows.saturating_add(row_ids.len() as u64);
-                            total.count = total.count.saturating_add(cnt);
-                        }
-                        Some(ac) => {
-                            for row_id in row_ids {
-                                key_buf.truncate(base_len);
-                                let _ = write!(&mut key_buf, "{row_id}");
-                                let Some(raw_val) = self.db.get_pinned(key_buf.as_bytes())? else {
-                                    return Ok(None);
-                                };
-                                let agg_val = if let Some(v) = agg_layout.as_ref().and_then(|l| l.extract(&raw_val)) {
-                                    v
+                        .pk_index_int_range_resolved(table_name, pk_type, q_lo, q_hi)
+                    {
+                        let cnt_opt = match resolved {
+                            super::art_index::PkIntRangeRowIds::Empty => Some(0u64),
+                            super::art_index::PkIntRangeRowIds::Contiguous {
+                                start_row_id,
+                                end_row_id,
+                            } => end_row_id.checked_sub(start_row_id).and_then(|d| d.checked_add(1)),
+                            super::art_index::PkIntRangeRowIds::DenseMapSlice {
+                                map,
+                                start_idx,
+                                end_idx,
+                                has_holes,
+                            } => map.row_ids.get(start_idx..=end_idx).map(|slice| {
+                                if has_holes {
+                                    slice.iter().filter(|&&rid| rid != 0).count() as u64
                                 } else {
-                                    let stored = self.decode_stored_ref(key_buf.as_bytes(), &raw_val)?;
-                                    let Some(v) = crate::storage::prefix_decode::decode_tuple_numeric_column_value(
-                                        &stored, ac, missing,
-                                    ) else {
-                                        return Ok(None);
+                                    slice.len() as u64
+                                }
+                            }),
+                            super::art_index::PkIntRangeRowIds::RowIds(ids) => Some(ids.len() as u64),
+                        };
+                        if let Some(present_rows) = cnt_opt {
+                            if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name)
+                                == Some(pre_stamp)
+                            {
+                                if let Ok(count) = i64::try_from(present_rows) {
+                                    let total = SingleColRawAcc {
+                                        scanned_rows: present_rows,
+                                        count,
+                                        ..Default::default()
                                     };
-                                    v
-                                };
-                                total.scanned_rows = total.scanned_rows.saturating_add(1);
-                                total.count += 1;
-                                match agg_val {
-                                    crate::storage::prefix_decode::DecodedNumericValue::Null => {}
-                                    crate::storage::prefix_decode::DecodedNumericValue::Int(v) => {
-                                        total.non_null += 1;
-                                        total.sum_i128 += i128::from(v);
-                                        total.min_i64 = Some(total.min_i64.map_or(v, |m| m.min(v)));
-                                        total.max_i64 = Some(total.max_i64.map_or(v, |m| m.max(v)));
-                                    }
-                                    crate::storage::prefix_decode::DecodedNumericValue::Float(_) => return Ok(None),
+                                    return Self::finalize_single_col_raw_plan(&total, plan, true, schema, None)
+                                        .map(Some);
                                 }
                             }
                         }
                     }
                 }
             }
-
-            if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp) {
-                return Ok(None);
-            }
-            return Self::finalize_single_col_raw_plan(&total, plan, is_integer_agg, schema, agg_col).map(Some);
         }
+
+        let Some((stamp, cached)) = cached_opt else {
+            return Ok(None);
+        };
 
         if cached.segments.is_empty() {
             return Ok(None);
@@ -14770,9 +15050,7 @@ impl StorageEngine {
         if row_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let width = schema.columns.len();
-        let partial_cols = columns.filter(|c| c.len() < width);
-        if partial_cols.is_none() || self.is_branch_active() || self.key_manager.is_some() {
+        if self.is_branch_active() || self.key_manager.is_some() {
             let mut out = Vec::with_capacity(row_ids.len());
             for &rid in row_ids {
                 out.push(self.get_row_by_id_projected(table_name, rid, schema, None, columns)?);
@@ -14780,68 +15058,86 @@ impl StorageEngine {
             return Ok(out);
         }
         self.check_table_readable(table_name)?;
-        let Some(cols) = partial_cols else {
-            return Ok(Vec::new());
-        };
+        let width = schema.columns.len();
+        let partial_cols = columns.filter(|c| c.len() < width);
 
         let mut results: Vec<Option<Tuple>> = vec![None; row_ids.len()];
-        let mut pending: Vec<(usize, u64)> = Vec::new();
+        let mut pending: Vec<(usize, u64)> = Vec::with_capacity(row_ids.len());
         let known_col_idx = known_index_col
             .map(|(idx, _)| idx)
             .or_else(|| known_const_col.as_ref().map(|(idx, _)| *idx));
 
         let use_row_cache = !schema_uses_column_storage(schema) && !self.has_uncommitted_writes_for_table(table_name);
-        for (pos, &rid) in row_ids.iter().enumerate() {
-            if let Some(cached) = self.row_cache.get_arc(table_name, rid) {
-                let shaped = self.shaped_row_arc(table_name, width, cached)?;
-                let mut vals = vec![crate::Value::Null; width];
-                for &idx in cols {
-                    if let (Some(src), Some(dst)) = (shaped.values.get(idx), vals.get_mut(idx)) {
-                        *dst = src.clone();
+        if use_row_cache {
+            for (pos, &rid) in row_ids.iter().enumerate() {
+                if let Some(cached) = self.row_cache.get_arc(table_name, rid) {
+                    let shaped = self.shaped_row_arc(table_name, width, cached)?;
+                    let tuple = if let Some(cols) = partial_cols {
+                        let mut vals = vec![crate::Value::Null; width];
+                        for &idx in cols {
+                            if let (Some(src), Some(dst)) = (shaped.values.get(idx), vals.get_mut(idx)) {
+                                *dst = src.clone();
+                            }
+                        }
+                        Tuple {
+                            values: vals,
+                            row_id: Some(rid),
+                            branch_id: None,
+                        }
+                    } else {
+                        Tuple {
+                            values: shaped.values.clone(),
+                            row_id: Some(rid),
+                            branch_id: None,
+                        }
+                    };
+                    if let Some(slot) = results.get_mut(pos) {
+                        *slot = Some(tuple);
                     }
+                    continue;
                 }
-                if let Some(slot) = results.get_mut(pos) {
-                    *slot = Some(Tuple {
-                        values: vals,
-                        row_id: Some(rid),
-                        branch_id: None,
-                    });
-                }
-                continue;
+                pending.push((pos, rid));
             }
-            pending.push((pos, rid));
+        } else {
+            pending.extend(row_ids.iter().copied().enumerate());
         }
 
         if pending.is_empty() {
             return Ok(results);
         }
 
-        let mut misses: Vec<(usize, u64)> = Vec::new();
-        self.implicit_smfi.try_project_rows_batch(
-            self,
-            table_name,
-            schema,
-            &pending,
-            cols,
-            known_index_col.as_ref(),
-            known_const_col.as_ref(),
-            &mut results,
-            &mut misses,
-        );
-
-        if misses.is_empty() {
-            return Ok(results);
+        let mut misses: Vec<(usize, u64)>;
+        if let Some(cols) = partial_cols {
+            misses = Vec::new();
+            self.implicit_smfi.try_project_rows_batch(
+                self,
+                table_name,
+                schema,
+                &pending,
+                cols,
+                known_index_col.as_ref(),
+                known_const_col.as_ref(),
+                &mut results,
+                &mut misses,
+            );
+            if misses.is_empty() {
+                return Ok(results);
+            }
+            self.implicit_smfi
+                .observe_projected_cache_misses(self, table_name, schema, known_col_idx, cols, misses.len());
+        } else {
+            misses = pending;
         }
 
-        self.implicit_smfi
-            .observe_projected_cache_misses(self, table_name, schema, known_col_idx, cols, misses.len());
-
-        let has_side_storage = cols.iter().any(|&idx| {
-            schema
-                .columns
-                .get(idx)
-                .is_some_and(|c| c.storage_mode != ColumnStorageMode::Default)
-        });
+        let has_side_storage = match partial_cols {
+            Some(cols) => cols.iter().any(|&idx| {
+                schema
+                    .columns
+                    .get(idx)
+                    .is_some_and(|c| c.storage_mode != ColumnStorageMode::Default)
+            }),
+            None => schema_uses_column_storage(schema),
+        };
         let fill_row_cache = use_row_cache && !has_side_storage && misses.len() <= 64;
         let fill_tickets: Vec<Option<super::row_cache::RowCacheFillTicket>> = misses
             .iter()
@@ -14882,18 +15178,23 @@ impl StorageEngine {
                         .put_if_ticket(table_name, rid, full.clone(), &self.schema_generation, ticket);
                 }
                 self.shape_row(table_name, width, &mut full)?;
-                let mut vals = vec![crate::Value::Null; width];
-                for &idx in cols {
-                    if let (Some(src), Some(dst)) = (full.values.get_mut(idx), vals.get_mut(idx)) {
-                        *dst = std::mem::replace(src, crate::Value::Null);
+                if let Some(cols) = partial_cols {
+                    let mut vals = vec![crate::Value::Null; width];
+                    for &idx in cols {
+                        if let (Some(src), Some(dst)) = (full.values.get_mut(idx), vals.get_mut(idx)) {
+                            *dst = std::mem::replace(src, crate::Value::Null);
+                        }
                     }
+                    Tuple {
+                        values: vals,
+                        row_id: Some(rid),
+                        branch_id: None,
+                    }
+                } else {
+                    full.branch_id = None;
+                    full
                 }
-                Tuple {
-                    values: vals,
-                    row_id: Some(rid),
-                    branch_id: None,
-                }
-            } else {
+            } else if let Some(cols) = partial_cols {
                 match super::prefix_decode::decode_tuple_columns(&raw_value, cols, width, missing.as_deref()) {
                     Ok(t) => t,
                     Err(_) => {
@@ -14903,10 +15204,19 @@ impl StorageEngine {
                         full
                     }
                 }
+            } else {
+                let mut full: Tuple = bincode::deserialize(&raw_value)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                self.shape_row(table_name, width, &mut full)?;
+                full.branch_id = None;
+                full
             };
             tuple.row_id = Some(rid);
             if has_side_storage {
-                for &idx in cols {
+                for idx in 0..width {
+                    if partial_cols.is_some_and(|cols| !cols.contains(&idx)) {
+                        continue;
+                    }
                     let Some(column) = schema.columns.get(idx) else {
                         continue;
                     };
@@ -22205,6 +22515,19 @@ impl StorageEngine {
             let Some(pre_bytes) = pre_images.and_then(|map| map.get(key.as_slice())) else {
                 if entry.value().is_some() && insert_log.iter().any(|(ik, _)| ik.as_slice() == key.as_slice()) {
                     continue;
+                }
+                if let Some(new_bytes) = entry.value().as_ref() {
+                    if !self.implicit_smfi.table_has_any_filter(table_name) {
+                        if let Ok(mut t) = bincode::deserialize::<Tuple>(new_bytes) {
+                            if self.shape_row(table_name, width, &mut t).is_ok()
+                                && self
+                                    .implicit_smfi
+                                    .on_fast_row_mutation(self, table_name, row_id, None, Some(&t), false)
+                            {
+                                continue;
+                            }
+                        }
+                    }
                 }
                 self.implicit_smfi.invalidate_table(table_name);
                 return false;

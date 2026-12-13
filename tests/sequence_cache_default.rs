@@ -1,9 +1,9 @@
 //! R-D1: default sequence CACHE.
 //!
 //! A sequence created without an explicit CACHE clause now reserves a block of
-//! DEFAULT_SEQUENCE_CACHE (32) values per durable high-water fsync (was 1),
+//! DEFAULT_SEQUENCE_CACHE (512) values per durable high-water fsync (was 1),
 //! turning a nextval-bound insert loop from ~one fsync per value into ~one per
-//! 32. Consecutive nextvals within a session stay dense (the block is handed
+//! 512. Consecutive nextvals within a session stay dense (the block is handed
 //! out in order); the crash/restart gap this permits matches PostgreSQL's own
 //! sequence durability granularity.
 

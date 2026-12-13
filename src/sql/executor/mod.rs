@@ -1633,23 +1633,25 @@ impl<'a> Executor<'a> {
                             &mat_pred,
                             &self.parameters,
                         )? {
-                            if let Some(tuples) = storage.scan_index_range_topk_int_projected_columns(
-                                &spec.table_name,
-                                &range_spec.index_name,
-                                range_spec.lower.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
-                                range_spec.upper.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
-                                &spec.scan_schema,
-                                &spec.output_columns,
-                                sort_col,
-                                sort_asc,
-                                resolved_nulls_first,
-                                limit.saturating_add(offset),
-                            )? {
-                                let input: Box<dyn PhysicalOperator> =
-                                    Box::new(MaterializedOperator::new(tuples, spec.output_schema));
-                                return Ok(Some(Box::new(
-                                    LimitOperator::new(input, limit, offset).with_timeout(self.timeout_ctx.clone()),
-                                )));
+                            if spec.scan_schema.get_column_index(&range_spec.column_name) != Some(sort_col) {
+                                if let Some(tuples) = storage.scan_index_range_topk_int_projected_columns(
+                                    &spec.table_name,
+                                    &range_spec.index_name,
+                                    range_spec.lower.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+                                    range_spec.upper.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+                                    &spec.scan_schema,
+                                    &spec.output_columns,
+                                    sort_col,
+                                    sort_asc,
+                                    resolved_nulls_first,
+                                    limit.saturating_add(offset),
+                                )? {
+                                    let input: Box<dyn PhysicalOperator> =
+                                        Box::new(MaterializedOperator::new(tuples, spec.output_schema));
+                                    return Ok(Some(Box::new(
+                                        LimitOperator::new(input, limit, offset).with_timeout(self.timeout_ctx.clone()),
+                                    )));
+                                }
                             }
                         }
                     }
@@ -2022,10 +2024,14 @@ impl<'a> Executor<'a> {
             return Ok(None);
         };
 
+        let not_plain_table = if storage.is_branch_active() {
+            storage.mv_catalog().view_exists(table_name)? || !storage.catalog().table_exists(table_name)?
+        } else {
+            !matches!(storage.cached_table_kind(table_name)?, crate::storage::TableKind::Table)
+        };
         if self.txn_forces_slow_reads_for_table(table_name)
             || self.get_cte(table_name).is_some()
-            || storage.mv_catalog().view_exists(table_name)?
-            || !storage.catalog().table_exists(table_name)?
+            || not_plain_table
         {
             return Ok(None);
         }
@@ -2242,8 +2248,30 @@ impl<'a> Executor<'a> {
             owned_merged_caller_hint.as_ref().or(owned_proj_hint.as_ref())
         };
         let sort_col_nullable = schema.columns.get(col_idx).is_none_or(|c| c.nullable && !c.primary_key);
+        let null_key_absent = self.transaction().is_none()
+            && !storage.is_branch_active()
+            && schema.columns.get(col_idx).is_some_and(|c| {
+                matches!(
+                    c.data_type,
+                    crate::DataType::Int2
+                        | crate::DataType::Int4
+                        | crate::DataType::Int8
+                        | crate::DataType::Float4
+                        | crate::DataType::Float8
+                        | crate::DataType::Date
+                        | crate::DataType::Time
+                        | crate::DataType::Timestamp
+                        | crate::DataType::Timestamptz
+                        | crate::DataType::Uuid
+                )
+            })
+            && !art.index_has_key(&index_name, &[0u8]);
+        let effective_nullable = sort_col_nullable && !null_key_absent;
+        let can_batch_row_fetch = self.transaction().is_none()
+            && !storage.is_branch_active()
+            && storage.key_manager_ref().is_none();
 
-        if offset > 0 && residual.is_none() && !sort_col_nullable && limit != usize::MAX {
+        if residual.is_none() && !effective_nullable && limit != usize::MAX {
             let row_ids = art.index_range_scan_row_ids_offset_limit(
                 &index_name,
                 lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
@@ -2253,21 +2281,19 @@ impl<'a> Executor<'a> {
                 limit,
             );
             let mut ordered: Option<Vec<Tuple>> = None;
-            let batch_cols_opt = (self.transaction().is_none() && !storage.is_branch_active())
-                .then(|| match decode_hint {
+            if can_batch_row_fetch {
+                let batch_cols_opt = match decode_hint {
                     Some(scan::ScanDecodeHint::Columns(cols)) => Some(std::borrow::Cow::Borrowed(cols.as_slice())),
                     Some(scan::ScanDecodeHint::Prefix(plen)) if *plen < schema.columns.len() => {
                         Some(std::borrow::Cow::Owned((0..*plen).collect::<Vec<usize>>()))
                     }
                     _ => None,
-                })
-                .flatten();
-            if let Some(cols) = batch_cols_opt {
+                };
                 let batch_tuples = storage.get_rows_by_ids_projected_batch(
                     table_name,
                     &row_ids,
                     schema.as_ref(),
-                    Some(cols.as_ref()),
+                    batch_cols_opt.as_deref(),
                     None,
                 )?;
                 let mut collected = Vec::with_capacity(row_ids.len());
@@ -2343,7 +2369,7 @@ impl<'a> Executor<'a> {
         let mut fetched = 0usize;
 
         let zero_key: &[u8] = &[0u8];
-        let lower_above_zero: Option<(Vec<u8>, bool)> = if ascending || !sort_col_nullable {
+        let lower_above_zero: Option<(Vec<u8>, bool)> = if ascending || !effective_nullable {
             lower.clone()
         } else {
             match &lower {
@@ -2374,7 +2400,7 @@ impl<'a> Executor<'a> {
             let mut row_ids_only: Vec<crate::storage::RowId> = Vec::new();
             let exhausted: bool;
 
-            if ascending && sort_col_nullable {
+            if ascending && effective_nullable {
                 let pairs = art.index_range_scan(
                     &index_name,
                     lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
@@ -2393,7 +2419,7 @@ impl<'a> Executor<'a> {
                     Some(fetch_k),
                 );
                 exhausted = row_ids_only.len() < fetch_k;
-            } else if !sort_col_nullable {
+            } else if !effective_nullable {
                 nulls_complete = true;
                 row_ids_only = art.index_range_scan_row_ids(
                     &index_name,
@@ -2466,27 +2492,18 @@ impl<'a> Executor<'a> {
             }
 
             let candidate_len = asc_nullable_pairs.as_ref().map_or(row_ids_only.len(), Vec::len);
-            let owned_prefix_cols =
-                (asc_nullable_pairs.is_none() && self.transaction().is_none() && !storage.is_branch_active())
-                    .then(|| match decode_hint {
-                        Some(scan::ScanDecodeHint::Prefix(n)) if *n < schema.columns.len() => {
-                            Some((0..*n).collect::<Vec<usize>>())
-                        }
-                        _ => None,
-                    })
-                    .flatten();
-            let batch_cols =
-                if asc_nullable_pairs.is_none() && self.transaction().is_none() && !storage.is_branch_active() {
-                    match decode_hint {
-                        Some(scan::ScanDecodeHint::Columns(cols)) => Some(cols.as_slice()),
-                        Some(scan::ScanDecodeHint::Prefix(_)) => owned_prefix_cols.as_deref(),
-                        _ => None,
+            if asc_nullable_pairs.is_none() && can_batch_row_fetch {
+                let owned_prefix_cols = match decode_hint {
+                    Some(scan::ScanDecodeHint::Prefix(n)) if *n < schema.columns.len() => {
+                        Some((0..*n).collect::<Vec<usize>>())
                     }
-                } else {
-                    None
+                    _ => None,
                 };
-
-            if let Some(cols) = batch_cols {
+                let batch_cols = match decode_hint {
+                    Some(scan::ScanDecodeHint::Columns(cols)) => Some(cols.as_slice()),
+                    Some(scan::ScanDecodeHint::Prefix(_)) => owned_prefix_cols.as_deref(),
+                    _ => None,
+                };
                 let mut chunk_start = 0usize;
                 'batch_outer: while chunk_start < candidate_len {
                     if fetched >= ABORT_MIN_FETCHES && budget_started.elapsed() > ABORT_BUDGET {
@@ -2517,7 +2534,7 @@ impl<'a> Executor<'a> {
                         table_name,
                         chunk_ids,
                         schema.as_ref(),
-                        Some(cols),
+                        batch_cols,
                         None,
                     )?;
                     for tuple_opt in batch_tuples {
@@ -3112,10 +3129,12 @@ impl<'a> Executor<'a> {
         let Some(storage) = self.storage else {
             return Ok(None);
         };
-        if self.get_cte(table_name).is_some()
-            || storage.mv_catalog().view_exists(table_name)?
-            || !storage.catalog().table_exists(table_name)?
-        {
+        let not_plain_table = if storage.is_branch_active() {
+            storage.mv_catalog().view_exists(table_name)? || !storage.catalog().table_exists(table_name)?
+        } else {
+            !matches!(storage.cached_table_kind(table_name)?, crate::storage::TableKind::Table)
+        };
+        if self.get_cte(table_name).is_some() || not_plain_table {
             return Ok(None);
         }
         let current = storage.catalog().get_table_schema(table_name)?;

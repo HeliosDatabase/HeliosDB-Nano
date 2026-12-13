@@ -787,6 +787,33 @@ impl ArtNode {
             ArtNode::Leaf(_) => 0,
         }
     }
+
+    /// Visit all `(edge_byte, child)` entries of an interior node.
+    pub fn visit_children<'a>(&'a self, mut f: impl FnMut(u8, &'a ArtNode)) {
+        match self {
+            ArtNode::Node4(n) => {
+                for (b, c) in n.iter_children() {
+                    f(b, c);
+                }
+            }
+            ArtNode::Node16(n) => {
+                for (b, c) in n.iter_children() {
+                    f(b, c);
+                }
+            }
+            ArtNode::Node48(n) => {
+                for (b, c) in n.iter_children() {
+                    f(b, c);
+                }
+            }
+            ArtNode::Node256(n) => {
+                for (b, c) in n.iter_children() {
+                    f(b, c);
+                }
+            }
+            ArtNode::Leaf(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]

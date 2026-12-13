@@ -304,10 +304,13 @@ const INDEX_DEF_FORMAT_VERSION: u8 = 1;
 /// (~32×). This matches PostgreSQL's own durability granularity: PG WAL-logs
 /// sequence advances in batches of 32 (`SEQ_LOG_VALS`), so a PG sequence can
 /// already gap by up to 32 on a crash regardless of its `CACHE` parameter.
-/// Explicit `CREATE SEQUENCE … CACHE n` / `ALTER SEQUENCE … CACHE n` are
-/// unaffected. SERIAL columns do not use this path (they fill from the
+/// Raising the default reservation block to `512` amortizes durable sequence
+/// high-water flushes across high-concurrency (`c=32+`) INSERT cohorts while
+/// still persisting the reserved ceiling before any value in the block is
+/// served. Explicit `CREATE SEQUENCE … CACHE n` / `ALTER SEQUENCE … CACHE n`
+/// are unaffected. SERIAL columns do not use this path (they fill from the
 /// lock-free row counter).
-pub const DEFAULT_SEQUENCE_CACHE: i64 = 32;
+pub const DEFAULT_SEQUENCE_CACHE: i64 = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PersistedSequence {
@@ -1264,7 +1267,7 @@ impl<'a> Catalog<'a> {
                         &std::collections::HashSet::new(),
                     );
                 }
-                storage.bump_schema_generation();
+                storage.bump_schema_generation_for_new_table(&table);
                 storage.cache_schema(&table, cached);
             });
         }
@@ -8935,7 +8938,7 @@ impl<'a> Catalog<'a> {
         let table = table_name.to_string();
         let published = constraints.clone();
         ddl.on_commit_engine(move |s| {
-            s.bump_schema_generation();
+            s.bump_schema_generation_for_new_table(&table);
             s.cache_table_constraints(&table, published);
             s.clear_referencing_fk_cache();
         });

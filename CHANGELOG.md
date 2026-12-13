@@ -5,6 +5,17 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.2.1] - 2026-12-13
+
+Full release notes: [`docs/release-notes/v5.2.1.md`](docs/release-notes/v5.2.1.md).
+Release benchmarks: [`docs/benchmarks/RELEASE_5_2_1.md`](docs/benchmarks/RELEASE_5_2_1.md).
+
+### Changed
+
+- **`N-L13` Contended Sequence Cache & Parameterized `nextval()` Fast Path:** Raised `DEFAULT_SEQUENCE_CACHE` from `1` to `512` (`src/storage/catalog.rs`, keeping explicit `CACHE <n>` / `CACHE 1` overrides exact) and extended `fast_param_insert_expr_supported` / `fast_eval_param_expr` under `sequence::EngineScope` (`src/lib.rs`), raising 1M-row `M8` `INSERT` at `c=32` (`durable_commit = on`) from `1,072.54 tps` (`v5.2.0`) to **`2,558.78–2,801.35 tps`** (`1.68×–1.84×` PG 18.4).
+- **`N-L14` Direct Autocommit Indexed & Range-Filtered Top-K (`M4` & `M5`):** Added `try_direct_autocommit_indexed_topk` and lazy pinned-plan resolution (`src/lib.rs`, `src/protocol/postgres/handler_extended.rs`) covering both unfiltered `ORDER BY col LIMIT k` (`M4` `c=1`: **`16,271.04 q/s`**, `+61.5%` vs `v5.2.0`, `1.09×` PG 18.4), `O(k)` same-column bounded Top-K (`1m_row.m4_desc_secidx_limit20_qps`: **`10,623.17 qps`**), and cross-column `DensePkIntRangeForTopK` + zero-PK-decode winner projection (`M5`: **`10,556.49–11,056.61 q/s`**, `20.4×–21.4×` PG 18.4), alongside `propagate_bound_oid` (`src/protocol/postgres/param_infer.rs`) and arithmetic `+`/`-`/`*` bound folding (`src/sql/executor/scan.rs`, `src/lib.rs`) for `WHERE id BETWEEN $1 AND $2 + K`.
+- **`N-L15` ART Leaf Aggregation, L2-Bitmap SMFI Sweeps & Striped DDL Isolation:** Added stack-allocated `[u8; 8]` ART integer traversal + affine/`Mapped` `DenseIntRowMap` builders warmed during `ANALYZE` (`src/storage/art_index.rs`, `src/storage/art_manager.rs`, `src/storage/art_node.rs`), `ScalarPage::all_present_non_null` atomic scalar reads and L2-cache-resident selection-bitmap sweeps (`src/storage/implicit_smfi.rs`, `src/storage/range_topk.rs`), and 4,096-stripe per-table `smfi_table_ddl_stripes` + `bump_schema_generation_for_new_table` (`src/storage/engine.rs`, `src/storage/catalog.rs`, `src/sql/dict/pg_stats.rs`, `src/sql/executor/mod.rs`), cutting cold 1M `M3` full scans from `61.893 ms` to **`0.599 ms`** (`64.6×` PG 18.4) and 800K-row ranges to **`1.65–2.28 ms`** (`18.5×–25.6×` PG 18.4) without cross-table DDL invalidation.
+
 ## [5.2.0] - 2026-12-11
 
 Full release notes: [`docs/release-notes/v5.2.0.md`](docs/release-notes/v5.2.0.md).
