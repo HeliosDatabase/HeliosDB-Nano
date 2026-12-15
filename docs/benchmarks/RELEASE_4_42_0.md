@@ -1,5 +1,8 @@
 # HeliosDB-Nano 4.42.0 against 4.41.1: the release benchmark
 
+> [!NOTE]
+> **Historical Pre-5.0 Archive (`v4.42.0`, 2026-11-17):** The TCP `pgbench` numbers below reflect pre-5.0 `v4.42.0` prior to `v5.x` adaptive OLTP concurrency (`nano-lgwr`), SMFI 3.0, and `v5.2.1` wire fast paths. **Do not project these `v4.42.0` numbers onto `v5.x`.** For current `v5.2.1` benchmarks (where Nano wins `15/15` durable `de_bench_1m`, `13/14` durable `pgbench -s 10` matrix, `36/36` Wire `pg35`, and `35/35` Embedded `pg35` vs. PostgreSQL 18.4), see [`RELEASE_5_2_1.md`](RELEASE_5_2_1.md) and [`PERFORMANCE.md`](../PERFORMANCE.md).
+
 The 4.42.0 release build measured against the 4.41.1 release build, on one host, on 2026-11-18, with
 the commands in [`REPRODUCING.md`](REPRODUCING.md). Every table is copied from the output of those
 commands, and every number in the text is computed from it; nothing was edited by hand. The same

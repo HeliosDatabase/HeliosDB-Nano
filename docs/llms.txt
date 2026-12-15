@@ -435,11 +435,14 @@ Verb lookup (every CLI flag / REPL command / Rust API / MCP tool):
 - README.md — full feature tour, ORM/driver matrix, HA, deploy templates.
 - config.example.toml — every config key, annotated.
 - docs/guides/ — auth, upgrades, HA tutorial, SQLite drop-in, audit.
-- docs/release-notes/v4.42.0.md — latest release (4.42.0, 2026-11-17): what
-  changed, what breaks, upgrade steps, benchmark summary, FAQ. Structured
-  data: docs/release-notes/v4.42.0.jsonld.
-- docs/benchmarks/RELEASE_4_42_0.md — release benchmark against 4.41.1 and
-  PostgreSQL 18.4; docs/benchmarks/REPRODUCING.md — how to rerun it;
-  docs/benchmarks/results/release-4.42.0/summary.json — the numbers as JSON.
+- docs/release-notes/v5.2.1.md — latest release (`v5.2.1`): `15/15` durable
+  `de_bench_1m` wins vs. PostgreSQL 18.4, `13/14` durable `pgbench -s 10`
+  matrix wins (`13/13` live queries, up to `8.25x` tuned PG 18.4 / `14.93x`
+  PG 19.0 at `c=128`), `57/57` PG-wire gate checks, and `36/36` Wire `pg35` wins.
+- docs/benchmarks/RELEASE_5_2_1.md — latest `v5.2.1` server-to-server and
+  wire benchmark report; docs/benchmarks/RELEASE_5_2_0.md — 4-profile matrix
+  vs. normal & tuned PG 18.4 and PG 19.0; docs/PERFORMANCE.md — visual
+  performance summary & honest limits; docs/benchmarks/REPRODUCING.md — how
+  to rerun suites. (Pre-5.0 archive: docs/benchmarks/RELEASE_4_42_0.md.)
 - CHANGELOG.md — every change per release.
 - https://heliosdb.com/llms.txt — hosted ecosystem-wide index.

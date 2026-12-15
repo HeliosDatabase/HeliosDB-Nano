@@ -18,14 +18,12 @@ the per-category history lives in
 > not a measurement artifact. With that fixed it is a decisive Nano win (~157×).
 > See *The category that found a real bug* below.
 
-## Current release — v4.42.0 (2026-11-17)
+> **Why Embedded `pg35` shows `3×`–`~1,000×` — and when it is real:** `pg35` runs Nano embedded inside the caller's process (no socket, no wire serialization, no per-statement IPC) against PostgreSQL 18.4 running as a local TCP daemon with synchronous commit. Do not cite embedded `pg35` as a TCP server-to-server benchmark — for server-to-server Wire `pg35` (`36 / 36` wins, `291.33 µs` geomean in `v5.2.1`) and durable `pgbench` comparisons, see [`RELEASE_5_2_1.md`](RELEASE_5_2_1.md) and [`PERFORMANCE.md`](../PERFORMANCE.md). *Do* use embedded `pg35` when evaluating replacing a local/sidecar PostgreSQL daemon with embedded `heliosdb-nano`, where eliminating TCP + IPC round-trips is the real architectural gain.
 
-The run of the current release, beside 4.41.1 and with every binary identified, is in
-[`RELEASE_4_42_0.md`](RELEASE_4_42_0.md). With the strict harness (every result checked, exactly
-300 timed iterations) **Nano is faster than PostgreSQL 18.4 in all 35 categories**; 4.41.1 is
-faster in 34 in that run and slower in one, the 4-table join. Several write and schema
-categories are slower than in 4.41.1; that page lists them with their causes. The v3.60.3 table
-below is kept as history and is not the current release's result.
+## Current release (`v5.2.1`) & strict baseline (`v4.42.0`)
+
+- **Latest release (`v5.2.1`):** See [`RELEASE_5_2_1.md`](RELEASE_5_2_1.md) (Wire `pg35` `36 / 36` wins at `291.33 µs` geomean, `15 / 15` durable `de_bench_1m` wins, and `13 / 14` durable `pgbench -s 10` matrix wins vs. PG 18.4) and [`RELEASE_5_1_0.md`](RELEASE_5_1_0.md) / [`RELEASE_5_0_0.md`](RELEASE_5_0_0.md) for updated Embedded `pg35` `v5.x` runs (`35 / 35` faster than PG 18.4, with single-row writes nearly `2×` faster than `v4.42.0`).
+- **Historical pre-5.0 strict baseline (`v4.42.0`, 2026-11-17):** The original strict-harness baseline run beside `4.41.1` is archived in [`RELEASE_4_42_0.md`](RELEASE_4_42_0.md). With the strict harness (every result checked, exactly 300 timed iterations) **Nano was already faster than PostgreSQL 18.4 in all 35 categories** (`4.41.1` was faster in 34 and slower in 4-table join). The `v3.60.3` table below is kept as history and is not the current release's result.
 
 ## The baseline — the best time each category has reached
 

@@ -12,7 +12,7 @@
 
 **A single self-contained binary (~71 MB, ~28 MB download) or embeddable Rust crate unifying transactional SQL (SQL:2023 + PostgreSQL 18), native HNSW/PQ vector search, BM25 full-text search, copy-on-write branching, BaaS, and physical replication — speaking PostgreSQL, MySQL, and HTTP/PostgREST simultaneously.**
 
-[Why Nano v5](#key-differentiators--features) · [How It Compares](#how-it-compares) · [Quickstart](#quickstart) · [Deployment Profiles](#3-choose-a-deployment-profile) · [Agent Skills Bundle](#4-deploy-the-agent-skills-bundle--mcp) · [Documentation Index](#documentation--feature-reference) · [Release Notes](docs/release-notes/v5.2.1.md)
+[Why Nano v5](#key-differentiators--features) · [How It Compares](#how-it-compares) · [Benchmarks (v5.2.1)](#benchmarks-vs-postgresql-184--190-v521-reproducible) · [Quickstart](#quickstart) · [Deployment Profiles](#3-choose-a-deployment-profile) · [Agent Skills Bundle](#4-deploy-the-agent-skills-bundle--mcp) · [Documentation Index](#documentation--feature-reference) · [Release Notes](docs/release-notes/v5.2.1.md)
 
 ---
 
@@ -42,6 +42,21 @@ Competitor columns reflect documented defaults as of 2026-10:
 | HA & 16K-slot sharding | Built-in physical + shard | Add-ons | No | No | Replication + Citus |
 | Built-in BaaS & MCP | Yes (`/auth`, `/rest`, MCP) | No | No | No | Separate stack |
 | License | Apache-2.0 | Public domain | MIT | Apache-2.0 / PG | PostgreSQL |
+
+### Benchmarks vs. PostgreSQL 18.4 & 19.0 (`v5.2.1`, Reproducible)
+
+HeliosDB-Nano runs either **embedded in-process** (zero network/IPC overhead) or as a **PostgreSQL-wire TCP server** (`durable_commit = on`, `result_cache = off` by default since `v5.2.0`). Which result applies depends on how your app connects:
+
+| Deployment Mode | Harness & Durability | `v5.2.1` vs. PostgreSQL 18.4 *(and 19.0)* | What It Measures |
+|---|---|---|---|
+| **1. In-Process Embedded** *(AI agents, MCP, Rust/FFI)* | `pg35` (35 SQL categories; Nano embedded/in-memory vs. local TCP PG 18.4) | **35 / 35 wins (`3×` to `~1,000×` faster)** | Total app-to-data latency eliminated when replacing a local/sidecar PG daemon with embedded `heliosdb-nano`. |
+| **2. Single-Client TCP (`c=1`)** *(local dev, CLI, ORM)* | `pgbench -s 10` & `1M`-row `de_bench_1m` (**both `Commit-Sync ON`**, `result_cache = off`) | **Wins every category:** `1.08×–1.66×` OLTP/PK · **`64.6×`** cold `1M` scan (`0.599 ms`) · **`20.4×–21.4×`** range Top-K · **`1.09×`** `M4` Top-K · **`1.16×`** autocommit `UPDATE` | Low-concurrency PG-wire latency with identical commit durability on both servers. |
+| **3. Multi-Client TCP (`c=16..128`)** *(same-durability server)* | `pgbench -s 10` (`default`, `--profile oltp`, `read_heavy`) & `de_bench_1m` (**both `Commit-Sync ON`**) | **`15 / 15` (`100%`)** `de_bench_1m` wins (`M8 nextval` `1.68×`, `M12` `2.84×`) · **`13 / 14` (`92.9%`)** `-s 10` matrix wins (**`13 / 13`** live queries: up to **`8.25×` tuned PG 18.4 / `14.93×` PG 19.0** at `c=128` TPC-B `5,795 tps`; **`1.74×`** `-S` `333,211 qps`) · **`36 / 36`** Wire `pg35` (`291 µs` geomean) | Shared-server OLTP & read concurrency (`nano-lgwr` group commit). PG 18.4 leads only durable `pgbench -i` bulk load (`3.69–4.50 s` vs. `8.25 s`). |
+| **4. Non-Durable TCP (`Commit-Sync OFF`)** *(CI, staging, ingest)* | `pgbench -s 10` (`--profile fast` vs. tuned PG `synchronous_commit = off`) | **`4 / 4` (`100%`)** vs. tuned PG 18.4 (`3.78 s` init · `2,986 tps` `c=1` · `29,028 tps` `c=64` = **`1.67×`**) | Raw write engine speed without per-commit `fdatasync`. |
+
+> **Why Embedded `pg35` shows `3×`–`~1,000×` (and when it is real):** `pg35` runs Nano embedded inside the caller's process (no socket, no wire serialization, no per-statement IPC) against PostgreSQL 18.4 over local TCP with synchronous commit. Do not cite embedded `pg35` as a TCP server-to-server benchmark (use rows 2–4 and Wire `pg35` for server-to-server comparisons); *do* use it when replacing a local/sidecar PostgreSQL daemon with embedded `heliosdb-nano`, where eliminating TCP + IPC round-trips is the actual architectural gain. For multi-node pooled or sharded PostgreSQL-wire clusters, pair with [`HeliosProxy`](docs/guides/connection-routing.md).
+
+Full reproducible tables & honest limits: **[`RELEASE_5_2_1.md`](docs/benchmarks/RELEASE_5_2_1.md)** · **[`RELEASE_5_2_0.md`](docs/benchmarks/RELEASE_5_2_0.md)** · **[`PERFORMANCE.md`](docs/PERFORMANCE.md)**.
 
 ---
 
