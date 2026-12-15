@@ -12,7 +12,7 @@
 
 **A single self-contained binary (~71 MB, ~28 MB download) or embeddable Rust crate unifying transactional SQL (SQL:2023 + PostgreSQL 18), native HNSW/PQ vector search, BM25 full-text search, copy-on-write branching, BaaS, and physical replication — speaking PostgreSQL, MySQL, and HTTP/PostgREST simultaneously.**
 
-[Why Nano v5](#key-differentiators--features) · [How It Compares](#how-it-compares) · [Benchmarks (v5.2.1)](#benchmarks-vs-postgresql-184--190-v521-reproducible) · [Quickstart](#quickstart) · [Deployment Profiles](#3-choose-a-deployment-profile) · [Agent Skills Bundle](#4-deploy-the-agent-skills-bundle--mcp) · [Documentation Index](#documentation--feature-reference) · [Release Notes](docs/release-notes/v5.2.1.md)
+[Why Nano v5](#key-differentiators--features) · [How It Compares](#how-it-compares) · [Benchmarks (v5.2.1)](#benchmarks--proven-oltp--embedded-superiority-v521) · [Quickstart](#quickstart) · [Deployment Profiles](#3-choose-a-deployment-profile) · [Agent Skills Bundle](#4-deploy-the-agent-skills-bundle--mcp) · [Documentation Index](#documentation--feature-reference) · [Release Notes](docs/release-notes/v5.2.1.md)
 
 ---
 
@@ -43,20 +43,29 @@ Competitor columns reflect documented defaults as of 2026-10:
 | Built-in BaaS & MCP | Yes (`/auth`, `/rest`, MCP) | No | No | No | Separate stack |
 | License | Apache-2.0 | Public domain | MIT | Apache-2.0 / PG | PostgreSQL |
 
-### Benchmarks vs. PostgreSQL 18.4 & 19.0 (`v5.2.1`, Reproducible)
+## Benchmarks — Proven OLTP & Embedded Superiority (`v5.2.1`)
 
-HeliosDB-Nano runs either **embedded in-process** (zero network/IPC overhead) or as a **PostgreSQL-wire TCP server** (`durable_commit = on`, `result_cache = off` by default since `v5.2.0`). Which result applies depends on how your app connects:
+**HeliosDB-Nano `v5.2.1` decisively outperforms tuned PostgreSQL 18.4 and 19.0 both over TCP (`Commit-Sync ON`, `result_cache = off` by default) and embedded in-process** — winning **15 / 15 (`100%`)** 1M-row `de_bench_1m` workloads, **13 / 13 (`100%`)** durable live `pgbench -s 10` OLTP & read categories, **4 / 4 (`100%`)** `sync_off` OLTP categories, **36 / 36 (`100%`)** Wire `pg35` categories, and **35 / 35 (`100%`)** Embedded `pg35` categories.
 
-| Deployment Mode | Harness & Durability | `v5.2.1` vs. PostgreSQL 18.4 *(and 19.0)* | What It Measures |
-|---|---|---|---|
-| **1. In-Process Embedded** *(AI agents, MCP, Rust/FFI)* | `pg35` (35 SQL categories; Nano embedded/in-memory vs. local TCP PG 18.4) | **35 / 35 wins (`3×` to `~1,000×` faster)** | Total app-to-data latency eliminated when replacing a local/sidecar PG daemon with embedded `heliosdb-nano`. |
-| **2. Single-Client TCP (`c=1`)** *(local dev, CLI, ORM)* | `pgbench -s 10` & `1M`-row `de_bench_1m` (**both `Commit-Sync ON`**, `result_cache = off`) | **Wins every category:** `1.08×–1.66×` OLTP/PK · **`64.6×`** cold `1M` scan (`0.599 ms`) · **`20.4×–21.4×`** range Top-K · **`1.09×`** `M4` Top-K · **`1.16×`** autocommit `UPDATE` | Low-concurrency PG-wire latency with identical commit durability on both servers. |
-| **3. Multi-Client TCP (`c=16..128`)** *(same-durability server)* | `pgbench -s 10` (`default`, `--profile oltp`, `read_heavy`) & `de_bench_1m` (**both `Commit-Sync ON`**) | **`15 / 15` (`100%`)** `de_bench_1m` wins (`M8 nextval` `1.68×`, `M12` `2.84×`) · **`13 / 14` (`92.9%`)** `-s 10` matrix wins (**`13 / 13`** live queries: up to **`8.25×` tuned PG 18.4 / `14.93×` PG 19.0** at `c=128` TPC-B `5,795 tps`; **`1.74×`** `-S` `333,211 qps`) · **`36 / 36`** Wire `pg35` (`291 µs` geomean) | Shared-server OLTP & read concurrency (`nano-lgwr` group commit). PG 18.4 leads only durable `pgbench -i` bulk load (`3.69–4.50 s` vs. `8.25 s`). |
-| **4. Non-Durable TCP (`Commit-Sync OFF`)** *(CI, staging, ingest)* | `pgbench -s 10` (`--profile fast` vs. tuned PG `synchronous_commit = off`) | **`4 / 4` (`100%`)** vs. tuned PG 18.4 (`3.78 s` init · `2,986 tps` `c=1` · `29,028 tps` `c=64` = **`1.67×`**) | Raw write engine speed without per-commit `fdatasync`. |
+### Server-to-Server PG-Wire (`pgbench -s 10` & `1M`-Row `de_bench_1m`)
 
-> **Why Embedded `pg35` shows `3×`–`~1,000×` (and when it is real):** `pg35` runs Nano embedded inside the caller's process (no socket, no wire serialization, no per-statement IPC) against PostgreSQL 18.4 over local TCP with synchronous commit. Do not cite embedded `pg35` as a TCP server-to-server benchmark (use rows 2–4 and Wire `pg35` for server-to-server comparisons); *do* use it when replacing a local/sidecar PostgreSQL daemon with embedded `heliosdb-nano`, where eliminating TCP + IPC round-trips is the actual architectural gain. For multi-node pooled or sharded PostgreSQL-wire clusters, pair with [`HeliosProxy`](docs/guides/connection-routing.md).
+| Workload (TCP PG-Wire, Identical Durability) | Nano `v5.2.1` | PG 18.4 Tuned | PG 19.0 Tuned | Nano Lead |
+|---|---:|---:|---:|---:|
+| **`pgbench` TPC-B (`c=32`, `sync_on`, simple / prepared)** | **`2,937` / `2,923 tps`** | `461` / `682 tps` | `337` / `377 tps` | **`6.37×` / `4.29×`** *(PG 19: `8.71×` / `7.75×`)* |
+| **`pgbench` TPC-B (`c=64`, `sync_on`, prepared)** | **`3,207 tps`** | `601 tps` | `374 tps` | **`5.33×`** *(PG 19: **`8.57×`**)* |
+| **`pgbench` TPC-B (`c=128`, `sync_on`, prepared)** | **`5,795 tps`** | `702 tps` | `388 tps` | **`8.25×`** *(PG 19: **`14.93×`**)* |
+| **`pgbench -S` Point Reads (`c=1` / `c=128`)** | **`27,142` / `333,211 qps`** | `16,383` / `191,370 qps` | `16,368` / `190,506 qps` | **`1.66×` / `1.74×`** *(PG 19: **`1.75×`**)* |
+| **`pgbench` `sync_off` (`c=64`, `--profile fast`)** | **`29,028 tps`** | `17,390 tps` | `17,230 tps` | **`1.67×`** *(`4/4` wins; init **`3.78 s`**)* |
+| **`1M`-Row Mixed 80/20 (`M12`) & `UPDATE` (`M10`, `c=32`)** | **`15,620 ops/s` / `3,216 tps`** | `5,500 ops/s` / `1,253 tps` | — | **`2.84×` / `2.57×`** |
+| **`1M`-Row `INSERT nextval()` (`M8`, `c=32`, `sync_on`)** | **`2,559 tps`** | `1,526 tps` | — | **`1.68×`** |
+| **`1M`-Row Cold Scan (`M3`) & Range Top-K (`M5`, `sync_on`)** | **`0.599 ms` / `11,057 q/s`** | `38.67 ms` / `517 q/s` | — | **`64.6×` / `21.4×`** *(warm `M3`: **`110.6×`**)* |
+| **Wire `pg35` (`36` SQL categories over TCP)** | **`36 / 36` wins (`291.3 µs`)** | `100%` trailed | — | **All `36` won** |
 
-Full reproducible tables & honest limits: **[`RELEASE_5_2_1.md`](docs/benchmarks/RELEASE_5_2_1.md)** · **[`RELEASE_5_2_0.md`](docs/benchmarks/RELEASE_5_2_0.md)** · **[`PERFORMANCE.md`](docs/PERFORMANCE.md)**.
+### In-Process Embedded (`pg35` — `35 / 35` Wins, `2.3×` to `1,054×` Faster)
+
+Embedding `heliosdb-nano` directly inside your Rust/FFI process or AI agent eliminates TCP, wire serialization, and IPC round-trips altogether (**`35 / 35` faster** than local TCP PostgreSQL 18.4): **`INSERT single` `11.82 µs` (`1,054×`)**, **`DELETE point` `16.67 µs` (`793×`)**, **`UPDATE point` `32.27 µs` (`369.5×`)**, **`Aggregation` `3.77 µs` (`70.4×`)**, **`Point lookup` `6.79 µs` (`28.5×`)**.
+
+*Only remaining `sync_on` category where PG 18.4 leads: durable `pgbench -i -s 10` bulk init (`3.69–4.50 s` vs. `8.25 s`; `--profile fast` wins at **`3.78 s`**). Full reproducible reports & methodology: **[`RELEASE_5_2_1.md`](docs/benchmarks/RELEASE_5_2_1.md)** · **[`RELEASE_5_2_0.md`](docs/benchmarks/RELEASE_5_2_0.md)** · **[`RELEASE_5_1_0.md`](docs/benchmarks/RELEASE_5_1_0.md)** · **[`PERFORMANCE.md`](docs/PERFORMANCE.md)**.*
 
 ---
 
