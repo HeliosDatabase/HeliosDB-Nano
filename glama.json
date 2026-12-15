@@ -1,0 +1,29 @@
+{
+  "$schema": "https://glama.ai/mcp/schemas/server.json",
+  "name": "HeliosDB-Nano MCP Server",
+  "description": "Single-binary PostgreSQL & MySQL-compatible ACID database exposing 18 role-governed MCP tools for SQL queries, 0.45ms copy-on-write database branching, AS OF time-travel queries, BM25 full-text search, hybrid vector retrieval, and Graph-RAG.",
+  "author": "HeliosDB",
+  "license": "Apache-2.0",
+  "homepage": "https://www.heliosdb.com",
+  "repository": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+  "documentation": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/guides/agentic-operations.md",
+  "categories": [
+    "Databases",
+    "Vector Search",
+    "Developer Tools",
+    "AI Agents"
+  ],
+  "runtime": {
+    "type": "docker",
+    "image": "ghcr.io/heliosdatabase/heliosdb-nano:5.2.1",
+    "command": [
+      "mcp",
+      "serve",
+      "--data-dir",
+      "/data",
+      "--role",
+      "agent"
+    ],
+    "notes": "Create a non-superuser LOGIN role (`CREATE ROLE agent LOGIN; GRANT ...`) in the target data directory before launching `mcp serve`."
+  }
+}

@@ -1,0 +1,125 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software",
+      "name": "HeliosDB-Nano",
+      "applicationCategory": "DatabaseApplication",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64)",
+      "softwareVersion": "5.2.1",
+      "datePublished": "2026-12-13",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.2.1.md",
+      "description": "Single-binary (~71 MB) or embeddable Rust ACID database unifying PostgreSQL 18, MySQL, and HTTP BaaS (/auth/v1, /rest/v1, /realtime/v1) with 0.45 ms zero-tax branching across 5 online modes, faster-than-PostgreSQL durable OLTP (8.25x PG 18.4 at c=128), persistent PQ-HNSW vector search (0 B RAM), BM25 full-text search, AES-256-GCM TDE, physical HA standbys, 16,384-slot sharding, and a built-in role-governed MCP server."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.2.1.md",
+      "headline": "HeliosDB-Nano 5.2.1 release notes and performance benchmarks",
+      "datePublished": "2026-12-13",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/benchmarks/RELEASE_5_2_1.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/PERFORMANCE.md"
+      ]
+    },
+    {
+      "@type": "Dataset",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/benchmarks/results/release-5.2.1/summary.json",
+      "name": "HeliosDB-Nano 5.2.1 release benchmark vs. PostgreSQL 18.4 and 19.0",
+      "description": "Reproducible server-to-server pgbench (-s 10 -F 90), 1M-row de_bench_1m (Commit-Sync ON, result_cache=off), and 57-metric PG-Wire gate measurements comparing HeliosDB-Nano 5.2.1 against v5.2.0, PostgreSQL 18.4, and PostgreSQL 19.0.",
+      "datePublished": "2026-12-13",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "creator": {
+        "@type": "Organization",
+        "name": "HeliosDB"
+      },
+      "distribution": {
+        "@type": "DataDownload",
+        "encodingFormat": "application/json",
+        "contentUrl": "https://github.com/HeliosDatabase/HeliosDB-Nano/raw/main/docs/benchmarks/results/release-5.2.1/summary.json"
+      },
+      "measurementTechnique": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/PERFORMANCE.md",
+      "variableMeasured": [
+        "transactions per second (tps)",
+        "queries per second (qps)",
+        "statement latency (ms / us)"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is HeliosDB-Nano v5.2.1?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosDB-Nano v5.2.1 is an Apache-2.0 single-binary (~71 MB) and embeddable Rust ACID SQL database that speaks PostgreSQL 18, MySQL, and Supabase-compatible HTTP BaaS (/auth/v1, /rest/v1, /realtime/v1) simultaneously while building in 0.45 ms zero-tax branching, persistent PQ-HNSW vector search, BM25 full-text search, TDE, physical HA standbys, 16,384-slot sharding, and an MCP server."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is HeliosDB-Nano v5.2.1 faster than PostgreSQL 18.4 and 19.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. With Commit-Sync ON and result_cache off on both servers over PG wire, HeliosDB-Nano v5.2.1 wins 15/15 1M-row de_bench_1m categories (including 0.599 ms cold scans = 64.6x PG 18.4 and 11,057 q/s range Top-K = 21.4x PG 18.4), wins 13/13 live pgbench -s 10 OLTP and read categories (reaching 5,795 tps = 8.25x tuned PG 18.4 and 14.93x PG 19.0 at c=128, and 333,211 qps point reads), wins 36/36 Wire pg35 categories (291.3 us geomean), and wins 35/35 Embedded pg35 categories (2.3x to 1,054x faster in-process)."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does HeliosDB-Nano branching differ from Dolt, Doltgres, Neon, Xata, and Turso?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosDB-Nano forks 100+ isolated branches in ~0.45 ms inside a single binary or Rust crate with ~1.00x (~0% slowdown, ~62.7k TPS at c=8) main write throughput and 5 online selectable storage modes (SOFT, ADAPTIVE, EAGER, HARD, EPHEMERAL), plus hdb_branch_diff and 3-way SQL MERGE BRANCH. Dolt and Doltgres pay a ~2.0-3.4x Merkle write tax on main even with zero branches, while Neon, Xata, and Turso require separate cloud API calls and compute endpoints per branch."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can HeliosDB-Nano replace a self-hosted Supabase or Postgres + pgvector + PostgREST stack?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. One HeliosDB-Nano process serves PostgreSQL wire (:5432), MySQL wire (:3306), and HTTP (:8080) endpoints for JWT auth (/auth/v1), PostgREST CRUD and RPC (/rest/v1, /rest/v1/rpc/:fn), Row-Level Security policies, Realtime WebSockets (/realtime/v1/websocket), native persistent PQ-HNSW vector search (0 B pinned index RAM), and BM25 full-text search without separate containers or extensions."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What are the persistence and durability defaults in HeliosDB-Nano v5.2.x?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Persistent HeliosDB-Nano servers default to durable_commit = on, wal_sync_mode = sync, and result_cache = off out of the box (the safe profile). High-concurrency group commit with durability stays enabled on --profile oltp and --profile read_heavy, while non-durable --profile fast and --profile fast_ingest are explicitly opt-in."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is HeliosDB-Nano v5.2.1 hardened for sustained TPC-B stress and server-side RLS/GRANT enforcement?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Across pgbench -s 10 TPC-B stress tests (c=1..128) and the 60-second sustained durable write gate (89,733 transactions at 1,495.59 tps), HeliosDB-Nano v5.2.1 records 0 failed transactions and 0 compaction or redo stalls alongside 3,941 library unit tests and 20 RLS + 9 privilege test suites. Since v5.0, GRANT/REVOKE and SQL Row-Level Security (CREATE POLICY, ENABLE/FORCE ROW LEVEL SECURITY) are enforced uniformly over PostgreSQL wire, MySQL wire, HTTP REST/RPC/Realtime, MCP, and physical standbys (not embedded-only). AES-256-GCM TDE is intentionally operator-key opt-in with zero hardcoded keys."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does HeliosDB-Nano include an MCP server for AI agents like Claude Code?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Default builds compile in the mcp-endpoint feature (18 tools covering SQL queries, schema inspection, branch create/list/diff/merge/drop, time-travel AS OF queries, full-text and hybrid vector search, and Graph-RAG) alongside a role-governed stdio server (heliosdb-nano mcp serve --data-dir ./mydata --role agent) and HTTP /mcp bearer-token routing."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I install and run HeliosDB-Nano?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Install in under a minute via curl -fsSL https://raw.githubusercontent.com/HeliosDatabase/HeliosDB-Nano/main/scripts/install.sh | sh (Linux x86_64/arm64, macOS Apple Silicon), run the multi-arch container ghcr.io/heliosdatabase/heliosdb-nano:latest on Docker, or install via cargo install heliosdb-nano --locked / cargo binstall heliosdb-nano."
+          }
+        }
+      ]
+    }
+  ]
+}

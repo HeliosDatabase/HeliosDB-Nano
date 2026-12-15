@@ -1,0 +1,23 @@
+services:
+  heliosdb:
+    image: ghcr.io/heliosdatabase/heliosdb-nano:latest
+    container_name: heliosdb-nano-baas
+    # Keeps HTTP/BaaS on loopback 127.0.0.1:8080 cleanly while testing on Linux;
+    # in production behind HTTPS, put Caddy/Nginx TLS in front of port 8080.
+    network_mode: host
+    volumes:
+      - heliosdb_baas_data:/data
+      - ./heliosdb.toml:/etc/heliosdb/heliosdb.toml:ro
+    command:
+      - start
+      - --data-dir
+      - /data
+      - --listen
+      - 127.0.0.1
+      - --http-listen
+      - 127.0.0.1
+      - --config
+      - /etc/heliosdb/heliosdb.toml
+
+volumes:
+  heliosdb_baas_data:

@@ -8,10 +8,11 @@ edition = "2021"
 rust-version = "1.88"
 authors = ["Daniel Moya <daniel.moya@HeliosDatabase.com>"]
 license = "Apache-2.0"
-description = "PostgreSQL-compatible embedded database with TDE + ZKE encryption, HNSW vector search, Product Quantization, git-like branching, time-travel queries, materialized views, row-level security, and 50+ enterprise features"
+description = "PostgreSQL & MySQL-compatible embedded/server database in Rust with 0.45ms zero-tax branching, durable OLTP, PQ-HNSW vectors, BM25 FTS, BaaS, TDE, and MCP"
+homepage = "https://www.heliosdb.com"
 repository = "https://github.com/HeliosDatabase/HeliosDB-Nano"
 documentation = "https://docs.rs/heliosdb-nano"
-keywords = ["database", "postgresql", "vector-database", "embedded", "encryption"]
+keywords = ["database", "postgresql", "vector-database", "embedded", "mcp"]
 categories = ["database-implementations", "embedded"]
 readme = "README.md"
 exclude = [
@@ -32,6 +33,10 @@ exclude = [
     "integrations/",
     "tools/",
     "scripts/",
+    "examples/starters/",
+    "server.json",
+    "smithery.yaml",
+    "glama.json",
     "SECRETS-*.md",
     "SECRETS_*.md",
     "BACKLOG*.md",

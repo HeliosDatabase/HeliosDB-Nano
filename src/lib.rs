@@ -1,16 +1,17 @@
 //! # HeliosDB Nano
 //!
-//! A PostgreSQL-compatible embedded database with vector search, encryption, and multi-tenancy.
+//! A single-binary (`~71 MB`) or embeddable Rust ACID SQL engine unifying **PostgreSQL 18 / SQL:2023**,
+//! **MySQL wire**, **HTTP BaaS** (`/auth/v1`, `/rest/v1`, `/realtime/v1`), **`0.45 ms` zero-tax database branching**,
+//! **persistent PQ-HNSW vector search (`0 B` pinned index RAM)**, **BM25 full-text search**, and a built-in **MCP server**.
 //!
-//! ## Features
+//! ## Features (`v5.2.x`)
 //!
-//! - **SQL Database**: PostgreSQL 17 compatible (95%+)
-//! - **Vector Search**: Built-in HNSW index for embeddings
-//! - **Encryption**: Transparent Data Encryption (TDE) with AES-256-GCM
-//! - **Multi-Tenancy**: Native tenant isolation with RLS
-//! - **Embedded Mode**: SQLite-style in-process usage
-//! - **Server Mode**: PostgreSQL-style network server
-//! - **In-Memory Mode**: ACID-compliant RAM-only storage
+//! - **Triple-Protocol Engine**: PostgreSQL v3 wire (`5432`), MySQL v10 wire (`3306`), HTTP/PostgREST/Auth/Realtime (`8080`), or direct Rust [`EmbeddedDatabase`]
+//! - **Faster Durable OLTP (`nano-lgwr`)**: Adaptive group commit + SMFI 3.0 zero-DDL indexing (**15 / 15** 1M-row `de_bench_1m` wins and up to **`8.25×` tuned PG 18.4 / `14.93×` PG 19.0** at `c=128` TPC-B; **35 / 35** embedded `pg35` wins)
+//! - **Zero-Tax `O(1)` Git-Like Branching & `AS OF` Time Travel**: Fork `100+` isolated branches in `~0.45 ms` with `0%` `main` write tax across 5 online modes (`SOFT`, `ADAPTIVE`, `EAGER`, `HARD`, `EPHEMERAL`) and 3-way `MERGE BRANCH`
+//! - **Vectors & BM25 FTS**: In-RAM `float32` HNSW or persistent RocksDB PQ-HNSW (`0 B` RAM, up to `32×`–`192×` code savings) + `tsvector` / `ts_rank_cd`
+//! - **Security, HA & Sharding**: AES-256-GCM encryption at rest (+ optional FIPS 140-3), Row-Level Security (`CREATE POLICY`), physical WAL standbys (`SWITCHOVER TO`), and 16,384-slot sharding
+//! - **Built-in BaaS & MCP**: Supabase-style `/auth/v1` + `/rest/v1` + `/realtime/v1/websocket`, plus role-governed `heliosdb-nano mcp serve`
 //!
 //! ## Quick Start
 //!
@@ -38,12 +39,12 @@
 //!
 //! HeliosDB Nano uses only open-source components:
 //!
-//! - **Storage**: RocksDB (LSM-tree)
-//! - **Columnar**: Apache Arrow
-//! - **SQL Parser**: sqlparser-rs
-//! - **Vector Index**: HNSW (published research)
-//! - **Encryption**: AES-256-GCM (NIST standard)
-//! - **Protocol**: PostgreSQL wire protocol
+//! - **Storage**: RocksDB LSM-tree + adaptive `DirectRedoLgwr` (`"nano-lgwr"`) + ART indexes + SMFI 3.0
+//! - **Columnar**: Apache Arrow / per-column `Zstd`, `DICTIONARY`, `COLUMNAR`, `CAS`
+//! - **SQL Parser**: `sqlparser-rs` (PG / MySQL / SQLite dialect autodetect)
+//! - **Vector Index**: HNSW + Product Quantization (`vector-persist`)
+//! - **Encryption**: AES-256-GCM (NIST standard) + optional FIPS (`aws-lc-rs`)
+//! - **Protocols**: PostgreSQL v3 wire, MySQL v10 wire, Axum HTTP/REST/WebSockets & MCP JSON-RPC 2.0
 
 // Strict code quality lints - prevent unsafe patterns in production code
 #![deny(clippy::unwrap_used, clippy::todo, clippy::unimplemented)]

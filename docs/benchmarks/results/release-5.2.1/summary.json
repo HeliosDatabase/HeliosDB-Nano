@@ -1,0 +1,103 @@
+{
+  "schema_version": "1.0",
+  "product": "HeliosDB-Nano",
+  "version": "5.2.1",
+  "release_date": "2026-12-13",
+  "source_commit": "9320f22b",
+  "binary": {
+    "target": "x86_64-unknown-linux-gnu",
+    "size_bytes": 71556768,
+    "sha256": "df3c91948afb237d6f38ef63eb369e5b32ca23746c396a57e6db26763bdc23d4"
+  },
+  "defaults": {
+    "durable_commit": true,
+    "wal_sync_mode": "sync",
+    "result_cache": false
+  },
+  "report_markdown": "docs/benchmarks/RELEASE_5_2_1.md",
+  "scorecards": {
+    "de_bench_1m_sync_on_vs_pg18_4": {
+      "won": 15,
+      "total": 15,
+      "win_rate_pct": 100.0
+    },
+    "pgbench_s10_matrix_sync_on_vs_pg18_4": {
+      "won_total": 13,
+      "total_categories": 14,
+      "won_live_queries": 13,
+      "total_live_queries": 13,
+      "pg18_4_only_lead": "pgbench_i_init_durable"
+    },
+    "pgbench_s10_fast_sync_off_vs_pg18_4_tuned": {
+      "won": 4,
+      "total": 4,
+      "win_rate_pct": 100.0
+    },
+    "pgwire_release_gate_checks": {
+      "passed": 57,
+      "total": 57,
+      "suites": {
+        "1m_row": "15/15",
+        "pgbench": "6/6",
+        "pg35_wire": "36/36"
+      }
+    },
+    "embedded_pg35_vs_pg18_4_v5_1_0": {
+      "won": 35,
+      "total": 35,
+      "source": "docs/benchmarks/RELEASE_5_1_0.md"
+    }
+  },
+  "de_bench_1m_sync_on": {
+    "pk_lookup_c1_qps": { "nano_v5_2_1": 25578.60, "nano_v5_2_0": 24606.44, "pg18_4": 16129.79, "ratio_vs_pg18_4": 1.59 },
+    "pk_lookup_c32_qps": { "nano_v5_2_1": 195576.41, "nano_v5_2_0": 189836.71, "pg18_4": 171856.04, "ratio_vs_pg18_4": 1.14 },
+    "m3_cold_sum_count_ms": { "nano_v5_2_1": 0.599, "nano_v5_2_0": 61.893, "pg18_4": 38.673, "speedup_vs_pg18_4": 64.6, "speedup_vs_v5_2_0": 103.3 },
+    "m3_warm_ms": { "nano_v5_2_1": 0.274, "nano_v5_2_0": 0.335, "pg18_4": 30.293, "speedup_vs_pg18_4": 110.6 },
+    "m3_range_800k_ms": { "nano_v5_2_1": 2.233, "nano_v5_2_0": 2.700, "pg18_4": 42.177, "speedup_vs_pg18_4": 18.9 },
+    "m4_topk_c1_qps": { "nano_v5_2_1": 16271.04, "nano_v5_2_0": 10074.57, "pg18_4": 14935.84, "ratio_vs_pg18_4": 1.09 },
+    "m5_range_topk_c1_qps": { "nano_v5_2_1": 10556.49, "nano_v5_2_1_plus_4999": 11056.61, "nano_v5_2_0": 5722.25, "pg18_4": 516.96, "ratio_vs_pg18_4": 20.4 },
+    "m8_insert_txn_c1_tps": { "nano_v5_2_1": 105.09, "nano_v5_2_0": 95.57, "pg18_4": 80.78, "ratio_vs_pg18_4": 1.30 },
+    "m8_insert_auto_c1_tps": { "nano_v5_2_1": 106.73, "nano_v5_2_0": 98.08, "pg18_4": 85.72, "ratio_vs_pg18_4": 1.25 },
+    "m8_insert_nextval_c32_tps": { "nano_v5_2_1": 2558.78, "nano_v5_2_0": 1072.54, "pg18_4": 1525.70, "ratio_vs_pg18_4": 1.68 },
+    "m10_update_txn_c1_tps": { "nano_v5_2_1": 91.35, "nano_v5_2_0": 100.56, "pg18_4": 78.45, "ratio_vs_pg18_4": 1.16 },
+    "m10_update_auto_c1_tps": { "nano_v5_2_1": 100.11, "nano_v5_2_0": 73.35, "pg18_4": 86.19, "ratio_vs_pg18_4": 1.16 },
+    "m10_update_txn_c32_tps": { "nano_v5_2_1": 3215.92, "nano_v5_2_0": 3023.40, "pg18_4": 1253.12, "ratio_vs_pg18_4": 2.57 },
+    "m12_mixed_80_20_c32_ops": { "nano_v5_2_1": 15620.33, "nano_v5_2_0": 15042.04, "pg18_4": 5499.50, "ratio_vs_pg18_4": 2.84 },
+    "raw_in_txn_c1_tps": { "nano_v5_2_1": 75.13, "nano_v5_2_1_stress": 83.74, "nano_v5_2_0": 105.87, "pg18_4": 81.11, "stmt_sql_ratio_vs_pg18_4": 1.30 }
+  },
+  "pgbench_s10_matrix": {
+    "sync_on": {
+      "init_seconds": { "default": 8.52, "oltp": 8.25, "read_heavy": 8.29, "pg18_4_tuned": 4.50, "pg18_4_normal": 3.69, "pg19_0_tuned": 6.51 },
+      "simple_tpcb_c1_tps": { "best": 108.04, "profile": "read_heavy", "pg18_4_tuned": 96.18, "pg19_0_tuned": 81.63, "ratio_vs_pg18_4_tuned": 1.12 },
+      "simple_tpcb_c32_tps": { "best": 2936.92, "profile": "read_heavy", "pg18_4_tuned": 461.05, "pg19_0_tuned": 337.28, "ratio_vs_pg18_4_tuned": 6.37 },
+      "extended_tpcb_c32_tps": { "best": 2778.81, "profile": "default", "pg18_4_tuned": 460.83, "pg19_0_tuned": 346.99, "ratio_vs_pg18_4_tuned": 6.03 },
+      "prepared_tpcb_c1_tps": { "best": 107.46, "profile": "default", "pg18_4_tuned": 98.75, "pg19_0_tuned": 79.72, "ratio_vs_pg18_4_tuned": 1.09 },
+      "prepared_tpcb_c16_tps": { "best": 1614.74, "profile": "read_heavy", "pg18_4_tuned": 381.02, "pg19_0_tuned": 306.26, "ratio_vs_pg18_4_tuned": 4.24 },
+      "prepared_tpcb_c32_tps": { "best": 2922.70, "profile": "default", "pg18_4_tuned": 681.66, "pg19_0_tuned": 377.15, "ratio_vs_pg18_4_tuned": 4.29 },
+      "prepared_tpcb_c64_tps": { "best": 3206.63, "profile": "oltp", "pg18_4_tuned": 601.37, "pg19_0_tuned": 374.12, "ratio_vs_pg18_4_tuned": 5.33 },
+      "prepared_tpcb_c128_tps": { "best": 5794.76, "profile": "read_heavy", "pg18_4_tuned": 702.11, "pg19_0_tuned": 388.07, "ratio_vs_pg18_4_tuned": 8.25, "ratio_vs_pg19_0_tuned": 14.93 },
+      "prepared_n_c32_tps": { "best": 2974.62, "profile": "default", "pg18_4_tuned": 2364.20, "pg19_0_tuned": 1488.97, "ratio_vs_pg18_4_tuned": 1.26 },
+      "prepared_s_c1_qps": { "best": 27141.99, "profile": "read_heavy", "pg18_4_tuned": 16383.03, "pg19_0_tuned": 16368.43, "ratio_vs_pg18_4_tuned": 1.66 },
+      "prepared_s_c32_qps": { "best": 201367.25, "profile": "read_heavy", "pg18_4_tuned": 170262.30, "pg19_0_tuned": 203443.87, "ratio_vs_pg18_4_tuned": 1.18 },
+      "prepared_s_c64_4cpu_client_qps": { "best": 206056.86, "profile": "oltp", "pg18_4_tuned": 199974.29, "pg19_0_tuned": 202430.65, "ratio_vs_pg18_4_tuned": 1.03 },
+      "prepared_s_c128_qps": { "best": 333210.76, "profile": "read_heavy", "pg18_4_tuned": 191370.34, "pg19_0_tuned": 190506.32, "ratio_vs_pg18_4_tuned": 1.74 }
+    },
+    "sync_off_profile_fast": {
+      "init_seconds": { "nano_v5_2_1": 3.78, "nano_v5_2_0": 4.12 },
+      "prepared_tpcb_c1_tps": { "nano_v5_2_1": 2985.61, "pg18_4_tuned": 2491.05, "pg19_0_tuned": 2482.24, "ratio_vs_pg18_4_tuned": 1.20 },
+      "prepared_tpcb_c32_tps": { "nano_v5_2_1": 27266.90, "pg18_4_tuned": 23114.24, "pg19_0_tuned": 21825.54, "ratio_vs_pg18_4_tuned": 1.18 },
+      "prepared_tpcb_c64_tps": { "nano_v5_2_1": 29027.82, "pg18_4_tuned": 17389.62, "pg19_0_tuned": 17230.03, "ratio_vs_pg18_4_tuned": 1.67 },
+      "prepared_n_c32_tps": { "nano_v5_2_1": 37589.70, "pg18_4_tuned": 35189.97, "pg19_0_tuned": 42955.78, "ratio_vs_pg18_4_tuned": 1.07 }
+    }
+  },
+  "pgwire_release_gate": {
+    "pg35_geomean_us": 291.33,
+    "pg35_set_show_reset_us": 210.16,
+    "1m_row_m4_desc_secidx_limit20_qps": 10623.17,
+    "1m_row_m5_range_topk_qps": 7945.13,
+    "pro_user_60s_c16_txns": 89733,
+    "pro_user_60s_c16_tps": 1495.59,
+    "pro_user_60s_failed": 0,
+    "pro_user_60s_stalls": 0
+  }
+}

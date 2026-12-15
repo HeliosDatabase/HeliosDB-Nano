@@ -1,0 +1,45 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.HeliosDatabase/heliosdb-nano",
+  "title": "HeliosDB-Nano MCP Server",
+  "description": "Single-binary PostgreSQL/MySQL ACID database with 0.45ms zero-tax branching, AS OF time travel, persistent PQ-HNSW vector search, BM25 FTS, and 18 role-governed MCP tools.",
+  "repository": {
+    "url": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+    "source": "github"
+  },
+  "version": "5.2.1",
+  "websiteUrl": "https://www.heliosdb.com",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/heliosdatabase/heliosdb-nano:5.2.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "positional",
+          "value": "serve"
+        },
+        {
+          "type": "named",
+          "name": "--data-dir",
+          "description": "Persistent HeliosDB-Nano data directory containing a pre-created non-superuser LOGIN role",
+          "default": "/data",
+          "isRequired": true
+        },
+        {
+          "type": "named",
+          "name": "--role",
+          "description": "Database role bound to every MCP tool execution (must exist and have LOGIN; CREATE ROLE agent LOGIN)",
+          "default": "agent",
+          "isRequired": true
+        }
+      ]
+    }
+  ]
+}

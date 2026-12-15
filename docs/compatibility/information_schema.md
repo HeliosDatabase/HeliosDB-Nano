@@ -199,8 +199,6 @@ These `pg_catalog` views are populated on every route:
 `pg_proc` lists every user function (`prokind` `f`) and procedure (`p`):
 `proname`, `pronamespace`, `prolang`, `prorettype`, `proargtypes`, `pronargs`
 and `prosrc`, on the embedded route and both wires.
-`pg_policies` / `pg_policy` are still **empty** (RLS policies live in the
-tenant manager and are not yet read into these views).
 
 `pg_policies` and `pg_policy` are populated from 5.0: one row per row-level
 security policy (policies are stored with the database), and
@@ -216,5 +214,7 @@ See also:
   for the `CREATE DATABASE` flow. (`catalog_name` reports the single
   implicit catalogue name only; the guide is the reference for the rest.)
 - [`docs/guides/authentication.md`](../guides/authentication.md) for how
-  `current_tenant()` is derived from the connection. It is not reachable
-  through the `*_privileges` views, which are always empty.
+  `current_tenant()` is derived from the connection, and
+  [`docs/compatibility/privileges.md`](privileges.md) for SQL grant enforcement
+  (`information_schema.table_privileges` is populated since 5.0; column and
+  routine grant views remain empty).

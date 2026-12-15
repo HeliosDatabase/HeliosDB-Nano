@@ -1,61 +1,63 @@
 # HeliosDB-Nano
 
-> Apache-2.0 embedded ACID database in a single binary: PostgreSQL + MySQL wire
-> compatibility, HNSW vector search, copy-on-write database branching,
-> time-travel (AS OF) queries, BM25 full-text search, and a built-in MCP server
-> for AI agents. Use existing clients (psql, mysql, psycopg2, JDBC, ORMs) or
-> drive it entirely through MCP tool calls.
+> Apache-2.0 single-binary (`~71 MB`) or embeddable Rust ACID database: PostgreSQL 18 +
+> MySQL wire compatibility, `0.45 ms` zero-tax database branching (5 modes),
+> `8.25x` durable OLTP speed vs. tuned PG 18.4, persistent PQ-HNSW vector search
+> (`0 B` RAM), BM25 full-text search, built-in BaaS (`/auth/v1`, `/rest/v1`,
+> `/realtime/v1`), `AS OF` time travel, TDE, physical HA standbys, 16K-slot
+> sharding, and a built-in role-governed MCP server.
 
 <!--
   GENERATED REFERENCE — sources:
-    - .claude/skills/heliosdb-nano-*/SKILL.md   (19 skills: frontmatter name +
-      description + key commands)
+    - .claude/skills/heliosdb-nano-*/SKILL.md   (19 skills)
     - .claude/skills/_index/verb-map.md          (verb catalogue)
-    - README.md                                  (install / connect / SQL notes)
-  Regenerate after changing any of those sources. Skill list extraction:
-    for f in .claude/skills/heliosdb-nano-*/SKILL.md; do
-      awk '/^name:|^description:/' "$f"; done
-  Then re-curate the sections below by hand (operators, dialect notes, and the
-  branch-merge warning are verified against src/ — see inline citations).
+    - README.md, docs/benchmarks/RELEASE_5_2_1.md, docs/guides/branching-modes.md
 -->
 
-## Why agents use Nano
+## Why developers & AI agents pick Nano (Stand-out capabilities, `v5.2.1`)
 
-- `profile = "agent"` config bundle: group-commit writes + time-travel ON, so
-  branch sandboxes, AS OF reads, and vector search all work out of the box.
-- Branches = ephemeral fork-test-discard sandboxes: give every agent run its
-  own copy-on-write branch, test destructive changes, then drop the branch.
-- MCP server (`--features mcp-endpoint`) is the canonical agent path: 16 tools
-  over stdio / HTTP / WebSocket JSON-RPC 2.0 — no SQL string-building needed.
-- Embedded (in-process Rust) or server mode; in-memory mode for throwaway runs.
+- **0.45 ms zero-tax branching (`100+` parallel sandboxes):** `CREATE [SOFT|HARD|EAGER|ADAPTIVE|EPHEMERAL] BRANCH` forks in `~0.45 ms` with **`0%` write slowdown on `main` (`~62.7k TPS` @ `c=8`, `~1.00x`)** across `0` to `100+` live branches, plus `hdb_branch_diff`, SQL 3-way `MERGE BRANCH`, and `EPHEMERAL` auto-TTL — no Dolt Merkle write tax, no per-branch cloud VMs.
+- **Faster than tuned PG 18.4 & 19.0 (`Commit-Sync ON`, `result_cache = off`):**
+  - `1M`-row `de_bench_1m` (`v5.2.1`): **15 / 15 (`100%`) wins vs. PG 18.4** (`M3` cold `0.599 ms` = `64.6x`, `M3` warm `0.274 ms` = `110.6x`, `M5` range Top-K `10,556–11,057 q/s` = `20.4x–21.4x`, `M4` Top-K `16,271 q/s` = `1.09x`, `M8 nextval c=32` `2,559 tps` = `1.68x`, `M12` mixed `15,620 ops/s` = `2.84x`).
+  - Controlled `pgbench -s 10 -F 90`: **13 / 13 (`100%`) live query/OLTP wins** vs. normal & tuned PG 18.4 (up to `5,795 tps` / `8.25x` PG 18.4 & `14.93x` PG 19.0 at `c=128` TPC-B; `333,211 qps` `-S` at `c=128`; `4/4` `sync_off` wins at `3.78 s` init / `29,028 tps` `c=64`); `36 / 36` Wire `pg35` wins (`291.3 us` geomean).
+  - Embedded in-process (`pg35`): **35 / 35 (`100%`) wins** (`2.3x–1,054x` faster than local TCP PG 18.4 by eliminating socket, serialization, and IPC overhead).
+- **Single-binary stack collapse (`~71 MB`):** Replaces Postgres + `pgvector` + PostgREST + Auth + Realtime + local BM25 + TDE + HA standby in one binary.
+- **Production-hardened OLTP & server-enforced security (`v5.0+`):** `0` failed transactions across every `c=1..128` `pgbench -s 10` TPC-B and `1M`-row cell (`89,733` txns / `1,495.59 tps` / `0` stalls in 60s sustained durable gate; `3,941` lib tests + `20` RLS & `9` privilege test suites). `GRANT`/`REVOKE` and SQL RLS (`ENABLE/FORCE ROW LEVEL SECURITY`, `CREATE POLICY`) are enforced across **PG wire, MySQL wire, HTTP REST/RPC/Realtime, MCP, and physical standbys** (not embedded-only); AES-256-GCM TDE (+ FIPS 140-3) is intentionally operator-key opt-in with zero hardcoded keys.
+- **Built-in role-governed MCP server:** Enabled in default builds (`mcp-endpoint`, `code-graph`, `graph-rag`, `vector-persist` are all ON in `default` features).
+- **`profile = "agent"`:** Sets group-commit WAL + `time_travel_enabled = true` so `AS OF` branch anchors, sandboxes, and vector search work together cleanly.
 
 ## Install
 
+Prebuilt SHA-256-verified binaries (Linux `x86_64`/`aarch64` with glibc >= 2.39, macOS Apple Silicon, Windows `x86_64`), multi-arch Docker (`ghcr.io`), and Cargo crates are all live:
+
 ```bash
-cargo install heliosdb-nano --locked            # CLI binary from crates.io
-cargo add heliosdb-nano                         # embedded Rust library
-# Agent-relevant optional features:
-cargo install heliosdb-nano --locked --features mcp-endpoint              # MCP server
-cargo install heliosdb-nano --locked --features code-graph,mcp-endpoint   # + AST index
+# 1. Prebuilt release binary (Linux/macOS, <30s, zero Rust toolchain required):
+curl -fsSL https://raw.githubusercontent.com/HeliosDatabase/HeliosDB-Nano/main/scripts/install.sh | sh
+
+# 2. Official Docker image (linux/amd64 + linux/arm64, recommended on older glibc/macOS/CI):
+docker run -d --name nano -p 5432:5432 -e HELIOSDB_PASSWORD=change-me \
+  -v heliosdb_data:/data ghcr.io/heliosdatabase/heliosdb-nano:latest
+
+# 3. Cargo CLI / embedded Rust crate (default features ALREADY include mcp-endpoint, vector-persist, code-graph, graph-rag, encryption, ha-tier1):
+cargo install heliosdb-nano --locked   # or: cargo binstall heliosdb-nano
+cargo add heliosdb-nano                # or --no-default-features --features embedded
 ```
 
-npx / Homebrew / Docker are NOT active install channels yet — use Cargo.
-Other features: `graph-rag` (knowledge graph), `code-embed` (local embedder),
-`vector-persist` (durable HNSW), `fips`, `ha-full`. See the
-`heliosdb-nano-install` skill or README "Building from Source".
+Optional non-default features: `code-embed` (local ONNX text embedder), `fips` (`aws-lc-rs` FIPS 140-3 crypto), `compression` (MySQL zlib wire). See `docs/guides/install-channels.md`. *(External JS/Python wrapper packages are tracked separately; use Docker, `install.sh`, or standard Postgres `pg`/`drizzle`/`prisma`/`psycopg` drivers immediately.)*
 
 ## Start and connect
 
 ```bash
-heliosdb-nano start --data-dir ./mydata --mysql   # PG :5432, MySQL :3306, HTTP :8080
-heliosdb-nano start --memory --mysql              # in-memory (ideal for agent runs)
-heliosdb-nano repl --data-dir ./mydata            # interactive REPL, zero setup
-psql -h 127.0.0.1 -p 5432 -U postgres             # any PG client works unchanged
-mysql -h 127.0.0.1 -P 3306 -u root                # any MySQL client works unchanged
-curl "http://localhost:8080/rest/v1/<table>?select=*"   # REST (PostgREST-style)
+heliosdb-nano start --data-dir ./mydata --mysql        # PG :5432, MySQL :3306, HTTP/BaaS :8080 (loopback trust)
+heliosdb-nano start --memory --mysql                   # in-memory (ideal for ephemeral agent runs)
+heliosdb-nano dev --memory --print-env                 # zero-config dev sandbox + connection snippets
+heliosdb-nano repl --data-dir ./mydata                 # interactive REPL
+psql -h 127.0.0.1 -p 5432 -U postgres                  # any PG client works unchanged
+mysql -h 127.0.0.1 -P 3306 -u root                     # any MySQL client works unchanged
+curl "http://127.0.0.1:8080/rest/v1/<table>?select=*"  # PostgREST CRUD (add /auth/v1, /rest/v1/rpc/:fn, /realtime/v1/websocket)
 ```
 
-Embedded (no server):
+Embedded Rust API (no server):
 
 ```rust
 let db = heliosdb_nano::EmbeddedDatabase::new("./mydata")?;   // or new_in_memory()
@@ -72,34 +74,33 @@ profile = "agent"   # group_commit WAL + time-travel ON: branch sandboxes,
 ```
 
 All 10 profiles (`heliosdb-nano config profiles`):
-`safe` (default persistent: `sync` WAL, `durable_commit=on`), `oltp` (`group_commit`,
-`1 GiB` cache, `256` conns), `balanced`, `read_heavy` (`read-heavy`, `web`: `64 MiB`
-`result_cache`), `analytics` (`olap`, `htap`: `4 GiB` join mem), `vector` (`rag`:
-`hnsw_m=32`, `ef=400`), `agent`, `edge` (`low_memory`, `low-memory`: `64 MiB` cache,
-`24h` retention), `fast` (`durable_commit=off`), and `fast_ingest` (`fast-ingest`:
-`async` WAL, `lz4`). Explicit TOML keys and CLI flags override profiles.
+`safe` (default persistent: `sync` WAL, `durable_commit=on`, `result_cache=off`),
+`oltp` (`group_commit`, `durable_commit=on`, `1 GiB` cache, `256` conns), `balanced`,
+`read_heavy` (`read-heavy`, `web`: `2 GiB` cache, `64 MiB` `result_cache`),
+`analytics` (`olap`, `htap`: `4 GiB` join mem), `vector` (`rag`: `hnsw_m=32`, `ef=400`, PQ on),
+`agent`, `edge` (`low_memory`, `low-memory`: `64 MiB` cache, `24h` retention),
+`fast` (`durable_commit=off`, `time_travel=off`), and
+`fast_ingest` (`fast-ingest`: `async` WAL, `lz4`). Explicit TOML keys and CLI flags override profiles.
 See `docs/guides/deployment-profiles.md` and `config.example.toml`.
 
 ## MCP — the canonical agent path
 
-Requires a build with `--features mcp-endpoint`. 17 tools: `heliosdb_query`,
-`_schema`, `_list_tables`, `_create_table`, `_insert`,
-`heliosdb_branch_{create,list,merge,drop}`, `heliosdb_search`, `_time_travel`,
+Enabled out of the box in release binaries & `default` Cargo features (`mcp-endpoint`). **18 tools** (12 DB-backed + 6 in-process RAG), plus HTTP `/mcp` when running `heliosdb-nano start`:
+`heliosdb_query`, `_schema`, `_list_tables`, `_create_table`, `_insert`,
+`heliosdb_branch_{create,list,merge,diff,drop}`, `heliosdb_search`, `_time_travel`,
 plus in-process RAG tools `_bm25_index`, `_hybrid_search`,
-`heliosdb_graph_{add_edge,traverse,path}` (graph-rag), `_embed_and_store`
-(code-embed; adds the text to the in-memory BM25 index, it does not embed).
+`heliosdb_graph_{add_edge,traverse,path}`, `_embed_and_store`
+(note: `_embed_and_store` requires `code-embed` and indexes text into in-memory BM25).
 
 ```bash
-# Wire into Claude Code:
-claude mcp add heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata
-# HTTP / WebSocket transports for other agents:
-heliosdb-nano mcp serve --data-dir ./mydata --transport http --listen 127.0.0.1:9000
+# 1. Create a non-superuser login role first (there is no default MCP role):
+heliosdb-nano sql --data-dir ./mydata -c "CREATE ROLE agent LOGIN; GRANT SELECT, INSERT ON ... TO agent;"
+# 2. Wire stdio MCP into Claude Code:
+claude mcp add heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata --role agent
 ```
 
-Notes: `tools/list` returns only what is compiled in; with stdio transport never
-log to stdout; `heliosdb_query` returns errors as a JSON `error` field, not an
-exception; drop `agent_run_*` branches when done — they persist otherwise.
-Full recipes: `.claude/skills/heliosdb-nano-mcp/SKILL.md`.
+Notes: HTTP `/mcp` on `heliosdb-nano start` binds bearer tokens to roles via `[[mcp.tokens]]` in `heliosdb.toml`; with `mcp serve` stdio transport never log to stdout; `heliosdb_query` returns errors as a JSON `error` field rather than an exception; drop `agent_run_*` branches when done (or use `CREATE EPHEMERAL BRANCH`).
+Full recipes: `.claude/skills/heliosdb-nano-mcp/SKILL.md` and `docs/guides/agentic-operations.md`.
 
 ## SQL dialect notes
 
@@ -363,8 +364,9 @@ automatically after `git clone`; install globally with
   `LANGUAGE plpgsql` bodies use bare names (see below); depth-bounded by
   `[session] udf_max_call_depth` (default 32). Still absent: `SELECT *
   FROM f()` (set-returning), overloading, `CALL f()` for a function,
-  non-`public` qualifiers, `information_schema.routines`
-  population (`pg_proc` and `hdb_routines` list routines), and `/rest/v1/rpc/<fn>` (HTTP 501). PL/pgSQL bodies
+  non-`public` qualifiers, and `information_schema.routines` population
+  (`pg_proc` and `hdb_routines` list routines; `/rest/v1/rpc/<fn>` works
+  via POST/GET with caller `EXECUTE` privileges). PL/pgSQL bodies
   (functions and procedures) are written the PostgreSQL way: bare
   parameter and variable names (bound as parameters; a name that is
   also a column of the statement's tables is `42702` ambiguous —
@@ -408,8 +410,8 @@ automatically after `git clone`; install globally with
 - heliosdb-nano-graph-rag — `_hdb_graph_*` knowledge-graph schema +
   seed/expand/rerank retrieval (`graph-rag` feature); ingestors for docs,
   PDF, Office, audio, images, email, issues, Q&A. `graph_rag_search(q)`.
-- heliosdb-nano-mcp — the MCP server itself: transports, 16-tool catalog,
-  `claude mcp add heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata`.
+- heliosdb-nano-mcp — the MCP server itself: transports, 18-tool catalog,
+  `claude mcp add heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata --role agent`.
 - heliosdb-nano-server — daemon mode: `start | stop | status`, TOML config,
   auth modes (trust/password/md5/scram-sha-256), TLS, HA roles
   (standalone/primary/physical standby), sync modes, user management.
@@ -432,17 +434,23 @@ Verb lookup (every CLI flag / REPL command / Rust API / MCP tool):
 
 ## More
 
-- README.md — full feature tour, ORM/driver matrix, HA, deploy templates.
+- README.md — concise overview, v5.2.1 OLTP & embedded benchmarks, quickstart, profile matrix.
+- docs/FAQ.md — direct AEO answers to common questions & trade-offs.
+- docs/comparisons/ — honest head-to-head guides (`nano-vs-supabase.md`, `nano-vs-sqlite-turso-pglite.md`, `nano-vs-postgresql-pgvector.md`, plus `docs/guides/branching-comparison.md` vs. Dolt/Neon/Xata/Turso).
+- examples/starters/ — zero-friction AI-builder & Docker starters (Next.js/Drizzle, BaaS REST/Auth, AI Agent Branch Sandbox, FastAPI Hybrid Vector+BM25).
+- server.json, smithery.yaml, glama.json — MCP server discovery manifests.
 - config.example.toml — every config key, annotated.
-- docs/guides/ — auth, upgrades, HA tutorial, SQLite drop-in, audit.
+- docs/guides/ — auth, upgrades, HA tutorial, SQLite drop-in, audit, branching modes, BaaS.
 - docs/release-notes/v5.2.1.md — latest release (`v5.2.1`): `15/15` durable
   `de_bench_1m` wins vs. PostgreSQL 18.4, `13/14` durable `pgbench -s 10`
   matrix wins (`13/13` live queries, up to `8.25x` tuned PG 18.4 / `14.93x`
-  PG 19.0 at `c=128`), `57/57` PG-wire gate checks, and `36/36` Wire `pg35` wins.
+  PG 19.0 at `c=128`), `57/57` PG-wire gate checks, `36/36` Wire `pg35` wins,
+  and `35/35` Embedded `pg35` wins. Structured JSON-LD: docs/release-notes/v5.2.1.jsonld.
 - docs/benchmarks/RELEASE_5_2_1.md — latest `v5.2.1` server-to-server and
-  wire benchmark report; docs/benchmarks/RELEASE_5_2_0.md — 4-profile matrix
-  vs. normal & tuned PG 18.4 and PG 19.0; docs/PERFORMANCE.md — visual
-  performance summary & honest limits; docs/benchmarks/REPRODUCING.md — how
-  to rerun suites. (Pre-5.0 archive: docs/benchmarks/RELEASE_4_42_0.md.)
+  wire benchmark report; docs/benchmarks/results/release-5.2.1/summary.json —
+  machine-readable `v5.2.1` benchmark JSON; docs/benchmarks/RELEASE_5_2_0.md —
+  4-profile matrix vs. normal & tuned PG 18.4 and PG 19.0; docs/PERFORMANCE.md —
+  visual performance summary & honest limits; docs/benchmarks/REPRODUCING.md —
+  how to rerun suites. (Pre-5.0 archive: docs/benchmarks/RELEASE_4_42_0.md.)
 - CHANGELOG.md — every change per release.
 - https://heliosdb.com/llms.txt — hosted ecosystem-wide index.

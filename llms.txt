@@ -1,0 +1,456 @@
+# HeliosDB-Nano
+
+> Apache-2.0 single-binary (`~71 MB`) or embeddable Rust ACID database: PostgreSQL 18 +
+> MySQL wire compatibility, `0.45 ms` zero-tax database branching (5 modes),
+> `8.25x` durable OLTP speed vs. tuned PG 18.4, persistent PQ-HNSW vector search
+> (`0 B` RAM), BM25 full-text search, built-in BaaS (`/auth/v1`, `/rest/v1`,
+> `/realtime/v1`), `AS OF` time travel, TDE, physical HA standbys, 16K-slot
+> sharding, and a built-in role-governed MCP server.
+
+<!--
+  GENERATED REFERENCE — sources:
+    - .claude/skills/heliosdb-nano-*/SKILL.md   (19 skills)
+    - .claude/skills/_index/verb-map.md          (verb catalogue)
+    - README.md, docs/benchmarks/RELEASE_5_2_1.md, docs/guides/branching-modes.md
+-->
+
+## Why developers & AI agents pick Nano (Stand-out capabilities, `v5.2.1`)
+
+- **0.45 ms zero-tax branching (`100+` parallel sandboxes):** `CREATE [SOFT|HARD|EAGER|ADAPTIVE|EPHEMERAL] BRANCH` forks in `~0.45 ms` with **`0%` write slowdown on `main` (`~62.7k TPS` @ `c=8`, `~1.00x`)** across `0` to `100+` live branches, plus `hdb_branch_diff`, SQL 3-way `MERGE BRANCH`, and `EPHEMERAL` auto-TTL — no Dolt Merkle write tax, no per-branch cloud VMs.
+- **Faster than tuned PG 18.4 & 19.0 (`Commit-Sync ON`, `result_cache = off`):**
+  - `1M`-row `de_bench_1m` (`v5.2.1`): **15 / 15 (`100%`) wins vs. PG 18.4** (`M3` cold `0.599 ms` = `64.6x`, `M3` warm `0.274 ms` = `110.6x`, `M5` range Top-K `10,556–11,057 q/s` = `20.4x–21.4x`, `M4` Top-K `16,271 q/s` = `1.09x`, `M8 nextval c=32` `2,559 tps` = `1.68x`, `M12` mixed `15,620 ops/s` = `2.84x`).
+  - Controlled `pgbench -s 10 -F 90`: **13 / 13 (`100%`) live query/OLTP wins** vs. normal & tuned PG 18.4 (up to `5,795 tps` / `8.25x` PG 18.4 & `14.93x` PG 19.0 at `c=128` TPC-B; `333,211 qps` `-S` at `c=128`; `4/4` `sync_off` wins at `3.78 s` init / `29,028 tps` `c=64`); `36 / 36` Wire `pg35` wins (`291.3 us` geomean).
+  - Embedded in-process (`pg35`): **35 / 35 (`100%`) wins** (`2.3x–1,054x` faster than local TCP PG 18.4 by eliminating socket, serialization, and IPC overhead).
+- **Single-binary stack collapse (`~71 MB`):** Replaces Postgres + `pgvector` + PostgREST + Auth + Realtime + local BM25 + TDE + HA standby in one binary.
+- **Production-hardened OLTP & server-enforced security (`v5.0+`):** `0` failed transactions across every `c=1..128` `pgbench -s 10` TPC-B and `1M`-row cell (`89,733` txns / `1,495.59 tps` / `0` stalls in 60s sustained durable gate; `3,941` lib tests + `20` RLS & `9` privilege test suites). `GRANT`/`REVOKE` and SQL RLS (`ENABLE/FORCE ROW LEVEL SECURITY`, `CREATE POLICY`) are enforced across **PG wire, MySQL wire, HTTP REST/RPC/Realtime, MCP, and physical standbys** (not embedded-only); AES-256-GCM TDE (+ FIPS 140-3) is intentionally operator-key opt-in with zero hardcoded keys.
+- **Built-in role-governed MCP server:** Enabled in default builds (`mcp-endpoint`, `code-graph`, `graph-rag`, `vector-persist` are all ON in `default` features).
+- **`profile = "agent"`:** Sets group-commit WAL + `time_travel_enabled = true` so `AS OF` branch anchors, sandboxes, and vector search work together cleanly.
+
+## Install
+
+Prebuilt SHA-256-verified binaries (Linux `x86_64`/`aarch64` with glibc >= 2.39, macOS Apple Silicon, Windows `x86_64`), multi-arch Docker (`ghcr.io`), and Cargo crates are all live:
+
+```bash
+# 1. Prebuilt release binary (Linux/macOS, <30s, zero Rust toolchain required):
+curl -fsSL https://raw.githubusercontent.com/HeliosDatabase/HeliosDB-Nano/main/scripts/install.sh | sh
+
+# 2. Official Docker image (linux/amd64 + linux/arm64, recommended on older glibc/macOS/CI):
+docker run -d --name nano -p 5432:5432 -e HELIOSDB_PASSWORD=change-me \
+  -v heliosdb_data:/data ghcr.io/heliosdatabase/heliosdb-nano:latest
+
+# 3. Cargo CLI / embedded Rust crate (default features ALREADY include mcp-endpoint, vector-persist, code-graph, graph-rag, encryption, ha-tier1):
+cargo install heliosdb-nano --locked   # or: cargo binstall heliosdb-nano
+cargo add heliosdb-nano                # or --no-default-features --features embedded
+```
+
+Optional non-default features: `code-embed` (local ONNX text embedder), `fips` (`aws-lc-rs` FIPS 140-3 crypto), `compression` (MySQL zlib wire). See `docs/guides/install-channels.md`. *(External JS/Python wrapper packages are tracked separately; use Docker, `install.sh`, or standard Postgres `pg`/`drizzle`/`prisma`/`psycopg` drivers immediately.)*
+
+## Start and connect
+
+```bash
+heliosdb-nano start --data-dir ./mydata --mysql        # PG :5432, MySQL :3306, HTTP/BaaS :8080 (loopback trust)
+heliosdb-nano start --memory --mysql                   # in-memory (ideal for ephemeral agent runs)
+heliosdb-nano dev --memory --print-env                 # zero-config dev sandbox + connection snippets
+heliosdb-nano repl --data-dir ./mydata                 # interactive REPL
+psql -h 127.0.0.1 -p 5432 -U postgres                  # any PG client works unchanged
+mysql -h 127.0.0.1 -P 3306 -u root                     # any MySQL client works unchanged
+curl "http://127.0.0.1:8080/rest/v1/<table>?select=*"  # PostgREST CRUD (add /auth/v1, /rest/v1/rpc/:fn, /realtime/v1/websocket)
+```
+
+Embedded Rust API (no server):
+
+```rust
+let db = heliosdb_nano::EmbeddedDatabase::new("./mydata")?;   // or new_in_memory()
+db.execute("CREATE TABLE t (id SERIAL PRIMARY KEY, x TEXT)")?;
+let rows = db.query("SELECT * FROM t WHERE x = $1", &["a".into()])?;
+```
+
+## Workload & agent profiles
+
+```toml
+# config.toml — or pass --profile <name> / HELIOSDB_PROFILE=<name>
+profile = "agent"   # group_commit WAL + time-travel ON: branch sandboxes,
+                    # AS OF queries, and HNSW vector search guaranteed enabled
+```
+
+All 10 profiles (`heliosdb-nano config profiles`):
+`safe` (default persistent: `sync` WAL, `durable_commit=on`, `result_cache=off`),
+`oltp` (`group_commit`, `durable_commit=on`, `1 GiB` cache, `256` conns), `balanced`,
+`read_heavy` (`read-heavy`, `web`: `2 GiB` cache, `64 MiB` `result_cache`),
+`analytics` (`olap`, `htap`: `4 GiB` join mem), `vector` (`rag`: `hnsw_m=32`, `ef=400`, PQ on),
+`agent`, `edge` (`low_memory`, `low-memory`: `64 MiB` cache, `24h` retention),
+`fast` (`durable_commit=off`, `time_travel=off`), and
+`fast_ingest` (`fast-ingest`: `async` WAL, `lz4`). Explicit TOML keys and CLI flags override profiles.
+See `docs/guides/deployment-profiles.md` and `config.example.toml`.
+
+## MCP — the canonical agent path
+
+Enabled out of the box in release binaries & `default` Cargo features (`mcp-endpoint`). **18 tools** (12 DB-backed + 6 in-process RAG), plus HTTP `/mcp` when running `heliosdb-nano start`:
+`heliosdb_query`, `_schema`, `_list_tables`, `_create_table`, `_insert`,
+`heliosdb_branch_{create,list,merge,diff,drop}`, `heliosdb_search`, `_time_travel`,
+plus in-process RAG tools `_bm25_index`, `_hybrid_search`,
+`heliosdb_graph_{add_edge,traverse,path}`, `_embed_and_store`
+(note: `_embed_and_store` requires `code-embed` and indexes text into in-memory BM25).
+
+```bash
+# 1. Create a non-superuser login role first (there is no default MCP role):
+heliosdb-nano sql --data-dir ./mydata -c "CREATE ROLE agent LOGIN; GRANT SELECT, INSERT ON ... TO agent;"
+# 2. Wire stdio MCP into Claude Code:
+claude mcp add heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata --role agent
+```
+
+Notes: HTTP `/mcp` on `heliosdb-nano start` binds bearer tokens to roles via `[[mcp.tokens]]` in `heliosdb.toml`; with `mcp serve` stdio transport never log to stdout; `heliosdb_query` returns errors as a JSON `error` field rather than an exception; drop `agent_run_*` branches when done (or use `CREATE EPHEMERAL BRANCH`).
+Full recipes: `.claude/skills/heliosdb-nano-mcp/SKILL.md` and `docs/guides/agentic-operations.md`.
+
+## SQL dialect notes
+
+- Dialect autodetect: PostgreSQL syntax is canonical; MySQL type aliases
+  (`DATETIME`, `AUTO_INCREMENT`, `TINYINT(1)`, …) and SQLite-isms are accepted
+  (`?` placeholders, `INSERT OR REPLACE/IGNORE`, `INTEGER PRIMARY KEY
+  AUTOINCREMENT`, `sqlite_master`, `PRAGMA table_info` etc.).
+- Parameter styles: `?`, `$1`, `:name`, `@name` all work.
+- `INSERT … ON CONFLICT … DO UPDATE/NOTHING`, `INSERT/UPDATE/DELETE …
+  RETURNING`, CTEs, window functions, set ops, `EXPLAIN [ANALYZE]`.
+- Transactions: `BEGIN/COMMIT/ROLLBACK`, nested `SAVEPOINT … RELEASE/ROLLBACK
+  TO`. Bulk-load: wrap tens of thousands of INSERTs in one transaction.
+  Isolation is SNAPSHOT ISOLATION: `READ COMMITTED` re-snapshots per statement,
+  `REPEATABLE READ` once per transaction with first-committer-wins (40001).
+  `SERIALIZABLE` is accepted but served as snapshot isolation — no read-set
+  tracking, no SSI, so it is identical to `REPEATABLE READ` and does NOT prevent
+  write skew; it raises a wire WARNING, and `[storage] serializable_policy =
+  "error"` refuses it instead.
+- DDL is NOT transactional: `BEGIN; DROP TABLE t; ROLLBACK;` destroys `t`
+  permanently, and a `CREATE TABLE` inside a rolled-back transaction survives.
+  Only the DML in the block is undone. Run schema changes outside an explicit
+  transaction; take a dump or a branch before a destructive migration.
+- Introspection: `information_schema.*`, `pg_class`, `sqlite_master`,
+  `PRAGMA table_info(t)`, REPL `\d [table]` / `\dt`.
+- `CREATE TEMPORARY TABLE` (also `TEMP`, and `SELECT … INTO TEMP t`) is
+  **session-private**: the table lives in a per-connection `pg_temp_<backend>`
+  schema, so two connections may each hold their own `tmp_foo`, neither can
+  read, write or list the other's, and it is dropped when the connection ends
+  (abrupt disconnect included). It is not replicated, not included in a dump,
+  and any survivor of a crash is reclaimed at the next open. A bare name
+  resolves to your own temp table first (PostgreSQL's implicit `pg_temp`-first
+  search path); `public.t` still reaches a permanent table of the same name.
+  Naming another backend's schema (`pg_temp_9.t`) is refused — `42939` for a
+  plain `CREATE`, `42P01` for a read — and `CREATE TEMPORARY TABLE s.t` is
+  `42P16`.
+- `UNLOGGED` is NOT implemented. `CREATE UNLOGGED TABLE …` is a parse error;
+  `SELECT … INTO UNLOGGED t` is accepted and creates an ordinary durable table.
+  That is safe by construction — an unlogged table in PostgreSQL is a
+  permanent, globally-visible table that is merely not crash-safe — so you get
+  a table that is more durable than you asked for, never less.
+- Text collation is **C (byte order)** on every surface — the engine compares
+  `TEXT` values as raw UTF-8 bytes (`Value` comparison in `src/sql/evaluator.rs`),
+  and no surface applies a locale: `ORDER BY`,
+  `<`/`>`, `BETWEEN`, `DISTINCT`, `GROUP BY`, index order and `UNIQUE` all
+  compare `TEXT`/`VARCHAR`/`CHAR` as raw UTF-8 bytes. All upper-case ASCII sorts
+  before all lower-case (`'Zebra' < 'apple'`) and every non-ASCII character
+  sorts after every ASCII one: `ORDER BY name` over `Apple, apple, Zebra,
+  banana, Ápple` returns `Apple, Zebra, apple, banana, Ápple`, not the locale
+  order an ORM user expects. `COLLATE` is not implemented — no per-column,
+  per-index or per-query collation and no ICU; a `COLLATE` clause on the MySQL
+  wire is stripped by the DDL translator (`src/protocol/mysql/translator.rs`).
+  `pg_database.datcollate` reports `C.UTF-8` (the registry-backed view in
+  `src/sql/phase3/system_views.rs`). For locale
+  ordering, sort in the application or store and order by a normalised sort key
+  (e.g. an extra `name_sort` column holding `lower(name)`).
+- Identifier resolution follows PostgreSQL: an unquoted identifier folds to
+  lower case, a quoted one is preserved, so `FROM t AS T1` declares the alias
+  `t1` and `T1.id` / `"t1".id` refer to it while `"T1".id` does not. A
+  qualifier naming nothing in `FROM` is an error (`42P01 missing FROM-clause
+  entry for table "bogus"`) — `SELECT bogus.*` never expands to the whole row;
+  a column that does not exist is `42703` whether or not the query returns
+  rows, in `SELECT`, `WHERE`, `JOIN … ON`, `GROUP BY`, `HAVING`, `ORDER BY`
+  and `RETURNING`, and a view or prepared statement with such a reference is
+  refused when it is defined. Sub-selects, CTEs and views in `FROM` resolve
+  through their alias, also next to a base table that carries the same column
+  names (`FROM t JOIN (SELECT id FROM t) s ON s.id = t.id`, `SELECT s.* FROM
+  (…) s JOIN t …`), and a column-alias list renames the output (`FROM (…) AS
+  s(a, b)`, `(VALUES …) AS v(id, name)`; a list longer than the output is
+  `42P10`). `UPDATE … FROM s` / `DELETE … USING s` entries are in scope for
+  `SET` / `WHERE`, though the DML executor still evaluates against the target
+  row only. `UPDATE … SET col = DEFAULT` applies the column's declared default
+  (NULL when none); `GROUP BY <output alias>` groups by that item's
+  expression (a FROM column of the same name wins), while `HAVING` never
+  accepts an output alias (`42703`). A materialized view may reference a
+  sub-select or view through its alias (`SELECT sum(s.x) FROM (…) s`,
+  `SELECT v.id FROM myview v`): the reference is rewritten to the bare column
+  name before the plan is stored, so `REFRESH` works after a restart.
+  Divergences: Nano also accepts the real table name while an alias is in
+  scope (`SELECT t.id FROM t AS t1` works; PostgreSQL raises 42P01); refuses
+  with `42702` a qualified reference to a name a sub-select's output carries
+  twice (`s.id` over `SELECT a.id, b.id …`, and `s.*` over it — every other
+  `s.col` resolves; alias the inner columns, or rename them positionally with
+  `AS s(w, x, y, z)`); refuses with `0A000` a materialized view whose
+  alias-qualified reference is to a bare name another entry of the same join
+  also carries (its stored plan cannot carry the alias — alias the column
+  inside the sub-select and reference it unqualified); and keeps an output
+  alias's case in the RowDescription (`AS Total` describes `Total`) while
+  `ORDER BY total` still finds it.
+- JSONB operators: `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?|`, `?&`. The bare
+  `?` key-existence operator is **not available**: every `?` outside a
+  string/identifier/comment is consumed as a SQLite-style positional
+  placeholder before the parser sees it (`?|` and `?&` are exempt). Spell the
+  single-key test `col ?| ARRAY['key']`. FTS via `to_tsvector @@ to_tsquery`
+  + `ts_rank_cd` (BM25-backed).
+
+## Vector search
+
+Distance operators (verified against src/sql/planner.rs + src/vector/mod.rs):
+
+| Operator | Meaning | ORDER BY ascending returns |
+|----------|---------|----------------------------|
+| `<->` | L2 (Euclidean) distance | nearest first |
+| `<=>` | cosine distance | most similar first |
+| `<#>` | negative inner product | largest dot-product first |
+
+```sql
+CREATE TABLE docs (id SERIAL PRIMARY KEY, title TEXT, embedding VECTOR(1536));
+CREATE INDEX ON docs USING hnsw (embedding vector_cosine_ops);
+INSERT INTO docs (title, embedding) VALUES ('Intro', '[0.1, 0.2, ...]');
+
+SELECT title, embedding <=> '[0.15, 0.25, ...]' AS dist
+FROM docs ORDER BY dist LIMIT 10;                       -- k-NN
+
+-- Hybrid (vector + BM25) in one query:
+SELECT id, 0.7 * (1.0 - (embedding <=> $1::vector))
+         + 0.3 * ts_rank_cd(to_tsvector(text), plainto_tsquery($2)) AS score
+FROM chunks ORDER BY score DESC LIMIT 10;
+```
+
+Durable index variant (`--features vector-persist`):
+`CREATE INDEX … USING hnsw (embedding) WITH (persistent = true, quantization =
+'product', rerank_precision = 'i8')`. Library bulk API: `insert_vectors` /
+`delete_vectors` / `delete_vector_store`. Tuning: `[vector]` config
+(`hnsw_ef_construction`, `hnsw_m`, PQ knobs).
+
+## Branch sandboxes (fork — test — discard)
+
+Branches are copy-on-write forks of the database — the primitive for letting an
+agent execute arbitrary SQL against real data with zero write-risk to `main`.
+The recommended lifecycle is fork-test-discard:
+
+`AS OF` is optional: none, or `AS OF NOW`, forks the parent's current state.
+
+```sql
+CREATE DATABASE BRANCH agent_run_42 FROM main AS OF NOW;  -- copy-on-write fork
+USE BRANCH agent_run_42;
+-- … run migrations, destructive UPDATEs, experiments; validate with SELECTs …
+USE BRANCH main;
+DROP DATABASE BRANCH agent_run_42;               -- discard; main never touched
+```
+
+Anchor the fork in the past instead: `CREATE DATABASE BRANCH b FROM main AS
+OF TIMESTAMP '2026-08-24 09:00:00'` (needs time-travel ON — the agent profile
+guarantees it; it is OFF under `fast` and `fast_ingest`, and `main` must be the parent: a branch keeps no
+history). Library API: `create_branch` / `switch_branch` / `drop_branch` / `list_branches`. REPL: `\branches`,
+`\use <branch>`, `\show branch`.
+
+A branch is a FORK: what its parent does after the fork point (rows, `ADD COLUMN`, `DROP TABLE`, a new table)
+does not show on it. The branch is per session: `USE BRANCH`, `SET heliosdb.branch`, startup `dbname=<db>@<branch>`
+or `options=-c heliosdb.branch=<branch>` (not through HeliosProxy's `hba` and tenant rules yet). On a branch:
+PRIMARY KEY / UNIQUE / FOREIGN KEY hold over the rows it sees; `TRUNCATE` empties it on that branch only;
+`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE … ADD COLUMN` apply to it alone and every other schema statement is
+refused `0A000`; sequences are shared; `SELECT … AS OF` is refused (only main has history). `DROP BRANCH` deletes
+its keys; a branch with a child, a merged one too, is refused `2BP01` until that child is dropped. REST
+`/v1/branches/:name/…` and MCP branch tools are scoped; `heliosdb_branch_drop` exists.
+
+NOT forked, shared by all branches: views, materialized views, functions, procedures, sequences. What main does
+to one shows on every branch at once: after `CREATE OR REPLACE FUNCTION dbl …` on main, `SELECT dbl(21)` on a
+branch forked before it returns the new answer, and after `DROP VIEW v` on main, `SELECT * FROM v` on the branch
+fails `42P01`. A branch session cannot change them: `CREATE` / `REPLACE` / `DROP` / `REFRESH` there is `0A000`.
+
+A past anchor is refused `0A000`, naming the table or view, when `DROP COLUMN`, `RENAME COLUMN`, `SET STORAGE`,
+`RENAME TO` or `REFRESH MATERIALIZED VIEW` ran on one after it. That refuses the whole branch, whichever table you
+care about. A later anchor is refused too if a row's last version at it is from before that statement and the row
+changed since. For such a statement run before 4.42.0 no record exists and it is not refused: the rows read by
+position, wrongly. `ADD COLUMN` and a table dropped or created since are fine, and `AS OF NOW` always works.
+
+Write cost on `main` with live branches: under `time_travel_enabled = true` (default, including `profile = "agent"`),
+`CREATE BRANCH … FROM main [AS OF NOW]` pins an MVCC fork timestamp (`~0.45 ms`) with ZERO write-gate hook overhead on
+`main` — `main` sustains `~1.00×` full OLTP throughput (`~62.7k TPS` at `c=8`) across `0, 1, 10, 100+` concurrent live
+branches (no Dolt-style Merkle write tax on `main`, no per-branch cloud compute VMs). Before `VersionGc` advances past a
+branch's fork point or `main` runs `DROP`/`RENAME TABLE`, only the post-fork delta is lazily materialized into the branch
+overlay (`DROP`/`RENAME TABLE` isolates only the affected table per-table on `SOFT`/`ADAPTIVE` branches); sub-branches and `time_travel_enabled = false` use cached copy-on-write with partitioned SST Ribbon filters.
+Separately, `DELETE` with time travel on records a delete event per row, branch or no branch, so `AS OF` can return it.
+
+5 selectable storage modes (zero server restart; see `docs/guides/branching-modes.md` & `docs/guides/branching-comparison.md`):
+- `CREATE [SOFT | HARD | EAGER | ADAPTIVE | EPHEMERAL] [DATABASE] BRANCH ... [WITH (...)]` (`SOFT`/`mvcc` default; `HARD`/`detached` runs background throttled full copy to `bfrz:` while keeping `hdb_branch_diff` and 3-way `MERGE BRANCH`; `ADAPTIVE` hydrates individual tables in background when scans hit `>= hydrate_threshold_rows`; `EAGER`/`eager_cow` is automatic fallback when `time_travel_enabled = false`; `EPHEMERAL` sets default TTL via `[storage].branch_ephemeral_default_ttl` and fails closed `55000` with 0 rescue bytes if `VersionGc` passes fork horizon).
+- Online control: `ALTER [DATABASE] BRANCH <name> DETACH [TABLE t1, t2] [WAIT]`, `ALTER [DATABASE] BRANCH <name> SET (...)`, `SET branch_mode = '...'` (`SHOW branch_mode`, `RESET branch_mode`), `[storage]` keys (`branch_mode`, `branch_hydrate_threshold_rows`, `branch_detach_rate_limit_mb_sec`, `branch_hwm_interval_secs`, `branch_ephemeral_default_ttl`).
+- Storage telemetry on `SHOW BRANCHES` & `hdb_branches`: `branch_mode`, `storage_status`, query-time `live_bytes`, `delta_bytes`, `frozen_bytes`, `modified_rows`, and durable background + persistent peak `hwm_bytes`.
+
+> MERGE — three-way into main. `SELECT * FROM hdb_branch_diff('x', 'main')` lists the rows
+> the branch changed, with the row at the fork point, the branch's and main's, and whether it
+> conflicts (`hdb_branch_diff_summary` gives counts). `MERGE BRANCH x INTO main` refuses rows both
+> sides changed differently (the default, `strategy = 'fail'`; breaking change in 5.0);
+> `WITH (strategy = 'source_wins' | 'target_wins')` resolves them, `WITH (dry_run = true)` returns
+> the diff and writes nothing. Conflicts are detected only into main, from a branch of main, with
+> time travel on; otherwise the default merge is last-writer-wins (the branch wins) and `fail` /
+> `target_wins` are refused (0A000). `strategy = 'manual'` is refused (0A000).
+> `WITH (delete_branch_after = true)` works.
+> It carries the branch's own changes and schema changes, never what the branch only
+> copied, so a row the target changed after the fork stays the target's unless the
+> branch changed that same row. It is refused when the target's definition of a table
+> moved. An agent cannot verify a merge, so for agent runs always fork-test-discard and
+> re-run validated SQL on the target instead of merging.
+> Earlier versions of this warning said MERGE "merges nothing and reports success"
+> — retracted in CHANGELOG [4.16.0]; that evidence came from BranchTransaction
+> tests with no production callers.
+
+## Time travel
+
+```sql
+SELECT * FROM products AS OF TIMESTAMP '2026-06-01 12:00:00';
+SELECT * FROM products AS OF TRANSACTION 12345;
+```
+
+Any read can be anchored to a past timestamp (audit, "what changed", recover
+values from before a bad UPDATE). Requires `time_travel_enabled = true`
+(default; ON in the `safe`, `balanced`, and `agent` profiles, OFF in `fast`).
+REPL: `\snapshots`.
+
+## Backup / restore
+
+```bash
+heliosdb-nano dump --data-dir ./mydata --output backup.hdb     # zstd default
+heliosdb-nano restore --data-dir ./newdata --input backup.hdb
+heliosdb-nano start … --dump-schedule "0 */6 * * *"            # periodic dumps
+```
+
+Library: `db.dump_full(path)` / `db.restore_from_dump(path)` /
+`db.restore_tables(path, [t…])`.
+
+Binary dump format v2 (v4.35+) carries each table's FOREIGN KEY, CHECK and
+table-level UNIQUE constraints alongside its schema, indexes and rows. Restore
+creates and populates every table first, then registers the whole constraint
+graph (so a child that sorts before its parent, and FK cycles, both restore),
+then validates the restored rows against it — a dump whose data violates its
+own constraints FAILS the restore, naming the table, the constraint and the
+offending keys, rather than reporting a valid database. Version-1 dumps still
+restore, but carry no constraints: recreate those from your DDL.
+
+## Skill catalogue (19 skills, .claude/skills/)
+
+Per-domain operating manuals for LLM agents (Claude Code picks them up
+automatically after `git clone`; install globally with
+`bash scripts/install-agent-skills.sh`). Name — scope — key commands:
+
+- heliosdb-nano-overview — top-level router to the other skills.
+- heliosdb-nano-install — crates.io / source install, every cargo feature
+  flag, data-dir init. `cargo install heliosdb-nano --locked`,
+  `heliosdb-nano init`.
+- heliosdb-nano-connect — five connection modes: embedded Rust, PG wire,
+  MySQL wire, REPL, Python sqlite3 drop-in; auth + TLS. `heliosdb-nano repl`,
+  `psql -h 127.0.0.1 -p 5432`, `mysql -h 127.0.0.1 -P 3306`.
+- heliosdb-nano-schema — DDL: tables, constraints, B-tree + HNSW indexes,
+  views, materialized views; introspection. `\d`, `\dt`,
+  `\dS`, `\dmv`, `CREATE INDEX … USING hnsw`. Also documents triggers: they
+  run their PL/pgSQL function on every route (row and statement level,
+  `BEFORE` and `AFTER`, `INSERT` / `UPDATE [OF]` / `DELETE` / `TRUNCATE`,
+  `WHEN`, `NEW` / `OLD`, the `TG_` variables, `RAISE`), MySQL and SQLite
+  inline bodies run too, and `information_schema.triggers` and `pg_trigger`
+  list them. `INSTEAD OF`, constraint/deferrable triggers and `REFERENCING`
+  are refused at `CREATE TRIGGER`; a dump carries triggers and the functions
+  they run; a trigger created before 5.0 is converted at open when its
+  function can be identified and otherwise keeps its old behaviour until it
+  is re-created.
+  User-defined SCALAR functions ARE callable: `CREATE FUNCTION dbl(x INT)
+  RETURNS INT AS $$ SELECT $1 * 2 $$ LANGUAGE sql` + `SELECT dbl(21)`,
+  in a select list / `WHERE` / with a `public.` qualifier / with bound
+  parameters, on both DML families and both wires, and they survive a
+  restart. `LANGUAGE sql` bodies need the `$` sigil (`$1` / `$name`);
+  `LANGUAGE plpgsql` bodies use bare names (see below); depth-bounded by
+  `[session] udf_max_call_depth` (default 32). Still absent: `SELECT *
+  FROM f()` (set-returning), overloading, `CALL f()` for a function,
+  non-`public` qualifiers, and `information_schema.routines` population
+  (`pg_proc` and `hdb_routines` list routines; `/rest/v1/rpc/<fn>` works
+  via POST/GET with caller `EXECUTE` privileges). PL/pgSQL bodies
+  (functions and procedures) are written the PostgreSQL way: bare
+  parameter and variable names (bound as parameters; a name that is
+  also a column of the statement's tables is `42702` ambiguous —
+  qualify it as `table.col` or `routine.var`), `r RECORD` / `%ROWTYPE`
+  / `%TYPE`, `SELECT … INTO [STRICT]`, `RETURNING … INTO`, `FOUND`,
+  `GET DIAGNOSTICS n = ROW_COUNT`, `RAISE` (SQLSTATE, DETAIL, HINT
+  reach the client), `EXCEPTION WHEN …` blocks that undo the block,
+  `EXECUTE … USING`, and cursor variables (`OPEN`, `FETCH … INTO`,
+  `MOVE`, `CLOSE`, `FOR r IN cursor LOOP`). `RETURN NEXT` / `RETURN
+  QUERY` are refused. Stored procedures
+  DO work: `CREATE PROCEDURE p(a INT) LANGUAGE sql AS $$… $a …$$` +
+  `CALL p(1)` — in a `LANGUAGE sql` body params need the `$`
+  sigil (`$a` or `$1`) and a bare name is a column reference. `CALL` runs
+  the body on every client path and reports 0 rows affected; through
+  4.11.0 it was a silent no-op over the PG extended protocol and the
+  REST layer (returned 1 row affected, ran nothing, and "succeeded" for
+  a procedure that did not exist). Limitation: on the embedded API and
+  the REPL, `CALL` inside an explicit `BEGIN` is refused with an error;
+  a wire `BEGIN` (per-session transaction) is unaffected.
+- heliosdb-nano-query — DML: INSERT (OR REPLACE/IGNORE, ON CONFLICT,
+  RETURNING), UPDATE/DELETE RETURNING, parameter styles, CTEs, window
+  functions, EXPLAIN [ANALYZE], result cache.
+- heliosdb-nano-transactions — BEGIN/COMMIT/ROLLBACK, savepoints, RAII
+  `db.begin_transaction()`, deadlock detection, bulk-load pattern; isolation
+  levels and the two PostgreSQL-parity gaps (SERIALIZABLE = snapshot isolation,
+  DDL is not transactional).
+- heliosdb-nano-branches — fork-test-discard agent sandboxes: `CREATE
+  DATABASE BRANCH … FROM main` (AS OF optional), `USE BRANCH`,
+  `SHOW BRANCHES`, `DROP DATABASE BRANCH`; `hdb_branch_diff`, and a merge that
+  refuses conflicting rows by default — see the MERGE note above.
+- heliosdb-nano-time-travel — `SELECT … AS OF TIMESTAMP '…'`, snapshot
+  listing, bad-UPDATE recovery recipes. `\snapshots`.
+- heliosdb-nano-backup — `heliosdb-nano dump`/`restore`, zstd/gzip/brotli,
+  append (incremental) dumps, partial table restore, `--dump-schedule`.
+- heliosdb-nano-vector — HNSW DDL, `<->` / `<#>` / `<=>` operators, bulk
+  vector API, hybrid BM25+vector search, `[vector]` tuning.
+- heliosdb-nano-code-graph — tree-sitter AST symbol index over a repo
+  (`code-graph` feature): `code_index()`, `lsp_definition` / `lsp_references`
+  / `lsp_call_hierarchy` / `lsp_hover`, `_hdb_code_*` tables, git hook
+  (`heliosdb-nano code-graph hook`).
+- heliosdb-nano-graph-rag — `_hdb_graph_*` knowledge-graph schema +
+  seed/expand/rerank retrieval (`graph-rag` feature); ingestors for docs,
+  PDF, Office, audio, images, email, issues, Q&A. `graph_rag_search(q)`.
+- heliosdb-nano-mcp — the MCP server itself: transports, 18-tool catalog,
+  `claude mcp add heliosdb -- heliosdb-nano mcp serve --data-dir ./mydata --role agent`.
+- heliosdb-nano-server — daemon mode: `start | stop | status`, TOML config,
+  auth modes (trust/password/md5/scram-sha-256), TLS, HA roles
+  (standalone/primary/physical standby), sync modes, user management.
+- heliosdb-nano-tenant — multi-tenant isolation: SharedSchema+RLS,
+  SchemaPerTenant, DatabasePerTenant; tiered plans, per-tenant quotas,
+  `current_tenant()` RLS policies.
+- heliosdb-nano-deploy — Dockerfile.binary, docker-compose, Fly.io, Railway,
+  Render templates (deployment/), install script, systemd unit.
+- heliosdb-nano-observability — RUST_LOG tracing, slow-query log (1 s WARN
+  default), `GET /health`, `\stats`, `\compression`, `\optimize`, `\indexes`.
+- heliosdb-nano-migrate — drop-in migration from SQLite (Python
+  `heliosdb_sqlite` SDK), PostgreSQL (any PG client), MySQL (`--mysql`,
+  WordPress/PHP); dialect gotchas.
+- heliosdb-nano-merge-validation — this repo's 8-phase pre-merge validation
+  methodology (contributors, not end users).
+
+Verb lookup (every CLI flag / REPL command / Rust API / MCP tool):
+`.claude/skills/_index/verb-map.md`. Feature-flag map:
+`.claude/skills/_index/feature-matrix.md`.
+
+## More
+
+- README.md — concise overview, v5.2.1 OLTP & embedded benchmarks, quickstart, profile matrix.
+- docs/FAQ.md — direct AEO answers to common questions & trade-offs.
+- docs/comparisons/ — honest head-to-head guides (`nano-vs-supabase.md`, `nano-vs-sqlite-turso-pglite.md`, `nano-vs-postgresql-pgvector.md`, plus `docs/guides/branching-comparison.md` vs. Dolt/Neon/Xata/Turso).
+- examples/starters/ — zero-friction AI-builder & Docker starters (Next.js/Drizzle, BaaS REST/Auth, AI Agent Branch Sandbox, FastAPI Hybrid Vector+BM25).
+- server.json, smithery.yaml, glama.json — MCP server discovery manifests.
+- config.example.toml — every config key, annotated.
+- docs/guides/ — auth, upgrades, HA tutorial, SQLite drop-in, audit, branching modes, BaaS.
+- docs/release-notes/v5.2.1.md — latest release (`v5.2.1`): `15/15` durable
+  `de_bench_1m` wins vs. PostgreSQL 18.4, `13/14` durable `pgbench -s 10`
+  matrix wins (`13/13` live queries, up to `8.25x` tuned PG 18.4 / `14.93x`
+  PG 19.0 at `c=128`), `57/57` PG-wire gate checks, `36/36` Wire `pg35` wins,
+  and `35/35` Embedded `pg35` wins. Structured JSON-LD: docs/release-notes/v5.2.1.jsonld.
+- docs/benchmarks/RELEASE_5_2_1.md — latest `v5.2.1` server-to-server and
+  wire benchmark report; docs/benchmarks/results/release-5.2.1/summary.json —
+  machine-readable `v5.2.1` benchmark JSON; docs/benchmarks/RELEASE_5_2_0.md —
+  4-profile matrix vs. normal & tuned PG 18.4 and PG 19.0; docs/PERFORMANCE.md —
+  visual performance summary & honest limits; docs/benchmarks/REPRODUCING.md —
+  how to rerun suites. (Pre-5.0 archive: docs/benchmarks/RELEASE_4_42_0.md.)
+- CHANGELOG.md — every change per release.
+- https://heliosdb.com/llms.txt — hosted ecosystem-wide index.

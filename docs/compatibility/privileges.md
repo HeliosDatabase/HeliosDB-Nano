@@ -97,11 +97,13 @@ same accounts as the PostgreSQL listener): a role in the catalog holds what it
 was granted, `postgres`, a superuser role and an account that names no role
 keep full access. A refused statement answers `403` with the message above.
 
-Only the SQL endpoints run everything they do through the statement check:
-`POST /v1/branches/{branch}/query`, `POST /v1/branches/{branch}/execute` and
-`/rest/v1/{table}`. A role that is not a superuser reaches those (and
-`/version`, `/docs`, `/openapi.json`) and nothing else; every other endpoint,
-the MCP endpoint included, answers `403` for it.
+Only the SQL and BaaS endpoints run through statement privilege & RLS checks:
+`POST /v1/branches/{branch}/query`, `POST /v1/branches/{branch}/execute`,
+`/rest/v1/{table}`, `/rest/v1/rpc/{function}`, and `/realtime/v1/websocket`.
+For `/mcp` over HTTP, bearer tokens bind directly to catalog roles via
+`[[mcp.tokens]]` in `heliosdb.toml` (or `--role <name>` for stdio `mcp serve`),
+and superusers/non-`LOGIN` roles are refused by default; admin HTTP routes outside
+SQL/BaaS/MCP remain superuser-only (`403` for non-superusers).
 
 On a listener that asks for no credential (`trust`), a request that names a
 role in a Basic header is checked as that role, and a request that names
@@ -142,10 +144,9 @@ role is a member of.
   owners, column grants, routine grants or memberships yet (`\du` lists
   memberships; the `has_*_privilege` functions and `pg_has_role` answer the
   rest).
-- A role binding for the MCP endpoint: its bearer token is the server's own
-  credential, and a role that is not a superuser is refused there.
 - `SET ROLE` on an HTTP request: refused with `0A000` (a request keeps no
-  session).
+  session). *(Role-bound MCP sessions use `[[mcp.tokens]]` on HTTP `/mcp` or
+  `heliosdb-nano mcp serve --role <name>` on stdio.)*
 
 ## Upgrading from 4.x
 

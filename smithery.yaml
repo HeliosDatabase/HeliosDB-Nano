@@ -1,0 +1,39 @@
+name: heliosdb-nano
+description: >
+  Role-governed MCP server for HeliosDB-Nano (PostgreSQL/MySQL-compatible single-binary
+  ACID database with 0.45ms zero-tax database branching, AS OF time travel, persistent
+  PQ-HNSW vectors, BM25 full-text search, and Graph-RAG).
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    required:
+      - dataDir
+      - role
+    properties:
+      dataDir:
+        type: string
+        default: /data
+        description: Path to initialized HeliosDB-Nano data directory mounted in the container.
+      role:
+        type: string
+        default: agent
+        description: Pre-created non-superuser LOGIN role used to enforce GRANT/RLS on every MCP tool call.
+  commandFunction: |-
+    (config) => ({
+      command: "docker",
+      args: [
+        "run",
+        "-i",
+        "--rm",
+        "-v",
+        `${config.dataDir}:/data`,
+        "ghcr.io/heliosdatabase/heliosdb-nano:5.2.1",
+        "mcp",
+        "serve",
+        "--data-dir",
+        "/data",
+        "--role",
+        config.role || "agent"
+      ]
+    })

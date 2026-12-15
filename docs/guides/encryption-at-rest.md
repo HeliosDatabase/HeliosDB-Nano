@@ -1,6 +1,6 @@
 # Encryption at Rest (AES-256-GCM TDE & FIPS 140-3)
 
-Enable transparent data encryption (TDE) via `heliosdb.toml` (disabled by default):
+Transparent data encryption (TDE) at rest is **explicitly opt-in by security design** (like PostgreSQL, MySQL, and Oracle TDE, HeliosDB-Nano never ships a default or hardcoded encryption key — operators supply their own 256-bit key with fail-closed wrong-key sentinel refusal). Enable it via `heliosdb.toml`:
 
 ```toml
 [encryption]

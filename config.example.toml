@@ -799,27 +799,25 @@ capture_custom_fields = false
 # users_file = "/etc/heliosdb/users.json"
 
 # ----------------------------------------------------------------------------
-# SQL ROLES AND GRANTS: STORED AND INTROSPECTABLE, **NOT ENFORCED**
+# SQL ROLES, GRANTS, AND ROW-LEVEL SECURITY (ENFORCED SINCE v5.0)
 # ----------------------------------------------------------------------------
-# HeliosDB Nano persists CREATE/ALTER/DROP ROLE and GRANT/REVOKE so that
-# pg_roles, pg_user, pg_authid, information_schema.table_privileges /
-# role_table_grants and MySQL SHOW GRANTS report what was actually requested.
+# HeliosDB Nano persists and enforces CREATE/ALTER/DROP ROLE, GRANT/REVOKE
+# (table, column, view, sequence, routine, schema, database), SET ROLE, and
+# Row-Level Security (ALTER TABLE ... ENABLE/FORCE ROW LEVEL SECURITY +
+# CREATE POLICY) uniformly across PostgreSQL wire, MySQL wire, HTTP REST / RPC
+# / Realtime, MCP, and physical standbys (see docs/compatibility/privileges.md).
 #
-# NO PRIVILEGE IS CHECKED ANYWHERE. There is no permission check on any read
-# or write path. A GRANT confers nothing; a REVOKE removes nothing. Do not
-# treat a row in a privilege view as an access control. Enforcement is a
-# tracked follow-up (ROADMAP_V5).
+# Privileges are enforced on every authenticated listener (password, md5,
+# scram-sha-256). On a loopback `trust` listener, connections are not
+# challenged and default to the superuser service account unless a catalog role
+# is named.
 #
-# legacy_acl_noop restores the pre-4.20 leniency for deployments whose scripts
-# depended on it:
+# legacy_acl_noop restores the pre-4.20 validation leniency for legacy scripts
+# only:
 #   false (default) - GRANT/REVOKE naming a role or table that does not exist
-#                     raise an error, and `SET ROLE <name>` over the PostgreSQL
-#                     wire raises 0A000 feature_not_supported.
-#   true            - unknown grantees/objects are skipped and the statement
-#                     succeeds; `SET ROLE` returns the old silent "SET" ack.
-#                     (That old ack was a FALSE claim that the session had
-#                     dropped privileges — enable this only to unblock an
-#                     existing script.)
+#                     raise an error.
+#   true            - unknown grantees/objects are skipped instead of erroring
+#                     (enable only to unblock legacy DDL dump scripts).
 # legacy_acl_noop = false
 
 # ============================================================================

@@ -23,7 +23,7 @@ ARG REVISION=unknown
 ARG CREATED=unknown
 
 LABEL org.opencontainers.image.title="HeliosDB Nano" \
-      org.opencontainers.image.description="Embedded-or-server SQL database with PostgreSQL and MySQL wire protocols, vector search and MVCC" \
+      org.opencontainers.image.description="Single-binary PostgreSQL & MySQL-compatible SQL database with 0.45ms zero-tax branching, durable OLTP, PQ-HNSW vectors, BM25 FTS, BaaS, TDE & MCP" \
       org.opencontainers.image.source="https://github.com/HeliosDatabase/HeliosDB-Nano" \
       org.opencontainers.image.url="https://heliosdb.com" \
       org.opencontainers.image.documentation="https://docs.heliosdb.com/nano/" \

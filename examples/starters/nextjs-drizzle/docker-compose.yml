@@ -1,0 +1,21 @@
+services:
+  heliosdb:
+    image: ghcr.io/heliosdatabase/heliosdb-nano:latest
+    container_name: heliosdb-nano-app
+    ports:
+      - "5432:5432"
+    environment:
+      HELIOSDB_PASSWORD: change-me
+      HELIOSDB_PROFILE: oltp
+      # Local-dev convenience only; keep TLS on in shared/staging/prod environments.
+      HELIOSDB_TLS: "off"
+    volumes:
+      - heliosdb_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  heliosdb_data:

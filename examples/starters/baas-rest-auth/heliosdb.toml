@@ -1,0 +1,5 @@
+profile = "oltp"
+
+[api]
+# Generate your own secret for real deployments: `openssl rand -hex 32`
+jwt_secret = "dev-only-replace-with-64-hex-chars-before-any-shared-deployment"

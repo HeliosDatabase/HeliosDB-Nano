@@ -508,9 +508,13 @@ enforced (see [`../compatibility/privileges.md`](../compatibility/privileges.md)
 after `SET ROLE`, `current_user` and `current_role` answer the new role and
 `session_user` still answers the login. `SET SESSION AUTHORIZATION` is for
 superusers. A switch the session may not make is refused with SQLSTATE `42501`,
-an unknown role with `42704`; `SET LOCAL ROLE` is refused with `0A000`. The
-multi-tenant API's RLS policies are a separate system with their own session
-context.
+an unknown role with `42704`; `SET LOCAL ROLE` is refused with `0A000`.
+Standard SQL Row-Level Security (`ALTER TABLE ... ENABLE/FORCE ROW LEVEL SECURITY`
+and `CREATE POLICY ... USING (...) WITH CHECK (...)`) is enforced uniformly across
+the PostgreSQL wire (simple, extended, prepared, and `COPY`), MySQL wire, HTTP
+REST/RPC/Realtime, MCP, and physical standbys via `current_user`; the
+programmatic Rust multi-tenant API provides an additional tenant-context
+policy layer on top.
 
 A login that names no role in the catalog (the account given at start, or any
 name on a `trust` listener, such as `postgres` or the MySQL client's `root`) is
