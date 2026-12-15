@@ -297,7 +297,21 @@ default = [
     "mcp-endpoint",
     "code-graph",
     "graph-rag",
+    "pg18-parity",
 ]
+# Umbrella pure-Rust PostgreSQL 18 parity feature (zero C FFI, zero AGPL).
+pg18-parity = [
+    "pg18-parser",
+    "pg18-types",
+    "pg18-icu",
+    "pg18-extensions",
+    "geo-pure-rust",
+]
+pg18-parser = []
+pg18-types = []
+pg18-icu = []
+pg18-extensions = []
+geo-pure-rust = []
 # Lean embedded library profile (no server HA, tree-sitter grammars, or MCP endpoint).
 embedded = ["encryption", "vector-search", "vector-persist", "ring-crypto"]
 encryption = []
