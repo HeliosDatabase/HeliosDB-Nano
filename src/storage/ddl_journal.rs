@@ -636,6 +636,7 @@ pub fn is_catalog_key_class(class: KeyClass) -> bool {
             | KeyClass::MetaSchema
             | KeyClass::MetaDatabase
             | KeyClass::MetaEnumType
+            | KeyClass::MetaExtension
             | KeyClass::MetaUserType
             | KeyClass::MetaDomain
             | KeyClass::MetaRule

@@ -2415,6 +2415,7 @@ impl Touched {
             KeyClass::MetaSchema
             | KeyClass::MetaDatabase
             | KeyClass::MetaEnumType
+            | KeyClass::MetaExtension
             | KeyClass::MetaUserType
             | KeyClass::MetaDomain
             | KeyClass::MetaRule

@@ -271,13 +271,13 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
             instead,
             actions_sql,
         } => {
-            if !catalog.table_exists(table_name)? {
+            if !catalog.table_exists(table_name)? && !storage.view_catalog().view_exists(table_name)? {
                 return Err(Error::sql_state(
                     "42P01",
                     format!("relation \"{table_name}\" does not exist"),
                 ));
             }
-            catalog.register_rule(
+            let res = catalog.register_rule(
                 &RuleDef {
                     name: name.clone(),
                     table_name: table_name.clone(),
@@ -288,14 +288,24 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
                     enabled: 'O',
                 },
                 *or_replace,
-            )
+            );
+            if res.is_ok() {
+                storage.refresh_inherits_and_rules_flags();
+            }
+            res
         }
         PgUtilityDdlPlan::DropRule {
             name,
             table_name,
             if_exists,
             ..
-        } => catalog.drop_rule(table_name, name, *if_exists),
+        } => {
+            let res = catalog.drop_rule(table_name, name, *if_exists);
+            if res.is_ok() {
+                storage.refresh_inherits_and_rules_flags();
+            }
+            res
+        }
         PgUtilityDdlPlan::CreateStatistics {
             name,
             if_not_exists,
@@ -548,6 +558,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
                         if !parents.iter().any(|p| p.eq_ignore_ascii_case(parent)) {
                             parents.push(parent.clone());
                             catalog.set_inherits_parents(table_name, &parents)?;
+                            storage.refresh_inherits_and_rules_flags();
                         }
                     }
                     PgAlterTableOp::NoInherit(parent) => {
@@ -561,6 +572,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
                             ));
                         }
                         catalog.set_inherits_parents(table_name, &parents)?;
+                        storage.refresh_inherits_and_rules_flags();
                     }
                     PgAlterTableOp::ClusterOn(idx) => {
                         verify_table_index_exists(storage, &catalog, table_name, idx)?;
@@ -634,6 +646,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
                         };
                         rule.enabled = *mode;
                         catalog.register_rule(&rule, true)?;
+                        storage.refresh_inherits_and_rules_flags();
                     }
                     PgAlterTableOp::DisableRule(rule_name) => {
                         let Some(mut rule) = catalog.get_rule(table_name, rule_name)? else {
@@ -644,6 +657,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
                         };
                         rule.enabled = 'D';
                         catalog.register_rule(&rule, true)?;
+                        storage.refresh_inherits_and_rules_flags();
                     }
                     PgAlterTableOp::EnableTrigger { mode, target } => {
                         update_trigger_mode(&catalog, table_name, target, *mode, &mut opts)?;

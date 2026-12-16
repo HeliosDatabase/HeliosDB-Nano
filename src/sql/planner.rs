@@ -3661,7 +3661,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert a Query to a logical plan
-    fn query_to_plan(&self, query: Query) -> Result<LogicalPlan> {
+    pub(crate) fn query_to_plan(&self, query: Query) -> Result<LogicalPlan> {
         // GH#29: one range-table level per query level. Pushed HERE rather
         // than in `select_to_plan` because ORDER BY is planned below, after
         // the set expression, and must see the same FROM scope.
@@ -5534,8 +5534,9 @@ impl<'a> Planner<'a> {
                 // Extract alias if present
                 let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
 
+                let only_hint = super::partition::is_only_hint(with_hints);
                 // A partitioned table is read through its partitions (`ONLY`: not).
-                if let Some(catalog) = self.catalog.filter(|_| !super::partition::is_only_hint(with_hints)) {
+                if let Some(catalog) = self.catalog.filter(|_| !only_hint) {
                     let known_as = || {
                         table_alias
                             .clone()
@@ -5551,6 +5552,20 @@ impl<'a> Planner<'a> {
                         stamp,
                     )? {
                         return Ok(*plan);
+                    }
+                }
+
+                if let Some(catalog) = self.catalog {
+                    let alias_name = table_alias.as_deref().unwrap_or(&table_name);
+                    if let Some(expanded) = crate::inherits_rules_exec::expand_table_scan_rule_or_inherits(
+                        self,
+                        catalog,
+                        &table_name,
+                        alias_name,
+                        only_hint,
+                        &as_of,
+                    )? {
+                        return Ok(expanded);
                     }
                 }
 
@@ -8619,6 +8634,12 @@ impl<'a> Planner<'a> {
             }
         }
 
+        if let (Some(catalog), Some(orig)) = (self.catalog, self.original_sql.as_deref()) {
+            let (_parents, merged_cols) =
+                crate::inherits_rules_exec::merge_inherits_column_defs(catalog, &name, orig, column_defs)?;
+            column_defs = merged_cols;
+        }
+
         // Convert sqlparser constraints to our TableConstraint type
         let mut constraints: Vec<_> = sql_constraints
             .iter()
@@ -10331,11 +10352,16 @@ impl<'a> Planner<'a> {
 
         // The target's generated columns follow the columns they read.
         let assignments = crate::generated_columns::finish_update_assignments(self.catalog, &table_name, assignments?)?;
+        let only = self
+            .original_sql
+            .as_deref()
+            .is_some_and(crate::sql::Parser::has_dml_only);
         Ok(LogicalPlan::Update {
             table_name,
             assignments,
             selection,
             returning,
+            only,
         })
     }
 
@@ -10924,10 +10950,15 @@ impl<'a> Planner<'a> {
             None
         };
 
+        let only = self
+            .original_sql
+            .as_deref()
+            .is_some_and(crate::sql::Parser::has_dml_only);
         Ok(LogicalPlan::Delete {
             table_name,
             selection,
             returning,
+            only,
         })
     }
 

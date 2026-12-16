@@ -645,6 +645,10 @@ impl JoinKey {
             crate::Value::Int2(value) => Self::Int(i64::from(value)),
             crate::Value::Int4(value) => Self::Int(i64::from(value)),
             crate::Value::Int8(value) => Self::Int(value),
+            crate::Value::PgScalar(ref sc) => match sc.0.as_ref() {
+                crate::pg_scalar::PgScalar::Oid(oid) => Self::Int(i64::from(*oid)),
+                _ => Self::Single(value),
+            },
             value => Self::Single(value),
         }
     }
@@ -654,6 +658,10 @@ impl JoinKey {
             crate::Value::Int2(value) => Self::Int(i64::from(*value)),
             crate::Value::Int4(value) => Self::Int(i64::from(*value)),
             crate::Value::Int8(value) => Self::Int(*value),
+            crate::Value::PgScalar(sc) => match sc.0.as_ref() {
+                crate::pg_scalar::PgScalar::Oid(oid) => Self::Int(i64::from(*oid)),
+                _ => Self::Single(value.clone()),
+            },
             value => Self::Single(value.clone()),
         }
     }
@@ -715,6 +723,10 @@ fn int_value_equal_for_join(left: i64, right: &crate::Value) -> bool {
         Value::Int2(value) => left == i64::from(*value),
         Value::Int4(value) => left == i64::from(*value),
         Value::Int8(value) => left == *value,
+        Value::PgScalar(sc) => match sc.0.as_ref() {
+            crate::pg_scalar::PgScalar::Oid(oid) => left == i64::from(*oid),
+            _ => false,
+        },
         Value::String(value) => value.parse::<i64>().map_or(false, |parsed| left == parsed),
         _ => false,
     }
@@ -734,6 +746,13 @@ fn hash_value_for_join<H: std::hash::Hasher>(value: &crate::Value, state: &mut H
                 value.hash(state);
             }
         }
+        Value::PgScalar(sc) => match sc.0.as_ref() {
+            crate::pg_scalar::PgScalar::Oid(oid) => {
+                2u8.hash(state);
+                i64::from(*oid).hash(state);
+            }
+            _ => value.hash(state),
+        },
         Value::Uuid(uuid) => {
             10u8.hash(state);
             uuid.hash(state);
@@ -759,6 +778,15 @@ fn values_equal_for_join(a: &crate::Value, b: &crate::Value) -> bool {
         (Value::Int2(x), Value::Int4(y)) | (Value::Int4(y), Value::Int2(x)) => i64::from(*x) == i64::from(*y),
         (Value::Int2(x), Value::Int8(y)) | (Value::Int8(y), Value::Int2(x)) => i64::from(*x) == *y,
         (Value::Int4(x), Value::Int8(y)) | (Value::Int8(y), Value::Int4(x)) => i64::from(*x) == *y,
+        (Value::PgScalar(sc), Value::Int4(n)) | (Value::Int4(n), Value::PgScalar(sc)) => {
+            matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Oid(oid) if i64::from(*oid) == i64::from(*n))
+        }
+        (Value::PgScalar(sc), Value::Int8(n)) | (Value::Int8(n), Value::PgScalar(sc)) => {
+            matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Oid(oid) if i64::from(*oid) == *n)
+        }
+        (Value::PgScalar(sc), Value::Int2(n)) | (Value::Int2(n), Value::PgScalar(sc)) => {
+            matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Oid(oid) if i64::from(*oid) == i64::from(*n))
+        }
         // UUID/string coercion
         (Value::Uuid(uuid), Value::String(s)) | (Value::String(s), Value::Uuid(uuid)) => string_equals_uuid(s, uuid),
         // String comparison

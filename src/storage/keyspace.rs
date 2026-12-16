@@ -94,6 +94,8 @@ pub enum KeyClass {
     MetaDatabase,
     /// `meta:enum_type:{type}` — enum type labels.
     MetaEnumType,
+    /// `meta:ext:{name}` — installed virtual extension metadata.
+    MetaExtension,
     /// `meta:user_type:{type}` — shell, base, composite, and range types.
     MetaUserType,
     /// `meta:domain:{domain}` — domain type definitions (`CREATE DOMAIN`).
@@ -343,6 +345,8 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:database:", KeyClass::MetaDatabase),
     // storage/catalog.rs:4125 `enum_type_key`
     (b"meta:enum_type:", KeyClass::MetaEnumType),
+    // storage/catalog.rs `extension_key`
+    (b"meta:ext:", KeyClass::MetaExtension),
     // storage/pg_objects.rs
     (b"meta:user_type:", KeyClass::MetaUserType),
     (b"meta:domain:", KeyClass::MetaDomain),
@@ -677,6 +681,7 @@ mod tests {
         (b"meta:schema:app", KeyClass::MetaSchema, None),
         (b"meta:database:app_db", KeyClass::MetaDatabase, None),
         (b"meta:enum_type:mood", KeyClass::MetaEnumType, None),
+        (b"meta:ext:pg_trgm", KeyClass::MetaExtension, None),
         (b"meta:identity:users", KeyClass::MetaIdentity, None),
         (b"meta:attoptions:users", KeyClass::MetaColumnOptions, None),
         (b"meta:comment:table:users", KeyClass::MetaComment, None),

@@ -433,6 +433,9 @@ pub enum LogicalPlan {
         selection: Option<LogicalExpr>,
         /// RETURNING clause (expressions to return from affected rows)
         returning: Option<Vec<ReturningItem>>,
+        /// True when `UPDATE ONLY parent` skips descendant `INHERITS` tables.
+        #[serde(default)]
+        only: bool,
     },
 
     /// Delete rows
@@ -443,6 +446,9 @@ pub enum LogicalPlan {
         selection: Option<LogicalExpr>,
         /// RETURNING clause (expressions to return from affected rows)
         returning: Option<Vec<ReturningItem>>,
+        /// True when `DELETE FROM ONLY parent` skips descendant `INHERITS` tables.
+        #[serde(default)]
+        only: bool,
     },
 
     /// Create index

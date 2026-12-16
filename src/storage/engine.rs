@@ -3302,6 +3302,10 @@ pub struct StorageEngine {
     /// True when at least one materialized view exists in `meta:mv:`. Gates
     /// hot-path `mv_delta_tracker` writes to a single relaxed load when zero MVs exist.
     has_materialized_views: AtomicBool,
+    /// True when at least one `INHERITS` link exists in `meta:inherits:`.
+    has_inherits_links: AtomicBool,
+    /// True when at least one `CREATE RULE` entry exists in `meta:rule:`.
+    has_rewrite_rules: AtomicBool,
     /// Per-table MV delta filter: `(wildcard_all, lowercased_base_tables)`.
     /// When `wildcard_all == false`, only tables in `lowercased_base_tables` record MV deltas.
     mv_tracked_tables: parking_lot::RwLock<(bool, std::collections::HashSet<String>)>,
@@ -5899,6 +5903,8 @@ impl StorageEngine {
             tenant_manager_ref: parking_lot::RwLock::new(None),
             commit_bus: Arc::new(super::commit_bus::CommitBus::new()),
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
+            has_inherits_links: AtomicBool::new(Self::db_has_any_prefix(&db, b"meta:inherits:")),
+            has_rewrite_rules: AtomicBool::new(Self::db_has_any_prefix(&db, b"meta:rule:")),
             mv_tracked_tables: parking_lot::RwLock::new((false, std::collections::HashSet::new())),
             branch_registry_generation,
             branch_drains,
@@ -6341,6 +6347,8 @@ impl StorageEngine {
             tenant_manager_ref: parking_lot::RwLock::new(None),
             commit_bus: Arc::new(super::commit_bus::CommitBus::new()),
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
+            has_inherits_links: AtomicBool::new(Self::db_has_any_prefix(&db, b"meta:inherits:")),
+            has_rewrite_rules: AtomicBool::new(Self::db_has_any_prefix(&db, b"meta:rule:")),
             mv_tracked_tables: parking_lot::RwLock::new((false, std::collections::HashSet::new())),
             branch_registry_generation,
             branch_drains,
@@ -19678,11 +19686,34 @@ impl StorageEngine {
     }
 
     fn db_has_any_materialized_view(db: &rocksdb::DB) -> bool {
-        let prefix = b"meta:mv:";
+        Self::db_has_any_prefix(db, b"meta:mv:")
+    }
+
+    fn db_has_any_prefix(db: &rocksdb::DB, prefix: &[u8]) -> bool {
         let mut opts = rocksdb::ReadOptions::default();
         opts.set_total_order_seek(true);
         let mut iter = db.iterator_opt(rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward), opts);
         matches!(iter.next(), Some(Ok((k, _))) if k.starts_with(prefix))
+    }
+
+    /// True when `INHERITS` table links may exist (committed or staged in current DDL journal).
+    #[inline]
+    pub fn has_any_inherits(&self) -> bool {
+        self.has_inherits_links.load(Ordering::Relaxed) || super::ddl_journal::current_non_empty().is_some()
+    }
+
+    /// True when `CREATE RULE` entries may exist (committed or staged in current DDL journal).
+    #[inline]
+    pub fn has_any_rules(&self) -> bool {
+        self.has_rewrite_rules.load(Ordering::Relaxed) || super::ddl_journal::current_non_empty().is_some()
+    }
+
+    /// Recomputes `has_inherits_links` and `has_rewrite_rules` from persisted storage.
+    pub fn refresh_inherits_and_rules_flags(&self) {
+        self.has_inherits_links
+            .store(Self::db_has_any_prefix(&self.db, b"meta:inherits:"), Ordering::Release);
+        self.has_rewrite_rules
+            .store(Self::db_has_any_prefix(&self.db, b"meta:rule:"), Ordering::Release);
     }
 
     #[inline]

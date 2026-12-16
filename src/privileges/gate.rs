@@ -1465,6 +1465,7 @@ impl<'g, 'a> Walk<'g, 'a> {
                 assignments,
                 selection,
                 returning,
+                ..
             } => {
                 let scope = self.target_scope(table_name);
                 self.require(
@@ -1485,6 +1486,7 @@ impl<'g, 'a> Walk<'g, 'a> {
                 table_name,
                 selection,
                 returning,
+                ..
             } => {
                 let scope = self.target_scope(table_name);
                 self.require(table_name, "DELETE", RequiredColumns::TableWide);

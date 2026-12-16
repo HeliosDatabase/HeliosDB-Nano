@@ -575,6 +575,8 @@ impl Parser {
         // this pass; stripping the clause lets the child table create with
         // its own explicitly-listed columns, the pragmatic compatibility win.
         processed_sql = Self::preprocess_strip_inherits(&processed_sql);
+        let (stripped_dml_only, _) = Self::strip_dml_only_clause(&processed_sql);
+        processed_sql = stripped_dml_only;
 
         // Move a TRAILING `CREATE MATERIALIZED VIEW … AS <query> WITH (opts)` clause
         // to the pre-`AS` position sqlparser reads. Without this the documented
@@ -3350,36 +3352,119 @@ impl Parser {
     /// statement that actually contains those letters does any byte-walk
     /// work. This runs only at parse time (once per statement, alongside the
     /// sibling preprocessors).
-    pub fn preprocess_strip_inherits(sql: &str) -> String {
-        // Gate strictly to `CREATE TABLE`, matching the sibling
-        // preprocess_strip_trailing_commas. This is where INHERITS lives and
-        // -- critically -- it excludes CREATE FUNCTION / PROCEDURE / TRIGGER,
-        // whose dollar-quoted bodies this ' / "-only quote walk does not
-        // track. UNLOGGED / TEMP table variants are not covered (the same
-        // deliberate tradeoff the sibling makes); the corpus INHERITS cases
-        // are all plain CREATE TABLE.
+    /// Scans `CREATE TABLE ... INHERITS (parent, ...)` and returns byte offsets
+    /// `(left_ws_start, close_paren_idx, open_paren_idx)` if present.
+    fn find_inherits_paren_span(sql: &str) -> Option<(usize, usize, usize)> {
         if !crate::starts_with_icase(sql.trim_start(), "CREATE TABLE") {
-            return sql.to_string();
+            return None;
         }
-        // The keyword must be literally present before any byte walk.
         if !sql.to_ascii_uppercase().contains("INHERITS") {
-            return sql.to_string();
+            return None;
         }
 
         let bytes = sql.as_bytes();
-        let n = bytes.len();
+        let len = bytes.len();
+        let mut idx = 0usize;
+        while idx < len {
+            let cur_byte = *bytes.get(idx)?;
+            if cur_byte == b'\'' || cur_byte == b'"' {
+                let quote = cur_byte;
+                idx += 1;
+                while idx < len {
+                    if bytes.get(idx).copied() == Some(quote) {
+                        idx += 1;
+                        if bytes.get(idx).copied() == Some(quote) {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+
+            if (cur_byte == b'I' || cur_byte == b'i')
+                && bytes
+                    .get(idx..idx.saturating_add(8))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"INHERITS"))
+                && (idx == 0
+                    || !bytes
+                        .get(idx - 1)
+                        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_'))
+            {
+                let after = idx + 8;
+                let right_boundary_ok = !bytes
+                    .get(after)
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
+                if right_boundary_ok {
+                    let mut open_pos = after;
+                    while bytes.get(open_pos).is_some_and(u8::is_ascii_whitespace) {
+                        open_pos += 1;
+                    }
+                    if bytes.get(open_pos) == Some(&b'(') {
+                        let mut depth = 0usize;
+                        let mut scan = open_pos;
+                        while let Some(&ck) = bytes.get(scan) {
+                            if ck == b'\'' || ck == b'"' {
+                                let inner_quote = ck;
+                                scan += 1;
+                                while let Some(&qb) = bytes.get(scan) {
+                                    if qb == inner_quote {
+                                        scan += 1;
+                                        if bytes.get(scan) == Some(&inner_quote) {
+                                            scan += 1;
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                    scan += 1;
+                                }
+                                continue;
+                            }
+                            if ck == b'(' {
+                                depth += 1;
+                            } else if ck == b')' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    let mut left = idx;
+                                    while left > 0 && bytes.get(left - 1).is_some_and(u8::is_ascii_whitespace) {
+                                        left -= 1;
+                                    }
+                                    return Some((left, scan, open_pos));
+                                }
+                            }
+                            scan += 1;
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Extract normalized parent table names from a PostgreSQL `INHERITS (p1, ...)`
+    /// clause on a `CREATE TABLE` statement, preserving schema qualifiers.
+    pub fn extract_inherits_parents(sql: &str) -> Vec<String> {
+        let Some((_, close, open)) = Self::find_inherits_paren_span(sql) else {
+            return Vec::new();
+        };
+        let Some(inner) = sql.get(open + 1..close) else {
+            return Vec::new();
+        };
+        let mut parents = Vec::new();
+        let bytes = inner.as_bytes();
+        let mut start = 0usize;
         let mut i = 0usize;
-        while i < n {
-            let c = bytes[i];
-            // Copy single-quoted string literals / double-quoted identifiers
-            // verbatim (a doubled quote is an escape: stay in the literal).
-            if c == b'\'' || c == b'"' {
-                let quote = c;
+        while i <= bytes.len() {
+            let at_end = i == bytes.len();
+            if !at_end && bytes.get(i) == Some(&b'"') {
                 i += 1;
-                while i < n {
-                    if bytes[i] == quote {
+                while i < bytes.len() {
+                    if bytes.get(i) == Some(&b'"') {
                         i += 1;
-                        if i < n && bytes[i] == quote {
+                        if bytes.get(i) == Some(&b'"') {
                             i += 1;
                             continue;
                         }
@@ -3389,84 +3474,193 @@ impl Parser {
                 }
                 continue;
             }
-
-            // A standalone INHERITS keyword (case-insensitive) with a left
-            // word boundary, immediately followed (after optional whitespace)
-            // by '('.
-            if (c == b'I' || c == b'i')
-                && bytes
-                    .get(i..i.saturating_add(8))
-                    .is_some_and(|s| s.eq_ignore_ascii_case(b"INHERITS"))
-                && (i == 0
-                    || !bytes
-                        .get(i - 1)
-                        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_'))
-            {
-                let after = i + 8;
-                let right_boundary_ok = !bytes
-                    .get(after)
-                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
-                if right_boundary_ok {
-                    let mut j = after;
-                    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-                        j += 1;
-                    }
-                    if bytes.get(j) == Some(&b'(') {
-                        // Balance to the matching ')', skipping quoted spans.
-                        // depth is 0 only before the opening paren is counted,
-                        // which is the first byte examined here, so the ')'
-                        // decrement can never underflow.
-                        let mut depth = 0usize;
-                        let mut k = j;
-                        let mut close = None;
-                        while let Some(&ck) = bytes.get(k) {
-                            if ck == b'\'' || ck == b'"' {
-                                let q = ck;
-                                k += 1;
-                                while let Some(&qb) = bytes.get(k) {
-                                    if qb == q {
-                                        k += 1;
-                                        if bytes.get(k) == Some(&q) {
-                                            k += 1;
-                                            continue;
-                                        }
-                                        break;
-                                    }
-                                    k += 1;
-                                }
-                                continue;
+            if at_end || bytes.get(i) == Some(&b',') {
+                let raw = inner.get(start..i).unwrap_or_default().trim();
+                if !raw.is_empty() {
+                    let norm = raw
+                        .split('.')
+                        .map(|seg| {
+                            let seg = seg.trim();
+                            if seg.starts_with('"') && seg.ends_with('"') && seg.len() >= 2 {
+                                seg.get(1..seg.len() - 1)
+                                    .unwrap_or_default()
+                                    .replace("\"\"", "\"")
+                            } else {
+                                seg.to_ascii_lowercase()
                             }
-                            if ck == b'(' {
-                                depth += 1;
-                            } else if ck == b')' {
-                                depth -= 1;
-                                if depth == 0 {
-                                    close = Some(k);
-                                    break;
-                                }
-                            }
-                            k += 1;
-                        }
-                        if let Some(close) = close {
-                            // Also drop the whitespace run immediately before
-                            // INHERITS so `) INHERITS (p)` collapses to `)`.
-                            let mut left = i;
-                            while left > 0 && bytes.get(left - 1).is_some_and(u8::is_ascii_whitespace) {
-                                left -= 1;
-                            }
-                            if let (Some(prefix), Some(suffix)) = (sql.get(..left), sql.get(close + 1..)) {
-                                let mut out = String::with_capacity(n);
-                                out.push_str(prefix);
-                                out.push_str(suffix);
-                                return out;
-                            }
-                        }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    if !norm.is_empty() {
+                        parents.push(norm);
                     }
                 }
+                start = i + 1;
             }
             i += 1;
         }
+        parents
+    }
+
+    pub fn preprocess_strip_inherits(sql: &str) -> String {
+        let Some((left, close, _)) = Self::find_inherits_paren_span(sql) else {
+            return sql.to_string();
+        };
+        if let (Some(prefix), Some(suffix)) = (sql.get(..left), sql.get(close + 1..)) {
+            let mut out = String::with_capacity(sql.len());
+            out.push_str(prefix);
+            out.push_str(suffix);
+            return out;
+        }
         sql.to_string()
+    }
+
+    fn skip_ws_and_comments(bytes: &[u8], mut idx: usize) -> usize {
+        while let Some(&byte) = bytes.get(idx) {
+            if byte.is_ascii_whitespace() {
+                idx += 1;
+                continue;
+            }
+            if byte == b'-' && bytes.get(idx + 1) == Some(&b'-') {
+                idx += 2;
+                while bytes.get(idx).is_some_and(|&cur| cur != b'\n') {
+                    idx += 1;
+                }
+                continue;
+            }
+            if byte == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+                idx += 2;
+                while let Some(&cur) = bytes.get(idx) {
+                    if cur == b'*' && bytes.get(idx + 1) == Some(&b'/') {
+                        idx += 2;
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        idx
+    }
+
+    fn match_keyword_ci(bytes: &[u8], pos: usize, kw: &[u8]) -> Option<usize> {
+        let end = pos + kw.len();
+        let slice = bytes.get(pos..end)?;
+        if !slice.eq_ignore_ascii_case(kw) {
+            return None;
+        }
+        if let Some(prev_pos) = pos.checked_sub(1) {
+            if let Some(&prev) = bytes.get(prev_pos) {
+                if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
+                    return None;
+                }
+            }
+        }
+        if let Some(&next) = bytes.get(end) {
+            if next.is_ascii_alphanumeric() || next == b'_' || next == b'$' {
+                return None;
+            }
+        }
+        Some(end)
+    }
+
+    /// Strips a PostgreSQL `ONLY` target modifier from top-level `UPDATE ONLY <table>`
+    /// or `DELETE FROM ONLY <table>` statements so `sqlparser` accepts them while the
+    /// planner still records `only = true` from `original_sql`. Returns `(rewritten, had_only)`.
+    pub fn strip_dml_only_clause(sql: &str) -> (String, bool) {
+        let bytes = sql.as_bytes();
+        let mut idx = Self::skip_ws_and_comments(bytes, 0);
+        if let Some(after_explain) = Self::match_keyword_ci(bytes, idx, b"EXPLAIN") {
+            idx = Self::skip_ws_and_comments(bytes, after_explain);
+            if bytes.get(idx) == Some(&b'(') {
+                let mut depth = 1usize;
+                idx += 1;
+                while depth > 0 {
+                    let Some(&byte) = bytes.get(idx) else {
+                        break;
+                    };
+                    match byte {
+                        b'\'' => {
+                            idx += 1;
+                            while let Some(&qbyte) = bytes.get(idx) {
+                                idx += 1;
+                                if qbyte == b'\'' {
+                                    if bytes.get(idx) == Some(&b'\'') {
+                                        idx += 1;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        b'(' => {
+                            depth += 1;
+                            idx += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            idx += 1;
+                        }
+                        _ => idx += 1,
+                    }
+                }
+                idx = Self::skip_ws_and_comments(bytes, idx);
+            } else {
+                while let Some(next_idx) = Self::match_keyword_ci(bytes, idx, b"ANALYZE")
+                    .or_else(|| Self::match_keyword_ci(bytes, idx, b"ANALYSE"))
+                    .or_else(|| Self::match_keyword_ci(bytes, idx, b"VERBOSE"))
+                {
+                    idx = Self::skip_ws_and_comments(bytes, next_idx);
+                }
+            }
+        }
+
+        let after_head = if let Some(after_upd) = Self::match_keyword_ci(bytes, idx, b"UPDATE") {
+            Self::skip_ws_and_comments(bytes, after_upd)
+        } else if let Some(after_del) = Self::match_keyword_ci(bytes, idx, b"DELETE") {
+            let after_ws = Self::skip_ws_and_comments(bytes, after_del);
+            if let Some(after_from) = Self::match_keyword_ci(bytes, after_ws, b"FROM") {
+                Self::skip_ws_and_comments(bytes, after_from)
+            } else {
+                return (sql.to_string(), false);
+            }
+        } else {
+            return (sql.to_string(), false);
+        };
+
+        let Some(after_only) = Self::match_keyword_ci(bytes, after_head, b"ONLY") else {
+            return (sql.to_string(), false);
+        };
+        let target_start = Self::skip_ws_and_comments(bytes, after_only);
+        if target_start == after_only {
+            return (sql.to_string(), false);
+        }
+        // Refuse stripping if ONLY was actually a table named "only" followed by SET/WHERE/USING/RETURNING.
+        if Self::match_keyword_ci(bytes, target_start, b"SET").is_some()
+            || Self::match_keyword_ci(bytes, target_start, b"WHERE").is_some()
+            || Self::match_keyword_ci(bytes, target_start, b"USING").is_some()
+            || Self::match_keyword_ci(bytes, target_start, b"RETURNING").is_some()
+            || Self::match_keyword_ci(bytes, target_start, b"AS").is_some()
+        {
+            return (sql.to_string(), false);
+        }
+
+        if let (Some(prefix), Some(suffix)) = (sql.get(..after_head), sql.get(target_start..)) {
+            let mut out = String::with_capacity(sql.len());
+            out.push_str(prefix);
+            if !prefix.bytes().last().is_some_and(|b| b.is_ascii_whitespace()) {
+                out.push(' ');
+            }
+            out.push_str(suffix);
+            return (out, true);
+        }
+        (sql.to_string(), false)
+    }
+
+    /// Returns true if top-level `UPDATE ONLY <table>` or `DELETE FROM ONLY <table>` is present.
+    pub fn has_dml_only(sql: &str) -> bool {
+        Self::strip_dml_only_clause(sql).1
     }
 
     /// Stage-0 partitioning fallback (invoked by [`Parser::parse`] ONLY after

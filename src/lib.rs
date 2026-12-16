@@ -321,6 +321,7 @@ mod comments; // COMMENT ON: stored, read back, carried by dumps
 mod copy_phase_stats;
 mod cursor; // SQL cursors: DECLARE, FETCH, MOVE, CLOSE
 mod error;
+pub(crate) mod inherits_rules_exec;
 mod lock_census;
 mod merge_into; // MERGE INTO, the SQL-standard statement
 mod partition_exec;
@@ -4903,6 +4904,8 @@ impl EmbeddedDatabase {
             || self.session_schema_active(session_id)
             || self.session_holds_temp_tables(session_id)
             || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
         {
             return self.execute_for_session(session_id, sql).map(|_| ());
         }
@@ -4933,6 +4936,8 @@ impl EmbeddedDatabase {
             || self.session_schema_active(session_id)
             || self.session_holds_temp_tables(session_id)
             || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
         {
             return Ok(None);
         }
@@ -5098,7 +5103,12 @@ impl EmbeddedDatabase {
         params: &[Value],
         session_txn: Option<&storage::Transaction>,
     ) -> Option<Result<u64>> {
-        if session_txn.is_some() || self.in_transaction() || self.session_txns_block_fast_inserts() {
+        if session_txn.is_some()
+            || self.in_transaction()
+            || self.session_txns_block_fast_inserts()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
+        {
             return None;
         }
         let source_sql = self
@@ -5327,7 +5337,11 @@ impl EmbeddedDatabase {
         // sprinter 6bc4a4040eb7 (B1 fix pass): decided at EXECUTE, from the
         // executing session's branch — a statement PREPAREd on main and
         // EXECUTEd on a branch must not take main's PK probe.
-        if self.in_transaction() || self.storage.is_branch_active() {
+        if self.in_transaction()
+            || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
+        {
             return None;
         }
         let spec = lock_census::pl_rwlock_read(lock_census::Site::StatementRegistry, &self.prepared_fast_selects)
@@ -8049,6 +8063,7 @@ impl EmbeddedDatabase {
             });
             if had_ddl {
                 self.invalidate_plan_cache();
+                self.storage.refresh_inherits_and_rules_flags();
             }
             if result.is_ok() && !written.is_empty() {
                 self.invalidate_row_cache_for(&written);
@@ -8158,6 +8173,7 @@ impl EmbeddedDatabase {
             }
             if had_ddl {
                 self.invalidate_plan_cache();
+                self.storage.refresh_inherits_and_rules_flags();
             }
             // Slot emptied (the transaction is consumed even if rollback
             // errors) — clear the fast-out.
@@ -10177,7 +10193,7 @@ impl EmbeddedDatabase {
     /// not re-inline the `filter_map` — the single-row params arm already
     /// errored correctly here while the other three did not, which is precisely
     /// the divergence this repo keeps paying for.
-    fn resolve_insert_column_indices(
+    pub(crate) fn resolve_insert_column_indices(
         schema: &Schema,
         columns: Option<&Vec<String>>,
         table_name: &str,
@@ -11760,6 +11776,7 @@ impl EmbeddedDatabase {
         // fails before it leaves nothing: its batch is not written, and the trees it
         // registered on the new table are taken back out.
         let mut ddl = storage::DdlBatch::new(&self.storage);
+        crate::inherits_rules_exec::stage_create_table_inherits(&catalog, name, &schema, original_sql, &mut ddl)?;
         catalog.stage_create_table(name, schema, &mut ddl)?;
 
         // KanttBan #23 (v3.31.1 phase 2): persist the list of
@@ -12432,6 +12449,9 @@ impl EmbeddedDatabase {
         }
         // A statement on a partitioned table runs on its partitions.
         if let Some(count) = self.partition_text_statement(&plan, txn, !skip_fast_paths)? {
+            return Ok(count);
+        }
+        if let Some((count, _)) = crate::inherits_rules_exec::handle_inherits_or_rules_dml(self, &plan, &[], Some(txn))? {
             return Ok(count);
         }
 
@@ -13792,6 +13812,7 @@ impl EmbeddedDatabase {
                 assignments,
                 selection,
                 returning,
+                ..
             } => {
                 // v05.6 / GH#32: read policies apply to subqueries in WHERE too.
                 let rls_where;
@@ -14293,6 +14314,7 @@ impl EmbeddedDatabase {
                 table_name,
                 selection,
                 returning,
+                ..
             } => {
                 // v05.6 / GH#32: read policies apply to subqueries in WHERE too.
                 let rls_where;
@@ -16744,6 +16766,8 @@ impl EmbeddedDatabase {
         if self.in_transaction()
             || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             // Under a non-`public` `search_path`, bare names resolve via the
             // planner two-probe; this fast path resolves bare names directly, so
             // yield to the full planner path to stay schema-correct.
@@ -16794,6 +16818,8 @@ impl EmbeddedDatabase {
             || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
         {
             return None;
         }
@@ -16876,6 +16902,8 @@ impl EmbeddedDatabase {
             || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
         {
             return None;
         }
@@ -16926,6 +16954,8 @@ impl EmbeddedDatabase {
         if self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
         {
             return None;
         }
@@ -18719,6 +18749,8 @@ impl EmbeddedDatabase {
             || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
         {
             return None;
         }
@@ -18729,11 +18761,13 @@ impl EmbeddedDatabase {
                 assignments,
                 selection,
                 returning,
+                ..
             } => self.try_fast_update_params(sql, table_name, assignments, selection, returning, params),
             sql::LogicalPlan::Delete {
                 table_name,
                 selection,
                 returning,
+                ..
             } => self.try_fast_delete_params(sql, table_name, selection, returning, params),
             _ => None,
         }
@@ -18762,6 +18796,8 @@ impl EmbeddedDatabase {
             || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
         {
             return None;
         }
@@ -18772,6 +18808,7 @@ impl EmbeddedDatabase {
                 assignments,
                 selection,
                 returning,
+                ..
             } => {
                 // Spec R5.1: through the whole batch.
                 let _locks = lock_main_table_or_return!(self, table_name);
@@ -18815,6 +18852,7 @@ impl EmbeddedDatabase {
                 table_name,
                 selection,
                 returning,
+                ..
             } => {
                 // Spec R5.1: through the whole batch.
                 let _locks = lock_main_table_or_return!(self, table_name);
@@ -18884,6 +18922,8 @@ impl EmbeddedDatabase {
             || self.session_txns_block_fast_inserts()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
         {
             return None;
         }
@@ -20059,6 +20099,8 @@ impl EmbeddedDatabase {
             || self.current_schema_is_set()
             // sprinter 6bc4a4040eb7 (B2): main-only fast paths.
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
         {
             return None;
         }
@@ -20162,6 +20204,7 @@ impl EmbeddedDatabase {
                 }
                 if had_ddl {
                     self.invalidate_plan_cache();
+                    self.storage.refresh_inherits_and_rules_flags();
                 }
                 let _ = self.take_raii_art_undo(undo_txn_id);
                 drop(census_hold);
@@ -21052,7 +21095,11 @@ impl EmbeddedDatabase {
         }
 
         // Check triggers/partitions and steady-state shard ownership eligibility
-        if self.trigger_registry.has_triggers_for_table(table_name) || self.partition_is_parent(table_name) {
+        if self.trigger_registry.has_triggers_for_table(table_name)
+            || self.partition_is_parent(table_name)
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
+        {
             return None;
         }
         let shard_info = self.shard_fast_write_info(table_name)?;
@@ -21111,7 +21158,7 @@ impl EmbeddedDatabase {
     fn try_fast_insert_literal_in_transaction(&self, sql: &str, txn: &storage::Transaction) -> Option<Result<u64>> {
         // sprinter 6bc4a4040eb7 (B2): a branch INSERT takes the plan arm (the
         // branch view's constraint checks); this path validates against main.
-        if self.storage.is_branch_active() {
+        if self.storage.is_branch_active() || self.storage.has_any_inherits() || self.storage.has_any_rules() {
             return None;
         }
         let trimmed = sql.trim();
@@ -21973,7 +22020,7 @@ impl EmbeddedDatabase {
         } = Self::fast_literal_update_shape(sql)?;
 
         // Check branch — skip fast path on branches
-        if self.storage.is_branch_active() {
+        if self.storage.is_branch_active() || self.storage.has_any_inherits() || self.storage.has_any_rules() {
             tracing::debug!(target: "helios::fastpath", reason = "lit-update:branch", "fast-update bail");
             return None;
         }
@@ -22264,7 +22311,7 @@ impl EmbeddedDatabase {
         {
             return None;
         }
-        if self.storage.is_branch_active() {
+        if self.storage.is_branch_active() || self.storage.has_any_inherits() || self.storage.has_any_rules() {
             return None;
         }
 
@@ -22589,6 +22636,9 @@ impl EmbeddedDatabase {
     /// (and projected `SELECT col1 [, col2 ...] FROM table WHERE pk_col = literal`).
     /// Bypasses full SQL parsing, planning, and optimization for simple PK lookups.
     fn try_fast_select(&self, sql: &str) -> Option<Result<Vec<Tuple>>> {
+        if self.storage.has_any_inherits() || self.storage.has_any_rules() {
+            return None;
+        }
         if let Some((spec, pk_value)) = match self.fast_select_lookup(sql) {
             Some(Ok(lookup)) => Some(lookup),
             Some(Err(e)) => return Some(Err(e)),
@@ -22602,6 +22652,9 @@ impl EmbeddedDatabase {
     }
 
     fn try_fast_select_with_schema(&self, sql: &str) -> Option<Result<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        if self.storage.has_any_inherits() || self.storage.has_any_rules() {
+            return None;
+        }
         if let Some((spec, pk_value)) = match self.fast_select_lookup(sql) {
             Some(Ok(lookup)) => Some(lookup),
             Some(Err(e)) => return Some(Err(e)),
@@ -23701,7 +23754,11 @@ impl EmbeddedDatabase {
     fn try_fast_select_params(&self, sql: &str, params: &[Value]) -> Option<Result<Vec<Tuple>>> {
         // sprinter 6bc4a4040eb7 (B1): decline on a branch session, for the
         // reason `fast_select_lookup` gives.
-        if self.in_transaction() || self.storage.is_branch_active() {
+        if self.in_transaction()
+            || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
+        {
             return None;
         }
         // This path parses the table name straight from the SQL (bare) and never
@@ -26636,7 +26693,7 @@ impl EmbeddedDatabase {
     /// [`Self::execute_plan_with_params`] carrying the statement text, so a DDL
     /// arm that needs it (the `PARTITION OF` child registry) runs on the params
     /// family exactly as on the text family.
-    fn execute_plan_with_params_with_sql(
+    pub(crate) fn execute_plan_with_params_with_sql(
         &self,
         plan: &sql::LogicalPlan,
         params: &[Value],
@@ -26644,6 +26701,44 @@ impl EmbeddedDatabase {
         original_sql: Option<&str>,
     ) -> Result<(u64, Vec<Tuple>)> {
         self.execute_plan_with_params_checked(plan, params, session_txn, original_sql, None)
+    }
+
+    pub(crate) fn query_sql_in_active_txn(
+        &self,
+        sql: &str,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<Vec<Tuple>> {
+        let stmts = sql::Parser::new().parse(sql)?;
+        let Some(stmt) = stmts.into_iter().next() else {
+            return Ok(Vec::new());
+        };
+        let catalog = self.storage.catalog();
+        let planner = sql::Planner::with_catalog(&catalog)
+            .with_sql(sql.to_string())
+            .with_current_schema(self.current_schema())
+            .with_search_path(self.current_search_path());
+        let plan = planner.statement_to_plan(stmt)?;
+        self.query_plan_with_params(&plan, &[], txn)
+    }
+
+    pub(crate) fn execute_sql_in_active_txn(
+        &self,
+        sql: &str,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<u64> {
+        let stmts = sql::Parser::new().parse(sql)?;
+        let mut total = 0_u64;
+        for stmt in stmts {
+            let catalog = self.storage.catalog();
+            let planner = sql::Planner::with_catalog(&catalog)
+                .with_sql(sql.to_string())
+                .with_current_schema(self.current_schema())
+                .with_search_path(self.current_search_path());
+            let plan = planner.statement_to_plan(stmt)?;
+            let (count, _) = self.execute_plan_with_params_with_sql(&plan, &[], txn, Some(sql))?;
+            total = total.saturating_add(count);
+        }
+        Ok(total)
     }
 
     /// [`Self::execute_plan_with_params_with_sql`] with the result shape a wire
@@ -26872,7 +26967,7 @@ impl EmbeddedDatabase {
                 on_conflict,
                 table_name,
                 ..
-            } => on_conflict.is_some() || self.table_fires_triggers(table_name),
+            } => on_conflict.is_some() || self.table_fires_triggers(table_name) || self.storage.has_any_rules(),
             sql::LogicalPlan::InsertSelect { .. }
             | sql::LogicalPlan::Update { .. }
             | sql::LogicalPlan::Delete { .. }
@@ -26972,6 +27067,7 @@ impl EmbeddedDatabase {
                 }
                 if had_ddl {
                     self.invalidate_plan_cache();
+                    self.storage.refresh_inherits_and_rules_flags();
                 }
                 let _ = self.take_raii_art_undo(undo_txn_id);
                 drop(census_hold);
@@ -27130,6 +27226,9 @@ impl EmbeddedDatabase {
         }
         // A statement on a partitioned table runs on its partitions.
         if let Some(done) = self.partition_dml(plan, params, session_txn)? {
+            return Ok(done);
+        }
+        if let Some(done) = crate::inherits_rules_exec::handle_inherits_or_rules_dml(self, plan, params, session_txn)? {
             return Ok(done);
         }
         // `INSERT ... SELECT ... ON CONFLICT` runs through the `INSERT ... VALUES`
@@ -28271,6 +28370,7 @@ impl EmbeddedDatabase {
                 assignments,
                 selection,
                 returning,
+                ..
             } => {
                 // v05.6 / GH#32: read policies apply to subqueries in WHERE too.
                 let rls_where;
@@ -28680,6 +28780,7 @@ impl EmbeddedDatabase {
                 table_name,
                 selection,
                 returning,
+                ..
             } => {
                 // v05.6 / GH#32: read policies apply to subqueries in WHERE too.
                 let rls_where;
@@ -31840,6 +31941,7 @@ impl EmbeddedDatabase {
             let _ = txn.rollback();
             if had_ddl {
                 self.invalidate_plan_cache();
+                self.storage.refresh_inherits_and_rules_flags();
             }
             self.clear_deferred_fk_checks();
             if self.constraints_all_deferred.load(std::sync::atomic::Ordering::Relaxed) {
@@ -31879,6 +31981,7 @@ impl EmbeddedDatabase {
             .await;
         if had_ddl {
             self.invalidate_plan_cache();
+            self.storage.refresh_inherits_and_rules_flags();
         }
         if let Err(e) = commit_res {
             drop(txn);
@@ -32086,6 +32189,7 @@ impl EmbeddedDatabase {
                 let _ = txn.rollback();
                 if had_ddl {
                     self.invalidate_plan_cache();
+                    self.storage.refresh_inherits_and_rules_flags();
                 }
                 self.clear_deferred_fk_checks();
                 self.constraints_all_deferred
@@ -32114,6 +32218,7 @@ impl EmbeddedDatabase {
                 });
             if had_ddl {
                 self.invalidate_plan_cache();
+                self.storage.refresh_inherits_and_rules_flags();
             }
             if let Err(e) = commit_res {
                 if session.scoped.is_mysql_wire() {
@@ -32211,6 +32316,7 @@ impl EmbeddedDatabase {
                 let res = txn.rollback();
                 if had_ddl {
                     self.invalidate_plan_cache();
+                    self.storage.refresh_inherits_and_rules_flags();
                 }
                 res?;
             }
@@ -35256,6 +35362,8 @@ impl EmbeddedDatabase {
             || handles.1.on_branch_of(self.storage.instance_id())
             || handles.1.has_tenant()
             || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
             || self
                 .any_session_schema_active
@@ -35470,6 +35578,8 @@ impl EmbeddedDatabase {
             || handles.1.on_branch_of(self.storage.instance_id())
             || handles.1.has_tenant()
             || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
             || self
                 .any_session_schema_active
@@ -35794,6 +35904,8 @@ impl EmbeddedDatabase {
             || handles.1.on_branch_of(self.storage.instance_id())
             || handles.1.has_tenant()
             || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
             || self
                 .any_session_schema_active
@@ -35945,6 +36057,8 @@ impl EmbeddedDatabase {
             || handles.1.on_branch_of(self.storage.instance_id())
             || handles.1.has_tenant()
             || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
             || self
                 .any_session_schema_active
@@ -35976,10 +36090,14 @@ impl EmbeddedDatabase {
                     assignments,
                     selection,
                     returning,
+                    only,
                 } = plan.as_ref()
                 else {
                     return None;
                 };
+                if *only {
+                    return None;
+                }
                 match self.fast_param_update_spec(sql, table_name, assignments, selection, returning)? {
                     Ok(s) => s,
                     Err(e) => return Some(Err(e)),
@@ -36126,6 +36244,8 @@ impl EmbeddedDatabase {
             || handles.1.on_branch_of(self.storage.instance_id())
             || handles.1.has_tenant()
             || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
             || self
                 .any_session_schema_active
@@ -36246,6 +36366,8 @@ impl EmbeddedDatabase {
             || handles.1.on_branch_of(self.storage.instance_id())
             || handles.1.has_tenant()
             || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
             || self
                 .any_session_schema_active

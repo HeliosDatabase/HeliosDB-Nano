@@ -445,6 +445,8 @@ impl EmbeddedDatabase {
     ) -> Option<Result<bool>> {
         if self.in_transaction()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || self.current_schema_is_set()
             || self.has_effective_tenant_context()
             || caller_has_temp_tables
@@ -655,6 +657,8 @@ impl EmbeddedDatabase {
             || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
             || txn.is_on_branch()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || self.has_effective_tenant_context()
             || self.current_schema_is_set()
             || caller_has_temp_tables
@@ -1163,6 +1167,8 @@ impl EmbeddedDatabase {
             || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
             || txn.is_on_branch()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || self.has_effective_tenant_context()
             || self.shared_sql_cache_bypassed()
         {
@@ -1204,6 +1210,8 @@ impl EmbeddedDatabase {
             || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
             || txn.is_on_branch()
             || self.storage.is_branch_active()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
             || self.has_effective_tenant_context()
         {
             return None;
@@ -1213,11 +1221,12 @@ impl EmbeddedDatabase {
             assignments,
             selection,
             returning,
+            only,
         } = plan
         else {
             return None;
         };
-        if returning.is_some() || assignments.is_empty() {
+        if *only || returning.is_some() || assignments.is_empty() {
             return None;
         }
 
