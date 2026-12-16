@@ -163,6 +163,29 @@ pub fn schema_statement_name(plan: &LogicalPlan) -> Option<&'static str> {
         LogicalPlan::DropSequence { .. } => "DROP SEQUENCE",
         LogicalPlan::CreateEnumType { .. } => "CREATE TYPE",
         LogicalPlan::DropEnumType { .. } => "DROP TYPE",
+        LogicalPlan::PgUtilityDdl(plan) => {
+            use crate::sql::pg_frontend::stmt::PgUtilityDdlPlan as Pg;
+            match plan {
+                Pg::CreateType { .. } => "CREATE TYPE",
+                Pg::AlterType { .. } => "ALTER TYPE",
+                Pg::DropTypes { .. } => "DROP TYPE",
+                Pg::CreateDomain { .. } => "CREATE DOMAIN",
+                Pg::AlterDomain { .. } => "ALTER DOMAIN",
+                Pg::DropDomains { .. } => "DROP DOMAIN",
+                Pg::CreateRule { .. } => "CREATE RULE",
+                Pg::DropRule { .. } => "DROP RULE",
+                Pg::CreateStatistics { .. } => "CREATE STATISTICS",
+                Pg::AlterStatistics { .. } => "ALTER STATISTICS",
+                Pg::DropStatistics { .. } => "DROP STATISTICS",
+                Pg::CreatePublication { .. } => "CREATE PUBLICATION",
+                Pg::AlterPublication { .. } => "ALTER PUBLICATION",
+                Pg::DropPublication { .. } => "DROP PUBLICATION",
+                Pg::CreateCollation { .. } => "CREATE COLLATION",
+                Pg::DropCollation { .. } => "DROP COLLATION",
+                Pg::AlterTablePg { .. } => "ALTER TABLE",
+                Pg::LockTable { .. } | Pg::Cluster { .. } => return None,
+            }
+        }
         LogicalPlan::CreateSchema { .. } => "CREATE SCHEMA",
         LogicalPlan::DropSchema { .. } => "DROP SCHEMA",
         // `hdb_code` creates the code-graph tables in main's catalog; every

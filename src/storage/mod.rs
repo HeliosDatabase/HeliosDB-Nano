@@ -58,6 +58,7 @@ mod mv_scheduler;
 mod mv_system_views;
 mod mvcc;
 pub mod partition_catalog;
+pub mod pg_objects;
 mod prefix_decode;
 pub(crate) mod range_topk;
 pub mod rename_lineage;

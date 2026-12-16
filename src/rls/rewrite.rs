@@ -1085,6 +1085,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::AlterSequence(_)
             | sql::LogicalPlan::CreateEnumType { .. }
             | sql::LogicalPlan::DropEnumType { .. }
+            | sql::LogicalPlan::PgUtilityDdl(_)
             | sql::LogicalPlan::CreateSchema { .. }
             | sql::LogicalPlan::DropSchema { .. }
             | sql::LogicalPlan::CreateExtension { .. }

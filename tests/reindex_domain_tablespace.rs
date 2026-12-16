@@ -117,29 +117,25 @@ fn reindex_of_a_table_the_transaction_wrote_is_refused_and_the_transaction_goes_
 }
 
 #[test]
-fn create_domain_and_create_tablespace_are_refused_and_say_why() {
+fn create_domain_enforces_rules_and_create_tablespace_is_refused() {
     for family in FAMILIES {
         let db = setup(FIXTURE);
-        for statement in [
-            "CREATE DOMAIN positive_int AS INT CHECK (VALUE > 0)",
-            "CREATE DOMAIN us_postal_code AS TEXT NOT NULL",
-            "create domain d as text;",
-        ] {
-            let message = refused(&db, family, statement);
-            assert!(
-                message.contains("CREATE DOMAIN") && message.contains("is not supported"),
-                "{message}"
-            );
-        }
+        ok(&db, family, "CREATE DOMAIN positive_int AS INT CHECK (VALUE > 0)");
+        ok(&db, family, "CREATE DOMAIN us_postal_code AS TEXT NOT NULL");
+        ok(&db, family, "create domain d as text;");
+
         let message = refused(&db, family, "CREATE TABLESPACE fast LOCATION '/mnt/ssd'");
         assert!(
             message.contains("CREATE TABLESPACE") && message.contains("is not supported"),
             "{message}"
         );
 
-        // Nothing was created: a column of the "domain" has no type to take.
-        refused(&db, family, "CREATE TABLE uses_domain (id INT, qty positive_int)");
-        // The clean-up half of a script still runs.
+        ok(&db, family, "CREATE TABLE uses_domain (id INT, qty positive_int)");
+        ok(&db, family, "INSERT INTO uses_domain VALUES (1, 10)");
+        let bad = refused(&db, family, "INSERT INTO uses_domain VALUES (2, -5)");
+        assert!(!bad.is_empty(), "CHECK(VALUE > 0) must reject -5");
+
+        ok(&db, family, "DROP DOMAIN positive_int");
         ok(&db, family, "DROP DOMAIN IF EXISTS positive_int");
         let message = refused(&db, family, "DROP DOMAIN positive_int");
         assert!(
@@ -150,11 +146,16 @@ fn create_domain_and_create_tablespace_are_refused_and_say_why() {
 }
 
 #[tokio::test]
-async fn over_the_wire_the_refusals_are_0a000_and_reindex_answers() {
+async fn over_the_wire_domains_work_tablespace_is_0a000_and_reindex_answers() {
     let server = serve(setup(FIXTURE)).await;
     let (client, task) = connect(&server).await;
-    let (code, message) = wire_refused(&client, "CREATE DOMAIN positive_int AS INT CHECK (VALUE > 0)").await;
-    assert_eq!(code, "0A000", "{message}");
+    wire_ok(&client, "CREATE DOMAIN positive_int AS INT CHECK (VALUE > 0)").await;
+    let (code, message) = wire_refused(&client, "SELECT (-1)::positive_int").await;
+    assert_eq!(code, "23514", "{message}");
+    assert_eq!(
+        wire_rows(&client, "SELECT (7)::positive_int::text").await,
+        vec![vec!["7"]]
+    );
     let (code, message) = wire_refused(&client, "CREATE TABLESPACE fast LOCATION '/mnt/ssd'").await;
     assert_eq!(code, "0A000", "{message}");
     wire_ok(&client, "REINDEX TABLE t").await;

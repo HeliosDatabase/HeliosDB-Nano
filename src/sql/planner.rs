@@ -2662,9 +2662,16 @@ impl<'a> Planner<'a> {
                 })
             }
             Statement::Execute { name, parameters, .. } => {
+                let name_str = name.to_string();
+                if let Some(decoded) =
+                    super::pg_frontend::stmt::decode_marker_statement(&name_str, &parameters)
+                {
+                    let pg_plan = decoded.map_err(Error::sql_parse)?;
+                    return self.plan_pg_utility_ddl(pg_plan);
+                }
                 let params: Result<Vec<LogicalExpr>> = parameters.iter().map(|e| self.expr_to_logical(e)).collect();
                 Ok(LogicalPlan::Execute {
-                    name: name.to_string(),
+                    name: name_str,
                     parameters: params?,
                 })
             }
@@ -2916,11 +2923,22 @@ impl<'a> Planner<'a> {
                             labels,
                         })
                     }
-                    other => Err(Error::query_execution(format!(
-                        "CREATE TYPE {normalised} — only AS ENUM is supported \
-                         (got representation: {other:?}). Composite, range, \
-                         and domain types are not yet implemented."
-                    ))),
+                    UserDefinedTypeRepresentation::Composite { attributes } => {
+                        let fields = attributes
+                            .into_iter()
+                            .map(|attr| super::pg_frontend::stmt::PgCompositeFieldSpec {
+                                name: Self::normalize_ident(&attr.name),
+                                type_sql: attr.data_type.to_string(),
+                                collation: attr.collation.map(|c| Self::normalize_nontable_name(&c)),
+                            })
+                            .collect();
+                        Ok(LogicalPlan::PgUtilityDdl(
+                            super::pg_frontend::stmt::PgUtilityDdlPlan::CreateType {
+                                name: normalised,
+                                spec: super::pg_frontend::stmt::PgTypeCreateSpec::Composite { fields },
+                            },
+                        ))
+                    }
                 }
             }
             // `CREATE ROLE <name> [WITH] <options…>`. Also the destination of
@@ -7349,6 +7367,42 @@ impl<'a> Planner<'a> {
                         args: vec![self.expr_to_logical(left)?, self.expr_to_logical(right)?],
                     });
                 }
+                let custom_pg_sym: Option<&str> = match op {
+                    SqlBinaryOp::PGStartsWith => Some("^@"),
+                    SqlBinaryOp::HashMinus => Some("#-"),
+                    SqlBinaryOp::AtQuestion => Some("@?"),
+                    SqlBinaryOp::BitwiseAnd => Some("&"),
+                    SqlBinaryOp::BitwiseOr => Some("|"),
+                    SqlBinaryOp::BitwiseXor | SqlBinaryOp::PGBitwiseXor => Some("#"),
+                    SqlBinaryOp::PGBitwiseShiftLeft => Some("<<"),
+                    SqlBinaryOp::PGBitwiseShiftRight => Some(">>"),
+                    SqlBinaryOp::PGExp => Some("^"),
+                    SqlBinaryOp::PGOverlap => Some("&&"),
+                    SqlBinaryOp::PGCustomBinaryOperator(parts) => {
+                        let sym = parts.last().map(String::as_str).unwrap_or("");
+                        if !sym.is_empty() && !matches!(sym, "<->" | "<=>" | "<#>") {
+                            Some(sym)
+                        } else {
+                            None
+                        }
+                    }
+                    SqlBinaryOp::Custom(op_str)
+                        if !matches!(op_str.as_str(), "<->" | "<=>" | "<#>") =>
+                    {
+                        Some(op_str.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(op_sym) = custom_pg_sym {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__pg_op".to_string(),
+                        args: vec![
+                            LogicalExpr::Literal(Value::String(op_sym.to_string())),
+                            self.expr_to_logical(left)?,
+                            self.expr_to_logical(right)?,
+                        ],
+                    });
+                }
                 let logical_op = self.sql_binary_op_to_logical(op)?;
                 let is_cmp = matches!(
                     logical_op,
@@ -7390,6 +7444,36 @@ impl<'a> Planner<'a> {
 
             Expr::UnaryOp { op, expr } => {
                 let logical_expr = self.expr_to_logical(expr)?;
+                match op {
+                    SqlUnaryOp::PGSquareRoot => {
+                        return Ok(LogicalExpr::ScalarFunction {
+                            fun: "sqrt".to_string(),
+                            args: vec![logical_expr],
+                        });
+                    }
+                    SqlUnaryOp::PGCubeRoot => {
+                        return Ok(LogicalExpr::ScalarFunction {
+                            fun: "cbrt".to_string(),
+                            args: vec![logical_expr],
+                        });
+                    }
+                    SqlUnaryOp::PGAbs => {
+                        return Ok(LogicalExpr::ScalarFunction {
+                            fun: "abs".to_string(),
+                            args: vec![logical_expr],
+                        });
+                    }
+                    SqlUnaryOp::PGBitwiseNot => {
+                        return Ok(LogicalExpr::ScalarFunction {
+                            fun: "__pg_unary_op".to_string(),
+                            args: vec![
+                                LogicalExpr::Literal(Value::String("~".to_string())),
+                                logical_expr,
+                            ],
+                        });
+                    }
+                    _ => {}
+                }
                 let logical_op = self.sql_unary_op_to_logical(op)?;
 
                 Ok(LogicalExpr::UnaryExpr {
@@ -7791,6 +7875,9 @@ impl<'a> Planner<'a> {
                         });
                     }
                 }
+                if let Some(wrapped) = self.wrap_domain_cast_if_registered(data_type, logical_expr.clone())? {
+                    return Ok(wrapped);
+                }
                 Ok(LogicalExpr::Cast {
                     expr: Box::new(logical_expr),
                     data_type: target_type,
@@ -7967,10 +8054,14 @@ impl<'a> Planner<'a> {
                     });
                 }
                 let dt = self.sql_data_type_to_data_type(data_type)?;
-                Ok(LogicalExpr::Cast {
+                let base_cast = LogicalExpr::Cast {
                     expr: Box::new(LogicalExpr::Literal(Value::String(value.clone()))),
                     data_type: dt,
-                })
+                };
+                if let Some(wrapped) = self.wrap_domain_cast_if_registered(data_type, LogicalExpr::Literal(Value::String(value.clone())))? {
+                    return Ok(wrapped);
+                }
+                Ok(base_cast)
             }
 
             // Quirk D from the dashboard cutover: SQL-standard
@@ -8031,6 +8122,44 @@ impl<'a> Planner<'a> {
             } => Ok(LogicalExpr::ScalarFunction {
                 fun: "ceil".to_string(),
                 args: vec![self.expr_to_logical(inner)?],
+            }),
+
+            Expr::Collate { expr, collation } => Ok(LogicalExpr::ScalarFunction {
+                fun: "__pg_collate".to_string(),
+                args: vec![
+                    self.expr_to_logical(expr)?,
+                    LogicalExpr::Literal(Value::String(collation.to_string())),
+                ],
+            }),
+            Expr::AtTimeZone { timestamp, time_zone } => Ok(LogicalExpr::ScalarFunction {
+                fun: "__pg_at_time_zone".to_string(),
+                args: vec![
+                    self.expr_to_logical(timestamp)?,
+                    self.expr_to_logical(time_zone)?,
+                ],
+            }),
+            Expr::Overlay {
+                expr,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                let mut args = vec![
+                    self.expr_to_logical(expr)?,
+                    self.expr_to_logical(overlay_what)?,
+                    self.expr_to_logical(overlay_from)?,
+                ];
+                if let Some(count) = overlay_for {
+                    args.push(self.expr_to_logical(count)?);
+                }
+                Ok(LogicalExpr::ScalarFunction {
+                    fun: "__pg_overlay".to_string(),
+                    args,
+                })
+            }
+            Expr::Position { expr, r#in } => Ok(LogicalExpr::ScalarFunction {
+                fun: "strpos".to_string(),
+                args: vec![self.expr_to_logical(r#in)?, self.expr_to_logical(expr)?],
             }),
 
             _ => Err(Error::query_execution(format!(
@@ -8505,12 +8634,12 @@ impl<'a> Planner<'a> {
                 if let SqlDataType::Custom(object_name, _) = &col.data_type {
                     let raw_name = object_name.to_string();
                     let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
+                    let col_name = Self::normalize_ident(&col.name);
                     if let Some(labels) = catalog.get_enum_labels(&lookup_name)? {
-                        let col_name = Self::normalize_ident(&col.name);
                         let expression = LogicalExpr::InList {
                             expr: Box::new(LogicalExpr::Column {
                                 table: None,
-                                name: col_name,
+                                name: col_name.clone(),
                             }),
                             list: labels
                                 .into_iter()
@@ -8518,8 +8647,13 @@ impl<'a> Planner<'a> {
                                 .collect(),
                             negated: false,
                         };
-                        constraints.push(TableConstraint::Check { name: None, expression });
+                        let check_name = format!("__hdb_enum_check__{}__{}", lookup_name.to_ascii_lowercase(), col_name);
+                        constraints.push(TableConstraint::Check {
+                            name: Some(check_name),
+                            expression,
+                        });
                     }
+                    constraints.extend(self.domain_checks_for_column(&col.data_type, &col_name)?);
                 }
             }
         }
@@ -9212,6 +9346,17 @@ impl<'a> Planner<'a> {
                         _ => {}
                     }
                 }
+                if let Ok(domain_checks) = self.domain_checks_for_column(&column_def.data_type, &normalized_column) {
+                    for check in domain_checks {
+                        if let TableConstraint::Check { name, expression } = check {
+                            extras.push(LogicalPlan::AlterTableAddCheck {
+                                table_name: table_name.clone(),
+                                constraint_name: name,
+                                expression,
+                            });
+                        }
+                    }
+                }
                 if extras.is_empty() {
                     return Ok(add);
                 }
@@ -9376,6 +9521,52 @@ impl<'a> Planner<'a> {
                 constraint_name: name.value,
                 if_exists,
             }),
+            AlterTableOperation::EnableAlwaysRule { ref name }
+            | AlterTableOperation::EnableReplicaRule { ref name }
+            | AlterTableOperation::EnableRule { ref name }
+            | AlterTableOperation::DisableRule { ref name }
+            | AlterTableOperation::EnableAlwaysTrigger { ref name }
+            | AlterTableOperation::EnableReplicaTrigger { ref name }
+            | AlterTableOperation::EnableTrigger { ref name }
+            | AlterTableOperation::DisableTrigger { ref name } => {
+                use super::pg_frontend::stmt::{PgAlterTableOp, PgUtilityDdlPlan};
+                let target_name = Self::normalize_ident(name);
+                let pg_op = match operation {
+                    AlterTableOperation::EnableAlwaysRule { .. } => PgAlterTableOp::EnableRule {
+                        mode: 'A',
+                        rule_name: target_name,
+                    },
+                    AlterTableOperation::EnableReplicaRule { .. } => PgAlterTableOp::EnableRule {
+                        mode: 'R',
+                        rule_name: target_name,
+                    },
+                    AlterTableOperation::EnableRule { .. } => PgAlterTableOp::EnableRule {
+                        mode: 'O',
+                        rule_name: target_name,
+                    },
+                    AlterTableOperation::DisableRule { .. } => PgAlterTableOp::DisableRule(target_name),
+                    AlterTableOperation::EnableAlwaysTrigger { .. } => PgAlterTableOp::EnableTrigger {
+                        mode: 'A',
+                        target: target_name,
+                    },
+                    AlterTableOperation::EnableReplicaTrigger { .. } => PgAlterTableOp::EnableTrigger {
+                        mode: 'R',
+                        target: target_name,
+                    },
+                    AlterTableOperation::EnableTrigger { .. } => PgAlterTableOp::EnableTrigger {
+                        mode: 'O',
+                        target: target_name,
+                    },
+                    AlterTableOperation::DisableTrigger { .. } => PgAlterTableOp::DisableTrigger(target_name),
+                    _ => unreachable!(),
+                };
+                Ok(LogicalPlan::PgUtilityDdl(PgUtilityDdlPlan::AlterTablePg {
+                    table_name,
+                    if_exists: false,
+                    ops: vec![pg_op],
+                    standard_alter_sql: None,
+                }))
+            }
             // No plan: SQLSTATE 0A000, the form in SQL words.
             _ => Err(super::alter_column_plan::unsupported_operation(&operation)),
         }
@@ -9396,6 +9587,19 @@ impl<'a> Planner<'a> {
         let mut primary_key = false;
         let mut unique = false;
         let mut default = None;
+
+        if let (Some(catalog), SqlDataType::Custom(object_name, _)) = (self.catalog, &col.data_type) {
+            let raw_name = object_name.to_string();
+            let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
+            if let Ok(Some(domain)) = catalog.get_domain(&lookup_name) {
+                if domain.not_null {
+                    not_null = true;
+                }
+                if let Some(def_sql) = &domain.default_sql {
+                    default = Some(self.parse_scalar_expr_sql(def_sql)?);
+                }
+            }
+        }
         // `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY` — SQL-standard
         // equivalent of SERIAL. Treat it the same: the column is
         // auto-generated if the user omits the value at INSERT time.
@@ -9697,6 +9901,15 @@ impl<'a> Planner<'a> {
                             let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
                             if catalog.enum_type_exists(&lookup_name)? {
                                 return Ok(DataType::Text);
+                            }
+                            if let Some(domain) = catalog.get_domain(&lookup_name)? {
+                                return Ok(domain.base_type);
+                            }
+                            if let Some(ut) = catalog.get_user_type(&lookup_name)? {
+                                return Ok(match ut.kind {
+                                    crate::storage::pg_objects::UserTypeKind::Composite { .. } => DataType::Jsonb,
+                                    _ => DataType::Text,
+                                });
                             }
                         }
                         Err(Error::query_execution(format!(
@@ -11042,6 +11255,257 @@ fn regtype_label_to_oid(label: &str) -> i32 {
         "uuid" => 2950,
         "jsonb" => 3802,
         _ => 0,
+    }
+}
+
+impl Planner<'_> {
+    fn resolve_table_str(&self, raw: &str) -> String {
+        let on = Self::partition_object_name(raw)
+            .unwrap_or_else(|| sqlparser::ast::ObjectName(vec![sqlparser::ast::Ident::new(raw)]));
+        self.resolve_table_ref(&on)
+    }
+
+    fn plan_pg_utility_ddl(&self, mut pg_plan: super::pg_frontend::stmt::PgUtilityDdlPlan) -> Result<LogicalPlan> {
+        use super::pg_frontend::stmt::{PgAlterTableOp, PgUtilityDdlPlan as Pg};
+        match &mut pg_plan {
+            Pg::CreateRule { table_name, .. }
+            | Pg::DropRule { table_name, .. }
+            | Pg::CreateStatistics { table_name, .. } => {
+                *table_name = self.resolve_table_str(table_name);
+            }
+            Pg::CreatePublication { tables, .. } => {
+                for tbl in tables {
+                    *tbl = self.resolve_table_str(tbl);
+                }
+            }
+            Pg::AlterPublication {
+                add_tables,
+                drop_tables,
+                set_tables,
+                ..
+            } => {
+                for tbl in add_tables {
+                    *tbl = self.resolve_table_str(tbl);
+                }
+                for tbl in drop_tables {
+                    *tbl = self.resolve_table_str(tbl);
+                }
+                if let Some(st) = set_tables {
+                    for tbl in st {
+                        *tbl = self.resolve_table_str(tbl);
+                    }
+                }
+            }
+            Pg::LockTable { tables, .. } => {
+                for tbl in tables {
+                    *tbl = self.resolve_table_str(tbl);
+                }
+            }
+            Pg::Cluster {
+                table_name: Some(tbl), ..
+            } => {
+                *tbl = self.resolve_table_str(tbl);
+            }
+            Pg::AlterTablePg { table_name, ops, .. } => {
+                *table_name = self.resolve_table_str(table_name);
+                super::dict::reserved::refuse_engine_table_ddl(table_name, "ALTER TABLE")?;
+                for op in ops.iter_mut() {
+                    if let PgAlterTableOp::UnsupportedForm(label) = op {
+                        return Err(super::alter_column_plan::unsupported_form(label));
+                    }
+                    match op {
+                        PgAlterTableOp::Inherit(parent) | PgAlterTableOp::NoInherit(parent) => {
+                            *parent = self.resolve_table_str(parent);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Pg::AlterTablePg {
+                    standard_alter_sql, ..
+                } = &mut pg_plan
+                {
+                    if let Some(std_sql) = standard_alter_sql.take() {
+                        let stmt = super::Parser::new().parse_one(&std_sql)?;
+                        let std_plan = self.statement_to_plan(stmt)?;
+                        let mut combined = match std_plan {
+                            LogicalPlan::AlterTableMulti { operations } => operations,
+                            other => vec![other],
+                        };
+                        combined.push(LogicalPlan::PgUtilityDdl(pg_plan));
+                        return Ok(LogicalPlan::AlterTableMulti { operations: combined });
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(LogicalPlan::PgUtilityDdl(pg_plan))
+    }
+
+    fn parse_scalar_expr_sql(&self, expr_sql: &str) -> Result<LogicalExpr> {
+        let probe = format!("SELECT {expr_sql}");
+        let stmt = super::Parser::new().parse_one(&probe)?;
+        let Statement::Query(query) = stmt else {
+            return Err(Error::sql_parse("expected scalar expression"));
+        };
+        let SetExpr::Select(select) = *query.body else {
+            return Err(Error::sql_parse("expected scalar expression"));
+        };
+        let Some(sqlparser::ast::SelectItem::UnnamedExpr(expr)) = select.projection.into_iter().next() else {
+            return Err(Error::sql_parse("expected scalar expression"));
+        };
+        self.expr_to_logical(&expr)
+    }
+
+    fn wrap_domain_cast_if_registered(
+        &self,
+        data_type: &SqlDataType,
+        logical_expr: LogicalExpr,
+    ) -> Result<Option<LogicalExpr>> {
+        let (Some(catalog), SqlDataType::Custom(object_name, mods)) = (self.catalog, data_type) else {
+            return Ok(None);
+        };
+        if !mods.is_empty() {
+            return Ok(None);
+        }
+        let raw_name = object_name.to_string();
+        let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
+        let Some(domain) = catalog.get_domain(&lookup_name)? else {
+            return Ok(None);
+        };
+        let base_cast = LogicalExpr::Cast {
+            expr: Box::new(logical_expr),
+            data_type: domain.base_type,
+        };
+        let mut args = vec![
+            base_cast,
+            LogicalExpr::Literal(Value::String(domain.name)),
+            LogicalExpr::Literal(Value::Boolean(domain.not_null)),
+        ];
+        for (idx, check) in domain.checks.iter().enumerate() {
+            let check_logical = self.parse_scalar_expr_sql(&check.expr_sql)?;
+            let check_logical = substitute_domain_value_expr(check_logical, "value");
+            let json = serde_json::to_string(&check_logical)
+                .map_err(|e| Error::storage(format!("Domain check serialize error: {e}")))?;
+            let cname = check
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("check_{}", idx + 1));
+            args.push(LogicalExpr::Literal(Value::String(json)));
+            args.push(LogicalExpr::Literal(Value::String(cname)));
+        }
+        Ok(Some(LogicalExpr::ScalarFunction {
+            fun: "__pg_domain_enforce".to_string(),
+            args,
+        }))
+    }
+
+    fn domain_checks_for_column(&self, data_type: &SqlDataType, col_name: &str) -> Result<Vec<TableConstraint>> {
+        let (Some(catalog), SqlDataType::Custom(object_name, mods)) = (self.catalog, data_type) else {
+            return Ok(Vec::new());
+        };
+        if !mods.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw_name = object_name.to_string();
+        let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
+        let Some(domain) = catalog.get_domain(&lookup_name)? else {
+            return Ok(Vec::new());
+        };
+        let mut constraints = Vec::with_capacity(domain.checks.len());
+        for check in domain.checks {
+            let expr = self.parse_scalar_expr_sql(&check.expr_sql)?;
+            let rewritten = substitute_domain_value_expr(expr, col_name);
+            constraints.push(TableConstraint::Check {
+                name: check.name,
+                expression: rewritten,
+            });
+        }
+        Ok(constraints)
+    }
+}
+
+fn substitute_domain_value_expr(expr: LogicalExpr, target_col: &str) -> LogicalExpr {
+    match expr {
+        LogicalExpr::Column { table: None, name } if name.eq_ignore_ascii_case("value") => LogicalExpr::Column {
+            table: None,
+            name: target_col.to_string(),
+        },
+        LogicalExpr::BinaryExpr { left, op, right } => LogicalExpr::BinaryExpr {
+            left: Box::new(substitute_domain_value_expr(*left, target_col)),
+            op,
+            right: Box::new(substitute_domain_value_expr(*right, target_col)),
+        },
+        LogicalExpr::UnaryExpr { op, expr } => LogicalExpr::UnaryExpr {
+            op,
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+        },
+        LogicalExpr::ScalarFunction { fun, args } => LogicalExpr::ScalarFunction {
+            fun,
+            args: args
+                .into_iter()
+                .map(|a| substitute_domain_value_expr(a, target_col))
+                .collect(),
+        },
+        LogicalExpr::Case {
+            expr,
+            when_then,
+            else_result,
+        } => LogicalExpr::Case {
+            expr: expr.map(|e| Box::new(substitute_domain_value_expr(*e, target_col))),
+            when_then: when_then
+                .into_iter()
+                .map(|(w, t)| {
+                    (
+                        substitute_domain_value_expr(w, target_col),
+                        substitute_domain_value_expr(t, target_col),
+                    )
+                })
+                .collect(),
+            else_result: else_result.map(|e| Box::new(substitute_domain_value_expr(*e, target_col))),
+        },
+        LogicalExpr::Cast { expr, data_type } => LogicalExpr::Cast {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            data_type,
+        },
+        LogicalExpr::IsNull { expr, is_null } => LogicalExpr::IsNull {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            is_null,
+        },
+        LogicalExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => LogicalExpr::Between {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            low: Box::new(substitute_domain_value_expr(*low, target_col)),
+            high: Box::new(substitute_domain_value_expr(*high, target_col)),
+            negated,
+        },
+        LogicalExpr::InList { expr, list, negated } => LogicalExpr::InList {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            list: list
+                .into_iter()
+                .map(|e| substitute_domain_value_expr(e, target_col))
+                .collect(),
+            negated,
+        },
+        LogicalExpr::InSet { expr, values, negated } => LogicalExpr::InSet {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            values,
+            negated,
+        },
+        LogicalExpr::ArraySubscript { array, index } => LogicalExpr::ArraySubscript {
+            array: Box::new(substitute_domain_value_expr(*array, target_col)),
+            index: Box::new(substitute_domain_value_expr(*index, target_col)),
+        },
+        LogicalExpr::Tuple { items } => LogicalExpr::Tuple {
+            items: items
+                .into_iter()
+                .map(|i| substitute_domain_value_expr(i, target_col))
+                .collect(),
+        },
+        other => other,
     }
 }
 

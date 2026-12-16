@@ -700,6 +700,54 @@ impl<'a> Gate<'a> {
             // -- Types, schemas, databases, extensions --------------------------
             P::CreateEnumType { name, .. } => self.require_schema_create(name),
             P::DropEnumType { name, .. } => Err(not_owner("type", name)),
+            P::PgUtilityDdl(pg_plan) => {
+                use crate::sql::pg_frontend::stmt::PgUtilityDdlPlan as Pg;
+                match pg_plan {
+                    Pg::CreateType { name, .. } | Pg::CreateDomain { name, .. } => {
+                        self.require_schema_create(name)
+                    }
+                    Pg::CreateCollation { name, .. } => self.require_schema_create(name),
+                    Pg::CreateRule { table_name, .. }
+                    | Pg::DropRule { table_name, .. }
+                    | Pg::AlterTablePg { table_name, .. }
+                    | Pg::CreateStatistics { table_name, .. } => self.require_relation_owner(table_name),
+                    Pg::Cluster {
+                        table_name: Some(tbl), ..
+                    } => self.require_relation_owner(tbl),
+                    Pg::Cluster { table_name: None, .. } => self.require_superuser("cluster"),
+                    Pg::LockTable { .. } => Ok(()),
+                    Pg::AlterType { name, .. } | Pg::AlterDomain { name, .. } => {
+                        if self.superuser { Ok(()) } else { Err(not_owner("type", name)) }
+                    }
+                    Pg::DropTypes { names, .. } | Pg::DropDomains { names, .. } => {
+                        if self.superuser {
+                            Ok(())
+                        } else {
+                            Err(not_owner("type", names.first().map_or("", String::as_str)))
+                        }
+                    }
+                    Pg::AlterStatistics { name, .. } => {
+                        if self.superuser { Ok(()) } else { Err(not_owner("statistics", name)) }
+                    }
+                    Pg::DropStatistics { names, .. } => {
+                        if self.superuser {
+                            Ok(())
+                        } else {
+                            Err(not_owner("statistics", names.first().map_or("", String::as_str)))
+                        }
+                    }
+                    Pg::DropCollation { names, .. } => {
+                        if self.superuser {
+                            Ok(())
+                        } else {
+                            Err(not_owner("collation", names.first().map_or("", String::as_str)))
+                        }
+                    }
+                    Pg::CreatePublication { .. } => self.require_superuser("create publication"),
+                    Pg::AlterPublication { .. } => self.require_superuser("alter publication"),
+                    Pg::DropPublication { .. } => self.require_superuser("drop publication"),
+                }
+            }
             P::CreateSchema { name, .. } => {
                 // IF NOT EXISTS on a schema the role already owns is a no-op.
                 let already_own =

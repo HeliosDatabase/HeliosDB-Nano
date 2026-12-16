@@ -9,3 +9,13 @@
 //! - Wave 2 (`pg18-parser`): full PG 18 recursive-descent + Pratt parser.
 
 pub mod lexer_norm;
+pub mod stmt;
+
+#[cfg(feature = "pg18-parser")]
+pub mod ddl;
+#[cfg(feature = "pg18-parser")]
+pub mod keywords;
+#[cfg(feature = "pg18-parser")]
+pub mod lexer;
+#[cfg(feature = "pg18-parser")]
+pub mod pratt;

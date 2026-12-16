@@ -3102,6 +3102,7 @@ impl EmbeddedDatabase {
                 | sql::LogicalPlan::AlterTableAlterConstraintEnforcement { .. }
                 | sql::LogicalPlan::AlterTableDropConstraint { .. }
                 | sql::LogicalPlan::AlterTableMulti { .. }
+                | sql::LogicalPlan::PgUtilityDdl(_)
                 | sql::LogicalPlan::CreateIndex { .. }
                 // DROP INDEX must invalidate for the same reason CREATE INDEX
                 // does, and more urgently: a CACHED PLAN may contain an index
@@ -7192,11 +7193,6 @@ impl EmbeddedDatabase {
             return Ok(Some(count));
         }
 
-        // Round-2: PostgreSQL CREATE DOMAIN / DROP DOMAIN no-op.
-        if let Some(count) = self.try_handle_domain_ddl_statement(sql)? {
-            return Ok(Some(count));
-        }
-
         // Round-3: PostgreSQL ALTER TABLE/INDEX ATTACH/DETACH PARTITION no-op.
         if let Some(count) = self.try_handle_partition_attach_detach(sql)? {
             return Ok(Some(count));
@@ -7267,11 +7263,6 @@ impl EmbeddedDatabase {
 
         // Round-2: PostgreSQL REINDEX … no-op.
         if let Some(_count) = self.try_handle_reindex_statement(sql)? {
-            return Ok(Some((Vec::new(), Self::empty_result_schema())));
-        }
-
-        // Round-2: PostgreSQL CREATE DOMAIN / DROP DOMAIN no-op.
-        if let Some(_count) = self.try_handle_domain_ddl_statement(sql)? {
             return Ok(Some((Vec::new(), Self::empty_result_schema())));
         }
 
@@ -11639,7 +11630,30 @@ impl EmbeddedDatabase {
                 }
             }
         }
-        self.execute_alter_statement(operations, txn)
+        let mut std_ops = Vec::with_capacity(operations.len());
+        let mut pg_ops = Vec::new();
+        for op in operations {
+            match op {
+                sql::LogicalPlan::PgUtilityDdl(pg_plan) => pg_ops.push(pg_plan),
+                other => std_ops.push(other.clone()),
+            }
+        }
+        for pg_plan in &pg_ops {
+            if let sql::pg_frontend::stmt::PgUtilityDdlPlan::AlterTablePg { ops, .. } = pg_plan {
+                for pg_op in ops {
+                    if let sql::pg_frontend::stmt::PgAlterTableOp::UnsupportedForm(label) = pg_op {
+                        return Err(sql::alter_column_plan::unsupported_form(label));
+                    }
+                }
+            }
+        }
+        if !std_ops.is_empty() {
+            self.execute_alter_statement(&std_ops, txn)?;
+        }
+        for pg_plan in pg_ops {
+            sql::pg_ddl_exec::execute_with_storage(&self.storage, pg_plan)?;
+        }
+        Ok(0)
     }
 
     fn execute_create_table_plan(&self, plan: &sql::LogicalPlan, original_sql: Option<&str>) -> Result<u64> {
@@ -26089,9 +26103,6 @@ impl EmbeddedDatabase {
         if let Some(count) = self.try_handle_reindex_statement(sql)? {
             return Ok(count);
         }
-        if let Some(count) = self.try_handle_domain_ddl_statement(sql)? {
-            return Ok(count);
-        }
         if let Some(count) = self.try_handle_create_tablespace_statement(sql)? {
             return Ok(count);
         }
@@ -29529,11 +29540,6 @@ impl EmbeddedDatabase {
 
         // Round-2: PostgreSQL REINDEX … no-op.
         if let Some(_count) = self.try_handle_reindex_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Round-2: PostgreSQL CREATE DOMAIN / DROP DOMAIN no-op.
-        if let Some(_count) = self.try_handle_domain_ddl_statement(sql)? {
             return Ok(Vec::new());
         }
 

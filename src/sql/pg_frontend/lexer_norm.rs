@@ -614,6 +614,9 @@ fn prev_disallows_typed_literal(toks: &[Tok], idx: usize, sql: &str) -> bool {
                 | "INTO"
                 | "TABLE"
                 | "FROM"
+                | "OF"
+                | "SYSTEM"
+                | "AT"
         ),
         _ => false,
     }

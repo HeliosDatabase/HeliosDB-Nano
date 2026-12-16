@@ -616,13 +616,46 @@ impl Parser {
         // masked. That link is also the only one that injects a placeholder
         // into the text, so it is flagged and the placeholder is erased from
         // the AST right here, before anything outside `parse` can see it.
+        #[cfg(feature = "pg18-parser")]
+        if super::pg_frontend::ddl::is_eager_pg_ddl(&processed_sql) {
+            if let Some(statements) = super::pg_frontend::ddl::try_parse_pg_ddl(&processed_sql)? {
+                return Ok(statements);
+            }
+        }
+
+        // Work around sqlparser-0.53's PostgreSqlDialect `?` tokenizer bug
+        // (consume_and_return eats the trailing `-`/`#`/`|` of `?-`, `?#`, `?||`).
+        #[cfg(feature = "pg18-parser")]
+        let processed_sql = if processed_sql.contains("?-")
+            || processed_sql.contains("?#")
+            || processed_sql.contains("?||")
+        {
+            super::pg_frontend::pratt::rewrite_pg_syntax_for_compat(&processed_sql).unwrap_or(processed_sql)
+        } else {
+            processed_sql
+        };
+
         let mut statements = match SqlParser::parse_sql(&self.dialect, &processed_sql) {
             Ok(statements) => statements,
             Err(orig_err) => {
                 if let (_, Some(Err(shard_err))) = crate::shard::ddl::extract_create_shard_clause(&processed_sql) {
                     return Err(shard_err);
                 }
+                #[cfg(feature = "pg18-parser")]
+                if let Some(statements) = super::pg_frontend::ddl::try_parse_pg_ddl(&processed_sql)? {
+                    return Ok(statements);
+                }
                 let orig_msg = format!("Failed to parse SQL: {}", orig_err);
+                let pg_pratt_rewrite = || -> Option<String> {
+                    #[cfg(feature = "pg18-parser")]
+                    {
+                        super::pg_frontend::pratt::rewrite_pg_syntax_for_compat(&processed_sql)
+                    }
+                    #[cfg(not(feature = "pg18-parser"))]
+                    {
+                        None
+                    }
+                };
                 let rewritten = Self::rewrite_partition_syntax(&processed_sql)
                     .or_else(|| Self::rewrite_delete_returning(&processed_sql))
                     .or_else(|| Self::rewrite_drop_index_on(&processed_sql))
@@ -633,6 +666,7 @@ impl Parser {
                     .or_else(|| crate::generated_columns::rewrite_virtual(&processed_sql))
                     .or_else(|| super::quantified::rewrite_like_all(&processed_sql))
                     .or_else(|| super::table_func_args::rewrite_colon_assign_named_args(&processed_sql))
+                    .or_else(pg_pratt_rewrite)
                     .map(|s| (s, false))
                     .or_else(|| Self::rewrite_fk_default_referenced_columns(&processed_sql).map(|s| (s, true)));
                 match rewritten {
@@ -3151,6 +3185,24 @@ impl Parser {
 
         let rewrite_unquoted = |span: &str, out: &mut String| {
             let replaced = re.replace_all(span, |caps: &regex::Captures<'_>| {
+                let whole = caps.get(0).map_or("", |m| m.as_str());
+                let tail = caps
+                    .get(0)
+                    .and_then(|m| span.get(m.end()..))
+                    .unwrap_or("")
+                    .trim_start();
+                let tail_word = tail
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or("");
+                if whole.to_ascii_uppercase().contains("UNIQUE")
+                    || matches!(
+                        tail_word.to_ascii_uppercase().as_str(),
+                        "VALUE" | "ARRAY" | "OBJECT" | "SCALAR"
+                    )
+                {
+                    return whole.to_string();
+                }
                 let operand = &caps[1];
                 if caps.get(2).is_some() {
                     format!("(NOT json_valid({operand}))")

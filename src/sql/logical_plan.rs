@@ -527,16 +527,16 @@ pub enum LogicalPlan {
         labels: Vec<String>,
     },
 
-    /// `DROP TYPE <name>` — removes a registered enum type. Note that
-    /// tables created against this type retain their CHECK constraint
-    /// (we don't track usages back-pointers). `IF EXISTS` makes the
-    /// drop a no-op when the type isn't registered.
+    /// `DROP TYPE <name>` — removes a registered enum or custom user type.
     DropEnumType {
         /// Type name (already normalised).
         name: String,
         /// Silently succeed if the type isn't registered.
         if_exists: bool,
     },
+
+    /// PG 18 DDL/utility statement parsed by `pg_frontend::ddl`.
+    PgUtilityDdl(crate::sql::pg_frontend::stmt::PgUtilityDdlPlan),
 
     /// `CREATE SCHEMA [IF NOT EXISTS] <name>` — accepted as a namespace
     /// no-op. HeliosDB stores tables in a single flat namespace and lets
@@ -2708,6 +2708,7 @@ impl LogicalPlan {
             Self::TableFunction { .. } => "TableFunction",
             Self::AlterTableMulti { .. } => "AlterTableMulti",
             Self::AlterTableDropConstraint { .. } => "AlterTableDropConstraint",
+            Self::PgUtilityDdl(_) => "PgUtilityDdl",
             _ => "Other",
         }
     }
@@ -3243,6 +3244,7 @@ impl LogicalPlan {
             }
             LogicalPlan::CreateEnumType { .. }
             | LogicalPlan::DropEnumType { .. }
+            | LogicalPlan::PgUtilityDdl(_)
             | LogicalPlan::CreateSchema { .. }
             | LogicalPlan::DropSchema { .. }
             | LogicalPlan::DropRole { .. }

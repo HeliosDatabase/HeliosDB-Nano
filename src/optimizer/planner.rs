@@ -352,6 +352,7 @@ impl Planner {
             | LogicalPlan::DropSequence { .. }
             | LogicalPlan::CreateEnumType { .. }
             | LogicalPlan::DropEnumType { .. }
+            | LogicalPlan::PgUtilityDdl(_)
             | LogicalPlan::CreateSchema { .. }
             | LogicalPlan::DropSchema { .. }
             | LogicalPlan::DropRole { .. }

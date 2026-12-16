@@ -1187,6 +1187,10 @@ impl<'a> Executor<'a> {
         }
     }
 
+    pub(crate) fn storage_ref(&self) -> Option<&'a StorageEngine> {
+        self.storage
+    }
+
     pub(crate) fn recursive_scan_cache_active(&self) -> bool {
         self.recursive_base_scan_cache.borrow().is_some()
     }
@@ -7921,11 +7925,7 @@ impl<'a> Executor<'a> {
                 let storage = self
                     .storage
                     .ok_or_else(|| Error::query_execution("DROP TYPE requires storage context".to_string()))?;
-                let catalog = storage.catalog();
-                if !*if_exists && !catalog.enum_type_exists(name)? {
-                    return Err(Error::query_execution(format!("type \"{name}\" does not exist")));
-                }
-                catalog.drop_enum_type(name)?;
+                storage.catalog().drop_pg_type(name, *if_exists)?;
                 Ok(Box::new(
                     ScanOperator::new(
                         String::new(),
@@ -7937,6 +7937,7 @@ impl<'a> Executor<'a> {
                     .with_timeout(self.timeout_ctx()),
                 ))
             }
+            LogicalPlan::PgUtilityDdl(plan) => crate::sql::pg_ddl_exec::execute(self, plan),
             LogicalPlan::CreateExtension { name, if_not_exists } => handle_create_extension(self, name, *if_not_exists),
             LogicalPlan::DropExtension { .. } => {
                 // Not reachable from SQL today (sqlparser 0.53 doesn't

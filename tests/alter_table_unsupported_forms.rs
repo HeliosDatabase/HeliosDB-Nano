@@ -17,47 +17,62 @@
 mod ddl_forms_support;
 use ddl_forms_support::*;
 
-const FORMS: &[(&str, &str)] = &[
-    ("ALTER TABLE u CLUSTER ON u_v_idx", "CLUSTER ON"),
-    ("ALTER TABLE u SET WITHOUT CLUSTER", "SET WITHOUT CLUSTER"),
-    ("alter table u set without oids", "SET WITHOUT OIDS"),
-    ("ALTER TABLE u SET (fillfactor = 70)", "SET ( … )"),
-    ("ALTER TABLE u RESET (fillfactor)", "RESET ( … )"),
-    ("ALTER TABLE u REPLICA IDENTITY FULL", "REPLICA IDENTITY"),
-    ("ALTER TABLE u SET LOGGED", "SET LOGGED"),
-    ("ALTER TABLE IF EXISTS ONLY u SET UNLOGGED;", "SET UNLOGGED"),
+const SUPPORTED_PG_FORMS: &[&str] = &[
+    "ALTER TABLE u CLUSTER ON u_v_idx",
+    "ALTER TABLE u SET WITHOUT CLUSTER",
+    "alter table u set without oids",
+    "ALTER TABLE u SET (fillfactor = 70)",
+    "ALTER TABLE u RESET (fillfactor)",
+    "ALTER TABLE u REPLICA IDENTITY FULL",
+    "ALTER TABLE u SET LOGGED",
+    "ALTER TABLE IF EXISTS ONLY u SET UNLOGGED;",
+    "ALTER TABLE u INHERIT parent",
+    "ALTER TABLE u ADD COLUMN extra INT, SET LOGGED",
+];
+
+const UNSUPPORTED_FORMS: &[(&str, &str)] = &[
     ("ALTER TABLE u SET TABLESPACE fast", "SET TABLESPACE"),
-    ("ALTER TABLE u INHERIT parent", "INHERIT"),
-    ("ALTER TABLE u ADD COLUMN extra INT, SET LOGGED", "SET LOGGED"),
+    ("ALTER TABLE u SET ACCESS METHOD heap", "SET ACCESS METHOD"),
+    ("ALTER TABLE u OF my_type", "OF"),
+    ("ALTER TABLE u NOT OF", "NOT OF"),
+    ("ALTER TABLE u ADD COLUMN nope INT, SET TABLESPACE fast", "SET TABLESPACE"),
 ];
 
 const SETUP: &[&str] = &[
+    "CREATE TABLE parent (id INT PRIMARY KEY)",
     "CREATE TABLE u (id INT PRIMARY KEY, v TEXT)",
     "CREATE INDEX u_v_idx ON u (v)",
     "INSERT INTO u VALUES (1, 'a')",
 ];
 
 #[test]
-fn unsupported_table_forms_are_refused_by_name_and_change_nothing() {
+fn pg_table_forms_persist_and_unmodeled_forms_refuse_cleanly() {
     for family in FAMILIES {
         let db = setup(SETUP);
-        for (statement, form) in FORMS {
+        for statement in SUPPORTED_PG_FORMS {
+            ok(&db, family, statement);
+        }
+        // Check metadata persisted on catalog.
+        let opts = db.storage.catalog().get_table_options("u").unwrap();
+        assert_eq!(opts.replica_identity, 'f');
+        assert_eq!(opts.persistence, 'p'); // SET LOGGED in last statement
+
+        // Refused unmodeled forms must not partially apply earlier clauses.
+        for (statement, form) in UNSUPPORTED_FORMS {
             let message = refused(&db, family, statement);
             assert!(message.contains(form), "{statement}: {message}");
             assert!(message.contains("not supported"), "{statement}: {message}");
             assert!(!message.contains("Expected"), "{statement}: {message}");
             assert!(!message.contains('{'), "{statement}: {message}");
         }
-        // The clause list that held a refused form was not applied in part.
         assert_eq!(
             text_rows(
                 &db,
                 "SELECT column_name FROM information_schema.columns WHERE table_name = 'u' ORDER BY 1"
             ),
-            vec![vec!["id"], vec!["v"]]
+            vec![vec!["extra"], vec!["id"], vec!["v"]]
         );
-        // Forms that work are unaffected.
-        ok(&db, family, "ALTER TABLE u ADD COLUMN extra INT");
+        ok(&db, family, "ALTER TABLE u ADD COLUMN extra2 INT");
         ok(&db, family, "ALTER TABLE u RENAME TO u2");
     }
 }

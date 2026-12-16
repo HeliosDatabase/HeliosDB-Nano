@@ -1005,6 +1005,29 @@ impl Evaluator {
                     }
                 }
             }
+            "__pg_collate" => arg_values
+                .first()
+                .cloned()
+                .ok_or_else(|| Error::query_execution("__pg_collate requires an expression")),
+            "__pg_is_json" => crate::sql::pg_eval_helpers::eval_pg_is_json(&arg_values),
+            "__pg_overlay" => crate::sql::pg_eval_helpers::eval_pg_overlay(&arg_values),
+            "__pg_op" => crate::sql::pg_eval_helpers::eval_pg_custom_op(&arg_values),
+            "__pg_unary_op" => crate::sql::pg_eval_helpers::eval_pg_unary_op(&arg_values),
+            "__pg_at_time_zone" => {
+                let ts_static_type = args.first().and_then(|e| self.static_type_of(e));
+                crate::sql::pg_eval_helpers::eval_pg_at_time_zone(ts_static_type.as_ref(), &arg_values)
+            }
+            "__pg_domain_enforce" => crate::sql::pg_ddl_exec::eval_pg_domain_enforce(&arg_values),
+            "cbrt" => {
+                let [arg] = arg_values.as_slice() else {
+                    return Err(Error::query_execution("CBRT requires exactly one argument"));
+                };
+                if matches!(arg, Value::Null) {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Float8(self.value_to_f64(arg)?.cbrt()))
+                }
+            }
 
             // JSONB path query (basic support)
             "jsonb_path_query" => self.jsonb_path_query(&arg_values),

@@ -285,6 +285,31 @@ impl TypeInference for LogicalExpr {
                         Ok(DataType::Float8)
                     }
                     "strftime" => Ok(DataType::Text),
+                    "cbrt" => Ok(DataType::Float8),
+                    "__pg_is_json" => Ok(DataType::Boolean),
+                    "__pg_overlay" => Ok(DataType::Text),
+                    "__pg_collate" | "__pg_domain_enforce" => {
+                        args.first().map_or(Ok(DataType::Text), |a| a.infer_type(schema))
+                    }
+                    "__pg_unary_op" => args.get(1).map_or(Ok(DataType::Int8), |a| a.infer_type(schema)),
+                    "__pg_at_time_zone" => {
+                        match args.first().and_then(|a| a.infer_type(schema).ok()) {
+                            Some(DataType::Timestamptz) => Ok(DataType::Timestamp),
+                            _ => Ok(DataType::Timestamptz),
+                        }
+                    }
+                    "__pg_op" => {
+                        let op_name = match args.first() {
+                            Some(LogicalExpr::Literal(crate::Value::String(s))) => s.as_str(),
+                            _ => "",
+                        };
+                        match op_name {
+                            "^@" | "-|-" | "&<" | "&>" | "<<=" | ">>=" => Ok(DataType::Boolean),
+                            "#-" | "?-" => Ok(DataType::Jsonb),
+                            "@-@" | "##" => Ok(DataType::Float8),
+                            _ => Ok(DataType::Text),
+                        }
+                    }
                     "date_bin" | "pg_catalog.date_bin" => match args.get(1).and_then(|a| a.infer_type(schema).ok()) {
                         Some(DataType::Timestamp) => Ok(DataType::Timestamp),
                         _ => Ok(DataType::Timestamptz),
