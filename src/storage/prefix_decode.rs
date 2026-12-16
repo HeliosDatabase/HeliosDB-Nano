@@ -654,6 +654,11 @@ fn skip_value(cur: &mut ByteCursor<'_>) -> Option<()> {
             cur.take(len.checked_mul(4)?).map(|_| ())
         }
         19 => cur.take(32).map(|_| ()),
+        21 => {
+            cur.read_u8()?;
+            let len = cur.read_len()?;
+            cur.take(len).map(|_| ())
+        }
         // Chrono serde serializes NaiveDate, NaiveTime, and DateTime<Utc> as ISO-8601 strings (`[len: u64][utf8]`).
         11 | 12 | 13 => {
             let len = cur.read_len()?;
@@ -717,6 +722,13 @@ fn read_value(cur: &mut ByteCursor<'_>) -> Option<Value> {
             Some(Value::CasRef { hash })
         }
         20 => Some(Value::ColumnarRef),
+        21 => {
+            let tag = cur.read_u8()?;
+            let text = read_string(cur)?;
+            crate::pg_scalar::SharedPgScalar::from_tag_and_text(tag, &text)
+                .ok()
+                .map(Value::PgScalar)
+        }
         11 => {
             let s = read_string(cur)?;
             s.parse::<chrono::NaiveDate>().ok().map(Value::Date)

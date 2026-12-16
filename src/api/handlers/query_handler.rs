@@ -443,6 +443,7 @@ fn datatype_to_string(data_type: &DataType) -> String {
         DataType::TsVector => "tsvector".to_string(),
         DataType::TsQuery => "tsquery".to_string(),
         DataType::Array(inner) => format!("{}[]", datatype_to_string(inner)),
+        dt => dt.to_string().to_ascii_lowercase(),
     }
 }
 

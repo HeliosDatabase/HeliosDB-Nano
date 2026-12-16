@@ -1187,9 +1187,48 @@ impl<'a> Planner<'a> {
             "SERIAL" => Ok(DataType::Int4),
             "BIGSERIAL" => Ok(DataType::Int8),
             "SMALLSERIAL" => Ok(DataType::Int2),
-            _ => Err(Error::query_execution(format!("Unknown data type: {}", type_str))),
+            other => Self::parse_wave3_pg_data_type_inner(other)
+                .ok_or_else(|| Error::query_execution(format!("Unknown data type: {}", type_str))),
         }
     }
+
+    fn parse_wave3_pg_data_type_inner(upper_name: &str) -> Option<DataType> {
+    let bare = upper_name
+        .trim()
+        .strip_prefix("PG_CATALOG.")
+        .unwrap_or(upper_name.trim());
+    let unquoted = bare.trim_matches('"');
+    match unquoted {
+        "JSONPATH" => Some(DataType::Jsonpath),
+        "INT4RANGE" => Some(DataType::Int4Range),
+        "INT8RANGE" => Some(DataType::Int8Range),
+        "NUMRANGE" => Some(DataType::NumRange),
+        "TSRANGE" => Some(DataType::TsRange),
+        "TSTZRANGE" => Some(DataType::TstzRange),
+        "DATERANGE" => Some(DataType::DateRange),
+        "INT4MULTIRANGE" => Some(DataType::Int4Multirange),
+        "INT8MULTIRANGE" => Some(DataType::Int8Multirange),
+        "NUMMULTIRANGE" => Some(DataType::NumMultirange),
+        "TSMULTIRANGE" => Some(DataType::TsMultirange),
+        "TSTZMULTIRANGE" => Some(DataType::TstzMultirange),
+        "DATEMULTIRANGE" => Some(DataType::DateMultirange),
+        "INET" => Some(DataType::Inet),
+        "CIDR" => Some(DataType::Cidr),
+        "MACADDR" => Some(DataType::Macaddr),
+        "MACADDR8" => Some(DataType::Macaddr8),
+        "POINT" => Some(DataType::Point),
+        "LINE" => Some(DataType::Line),
+        "LSEG" => Some(DataType::Lseg),
+        "BOX" => Some(DataType::Box2D),
+        "PATH" => Some(DataType::GeoPath),
+        "POLYGON" => Some(DataType::Polygon),
+        "CIRCLE" => Some(DataType::Circle),
+        "OID" => Some(DataType::Oid),
+        "MONEY" => Some(DataType::Money),
+        "PG_LSN" => Some(DataType::PgLsn),
+        _ => None,
+    }
+}
 
     /// Normalise a single identifier per the PostgreSQL rule:
     ///   - unquoted identifier → lower-cased (`Foo` → `foo`)
@@ -9795,12 +9834,8 @@ impl<'a> Planner<'a> {
                     "SMALLSERIAL" => Ok(DataType::Int2), // SMALLSERIAL is Int2 with auto-increment
                     "TEXT" | "VARCHAR" | "BPCHAR" | "CHAR" => Ok(DataType::Text),
                     "\"CHAR\"" => Ok(DataType::Char(1)),
-                    "JSONPATH" | "INT4RANGE" | "INT8RANGE" | "NUMRANGE" | "TSRANGE" | "TSTZRANGE" | "DATERANGE"
-                    | "INT4MULTIRANGE" | "INT8MULTIRANGE" | "NUMMULTIRANGE" | "TSMULTIRANGE" | "TSTZMULTIRANGE"
-                    | "DATEMULTIRANGE" | "INET" | "CIDR" | "MACADDR" | "MACADDR8" | "MONEY" | "PG_LSN"
-                    | "XML" | "LINE" | "LSEG" | "BOX" | "POLYGON" | "CIRCLE" | "XID" | "XID8" | "CID"
-                    | "TID" => Ok(DataType::Text),
-                    "INT4" | "INTEGER" | "OID" => Ok(DataType::Int4),
+                    "XML" | "XID" | "XID8" | "CID" | "TID" => Ok(DataType::Text),
+                    "INT4" | "INTEGER" => Ok(DataType::Int4),
                     "INT8" | "BIGINT" => Ok(DataType::Int8),
                     "INT2" | "SMALLINT" => Ok(DataType::Int2),
                     "BOOL" | "BOOLEAN" => Ok(DataType::Boolean),
@@ -9829,17 +9864,7 @@ impl<'a> Planner<'a> {
                     // this function: no 63-byte truncation enforcement in
                     // this first pass.
                     "NAME" => Ok(DataType::Text),
-                    // Geometric POINT type (and, by the same Stage-1
-                    // simplification, PATH used by fixtures like `road`).
-                    // Stage 1 (this fix): round-trip through Nano's
-                    // canonical `(x,y)` textual form as TEXT so CREATE
-                    // TABLE POINT_TBL/person/road succeed and unblock
-                    // the large set of downstream fixture-dependent
-                    // files. Stage 2 (fast-follow, not in this pass):
-                    // a real DataType::Point with (f64,f64) storage and
-                    // operator support (`<->` etc), mirroring how
-                    // DataType::Vector(usize) was added.
-                    "POINT" | "PATH" => Ok(DataType::Text),
+                    // Wave 3 geometry types (`POINT`, `PATH`, etc. handled via `parse_wave3_pg_data_type` below).
                     // `VARBIT` — the SQL-standard alias for BIT VARYING.
                     // sqlparser 0.53 dispatches `BIT VARYING` to the dedicated
                     // `SqlDataType::BitVarying` variant (mapped to Text above),
@@ -9887,6 +9912,9 @@ impl<'a> Planner<'a> {
                     // through to format_type, which is what we want.
                     "REGTYPE" | "REGCLASS" | "REGROLE" | "REGNAMESPACE" | "REGOPER" | "REGOPERATOR" | "REGPROC"
                     | "REGPROCEDURE" | "REGCONFIG" | "REGDICTIONARY" => Ok(DataType::Text),
+                    other if Self::parse_wave3_pg_data_type_inner(other).is_some() => {
+                        Ok(Self::parse_wave3_pg_data_type_inner(other).unwrap_or(DataType::Text))
+                    }
                     _ => {
                         // KanttBan #20 (v3.31.0): unknown custom type
                         // might be a user-defined enum. Check the

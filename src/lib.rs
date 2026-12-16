@@ -305,6 +305,7 @@ pub mod replication;
 // the PostgreSQL wire's `in_hot_standby` and read guard); without an HA
 // feature a node is simply never in recovery. `replication::standby_posture`
 // re-exports it.
+pub mod pg_scalar;
 pub mod shard;
 pub mod standby_posture;
 
@@ -6081,6 +6082,7 @@ impl EmbeddedDatabase {
                     Value::Array(items) => items.len().saturating_mul(24),
                     Value::DictRef { .. } => 8,
                     Value::CasRef { .. } => 32,
+                    Value::PgScalar(s) => 32 + s.0.to_pg_text().len(),
                 };
                 total = total.saturating_add(payload);
                 if total > limit {

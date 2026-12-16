@@ -247,6 +247,7 @@ impl RecursiveTupleDedup {
             Value::DictRef { dict_id } => Self::fx_mix(Self::fx_mix(h, 18), u64::from(*dict_id)),
             Value::CasRef { hash } => Self::fx_bytes(Self::fx_mix(h, 19), hash),
             Value::ColumnarRef => Self::fx_mix(h, 20),
+            Value::PgScalar(s) => Self::fx_bytes(Self::fx_mix(h, 21), s.0.to_pg_text().as_bytes()),
         }
     }
 
@@ -599,6 +600,15 @@ pub(crate) fn coerce_literal_to_column_type(v: crate::Value, col_type: &crate::D
         // HDB-002: stored as the JSON token array, same as json/jsonb above.
         DataType::TsVector | DataType::TsQuery => matches!(v, Value::Json(_)).then_some(v),
         DataType::Array(_) => matches!(v, Value::Array(_)).then_some(v),
+        dt => match v {
+            Value::PgScalar(ref sc) if sc.0.data_type() == *dt => Some(v),
+            Value::String(ref s) if dt.is_pg_scalar_type() => {
+                crate::pg_scalar::PgScalar::parse_for_data_type(dt, s)
+                    .ok()
+                    .map(|sc| Value::PgScalar(crate::pg_scalar::SharedPgScalar::new(sc)))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -8695,6 +8705,7 @@ pub(crate) fn compare_values(a: &crate::Value, b: &crate::Value) -> std::cmp::Or
                     Value::CasRef { .. } => 18,
                     Value::ColumnarRef => 19,
                     Value::Interval(_) => 20, // Interval type
+                    Value::PgScalar(_) => 21,
                 }
             }
             type_priority(a).cmp(&type_priority(b))

@@ -386,6 +386,7 @@ fn storage_filter_value_matches_type(data_type: &DataType, value: &Value) -> boo
         // they accept exactly what json/jsonb accepts here.
         DataType::TsVector | DataType::TsQuery => matches!(value, Value::Json(_)),
         DataType::Array(_) => matches!(value, Value::Array(_)),
+        dt => matches!(value, Value::PgScalar(sc) if sc.0.data_type() == *dt),
     }
 }
 

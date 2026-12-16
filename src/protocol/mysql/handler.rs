@@ -218,6 +218,7 @@ impl ColumnType {
             Value::DictRef { .. } => ColumnType::LongLong,
             Value::CasRef { .. } => ColumnType::VarString,
             Value::ColumnarRef => ColumnType::VarString,
+            Value::PgScalar(_) => ColumnType::VarString,
         }
     }
 }
@@ -4498,6 +4499,7 @@ pub(crate) fn value_to_mysql_string(v: &Value) -> String {
         Value::DictRef { dict_id } => dict_id.to_string(),
         Value::CasRef { hash } => hex::encode(hash),
         Value::ColumnarRef => "<columnar>".to_string(),
+        Value::PgScalar(s) => s.0.to_pg_text(),
     }
 }
 

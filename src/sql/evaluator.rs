@@ -557,8 +557,45 @@ impl Evaluator {
                 {
                     return self.evaluate_tuple_compare(l_items, op, r_items, tuple);
                 }
+                let explicit_collation = if matches!(
+                    op,
+                    super::BinaryOperator::Eq
+                        | super::BinaryOperator::NotEq
+                        | super::BinaryOperator::Lt
+                        | super::BinaryOperator::LtEq
+                        | super::BinaryOperator::Gt
+                        | super::BinaryOperator::GtEq
+                ) {
+                    crate::sql::collation::resolve_binary_expr_collation(
+                        crate::sql::collation::extract_explicit_collation(left),
+                        crate::sql::collation::extract_explicit_collation(right),
+                    )?
+                } else {
+                    None
+                };
                 let left_val = self.evaluate(left, tuple)?;
                 let right_val = self.evaluate(right, tuple)?;
+                if let Some(coll_name) = explicit_collation {
+                    if matches!(left_val, Value::Null) || matches!(right_val, Value::Null) {
+                        let _ = crate::sql::collation::resolve_collation_spec(coll_name)?;
+                        return Ok(Value::Null);
+                    }
+                    if let Some(ord) =
+                        crate::sql::collation::compare_values_collated(&left_val, &right_val, coll_name)?
+                    {
+                        use std::cmp::Ordering;
+                        let matched = match op {
+                            super::BinaryOperator::Eq => ord == Ordering::Equal,
+                            super::BinaryOperator::NotEq => ord != Ordering::Equal,
+                            super::BinaryOperator::Lt => ord == Ordering::Less,
+                            super::BinaryOperator::LtEq => ord != Ordering::Greater,
+                            super::BinaryOperator::Gt => ord == Ordering::Greater,
+                            super::BinaryOperator::GtEq => ord != Ordering::Less,
+                            _ => false,
+                        };
+                        return Ok(Value::Boolean(matched));
+                    }
+                }
                 self.evaluate_binary_op(&left_val, op, &right_val)
             }
 
@@ -1115,9 +1152,23 @@ impl Evaluator {
             "array_position" => self.array_position(&arg_values),
             "cardinality" => self.array_cardinality(&arg_values),
 
-            // String functions
-            "upper" => self.func_upper(&arg_values),
-            "lower" => self.func_lower(&arg_values),
+            // String functions (with PgScalar range/network overrides)
+            "upper" => {
+                if matches!(arg_values.first(), Some(Value::PgScalar(_))) {
+                    if let Some(v) = crate::pg_scalar::eval_scalar_function("upper", &arg_values)? {
+                        return Ok(v);
+                    }
+                }
+                self.func_upper(&arg_values)
+            }
+            "lower" => {
+                if matches!(arg_values.first(), Some(Value::PgScalar(_))) {
+                    if let Some(v) = crate::pg_scalar::eval_scalar_function("lower", &arg_values)? {
+                        return Ok(v);
+                    }
+                }
+                self.func_lower(&arg_values)
+            }
             "length" | "char_length" | "character_length" => self.func_length(&arg_values),
             "substr" | "substring" => self.func_substr(&arg_values),
             "trim" => self.func_trim(&arg_values, None),
@@ -1142,7 +1193,14 @@ impl Evaluator {
             "round" => self.func_round(&arg_values),
             "ceil" | "ceiling" => self.func_ceil(&arg_values),
             "floor" => self.func_floor(&arg_values),
-            "trunc" | "truncate" => self.func_trunc(&arg_values),
+            "trunc" | "truncate" => {
+                if matches!(arg_values.first(), Some(Value::PgScalar(_))) {
+                    if let Some(v) = crate::pg_scalar::eval_scalar_function("trunc", &arg_values)? {
+                        return Ok(v);
+                    }
+                }
+                self.func_trunc(&arg_values)
+            }
             "sqrt" => self.func_sqrt(&arg_values),
             "power" | "pow" => self.func_power(&arg_values),
             "mod" => self.func_mod(&arg_values),
@@ -1786,6 +1844,12 @@ impl Evaluator {
                 }
                 if let Some(res) = crate::sql::pg_compat_funcs::eval_pg_compat_function(fun_dispatch, &arg_values) {
                     return res;
+                }
+                if let Some(res) = crate::pg_scalar::eval_scalar_function(
+                    fun_dispatch.strip_prefix("pg_catalog.").unwrap_or(fun_dispatch),
+                    &arg_values,
+                )? {
+                    return Ok(res);
                 }
                 // Registry keys are bare lowercase names with no schema and no
                 // signature (`FunctionRegistry::register_function`). Accept the
@@ -3496,6 +3560,7 @@ impl Evaluator {
                 Value::DictRef { dict_id } => serde_json::json!(format!("dict:{}", dict_id)),
                 Value::CasRef { hash } => serde_json::json!(format!("cas:{}", hex::encode(hash))),
                 Value::ColumnarRef => serde_json::json!("columnar_ref"),
+                Value::PgScalar(s) => serde_json::json!(s.0.to_pg_text()),
                 Value::Interval(iv) => serde_json::json!(format!("{} microseconds", iv)),
             };
 
@@ -3569,6 +3634,7 @@ impl Evaluator {
                 Value::DictRef { dict_id } => serde_json::json!(format!("dict:{}", dict_id)),
                 Value::CasRef { hash } => serde_json::json!(format!("cas:{}", hex::encode(hash))),
                 Value::ColumnarRef => serde_json::json!("columnar_ref"),
+                Value::PgScalar(s) => serde_json::json!(s.0.to_pg_text()),
                 Value::Interval(iv) => serde_json::json!(format!("{} microseconds", iv)),
             };
 
@@ -3842,13 +3908,48 @@ impl Evaluator {
             BinaryOperator::Or => Self::three_valued_or(left, right),
 
             // Arithmetic operators
-            BinaryOperator::Plus => self.arithmetic_add(left, right),
-            BinaryOperator::Minus => self.arithmetic_subtract(left, right),
-            BinaryOperator::Multiply => self.arithmetic_multiply(left, right),
+            BinaryOperator::Plus => {
+                if matches!(left, Value::Null) || matches!(right, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(v) = crate::pg_scalar::eval_arith('+', left, right)? {
+                        return Ok(v);
+                    }
+                }
+                self.arithmetic_add(left, right)
+            }
+            BinaryOperator::Minus => {
+                if matches!(left, Value::Null) || matches!(right, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(v) = crate::pg_scalar::eval_arith('-', left, right)? {
+                        return Ok(v);
+                    }
+                }
+                self.arithmetic_subtract(left, right)
+            }
+            BinaryOperator::Multiply => {
+                if matches!(left, Value::Null) || matches!(right, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(v) = crate::pg_scalar::eval_arith('*', left, right)? {
+                        return Ok(v);
+                    }
+                }
+                self.arithmetic_multiply(left, right)
+            }
             BinaryOperator::Divide => {
                 // SQL standard: NULL / x or x / NULL = NULL
                 if matches!(left, Value::Null) || matches!(right, Value::Null) {
                     return Ok(Value::Null);
+                }
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(v) = crate::pg_scalar::eval_arith('/', left, right)? {
+                        return Ok(v);
+                    }
                 }
                 // Check for division by zero
                 if self.is_zero(right) {
@@ -3857,8 +3958,15 @@ impl Evaluator {
                 self.arithmetic_divide(left, right)
             }
 
-            // Vector similarity operators
-            BinaryOperator::VectorL2Distance => self.vector_distance_op(left, right, crate::vector::l2_distance),
+            // Vector & geometry distance operators
+            BinaryOperator::VectorL2Distance => {
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(d) = crate::pg_scalar::eval_distance_op(left, right)? {
+                        return Ok(d);
+                    }
+                }
+                self.vector_distance_op(left, right, crate::vector::l2_distance)
+            }
             BinaryOperator::VectorCosineDistance => {
                 self.vector_distance_op(left, right, crate::vector::cosine_distance)
             }
@@ -3866,11 +3974,21 @@ impl Evaluator {
                 self.vector_distance_op(left, right, crate::vector::inner_product_distance)
             }
 
-            // JSONB operators
+            // JSONB / Range / Network / Geometry operators
             BinaryOperator::JsonGet => self.json_get_op(left, right, false),
             BinaryOperator::JsonGetText => self.json_get_op(left, right, true),
-            BinaryOperator::JsonContains => self.json_contains_op(left, right),
-            BinaryOperator::JsonContainedBy => self.json_contains_op(right, left),
+            BinaryOperator::JsonContains => {
+                if let Some(v) = crate::pg_scalar::eval_contains(left, right)? {
+                    return Ok(v);
+                }
+                self.json_contains_op(left, right)
+            }
+            BinaryOperator::JsonContainedBy => {
+                if let Some(v) = crate::pg_scalar::eval_contains(right, left)? {
+                    return Ok(v);
+                }
+                self.json_contains_op(right, left)
+            }
             BinaryOperator::JsonExists => self.json_exists_op(left, right, false),
             BinaryOperator::JsonExistsAny => self.json_exists_op(left, right, true),
             BinaryOperator::JsonExistsAll => self.json_exists_all_op(left, right),
@@ -3884,10 +4002,18 @@ impl Evaluator {
             BinaryOperator::StringConcat => self.string_concat_op(left, right),
 
             // Full-text search match (tsvector @@ tsquery) or JSONB path match (jsonb @@ jsonpath)
-            BinaryOperator::TsMatch => match left {
-                Value::Json(_) => self.jsonb_path_match(&[left.clone(), right.clone()]),
-                _ => Self::evaluate_ts_match(left, right),
-            },
+            BinaryOperator::TsMatch => {
+                if matches!(left, Value::Json(_))
+                    || matches!(
+                        right,
+                        Value::PgScalar(sc) if matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Jsonpath(_))
+                    )
+                {
+                    self.jsonb_path_match(&[left.clone(), right.clone()])
+                } else {
+                    Self::evaluate_ts_match(left, right)
+                }
+            }
 
             // String pattern matching (LIKE)
             BinaryOperator::Like => self.like_op(left, right, false),
@@ -4114,6 +4240,11 @@ impl Evaluator {
         // (NaN greatest, `NaN = NaN` true, ±Infinity vs finite). Fires only when
         // a special Numeric participates; finite comparisons fall through.
         if let Some(ord) = crate::sql::numeric_special::special_operator_cmp(left, right) {
+            return Ok(Value::Boolean(cmp(ord)));
+        }
+
+        if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+            let ord = crate::pg_scalar::cmp_pg_scalar_values(left, right)?;
             return Ok(Value::Boolean(cmp(ord)));
         }
 
@@ -5953,6 +6084,12 @@ impl Evaluator {
             return Ok(Value::Null);
         }
 
+        if target_type.is_pg_scalar_type() || matches!(value, Value::PgScalar(_)) {
+            if let Some(converted) = crate::pg_scalar::cast_pg_scalar(&value, target_type)? {
+                return Ok(converted);
+            }
+        }
+
         match target_type {
             DataType::Boolean => match value {
                 Value::Boolean(b) => Ok(Value::Boolean(b)),
@@ -6424,6 +6561,17 @@ impl Evaluator {
                     value, target_type
                 ))),
             },
+            other if other.is_pg_scalar_type() => crate::pg_scalar::cast_pg_scalar(&value, other)?
+                .ok_or_else(|| {
+                    Error::sql_state(
+                        "42846",
+                        format!("cannot cast type {} to {}", value.data_type(), other),
+                    )
+                }),
+            other => Err(Error::query_execution(format!(
+                "Cannot cast {:?} to {:?}",
+                value, other
+            ))),
         }
     }
 
@@ -6635,6 +6783,10 @@ impl Evaluator {
         if let Some(ord) = crate::sql::numeric_special::special_operator_cmp(left, right) {
             return ord == std::cmp::Ordering::Equal;
         }
+        if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+            return crate::pg_scalar::cmp_pg_scalar_values(left, right)
+                .is_ok_and(|ord| ord == std::cmp::Ordering::Equal);
+        }
         match (left, right) {
             // Exact matches
             (Value::Int2(a), Value::Int2(b)) => a == b,
@@ -6812,6 +6964,7 @@ impl Evaluator {
             Value::DictRef { dict_id } => format!("<dict:{}>", dict_id),
             Value::CasRef { hash } => format!("<cas:{}>", hex::encode(&hash[..8])),
             Value::ColumnarRef => "<columnar>".to_string(),
+            Value::PgScalar(s) => s.0.to_pg_text(),
         }
     }
 
@@ -8800,6 +8953,7 @@ pub(crate) fn pg_type_name_of_datatype(data_type: &DataType) -> String {
         DataType::Vector(_) => "vector".to_string(),
         DataType::TsVector => "tsvector".to_string(),
         DataType::TsQuery => "tsquery".to_string(),
+        dt => dt.to_string().to_ascii_lowercase(),
     }
 }
 
@@ -8852,6 +9006,7 @@ pub(crate) fn pg_type_name_of_value(value: &Value) -> Option<String> {
             format!("{elem}[]")
         }
         Value::Vector(_) => "vector".to_string(),
+        Value::PgScalar(s) => s.0.data_type().to_string().to_ascii_lowercase(),
         Value::DictRef { .. } | Value::CasRef { .. } | Value::ColumnarRef => return None,
     };
     Some(name)

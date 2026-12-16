@@ -441,6 +441,11 @@ pub fn value_to_sql_literal(value: &Value) -> String {
         Value::DictRef { dict_id } => format!("'dict:{}'", dict_id),
         Value::CasRef { hash } => format!("E'\\\\x{}'", hex::encode(hash)),
         Value::ColumnarRef => "NULL".to_string(), // Placeholder
+        Value::PgScalar(s) => format!(
+            "{}::{}",
+            quoted(&s.0.to_pg_text()),
+            s.0.data_type().to_string().to_ascii_lowercase()
+        ),
     }
 }
 

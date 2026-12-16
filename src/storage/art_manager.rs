@@ -3331,6 +3331,7 @@ impl ArtIndexManager {
                 // The actual value should be resolved before indexing
                 key.extend_from_slice(b"columnar_ref");
             }
+            Value::PgScalar(s) => Self::extend_maybe_escaped(key, s.0.to_pg_text().as_bytes(), escape),
             Value::Interval(iv) => key.extend_from_slice(&iv.to_be_bytes()), // Encode interval microseconds
         }
     }

@@ -1164,6 +1164,14 @@ impl SortOperator {
         // R3.5 item 1: resolve sort-key column refs to positional indices once
         // instead of a per-comparison linear schema scan.
         let exprs: Vec<crate::sql::LogicalExpr> = exprs.into_iter().map(|e| evaluator.bind(e)).collect();
+        let sort_collations: Vec<Option<crate::sql::collation::CollationSpec>> = exprs
+            .iter()
+            .map(|e| {
+                crate::sql::collation::extract_explicit_collation(e)
+                    .map(crate::sql::collation::resolve_collation_spec)
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // R3.5 item 2: decorate-sort-undecorate. Evaluate each sort key ONCE
         // per row during materialization (like TopKOperator) instead of
@@ -1207,7 +1215,12 @@ impl SortOperator {
         decorated.sort_by(|(key_a, _), (key_b, _)| {
             use std::cmp::Ordering;
             for (i, (val_a, val_b)) in key_a.iter().zip(key_b.iter()).enumerate() {
-                let cmp = compare_values(val_a, val_b);
+                let cmp = match (sort_collations.get(i).and_then(|c| c.as_ref()), val_a, val_b) {
+                    (Some(spec), crate::Value::String(sa), crate::Value::String(sb)) => {
+                        crate::sql::collation::cmp_with_spec(sa, sb, spec)
+                    }
+                    _ => compare_values(val_a, val_b),
+                };
 
                 // Apply ascending/descending
                 let cmp = if asc.get(i).copied().unwrap_or(true) {

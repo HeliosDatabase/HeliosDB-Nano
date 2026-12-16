@@ -584,40 +584,99 @@ fn is_non_expr_ending_keyword(upper: &str) -> bool {
     )
 }
 
-fn prev_disallows_typed_literal(toks: &[Tok], idx: usize, sql: &str) -> bool {
+fn prev_disallows_typed_literal(toks: &[Tok], idx: usize, candidate_idx: usize, sql: &str) -> bool {
     let Some(&prev) = idx.checked_sub(1).and_then(|k| toks.get(k)) else {
         return false;
     };
     match prev.kind {
-        TokKind::DoubleColon | TokKind::Dot => true,
-        TokKind::Word => matches!(
-            prev.text(sql).to_ascii_uppercase().as_str(),
-            "CREATE"
-                | "ALTER"
-                | "DROP"
-                | "TYPE"
-                | "DOMAIN"
-                | "RETURNS"
-                | "CAST"
-                | "AS"
-                | "IS"
-                | "COLLATE"
-                | "CONSTRAINT"
-                | "OPTION"
-                | "OPTIONS"
-                | "LANGUAGE"
-                | "ENCODING"
-                | "FORMAT"
-                | "DELIMITER"
-                | "QUOTE"
-                | "ESCAPE"
-                | "INTO"
-                | "TABLE"
-                | "FROM"
-                | "OF"
-                | "SYSTEM"
-                | "AT"
-        ),
+        TokKind::DoubleColon
+        | TokKind::Dot
+        | TokKind::RParen
+        | TokKind::RBracket
+        | TokKind::StringLit
+        | TokKind::NumLit
+        | TokKind::DollarQuote
+        | TokKind::Param
+        | TokKind::QuotedIdent => true,
+        TokKind::Word => {
+            let prev_lower = prev.text(sql).to_ascii_lowercase();
+            if is_pg_builtin_single_type_lower(&prev_lower) {
+                return true;
+            }
+            let prev_upper = prev_lower.to_ascii_uppercase();
+            if matches!(
+                prev_upper.as_str(),
+                "CREATE"
+                    | "ALTER"
+                    | "DROP"
+                    | "TYPE"
+                    | "DOMAIN"
+                    | "RETURNS"
+                    | "CAST"
+                    | "AS"
+                    | "IS"
+                    | "COLLATE"
+                    | "CONSTRAINT"
+                    | "OPTION"
+                    | "OPTIONS"
+                    | "LANGUAGE"
+                    | "ENCODING"
+                    | "FORMAT"
+                    | "DELIMITER"
+                    | "QUOTE"
+                    | "ESCAPE"
+                    | "INTO"
+                    | "TABLE"
+                    | "FROM"
+                    | "OF"
+                    | "SYSTEM"
+                    | "AT"
+                    | "NESTED"
+                    | "EXISTS"
+                    | "PRECISION"
+                    | "VARYING"
+                    | "ZONE"
+                    | "UTF8"
+                    | "WITHOUT"
+            ) {
+                return true;
+            }
+            if toks
+                .get(candidate_idx)
+                .is_some_and(|t| t.kind == TokKind::Word && t.text(sql).eq_ignore_ascii_case("path"))
+            {
+                return !matches!(
+                    prev_upper.as_str(),
+                    "SELECT"
+                        | "DISTINCT"
+                        | "ALL"
+                        | "WHERE"
+                        | "AND"
+                        | "OR"
+                        | "NOT"
+                        | "WHEN"
+                        | "THEN"
+                        | "ELSE"
+                        | "CASE"
+                        | "VALUES"
+                        | "DEFAULT"
+                        | "LIMIT"
+                        | "OFFSET"
+                        | "HAVING"
+                        | "BY"
+                        | "ON"
+                        | "BETWEEN"
+                        | "SYMMETRIC"
+                        | "ASYMMETRIC"
+                        | "RETURNING"
+                        | "RETURN"
+                        | "PASSING"
+                        | "PLACING"
+                        | "FOR"
+                );
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -632,7 +691,7 @@ fn match_typed_literal(toks: &[Tok], mut idx: usize, sql: &str) -> Option<(usize
         idx += 2;
     }
 
-    if prev_disallows_typed_literal(toks, start_idx, sql) {
+    if prev_disallows_typed_literal(toks, start_idx, idx, sql) {
         return None;
     }
 
@@ -890,5 +949,26 @@ pub fn normalize_pg_tokens(sql: &str) -> Cow<'_, str> {
             buf.push_str(sql.get(copied..).unwrap_or_default());
             Cow::Owned(buf)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_pg_tokens;
+
+    #[test]
+    fn preserves_json_table_path_clauses_while_rewriting_typed_path_literal() {
+        let jt_sql = "SELECT * FROM JSON_TABLE((SELECT '[{\"id\":9}]'::jsonb), '$[*]' COLUMNS (id INT PATH '$.id', v VARCHAR(10) PATH '$.v', NESTED PATH '$.a[*]' COLUMNS (x TEXT PATH '$'))) AS jt";
+        let jt_norm = normalize_pg_tokens(jt_sql);
+        assert_eq!(jt_norm.as_ref(), jt_sql);
+
+        let custom_col = "SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (c custom_type PATH '$.c'))";
+        assert_eq!(normalize_pg_tokens(custom_col).as_ref(), custom_col);
+
+        let typed_lit = "SELECT path '((0,0),(1,1))'";
+        assert_eq!(
+            normalize_pg_tokens(typed_lit).as_ref(),
+            "SELECT CAST('((0,0),(1,1))' AS path)"
+        );
     }
 }

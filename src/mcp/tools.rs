@@ -1392,6 +1392,7 @@ pub(crate) fn value_to_json(v: &Value) -> JsonValue {
         Value::DictRef { dict_id } => json!({ "dict_id": dict_id }),
         Value::CasRef { hash } => json!({ "cas_ref": hex::encode(hash) }),
         Value::ColumnarRef => JsonValue::String("<columnar_ref>".to_string()),
+        Value::PgScalar(s) => JsonValue::String(s.0.to_pg_text()),
     }
 }
 

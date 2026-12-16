@@ -280,6 +280,9 @@ pub fn eval_pg_custom_op(args: &[Value]) -> Result<Value> {
     if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
         return Ok(Value::Null);
     }
+    if let Some(res) = crate::pg_scalar::eval_custom_op(op.as_str(), lhs, rhs)? {
+        return Ok(res);
+    }
 
     match op.as_str() {
         "^@" => {
@@ -426,6 +429,9 @@ pub fn eval_pg_unary_op(args: &[Value]) -> Result<Value> {
     };
     if matches!(arg, Value::Null) {
         return Ok(Value::Null);
+    }
+    if let Some(res) = crate::pg_scalar::eval_unary_op(op.as_str(), arg)? {
+        return Ok(res);
     }
     match (op.as_str(), arg) {
         ("~", Value::Int2(n)) => Ok(Value::Int2(!*n)),

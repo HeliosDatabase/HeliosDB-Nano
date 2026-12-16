@@ -76,6 +76,7 @@ pub fn plain_text(value: &Value) -> String {
         Value::DictRef { dict_id } => format!("<dict:{dict_id}>"),
         Value::CasRef { hash } => format!("<cas:{}>", hex(hash.get(..8).unwrap_or(&[]))),
         Value::ColumnarRef => "<columnar>".to_string(),
+        Value::PgScalar(s) => s.0.to_pg_text(),
     }
 }
 

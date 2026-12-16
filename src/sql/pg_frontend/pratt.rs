@@ -126,7 +126,26 @@ fn quote_sql_str(s: &str) -> String {
 fn is_custom_pg_lowered_op(op: &str) -> bool {
     matches!(
         op,
-        "^@" | "#-" | "?-" | "?#" | "?-|" | "?||" | "@-@" | "##" | "-|-" | "&<" | "&>" | "<<=" | ">>="
+        "^@"
+            | "#-"
+            | "?-"
+            | "?#"
+            | "?-|"
+            | "?||"
+            | "@-@"
+            | "##"
+            | "-|-"
+            | "&<"
+            | "&>"
+            | "<<="
+            | ">>="
+            | "<<|"
+            | ">>|"
+            | "|>>"
+            | "&<|"
+            | "|>&"
+            | "<^"
+            | ">^"
     )
 }
 
@@ -145,6 +164,11 @@ fn sql_needs_pg_expr_rewrite(sql: &str) -> bool {
         || sql.contains("&>")
         || sql.contains("<<=")
         || sql.contains(">>=")
+        || sql.contains("<<|")
+        || sql.contains(">>|")
+        || sql.contains("|>>")
+        || sql.contains("<^")
+        || sql.contains(">^")
         || sql.to_ascii_uppercase().contains("JSON")
         || sql.to_ascii_uppercase().contains("COLLATE")
 }

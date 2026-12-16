@@ -617,6 +617,7 @@ impl TableZoneMap {
             Value::DictRef { .. } => 4,
             Value::CasRef { .. } => 32,
             Value::ColumnarRef => 1,
+            Value::PgScalar(s) => 16 + s.0.to_pg_text().len(),
             Value::Interval(_) => 16, // Interval contains months, days, microseconds
         }
     }

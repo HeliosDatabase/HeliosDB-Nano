@@ -423,6 +423,7 @@ fn approx_value_bytes(val: &Value) -> u64 {
         Value::String(s) | Value::Json(s) => 24 + s.len() as u64,
         Value::Bytes(b) => 24 + b.len() as u64,
         Value::Vector(v) => 24 + (v.len() as u64).saturating_mul(4),
+        Value::PgScalar(s) => 32 + s.0.to_pg_text().len() as u64,
         Value::Array(items) => 24 + items.iter().map(approx_value_bytes).sum::<u64>(),
     }
 }

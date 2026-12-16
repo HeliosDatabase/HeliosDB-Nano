@@ -204,6 +204,11 @@ lru = "0.18"
 dashmap = "5.5"
 inventory = { version = "0.3", optional = true }
 
+# Pure-Rust Unicode / ICU collations (Wave 3 pg18-icu; zero C -sys deps)
+icu_locale_core = { version = "2.1.1", optional = true, default-features = false, features = ["alloc"] }
+icu_normalizer  = { version = "2.1.1", optional = true, default-features = false, features = ["compiled_data"] }
+icu_properties  = { version = "2.1.2", optional = true, default-features = false, features = ["compiled_data"] }
+
 # Arena allocation (RAG-native -- reduces per-request alloc churn)
 bumpalo = { version = "3", features = ["collections"] }
 # Tokenization for BM25 / hybrid search (RAG-native)
@@ -309,7 +314,7 @@ pg18-parity = [
 ]
 pg18-parser = []
 pg18-types = []
-pg18-icu = []
+pg18-icu = ["dep:icu_locale_core", "dep:icu_normalizer", "dep:icu_properties"]
 pg18-extensions = []
 geo-pure-rust = []
 # Lean embedded library profile (no server HA, tree-sitter grammars, or MCP endpoint).

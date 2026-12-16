@@ -19,6 +19,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use sqlparser::ast::{Expr as SqlExpr, Value as SqlValue};
 
 use crate::{Column, ColumnStorageMode, DataType, Error, Result, Schema, Tuple, Value};
+use crate::sql::jsonpath::{JsonPathArithOp, JsonPathUnaryOp};
 
 // ============================================================================
 // Lexical Scanner & Preprocessor
@@ -1836,6 +1837,11 @@ pub fn is_json_std_function(name_lower: &str) -> bool {
     infer_json_std_return_type(name_lower).is_some()
 }
 
+/// Validates SQL/JSON path syntax according to SQL:2023 / RFC 9535 rules.
+pub fn validate_jsonpath_syntax(path: &str) -> Result<()> {
+    crate::sql::jsonpath::validate_jsonpath_syntax(path)
+}
+
 // ============================================================================
 // SQL/JSON Path Parser & Evaluator
 // ============================================================================
@@ -1867,6 +1873,7 @@ enum PathMethod {
     Floor,
     Ceiling,
     Abs,
+    Keyvalue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1895,6 +1902,9 @@ enum PathRoot {
     Current,
     Var(String),
     Literal(JsonValue),
+    SubExpr(Box<JsonPathExpr>),
+    Unary(JsonPathUnaryOp, Box<JsonPathExpr>),
+    Binary(Box<JsonPathExpr>, JsonPathArithOp, Box<JsonPathExpr>),
 }
 
 #[derive(Debug, Clone)]
@@ -1929,6 +1939,11 @@ enum FilterExpr {
     StartsWith {
         left: JsonPathExpr,
         right: JsonPathExpr,
+    },
+    LikeRegex {
+        left: JsonPathExpr,
+        pattern: String,
+        flags: String,
     },
     PathTruth(JsonPathExpr),
 }
@@ -2008,7 +2023,7 @@ impl<'a> PathParser<'a> {
             has_paren
         };
         let is_not = self.peek() == Some(b'!') && self.src.get(self.pos..self.pos + 2) != Some("!=");
-        let body = if is_not || self.peek() == Some(b'(') || starts_exists_call {
+        let body = if is_not || starts_exists_call {
             let filter = self.parse_filter_or()?;
             self.skip_ws();
             if self.pos < self.bytes.len() {
@@ -2020,40 +2035,61 @@ impl<'a> PathParser<'a> {
             }
             JsonPathBody::Predicate(filter)
         } else {
-            let expr = self.parse_path_expr()?;
-            self.skip_ws();
-            if self.pos == self.bytes.len() {
-                JsonPathBody::Path(expr)
-            } else {
-                let tail = self.src.get(self.pos..).unwrap_or("");
-                let starts_cmp_or_logic = tail.starts_with("==")
-                    || tail.starts_with("!=")
-                    || tail.starts_with("<>")
-                    || tail.starts_with("<=")
-                    || tail.starts_with(">=")
-                    || tail.starts_with('<')
-                    || tail.starts_with('>')
-                    || tail.starts_with("&&")
-                    || tail.starts_with("||")
-                    || self.starts_with_ci_word("starts");
-                if starts_cmp_or_logic {
-                    self.pos = body_start;
-                    let filter = self.parse_filter_or()?;
+            match self.parse_path_expr() {
+                Ok(expr) => {
                     self.skip_ws();
-                    if self.pos < self.bytes.len() {
-                        return Err(Error::query_execution(format!(
-                            "Unexpected trailing characters in JSON path at offset {}: {:?}",
-                            self.pos,
-                            self.src.get(self.pos..).unwrap_or("")
-                        )));
+                    if self.pos == self.bytes.len() {
+                        JsonPathBody::Path(expr)
+                    } else {
+                        let tail = self.src.get(self.pos..).unwrap_or("");
+                        let starts_cmp_or_logic = tail.starts_with("==")
+                            || tail.starts_with("!=")
+                            || tail.starts_with("<>")
+                            || tail.starts_with("<=")
+                            || tail.starts_with(">=")
+                            || tail.starts_with('<')
+                            || tail.starts_with('>')
+                            || tail.starts_with("&&")
+                            || tail.starts_with("||")
+                            || self.starts_with_ci_word("starts")
+                            || self.starts_with_ci_word("like_regex");
+                        if starts_cmp_or_logic {
+                            self.pos = body_start;
+                            let filter = self.parse_filter_or()?;
+                            self.skip_ws();
+                            if self.pos < self.bytes.len() {
+                                return Err(Error::query_execution(format!(
+                                    "Unexpected trailing characters in JSON path at offset {}: {:?}",
+                                    self.pos,
+                                    self.src.get(self.pos..).unwrap_or("")
+                                )));
+                            }
+                            JsonPathBody::Predicate(filter)
+                        } else {
+                            return Err(Error::query_execution(format!(
+                                "Unexpected trailing characters in JSON path at offset {}: {:?}",
+                                self.pos,
+                                tail
+                            )));
+                        }
                     }
-                    JsonPathBody::Predicate(filter)
-                } else {
-                    return Err(Error::query_execution(format!(
-                        "Unexpected trailing characters in JSON path at offset {}: {:?}",
-                        self.pos,
-                        tail
-                    )));
+                }
+                Err(path_err) => {
+                    if self.src.as_bytes().get(body_start) == Some(&b'(') {
+                        self.pos = body_start;
+                        let filter = self.parse_filter_or()?;
+                        self.skip_ws();
+                        if self.pos < self.bytes.len() {
+                            return Err(Error::query_execution(format!(
+                                "Unexpected trailing characters in JSON path at offset {}: {:?}",
+                                self.pos,
+                                self.src.get(self.pos..).unwrap_or("")
+                            )));
+                        }
+                        JsonPathBody::Predicate(filter)
+                    } else {
+                        return Err(path_err);
+                    }
                 }
             }
         };
@@ -2188,6 +2224,72 @@ impl<'a> PathParser<'a> {
     }
 
     fn parse_path_expr(&mut self) -> Result<JsonPathExpr> {
+        self.parse_path_add()
+    }
+
+    fn parse_path_add(&mut self) -> Result<JsonPathExpr> {
+        let mut expr = self.parse_path_mul()?;
+        loop {
+            self.skip_ws();
+            let op = match self.peek() {
+                Some(b'+') => JsonPathArithOp::Add,
+                Some(b'-') => JsonPathArithOp::Sub,
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_path_mul()?;
+            expr = JsonPathExpr {
+                root: PathRoot::Binary(Box::new(expr), op, Box::new(rhs)),
+                steps: Vec::new(),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_path_mul(&mut self) -> Result<JsonPathExpr> {
+        let mut expr = self.parse_path_unary()?;
+        loop {
+            self.skip_ws();
+            let op = match self.peek() {
+                Some(b'*') => JsonPathArithOp::Mul,
+                Some(b'/') => JsonPathArithOp::Div,
+                Some(b'%') => JsonPathArithOp::Mod,
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_path_unary()?;
+            expr = JsonPathExpr {
+                root: PathRoot::Binary(Box::new(expr), op, Box::new(rhs)),
+                steps: Vec::new(),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_path_unary(&mut self) -> Result<JsonPathExpr> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'+') => {
+                self.pos += 1;
+                let inner = self.parse_path_unary()?;
+                Ok(JsonPathExpr {
+                    root: PathRoot::Unary(JsonPathUnaryOp::Plus, Box::new(inner)),
+                    steps: Vec::new(),
+                })
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                let inner = self.parse_path_unary()?;
+                Ok(JsonPathExpr {
+                    root: PathRoot::Unary(JsonPathUnaryOp::Minus, Box::new(inner)),
+                    steps: Vec::new(),
+                })
+            }
+            _ => self.parse_path_postfix(),
+        }
+    }
+
+    fn parse_path_postfix(&mut self) -> Result<JsonPathExpr> {
         self.skip_ws();
         let root = match self.peek() {
             Some(b'$') => {
@@ -2211,9 +2313,17 @@ impl<'a> PathParser<'a> {
                 let s = self.parse_quoted_string(b'\'')?;
                 PathRoot::Literal(JsonValue::String(s))
             }
-            Some(b'0'..=b'9' | b'+' | b'-') => {
+            Some(b'0'..=b'9') => {
                 let n = self.parse_number_literal()?;
                 PathRoot::Literal(n)
+            }
+            Some(b'(') => {
+                self.pos += 1;
+                let inner = self.parse_path_expr()?;
+                if !self.consume_char(b')') {
+                    return Err(Error::query_execution("Expected ')' in JSON path expression"));
+                }
+                PathRoot::SubExpr(Box::new(inner))
             }
             _ => {
                 if self.starts_with_ci_word("true") {
@@ -2273,6 +2383,7 @@ impl<'a> PathParser<'a> {
                             "floor" => PathMethod::Floor,
                             "ceiling" | "ceil" => PathMethod::Ceiling,
                             "abs" => PathMethod::Abs,
+                            "keyvalue" => PathMethod::Keyvalue,
                             _ => {
                                 return Err(Error::query_execution(format!(
                                     "Unsupported JSON path method: .{ident}()"
@@ -2419,32 +2530,8 @@ impl<'a> PathParser<'a> {
         self.parse_filter_primary()
     }
 
-    fn parse_filter_primary(&mut self) -> Result<FilterExpr> {
+    fn try_parse_filter_predicate_tail(&mut self, left: &JsonPathExpr) -> Result<Option<FilterExpr>> {
         self.skip_ws();
-        if self.peek() == Some(b'(') {
-            self.pos += 1;
-            let inner = self.parse_filter_or()?;
-            if !self.consume_char(b')') {
-                return Err(Error::query_execution("Expected ')' in JSON path filter expression"));
-            }
-            return Ok(inner);
-        }
-
-        if self.starts_with_ci_word("exists") {
-            self.pos += 6;
-            if !self.consume_char(b'(') {
-                return Err(Error::query_execution("Expected '(' after 'exists' in JSON path"));
-            }
-            let path = self.parse_path_expr()?;
-            if !self.consume_char(b')') {
-                return Err(Error::query_execution("Expected ')' after exists(...) in JSON path"));
-            }
-            return Ok(FilterExpr::Exists(path));
-        }
-
-        let left = self.parse_path_expr()?;
-        self.skip_ws();
-
         let op = match self.src.get(self.pos..self.pos + 2) {
             Some("==") => {
                 self.pos += 2;
@@ -2477,7 +2564,11 @@ impl<'a> PathParser<'a> {
 
         if let Some(op) = op {
             let right = self.parse_path_expr()?;
-            return Ok(FilterExpr::Compare { left, op, right });
+            return Ok(Some(FilterExpr::Compare {
+                left: left.clone(),
+                op,
+                right,
+            }));
         }
 
         if self.starts_with_ci_word("starts") {
@@ -2487,9 +2578,85 @@ impl<'a> PathParser<'a> {
             if self.starts_with_ci_word("with") {
                 self.pos += 4;
                 let right = self.parse_path_expr()?;
-                return Ok(FilterExpr::StartsWith { left, right });
+                return Ok(Some(FilterExpr::StartsWith {
+                    left: left.clone(),
+                    right,
+                }));
             }
             self.pos = saved;
+        }
+
+        if self.starts_with_ci_word("like_regex") {
+            self.pos += 10;
+            self.skip_ws();
+            let quote = match self.peek() {
+                Some(q @ (b'"' | b'\'')) => q,
+                _ => {
+                    return Err(Error::query_execution(
+                        "Expected quoted regex pattern after 'like_regex' in JSON path",
+                    ));
+                }
+            };
+            let pattern = self.parse_quoted_string(quote)?;
+            self.skip_ws();
+            let flags = if self.starts_with_ci_word("flag") {
+                self.pos += 4;
+                self.skip_ws();
+                let fq = match self.peek() {
+                    Some(q @ (b'"' | b'\'')) => q,
+                    _ => {
+                        return Err(Error::query_execution(
+                            "Expected quoted flag string after 'flag' in JSON path",
+                        ));
+                    }
+                };
+                self.parse_quoted_string(fq)?
+            } else {
+                String::new()
+            };
+            let _ = crate::sql::jsonpath::compile_like_regex(&pattern, &flags)?;
+            return Ok(Some(FilterExpr::LikeRegex {
+                left: left.clone(),
+                pattern,
+                flags,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    fn parse_filter_primary(&mut self) -> Result<FilterExpr> {
+        self.skip_ws();
+        if self.peek() == Some(b'(') {
+            let saved = self.pos;
+            if let Ok(left) = self.parse_path_expr() {
+                if let Some(pred) = self.try_parse_filter_predicate_tail(&left)? {
+                    return Ok(pred);
+                }
+            }
+            self.pos = saved + 1;
+            let inner = self.parse_filter_or()?;
+            if !self.consume_char(b')') {
+                return Err(Error::query_execution("Expected ')' in JSON path filter expression"));
+            }
+            return Ok(inner);
+        }
+
+        if self.starts_with_ci_word("exists") {
+            self.pos += 6;
+            if !self.consume_char(b'(') {
+                return Err(Error::query_execution("Expected '(' after 'exists' in JSON path"));
+            }
+            let path = self.parse_path_expr()?;
+            if !self.consume_char(b')') {
+                return Err(Error::query_execution("Expected ')' after exists(...) in JSON path"));
+            }
+            return Ok(FilterExpr::Exists(path));
+        }
+
+        let left = self.parse_path_expr()?;
+        if let Some(pred) = self.try_parse_filter_predicate_tail(&left)? {
+            return Ok(pred);
         }
 
         Ok(FilterExpr::PathTruth(left))
@@ -2498,6 +2665,11 @@ impl<'a> PathParser<'a> {
 
 fn parse_json_path(path_str: &str) -> Result<JsonPathProgram> {
     PathParser::new(path_str).parse_program()
+}
+
+/// Internal syntax check called by `crate::sql::jsonpath::validate_jsonpath_syntax`.
+pub(crate) fn check_json_path_syntax(path_str: &str) -> Result<()> {
+    parse_json_path(path_str).map(|_| ())
 }
 
 fn resolve_bound(bound: &SubscriptBound, len: usize) -> Option<i64> {
@@ -2761,6 +2933,13 @@ fn apply_method_step(items: &[JsonValue], method: PathMethod, mode: PathMode) ->
                     return Err(Error::query_execution("JSON path .abs() requires a number"));
                 }
             },
+            PathMethod::Keyvalue => {
+                let kv_items = crate::sql::jsonpath::apply_keyvalue_step(
+                    std::slice::from_ref(item),
+                    mode == PathMode::Strict,
+                )?;
+                out.extend(kv_items);
+            }
         }
     }
     Ok(out)
@@ -2895,6 +3074,10 @@ fn eval_filter(
             }
             Ok(Some(false))
         }
+        FilterExpr::LikeRegex { left, pattern, flags } => {
+            let lseq = eval_path_expr(left, root, current, passing, mode)?;
+            crate::sql::jsonpath::eval_like_regex(&lseq, pattern, flags)
+        }
         FilterExpr::PathTruth(expr) => {
             let seq = eval_path_expr(expr, root, current, passing, mode)?;
             for item in &seq {
@@ -2936,6 +3119,16 @@ fn eval_path_expr(
             vec![val.clone()]
         }
         PathRoot::Literal(v) => vec![v.clone()],
+        PathRoot::SubExpr(inner) => eval_path_expr(inner, root, current, passing, mode)?,
+        PathRoot::Unary(op, inner) => {
+            let vals = eval_path_expr(inner, root, current, passing, mode)?;
+            crate::sql::jsonpath::eval_unary_arith(&vals, *op)?
+        }
+        PathRoot::Binary(left, op, right) => {
+            let lvals = eval_path_expr(left, root, current, passing, mode)?;
+            let rvals = eval_path_expr(right, root, current, passing, mode)?;
+            crate::sql::jsonpath::eval_binary_arith(&lvals, &rvals, *op)?
+        }
     };
 
     let mut after_recursive_descent = false;
@@ -3080,6 +3273,14 @@ pub fn eval_pg_jsonpath_items(args: &[Value], fn_name: &str) -> Result<Option<(V
     };
     let path_raw = match args.get(1) {
         Some(Value::String(s) | Value::Json(s)) => s.as_str(),
+        Some(Value::PgScalar(sc))
+            if matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Jsonpath(_)) =>
+        {
+            match sc.0.as_ref() {
+                crate::pg_scalar::PgScalar::Jsonpath(s) => s.as_str(),
+                _ => return Ok(None),
+            }
+        }
         Some(other) => {
             return Err(Error::query_execution(format!(
                 "{fn_name} second argument must be string (JSON path), got {other:?}"
@@ -3202,6 +3403,7 @@ fn value_to_json_value(val: &Value) -> Result<JsonValue> {
         Value::DictRef { .. } | Value::CasRef { .. } | Value::ColumnarRef => Err(Error::query_execution(
             "Cannot serialize unresolved storage reference to JSON",
         )),
+        Value::PgScalar(s) => Ok(JsonValue::String(s.0.to_pg_text())),
     }
 }
 
@@ -3254,6 +3456,12 @@ fn parse_passing_args(args: &[Value]) -> Result<HashMap<String, JsonValue>> {
 fn value_as_str<'a>(val: &'a Value, arg_name: &str) -> Result<&'a str> {
     match val {
         Value::String(s) => Ok(s.as_str()),
+        Value::PgScalar(sc) => match sc.0.as_ref() {
+            crate::pg_scalar::PgScalar::Jsonpath(s) => Ok(s.as_str()),
+            _ => Err(Error::query_execution(format!(
+                "Expected text for {arg_name}, got {val:?}"
+            ))),
+        },
         other => Err(Error::query_execution(format!(
             "Expected text for {arg_name}, got {other:?}"
         ))),

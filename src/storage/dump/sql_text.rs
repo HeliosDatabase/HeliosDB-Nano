@@ -296,6 +296,7 @@ fn array_element_text(value: &Value, element_type: &DataType) -> Result<Option<S
                 "unresolved storage reference inside an array; resolve before export",
             ))
         }
+        Value::PgScalar(s) => s.0.to_pg_text(),
     };
     Ok(Some(text))
 }
@@ -402,6 +403,11 @@ pub fn value_literal(value: &Value, declared: &DataType) -> Result<String> {
                 "unresolved storage reference; resolve it before export (never emit a placeholder)",
             ))
         }
+        Value::PgScalar(s) => format!(
+            "{}::{}",
+            quote_literal(&s.0.to_pg_text()),
+            s.0.data_type().to_string().to_ascii_lowercase()
+        ),
     };
     Ok(literal)
 }

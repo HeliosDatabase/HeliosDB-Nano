@@ -607,6 +607,7 @@ fn val_to_pg_text(val: &Value) -> std::result::Result<String, &'static str> {
         Value::DictRef { dict_id } => Ok(format!("dict:{dict_id}")),
         Value::CasRef { hash } => Ok(format!("cas:{}", hex::encode(hash))),
         Value::ColumnarRef => Ok("columnar".to_string()),
+        Value::PgScalar(s) => Ok(s.0.to_pg_text()),
     }
 }
 
@@ -2885,6 +2886,7 @@ fn estimate_column_size(val: &Value) -> usize {
             .iter()
             .fold(24_usize, |acc, item| acc.saturating_add(estimate_column_size(item))),
         Value::CasRef { .. } => 32,
+        Value::PgScalar(s) => s.0.to_pg_text().len().saturating_add(4),
     }
 }
 
@@ -3324,6 +3326,13 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
             }
         }
         "text" | "varchar" | "character varying" | "char" | "bpchar" | "character" | "name" => None,
+        other if wave3_pg_input_data_type(other).is_some() => {
+            let dt = wave3_pg_input_data_type(other).unwrap_or(DataType::Text);
+            match crate::pg_scalar::PgScalar::parse_for_data_type(&dt, trimmed) {
+                Ok(_) => None,
+                Err(e) => Some((e.to_string(), "22P02")),
+            }
+        }
         _ => {
             return Err(Error::sql_state(
                 "42704",
@@ -3332,6 +3341,39 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
         }
     };
     Ok(err)
+}
+
+fn wave3_pg_input_data_type(lower_name: &str) -> Option<DataType> {
+    match lower_name {
+        "jsonpath" => Some(DataType::Jsonpath),
+        "int4range" => Some(DataType::Int4Range),
+        "int8range" => Some(DataType::Int8Range),
+        "numrange" => Some(DataType::NumRange),
+        "tsrange" => Some(DataType::TsRange),
+        "tstzrange" => Some(DataType::TstzRange),
+        "daterange" => Some(DataType::DateRange),
+        "int4multirange" => Some(DataType::Int4Multirange),
+        "int8multirange" => Some(DataType::Int8Multirange),
+        "nummultirange" => Some(DataType::NumMultirange),
+        "tsmultirange" => Some(DataType::TsMultirange),
+        "tstzmultirange" => Some(DataType::TstzMultirange),
+        "datemultirange" => Some(DataType::DateMultirange),
+        "inet" => Some(DataType::Inet),
+        "cidr" => Some(DataType::Cidr),
+        "macaddr" => Some(DataType::Macaddr),
+        "macaddr8" => Some(DataType::Macaddr8),
+        "point" => Some(DataType::Point),
+        "line" => Some(DataType::Line),
+        "lseg" => Some(DataType::Lseg),
+        "box" => Some(DataType::Box2D),
+        "path" => Some(DataType::GeoPath),
+        "polygon" => Some(DataType::Polygon),
+        "circle" => Some(DataType::Circle),
+        "oid" => Some(DataType::Oid),
+        "money" => Some(DataType::Money),
+        "pg_lsn" => Some(DataType::PgLsn),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
