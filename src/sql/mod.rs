@@ -19,6 +19,7 @@ pub mod dict; // The system dictionary's foundation: producer context, identifie
 pub mod do_block; // `DO $$ … $$` pre-parse (both executor families)
 pub mod evaluator;
 pub mod executor;
+pub mod extensions;
 pub mod features;
 pub mod fts_eval;
 pub mod functions;

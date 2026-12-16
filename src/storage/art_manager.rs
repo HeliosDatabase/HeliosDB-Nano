@@ -4596,6 +4596,39 @@ impl ArtIndexManager {
         Ok(inserted)
     }
 
+    /// Backfill a unique / primary-key ART index from pre-encoded `(row_id, key_bytes)` pairs
+    /// (Wave 5C fast parallel `ALTER TABLE ... ADD PRIMARY KEY` projection path).
+    pub fn backfill_unique_index_encoded(&self, name: &str, encoded: &[(u64, Vec<u8>)]) -> ArtResult<usize> {
+        self.note_mutation();
+        let entry = {
+            let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+            indexes
+                .get(name)
+                .cloned()
+                .ok_or_else(|| ArtIndexError::IndexNotFound(name.to_string()))?
+        };
+        if !matches!(entry.index_type, ArtIndexType::Unique | ArtIndexType::PrimaryKey) {
+            return Err(ArtIndexError::Internal(format!(
+                "Index '{}' is not a unique index",
+                name
+            )));
+        }
+
+        let mut index = entry.tree.write().unwrap_or_else(|e| e.into_inner());
+        let mut inserted = 0usize;
+        for (row_id, key) in encoded {
+            if index.contains(key) {
+                return Err(ArtIndexError::DuplicateKey(format!(
+                    "Duplicate key value violates UNIQUE constraint \"{}\"",
+                    Self::violation_name(&entry, name)
+                )));
+            }
+            index.insert(key, *row_id)?;
+            inserted += 1;
+        }
+        Ok(inserted)
+    }
+
     /// Check foreign key constraint before INSERT/UPDATE
     ///
     /// Deadlock safety: the referenced table's PK tree lock is the ONLY tree

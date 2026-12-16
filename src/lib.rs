@@ -6375,9 +6375,14 @@ impl EmbeddedDatabase {
         b"SETVAL".as_slice(),
         b"CURRVAL".as_slice(),
         b"GEN_RANDOM_UUID".as_slice(),
+        b"GEN_RANDOM_BYTES".as_slice(),
+        b"UUID_GENERATE_V1".as_slice(),
+        b"UUID_GENERATE_V1MC".as_slice(),
         b"UUID_GENERATE_V4".as_slice(),
         b"UUIDV7".as_slice(),
         b"UUIDV4".as_slice(),
+        b"SET_LIMIT".as_slice(),
+        b"SHOW_LIMIT".as_slice(),
         b"TIMEOFDAY".as_slice(),
         b"STATEMENT_TIMESTAMP".as_slice(),
         b"TRANSACTION_TIMESTAMP".as_slice(),
@@ -17271,6 +17276,78 @@ impl EmbeddedDatabase {
             }
         };
 
+        if tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
+            && !has_uniqueness_checks
+            && self.storage.art_indexes().list_table_indexes(&spec.table_name).is_empty()
+            && !spec.schema.columns.iter().any(|c| c.storage_mode != ColumnStorageMode::Default)
+            && self.storage.key_manager_ref().is_none()
+            && !self.storage.is_branch_active()
+            && !self.storage.commit_bus().has_table_subscribers(&spec.table_name)
+            && !self.storage.should_track_mv_deltas_for_table(&spec.table_name)
+        {
+            let row_count = tuples.len() as u64;
+            let first_id = self.storage.reserve_contiguous_row_ids(&spec.table_name, row_count);
+            let mut prepared = Vec::with_capacity(tuples.len());
+            for (offset, mut tuple) in tuples.into_iter().enumerate() {
+                let row_id = first_id + offset as u64;
+                let mut generated_identity = false;
+                for (i, col) in spec.schema.columns.iter().enumerate() {
+                    crate::note_explicit_identity_pk(&self.storage, &spec.table_name, col, tuple.values.get(i));
+                    if col.primary_key && matches!(tuple.values.get(i), Some(Value::Null)) {
+                        match crate::pk_autofill_value(&spec.table_name, col, row_id) {
+                            Ok(filled) => {
+                                if let Some(slot) = tuple.values.get_mut(i) {
+                                    *slot = filled;
+                                    generated_identity = true;
+                                }
+                            }
+                            Err(e) => {
+                                txn.mark_sql_aborted();
+                                return Ok(Err(e));
+                            }
+                        }
+                    }
+                }
+                if generated_identity {
+                    crate::note_session_lastval(row_id as i64);
+                }
+                prepared.push((row_id, tuple));
+            }
+            let (sst_file, rows_kv, first_row_id, last_row_id) = match storage::sst_bulk_copy::build_sorted_table_sst(
+                self.storage.sst_staging_dir(),
+                &spec.table_name,
+                &prepared,
+            ) {
+                Ok(built) => built,
+                Err(e) => {
+                    txn.mark_sql_aborted();
+                    return Ok(Err(e));
+                }
+            };
+            drop(prepared);
+            if let Err(e) = self
+                .storage
+                .stage_row_counter_in_transaction(&spec.table_name, last_row_id, txn)
+            {
+                txn.mark_sql_aborted();
+                return Ok(Err(e));
+            }
+            let staged_copy = storage::sst_bulk_copy::PendingSstCopy {
+                table_name: spec.table_name.clone(),
+                sst_file,
+                first_row_id,
+                last_row_id,
+                rows_kv,
+            };
+            match txn.stage_pending_sst_copy(staged_copy) {
+                Ok(()) => return Ok(Ok(row_count)),
+                Err(e) => {
+                    txn.mark_sql_aborted();
+                    return Ok(Err(e));
+                }
+            }
+        }
+
         let snap = txn.savepoint_snapshot();
         let art_undo_len = self.art_undo_len_for(txn);
         match self.insert_validated_tuples_in_transaction(&spec.table_name, tuples, &spec.schema, txn) {
@@ -17424,29 +17501,49 @@ impl EmbeddedDatabase {
         spec: &FastLiteralInsertSpec,
         rows: CopyBatchRows<'_>,
     ) -> Result<Vec<Tuple>> {
-        let mut tuples = Vec::with_capacity(rows.len());
-        {
+        use rayon::prelude::*;
+        let tuples = {
             let _cps = copy_phase_stats::time(copy_phase_stats::Phase::TypeConvert, rows.len() as u64);
             match rows {
                 CopyBatchRows::Borrowed(rows) => {
-                    for row in rows {
-                        tuples.push(Self::materialize_copy_tuple(spec, row)?);
+                    if rows.len() >= 4_096 && spec.all_columns_explicit_no_default {
+                        rows.par_iter()
+                            .map(|row| Self::materialize_copy_tuple(spec, row))
+                            .collect::<Result<Vec<Tuple>>>()?
+                    } else {
+                        let mut out = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            out.push(Self::materialize_copy_tuple(spec, row)?);
+                        }
+                        out
                     }
                 }
                 CopyBatchRows::Owned(rows) => {
-                    for row in rows {
-                        tuples.push(Self::materialize_copy_tuple_owned(spec, row)?);
+                    if rows.len() >= 4_096 && spec.all_columns_explicit_no_default {
+                        rows.into_par_iter()
+                            .map(|row| Self::materialize_copy_tuple_owned(spec, row))
+                            .collect::<Result<Vec<Tuple>>>()?
+                    } else {
+                        let mut out = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            out.push(Self::materialize_copy_tuple_owned(spec, row)?);
+                        }
+                        out
                     }
                 }
             }
-        }
+        };
         if let Some(constraints) = spec.constraints.as_deref() {
             if !constraints.check_constraints.is_empty() {
                 let _cps = copy_phase_stats::time(copy_phase_stats::Phase::CheckConstraint, tuples.len() as u64);
                 let compiled = self.compile_check_constraints(constraints, &spec.schema)?;
                 if !compiled.is_empty() {
-                    for tuple in &tuples {
-                        compiled.validate(tuple)?;
+                    if tuples.len() >= 4_096 {
+                        tuples.par_iter().try_for_each(|tuple| compiled.validate(tuple))?;
+                    } else {
+                        for tuple in &tuples {
+                            compiled.validate(tuple)?;
+                        }
                     }
                 }
             }

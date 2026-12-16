@@ -1132,16 +1132,133 @@ impl EmbeddedDatabase {
         if st.own_rows && !st.ddl.is_journalled() {
             return Err(Error::ddl_over_staged_rows("ALTER TABLE … ADD PRIMARY KEY", &st.table));
         }
+        let positions: Vec<usize> = resolved
+            .iter()
+            .filter_map(|n| st.schema.columns.iter().position(|c| &c.name == n))
+            .collect();
+
+        let fast_projection_eligible = st.steps.is_empty()
+            && st.per_row.is_empty()
+            && !st.own_rows
+            && self.storage.key_manager_ref().is_none()
+            && !self.storage.is_branch_active()
+            && positions.len() == resolved.len()
+            && positions.iter().all(|&p| {
+                st.schema
+                    .columns
+                    .get(p)
+                    .is_some_and(|c| c.storage_mode == crate::ColumnStorageMode::Default)
+            });
+
+        if fast_projection_eligible {
+            let mut sorted_pos = positions.clone();
+            sorted_pos.sort_unstable();
+            sorted_pos.dedup();
+            let pos_map: Vec<usize> = positions
+                .iter()
+                .filter_map(|p| sorted_pos.binary_search(p).ok())
+                .collect();
+            let missing = self.storage.missing_values(&st.table)?;
+            let prefix = format!("data:{}:", st.table);
+            let total_cols = st.schema.columns.len();
+            let shard_batches: Vec<Vec<(u64, Vec<u8>)>> =
+                self.storage.par_prefix_shard_results(&prefix, |iter| {
+                    let mut out = Vec::new();
+                    let mut decoded = Vec::with_capacity(sorted_pos.len());
+                    for item in iter {
+                        let (key, raw_val) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+                        let row_id: u64 = std::str::from_utf8(key.get(prefix.len()..).unwrap_or_default())
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| Error::storage("invalid row key during PRIMARY KEY backfill"))?;
+                        self.storage.decode_rowstore_column_values_into(
+                            &raw_val,
+                            &sorted_pos,
+                            total_cols,
+                            missing.as_deref(),
+                            &mut decoded,
+                        )?;
+                        let mut ordered = Vec::with_capacity(positions.len());
+                        for (idx_in_pk, &mapped_idx) in pos_map.iter().enumerate() {
+                            let val = decoded.get(mapped_idx).unwrap_or(&Value::Null);
+                            if matches!(val, Value::Null) {
+                                let col_name = resolved.get(idx_in_pk).map_or("", String::as_str);
+                                return Err(Error::ConstraintViolation(format!(
+                                    "column \"{}\" of relation \"{}\" contains null values: the primary key {}",
+                                    col_name,
+                                    st.table,
+                                    crate::error::NOT_NULL_VIOLATION_MARKER
+                                )));
+                            }
+                            ordered.push(val);
+                        }
+                        let encoded_key = crate::storage::ArtIndexManager::encode_key_from_values(ordered.iter().copied());
+                        out.push((row_id, encoded_key));
+                    }
+                    Ok(out)
+                })?;
+
+            let total_rows: usize = shard_batches.iter().map(Vec::len).sum();
+            let mut encoded_rows = Vec::with_capacity(total_rows);
+            for mut batch in shard_batches {
+                encoded_rows.append(&mut batch);
+            }
+
+            let art = self.storage.art_indexes();
+            let index_name = art.create_pk_index(&st.table, &resolved).map_err(|e| {
+                Error::query_execution(format!(
+                    "could not create the index enforcing PRIMARY KEY on {}({}): {}",
+                    st.table,
+                    resolved.join(", "),
+                    e
+                ))
+            })?;
+            {
+                let dropped = std::sync::Arc::clone(art);
+                let unwritten = index_name.clone();
+                st.ddl.on_abort_engine(move |_| {
+                    let _ = dropped.drop_index(&unwritten);
+                });
+            }
+            st.created_indexes.push(index_name.clone());
+            for column in st.schema.columns.iter_mut() {
+                if resolved.contains(&column.name) {
+                    column.primary_key = true;
+                    column.nullable = false;
+                }
+            }
+            if let Err(e) = art.backfill_unique_index_encoded(&index_name, &encoded_rows) {
+                let _ = art.drop_index(&index_name);
+                st.created_indexes.retain(|n| n != &index_name);
+                return Err(Error::constraint_violation(format!(
+                    "could not create primary key{} on relation \"{}\": {}",
+                    constraint_name
+                        .as_ref()
+                        .map(|n| format!(" \"{}\"", n))
+                        .unwrap_or_default(),
+                    st.table,
+                    e
+                )));
+            }
+            tracing::info!(
+                "Adding PRIMARY KEY{} on existing columns {}({}) over {} row(s) [fast parallel]",
+                constraint_name
+                    .as_ref()
+                    .map(|n| format!(" '{}'", n))
+                    .unwrap_or_default(),
+                st.table,
+                resolved.join(", "),
+                total_rows
+            );
+            return Ok(());
+        }
+
         let rows = self.alter_current_rows(st)?;
         let staged_rows = if st.own_rows {
             self.alter_own_inserted_rows(st)?
         } else {
             Vec::new()
         };
-        let positions: Vec<usize> = resolved
-            .iter()
-            .filter_map(|n| st.schema.columns.iter().position(|c| &c.name == n))
-            .collect();
         for row in rows.iter().chain(staged_rows.iter()) {
             for (position, name) in positions.iter().zip(&resolved) {
                 if matches!(row.values.get(*position), None | Some(Value::Null)) {

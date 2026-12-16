@@ -473,6 +473,10 @@ pub struct Transaction {
     rc_snapshot_stale: AtomicBool,
     /// O(1) decoded cache of the most recent staged tuple (`2-Stmt RaW` avoids bincode::deserialize).
     last_staged_tuple: parking_lot::Mutex<Option<(Vec<u8>, crate::Tuple)>>,
+    /// Wave 5C: external sorted `.sst` files staged for O(1) ingestion on COMMIT.
+    pending_sst_copies: RwLock<Vec<super::sst_bulk_copy::PendingSstCopy>>,
+    /// Lock-free mirror of `!pending_sst_copies.is_empty()` for zero-overhead OLTP bypass.
+    has_pending_sst: AtomicBool,
     /// Uncommitted commutative arithmetic claims held via O'Neil's Escrow method.
     staged_deltas: parking_lot::Mutex<Vec<StagedEscrowDelta>>,
     /// Lock-free fast-path indicator mirroring `!self.staged_deltas.lock().is_empty()`.
@@ -742,6 +746,9 @@ impl Drop for Transaction {
             }
         }
         self.insert_log.write().clear();
+        if self.has_pending_sst.swap(false, Ordering::AcqRel) {
+            self.pending_sst_copies.write().clear();
+        }
         self.row_counter_stages.write().clear();
         self.reconcile_rollback_actions_from(0);
         for action in std::mem::take(&mut *self.end_actions.lock()) {
@@ -1924,6 +1931,8 @@ impl Transaction {
             noted_shard_writes: parking_lot::Mutex::new(None),
             rc_snapshot_stale: AtomicBool::new(false),
             last_staged_tuple: parking_lot::Mutex::new(None),
+            pending_sst_copies: RwLock::new(Vec::new()),
+            has_pending_sst: AtomicBool::new(false),
             staged_deltas: parking_lot::Mutex::new(Vec::new()),
             has_staged_deltas: AtomicBool::new(false),
             stmt_deltas_mark: AtomicUsize::new(0),
@@ -1992,6 +2001,9 @@ impl Transaction {
     // The two `None`s are different answers ("nothing staged" vs "staged delete").
     #[allow(clippy::option_option)]
     pub(crate) fn staged(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         if self.write_set_nonempty.load(Ordering::Acquire) {
             if let Some(entry) = self.write_set.get(key) {
                 return Some(entry.value().clone());
@@ -2011,6 +2023,9 @@ impl Transaction {
     /// staged-row index after a ROLLBACK TO SAVEPOINT rewound the write set
     /// (`branch_staged` is kept current as writes are staged otherwise).
     pub(crate) fn staged_with_prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         let mut out: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         if self.write_set_nonempty.load(Ordering::Acquire) {
@@ -2518,7 +2533,7 @@ impl Transaction {
             let seq = registry.begin_commit_with_seq(commit_ts);
             self.announced_seq.store(seq, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_WRITES, Ordering::Release);
-        } else if !self.insert_log.read().is_empty() {
+        } else if !self.insert_log.read().is_empty() || self.has_pending_sst.load(Ordering::Acquire) {
             let seq = registry.begin_insert_commit_with_seq(commit_ts).unwrap_or(u64::MAX);
             self.announced_seq.store(seq, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_INSERTS, Ordering::Release);
@@ -2973,6 +2988,8 @@ impl Transaction {
             noted_shard_writes: parking_lot::Mutex::new(None),
             rc_snapshot_stale: AtomicBool::new(false),
             last_staged_tuple: parking_lot::Mutex::new(None),
+            pending_sst_copies: RwLock::new(Vec::new()),
+            has_pending_sst: AtomicBool::new(false),
             staged_deltas: parking_lot::Mutex::new(Vec::new()),
             has_staged_deltas: AtomicBool::new(false),
             stmt_deltas_mark: AtomicUsize::new(0),
@@ -3063,6 +3080,9 @@ impl Transaction {
             }
         }
 
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         if self.stmt_view_active.load(Ordering::Acquire) && is_statement_query_read() {
             if let Some(prior) = self.stmt_shadow.lock().get(key).cloned() {
                 return Ok(match prior {
@@ -3317,6 +3337,9 @@ impl Transaction {
             return Err(Error::read_only_sql_transaction("write"));
         }
 
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         self.enroll_staged_key(&key)?;
         self.invalidate_last_staged_tuple(&key);
         self.record_stmt_shadow(&key);
@@ -3416,6 +3439,9 @@ impl Transaction {
             }
         }
 
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         self.enroll_staged_key(&key)?;
         self.invalidate_last_staged_tuple(&key);
         // R2.3: attribute the staged insert to its table (see `written_tables`).
@@ -3424,6 +3450,68 @@ impl Transaction {
         self.insert_log.write().push((key, value));
         // Spec R5.4 (review F13).
         self.note_staged_bytes(added, 0)
+    }
+
+    /// Stage a sorted external `.sst` bulk COPY for zero-WAL O(1) ingestion on COMMIT.
+    pub(crate) fn stage_pending_sst_copy(&self, copy: super::sst_bulk_copy::PendingSstCopy) -> Result<()> {
+        let state = TransactionState::from_u8(self.state.load(Ordering::Acquire));
+        if state != TransactionState::Active {
+            return Err(Error::transaction("Transaction is not active"));
+        }
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return Err(Error::read_only_sql_transaction("write"));
+        }
+        if self.has_savepoints() || self.dirty_tracker.as_ref().is_some_and(|t| t.records_history()) {
+            let mut copy = copy;
+            self.enroll_staged_key(
+                copy.rows_kv
+                    .first()
+                    .map_or(&b"data:"[..], |(k, _)| k.as_slice()),
+            )?;
+            let mut added = 0usize;
+            for (k, v) in std::mem::take(&mut copy.rows_kv) {
+                added += k.len() + v.len();
+                self.put(k, v)?;
+            }
+            let _ = added;
+            return Ok(());
+        }
+        let first_key = copy
+            .rows_kv
+            .first()
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| format!("data:{}:{}", copy.table_name, copy.first_row_id).into_bytes());
+        self.enroll_staged_key(&first_key)?;
+        self.note_written_key(&first_key, StagedKey::Value)?;
+        if let Some(ref tracker) = self.dirty_tracker {
+            tracker.mark_dirty_fast();
+        }
+        self.pending_sst_copies.write().push(copy);
+        self.has_pending_sst.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Materialize staged `.sst` COPY batches back into `insert_log` if intra-txn reads or mutations
+    /// inspect uncommitted rows before `COMMIT`.
+    pub(crate) fn materialize_all_pending_sst(&self) {
+        if !self.has_pending_sst.load(Ordering::Acquire) {
+            return;
+        }
+        let drained = std::mem::take(&mut *self.pending_sst_copies.write());
+        self.has_pending_sst.store(false, Ordering::Release);
+        if drained.is_empty() {
+            return;
+        }
+        let mut log = self.insert_log.write();
+        let mut added = 0usize;
+        for mut sc in drained {
+            for (k, v) in std::mem::take(&mut sc.rows_kv) {
+                added += k.len() + v.len();
+                log.push((k, v));
+            }
+        }
+        drop(log);
+        let _ = self.note_staged_bytes(added, 0);
     }
 
     /// Stage a table row-counter update to be written once at commit.
@@ -3495,6 +3583,9 @@ impl Transaction {
             return Err(Error::read_only_sql_transaction("write"));
         }
 
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         self.enroll_staged_key(&key)?;
         self.invalidate_last_staged_tuple(&key);
         self.record_stmt_shadow(&key);
@@ -3936,6 +4027,28 @@ impl Transaction {
                 None
             };
         let mut insert_sidecars: Vec<(Key, Vec<u8>)> = Vec::new();
+        let has_pending_sst_pre = self.has_pending_sst.load(Ordering::Acquire);
+        if has_pending_sst_pre
+            && (self.key_manager.is_some()
+                || self.is_on_branch()
+                || (self.wal.is_some() && self.dml_logical_wal_enabled)
+                || self.derive_wal_at_commit.load(Ordering::Acquire)
+                || self.vector_rows.get().is_some()
+                || (self.versioning_enabled && !super::engine::copy_vrange_enabled())
+                || engine_ref.is_some_and(|e| e.should_track_mv_deltas() || e.commit_bus().has_any_listeners()))
+        {
+            self.materialize_all_pending_sst();
+        }
+        let mut sst_copies = if self.has_pending_sst.swap(false, Ordering::AcqRel) {
+            std::mem::take(&mut *self.pending_sst_copies.write())
+        } else {
+            Vec::new()
+        };
+        let sst_row_count: usize = sst_copies.iter().map(|s| s.rows_kv.len()).sum();
+        for sc in &mut sst_copies {
+            sc.rows_kv = Vec::new();
+        }
+        let has_pending_sst_commit = !sst_copies.is_empty();
         let (insert_count, small_plain_inserts) = {
             let insert_log = self.insert_log.read();
             let count = insert_log.len();
@@ -3972,7 +4085,7 @@ impl Transaction {
         } else {
             0
         };
-        let write_count = write_set_count + insert_count + row_counter_count + escrow_count;
+        let write_count = write_set_count + insert_count + row_counter_count + escrow_count + sst_row_count;
         let lock_count = if tracing::enabled!(tracing::Level::TRACE) {
             self.acquired_locks.read().len()
         } else {
@@ -4347,9 +4460,22 @@ impl Transaction {
             && !unattributed_writes
             && !shard_blocks_combiner
             && !has_materialized_escrow
+            && !has_pending_sst_commit
             && self.ddl_journal.get().is_none_or(|j| j.is_empty())
             && self.serializable_registry.as_ref().is_none_or(|r| !r.should_publish())
             && check_no_non_deferred_smfi();
+
+        if has_pending_sst_commit && self.versioning_enabled {
+            let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
+            for sc in &sst_copies {
+                let marker_key =
+                    super::copy_marker::CopyMarkers::marker_key(&sc.table_name, sc.first_row_id, sc.last_row_id);
+                batch.put(marker_key.as_bytes(), commit_ts_bytes);
+                if crate::write_volume::enabled() {
+                    crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                }
+            }
+        }
 
         if !can_defer_batch_to_combiner && insert_count > 0 {
             let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
@@ -4673,6 +4799,7 @@ impl Transaction {
             && !unattributed_writes
             && !shard_blocks_combiner
             && !has_materialized_escrow
+            && !has_pending_sst_commit
             && self.ddl_journal.get().is_none_or(|j| j.is_empty())
             && self.serializable_registry.as_ref().is_none_or(|r| !r.should_publish())
             && (batch_opt.as_ref().is_some_and(|b| !b.is_empty())
@@ -4716,6 +4843,7 @@ impl Transaction {
         } else if batch_opt.as_ref().is_none_or(rocksdb::WriteBatch::is_empty)
             && !has_counter_stages
             && !cohort_escrow_is_some
+            && !has_pending_sst_commit
         {
             (None, false)
         } else {
@@ -4754,15 +4882,17 @@ impl Transaction {
         let wrote = batch_opt.as_ref().is_some_and(|b| !b.is_empty())
             || can_defer_batch_to_combiner
             || has_counter_stages
-            || cohort_escrow_is_some;
+            || cohort_escrow_is_some
+            || has_pending_sst_commit;
         if let Some(plan) = vector_plan.as_mut() {
             plan.write_call_started();
         }
         let wal_last_lsn = staged_wal.as_ref().and_then(|(_, staged)| staged.highest_lsn());
-        let needs_sync_write = (self.sync_commit && !group_fsync) || wal_force_sync;
+        let needs_sync_write = (self.sync_commit && (!group_fsync || has_pending_sst_commit)) || wal_force_sync;
         let can_combine = self.gate.has_counter_values()
             && self.rocksdb_wal_enabled
             && !needs_sync_write
+            && !has_pending_sst_commit
             && self.key_manager.is_none()
             && !touches_columnar
             && !writes_dictionaries
@@ -4794,7 +4924,7 @@ impl Transaction {
             };
         }
 
-        if wrote && (can_combine || cohort_escrow_is_some) {
+        if wrote && !has_pending_sst_commit && (can_combine || cohort_escrow_is_some) {
             let counter_stages: Vec<(String, u64)> = if has_counter_stages {
                 self.row_counter_stages
                     .read()
@@ -5135,6 +5265,41 @@ impl Transaction {
                 }
             }
         };
+        let mut result = result;
+        if result.is_ok() && has_pending_sst_commit {
+            for mut sc in sst_copies {
+                if let Err(err) = super::sst_bulk_copy::ingest_sst_file(&self.db, &mut sc.sst_file) {
+                    result = Err(err);
+                    break;
+                }
+                if self.versioning_enabled {
+                    self.snapshot_manager.record_copy_marker(
+                        &sc.table_name,
+                        sc.first_row_id,
+                        sc.last_row_id,
+                        commit_ts,
+                    );
+                }
+                if let Some(eng) = engine_ref {
+                    eng.row_locks().note_rows_changed(&sc.table_name);
+                    eng.implicit_smfi().invalidate_table(&sc.table_name);
+                    eng.smfi_slab_cache.invalidate_table(&sc.table_name);
+                }
+                if let Some(ser_reg) = &self.serializable_registry {
+                    if ser_reg.should_publish() {
+                        let stamp = ser_reg.make_stamp(commit_ts);
+                        let rids: Vec<u64> = (sc.first_row_id..=sc.last_row_id).collect();
+                        ser_reg.write_log().publish_rows(
+                            &stamp,
+                            super::table_locks::MAIN_LEVEL,
+                            &sc.table_name,
+                            &rids,
+                            ser_reg.stats(),
+                        );
+                    }
+                }
+            }
+        }
         drop(_declared_write);
         drop(_shard_map_guard);
         // Publish (or abandon) the staged logical WAL entries now that the data write
@@ -5799,6 +5964,9 @@ impl Transaction {
             }
         }
         self.insert_log.get_mut().clear();
+        if self.has_pending_sst.swap(false, Ordering::AcqRel) {
+            self.pending_sst_copies.get_mut().clear();
+        }
         self.row_counter_stages.get_mut().clear();
         self.written_tables.clear();
         if !self.rollback_actions.get_mut().is_empty() {
@@ -6465,6 +6633,9 @@ impl Transaction {
             }
         }
         self.insert_log.write().clear();
+        if self.has_pending_sst.swap(false, Ordering::AcqRel) {
+            self.pending_sst_copies.write().clear();
+        }
         self.row_counter_stages.write().clear();
 
         debug!(txn_id = self.transaction_id, "Transaction rolled back successfully");
@@ -6546,7 +6717,8 @@ impl Transaction {
         self.conflict_registry.is_some()
             && (!self.write_set.is_empty()
                 || !self.insert_log.read().is_empty()
-                || self.has_staged_deltas.load(Ordering::Acquire))
+                || self.has_staged_deltas.load(Ordering::Acquire)
+                || self.has_pending_sst.load(Ordering::Acquire))
     }
 
     /// (table, row_id) pairs written through the write set, parsed from
@@ -6816,6 +6988,9 @@ impl Transaction {
     /// This snapshot can later be passed to `rollback_to_savepoint()` to
     /// restore the write set to this state.
     pub fn savepoint_snapshot(&self) -> TransactionSavepointSnapshot {
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         TransactionSavepointSnapshot {
             write_set: self
                 .write_set
@@ -7050,6 +7225,11 @@ impl Transaction {
     /// dropped name; also clears the table's staged row counter.
     pub fn discard_staged_for_table(&self, table_name: &str) {
         self.copy_insert_log_for_savepoints();
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            let mut pending = self.pending_sst_copies.write();
+            pending.retain(|sc| sc.table_name != table_name);
+            self.has_pending_sst.store(!pending.is_empty(), Ordering::Release);
+        }
         let prefix = format!("data:{}:", table_name).into_bytes();
         self.write_set.retain(|key, _| !key.starts_with(&prefix));
         self.write_set_nonempty
@@ -7077,6 +7257,9 @@ impl Transaction {
     /// Does this transaction hold a staged image of a row of `table_name`?
     /// O(staged writes), for a schema statement of the table.
     pub(crate) fn has_staged_rows(&self, table_name: &str) -> bool {
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         let prefix = format!("data:{}:", table_name).into_bytes();
         self.write_set
             .iter()
@@ -7090,6 +7273,9 @@ impl Transaction {
     /// under them or builds something over its committed rows, which a delete
     /// breaks as surely as an image. O(staged writes).
     pub(crate) fn has_staged_changes(&self, table_name: &str) -> bool {
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         let prefix = format!("data:{}:", table_name).into_bytes();
         self.write_set.iter().any(|entry| entry.key().starts_with(&prefix))
             || self.insert_log.read().iter().any(|(key, _)| key.starts_with(&prefix))
@@ -7105,6 +7291,9 @@ impl Transaction {
         table_name: &str,
         mut each: impl FnMut(&[u8], &mut Tuple) -> Result<()>,
     ) -> Result<usize> {
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         let prefix = format!("data:{}:", table_name).into_bytes();
         let mut rewrite = |key: &[u8], value: &mut Vec<u8>| -> Result<()> {
             let mut tuple: Tuple = bincode::deserialize(value.as_slice())
@@ -7138,6 +7327,9 @@ impl Transaction {
     /// and the insert log, as [`Self::restage_table_rows`] visits them: what a
     /// schema statement must give a value before it writes anything.
     pub(crate) fn staged_image_keys(&self, table_name: &str) -> Vec<Vec<u8>> {
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         let prefix = format!("data:{}:", table_name).into_bytes();
         let mut keys: Vec<Vec<u8>> = self
             .write_set
@@ -7179,6 +7371,7 @@ impl Transaction {
             && self.rocksdb_wal_enabled
             && !self.is_sql_aborted()
             && !self.is_on_branch()
+            && !self.has_pending_sst.load(Ordering::Acquire)
             && self.ddl_journal.get().is_none_or(|j| j.is_empty())
             && !self.has_serializable_txn.load(Ordering::Acquire)
             && self.deferred_parent_fk_checks.lock().is_empty()
@@ -7214,10 +7407,14 @@ impl Transaction {
         self.write_set_nonempty.load(Ordering::Acquire)
             || !self.insert_log.read().is_empty()
             || self.has_staged_deltas.load(Ordering::Acquire)
+            || self.has_pending_sst.load(Ordering::Acquire)
     }
 
     /// True if `insert_log` holds at least one staged `data:{table_name}:` insert.
     pub fn has_staged_inserts_for_table(&self, table_name: &str) -> bool {
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         let log = self.insert_log.read();
         if log.is_empty() {
             return false;
@@ -7231,6 +7428,9 @@ impl Transaction {
 
     #[allow(clippy::option_option)]
     pub fn staged_row_state(&self, table_name: &str, row_id: u64) -> Result<Option<Option<crate::Tuple>>> {
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         let mut key = Vec::with_capacity(6 + table_name.len() + 20);
         key.extend_from_slice(b"data:");
         key.extend_from_slice(table_name.as_bytes());
@@ -8127,6 +8327,9 @@ impl Transaction {
             .is_ok()
         {
             self.stmt_shadow.lock().clear();
+            if self.has_pending_sst.load(Ordering::Acquire) {
+                self.materialize_all_pending_sst();
+            }
             let mark = self.insert_log.read().len();
             self.stmt_insert_log_mark.store(mark, Ordering::Release);
             let deltas_mark = self.staged_deltas.lock().len();
@@ -8212,6 +8415,9 @@ impl Transaction {
                 shape.apply(t);
             }
         };
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
         let prefix = format!("data:{}:", table_name);
         let mask_floor = self.effective_ddl_row_mask(table_name);
         if let Some(floor) = mask_floor {

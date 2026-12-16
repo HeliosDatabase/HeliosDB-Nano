@@ -266,6 +266,20 @@ pub enum PgUtilityDdlPlan {
         if_exists: bool,
         cascade: bool,
     },
+    /// `CREATE EXTENSION [IF NOT EXISTS] name [[WITH] SCHEMA s] [VERSION v] [CASCADE]`
+    CreateExtension {
+        name: String,
+        if_not_exists: bool,
+        schema: Option<String>,
+        version: Option<String>,
+        cascade: bool,
+    },
+    /// `DROP EXTENSION [IF EXISTS] e1, ... [CASCADE | RESTRICT]`
+    DropExtensions {
+        names: Vec<String>,
+        if_exists: bool,
+        cascade: bool,
+    },
     /// `LOCK [TABLE] ...`
     LockTable {
         tables: Vec<String>,

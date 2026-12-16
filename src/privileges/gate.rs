@@ -746,6 +746,8 @@ impl<'a> Gate<'a> {
                     Pg::CreatePublication { .. } => self.require_superuser("create publication"),
                     Pg::AlterPublication { .. } => self.require_superuser("alter publication"),
                     Pg::DropPublication { .. } => self.require_superuser("drop publication"),
+                    Pg::CreateExtension { .. } => self.require_superuser("create extension"),
+                    Pg::DropExtensions { .. } => self.require_superuser("drop extension"),
                 }
             }
             P::CreateSchema { name, .. } => {

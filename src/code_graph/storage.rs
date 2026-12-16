@@ -438,7 +438,7 @@ pub fn code_index_with_embedder(
             // about the count, only that it succeeded. If a table
             // doesn't exist (legacy KB without ast_nodes), swallow
             // the error and keep going.
-            let _ = db.execute(&format!("TRUNCATE {tbl}"));
+            let _ = db.execute(&format!("TRUNCATE {tbl} CASCADE"));
         }
         stored.clear();
         tracing::debug!("force_reparse + populated KB: truncated _hdb_code_* tables");

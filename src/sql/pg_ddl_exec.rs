@@ -465,6 +465,25 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
             }
             Ok(())
         }
+        PgUtilityDdlPlan::CreateExtension {
+            name,
+            if_not_exists,
+            schema,
+            version,
+            ..
+        } => install_pg_extension(
+            Some(storage),
+            name,
+            *if_not_exists,
+            schema.as_deref(),
+            version.as_deref(),
+        ),
+        PgUtilityDdlPlan::DropExtensions { names, if_exists, .. } => {
+            for name in names {
+                drop_pg_extension(Some(storage), name, *if_exists)?;
+            }
+            Ok(())
+        }
         PgUtilityDdlPlan::LockTable { tables, .. } => {
             for t in tables {
                 if !catalog.table_exists(t)? {
@@ -810,6 +829,85 @@ fn resolve_sql_type_str(catalog: &crate::storage::Catalog<'_>, type_sql: &str) -
         return Err(Error::sql_parse(format!("invalid data type syntax: {type_sql}")));
     };
     Planner::with_catalog(catalog).sql_data_type_to_data_type(&col.data_type)
+}
+
+/// Install/register an extension cleanly across `LogicalPlan::CreateExtension`
+/// and `PgUtilityDdlPlan::CreateExtension`.
+pub(crate) fn install_pg_extension(
+    storage: Option<&StorageEngine>,
+    name: &str,
+    if_not_exists: bool,
+    schema: Option<&str>,
+    version: Option<&str>,
+) -> Result<()> {
+    let canon = name.trim().trim_matches('"').to_ascii_lowercase();
+    if canon == "hdb_code" {
+        let _ = storage;
+        #[cfg(feature = "code-graph")]
+        {
+            crate::code_graph::storage::mark_extension_installed();
+            return Ok(());
+        }
+        #[cfg(not(feature = "code-graph"))]
+        {
+            let _ = if_not_exists;
+            return Err(Error::query_execution(
+                "CREATE EXTENSION hdb_code requires the `code-graph` feature flag at build time",
+            ));
+        }
+    }
+
+    let available = crate::sql::phase3::system_views::AVAILABLE_PG_EXTENSIONS
+        .iter()
+        .find(|(ext, _, _)| ext.eq_ignore_ascii_case(&canon));
+
+    if let Some((ext_name, default_ver, _)) = available {
+        if let Some(st) = storage {
+            let catalog = st.catalog();
+            if catalog.get_extension(ext_name)?.is_some() {
+                if !if_not_exists {
+                    return Err(Error::sql_state(
+                        "42710",
+                        format!("extension \"{ext_name}\" already exists"),
+                    ));
+                }
+                return Ok(());
+            }
+            let target_ver = version.unwrap_or(default_ver);
+            let default_schema = if *ext_name == "plpgsql" {
+                "pg_catalog"
+            } else {
+                "public"
+            };
+            let target_schema = schema.unwrap_or(default_schema);
+            catalog.register_extension(ext_name, target_ver, target_schema)?;
+        }
+        return Ok(());
+    }
+
+    if if_not_exists {
+        Ok(())
+    } else {
+        Err(Error::query_execution(format!(
+            "unknown extension: '{canon}' (known: hdb_code)"
+        )))
+    }
+}
+
+/// Drop an installed extension cleanly across `LogicalPlan::DropExtension`
+/// and `PgUtilityDdlPlan::DropExtensions`.
+pub(crate) fn drop_pg_extension(storage: Option<&StorageEngine>, name: &str, if_exists: bool) -> Result<()> {
+    let canon = name.trim().trim_matches('"').to_ascii_lowercase();
+    if let Some(st) = storage {
+        let existed = st.catalog().drop_extension(&canon)?;
+        if !existed && !if_exists {
+            return Err(Error::sql_state(
+                "42704",
+                format!("extension \"{canon}\" does not exist"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_domain_expr(

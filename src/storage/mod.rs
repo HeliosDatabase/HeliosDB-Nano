@@ -110,6 +110,8 @@ pub mod bloom_filter;
 pub mod implicit_smfi;
 pub mod predicate_pushdown;
 pub mod simd_filter;
+pub(crate) mod smfi_batch_agg;
+pub(crate) mod sst_bulk_copy;
 pub mod zone_map;
 
 // Lock-free high-performance ingestion subsystem

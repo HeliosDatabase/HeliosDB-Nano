@@ -30,4 +30,13 @@
 | **Wave 4** | 1:1 PG 18 built-in OID catalog tables (`OID < 16384`), complete virtual `pg_catalog` (`pg_attribute`, `pg_type`, `pg_constraint`, `pg_depend`, `pg_class.relowner`, `pg_policies`, etc.), fast indexed catalog joins (fixing `cluster.sql`), complete `DdlJournal` atomic DDL rollback, virtual `INHERITS` & `CREATE RULE` | Enables unmodified `pgbench -i --init-steps=dtgpf`, `psql \d+`, `pg_dump`, DBeaver/DataGrip | `~94%–96%` |
 | **Wave 5** | Pure-Rust virtual extensions (`vector`, `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `hstore`, `ltree`, `unaccent`, `fuzzystrmatch`, `intarray`, `postgis_core`), AlloyDB-style SMFI/ART pushdowns, safe-Rust vectorized SMFI batch `GROUP BY` (`< 7.85 ms` on 200K `Q1`), and Direct `SstFileWriter` bulk `COPY` (`< 3.69 s` durable `pgbench -i -s 10`, `14/14` wins) | Closes `pg_regress` contrib/analytics and durable `pgbench -i` gap with zero regressions | `~97%–98.5%+` |
 
+---
+
+## Implementation Status (`dev/5.3` — Waves 1–5 Complete)
+
+All five pure-Rust waves (`pg18-parity` umbrella feature + `pg18-extensions` + `geo-pure-rust` + vectorized SMFI batch `GROUP BY` + direct `SstFileWriter` bulk `COPY` + parallel PK backfill) are implemented on branch `dev/5.3` with `#![forbid(unsafe_code)]`, zero new `-sys` crates, `std::mem::size_of::<Value>() == 40`, and `0` warnings on `--no-default-features --features embedded`.
+
+- **Verified suites:** `pg18_wave1_frontend_and_formatting`, `pg18_wave2_parser_completeness`, `pg18_wave3_types_jsonpath_icu`, `pg18_wave4_catalog_inherits_rules`, `pg18_wave5_extensions_smfi_copy`, `post_5_0_qwen3_findings_n1_n6`, `release_5_0_pgbench_init_and_oversized_redo`, `partition_catalog`, `partition_other_features`, `ddl_txn_rollback` (**45 passed, 1 `#[ignore]` bench, 0 failed**), `code_graph_phase2` (**18/18**), and `copy_bulk_insert` lib tests (**15/15**).
+- **Verified Wave 5 release targets:** Durable `pgbench -i -s 10` (`durable_commit = true`) completed in **`3.09 s`** (`3,124 ms` wall-clock, `< 3.69 s` target, `1,000,000` accounts), and un-cached 200K `Q1` vectorized SMFI `GROUP BY` (`result_cache_max_bytes = 0`, 160 groups) measured **`3.515 ms`** warm PG-wire median (`< 7.85 ms` target). Full details are recorded in [DEV_5_3_PG18_PARITY.md](../benchmarks/DEV_5_3_PG18_PARITY.md).
+
 *(Out of scope for `dev/5.3` and tracked locally for `v6.0`: full replacement of `librocksdb-sys` with pure-Rust `HeliosCore` LSM storage.)*

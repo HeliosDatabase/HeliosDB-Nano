@@ -7949,10 +7949,8 @@ impl<'a> Executor<'a> {
             }
             LogicalPlan::PgUtilityDdl(plan) => crate::sql::pg_ddl_exec::execute(self, plan),
             LogicalPlan::CreateExtension { name, if_not_exists } => handle_create_extension(self, name, *if_not_exists),
-            LogicalPlan::DropExtension { .. } => {
-                // Not reachable from SQL today (sqlparser 0.53 doesn't
-                // expose DROP EXTENSION); kept as a no-op DDL node for
-                // forward compatibility.
+            LogicalPlan::DropExtension { name, if_exists } => {
+                crate::sql::pg_ddl_exec::drop_pg_extension(self.storage_ref(), name, *if_exists)?;
                 Ok(Box::new(
                     ScanOperator::new(
                         String::new(),
@@ -8725,54 +8723,13 @@ fn handle_create_extension<'a>(
     name: &str,
     if_not_exists: bool,
 ) -> Result<Box<dyn PhysicalOperator>> {
-    let known = matches!(name, "hdb_code");
-    if !known {
-        return if if_not_exists {
-            Ok(Box::new(MaterializedOperator::new(
-                vec![],
-                Arc::new(Schema { columns: vec![] }),
-            )))
-        } else {
-            Err(Error::query_execution(format!(
-                "unknown extension: '{name}' (known: hdb_code)"
-            )))
-        };
-    }
-
-    // `hdb_code` install: bootstrap the code-graph tables. Behind a
-    // runtime feature check so the same dispatch compiles cleanly
-    // when `code-graph` is off (the caller's only observable effect
-    // is a NoOp result set plus a clear error).
-    #[cfg(feature = "code-graph")]
-    {
-        if let Some(storage) = executor.storage() {
-            // Route through the public EmbeddedDatabase surface by
-            // re-using the catalog directly — we don't have an
-            // EmbeddedDatabase handle inside the executor, so run the
-            // table-bootstrap as raw catalog writes via storage-level
-            // DDL execution. Falls through to the generic no-op
-            // result set below.
-            let _ = storage;
-            // Real bootstrap path: emit the three CREATE TABLE IF NOT
-            // EXISTS statements through the executor's own storage,
-            // wrapped in a transient sub-executor. Simplest stable
-            // route: fail over to the `EmbeddedDatabase::code_index`
-            // entry point at first-call time, which lazily creates
-            // the tables. Flagging the install here means the rest of
-            // the track (future `register_grammar`, `pause/resume`)
-            // has a natural hook.
-            crate::code_graph::storage::mark_extension_installed();
-        }
-    }
-    #[cfg(not(feature = "code-graph"))]
-    {
-        let _ = executor;
-        return Err(Error::query_execution(
-            "CREATE EXTENSION hdb_code requires the `code-graph` feature flag at build time",
-        ));
-    }
-
-    #[cfg(feature = "code-graph")]
+    crate::sql::pg_ddl_exec::install_pg_extension(
+        executor.storage_ref(),
+        name,
+        if_not_exists,
+        None,
+        None,
+    )?;
     Ok(Box::new(MaterializedOperator::new(
         vec![],
         Arc::new(Schema { columns: vec![] }),

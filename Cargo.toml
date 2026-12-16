@@ -209,6 +209,19 @@ icu_locale_core = { version = "2.1.1", optional = true, default-features = false
 icu_normalizer  = { version = "2.1.1", optional = true, default-features = false, features = ["compiled_data"] }
 icu_properties  = { version = "2.1.2", optional = true, default-features = false, features = ["compiled_data"] }
 
+# Pure-Rust PG 18 extensions & GIS (Wave 5 pg18-extensions / geo-pure-rust; zero C -sys deps)
+sha1       = { version = "0.10", optional = true }
+hmac       = { version = "0.12", optional = true }
+aes        = { version = "0.8", optional = true }
+cbc        = { version = "0.1", optional = true, features = ["block-padding"] }
+cipher     = { version = "0.4", optional = true, features = ["block-padding"] }
+strsim     = { version = "0.11", optional = true }
+deunicode  = { version = "1.6", optional = true }
+geo-types  = { version = "0.7", optional = true }
+geo        = { version = "0.28", optional = true }
+wkt        = { version = "0.10", optional = true }
+rstar      = { version = "0.12", optional = true }
+
 # Arena allocation (RAG-native -- reduces per-request alloc churn)
 bumpalo = { version = "3", features = ["collections"] }
 # Tokenization for BM25 / hybrid search (RAG-native)
@@ -315,8 +328,16 @@ pg18-parity = [
 pg18-parser = []
 pg18-types = []
 pg18-icu = ["dep:icu_locale_core", "dep:icu_normalizer", "dep:icu_properties"]
-pg18-extensions = []
-geo-pure-rust = []
+pg18-extensions = [
+    "dep:sha1",
+    "dep:hmac",
+    "dep:aes",
+    "dep:cbc",
+    "dep:cipher",
+    "dep:strsim",
+    "dep:deunicode",
+]
+geo-pure-rust = ["dep:geo-types", "dep:geo", "dep:wkt", "dep:rstar"]
 # Lean embedded library profile (no server HA, tree-sitter grammars, or MCP endpoint).
 embedded = ["encryption", "vector-search", "vector-persist", "ring-crypto"]
 encryption = []

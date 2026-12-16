@@ -183,7 +183,13 @@ pub fn schema_statement_name(plan: &LogicalPlan) -> Option<&'static str> {
                 Pg::CreateCollation { .. } => "CREATE COLLATION",
                 Pg::DropCollation { .. } => "DROP COLLATION",
                 Pg::AlterTablePg { .. } => "ALTER TABLE",
-                Pg::LockTable { .. } | Pg::Cluster { .. } => return None,
+                Pg::CreateExtension { name, .. } if name.eq_ignore_ascii_case("hdb_code") => {
+                    "CREATE EXTENSION hdb_code"
+                }
+                Pg::CreateExtension { .. }
+                | Pg::DropExtensions { .. }
+                | Pg::LockTable { .. }
+                | Pg::Cluster { .. } => return None,
             }
         }
         LogicalPlan::CreateSchema { .. } => "CREATE SCHEMA",

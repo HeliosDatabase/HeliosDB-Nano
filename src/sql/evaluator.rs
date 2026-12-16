@@ -1845,6 +1845,9 @@ impl Evaluator {
                 if let Some(res) = crate::sql::pg_compat_funcs::eval_pg_compat_function(fun_dispatch, &arg_values) {
                     return res;
                 }
+                if let Some(res) = crate::sql::extensions::try_eval(fun_dispatch, &arg_values)? {
+                    return Ok(res);
+                }
                 if let Some(res) = crate::pg_scalar::eval_scalar_function(
                     fun_dispatch.strip_prefix("pg_catalog.").unwrap_or(fun_dispatch),
                     &arg_values,
@@ -3965,7 +3968,16 @@ impl Evaluator {
                         return Ok(d);
                     }
                 }
-                self.vector_distance_op(left, right, crate::vector::l2_distance)
+                match self.vector_distance_op(left, right, crate::vector::l2_distance) {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        if let (Value::String(a), Value::String(b)) = (left, right) {
+                            Ok(Value::Float8(crate::sql::extensions::trigram_distance(a, b)))
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
             }
             BinaryOperator::VectorCosineDistance => {
                 self.vector_distance_op(left, right, crate::vector::cosine_distance)
@@ -7358,6 +7370,9 @@ impl Evaluator {
                     .map(Value::Int8)
                     .ok_or_else(|| Error::query_execution("integer overflow: BIGINT modulo"))
             }
+            (Value::String(a), Value::String(b)) => Ok(Value::Boolean(
+                crate::sql::extensions::trigram_match(a, b),
+            )),
             _ => Err(Error::query_execution(format!(
                 "Modulo requires integer operands, got {:?} % {:?}",
                 left, right

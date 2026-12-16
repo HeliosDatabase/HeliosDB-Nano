@@ -360,6 +360,8 @@ fn try_parse_single(sql: &str) -> Result<Option<Statement>> {
             Some(parse_create_publication(&mut cur)?)
         } else if cur.peek_n_kw(1, "COLLATION") {
             Some(parse_create_collation(&mut cur)?)
+        } else if cur.peek_n_kw(1, "EXTENSION") {
+            Some(parse_create_extension(&mut cur)?)
         } else {
             None
         }
@@ -401,6 +403,14 @@ fn try_parse_single(sql: &str) -> Result<Option<Statement>> {
         } else if cur.peek_n_kw(1, "COLLATION") {
             Some(parse_drop_list(&mut cur, "COLLATION", |names, if_exists, cascade| {
                 PgUtilityDdlPlan::DropCollation {
+                    names,
+                    if_exists,
+                    cascade,
+                }
+            })?)
+        } else if cur.peek_n_kw(1, "EXTENSION") {
+            Some(parse_drop_list(&mut cur, "EXTENSION", |names, if_exists, cascade| {
+                PgUtilityDdlPlan::DropExtensions {
                     names,
                     if_exists,
                     cascade,
@@ -1383,6 +1393,43 @@ fn parse_pg_alter_table_clause(sql_slice: &str, tokens: &[Token<'_>]) -> Result<
     };
 
     Ok(Some(op))
+}
+
+fn parse_create_extension(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
+    cur.expect_kw("CREATE")?;
+    cur.expect_kw("EXTENSION")?;
+    let if_not_exists = cur.consume_optional_if_not_exists()?;
+    let name = cur.parse_object_name()?;
+    let _ = cur.eat_kw("WITH");
+    let mut schema = None;
+    let mut version = None;
+    let mut cascade = false;
+    while !cur.is_eof() && !cur.peek_punct(';') {
+        if cur.eat_kw("SCHEMA") {
+            schema = Some(cur.parse_object_name()?);
+        } else if cur.eat_kw("VERSION") {
+            version = Some(
+                cur.parse_string_lit()
+                    .or_else(|_| cur.parse_ident())?,
+            );
+        } else if cur.eat_kw("CASCADE") {
+            cascade = true;
+        } else if cur.eat_kw("FROM") {
+            // Optional legacy PG `FROM old_version` clause
+            let _ = cur.parse_string_lit().or_else(|_| cur.parse_ident())?;
+        } else {
+            let tok = cur.peek().map_or("<eof>", |t| t.raw);
+            return Err(Error::sql_parse(format!("unexpected token '{tok}' in CREATE EXTENSION")));
+        }
+    }
+    cur.consume_semi_and_eof()?;
+    Ok(PgUtilityDdlPlan::CreateExtension {
+        name,
+        if_not_exists,
+        schema,
+        version,
+        cascade,
+    })
 }
 
 fn parse_kv_tokens_from_tok_raw(cur: &mut Cursor<'_>) -> Result<Vec<(String, String)>> {
