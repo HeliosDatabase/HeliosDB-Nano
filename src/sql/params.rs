@@ -663,6 +663,14 @@ pub static PARAMS: &[ParamDef] = &[
         None,
     ),
     p(
+        "sql_dialect",
+        "Client Connection Defaults / Other Defaults",
+        "SQL parser dialect for ambiguous operators like '?' ('polyglot', 'postgres', 'mysql', or 'sqlite').",
+        User,
+        "enum",
+        None,
+    ),
+    p(
         "standard_conforming_strings",
         "Version and Platform Compatibility",
         "Causes '...' strings to treat backslashes literally.",
@@ -1000,6 +1008,7 @@ pub fn current_value(name: &str) -> Option<String> {
                     .unwrap_or_default(),
             )
         }
+        "sql_dialect" => return Some(sql_dialect_name().to_string()),
         "session_authorization" => return Some(crate::privileges::access::session_user_name()),
         "search_path" => {
             let mut path = crate::session_search_path_tls();
@@ -1078,6 +1087,42 @@ pub fn null_ordering_is_postgres() -> bool {
     static DEFAULT_IS_PG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEFAULT_IS_PG
         .get_or_init(|| !default_value("null_ordering").is_some_and(|v| v.as_string().eq_ignore_ascii_case("legacy")))
+}
+
+/// Active SQL dialect name (`"postgres"`, `"mysql"`, `"sqlite"`, or `"polyglot"`).
+pub fn sql_dialect_name() -> &'static str {
+    if let Some(state) = crate::session_scoped_state_tls() {
+        if let Some(over) = state.sql_dialect_override() {
+            return over;
+        }
+        if state.is_mysql_wire() {
+            return "mysql";
+        }
+        if state.is_postgres_wire() {
+            return "postgres";
+        }
+    }
+    if let Some(val) = crate::session_guc_tls("sql_dialect") {
+        let s = val.as_string();
+        if s.eq_ignore_ascii_case("postgres") {
+            return "postgres";
+        }
+        if s.eq_ignore_ascii_case("mysql") {
+            return "mysql";
+        }
+        if s.eq_ignore_ascii_case("sqlite") {
+            return "sqlite";
+        }
+        return "polyglot";
+    }
+    "polyglot"
+}
+
+/// True when the active session dialect treats standalone `?` as a PostgreSQL
+/// operator (default on PG wire or when `SET sql_dialect = 'postgres'`).
+#[inline]
+pub fn sql_dialect_is_postgres() -> bool {
+    sql_dialect_name() == "postgres"
 }
 
 /// `SHOW ALL`: `(name, setting, description)` for every known parameter, with

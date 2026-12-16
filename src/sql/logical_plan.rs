@@ -1517,6 +1517,33 @@ pub enum LogicalPlan {
         /// Contention policy (`Wait`, `NoWait`, `SkipLocked`).
         wait_policy: crate::storage::row_locks::RowLockWaitPolicy,
     },
+
+    /// Sandboxed server-side `COPY rel [(cols)] FROM '/path'` or `COPY rel | (query) TO '/path'`.
+    /// APPEND-ONLY — see [`LogicalPlan::Noop`].
+    CopyFile {
+        /// Resolved target/source relation when copying a table.
+        table_name: Option<String>,
+        /// Optional column list.
+        columns: Vec<String>,
+        /// Source query for `COPY (query) TO '/path'`.
+        query: Option<Box<LogicalPlan>>,
+        /// `true` = `TO '/path'`, `false` = `FROM '/path'`.
+        to: bool,
+        /// Server filesystem path requested by the SQL statement.
+        filename: String,
+        /// `true` = CSV, `false` = TEXT.
+        csv: bool,
+        /// Field delimiter character (`\t` default for TEXT, `,` default for CSV).
+        delimiter: char,
+        /// Whether first line is a header (`HEADER`).
+        header: bool,
+        /// Explicit `NULL '...'` string sentinel.
+        null_str: Option<String>,
+        /// CSV quote character (`"` default).
+        quote: char,
+        /// CSV escape character (`Some('"')` default in CSV).
+        escape: Option<char>,
+    },
 }
 
 /// What one `ALTER TABLE … ALTER COLUMN` clause does to its column.
@@ -2658,6 +2685,7 @@ impl LogicalPlan {
             Self::RevokePrivileges { .. } => "RevokePrivileges",
             Self::AccessControl(_) => "AccessControl",
             Self::Do { .. } => "Do",
+            Self::CopyFile { .. } => "Copy",
             Self::DropIndex { .. } => "DropIndex",
             Self::AlterTableAddUnique { .. } => "AlterTableAddUnique",
             Self::AlterTableAddPrimaryKey { .. } => "AlterTableAddPrimaryKey",
@@ -2989,6 +3017,57 @@ impl LogicalPlan {
                 }
                 // Built-in single-column table functions
                 use crate::DataType;
+                if function_name == "pg_input_error_info" {
+                    let schema = Schema {
+                        columns: vec![
+                            crate::Column {
+                                name: "message".to_string(),
+                                data_type: DataType::Text,
+                                nullable: true,
+                                primary_key: false,
+                                source_table: alias.clone(),
+                                source_table_name: None,
+                                default_expr: None,
+                                unique: false,
+                                storage_mode: Default::default(),
+                            },
+                            crate::Column {
+                                name: "detail".to_string(),
+                                data_type: DataType::Text,
+                                nullable: true,
+                                primary_key: false,
+                                source_table: alias.clone(),
+                                source_table_name: None,
+                                default_expr: None,
+                                unique: false,
+                                storage_mode: Default::default(),
+                            },
+                            crate::Column {
+                                name: "hint".to_string(),
+                                data_type: DataType::Text,
+                                nullable: true,
+                                primary_key: false,
+                                source_table: alias.clone(),
+                                source_table_name: None,
+                                default_expr: None,
+                                unique: false,
+                                storage_mode: Default::default(),
+                            },
+                            crate::Column {
+                                name: "sql_error_code".to_string(),
+                                data_type: DataType::Text,
+                                nullable: true,
+                                primary_key: false,
+                                source_table: alias.clone(),
+                                source_table_name: None,
+                                default_expr: None,
+                                unique: false,
+                                storage_mode: Default::default(),
+                            },
+                        ],
+                    };
+                    return Arc::new(schema);
+                }
                 let default_col_name = match function_name.as_str() {
                     "generate_series" => "generate_series",
                     "unnest" => "unnest",
@@ -3183,6 +3262,7 @@ impl LogicalPlan {
             | LogicalPlan::AlterTableAddCheck { .. }
             | LogicalPlan::Notification(_)
             | LogicalPlan::RowSecurity(_)
+            | LogicalPlan::CopyFile { .. }
             | LogicalPlan::Noop => {
                 // KanttBan #20 (v3.31.0): DDL — no output rows.
                 Arc::new(Schema { columns: vec![] })

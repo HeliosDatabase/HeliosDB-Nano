@@ -604,6 +604,12 @@ pub struct SessionScopedState {
     /// True when this session arrived over the MySQL wire protocol, which
     /// always defaults NULLs as `NULLS FIRST` ASC / `NULLS LAST` DESC.
     mysql_wire: AtomicBool,
+    /// True when this session arrived over a PostgreSQL wire listener
+    /// (`Unix`, `Tcp`, `Tls`, `Admin`). Defaults `sql_dialect` to `'postgres'`.
+    postgres_wire: AtomicBool,
+    /// Lock-free mirror of `sql_dialect` (`GUC_TRISTATE_UNSET` = unset,
+    /// `0` = `'polyglot'`, `1` = `'postgres'`, `2` = `'mysql'`, `3` = `'sqlite'`).
+    sql_dialect_code: AtomicI8,
     /// sprinter d03de7fc3b22 (the KEYSTONE): the tenant THIS connection is
     /// bound to, resolved once from the database name the client asked for (see
     /// `EmbeddedDatabase::bind_session_tenant`).
@@ -816,6 +822,8 @@ impl SessionScopedState {
             active_read_only: AtomicI8::new(GUC_TRISTATE_UNSET),
             null_ordering_postgres: AtomicI8::new(GUC_TRISTATE_UNSET),
             mysql_wire: AtomicBool::new(false),
+            postgres_wire: AtomicBool::new(false),
+            sql_dialect_code: AtomicI8::new(GUC_TRISTATE_UNSET),
             gucs_saved: parking_lot::Mutex::new(None),
             tenant: parking_lot::RwLock::new(None),
             tenant_bound: AtomicBool::new(false),
@@ -906,6 +914,8 @@ impl SessionScopedState {
             active_read_only: AtomicI8::new(GUC_TRISTATE_UNSET),
             null_ordering_postgres: AtomicI8::new(GUC_TRISTATE_UNSET),
             mysql_wire: AtomicBool::new(false),
+            postgres_wire: AtomicBool::new(false),
+            sql_dialect_code: AtomicI8::new(GUC_TRISTATE_UNSET),
             gucs_saved: parking_lot::Mutex::new(None),
             tenant: parking_lot::RwLock::new(None),
             tenant_bound: AtomicBool::new(false),
@@ -1261,6 +1271,23 @@ impl SessionScopedState {
         self.mysql_wire.load(Ordering::Relaxed)
     }
 
+    /// True if this session arrived on a PostgreSQL wire listener.
+    pub fn is_postgres_wire(&self) -> bool {
+        self.postgres_wire.load(Ordering::Relaxed)
+    }
+
+    /// Explicit session `sql_dialect` override (`Some("polyglot"|"postgres"|"mysql"|"sqlite")`),
+    /// or `None` when unset so the protocol listener decides.
+    pub fn sql_dialect_override(&self) -> Option<&'static str> {
+        match self.sql_dialect_code.load(Ordering::Relaxed) {
+            0 => Some("polyglot"),
+            1 => Some("postgres"),
+            2 => Some("mysql"),
+            3 => Some("sqlite"),
+            _ => None,
+        }
+    }
+
     /// This session's `null_ordering` override (`Some(true)` = postgres,
     /// `Some(false)` = legacy, `None` = unset/default).
     pub fn null_ordering_is_postgres(&self) -> Option<bool> {
@@ -1327,6 +1354,16 @@ impl SessionScopedState {
                     None => GUC_TRISTATE_UNSET,
                 };
                 self.null_ordering_postgres.store(flag, Ordering::Relaxed);
+            }
+            "sql_dialect" => {
+                let code = match value.map(SettingValue::as_string) {
+                    Some(s) if s.eq_ignore_ascii_case("polyglot") => 0,
+                    Some(s) if s.eq_ignore_ascii_case("postgres") => 1,
+                    Some(s) if s.eq_ignore_ascii_case("mysql") => 2,
+                    Some(s) if s.eq_ignore_ascii_case("sqlite") => 3,
+                    _ => GUC_TRISTATE_UNSET,
+                };
+                self.sql_dialect_code.store(code, Ordering::Relaxed);
             }
             "hdb.expected_shard_map_version" => {
                 let v = value
@@ -1526,6 +1563,15 @@ impl SessionScopedState {
     pub fn set_origin(&self, origin: crate::admin::SessionOrigin) {
         if origin.listener == crate::admin::Listener::Mysql {
             self.mysql_wire.store(true, Ordering::Relaxed);
+            self.postgres_wire.store(false, Ordering::Relaxed);
+        } else if matches!(
+            origin.listener,
+            crate::admin::Listener::Admin
+                | crate::admin::Listener::Unix
+                | crate::admin::Listener::Tcp
+                | crate::admin::Listener::Tls
+        ) {
+            self.postgres_wire.store(true, Ordering::Relaxed);
         }
         *self.origin.write() = Some(origin);
     }

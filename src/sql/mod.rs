@@ -127,3 +127,4 @@ pub use explain_storage::{
     ColumnStorageReport, ColumnarReport, CompressionReport, IndexReport, StatisticsReport, StorageFeatureCollector,
     StorageFeatureReport, StorageModeDetails, ZoneMapEffectiveness, ZoneMapReport,
 };
+pub mod pg_frontend;

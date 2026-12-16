@@ -486,6 +486,7 @@ impl Parser {
         // `trigger_syntax`. First, so no later rewrite reads a trigger body.
         let sql_triggers = crate::sql::trigger_syntax::preprocess(&sql_pipe_expanded)?;
         let sql_compat = crate::sql::sqlite_compat::translate(&sql_triggers)?;
+        let sql_pg_norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(&sql_compat);
 
         // HC4: `CREATE/ALTER/DROP USER` → `CREATE/ALTER/DROP ROLE`. sqlparser
         // 0.53 has no USER grammar in its CREATE/ALTER/DROP dispatch at all, so
@@ -493,7 +494,7 @@ impl Parser {
         // ("Expected: an object type after CREATE, found: USER") before the
         // planner ever saw it. PostgreSQL defines CREATE USER as CREATE ROLE …
         // LOGIN, which is exactly what this produces.
-        let sql_compat = Self::preprocess_user_to_role(sql_compat);
+        let sql_compat = Self::preprocess_user_to_role(sql_pg_norm.into_owned());
 
         // Preprocess to remove time-travel syntax for parsing
         let mut processed_sql = self.preprocess_time_travel_sql(&sql_compat);

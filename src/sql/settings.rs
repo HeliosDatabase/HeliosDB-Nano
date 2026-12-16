@@ -235,6 +235,7 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "smfi_parallel_enabled",
     "smfi_parallel_threshold",
     "smfi_tracking_enabled",
+    "sql_dialect",
     "statement_timeout",
     "time_travel_enabled",
     "timezone",
@@ -405,6 +406,10 @@ impl SessionSettings {
         settings.insert(
             "null_ordering".to_string(),
             SettingValue::String("postgres".to_string()),
+        );
+        settings.insert(
+            "sql_dialect".to_string(),
+            SettingValue::String("polyglot".to_string()),
         );
         settings.insert("hdb.allow_foreign_slots".to_string(), SettingValue::Boolean(false));
         settings.insert("hdb.expected_authority_epoch".to_string(), SettingValue::Integer(0));
@@ -584,6 +589,32 @@ impl SessionSettings {
                     return Err(Error::query_execution(format!(
                         "invalid value for parameter \"null_ordering\": \"{raw}\" (expected 'postgres' or 'legacy')"
                     )));
+                }
+            }
+            "sql_dialect" => {
+                let raw = match value {
+                    SettingValue::String(s) => s.as_str(),
+                    other => {
+                        return Err(Error::sql_state(
+                            "22023",
+                            format!(
+                                "invalid value for parameter \"sql_dialect\": \"{}\" (expected 'polyglot', 'postgres', 'mysql', or 'sqlite')",
+                                other.as_string()
+                            ),
+                        ));
+                    }
+                };
+                if !raw.eq_ignore_ascii_case("polyglot")
+                    && !raw.eq_ignore_ascii_case("postgres")
+                    && !raw.eq_ignore_ascii_case("mysql")
+                    && !raw.eq_ignore_ascii_case("sqlite")
+                {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"sql_dialect\": \"{raw}\" (expected 'polyglot', 'postgres', 'mysql', or 'sqlite')"
+                        ),
+                    ));
                 }
             }
             "transaction_isolation" => {

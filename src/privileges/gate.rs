@@ -582,6 +582,23 @@ impl<'a> Gate<'a> {
                 }
                 Ok(())
             }
+            P::CopyFile {
+                table_name,
+                query,
+                to,
+                ..
+            } => {
+                if let Some(table_name) = table_name {
+                    if !is_temp_relation(table_name) && relation_exists(self.storage, table_name) {
+                        let priv_op = if *to { "SELECT" } else { "INSERT" };
+                        self.require_relation(table_name, priv_op, &RequiredColumns::TableWide)?;
+                    }
+                }
+                if let Some(query) = query {
+                    self.walk(query)?;
+                }
+                Ok(())
+            }
             P::CreateIndex { table_name, .. }
             | P::AlterColumnStorage { table_name, .. }
             | P::AlterTableAddColumn { table_name, .. }

@@ -560,6 +560,7 @@ impl EmbeddedDatabase {
                 | LogicalPlan::Delete { .. }
                 | LogicalPlan::Truncate { .. }
                 | LogicalPlan::TruncateTables { .. }
+                | LogicalPlan::CopyFile { to: false, .. }
                 | LogicalPlan::Call { .. }
                 | LogicalPlan::MergeInto { .. }
                 | LogicalPlan::Do { .. }
@@ -672,6 +673,14 @@ impl EmbeddedDatabase {
                 for table in refs {
                     scope.lock_exclusive(level, table, "TRUNCATE")?;
                 }
+            }
+            LogicalPlan::CopyFile {
+                table_name: Some(table_name),
+                to: false,
+                ..
+            } => {
+                let level = self.storage.statement_lock_level();
+                scope.lock_shared(level, table_name)?;
             }
             _ => {}
         }

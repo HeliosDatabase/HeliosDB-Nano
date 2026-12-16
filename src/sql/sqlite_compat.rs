@@ -39,6 +39,34 @@ pub fn translate(sql: &str) -> Result<String> {
     Ok(s)
 }
 
+thread_local! {
+    static EMBEDDED_POSITIONAL_PARAMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct EmbeddedPositionalParamsGuard {
+    prev: bool,
+}
+
+impl Drop for EmbeddedPositionalParamsGuard {
+    fn drop(&mut self) {
+        EMBEDDED_POSITIONAL_PARAMS.with(|cell| cell.set(self.prev));
+    }
+}
+
+pub(crate) fn enter_embedded_positional_params(enable: bool) -> EmbeddedPositionalParamsGuard {
+    let prev = EMBEDDED_POSITIONAL_PARAMS.with(|cell| {
+        let prev = cell.get();
+        cell.set(enable);
+        prev
+    });
+    EmbeddedPositionalParamsGuard { prev }
+}
+
+#[inline]
+pub(crate) fn embedded_positional_params_active() -> bool {
+    EMBEDDED_POSITIONAL_PARAMS.with(std::cell::Cell::get)
+}
+
 /// Quote-aware replacement of `?` placeholders with PostgreSQL-style
 /// `$1, $2, ...` markers. Preserves `?` inside single-quoted strings,
 /// double-quoted identifiers, dollar-quoted strings, line comments
@@ -48,6 +76,8 @@ pub fn translate(sql: &str) -> Result<String> {
 /// the renumbering would otherwise silently corrupt parameter binding.
 pub fn rewrite_question_placeholders(sql: &str) -> Result<String> {
     let bytes = sql.as_bytes();
+    let preserve_bare_question =
+        crate::sql::params::sql_dialect_is_postgres() && !embedded_positional_params_active();
     let mut out = String::with_capacity(sql.len() + 8);
     let mut i = 0_usize;
     let mut next_idx = 1_usize;
@@ -179,12 +209,28 @@ pub fn rewrite_question_placeholders(sql: &str) -> Result<String> {
         // exempted above and means the same thing. (PostgreSQL's own escape
         // hatch, `jsonb_exists(col, 'key')`, is NOT implemented here — do not
         // recommend it until it is.)
+        // `?|` and `?&` are PostgreSQL's jsonb key-existence operators, never
+        // placeholders. `@?`, `?-`, `?#`, `?||` are likewise PG jsonpath / jsonb
+        // operators and must never be rewritten into `$N`.
+        // When `sql_dialect = 'postgres'` (including PG wire by default unless
+        // an embedded call passes positional params without `$1`), preserve
+        // standalone `?` as PostgreSQL's jsonb key-existence operator too.
         if c == b'?' {
+            let prev = i.checked_sub(1).and_then(|k| bytes.get(k)).copied();
             let next = bytes.get(i + 1).copied();
-            if next == Some(b'|') || next == Some(b'&') {
+            if prev == Some(b'@') || matches!(next, Some(b'|' | b'&' | b'-' | b'#')) {
                 out.push('?');
-                out.push(next.unwrap_or(b'?') as char);
-                i += 2;
+                if matches!(next, Some(b'|' | b'&' | b'-' | b'#')) {
+                    out.push(next.unwrap_or(b'?') as char);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if preserve_bare_question {
+                out.push('?');
+                i += 1;
                 continue;
             }
             saw_question = true;

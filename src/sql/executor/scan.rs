@@ -4576,6 +4576,26 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                 }
                 Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
             }
+            "pg_input_error_info" => {
+                let empty_schema = Arc::new(crate::Schema { columns: vec![] });
+                let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());
+                let empty_tuple = Tuple::new(vec![]);
+                let mut arg_values = Vec::with_capacity(args.len());
+                for arg in args {
+                    let materialized = executor.materialize_subqueries(arg)?;
+                    arg_values.push(evaluator.evaluate(&materialized, &empty_tuple)?);
+                }
+                let row = crate::sql::pg_compat_funcs::eval_pg_input_error_info_row(&arg_values)?;
+                let schema = crate::Schema {
+                    columns: vec![
+                        crate::Column::new("message", crate::DataType::Text).with_source_table(&src_name),
+                        crate::Column::new("detail", crate::DataType::Text).with_source_table(&src_name),
+                        crate::Column::new("hint", crate::DataType::Text).with_source_table(&src_name),
+                        crate::Column::new("sql_error_code", crate::DataType::Text).with_source_table(&src_name),
+                    ],
+                };
+                Box::new(MaterializedOperator::new(vec![Tuple::new(row)], Arc::new(schema)))
+            }
             "__hdb_json_table" | "json_table" => {
                 let empty_schema = Arc::new(crate::Schema { columns: vec![] });
                 let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());

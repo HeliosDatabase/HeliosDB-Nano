@@ -54,14 +54,14 @@ pub fn infer_pg_compat_return_type(name_lower: &str) -> Option<DataType> {
         "gcd" | "lcm" | "txid_current" | "pg_current_xact_id" => Some(DataType::Int8),
         "factorial" | "trim_scale" | "div" => Some(DataType::Numeric),
         "sind" | "cosd" | "tand" => Some(DataType::Float8),
-        "starts_with" | "isfinite" => Some(DataType::Boolean),
+        "starts_with" | "isfinite" | "pg_input_is_valid" => Some(DataType::Boolean),
         "decode" => Some(DataType::Bytea),
         "pg_conf_load_time" | "pg_postmaster_start_time" | "uuid_extract_timestamp" | "date_bin" => {
             Some(DataType::Timestamptz)
         }
         "array_dims" | "regexp_substr" | "format" | "quote_ident" | "quote_literal" | "quote_nullable" | "chr"
         | "translate" | "overlay" | "md5" | "to_hex" | "encode" | "pg_current_logfile" | "set_config"
-        | "helios.pipe_sql" | "pipe_sql" => Some(DataType::Text),
+        | "pg_input_error_info" | "helios.pipe_sql" | "pipe_sql" => Some(DataType::Text),
         "trim_array" | "array_fill" | "array_sort" | "array_reverse" | "array_shuffle" | "array_sample"
         | "string_to_table" | "regexp_match" | "regexp_matches" | "parse_ident" => {
             Some(DataType::Array(Box::new(DataType::Text)))
@@ -129,6 +129,8 @@ pub fn eval_pg_compat_function(name_lower: &str, args: &[Value]) -> Option<Resul
         "pg_conf_load_time" | "pg_postmaster_start_time" => eval_server_start_time(args),
         "txid_current" | "pg_current_xact_id" => eval_txid_current(args),
         "set_config" => eval_set_config(args),
+        "pg_input_is_valid" => eval_pg_input_is_valid(args),
+        "pg_input_error_info" => eval_pg_input_error_info(args),
         "helios.pipe_sql" | "pipe_sql" => eval_pipe_sql(args),
         _ => return None,
     };
@@ -3066,6 +3068,270 @@ fn eval_pipe_sql(args: &[Value]) -> Result<Value> {
     crate::repl::pipe_syntax::desugar_pipe_query(&raw, None)
         .map(Value::String)
         .map_err(Error::sql_parse)
+}
+
+fn eval_pg_input_is_valid(args: &[Value]) -> Result<Value> {
+    let [str_arg, type_arg] = args else {
+        return Err(Error::sql_state("42883", "pg_input_is_valid() requires 2 arguments"));
+    };
+    if matches!(str_arg, Value::Null) || matches!(type_arg, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let input = extract_string(str_arg, "pg_input_is_valid")?;
+    let type_name = extract_string(type_arg, "pg_input_is_valid")?;
+    match check_pg_input_validity(&input, &type_name)? {
+        None => Ok(Value::Boolean(true)),
+        Some(_) => Ok(Value::Boolean(false)),
+    }
+}
+
+fn eval_pg_input_error_info(args: &[Value]) -> Result<Value> {
+    let row = eval_pg_input_error_info_row(args)?;
+    let fmt_field = |v: &Value| match v {
+        Value::Null => String::new(),
+        Value::String(s) => {
+            if s.contains(',') || s.contains('"') || s.contains('(') || s.contains(')') {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.clone()
+            }
+        }
+        other => other.to_string(),
+    };
+    Ok(Value::String(format!(
+        "({},{},{},{})",
+        fmt_field(row.first().unwrap_or(&Value::Null)),
+        fmt_field(row.get(1).unwrap_or(&Value::Null)),
+        fmt_field(row.get(2).unwrap_or(&Value::Null)),
+        fmt_field(row.get(3).unwrap_or(&Value::Null)),
+    )))
+}
+
+/// Evaluate `pg_input_error_info(str text, type_name text)` -> 4 columns
+/// `(message text, detail text, hint text, sql_error_code text)`.
+pub fn eval_pg_input_error_info_row(args: &[Value]) -> Result<Vec<Value>> {
+    let [str_arg, type_arg] = args else {
+        return Err(Error::sql_state("42883", "pg_input_error_info() requires 2 arguments"));
+    };
+    if matches!(type_arg, Value::Null) || matches!(str_arg, Value::Null) {
+        return Ok(vec![Value::Null, Value::Null, Value::Null, Value::Null]);
+    }
+    let input = extract_string(str_arg, "pg_input_error_info")?;
+    let type_name = extract_string(type_arg, "pg_input_error_info")?;
+    match check_pg_input_validity(&input, &type_name)? {
+        None => Ok(vec![Value::Null, Value::Null, Value::Null, Value::Null]),
+        Some((msg, code)) => Ok(vec![
+            Value::String(msg),
+            Value::Null,
+            Value::Null,
+            Value::String(code.to_string()),
+        ]),
+    }
+}
+
+fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(String, &'static str)>> {
+    let cleaned = raw_type_name.trim();
+    let no_catalog = cleaned
+        .strip_prefix("pg_catalog.")
+        .or_else(|| cleaned.strip_prefix("PG_CATALOG."))
+        .unwrap_or(cleaned)
+        .trim();
+    let (base_raw, mod_str) = match no_catalog.find('(') {
+        Some(open) => {
+            let base = no_catalog[..open].trim();
+            let mods = no_catalog[open + 1..].trim().trim_end_matches(')');
+            (base, Some(mods))
+        }
+        None => (no_catalog, None),
+    };
+    let lower_owned = base_raw.trim_matches('"').to_ascii_lowercase();
+    let trimmed = input.trim();
+
+    let err = match lower_owned.as_str() {
+        "bool" | "boolean" => {
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "true" | "t" | "yes" | "y" | "on" | "1" | "false" | "f" | "no" | "n" | "off" | "0"
+            ) {
+                None
+            } else {
+                Some((
+                    format!("invalid input syntax for type boolean: \"{input}\""),
+                    "22P02",
+                ))
+            }
+        }
+        "int2" | "smallint" => match trimmed.parse::<i128>() {
+            Ok(v) if i16::try_from(v).is_ok() => None,
+            Ok(_) => Some((
+                format!("value \"{input}\" is out of range for type smallint"),
+                "22003",
+            )),
+            Err(_) => Some((
+                format!("invalid input syntax for type smallint: \"{input}\""),
+                "22P02",
+            )),
+        },
+        "int4" | "int" | "integer" => match trimmed.parse::<i128>() {
+            Ok(v) if i32::try_from(v).is_ok() => None,
+            Ok(_) => Some((
+                format!("value \"{input}\" is out of range for type integer"),
+                "22003",
+            )),
+            Err(_) => Some((
+                format!("invalid input syntax for type integer: \"{input}\""),
+                "22P02",
+            )),
+        },
+        "oid" => match trimmed.parse::<i128>() {
+            Ok(v) if u32::try_from(v).is_ok() => None,
+            Ok(_) => Some((format!("value \"{input}\" is out of range for type oid"), "22003")),
+            Err(_) => Some((format!("invalid input syntax for type oid: \"{input}\""), "22P02")),
+        },
+        "int8" | "bigint" => match trimmed.parse::<i128>() {
+            Ok(v) if i64::try_from(v).is_ok() => None,
+            Ok(_) => Some((
+                format!("value \"{input}\" is out of range for type bigint"),
+                "22003",
+            )),
+            Err(_) => Some((
+                format!("invalid input syntax for type bigint: \"{input}\""),
+                "22P02",
+            )),
+        },
+        "float4" | "real" => {
+            let low = trimmed.to_ascii_lowercase();
+            if matches!(low.as_str(), "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity") {
+                None
+            } else if trimmed.is_empty() || trimmed.parse::<f32>().is_err() {
+                Some((
+                    format!("invalid input syntax for type real: \"{input}\""),
+                    "22P02",
+                ))
+            } else {
+                None
+            }
+        }
+        "float8" | "double precision" => {
+            let low = trimmed.to_ascii_lowercase();
+            if matches!(low.as_str(), "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity") {
+                None
+            } else if trimmed.is_empty() || trimmed.parse::<f64>().is_err() {
+                Some((
+                    format!("invalid input syntax for type double precision: \"{input}\""),
+                    "22P02",
+                ))
+            } else {
+                None
+            }
+        }
+        "numeric" | "decimal" => {
+            let low = trimmed.to_ascii_lowercase();
+            if matches!(low.as_str(), "nan" | "infinity" | "+infinity" | "-infinity") {
+                None
+            } else if trimmed.is_empty()
+                || trimmed.contains('_')
+                || (Decimal::from_str_exact(trimmed).is_err() && Decimal::from_scientific(trimmed).is_err())
+            {
+                Some((
+                    format!("invalid input syntax for type numeric: \"{input}\""),
+                    "22P02",
+                ))
+            } else if let Some(mods) = mod_str {
+                let parts: Vec<i32> = mods.split(',').filter_map(|p| p.trim().parse::<i32>().ok()).collect();
+                if let Some(&prec) = parts.first() {
+                    let scale = parts.get(1).copied().unwrap_or(0);
+                    let d = Decimal::from_str_exact(trimmed)
+                        .or_else(|_| Decimal::from_scientific(trimmed))
+                        .unwrap_or(Decimal::ZERO);
+                    let rounded = d.round_dp(scale.max(0) as u32);
+                    let int_limit = prec - scale;
+                    if int_limit >= 0 && rounded.trunc().mantissa().unsigned_abs() >= 10_u128.pow(int_limit as u32) {
+                        Some(("numeric field overflow".to_string(), "22003"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        "uuid" => {
+            if uuid::Uuid::parse_str(trimmed).is_ok() {
+                None
+            } else {
+                Some((format!("invalid input syntax for type uuid: \"{input}\""), "22P02"))
+            }
+        }
+        "date" => {
+            let low = trimmed.to_ascii_lowercase();
+            if matches!(low.as_str(), "today" | "tomorrow" | "yesterday" | "now" | "epoch" | "infinity" | "+infinity" | "-infinity")
+                || NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
+                || NaiveDate::parse_from_str(trimmed, "%Y/%m/%d").is_ok()
+            {
+                None
+            } else {
+                Some((format!("invalid input syntax for type date: \"{input}\""), "22007"))
+            }
+        }
+        "time" | "time without time zone" => {
+            let low = trimmed.to_ascii_lowercase();
+            if matches!(low.as_str(), "allballs" | "now")
+                || NaiveTime::parse_from_str(trimmed, "%H:%M:%S").is_ok()
+                || NaiveTime::parse_from_str(trimmed, "%H:%M:%S%.f").is_ok()
+                || NaiveTime::parse_from_str(trimmed, "%H:%M").is_ok()
+            {
+                None
+            } else {
+                Some((format!("invalid input syntax for type time: \"{input}\""), "22007"))
+            }
+        }
+        "timestamp" | "timestamp without time zone" | "timestamptz" | "timestamp with time zone" => {
+            let low = trimmed.to_ascii_lowercase();
+            if matches!(low.as_str(), "now" | "today" | "tomorrow" | "yesterday" | "epoch" | "infinity" | "+infinity" | "-infinity")
+                || DateTime::parse_from_rfc3339(trimmed).is_ok()
+                || DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f%#z").is_ok()
+                || DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%#z").is_ok()
+                || NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f").is_ok()
+                || NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S").is_ok()
+                || NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M").is_ok()
+                || NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
+            {
+                None
+            } else {
+                Some((format!("invalid input syntax for type {base_raw}: \"{input}\""), "22007"))
+            }
+        }
+        "interval" => match crate::sql::Planner::parse_interval_text(trimmed) {
+            Ok(_) => None,
+            Err(_) => Some((format!("invalid input syntax for type interval: \"{input}\""), "22007")),
+        },
+        "json" | "jsonb" => match serde_json::from_str::<serde_json::Value>(input) {
+            Ok(_) => None,
+            Err(_) => Some((format!("invalid input syntax for type {base_raw}: \"{input}\""), "22P02")),
+        },
+        "bytea" => {
+            if let Some(hex) = trimmed.strip_prefix("\\x") {
+                if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Some(("invalid hexadecimal data: odd number of digits".to_string(), "22P02"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        "text" | "varchar" | "character varying" | "char" | "bpchar" | "character" | "name" => None,
+        _ => {
+            return Err(Error::sql_state(
+                "42704",
+                format!("type \"{raw_type_name}\" does not exist"),
+            ));
+        }
+    };
+    Ok(err)
 }
 
 #[cfg(test)]

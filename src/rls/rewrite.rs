@@ -1076,6 +1076,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::DropMulti { .. }
             | sql::LogicalPlan::Truncate { .. }
             | sql::LogicalPlan::TruncateTables { .. }
+            | sql::LogicalPlan::CopyFile { .. }
             | sql::LogicalPlan::Update { .. }
             | sql::LogicalPlan::Delete { .. }
             | sql::LogicalPlan::CreateIndex { .. }

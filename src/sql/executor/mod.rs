@@ -8356,6 +8356,9 @@ impl<'a> Executor<'a> {
                      through execute() or execute_params() (DO returns no rows, so it is not a query).",
                 ))
             }
+            LogicalPlan::CopyFile { .. } => Err(Error::query_execution(
+                "COPY file plans must be executed through EmbeddedDatabase::execute() or execute_params()",
+            )),
 
             // HA Operations (ha-tier1 feature)
             #[cfg(feature = "ha-tier1")]

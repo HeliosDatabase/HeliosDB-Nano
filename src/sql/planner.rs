@@ -3130,6 +3130,113 @@ impl<'a> Planner<'a> {
                 crate::rls::command::plan_statement(self, &statement)?
                     .ok_or_else(|| Error::query_execution("not a policy statement"))
             }
+            Statement::Copy {
+                source,
+                to,
+                target,
+                options,
+                legacy_options,
+                ..
+            } => {
+                use sqlparser::ast::{CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopySource, CopyTarget};
+                let filename = match target {
+                    CopyTarget::File { filename } => filename,
+                    CopyTarget::Program { .. } => {
+                        return Err(Error::sql_state(
+                            "42501",
+                            "COPY PROGRAM is disabled on HeliosDB Nano for security",
+                        ));
+                    }
+                    CopyTarget::Stdin | CopyTarget::Stdout => {
+                        return Err(Error::query_execution(
+                            "COPY FROM STDIN / TO STDOUT must run on a wire COPY session",
+                        ));
+                    }
+                };
+                let (table_name, columns, query) = match source {
+                    CopySource::Table { table_name, columns } => (
+                        Some(self.resolve_table_ref(&table_name)),
+                        columns.into_iter().map(|c| Self::normalize_ident(&c)).collect(),
+                        None,
+                    ),
+                    CopySource::Query(q) => {
+                        if !to {
+                            return Err(Error::sql_state("42601", "COPY (query) FROM is not supported"));
+                        }
+                        (None, Vec::new(), Some(Box::new(self.query_to_plan(*q)?)))
+                    }
+                };
+                let mut csv = false;
+                let mut delimiter: Option<char> = None;
+                let mut header = false;
+                let mut null_str: Option<String> = None;
+                let mut quote = '"';
+                let mut escape: Option<char> = None;
+                for opt in options {
+                    match opt {
+                        CopyOption::Format(id) => {
+                            if id.value.eq_ignore_ascii_case("csv") {
+                                csv = true;
+                            } else if id.value.eq_ignore_ascii_case("binary") {
+                                return Err(Error::sql_state(
+                                    "0A000",
+                                    "server-side file COPY supports TEXT and CSV formats (use COPY ... STDIN/STDOUT for BINARY)",
+                                ));
+                            }
+                        }
+                        CopyOption::Delimiter(c) => delimiter = Some(c),
+                        CopyOption::Header(b) => header = b,
+                        CopyOption::Null(s) => null_str = Some(s),
+                        CopyOption::Quote(c) => quote = c,
+                        CopyOption::Escape(c) => escape = Some(c),
+                        CopyOption::Freeze(_)
+                        | CopyOption::ForceQuote(_)
+                        | CopyOption::ForceNotNull(_)
+                        | CopyOption::ForceNull(_)
+                        | CopyOption::Encoding(_) => {}
+                    }
+                }
+                for opt in legacy_options {
+                    match opt {
+                        CopyLegacyOption::Binary => {
+                            return Err(Error::sql_state(
+                                "0A000",
+                                "server-side file COPY supports TEXT and CSV formats",
+                            ));
+                        }
+                        CopyLegacyOption::Delimiter(c) => delimiter = Some(c),
+                        CopyLegacyOption::Null(s) => null_str = Some(s),
+                        CopyLegacyOption::Csv(csv_opts) => {
+                            csv = true;
+                            for copt in csv_opts {
+                                match copt {
+                                    CopyLegacyCsvOption::Header => header = true,
+                                    CopyLegacyCsvOption::Quote(c) => quote = c,
+                                    CopyLegacyCsvOption::Escape(c) => escape = Some(c),
+                                    CopyLegacyCsvOption::ForceQuote(_) | CopyLegacyCsvOption::ForceNotNull(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                let final_delim = delimiter.unwrap_or(if csv { ',' } else { '\t' });
+                if csv && escape.is_none() {
+                    escape = Some(quote);
+                }
+                Ok(LogicalPlan::CopyFile {
+                    table_name,
+                    columns,
+                    query,
+                    to,
+                    filename,
+                    csv,
+                    delimiter: final_delim,
+                    header,
+                    null_str,
+                    quote,
+                    escape,
+                })
+            }
             // A statement kind this planner has no arm for. TWO defects lived
             // in the three lines this replaces (sprinter e143ae12ea2d):
             //
@@ -4490,6 +4597,281 @@ impl<'a> Planner<'a> {
         super::table_func_args::resolve_table_function_args(function_name, raw_args, |e| self.expr_to_logical(e))
     }
 
+    fn resolve_function_args_list(
+        &self,
+        fun_name: &str,
+        raw_args: &[sqlparser::ast::FunctionArg],
+        allow_wildcard: bool,
+        shard_own_typed: bool,
+    ) -> Result<Vec<LogicalExpr>> {
+        use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArgOperator};
+
+        let has_named = raw_args.iter().any(|arg| !matches!(arg, FunctionArg::Unnamed(_)));
+        if !has_named {
+            let mut out = Vec::with_capacity(raw_args.len());
+            for arg in raw_args {
+                match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                        if shard_own_typed {
+                            if let Some(lit) = crate::shard::hash::lower_untyped_decimal_arg(expr) {
+                                out.push(lit);
+                                continue;
+                            }
+                        }
+                        out.push(self.expr_to_logical(expr)?);
+                    }
+                    FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if allow_wildcard => {
+                        out.push(LogicalExpr::Wildcard);
+                    }
+                    FunctionArg::Unnamed(_) => {
+                        return Err(Error::query_execution("Complex function args not supported"));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            return Ok(out);
+        }
+
+        let lower = fun_name.to_ascii_lowercase();
+        let bare = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
+        let bare_public = bare.strip_prefix("public.").unwrap_or(bare);
+
+        if let Some(spec) = Self::builtin_named_param_spec(bare) {
+            let mut slots: Vec<Option<LogicalExpr>> = vec![None; spec.len()];
+            let mut seen_named = false;
+            let mut pos_idx = 0usize;
+            for arg in raw_args {
+                match arg {
+                    FunctionArg::Unnamed(arg_expr) => {
+                        if seen_named {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): positional argument cannot follow named argument"),
+                            ));
+                        }
+                        if pos_idx >= spec.len() {
+                            return Err(Error::sql_state(
+                                "42883",
+                                format!("{bare}() accepts at most {} arguments", spec.len()),
+                            ));
+                        }
+                        let expr = match arg_expr {
+                            FunctionArgExpr::Expr(e) => self.expr_to_logical(e)?,
+                            FunctionArgExpr::Wildcard if allow_wildcard => LogicalExpr::Wildcard,
+                            _ => return Err(Error::query_execution("Complex function args not supported")),
+                        };
+                        if let Some(slot) = slots.get_mut(pos_idx) {
+                            *slot = Some(expr);
+                        }
+                        pos_idx += 1;
+                    }
+                    FunctionArg::Named { name, arg: arg_expr, operator } => {
+                        seen_named = true;
+                        if !matches!(operator, FunctionArgOperator::RightArrow | FunctionArgOperator::Assignment) {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): unsupported named-argument operator '{operator}'"),
+                            ));
+                        }
+                        let idx = Self::find_builtin_named_slot(bare, spec, &name.value)?;
+                        if slots.get(idx).is_some_and(Option::is_some) {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): argument \"{}\" specified more than once", name.value),
+                            ));
+                        }
+                        let expr = match arg_expr {
+                            FunctionArgExpr::Expr(e) => self.expr_to_logical(e)?,
+                            _ => return Err(Error::query_execution("Complex function args not supported")),
+                        };
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some(expr);
+                        }
+                    }
+                    FunctionArg::ExprNamed { name, arg: arg_expr, operator } => {
+                        seen_named = true;
+                        if !matches!(operator, FunctionArgOperator::RightArrow | FunctionArgOperator::Assignment) {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): unsupported named-argument operator '{operator}'"),
+                            ));
+                        }
+                        let target_name = match name {
+                            Expr::Identifier(ident) => ident.value.as_str(),
+                            other => {
+                                return Err(Error::sql_state(
+                                    "42601",
+                                    format!("{bare}(): invalid named argument '{other}'"),
+                                ));
+                            }
+                        };
+                        let idx = Self::find_builtin_named_slot(bare, spec, target_name)?;
+                        if slots.get(idx).is_some_and(Option::is_some) {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): argument \"{target_name}\" specified more than once"),
+                            ));
+                        }
+                        let expr = match arg_expr {
+                            FunctionArgExpr::Expr(e) => self.expr_to_logical(e)?,
+                            _ => return Err(Error::query_execution("Complex function args not supported")),
+                        };
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some(expr);
+                        }
+                    }
+                }
+            }
+            let last_provided = slots.iter().rposition(Option::is_some);
+            let limit = match last_provided {
+                Some(last) => last + 1,
+                None => 0,
+            };
+            let mut out = Vec::with_capacity(limit);
+            for (idx, (param_names, default_fn)) in spec.iter().enumerate() {
+                if let Some(expr) = slots.get_mut(idx).and_then(Option::take) {
+                    out.push(expr);
+                } else if idx < limit {
+                    if let Some(def) = default_fn {
+                        out.push(def());
+                    } else {
+                        let arg_label = param_names.first().copied().unwrap_or("arg");
+                        return Err(Error::sql_state(
+                            "42883",
+                            format!("function {bare}() missing required argument \"{arg_label}\""),
+                        ));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        if let Some((stored_fn, _)) = super::procedural::srf::lookup_user_function(bare_public) {
+            return super::procedural::srf::resolve_routine_call_args(
+                bare_public,
+                &stored_fn.params,
+                raw_args,
+                |e| self.expr_to_logical(e),
+            );
+        }
+
+        Err(Error::sql_state(
+            "42883",
+            format!("function {fun_name}() does not support named argument notation"),
+        ))
+    }
+
+    fn find_builtin_named_slot(
+        fun_name: &str,
+        spec: &[(&[&str], Option<fn() -> LogicalExpr>)],
+        arg_name: &str,
+    ) -> Result<usize> {
+        spec.iter()
+            .position(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(arg_name)))
+            .ok_or_else(|| {
+                Error::sql_state(
+                    "42883",
+                    format!("function {fun_name}() has no parameter named \"{arg_name}\""),
+                )
+            })
+    }
+
+    fn builtin_named_param_spec(bare_lower: &str) -> Option<&'static [(&'static [&'static str], Option<fn() -> LogicalExpr>)]> {
+        fn lit_true() -> LogicalExpr { LogicalExpr::Literal(Value::Boolean(true)) }
+        fn lit_false() -> LogicalExpr { LogicalExpr::Literal(Value::Boolean(false)) }
+        fn lit_zero() -> LogicalExpr { LogicalExpr::Literal(Value::Int4(0)) }
+        fn lit_one() -> LogicalExpr { LogicalExpr::Literal(Value::Int4(1)) }
+        fn lit_empty() -> LogicalExpr { LogicalExpr::Literal(Value::String(String::new())) }
+        fn lit_json_empty() -> LogicalExpr { LogicalExpr::Literal(Value::Json("{}".to_string())) }
+
+        static PARSE_IDENT: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["qualified_identifier", "str", "ident"], None),
+            (&["strict"], Some(lit_true)),
+        ];
+        static PG_INPUT_VALID: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["str", "source", "input"], None),
+            (&["type_name", "type"], None),
+        ];
+        static MAKE_DATE: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["year"], None),
+            (&["month"], None),
+            (&["day"], None),
+        ];
+        static MAKE_TIME: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["hour"], None),
+            (&["min"], None),
+            (&["sec"], None),
+        ];
+        static MAKE_TS: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["year"], None),
+            (&["month"], None),
+            (&["day"], None),
+            (&["hour"], None),
+            (&["min"], None),
+            (&["sec"], None),
+        ];
+        static SET_CONFIG: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["setting_name"], None),
+            (&["new_value"], None),
+            (&["is_local"], Some(lit_false)),
+        ];
+        static JSONPATH_FN: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["target"], None),
+            (&["path"], None),
+            (&["vars"], Some(lit_json_empty)),
+            (&["silent"], Some(lit_false)),
+        ];
+        static REGEXP_COUNT: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["string", "source", "text"], None),
+            (&["pattern"], None),
+            (&["start"], Some(lit_one)),
+            (&["flags"], Some(lit_empty)),
+        ];
+        static REGEXP_SUBSTR: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["string", "source", "text"], None),
+            (&["pattern"], None),
+            (&["start"], Some(lit_one)),
+            (&["n", "occurrence"], Some(lit_one)),
+            (&["flags"], Some(lit_empty)),
+            (&["subexpr"], Some(lit_zero)),
+        ];
+        static REGEXP_INSTR: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["string", "source", "text"], None),
+            (&["pattern"], None),
+            (&["start"], Some(lit_one)),
+            (&["n", "occurrence"], Some(lit_one)),
+            (&["endoption"], Some(lit_zero)),
+            (&["flags"], Some(lit_empty)),
+            (&["subexpr"], Some(lit_zero)),
+        ];
+        static WIDTH_BUCKET: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["operand"], None),
+            (&["low", "b1"], None),
+            (&["high", "b2"], None),
+            (&["count"], None),
+        ];
+        static STRING_AGG: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["val", "value"], None),
+            (&["delimiter", "sep", "separator"], None),
+        ];
+        match bare_lower {
+            "parse_ident" => Some(PARSE_IDENT),
+            "pg_input_is_valid" | "pg_input_error_info" => Some(PG_INPUT_VALID),
+            "make_date" => Some(MAKE_DATE),
+            "make_time" => Some(MAKE_TIME),
+            "make_timestamp" => Some(MAKE_TS),
+            "set_config" => Some(SET_CONFIG),
+            "jsonb_path_exists" | "jsonb_path_match" | "jsonb_path_query" | "jsonb_path_query_array"
+            | "jsonb_path_query_first" => Some(JSONPATH_FN),
+            "regexp_count" => Some(REGEXP_COUNT),
+            "regexp_substr" => Some(REGEXP_SUBSTR),
+            "regexp_instr" => Some(REGEXP_INSTR),
+            "width_bucket" => Some(WIDTH_BUCKET),
+            "string_agg" | "group_concat" => Some(STRING_AGG),
+            _ => None,
+        }
+    }
+
     fn build_table_function_plan(
         &self,
         lower_name: String,
@@ -4604,6 +4986,7 @@ impl<'a> Planner<'a> {
                 | "jsonb_each"
                 | "jsonb_each_text"
                 | "jsonb_path_query"
+                | "pg_input_error_info"
                 | "__hdb_json_table"
                 | "json_table"
         ) || crate::sql::branch_diff_functions::is_branch_diff_function(&lower)
@@ -4778,6 +5161,7 @@ impl<'a> Planner<'a> {
         match lower.rsplit_once('.') {
             Some((_, "pg_listening_channels")) => "pg_listening_channels".to_string(),
             Some(("pg_catalog", "jsonb_path_query")) => "jsonb_path_query".to_string(),
+            Some(("pg_catalog", "pg_input_error_info")) => "pg_input_error_info".to_string(),
             _ => lower,
         }
     }
@@ -5402,6 +5786,85 @@ impl<'a> Planner<'a> {
     /// Extract a meaningful alias from an expression
     /// Falls back to col_{index} if no meaningful name can be extracted
     #[allow(clippy::self_only_used_in_recursion)]
+    fn unwrap_nested_expr(mut expr: &Expr) -> &Expr {
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        expr
+    }
+
+    fn cast_preserves_inner_name(expr: &Expr) -> bool {
+        match Self::unwrap_nested_expr(expr) {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Function(_) => true,
+            Expr::Cast { expr: inner, .. } => Self::cast_preserves_inner_name(inner),
+            _ => false,
+        }
+    }
+
+    fn pg_cast_column_name(data_type: &SqlDataType) -> String {
+        match data_type {
+            SqlDataType::Boolean | SqlDataType::Bool => "bool".to_string(),
+            SqlDataType::SmallInt(_) | SqlDataType::Int2(_) | SqlDataType::Int16 => "int2".to_string(),
+            SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) | SqlDataType::Int32 => {
+                "int4".to_string()
+            }
+            SqlDataType::BigInt(_) | SqlDataType::Int8(_) | SqlDataType::Int64 => "int8".to_string(),
+            SqlDataType::Real | SqlDataType::Float4 | SqlDataType::Float32 => "float4".to_string(),
+            SqlDataType::Float(_)
+            | SqlDataType::Float8
+            | SqlDataType::Float64
+            | SqlDataType::Double
+            | SqlDataType::DoublePrecision => "float8".to_string(),
+            SqlDataType::Numeric(_) | SqlDataType::Decimal(_) | SqlDataType::Dec(_) => "numeric".to_string(),
+            SqlDataType::Text
+            | SqlDataType::Clob(_)
+            | SqlDataType::CharacterLargeObject(_)
+            | SqlDataType::CharLargeObject(_)
+            | SqlDataType::TinyText
+            | SqlDataType::MediumText
+            | SqlDataType::LongText => "text".to_string(),
+            SqlDataType::Varchar(_) | SqlDataType::CharacterVarying(_) | SqlDataType::CharVarying(_) | SqlDataType::Nvarchar(_) => "varchar".to_string(),
+            SqlDataType::Char(_) | SqlDataType::Character(_) => "bpchar".to_string(),
+            SqlDataType::Bytea | SqlDataType::Blob(_) | SqlDataType::TinyBlob | SqlDataType::MediumBlob | SqlDataType::LongBlob | SqlDataType::Binary(_) | SqlDataType::Varbinary(_) => "bytea".to_string(),
+            SqlDataType::Date => "date".to_string(),
+            SqlDataType::Time(_, sqlparser::ast::TimezoneInfo::Tz | sqlparser::ast::TimezoneInfo::WithTimeZone) => "timetz".to_string(),
+            SqlDataType::Time(_, _) => "time".to_string(),
+            SqlDataType::Timestamp(_, sqlparser::ast::TimezoneInfo::Tz | sqlparser::ast::TimezoneInfo::WithTimeZone) => "timestamptz".to_string(),
+            SqlDataType::Timestamp(_, _) | SqlDataType::Datetime(_) => "timestamp".to_string(),
+            SqlDataType::Interval => "interval".to_string(),
+            SqlDataType::Uuid => "uuid".to_string(),
+            SqlDataType::JSON => "json".to_string(),
+            SqlDataType::JSONB => "jsonb".to_string(),
+            SqlDataType::Bit(_) => "bit".to_string(),
+            SqlDataType::BitVarying(_) => "varbit".to_string(),
+            SqlDataType::Regclass => "regclass".to_string(),
+            SqlDataType::Array(inner) => match inner {
+                sqlparser::ast::ArrayElemTypeDef::SquareBracket(dt, _)
+                | sqlparser::ast::ArrayElemTypeDef::AngleBracket(dt)
+                | sqlparser::ast::ArrayElemTypeDef::Parenthesis(dt) => Self::pg_cast_column_name(dt),
+                sqlparser::ast::ArrayElemTypeDef::None => "text".to_string(),
+            },
+            SqlDataType::Custom(obj, _) => {
+                let raw = obj.to_string();
+                let bare = raw.trim().strip_prefix("pg_catalog.").unwrap_or(raw.trim());
+                let unquoted = bare.trim_matches('"').to_ascii_lowercase();
+                match unquoted.as_str() {
+                    "boolean" => "bool".to_string(),
+                    "integer" | "int" => "int4".to_string(),
+                    "bigint" => "int8".to_string(),
+                    "smallint" => "int2".to_string(),
+                    "real" => "float4".to_string(),
+                    "double precision" => "float8".to_string(),
+                    "decimal" => "numeric".to_string(),
+                    "character" => "bpchar".to_string(),
+                    "character varying" => "varchar".to_string(),
+                    other => other.to_string(),
+                }
+            }
+            _ => "?column?".to_string(),
+        }
+    }
+
     fn extract_expr_alias(&self, expr: &Expr, index: usize) -> String {
         match expr {
             // Simple column reference: use column name
@@ -5435,8 +5898,15 @@ impl<'a> Planner<'a> {
                 let right_name = self.extract_expr_alias(right, 0);
                 format!("{} {} {}", left_name, op, right_name)
             }
-            // Cast: use inner expression name
-            Expr::Cast { expr: inner, .. } => self.extract_expr_alias(inner, index),
+            // Cast: preserve column/function names (FigureColnameInternal), else PG cast typname
+            Expr::Cast { expr: inner, data_type, .. } => {
+                if Self::cast_preserves_inner_name(inner) {
+                    self.extract_expr_alias(inner, index)
+                } else {
+                    Self::pg_cast_column_name(data_type)
+                }
+            }
+            Expr::TypedString { data_type, .. } => Self::pg_cast_column_name(data_type),
             // Unary expressions
             Expr::UnaryOp { expr: inner, op } => {
                 let inner_name = self.extract_expr_alias(inner, index);
@@ -5455,10 +5925,10 @@ impl<'a> Planner<'a> {
                 }
                 sqlparser::ast::Value::Boolean(b) => b.to_string(),
                 sqlparser::ast::Value::Null => "NULL".to_string(),
-                _ => format!("col_{}", index),
+                _ => "?column?".to_string(),
             },
             // Default fallback
-            _ => format!("col_{}", index),
+            _ => "?column?".to_string(),
         }
     }
 
@@ -6114,36 +6584,17 @@ impl<'a> Planner<'a> {
                 };
 
                 if let Some(fun) = aggr_fun {
+                    let fun_name_str = func.name.to_string();
                     // Extract args and distinct from FunctionArguments enum
                     let (args, distinct, order_marker) = match &func.args {
                         sqlparser::ast::FunctionArguments::List(arg_list) => {
-                            let args: Result<Vec<_>> = arg_list
-                                .args
-                                .iter()
-                                .map(|arg| {
-                                    match arg {
-                                        sqlparser::ast::FunctionArg::Unnamed(func_arg_expr) => {
-                                            match func_arg_expr {
-                                                sqlparser::ast::FunctionArgExpr::Expr(expr) => {
-                                                    self.expr_to_logical(&expr)
-                                                }
-                                                sqlparser::ast::FunctionArgExpr::Wildcard => {
-                                                    // COUNT(*) uses Wildcard
-                                                    Ok(LogicalExpr::Wildcard)
-                                                }
-                                                _ => Err(Error::query_execution("Complex function args not supported")),
-                                            }
-                                        }
-                                        _ => Err(Error::query_execution("Named function args not supported")),
-                                    }
-                                })
-                                .collect();
+                            let args = self.resolve_function_args_list(&fun_name_str, &arg_list.args, true, false)?;
                             let distinct = matches!(
                                 arg_list.duplicate_treatment,
                                 Some(sqlparser::ast::DuplicateTreatment::Distinct)
                             );
                             let order_marker = self.aggregate_order_by_marker(arg_list)?;
-                            (args?, distinct, order_marker)
+                            (args, distinct, order_marker)
                         }
                         _ => (vec![], false, None),
                     };
@@ -6262,20 +6713,10 @@ impl<'a> Planner<'a> {
     /// Parse STRING_AGG(value, delimiter) aggregate function
     fn parse_string_agg(&self, func: &sqlparser::ast::Function) -> Result<Option<LogicalExpr>> {
         // Extract args from function
+        let fun_name_str = func.name.to_string();
         let args = match &func.args {
             sqlparser::ast::FunctionArguments::List(arg_list) => {
-                let parsed_args: Result<Vec<_>> = arg_list
-                    .args
-                    .iter()
-                    .map(|arg| match arg {
-                        sqlparser::ast::FunctionArg::Unnamed(func_arg_expr) => match func_arg_expr {
-                            sqlparser::ast::FunctionArgExpr::Expr(expr) => self.expr_to_logical(&expr),
-                            _ => Err(Error::query_execution("STRING_AGG requires value expressions")),
-                        },
-                        _ => Err(Error::query_execution("Named function args not supported")),
-                    })
-                    .collect();
-                parsed_args?
+                self.resolve_function_args_list(&fun_name_str, &arg_list.args, false, false)?
             }
             _ => return Err(Error::query_execution("STRING_AGG requires arguments")),
         };
@@ -6902,6 +7343,12 @@ impl<'a> Planner<'a> {
             }
 
             Expr::BinaryOp { left, op, right } => {
+                if matches!(op, SqlBinaryOp::AtQuestion) {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "jsonb_path_exists".to_string(),
+                        args: vec![self.expr_to_logical(left)?, self.expr_to_logical(right)?],
+                    });
+                }
                 let logical_op = self.sql_binary_op_to_logical(op)?;
                 let is_cmp = matches!(
                     logical_op,
@@ -7224,25 +7671,7 @@ impl<'a> Planner<'a> {
                         } else {
                             let fun_name_str = func.name.to_string();
                             let shard_own_typed = crate::shard::hash::takes_own_typed_variadic(&fun_name_str);
-                            let args: Result<Vec<_>> = arg_list
-                                .args
-                                .iter()
-                                .map(|arg| match arg {
-                                    sqlparser::ast::FunctionArg::Unnamed(func_arg_expr) => match func_arg_expr {
-                                        sqlparser::ast::FunctionArgExpr::Expr(expr) => {
-                                            if shard_own_typed {
-                                                if let Some(lit) = crate::shard::hash::lower_untyped_decimal_arg(expr) {
-                                                    return Ok(lit);
-                                                }
-                                            }
-                                            self.expr_to_logical(expr)
-                                        }
-                                        _ => Err(Error::query_execution("Complex function args not supported")),
-                                    },
-                                    _ => Err(Error::query_execution("Named function args not supported")),
-                                })
-                                .collect();
-                            args?
+                            self.resolve_function_args_list(&fun_name_str, &arg_list.args, false, shard_own_typed)?
                         }
                     }
                     _ => vec![],
@@ -7310,9 +7739,15 @@ impl<'a> Planner<'a> {
                 }
             }
 
-            // CAST expressions: CAST(expr AS type) or expr::type
+            // Cast/TypedString for PostgreSQL 1-byte internal `"char"` type.
             Expr::Cast { expr, data_type, .. } => {
                 let logical_expr = self.expr_to_logical(expr)?;
+                if matches!(data_type, sqlparser::ast::DataType::Custom(name, mods) if mods.is_empty() && name.to_string().trim().strip_prefix("pg_catalog.").unwrap_or(name.to_string().trim()) == "\"char\"") {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__pg_internal_char".to_string(),
+                        args: vec![logical_expr],
+                    });
+                }
                 // ada-core compat: pgvector accepts the bare `'[1,2,3]'::vector`
                 // form (no dimension) and infers the dimension from the literal.
                 // Match that behavior at the CAST site so every pgvector tutorial
@@ -7525,6 +7960,12 @@ impl<'a> Planner<'a> {
             // Lower to a CAST so the evaluator's existing coercion
             // machinery handles the parse.
             Expr::TypedString { data_type, value } => {
+                if matches!(data_type, sqlparser::ast::DataType::Custom(name, mods) if mods.is_empty() && name.to_string().trim().strip_prefix("pg_catalog.").unwrap_or(name.to_string().trim()) == "\"char\"") {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__pg_internal_char".to_string(),
+                        args: vec![LogicalExpr::Literal(Value::String(value.clone()))],
+                    });
+                }
                 let dt = self.sql_data_type_to_data_type(data_type)?;
                 Ok(LogicalExpr::Cast {
                     expr: Box::new(LogicalExpr::Literal(Value::String(value.clone()))),
@@ -9039,14 +9480,18 @@ impl<'a> Planner<'a> {
     /// Convert SQL data type to internal DataType
     pub(crate) fn sql_data_type_to_data_type(&self, data_type: &SqlDataType) -> Result<DataType> {
         match data_type {
-            SqlDataType::Boolean => Ok(DataType::Boolean),
-            SqlDataType::SmallInt(_) | SqlDataType::Int2(_) => Ok(DataType::Int2),
-            SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) => Ok(DataType::Int4),
-            SqlDataType::BigInt(_) | SqlDataType::Int8(_) => Ok(DataType::Int8),
-            SqlDataType::Real => Ok(DataType::Float4), // REAL is Float4 in PostgreSQL
+            SqlDataType::Boolean | SqlDataType::Bool => Ok(DataType::Boolean),
+            SqlDataType::SmallInt(_) | SqlDataType::Int2(_) | SqlDataType::Int16 => Ok(DataType::Int2),
+            SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) | SqlDataType::Int32 => {
+                Ok(DataType::Int4)
+            }
+            SqlDataType::BigInt(_) | SqlDataType::Int8(_) | SqlDataType::Int64 => Ok(DataType::Int8),
+            SqlDataType::Real | SqlDataType::Float32 => Ok(DataType::Float4), // REAL is Float4 in PostgreSQL
             SqlDataType::Float(_) => Ok(DataType::Float8), // FLOAT(n) defaults to Float8
             SqlDataType::Float4 => Ok(DataType::Float4),
-            SqlDataType::Float8 | SqlDataType::DoublePrecision => Ok(DataType::Float8),
+            SqlDataType::Float8 | SqlDataType::Float64 | SqlDataType::Double | SqlDataType::DoublePrecision => {
+                Ok(DataType::Float8)
+            }
             SqlDataType::Varchar(char_len) => {
                 // CharacterLength can be complex, extract simple usize if possible
                 let len = char_len.as_ref().and_then(|cl| {
@@ -9086,11 +9531,14 @@ impl<'a> Planner<'a> {
                 Ok(DataType::Varchar(len))
             }
             // Character large objects map to unbounded TEXT.
-            SqlDataType::Clob(_) | SqlDataType::CharacterLargeObject(_) | SqlDataType::CharLargeObject(_) => {
-                Ok(DataType::Text)
-            }
+            SqlDataType::Clob(_)
+            | SqlDataType::CharacterLargeObject(_)
+            | SqlDataType::CharLargeObject(_)
+            | SqlDataType::TinyText
+            | SqlDataType::MediumText
+            | SqlDataType::LongText => Ok(DataType::Text),
             SqlDataType::Text => Ok(DataType::Text),
-            SqlDataType::Bytea => Ok(DataType::Bytea),
+            SqlDataType::Bytea | SqlDataType::Bytes(_) => Ok(DataType::Bytea),
             // GH#59: SQLite / MySQL spellings (the SQLite compatibility page lists
             // them as mapped): BLOB → BYTEA, DATETIME → TIMESTAMP, TINYINT →
             // SMALLINT, MEDIUMINT → INTEGER.
@@ -9127,7 +9575,7 @@ impl<'a> Planner<'a> {
                 Ok(DataType::Array(Box::new(inner)))
             }
             // Handle NUMERIC/DECIMAL types (PostgreSQL arbitrary precision decimal)
-            SqlDataType::Numeric(_) | SqlDataType::Decimal(_) => Ok(DataType::Numeric),
+            SqlDataType::Numeric(_) | SqlDataType::Decimal(_) | SqlDataType::Dec(_) => Ok(DataType::Numeric),
             // Bit / bit-varying. sqlparser exposes these as dedicated
             // variants (not Custom). Stored as TEXT carrying the
             // canonical '0'/'1' string form -- same simplification
@@ -9142,6 +9590,12 @@ impl<'a> Planner<'a> {
                     "BIGSERIAL" => Ok(DataType::Int8),   // BIGSERIAL is Int8 with auto-increment
                     "SMALLSERIAL" => Ok(DataType::Int2), // SMALLSERIAL is Int2 with auto-increment
                     "TEXT" | "VARCHAR" | "BPCHAR" | "CHAR" => Ok(DataType::Text),
+                    "\"CHAR\"" => Ok(DataType::Char(1)),
+                    "JSONPATH" | "INT4RANGE" | "INT8RANGE" | "NUMRANGE" | "TSRANGE" | "TSTZRANGE" | "DATERANGE"
+                    | "INT4MULTIRANGE" | "INT8MULTIRANGE" | "NUMMULTIRANGE" | "TSMULTIRANGE" | "TSTZMULTIRANGE"
+                    | "DATEMULTIRANGE" | "INET" | "CIDR" | "MACADDR" | "MACADDR8" | "MONEY" | "PG_LSN"
+                    | "XML" | "LINE" | "LSEG" | "BOX" | "POLYGON" | "CIRCLE" | "XID" | "XID8" | "CID"
+                    | "TID" => Ok(DataType::Text),
                     "INT4" | "INTEGER" | "OID" => Ok(DataType::Int4),
                     "INT8" | "BIGINT" => Ok(DataType::Int8),
                     "INT2" | "SMALLINT" => Ok(DataType::Int2),

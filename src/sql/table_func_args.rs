@@ -183,6 +183,10 @@ fn schema_for(function_name: &str) -> Option<TableFuncSpec> {
             slots: &[&["target"], &["path"], &["vars"], &["silent"]],
             required: 2,
         }),
+        "pg_input_error_info" => Some(TableFuncSpec {
+            slots: &[&["str", "source", "input"], &["type_name", "type"]],
+            required: 2,
+        }),
         "hdb_hybrid_search" => Some(TableFuncSpec {
             slots: &[
                 &["table", "table_name"],

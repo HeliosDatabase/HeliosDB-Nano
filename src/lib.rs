@@ -9177,6 +9177,362 @@ impl EmbeddedDatabase {
         Ok(0)
     }
 
+    fn validate_copy_file_path(&self, raw: &str, to: bool) -> Result<std::path::PathBuf> {
+        let allowed = &self.storage.config().security.copy_server_allowed_dirs;
+        if allowed.is_empty() {
+            return Err(Error::sql_state(
+                "42501",
+                "server-side COPY file access is disabled: configure [security] copy_server_allowed_dirs",
+            ));
+        }
+        let canon_roots: Vec<std::path::PathBuf> = allowed
+            .iter()
+            .filter_map(|dir| std::fs::canonicalize(dir).ok())
+            .collect();
+        if canon_roots.is_empty() {
+            return Err(Error::sql_state(
+                "42501",
+                "no valid directories exist in [security] copy_server_allowed_dirs",
+            ));
+        }
+        let path = std::path::Path::new(raw);
+        if !to {
+            let target = std::fs::canonicalize(path)
+                .map_err(|e| Error::sql_state("58P01", format!("could not open file \"{raw}\" for reading: {e}")))?;
+            if canon_roots.iter().any(|root| target.starts_with(root)) {
+                Ok(target)
+            } else {
+                Err(Error::sql_state(
+                    "42501",
+                    format!("permission denied: COPY path \"{raw}\" is outside copy_server_allowed_dirs"),
+                ))
+            }
+        } else {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| Error::sql_state("42501", format!("invalid COPY target path \"{raw}\"")))?;
+            let parent_canon = std::fs::canonicalize(parent)
+                .map_err(|e| Error::sql_state("58P01", format!("could not open file \"{raw}\" for writing: {e}")))?;
+            if !canon_roots.iter().any(|root| parent_canon.starts_with(root)) {
+                return Err(Error::sql_state(
+                    "42501",
+                    format!("permission denied: COPY path \"{raw}\" is outside copy_server_allowed_dirs"),
+                ));
+            }
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| Error::sql_state("42501", format!("invalid COPY target path \"{raw}\"")))?;
+            let target = parent_canon.join(file_name);
+            if target.exists() {
+                let target_canon = std::fs::canonicalize(&target).map_err(|e| {
+                    Error::sql_state("58P01", format!("could not open file \"{raw}\" for writing: {e}"))
+                })?;
+                if !canon_roots.iter().any(|root| target_canon.starts_with(root)) {
+                    return Err(Error::sql_state(
+                        "42501",
+                        format!("permission denied: COPY path \"{raw}\" is outside copy_server_allowed_dirs"),
+                    ));
+                }
+                Ok(target_canon)
+            } else {
+                Ok(target)
+            }
+        }
+    }
+
+    fn decode_copy_text_rows(data: &[u8], delimiter: char, null_str: Option<&str>) -> Vec<Vec<Option<String>>> {
+        let null_marker = null_str.unwrap_or("\\N");
+        let text = String::from_utf8_lossy(data);
+        let mut rows = Vec::new();
+        for line in text.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line == "\\." {
+                break;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let mut fields = Vec::new();
+            for raw in line.split(delimiter) {
+                if raw == null_marker {
+                    fields.push(None);
+                } else {
+                    let mut out = String::with_capacity(raw.len());
+                    let mut chars = raw.chars();
+                    while let Some(c) = chars.next() {
+                        if c == '\\' {
+                            match chars.next() {
+                                Some('t') => out.push('\t'),
+                                Some('n') => out.push('\n'),
+                                Some('r') => out.push('\r'),
+                                Some('b') => out.push('\u{8}'),
+                                Some('f') => out.push('\u{c}'),
+                                Some('v') => out.push('\u{b}'),
+                                Some('\\') => out.push('\\'),
+                                Some(other) => out.push(other),
+                                None => out.push('\\'),
+                            }
+                        } else {
+                            out.push(c);
+                        }
+                    }
+                    fields.push(Some(out));
+                }
+            }
+            rows.push(fields);
+        }
+        rows
+    }
+
+    fn decode_copy_csv_rows(
+        data: &[u8],
+        delimiter: char,
+        quote: char,
+        escape: Option<char>,
+        header: bool,
+        null_str: Option<&str>,
+    ) -> Vec<Vec<Option<String>>> {
+        let text = String::from_utf8_lossy(data);
+        let esc_char = escape.unwrap_or(quote);
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut row: Vec<Option<String>> = Vec::new();
+        let mut field = String::new();
+        let mut in_quotes = false;
+        let mut was_quoted = false;
+        let mut field_started = false;
+        let mut chars = text.chars().peekable();
+        let finish_field = |f: &str, quoted: bool| -> Option<String> {
+            match null_str {
+                Some(ns) if !quoted && f == ns => None,
+                None if !quoted && f.is_empty() => None,
+                _ => Some(f.to_string()),
+            }
+        };
+        while let Some(c) = chars.next() {
+            if in_quotes {
+                if c == esc_char && esc_char != quote {
+                    if let Some(next_c) = chars.next() {
+                        field.push(next_c);
+                    }
+                } else if c == quote {
+                    if chars.peek() == Some(&quote) {
+                        chars.next();
+                        field.push(quote);
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    field.push(c);
+                }
+                continue;
+            }
+            if c == quote && !field_started {
+                in_quotes = true;
+                was_quoted = true;
+                field_started = true;
+            } else if c == delimiter {
+                row.push(finish_field(&field, was_quoted));
+                field.clear();
+                was_quoted = false;
+                field_started = false;
+            } else if c == '\r' {
+            } else if c == '\n' {
+                row.push(finish_field(&field, was_quoted));
+                rows.push(std::mem::take(&mut row));
+                field.clear();
+                was_quoted = false;
+                field_started = false;
+            } else {
+                field.push(c);
+                field_started = true;
+            }
+        }
+        if field_started || !row.is_empty() {
+            row.push(finish_field(&field, was_quoted));
+            rows.push(row);
+        }
+        if header && !rows.is_empty() {
+            rows.remove(0);
+        }
+        rows
+    }
+
+    fn format_copy_value(v: &Value, csv: bool, delimiter: char, quote: char, null_str: &str) -> String {
+        let raw = match v {
+            Value::Null => return null_str.to_string(),
+            Value::Boolean(b) => {
+                if *b { "t" } else { "f" }.to_string()
+            }
+            Value::String(s) | Value::Json(s) | Value::Numeric(s) => s.clone(),
+            Value::Uuid(u) => u.to_string(),
+            Value::Date(d) => d.format("%Y-%m-%d").to_string(),
+            Value::Time(t) => t.format("%H:%M:%S%.f").to_string(),
+            Value::Timestamp(ts) => ts.to_rfc3339(),
+            other => other.to_string(),
+        };
+        if csv {
+            let needs_quote = raw == null_str
+                || raw.contains(delimiter)
+                || raw.contains(quote)
+                || raw.contains('\n')
+                || raw.contains('\r');
+            if needs_quote {
+                let q_str = quote.to_string();
+                let qq = format!("{quote}{quote}");
+                format!("{quote}{}{quote}", raw.replace(&q_str, &qq))
+            } else {
+                raw
+            }
+        } else {
+            let mut out = String::with_capacity(raw.len());
+            for ch in raw.chars() {
+                if ch == '\\' {
+                    out.push_str("\\\\");
+                } else if ch == '\t' {
+                    out.push_str("\\t");
+                } else if ch == '\n' {
+                    out.push_str("\\n");
+                } else if ch == '\r' {
+                    out.push_str("\\r");
+                } else if ch == delimiter {
+                    out.push('\\');
+                    out.push(ch);
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
+    }
+
+    fn execute_copy_file_plan(
+        &self,
+        plan: &sql::LogicalPlan,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<u64> {
+        let sql::LogicalPlan::CopyFile {
+            table_name,
+            columns,
+            query,
+            to,
+            filename,
+            csv,
+            delimiter,
+            header,
+            null_str,
+            quote,
+            escape,
+        } = plan
+        else {
+            return Err(Error::internal("execute_copy_file_plan expected CopyFile"));
+        };
+
+        let target_path = self.validate_copy_file_path(filename, *to)?;
+
+        if *to {
+            let select_plan = if let Some(q) = query {
+                (**q).clone()
+            } else if let Some(tbl) = table_name {
+                let schema = std::sync::Arc::new(self.storage.catalog().get_table_schema(tbl)?);
+                let scan = sql::LogicalPlan::Scan {
+                    table_name: tbl.clone(),
+                    alias: None,
+                    schema,
+                    projection: None,
+                    as_of: None,
+                };
+                if columns.is_empty() {
+                    scan
+                } else {
+                    let exprs = columns
+                        .iter()
+                        .map(|c| sql::LogicalExpr::Column {
+                            table: None,
+                            name: c.clone(),
+                        })
+                        .collect();
+                    sql::LogicalPlan::Project {
+                        input: Box::new(scan),
+                        exprs,
+                        aliases: columns.clone(),
+                        distinct: false,
+                        distinct_on: None,
+                        source_alias: None,
+                    }
+                }
+            } else {
+                return Err(Error::query_execution("COPY TO requires a table or query"));
+            };
+
+            let out_schema = select_plan.schema();
+            let tuples = self.query_plan_with_params(&select_plan, &[], txn)?;
+            let null_marker = null_str.as_deref().unwrap_or(if *csv { "" } else { "\\N" });
+            let delim_str = delimiter.to_string();
+            let mut out = String::new();
+            if *csv && *header {
+                let hdr: Vec<String> = out_schema.columns.iter().map(|c| c.name.clone()).collect();
+                out.push_str(&hdr.join(&delim_str));
+                out.push('\n');
+            }
+            for tuple in &tuples {
+                let cells: Vec<String> = tuple
+                    .values
+                    .iter()
+                    .map(|v| Self::format_copy_value(v, *csv, *delimiter, *quote, null_marker))
+                    .collect();
+                out.push_str(&cells.join(&delim_str));
+                out.push('\n');
+            }
+            std::fs::write(&target_path, out.as_bytes())
+                .map_err(|e| Error::sql_state("58P01", format!("could not write COPY file: {e}")))?;
+            return Ok(tuples.len() as u64);
+        }
+
+        let Some(tbl) = table_name.as_ref() else {
+            return Err(Error::query_execution("COPY FROM requires a target table"));
+        };
+        let bytes = std::fs::read(&target_path)
+            .map_err(|e| Error::sql_state("58P01", format!("could not read COPY file: {e}")))?;
+        let parsed_rows = if *csv {
+            Self::decode_copy_csv_rows(&bytes, *delimiter, *quote, *escape, *header, null_str.as_deref())
+        } else {
+            Self::decode_copy_text_rows(&bytes, *delimiter, null_str.as_deref())
+        };
+        if parsed_rows.is_empty() {
+            return Ok(0);
+        }
+        let col_list = if columns.is_empty() {
+            None
+        } else {
+            Some(columns.clone())
+        };
+        let total = parsed_rows.len() as u64;
+        const BATCH: usize = 500;
+        for chunk in parsed_rows.chunks(BATCH) {
+            let values: Vec<Vec<sql::LogicalExpr>> = chunk
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| match cell {
+                            Some(s) => sql::LogicalExpr::Literal(Value::String(s.clone())),
+                            None => sql::LogicalExpr::Literal(Value::Null),
+                        })
+                        .collect()
+                })
+                .collect();
+            let insert_plan = sql::LogicalPlan::Insert {
+                table_name: tbl.clone(),
+                columns: col_list.clone(),
+                values,
+                returning: None,
+                on_conflict: None,
+            };
+            self.execute_plan_with_params_inner(&insert_plan, &[], txn, None, None)?;
+        }
+        Ok(total)
+    }
+
     /// Shared by CALL and a scalar body's lexically borrowed caller. These
     /// helpers stage against the supplied transaction without re-locking its
     /// session/global slot or committing it independently.
@@ -14316,6 +14672,7 @@ impl EmbeddedDatabase {
                 self.execute_call_plan(name, args, &[], txn)
             }
             sql::LogicalPlan::Do { language, body } => self.execute_do_plan(language, body, txn),
+            sql::LogicalPlan::CopyFile { .. } => self.execute_copy_file_plan(&plan, Some(txn)),
             sql::LogicalPlan::AlterColumnStorage {
                 table_name,
                 column_name,
@@ -24067,8 +24424,15 @@ impl EmbeddedDatabase {
 
     /// Parse SQL with caching. Returns (statement, was_cached).
     pub(crate) fn parse_cached(&self, sql: &str) -> Result<(sqlparser::ast::Statement, bool)> {
+        let cache_key: std::borrow::Cow<'_, str> = if sql.as_bytes().contains(&b'?') {
+            let preserve_q = sql::params::sql_dialect_is_postgres()
+                && !sql::sqlite_compat::embedded_positional_params_active();
+            std::borrow::Cow::Owned(format!("__pgq{}:{}", u8::from(preserve_q), sql))
+        } else {
+            std::borrow::Cow::Borrowed(sql)
+        };
         // Check parse cache first
-        if let Some(stmt) = self.parse_cache.get(sql) {
+        if let Some(stmt) = self.parse_cache.get(cache_key.as_ref()) {
             return Ok((stmt, true));
         }
         // Cache miss — parse, and cache unless the text is too large to be a
@@ -24076,7 +24440,7 @@ impl EmbeddedDatabase {
         let parser = sql::Parser::new();
         let statement = parser.parse_one(sql)?;
         if sql.len() <= Self::PARSE_CACHE_MAX_SQL_LEN {
-            self.parse_cache.put(sql.to_string(), statement.clone());
+            self.parse_cache.put(cache_key.into_owned(), statement.clone());
         }
         Ok((statement, false))
     }
@@ -25681,6 +26045,10 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        let _embedded_q = (!params.is_empty()
+            && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
+            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+        .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
@@ -25831,6 +26199,11 @@ impl EmbeddedDatabase {
         // branch binding, so the handle's session must be installed first; the
         // per-row fallback (`execute_params`) installs the same one.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        let _embedded_q = (!rows.is_empty()
+            && !rows[0].is_empty()
+            && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
+            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+        .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
         let (handled, _branch_scope) = self.branch_statement_gate(sql, self.global_txn_visible())?;
@@ -25964,6 +26337,10 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        let _embedded_q = (!params.is_empty()
+            && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
+            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+        .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
@@ -26311,6 +26688,7 @@ impl EmbeddedDatabase {
                     | sql::LogicalPlan::Call { .. }
                     | sql::LogicalPlan::MergeInto { .. }
                     | sql::LogicalPlan::Do { .. }
+                    | sql::LogicalPlan::CopyFile { to: false, .. }
             )
         {
             self.invalidate_result_cache();
@@ -26486,7 +26864,8 @@ impl EmbeddedDatabase {
             | sql::LogicalPlan::Update { .. }
             | sql::LogicalPlan::Delete { .. }
             | sql::LogicalPlan::Truncate { .. }
-            | sql::LogicalPlan::TruncateTables { .. } => true,
+            | sql::LogicalPlan::TruncateTables { .. }
+            | sql::LogicalPlan::CopyFile { to: false, .. } => true,
             _ => false,
         };
         statement_writes_rows && !self.global_txn_visible()
@@ -28774,6 +29153,19 @@ impl EmbeddedDatabase {
                          statement (a trigger body, or a re-entrant call)",
                     ))
                 }
+            }
+            sql::LogicalPlan::CopyFile { .. } => {
+                let mut _copy_txn_guard = None;
+                let caller_txn: Option<&storage::Transaction> = match session_txn {
+                    Some(txn) => Some(txn),
+                    None if !GLOBAL_TXN_LOCK_HELD.with(|held| held.get()) => {
+                        _copy_txn_guard = self.lock_owned_global_txn();
+                        _copy_txn_guard.as_ref().and_then(|guard| guard.as_ref())
+                    }
+                    None => None,
+                };
+                let count = self.execute_copy_file_plan(plan, caller_txn)?;
+                Ok((count, Vec::new()))
             }
             // ---- Routine DDL, params family ----
             //
@@ -36705,6 +37097,10 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        let _embedded_q = (!params.is_empty()
+            && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
+            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+        .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs
@@ -37095,6 +37491,10 @@ impl EmbeddedDatabase {
         // for the autocommit case — it has already installed ITS session's backend,
         // and overwriting it here would make every connection share one `lastval()`.
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
+        let _embedded_q = (!params.is_empty()
+            && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
+            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+        .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
         // sprinter d15933f528b0: and THIS is the database that statement runs

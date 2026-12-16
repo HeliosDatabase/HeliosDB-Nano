@@ -294,13 +294,119 @@ fn rewrite_vec(
 ///   cast rejected the identical value with "trailing input"). Every
 ///   offset-bearing form drops the zone uniformly (rfc3339 must NOT
 ///   UTC-convert here, or `+05:30` would shift while `-08` would not).
+fn scale_numeric_decimal(d: Decimal, precision: i32, round: bool) -> Decimal {
+    if precision >= 0 {
+        let p = (precision as u32).min(28);
+        let mut res = if round {
+            d.round_dp_with_strategy(p, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+        } else {
+            d.trunc_with_scale(p)
+        };
+        if p > 0 && res.scale() < p {
+            let diff = p - res.scale();
+            if let Some(factor) = 10_i128.checked_pow(diff) {
+                if let Some(m) = res.mantissa().checked_mul(factor) {
+                    if let Ok(scaled) = Decimal::try_from_i128_with_scale(m, p) {
+                        res = scaled;
+                    }
+                }
+            }
+        }
+        res
+    } else {
+        let shift = ((-precision) as u32).min(28);
+        if let Some(pow_int) = 10_i128.checked_pow(shift) {
+            let pow = Decimal::from_i128_with_scale(pow_int, 0);
+            if !pow.is_zero() {
+                let q = d / pow;
+                let whole = if round {
+                    q.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+                } else {
+                    q.trunc()
+                };
+                return (whole * pow).normalize();
+            }
+        }
+        Decimal::ZERO
+    }
+}
+
+fn parse_pg_date_literal(s: &str) -> Result<chrono::NaiveDate> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("today") || trimmed.eq_ignore_ascii_case("now") {
+        return Ok(Utc::now().date_naive());
+    }
+    if trimmed.eq_ignore_ascii_case("tomorrow") {
+        return Ok((Utc::now() + chrono::Duration::days(1)).date_naive());
+    }
+    if trimmed.eq_ignore_ascii_case("yesterday") {
+        return Ok((Utc::now() - chrono::Duration::days(1)).date_naive());
+    }
+    if trimmed.eq_ignore_ascii_case("epoch") {
+        return Ok(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or(chrono::NaiveDate::MIN));
+    }
+    if trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("+infinity") {
+        return Ok(chrono::NaiveDate::MAX);
+    }
+    if trimmed.eq_ignore_ascii_case("-infinity") {
+        return Ok(chrono::NaiveDate::MIN);
+    }
+    chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        .or_else(|_| chrono::NaiveDate::parse_from_str(trimmed, "%Y/%m/%d"))
+        .or_else(|_| parse_timestamp_literal(trimmed, false).map(|dt| dt.date_naive()))
+        .map_err(|e| Error::sql_state("22007", format!("Cannot cast '{}' to DATE: {}", s, e)))
+}
+
+fn parse_pg_time_literal(s: &str) -> Result<chrono::NaiveTime> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("allballs") {
+        return chrono::NaiveTime::from_hms_opt(0, 0, 0)
+            .ok_or_else(|| Error::sql_state("22007", "Invalid time allballs"));
+    }
+    if trimmed.eq_ignore_ascii_case("now") {
+        return Ok(Utc::now().time());
+    }
+    chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S")
+        .or_else(|_| chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S%.f"))
+        .or_else(|_| chrono::NaiveTime::parse_from_str(trimmed, "%H:%M"))
+        .map_err(|e| Error::sql_state("22007", format!("Cannot cast '{}' to TIME: {}", s, e)))
+}
+
 fn parse_timestamp_literal(
     s: &str,
     honour_offset: bool,
 ) -> std::result::Result<chrono::DateTime<Utc>, chrono::ParseError> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z"))
-        .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%#z"))
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("now") {
+        return Ok(Utc::now());
+    }
+    if trimmed.eq_ignore_ascii_case("today") {
+        if let Some(ndt) = Utc::now().date_naive().and_hms_opt(0, 0, 0) {
+            return Ok(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    if trimmed.eq_ignore_ascii_case("tomorrow") {
+        if let Some(ndt) = (Utc::now().date_naive() + chrono::Duration::days(1)).and_hms_opt(0, 0, 0) {
+            return Ok(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    if trimmed.eq_ignore_ascii_case("yesterday") {
+        if let Some(ndt) = (Utc::now().date_naive() - chrono::Duration::days(1)).and_hms_opt(0, 0, 0) {
+            return Ok(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    if trimmed.eq_ignore_ascii_case("epoch") {
+        return Ok(chrono::DateTime::<Utc>::UNIX_EPOCH);
+    }
+    if trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("+infinity") {
+        return Ok(chrono::DateTime::<Utc>::MAX_UTC);
+    }
+    if trimmed.eq_ignore_ascii_case("-infinity") {
+        return Ok(chrono::DateTime::<Utc>::MIN_UTC);
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f%#z"))
+        .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%#z"))
         .map(|dt| {
             if honour_offset {
                 // The instant the literal denotes.
@@ -311,16 +417,20 @@ fn parse_timestamp_literal(
             }
         })
         .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
                 .map(|ndt| chrono::DateTime::from_naive_utc_and_offset(ndt, Utc))
         })
         .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f")
+                .map(|ndt| chrono::DateTime::from_naive_utc_and_offset(ndt, Utc))
+        })
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M")
                 .map(|ndt| chrono::DateTime::from_naive_utc_and_offset(ndt, Utc))
         })
         .or_else(|e| {
             // Date-only format: treat as midnight UTC
-            if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
                 if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
                     return Ok(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
                 }
@@ -872,6 +982,29 @@ impl Evaluator {
             // JSON validity predicate — the lowering target for `<expr> IS
             // [NOT] JSON` (BUG H), also directly callable.
             "json_valid" | "jsonb_valid" => self.func_json_valid(&arg_values),
+            "__pg_internal_char" => {
+                let Some(arg) = arg_values.first() else {
+                    return Ok(Value::Null);
+                };
+                match arg {
+                    Value::Null => Ok(Value::Null),
+                    Value::Int2(n) => Ok(Value::String(
+                        u8::try_from(*n).ok().filter(|&b| b > 0).map(|b| (b as char).to_string()).unwrap_or_default(),
+                    )),
+                    Value::Int4(n) => Ok(Value::String(
+                        u8::try_from(*n).ok().filter(|&b| b > 0).map(|b| (b as char).to_string()).unwrap_or_default(),
+                    )),
+                    Value::Int8(n) => Ok(Value::String(
+                        u8::try_from(*n).ok().filter(|&b| b > 0).map(|b| (b as char).to_string()).unwrap_or_default(),
+                    )),
+                    Value::Boolean(true) => Ok(Value::String("t".to_string())),
+                    Value::Boolean(false) => Ok(Value::String("f".to_string())),
+                    other => {
+                        let s = Self::cast_text_repr(other.clone());
+                        Ok(Value::String(s.chars().next().map(|c| c.to_string()).unwrap_or_default()))
+                    }
+                }
+            }
 
             // JSONB path query (basic support)
             "jsonb_path_query" => self.jsonb_path_query(&arg_values),
@@ -2963,14 +3096,14 @@ impl Evaluator {
             .ok_or_else(|| Error::query_execution("jsonb_extract_path requires at least one argument"))?;
 
         let json_str = match first {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(None),
             _ => return Err(Error::query_execution("First argument must be JSON")),
         };
 
         // Parse the JSON string
         let root: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         json_path_extract(root, rest)
     }
@@ -3003,14 +3136,14 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         // Parse JSON string to serde_json::Value
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         if let Some(arr) = json_val.as_array() {
             if let Some(first) = arr.first() {
@@ -3052,14 +3185,14 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         // Parse JSON string to serde_json::Value
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         if let Some(obj) = json_val.as_object() {
             let keys: Vec<Value> = obj.keys().map(|k| Value::String(k.clone())).collect();
@@ -3079,14 +3212,14 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         // Parse JSON string to serde_json::Value
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         if let Some(arr) = json_val.as_array() {
             Ok(Value::Int4(arr.len() as i32))
@@ -3103,14 +3236,14 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::String("null".to_string())),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         // Parse JSON string to serde_json::Value
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         let type_name = match json_val {
             serde_json::Value::Null => "null",
@@ -3197,13 +3330,13 @@ impl Evaluator {
             .ok_or_else(|| Error::query_execution("jsonb_pretty requires an argument"))?;
 
         let json_str = match first {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         let json: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         let pretty = serde_json::to_string_pretty(&json)
             .map_err(|e| Error::query_execution(format!("Failed to format JSON: {}", e)))?;
@@ -3219,13 +3352,13 @@ impl Evaluator {
             .ok_or_else(|| Error::query_execution("jsonb_strip_nulls requires an argument"))?;
 
         let json_str = match first {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         let json: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         fn strip_nulls(val: serde_json::Value) -> serde_json::Value {
             match val {
@@ -3442,7 +3575,7 @@ impl Evaluator {
             .ok_or_else(|| Error::query_execution("jsonb_set: missing new_value"))?;
 
         let json_str = match arg0 {
-            Value::Json(j) => j.clone(),
+            Value::Json(j) | Value::String(j) => j.clone(),
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("First argument must be JSON")),
         };
@@ -3522,13 +3655,13 @@ impl Evaluator {
         };
 
         let json1_str = match first {
-            Value::Json(j) => j.clone(),
+            Value::Json(j) | Value::String(j) => j.clone(),
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("First argument must be JSON")),
         };
 
         let json2_str = match second {
-            Value::Json(j) => j.clone(),
+            Value::Json(j) | Value::String(j) => j.clone(),
             Value::Null => return Ok(Value::Json(json1_str)),
             _ => return Err(Error::query_execution("Second argument must be JSON")),
         };
@@ -3566,7 +3699,7 @@ impl Evaluator {
         };
 
         let json_str = match first {
-            Value::Json(j) => j.clone(),
+            Value::Json(j) | Value::String(j) => j.clone(),
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("First argument must be JSON")),
         };
@@ -3611,13 +3744,13 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         // For MVP, return array of key-value pairs flattened
         let mut result = Vec::new();
@@ -3639,13 +3772,13 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         // For MVP, return array of key-value pairs as text
         let mut result = Vec::new();
@@ -3727,8 +3860,11 @@ impl Evaluator {
             // String concatenation: ||
             BinaryOperator::StringConcat => self.string_concat_op(left, right),
 
-            // Full-text search match: tsvector @@ tsquery
-            BinaryOperator::TsMatch => Self::evaluate_ts_match(left, right),
+            // Full-text search match (tsvector @@ tsquery) or JSONB path match (jsonb @@ jsonpath)
+            BinaryOperator::TsMatch => match left {
+                Value::Json(_) => self.jsonb_path_match(&[left.clone(), right.clone()]),
+                _ => Self::evaluate_ts_match(left, right),
+            },
 
             // String pattern matching (LIKE)
             BinaryOperator::Like => self.like_op(left, right, false),
@@ -4296,6 +4432,8 @@ impl Evaluator {
                     None => a.as_bytes().cmp(b.as_slice()),
                 }
             }
+
+            (Value::Interval(a), Value::Interval(b)) => a.cmp(b),
 
             _ => {
                 return Err(Error::query_execution(format!(
@@ -6176,19 +6314,14 @@ impl Evaluator {
             DataType::Date => match value {
                 Value::Date(d) => Ok(Value::Date(d)),
                 Value::Timestamp(ts) => Ok(Value::Date(ts.date_naive())),
-                Value::String(s) => chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d")
-                    .map(Value::Date)
-                    .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to DATE: {}", s, e))),
+                Value::String(s) => parse_pg_date_literal(&s).map(Value::Date),
                 _ => Err(Error::query_execution(format!("Cannot cast {:?} to DATE", value))),
             },
 
             DataType::Time => match value {
                 Value::Time(t) => Ok(Value::Time(t)),
                 Value::Timestamp(ts) => Ok(Value::Time(ts.time())),
-                Value::String(s) => chrono::NaiveTime::parse_from_str(&s, "%H:%M:%S")
-                    .or_else(|_| chrono::NaiveTime::parse_from_str(&s, "%H:%M:%S%.f"))
-                    .map(Value::Time)
-                    .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to TIME: {}", s, e))),
+                Value::String(s) => parse_pg_time_literal(&s).map(Value::Time),
                 _ => Err(Error::query_execution(format!("Cannot cast {:?} to TIME", value))),
             },
 
@@ -7607,7 +7740,7 @@ impl Evaluator {
                     // ROUND(NaN)=NaN, ROUND(±Infinity)=±Infinity
                     Ok(sp.to_value())
                 } else if let Ok(d) = s.parse::<Decimal>() {
-                    Ok(Value::Numeric(d.round_dp(precision as u32).to_string()))
+                    Ok(Value::Numeric(scale_numeric_decimal(d, precision, true).to_string()))
                 } else {
                     Err(Error::query_execution("Invalid numeric value"))
                 }
@@ -7708,7 +7841,7 @@ impl Evaluator {
                     // TRUNC(NaN)=NaN, TRUNC(±Infinity)=±Infinity
                     Ok(sp.to_value())
                 } else if let Ok(d) = s.parse::<Decimal>() {
-                    Ok(Value::Numeric(d.trunc_with_scale(precision as u32).to_string()))
+                    Ok(Value::Numeric(scale_numeric_decimal(d, precision, false).to_string()))
                 } else {
                     Err(Error::query_execution("Invalid numeric value"))
                 }
