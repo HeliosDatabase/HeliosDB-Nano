@@ -139,7 +139,11 @@ impl TypeInference for LogicalExpr {
             LogicalExpr::ScalarFunction { fun, args } => {
                 match fun.to_lowercase().as_str() {
                     "length" | "char_length" | "character_length" => Ok(DataType::Int8),
-                    "upper" | "lower" | "trim" | "ltrim" | "rtrim" => Ok(DataType::Text),
+                    "upper" | "lower" => {
+                        Ok(infer_pg_scalar_fn_type(fun.to_lowercase().as_str(), args, schema)
+                            .unwrap_or(DataType::Text))
+                    }
+                    "trim" | "ltrim" | "rtrim" => Ok(DataType::Text),
                     "substring" | "substr" => Ok(DataType::Text),
                     "concat" => Ok(DataType::Text),
                     "abs" => {
@@ -285,6 +289,43 @@ impl TypeInference for LogicalExpr {
                         Ok(DataType::Float8)
                     }
                     "strftime" => Ok(DataType::Text),
+                    "cbrt" => Ok(DataType::Float8),
+                    "__pg_is_json" => Ok(DataType::Boolean),
+                    "__pg_overlay" => Ok(DataType::Text),
+                    "__pg_collate" | "__pg_domain_enforce" => {
+                        args.first().map_or(Ok(DataType::Text), |a| a.infer_type(schema))
+                    }
+                    "__pg_unary_op" => args.get(1).map_or(Ok(DataType::Int8), |a| a.infer_type(schema)),
+                    "__pg_at_time_zone" => {
+                        match args.first().and_then(|a| a.infer_type(schema).ok()) {
+                            Some(DataType::Timestamptz) => Ok(DataType::Timestamp),
+                            _ => Ok(DataType::Timestamptz),
+                        }
+                    }
+                    "__pg_op" => {
+                        let op_name = match args.first() {
+                            Some(LogicalExpr::Literal(crate::Value::String(s))) => s.as_str(),
+                            _ => "",
+                        };
+                        let lhs_ty = args.get(1).and_then(|a| a.infer_type(schema).ok());
+                        match op_name {
+                            "^@" | "-|-" | "&<" | "&>" | "<<=" | ">>=" | "@?" | "<<|" | ">>|" | "|>>" | "<^"
+                            | ">^" | "&<|" | "|>&" => Ok(DataType::Boolean),
+                            "#-" | "?-" => Ok(DataType::Jsonb),
+                            "@-@" => Ok(DataType::Float8),
+                            "##" => Ok(DataType::Point),
+                            "&&" => Ok(DataType::Boolean),
+                            "<<" | ">>" => {
+                                if lhs_ty.as_ref().is_some_and(DataType::is_pg_scalar_type) {
+                                    Ok(DataType::Boolean)
+                                } else {
+                                    Ok(lhs_ty.unwrap_or(DataType::Int8))
+                                }
+                            }
+                            "&" | "|" | "#" => Ok(lhs_ty.unwrap_or(DataType::Int8)),
+                            _ => Ok(DataType::Text),
+                        }
+                    }
                     "date_bin" | "pg_catalog.date_bin" => match args.get(1).and_then(|a| a.infer_type(schema).ok()) {
                         Some(DataType::Timestamp) => Ok(DataType::Timestamp),
                         _ => Ok(DataType::Timestamptz),
@@ -297,6 +338,9 @@ impl TypeInference for LogicalExpr {
                     | "pg_catalog.array_shuffle"
                     | "array_sample"
                     | "pg_catalog.array_sample" => Ok(infer_array_polymorphic_type(args, schema)),
+                    name if infer_pg_scalar_fn_type(name, args, schema).is_some() => {
+                        Ok(infer_pg_scalar_fn_type(name, args, schema).unwrap_or(DataType::Text))
+                    }
                     name if crate::sql::json_sql_std::infer_json_std_return_type(name).is_some() => {
                         Ok(crate::sql::json_sql_std::infer_json_std_return_type(name).unwrap_or(DataType::Text))
                     }
@@ -304,9 +348,14 @@ impl TypeInference for LogicalExpr {
                         Ok(crate::sql::pg_compat_funcs::infer_pg_compat_return_type(name).unwrap_or(DataType::Text))
                     }
 
-                    _ => Ok(
-                        crate::sql::procedural::srf::user_scalar_function_return_type(fun).unwrap_or(DataType::Text)
-                    ),
+                    _ => {
+                        let arg_types: Vec<Option<DataType>> =
+                            args.iter().map(|a| a.infer_type(schema).ok()).collect();
+                        Ok(
+                            crate::sql::procedural::srf::user_scalar_function_return_type_for_args(fun, &arg_types)
+                                .unwrap_or(DataType::Text),
+                        )
+                    }
                 }
             }
 
@@ -712,7 +761,7 @@ fn coerce_binary_types(left: DataType, right: DataType, op: &BinaryOperator) -> 
             Ok(DataType::Boolean)
         }
 
-        // Arithmetic operators: interval/temporal + numeric type promotion
+        // Arithmetic operators: interval/temporal + PgScalar + numeric type promotion
         BinaryOperator::Plus => match (left, right) {
             (DataType::Interval, DataType::Interval) => Ok(DataType::Interval),
             (DataType::Timestamp, DataType::Interval) | (DataType::Interval, DataType::Timestamp) => {
@@ -725,6 +774,9 @@ fn coerce_binary_types(left: DataType, right: DataType, op: &BinaryOperator) -> 
             (DataType::Time, DataType::Interval) | (DataType::Interval, DataType::Time) => Ok(DataType::Time),
             (DataType::Date, DataType::Int2 | DataType::Int4 | DataType::Int8)
             | (DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Date) => Ok(DataType::Date),
+            (DataType::Inet | DataType::Cidr, _) | (_, DataType::Inet | DataType::Cidr) => Ok(DataType::Inet),
+            (l, _) if l.is_pg_scalar_type() => Ok(l),
+            (_, r) if r.is_pg_scalar_type() => Ok(r),
             (l, r) => coerce_numeric_types(l, r),
         },
         BinaryOperator::Minus => match (left, right) {
@@ -738,25 +790,35 @@ fn coerce_binary_types(left: DataType, right: DataType, op: &BinaryOperator) -> 
             }
             (DataType::Date, DataType::Date) => Ok(DataType::Int4),
             (DataType::Date, DataType::Int2 | DataType::Int4 | DataType::Int8) => Ok(DataType::Date),
+            (DataType::Inet | DataType::Cidr, DataType::Inet | DataType::Cidr) => Ok(DataType::Int8),
+            (DataType::Inet | DataType::Cidr, _) => Ok(DataType::Inet),
+            (DataType::PgLsn, DataType::PgLsn) => Ok(DataType::Numeric),
+            (l, _) if l.is_pg_scalar_type() => Ok(l),
+            (_, r) if r.is_pg_scalar_type() => Ok(r),
             (l, r) => coerce_numeric_types(l, r),
         },
         BinaryOperator::Multiply => match (left, right) {
             (DataType::Interval, r) | (r, DataType::Interval) if is_numeric(&r) => Ok(DataType::Interval),
+            (l, _) if l.is_pg_scalar_type() => Ok(l),
+            (_, r) if r.is_pg_scalar_type() => Ok(r),
             (l, r) => coerce_numeric_types(l, r),
         },
         BinaryOperator::Divide => match (left, right) {
             (DataType::Interval, r) if is_numeric(&r) => Ok(DataType::Interval),
+            (DataType::Money, DataType::Money) => Ok(DataType::Float8),
+            (l, _) if l.is_pg_scalar_type() => Ok(l),
+            (_, r) if r.is_pg_scalar_type() => Ok(r),
             (l, r) => coerce_numeric_types(l, r),
         },
         BinaryOperator::Modulo => coerce_numeric_types(left, right),
 
-        // Vector similarity operators return float distance
+        // Vector & geometry distance operators return float distance
         BinaryOperator::VectorL2Distance |
         BinaryOperator::VectorCosineDistance |
         BinaryOperator::VectorInnerProduct => {
-            // Verify both operands are vectors
             match (&left, &right) {
                 (DataType::Vector(_), DataType::Vector(_)) => Ok(DataType::Float8),
+                (l, r) if l.is_pg_scalar_type() || r.is_pg_scalar_type() => Ok(DataType::Float8),
                 _ => Err(Error::type_conversion(
                     format!("Vector operators require vector operands, got {:?} and {:?}", left, right)
                 ))
@@ -869,6 +931,56 @@ fn coerce_numeric_types(left: DataType, right: DataType) -> Result<DataType> {
             "Cannot perform arithmetic on types {:?} and {:?}",
             l, r
         ))),
+    }
+}
+
+/// Infer SQL return types for Wave 3 `PgScalar` functions (`int4range`, `lower`, `host`, `area`, ...).
+fn infer_pg_scalar_fn_type(name: &str, args: &[LogicalExpr], schema: &Schema) -> Option<DataType> {
+    let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
+    let arg0_ty = args.first().and_then(|a| a.infer_type(schema).ok());
+    match bare {
+        "int4range" => Some(DataType::Int4Range),
+        "int8range" => Some(DataType::Int8Range),
+        "numrange" => Some(DataType::NumRange),
+        "tsrange" => Some(DataType::TsRange),
+        "tstzrange" => Some(DataType::TstzRange),
+        "daterange" => Some(DataType::DateRange),
+        "int4multirange" => Some(DataType::Int4Multirange),
+        "int8multirange" => Some(DataType::Int8Multirange),
+        "nummultirange" => Some(DataType::NumMultirange),
+        "tsmultirange" => Some(DataType::TsMultirange),
+        "tstzmultirange" => Some(DataType::TstzMultirange),
+        "datemultirange" => Some(DataType::DateMultirange),
+        "multirange" => match arg0_ty {
+            Some(DataType::Int4Range) => Some(DataType::Int4Multirange),
+            Some(DataType::Int8Range) => Some(DataType::Int8Multirange),
+            Some(DataType::NumRange) => Some(DataType::NumMultirange),
+            Some(DataType::TsRange) => Some(DataType::TsMultirange),
+            Some(DataType::TstzRange) => Some(DataType::TstzMultirange),
+            Some(DataType::DateRange) => Some(DataType::DateMultirange),
+            _ => None,
+        },
+        "isempty" | "lower_inc" | "upper_inc" | "lower_inf" | "upper_inf" | "isclosed" | "isopen" => {
+            Some(DataType::Boolean)
+        }
+        "lower" | "upper" => match arg0_ty {
+            Some(DataType::Int4Range) => Some(DataType::Int4),
+            Some(DataType::Int8Range) => Some(DataType::Int8),
+            Some(DataType::NumRange) => Some(DataType::Numeric),
+            Some(DataType::TsRange) => Some(DataType::Timestamp),
+            Some(DataType::TstzRange) => Some(DataType::Timestamptz),
+            Some(DataType::DateRange) => Some(DataType::Date),
+            _ => None,
+        },
+        "range_merge" => arg0_ty.filter(DataType::is_pg_scalar_type),
+        "host" | "abbrev" => Some(DataType::Text),
+        "network" => Some(DataType::Cidr),
+        "broadcast" | "netmask" | "hostmask" | "set_masklen" => Some(DataType::Inet),
+        "masklen" | "family" | "npoints" => Some(DataType::Int4),
+        "point" | "center" => Some(DataType::Point),
+        "area" | "radius" | "diameter" | "width" | "height" => Some(DataType::Float8),
+        "trunc" => arg0_ty.filter(DataType::is_pg_scalar_type),
+        _ => None,
     }
 }
 

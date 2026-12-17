@@ -312,7 +312,12 @@ pub fn call_scalar(bridge: &UdfBridge, name: &str, args: &[Value]) -> Result<Val
     CALL_DEPTH.with(|d| d.set(depth.saturating_add(1)));
     let _guard = DepthGuard;
 
-    let meta_info = bridge.registry.get_function_with_meta(name);
+    let meta_info = bridge
+        .registry
+        .resolve_function_for_args(name, args)
+        .ok()
+        .flatten()
+        .or_else(|| bridge.registry.get_function_with_meta(name));
     let needs_stmt_txn = meta_info.as_ref().is_some_and(|(func, _)| {
         func.language.eq_ignore_ascii_case("plpgsql")
             && super::routine_cache::parsed_block(&func.body)
@@ -347,7 +352,12 @@ pub fn call_set(
     CALL_DEPTH.with(|d| d.set(depth.saturating_add(1)));
     let _guard = DepthGuard;
 
-    let meta_info = bridge.registry.get_function_with_meta(name);
+    let meta_info = bridge
+        .registry
+        .resolve_function_for_args(name, args)
+        .ok()
+        .flatten()
+        .or_else(|| bridge.registry.get_function_with_meta(name));
     let needs_stmt_txn = meta_info.as_ref().is_some_and(|(func, _)| {
         func.language.eq_ignore_ascii_case("plpgsql")
             && super::routine_cache::parsed_block(&func.body)

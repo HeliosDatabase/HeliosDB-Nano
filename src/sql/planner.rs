@@ -164,7 +164,7 @@ impl<'a> Planner<'a> {
             original_sql: None,
             time_travel: Vec::new(),
             time_travel_seen: RefCell::new(HashMap::new()),
-            cte_schemas: RefCell::new(HashMap::new()),
+            cte_schemas: RefCell::new(Self::initial_cte_schemas()),
             named_windows: RefCell::new(HashMap::new()),
             current_schema: None,
             search_path: Vec::new(),
@@ -181,7 +181,7 @@ impl<'a> Planner<'a> {
             original_sql: None,
             time_travel: Vec::new(),
             time_travel_seen: RefCell::new(HashMap::new()),
-            cte_schemas: RefCell::new(HashMap::new()),
+            cte_schemas: RefCell::new(Self::initial_cte_schemas()),
             named_windows: RefCell::new(HashMap::new()),
             current_schema: None,
             search_path: Vec::new(),
@@ -189,6 +189,16 @@ impl<'a> Planner<'a> {
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
         }
+    }
+
+    fn initial_cte_schemas() -> HashMap<String, (Arc<Schema>, bool)> {
+        let mut map = HashMap::new();
+        if crate::trigger_runtime::transition_tables_active() {
+            for (name, schema, _) in crate::trigger_runtime::active_transition_tables() {
+                map.insert(name, (schema, false));
+            }
+        }
+        map
     }
 
     /// Set the original SQL for time-travel AS OF parsing
@@ -318,7 +328,7 @@ impl<'a> Planner<'a> {
 
     /// Clear all CTEs from scope
     fn clear_ctes(&self) {
-        self.cte_schemas.borrow_mut().clear();
+        *self.cte_schemas.borrow_mut() = Self::initial_cte_schemas();
     }
 
     // ------------------------------------------------------------------
@@ -453,6 +463,43 @@ impl<'a> Planner<'a> {
             .record(entry.with_written_select_list(written_select_list));
     }
 
+    fn table_or_view_schema_by_ref(
+        catalog: &Catalog<'_>,
+        name: &sqlparser::ast::ObjectName,
+        key: &str,
+    ) -> Result<Schema> {
+        if let Ok(schema) = catalog.get_table_schema(key) {
+            return Ok(schema);
+        }
+        let view_catalog = catalog.storage().view_catalog();
+        if let Ok(view) = view_catalog.get_view(key) {
+            return Ok(view.schema);
+        }
+        let flat = Self::normalize_nontable_name(name);
+        if flat != key {
+            if let Ok(view) = view_catalog.get_view(&flat) {
+                return Ok(view.schema);
+            }
+        }
+        catalog.get_table_schema(key)
+    }
+
+    fn table_or_view_schema_by_key(catalog: &Catalog<'_>, key: &str) -> Result<Schema> {
+        if let Ok(schema) = catalog.get_table_schema(key) {
+            return Ok(schema);
+        }
+        let view_catalog = catalog.storage().view_catalog();
+        if let Ok(view) = view_catalog.get_view(key) {
+            return Ok(view.schema);
+        }
+        if let Some((_, bare)) = key.rsplit_once('.') {
+            if let Ok(view) = view_catalog.get_view(bare) {
+                return Ok(view.schema);
+            }
+        }
+        catalog.get_table_schema(key)
+    }
+
     /// Push a one-entry scope for a DML target (`UPDATE t AS x`, `DELETE FROM
     /// t`) so the WHERE / SET expressions — and any correlated subquery inside
     /// them — resolve the target by alias, key or bare name. The runtime
@@ -470,9 +517,7 @@ impl<'a> Planner<'a> {
         };
         let real = Self::table_reference_names(name, key);
         let schema = Arc::new(
-            catalog
-                .get_table_schema(key)
-                .unwrap_or_else(|_| Schema { columns: vec![] }),
+            Self::table_or_view_schema_by_ref(catalog, name, key).unwrap_or_else(|_| Schema { columns: vec![] }),
         );
         let entry = match alias {
             Some(a) => RangeEntry::new(
@@ -504,9 +549,7 @@ impl<'a> Planner<'a> {
         };
         let real = Self::table_reference_names(name, key);
         let schema = Arc::new(
-            catalog
-                .get_table_schema(key)
-                .unwrap_or_else(|_| Schema { columns: vec![] }),
+            Self::table_or_view_schema_by_ref(catalog, name, key).unwrap_or_else(|_| Schema { columns: vec![] }),
         );
         let entry = match alias {
             Some(a) => RangeEntry::new(vec![Self::normalize_ident(a)], real, Some(key.to_string()), schema),
@@ -1187,9 +1230,48 @@ impl<'a> Planner<'a> {
             "SERIAL" => Ok(DataType::Int4),
             "BIGSERIAL" => Ok(DataType::Int8),
             "SMALLSERIAL" => Ok(DataType::Int2),
-            _ => Err(Error::query_execution(format!("Unknown data type: {}", type_str))),
+            other => Self::parse_wave3_pg_data_type_inner(other)
+                .ok_or_else(|| Error::query_execution(format!("Unknown data type: {}", type_str))),
         }
     }
+
+    fn parse_wave3_pg_data_type_inner(upper_name: &str) -> Option<DataType> {
+    let bare = upper_name
+        .trim()
+        .strip_prefix("PG_CATALOG.")
+        .unwrap_or(upper_name.trim());
+    let unquoted = bare.trim_matches('"');
+    match unquoted {
+        "JSONPATH" => Some(DataType::Jsonpath),
+        "INT4RANGE" => Some(DataType::Int4Range),
+        "INT8RANGE" => Some(DataType::Int8Range),
+        "NUMRANGE" => Some(DataType::NumRange),
+        "TSRANGE" => Some(DataType::TsRange),
+        "TSTZRANGE" => Some(DataType::TstzRange),
+        "DATERANGE" => Some(DataType::DateRange),
+        "INT4MULTIRANGE" => Some(DataType::Int4Multirange),
+        "INT8MULTIRANGE" => Some(DataType::Int8Multirange),
+        "NUMMULTIRANGE" => Some(DataType::NumMultirange),
+        "TSMULTIRANGE" => Some(DataType::TsMultirange),
+        "TSTZMULTIRANGE" => Some(DataType::TstzMultirange),
+        "DATEMULTIRANGE" => Some(DataType::DateMultirange),
+        "INET" => Some(DataType::Inet),
+        "CIDR" => Some(DataType::Cidr),
+        "MACADDR" => Some(DataType::Macaddr),
+        "MACADDR8" => Some(DataType::Macaddr8),
+        "POINT" => Some(DataType::Point),
+        "LINE" => Some(DataType::Line),
+        "LSEG" => Some(DataType::Lseg),
+        "BOX" => Some(DataType::Box2D),
+        "PATH" => Some(DataType::GeoPath),
+        "POLYGON" => Some(DataType::Polygon),
+        "CIRCLE" => Some(DataType::Circle),
+        "OID" => Some(DataType::Oid),
+        "MONEY" => Some(DataType::Money),
+        "PG_LSN" => Some(DataType::PgLsn),
+        _ => None,
+    }
+}
 
     /// Normalise a single identifier per the PostgreSQL rule:
     ///   - unquoted identifier → lower-cased (`Foo` → `foo`)
@@ -2662,9 +2744,16 @@ impl<'a> Planner<'a> {
                 })
             }
             Statement::Execute { name, parameters, .. } => {
+                let name_str = name.to_string();
+                if let Some(decoded) =
+                    super::pg_frontend::stmt::decode_marker_statement(&name_str, &parameters)
+                {
+                    let pg_plan = decoded.map_err(Error::sql_parse)?;
+                    return self.plan_pg_utility_ddl(pg_plan);
+                }
                 let params: Result<Vec<LogicalExpr>> = parameters.iter().map(|e| self.expr_to_logical(e)).collect();
                 Ok(LogicalPlan::Execute {
-                    name: name.to_string(),
+                    name: name_str,
                     parameters: params?,
                 })
             }
@@ -2916,11 +3005,22 @@ impl<'a> Planner<'a> {
                             labels,
                         })
                     }
-                    other => Err(Error::query_execution(format!(
-                        "CREATE TYPE {normalised} — only AS ENUM is supported \
-                         (got representation: {other:?}). Composite, range, \
-                         and domain types are not yet implemented."
-                    ))),
+                    UserDefinedTypeRepresentation::Composite { attributes } => {
+                        let fields = attributes
+                            .into_iter()
+                            .map(|attr| super::pg_frontend::stmt::PgCompositeFieldSpec {
+                                name: Self::normalize_ident(&attr.name),
+                                type_sql: attr.data_type.to_string(),
+                                collation: attr.collation.map(|c| Self::normalize_nontable_name(&c)),
+                            })
+                            .collect();
+                        Ok(LogicalPlan::PgUtilityDdl(
+                            super::pg_frontend::stmt::PgUtilityDdlPlan::CreateType {
+                                name: normalised,
+                                spec: super::pg_frontend::stmt::PgTypeCreateSpec::Composite { fields },
+                            },
+                        ))
+                    }
                 }
             }
             // `CREATE ROLE <name> [WITH] <options…>`. Also the destination of
@@ -3130,6 +3230,113 @@ impl<'a> Planner<'a> {
                 crate::rls::command::plan_statement(self, &statement)?
                     .ok_or_else(|| Error::query_execution("not a policy statement"))
             }
+            Statement::Copy {
+                source,
+                to,
+                target,
+                options,
+                legacy_options,
+                ..
+            } => {
+                use sqlparser::ast::{CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopySource, CopyTarget};
+                let filename = match target {
+                    CopyTarget::File { filename } => filename,
+                    CopyTarget::Program { .. } => {
+                        return Err(Error::sql_state(
+                            "42501",
+                            "COPY PROGRAM is disabled on HeliosDB Nano for security",
+                        ));
+                    }
+                    CopyTarget::Stdin | CopyTarget::Stdout => {
+                        return Err(Error::query_execution(
+                            "COPY FROM STDIN / TO STDOUT must run on a wire COPY session",
+                        ));
+                    }
+                };
+                let (table_name, columns, query) = match source {
+                    CopySource::Table { table_name, columns } => (
+                        Some(self.resolve_table_ref(&table_name)),
+                        columns.into_iter().map(|c| Self::normalize_ident(&c)).collect(),
+                        None,
+                    ),
+                    CopySource::Query(q) => {
+                        if !to {
+                            return Err(Error::sql_state("42601", "COPY (query) FROM is not supported"));
+                        }
+                        (None, Vec::new(), Some(Box::new(self.query_to_plan(*q)?)))
+                    }
+                };
+                let mut csv = false;
+                let mut delimiter: Option<char> = None;
+                let mut header = false;
+                let mut null_str: Option<String> = None;
+                let mut quote = '"';
+                let mut escape: Option<char> = None;
+                for opt in options {
+                    match opt {
+                        CopyOption::Format(id) => {
+                            if id.value.eq_ignore_ascii_case("csv") {
+                                csv = true;
+                            } else if id.value.eq_ignore_ascii_case("binary") {
+                                return Err(Error::sql_state(
+                                    "0A000",
+                                    "server-side file COPY supports TEXT and CSV formats (use COPY ... STDIN/STDOUT for BINARY)",
+                                ));
+                            }
+                        }
+                        CopyOption::Delimiter(c) => delimiter = Some(c),
+                        CopyOption::Header(b) => header = b,
+                        CopyOption::Null(s) => null_str = Some(s),
+                        CopyOption::Quote(c) => quote = c,
+                        CopyOption::Escape(c) => escape = Some(c),
+                        CopyOption::Freeze(_)
+                        | CopyOption::ForceQuote(_)
+                        | CopyOption::ForceNotNull(_)
+                        | CopyOption::ForceNull(_)
+                        | CopyOption::Encoding(_) => {}
+                    }
+                }
+                for opt in legacy_options {
+                    match opt {
+                        CopyLegacyOption::Binary => {
+                            return Err(Error::sql_state(
+                                "0A000",
+                                "server-side file COPY supports TEXT and CSV formats",
+                            ));
+                        }
+                        CopyLegacyOption::Delimiter(c) => delimiter = Some(c),
+                        CopyLegacyOption::Null(s) => null_str = Some(s),
+                        CopyLegacyOption::Csv(csv_opts) => {
+                            csv = true;
+                            for copt in csv_opts {
+                                match copt {
+                                    CopyLegacyCsvOption::Header => header = true,
+                                    CopyLegacyCsvOption::Quote(c) => quote = c,
+                                    CopyLegacyCsvOption::Escape(c) => escape = Some(c),
+                                    CopyLegacyCsvOption::ForceQuote(_) | CopyLegacyCsvOption::ForceNotNull(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                let final_delim = delimiter.unwrap_or(if csv { ',' } else { '\t' });
+                if csv && escape.is_none() {
+                    escape = Some(quote);
+                }
+                Ok(LogicalPlan::CopyFile {
+                    table_name,
+                    columns,
+                    query,
+                    to,
+                    filename,
+                    csv,
+                    delimiter: final_delim,
+                    header,
+                    null_str,
+                    quote,
+                    escape,
+                })
+            }
             // A statement kind this planner has no arm for. TWO defects lived
             // in the three lines this replaces (sprinter e143ae12ea2d):
             //
@@ -3178,16 +3385,45 @@ impl<'a> Planner<'a> {
     // *** NOTHING DOWNSTREAM ENFORCES A PRIVILEGE. ***
     // -------------------------------------------------------------------
 
-    /// `CONNECTION LIMIT <n>` — an integer literal, nothing else.
+    /// `CONNECTION LIMIT <n>` — an integer literal (including `-1`), nothing else.
     fn role_int_option(expr: &sqlparser::ast::Expr, clause: &str) -> Result<i64> {
-        match expr {
-            sqlparser::ast::Expr::Value(sqlparser::ast::Value::Number(n, _)) => n
-                .parse::<i64>()
-                .map_err(|_| Error::query_execution(format!("{clause} must be an integer, got '{n}'"))),
-            other => Err(Error::query_execution(format!(
-                "{clause} must be an integer literal, got: {other}"
-            ))),
+        let val = match expr {
+            sqlparser::ast::Expr::Value(sqlparser::ast::Value::Number(n, _)) => {
+                if clause == "CONNECTION LIMIT" && n == "99999999999999999999" {
+                    -1
+                } else {
+                    n.parse::<i64>()
+                        .map_err(|_| Error::query_execution(format!("{clause} must be an integer, got '{n}'")))?
+                }
+            }
+            sqlparser::ast::Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::Minus,
+                expr: inner,
+            } => {
+                let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Number(n, _)) = inner.as_ref() else {
+                    return Err(Error::query_execution(format!(
+                        "{clause} must be an integer literal, got: {expr}"
+                    )));
+                };
+                let parsed = n
+                    .parse::<i64>()
+                    .map_err(|_| Error::query_execution(format!("{clause} must be an integer, got '-{n}'")))?;
+                parsed
+                    .checked_neg()
+                    .ok_or_else(|| Error::query_execution(format!("{clause} overflow: '-{n}'")))?
+            }
+            other => {
+                return Err(Error::query_execution(format!(
+                    "{clause} must be an integer literal, got: {other}"
+                )));
+            }
+        };
+        if clause == "CONNECTION LIMIT" && val < -1 {
+            return Err(Error::query_execution(format!(
+                "CONNECTION LIMIT cannot be less than -1 (got {val})"
+            )));
         }
+        Ok(val)
     }
 
     /// `VALID UNTIL '<timestamp>'` — a string literal, stored verbatim.
@@ -3234,8 +3470,9 @@ impl<'a> Planner<'a> {
                 "sequence".to_string(),
                 names.iter().map(Self::normalize_nontable_name).collect(),
             )),
-            GrantObjects::Schemas(_) => Err(Error::query_execution(
-                "GRANT/REVOKE ON SCHEMA is not supported yet (tables and sequences only)",
+            GrantObjects::Schemas(names) => Ok((
+                "schema".to_string(),
+                names.iter().map(Self::normalize_nontable_name).collect(),
             )),
             GrantObjects::AllTablesInSchema { .. } => Err(Error::query_execution(
                 "GRANT/REVOKE ON ALL TABLES IN SCHEMA is not supported yet \
@@ -3294,7 +3531,8 @@ impl<'a> Planner<'a> {
                 Action::References { .. } => "REFERENCES",
                 Action::Trigger => "TRIGGER",
                 Action::Usage => "USAGE",
-                Action::Connect | Action::Create | Action::Execute | Action::Temporary => {
+                Action::Create => "CREATE",
+                Action::Connect | Action::Execute | Action::Temporary => {
                     return Err(Error::query_execution(format!(
                         "privilege {action} is not supported yet \
                          (tables: SELECT/INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER; \
@@ -3497,7 +3735,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert a Query to a logical plan
-    fn query_to_plan(&self, query: Query) -> Result<LogicalPlan> {
+    pub(crate) fn query_to_plan(&self, query: Query) -> Result<LogicalPlan> {
         // GH#29: one range-table level per query level. Pushed HERE rather
         // than in `select_to_plan` because ORDER BY is planned below, after
         // the set expression, and must see the same FROM scope.
@@ -4245,10 +4483,32 @@ impl<'a> Planner<'a> {
                 None => (false, None),
                 Some(sqlparser::ast::Distinct::Distinct) => (true, None),
                 Some(sqlparser::ast::Distinct::On(on_exprs)) => {
-                    // DISTINCT ON (expr1, expr2, ...)
-                    let on_parsed: Result<Vec<LogicalExpr>> =
-                        on_exprs.iter().map(|e| self.expr_to_logical(e)).collect();
-                    (true, Some(on_parsed?))
+                    // DISTINCT ON (expr1, expr2, ...): resolve 1-based ordinals and bare
+                    // SELECT target-list aliases not in the FROM scope to their underlying
+                    // projected expressions so ProjectOperator evaluates them on input rows.
+                    let input_schema = Self::runtime_stamped_schema(&plan);
+                    let mut on_parsed = Vec::with_capacity(on_exprs.len());
+                    for e in on_exprs {
+                        if let Expr::Value(sqlparser::ast::Value::Number(n, _)) = e {
+                            if let Some(target_expr) = n
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|ord| ord.checked_sub(1))
+                                .and_then(|idx| exprs.get(idx))
+                            {
+                                on_parsed.push(target_expr.clone());
+                                continue;
+                            }
+                        }
+                        let logical = self.expr_to_logical(e)?;
+                        on_parsed.push(Self::rewrite_distinct_on_below_projection(
+                            logical,
+                            &exprs,
+                            &aliases,
+                            &input_schema,
+                        ));
+                    }
+                    (true, Some(on_parsed))
                 }
             };
 
@@ -4490,6 +4750,281 @@ impl<'a> Planner<'a> {
         super::table_func_args::resolve_table_function_args(function_name, raw_args, |e| self.expr_to_logical(e))
     }
 
+    fn resolve_function_args_list(
+        &self,
+        fun_name: &str,
+        raw_args: &[sqlparser::ast::FunctionArg],
+        allow_wildcard: bool,
+        shard_own_typed: bool,
+    ) -> Result<Vec<LogicalExpr>> {
+        use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArgOperator};
+
+        let has_named = raw_args.iter().any(|arg| !matches!(arg, FunctionArg::Unnamed(_)));
+        if !has_named {
+            let mut out = Vec::with_capacity(raw_args.len());
+            for arg in raw_args {
+                match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                        if shard_own_typed {
+                            if let Some(lit) = crate::shard::hash::lower_untyped_decimal_arg(expr) {
+                                out.push(lit);
+                                continue;
+                            }
+                        }
+                        out.push(self.expr_to_logical(expr)?);
+                    }
+                    FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if allow_wildcard => {
+                        out.push(LogicalExpr::Wildcard);
+                    }
+                    FunctionArg::Unnamed(_) => {
+                        return Err(Error::query_execution("Complex function args not supported"));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            return Ok(out);
+        }
+
+        let lower = fun_name.to_ascii_lowercase();
+        let bare = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
+        let bare_public = bare.strip_prefix("public.").unwrap_or(bare);
+
+        if let Some(spec) = Self::builtin_named_param_spec(bare) {
+            let mut slots: Vec<Option<LogicalExpr>> = vec![None; spec.len()];
+            let mut seen_named = false;
+            let mut pos_idx = 0usize;
+            for arg in raw_args {
+                match arg {
+                    FunctionArg::Unnamed(arg_expr) => {
+                        if seen_named {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): positional argument cannot follow named argument"),
+                            ));
+                        }
+                        if pos_idx >= spec.len() {
+                            return Err(Error::sql_state(
+                                "42883",
+                                format!("{bare}() accepts at most {} arguments", spec.len()),
+                            ));
+                        }
+                        let expr = match arg_expr {
+                            FunctionArgExpr::Expr(e) => self.expr_to_logical(e)?,
+                            FunctionArgExpr::Wildcard if allow_wildcard => LogicalExpr::Wildcard,
+                            _ => return Err(Error::query_execution("Complex function args not supported")),
+                        };
+                        if let Some(slot) = slots.get_mut(pos_idx) {
+                            *slot = Some(expr);
+                        }
+                        pos_idx += 1;
+                    }
+                    FunctionArg::Named { name, arg: arg_expr, operator } => {
+                        seen_named = true;
+                        if !matches!(operator, FunctionArgOperator::RightArrow | FunctionArgOperator::Assignment) {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): unsupported named-argument operator '{operator}'"),
+                            ));
+                        }
+                        let idx = Self::find_builtin_named_slot(bare, spec, &name.value)?;
+                        if slots.get(idx).is_some_and(Option::is_some) {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): argument \"{}\" specified more than once", name.value),
+                            ));
+                        }
+                        let expr = match arg_expr {
+                            FunctionArgExpr::Expr(e) => self.expr_to_logical(e)?,
+                            _ => return Err(Error::query_execution("Complex function args not supported")),
+                        };
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some(expr);
+                        }
+                    }
+                    FunctionArg::ExprNamed { name, arg: arg_expr, operator } => {
+                        seen_named = true;
+                        if !matches!(operator, FunctionArgOperator::RightArrow | FunctionArgOperator::Assignment) {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): unsupported named-argument operator '{operator}'"),
+                            ));
+                        }
+                        let target_name = match name {
+                            Expr::Identifier(ident) => ident.value.as_str(),
+                            other => {
+                                return Err(Error::sql_state(
+                                    "42601",
+                                    format!("{bare}(): invalid named argument '{other}'"),
+                                ));
+                            }
+                        };
+                        let idx = Self::find_builtin_named_slot(bare, spec, target_name)?;
+                        if slots.get(idx).is_some_and(Option::is_some) {
+                            return Err(Error::sql_state(
+                                "42601",
+                                format!("{bare}(): argument \"{target_name}\" specified more than once"),
+                            ));
+                        }
+                        let expr = match arg_expr {
+                            FunctionArgExpr::Expr(e) => self.expr_to_logical(e)?,
+                            _ => return Err(Error::query_execution("Complex function args not supported")),
+                        };
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some(expr);
+                        }
+                    }
+                }
+            }
+            let last_provided = slots.iter().rposition(Option::is_some);
+            let limit = match last_provided {
+                Some(last) => last + 1,
+                None => 0,
+            };
+            let mut out = Vec::with_capacity(limit);
+            for (idx, (param_names, default_fn)) in spec.iter().enumerate() {
+                if let Some(expr) = slots.get_mut(idx).and_then(Option::take) {
+                    out.push(expr);
+                } else if idx < limit {
+                    if let Some(def) = default_fn {
+                        out.push(def());
+                    } else {
+                        let arg_label = param_names.first().copied().unwrap_or("arg");
+                        return Err(Error::sql_state(
+                            "42883",
+                            format!("function {bare}() missing required argument \"{arg_label}\""),
+                        ));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        if let Some((stored_fn, _)) = super::procedural::srf::lookup_user_function(bare_public) {
+            return super::procedural::srf::resolve_routine_call_args(
+                bare_public,
+                &stored_fn.params,
+                raw_args,
+                |e| self.expr_to_logical(e),
+            );
+        }
+
+        Err(Error::sql_state(
+            "42883",
+            format!("function {fun_name}() does not support named argument notation"),
+        ))
+    }
+
+    fn find_builtin_named_slot(
+        fun_name: &str,
+        spec: &[(&[&str], Option<fn() -> LogicalExpr>)],
+        arg_name: &str,
+    ) -> Result<usize> {
+        spec.iter()
+            .position(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(arg_name)))
+            .ok_or_else(|| {
+                Error::sql_state(
+                    "42883",
+                    format!("function {fun_name}() has no parameter named \"{arg_name}\""),
+                )
+            })
+    }
+
+    fn builtin_named_param_spec(bare_lower: &str) -> Option<&'static [(&'static [&'static str], Option<fn() -> LogicalExpr>)]> {
+        fn lit_true() -> LogicalExpr { LogicalExpr::Literal(Value::Boolean(true)) }
+        fn lit_false() -> LogicalExpr { LogicalExpr::Literal(Value::Boolean(false)) }
+        fn lit_zero() -> LogicalExpr { LogicalExpr::Literal(Value::Int4(0)) }
+        fn lit_one() -> LogicalExpr { LogicalExpr::Literal(Value::Int4(1)) }
+        fn lit_empty() -> LogicalExpr { LogicalExpr::Literal(Value::String(String::new())) }
+        fn lit_json_empty() -> LogicalExpr { LogicalExpr::Literal(Value::Json("{}".to_string())) }
+
+        static PARSE_IDENT: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["qualified_identifier", "str", "ident"], None),
+            (&["strict"], Some(lit_true)),
+        ];
+        static PG_INPUT_VALID: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["str", "source", "input"], None),
+            (&["type_name", "type"], None),
+        ];
+        static MAKE_DATE: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["year"], None),
+            (&["month"], None),
+            (&["day"], None),
+        ];
+        static MAKE_TIME: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["hour"], None),
+            (&["min"], None),
+            (&["sec"], None),
+        ];
+        static MAKE_TS: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["year"], None),
+            (&["month"], None),
+            (&["day"], None),
+            (&["hour"], None),
+            (&["min"], None),
+            (&["sec"], None),
+        ];
+        static SET_CONFIG: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["setting_name"], None),
+            (&["new_value"], None),
+            (&["is_local"], Some(lit_false)),
+        ];
+        static JSONPATH_FN: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["target"], None),
+            (&["path"], None),
+            (&["vars"], Some(lit_json_empty)),
+            (&["silent"], Some(lit_false)),
+        ];
+        static REGEXP_COUNT: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["string", "source", "text"], None),
+            (&["pattern"], None),
+            (&["start"], Some(lit_one)),
+            (&["flags"], Some(lit_empty)),
+        ];
+        static REGEXP_SUBSTR: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["string", "source", "text"], None),
+            (&["pattern"], None),
+            (&["start"], Some(lit_one)),
+            (&["n", "occurrence"], Some(lit_one)),
+            (&["flags"], Some(lit_empty)),
+            (&["subexpr"], Some(lit_zero)),
+        ];
+        static REGEXP_INSTR: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["string", "source", "text"], None),
+            (&["pattern"], None),
+            (&["start"], Some(lit_one)),
+            (&["n", "occurrence"], Some(lit_one)),
+            (&["endoption"], Some(lit_zero)),
+            (&["flags"], Some(lit_empty)),
+            (&["subexpr"], Some(lit_zero)),
+        ];
+        static WIDTH_BUCKET: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["operand"], None),
+            (&["low", "b1"], None),
+            (&["high", "b2"], None),
+            (&["count"], None),
+        ];
+        static STRING_AGG: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
+            (&["val", "value"], None),
+            (&["delimiter", "sep", "separator"], None),
+        ];
+        match bare_lower {
+            "parse_ident" => Some(PARSE_IDENT),
+            "pg_input_is_valid" | "pg_input_error_info" => Some(PG_INPUT_VALID),
+            "make_date" => Some(MAKE_DATE),
+            "make_time" => Some(MAKE_TIME),
+            "make_timestamp" => Some(MAKE_TS),
+            "set_config" => Some(SET_CONFIG),
+            "jsonb_path_exists" | "jsonb_path_match" | "jsonb_path_query" | "jsonb_path_query_array"
+            | "jsonb_path_query_first" => Some(JSONPATH_FN),
+            "regexp_count" => Some(REGEXP_COUNT),
+            "regexp_substr" => Some(REGEXP_SUBSTR),
+            "regexp_instr" => Some(REGEXP_INSTR),
+            "width_bucket" => Some(WIDTH_BUCKET),
+            "string_agg" | "group_concat" => Some(STRING_AGG),
+            _ => None,
+        }
+    }
+
     fn build_table_function_plan(
         &self,
         lower_name: String,
@@ -4604,6 +5139,7 @@ impl<'a> Planner<'a> {
                 | "jsonb_each"
                 | "jsonb_each_text"
                 | "jsonb_path_query"
+                | "pg_input_error_info"
                 | "__hdb_json_table"
                 | "json_table"
         ) || crate::sql::branch_diff_functions::is_branch_diff_function(&lower)
@@ -4615,6 +5151,13 @@ impl<'a> Planner<'a> {
                     || matches!(
                         meta.return_shape,
                         super::procedural::meta::RoutineReturnShape::CompositeOut(_)
+                    )
+                    || matches!(
+                        meta.return_shape,
+                        super::procedural::meta::RoutineReturnShape::CompositeType(ref tbl_name)
+                            if crate::sql::sequences::current_engine().is_some_and(|eng| {
+                                super::procedural::srf::resolve_composite_or_relation_columns(&eng, tbl_name).is_some()
+                            })
                     )
             })
     }
@@ -4778,6 +5321,7 @@ impl<'a> Planner<'a> {
         match lower.rsplit_once('.') {
             Some((_, "pg_listening_channels")) => "pg_listening_channels".to_string(),
             Some(("pg_catalog", "jsonb_path_query")) => "jsonb_path_query".to_string(),
+            Some(("pg_catalog", "pg_input_error_info")) => "pg_input_error_info".to_string(),
             _ => lower,
         }
     }
@@ -5093,8 +5637,9 @@ impl<'a> Planner<'a> {
                 // Extract alias if present
                 let table_alias = alias.as_ref().map(|a| Self::normalize_ident(&a.name));
 
+                let only_hint = super::partition::is_only_hint(with_hints);
                 // A partitioned table is read through its partitions (`ONLY`: not).
-                if let Some(catalog) = self.catalog.filter(|_| !super::partition::is_only_hint(with_hints)) {
+                if let Some(catalog) = self.catalog.filter(|_| !only_hint) {
                     let known_as = || {
                         table_alias
                             .clone()
@@ -5110,6 +5655,20 @@ impl<'a> Planner<'a> {
                         stamp,
                     )? {
                         return Ok(*plan);
+                    }
+                }
+
+                if let Some(catalog) = self.catalog {
+                    let alias_name = table_alias.as_deref().unwrap_or(&table_name);
+                    if let Some(expanded) = crate::inherits_rules_exec::expand_table_scan_rule_or_inherits(
+                        self,
+                        catalog,
+                        &table_name,
+                        alias_name,
+                        only_hint,
+                        &as_of,
+                    )? {
+                        return Ok(expanded);
                     }
                 }
 
@@ -5402,6 +5961,85 @@ impl<'a> Planner<'a> {
     /// Extract a meaningful alias from an expression
     /// Falls back to col_{index} if no meaningful name can be extracted
     #[allow(clippy::self_only_used_in_recursion)]
+    fn unwrap_nested_expr(mut expr: &Expr) -> &Expr {
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        expr
+    }
+
+    fn cast_preserves_inner_name(expr: &Expr) -> bool {
+        match Self::unwrap_nested_expr(expr) {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Function(_) => true,
+            Expr::Cast { expr: inner, .. } => Self::cast_preserves_inner_name(inner),
+            _ => false,
+        }
+    }
+
+    fn pg_cast_column_name(data_type: &SqlDataType) -> String {
+        match data_type {
+            SqlDataType::Boolean | SqlDataType::Bool => "bool".to_string(),
+            SqlDataType::SmallInt(_) | SqlDataType::Int2(_) | SqlDataType::Int16 => "int2".to_string(),
+            SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) | SqlDataType::Int32 => {
+                "int4".to_string()
+            }
+            SqlDataType::BigInt(_) | SqlDataType::Int8(_) | SqlDataType::Int64 => "int8".to_string(),
+            SqlDataType::Real | SqlDataType::Float4 | SqlDataType::Float32 => "float4".to_string(),
+            SqlDataType::Float(_)
+            | SqlDataType::Float8
+            | SqlDataType::Float64
+            | SqlDataType::Double
+            | SqlDataType::DoublePrecision => "float8".to_string(),
+            SqlDataType::Numeric(_) | SqlDataType::Decimal(_) | SqlDataType::Dec(_) => "numeric".to_string(),
+            SqlDataType::Text
+            | SqlDataType::Clob(_)
+            | SqlDataType::CharacterLargeObject(_)
+            | SqlDataType::CharLargeObject(_)
+            | SqlDataType::TinyText
+            | SqlDataType::MediumText
+            | SqlDataType::LongText => "text".to_string(),
+            SqlDataType::Varchar(_) | SqlDataType::CharacterVarying(_) | SqlDataType::CharVarying(_) | SqlDataType::Nvarchar(_) => "varchar".to_string(),
+            SqlDataType::Char(_) | SqlDataType::Character(_) => "bpchar".to_string(),
+            SqlDataType::Bytea | SqlDataType::Blob(_) | SqlDataType::TinyBlob | SqlDataType::MediumBlob | SqlDataType::LongBlob | SqlDataType::Binary(_) | SqlDataType::Varbinary(_) => "bytea".to_string(),
+            SqlDataType::Date => "date".to_string(),
+            SqlDataType::Time(_, sqlparser::ast::TimezoneInfo::Tz | sqlparser::ast::TimezoneInfo::WithTimeZone) => "timetz".to_string(),
+            SqlDataType::Time(_, _) => "time".to_string(),
+            SqlDataType::Timestamp(_, sqlparser::ast::TimezoneInfo::Tz | sqlparser::ast::TimezoneInfo::WithTimeZone) => "timestamptz".to_string(),
+            SqlDataType::Timestamp(_, _) | SqlDataType::Datetime(_) => "timestamp".to_string(),
+            SqlDataType::Interval => "interval".to_string(),
+            SqlDataType::Uuid => "uuid".to_string(),
+            SqlDataType::JSON => "json".to_string(),
+            SqlDataType::JSONB => "jsonb".to_string(),
+            SqlDataType::Bit(_) => "bit".to_string(),
+            SqlDataType::BitVarying(_) => "varbit".to_string(),
+            SqlDataType::Regclass => "regclass".to_string(),
+            SqlDataType::Array(inner) => match inner {
+                sqlparser::ast::ArrayElemTypeDef::SquareBracket(dt, _)
+                | sqlparser::ast::ArrayElemTypeDef::AngleBracket(dt)
+                | sqlparser::ast::ArrayElemTypeDef::Parenthesis(dt) => Self::pg_cast_column_name(dt),
+                sqlparser::ast::ArrayElemTypeDef::None => "text".to_string(),
+            },
+            SqlDataType::Custom(obj, _) => {
+                let raw = obj.to_string();
+                let bare = raw.trim().strip_prefix("pg_catalog.").unwrap_or(raw.trim());
+                let unquoted = bare.trim_matches('"').to_ascii_lowercase();
+                match unquoted.as_str() {
+                    "boolean" => "bool".to_string(),
+                    "integer" | "int" => "int4".to_string(),
+                    "bigint" => "int8".to_string(),
+                    "smallint" => "int2".to_string(),
+                    "real" => "float4".to_string(),
+                    "double precision" => "float8".to_string(),
+                    "decimal" => "numeric".to_string(),
+                    "character" => "bpchar".to_string(),
+                    "character varying" => "varchar".to_string(),
+                    other => other.to_string(),
+                }
+            }
+            _ => "?column?".to_string(),
+        }
+    }
+
     fn extract_expr_alias(&self, expr: &Expr, index: usize) -> String {
         match expr {
             // Simple column reference: use column name
@@ -5435,8 +6073,15 @@ impl<'a> Planner<'a> {
                 let right_name = self.extract_expr_alias(right, 0);
                 format!("{} {} {}", left_name, op, right_name)
             }
-            // Cast: use inner expression name
-            Expr::Cast { expr: inner, .. } => self.extract_expr_alias(inner, index),
+            // Cast: preserve column/function names (FigureColnameInternal), else PG cast typname
+            Expr::Cast { expr: inner, data_type, .. } => {
+                if Self::cast_preserves_inner_name(inner) {
+                    self.extract_expr_alias(inner, index)
+                } else {
+                    Self::pg_cast_column_name(data_type)
+                }
+            }
+            Expr::TypedString { data_type, .. } => Self::pg_cast_column_name(data_type),
             // Unary expressions
             Expr::UnaryOp { expr: inner, op } => {
                 let inner_name = self.extract_expr_alias(inner, index);
@@ -5455,10 +6100,10 @@ impl<'a> Planner<'a> {
                 }
                 sqlparser::ast::Value::Boolean(b) => b.to_string(),
                 sqlparser::ast::Value::Null => "NULL".to_string(),
-                _ => format!("col_{}", index),
+                _ => "?column?".to_string(),
             },
             // Default fallback
-            _ => format!("col_{}", index),
+            _ => "?column?".to_string(),
         }
     }
 
@@ -5614,7 +6259,7 @@ impl<'a> Planner<'a> {
                 // Sort went above with a key that is not there. Over an
                 // aggregate an output alias is the Project's own expression
                 // (`agg_0`), so name it by that and sort below.
-                if matches!(*input, LogicalPlan::Aggregate { .. }) {
+                if matches!(*input, LogicalPlan::Aggregate { .. }) || distinct_on.is_some() {
                     let below: Vec<LogicalExpr> = exprs
                         .iter()
                         .map(|key| Self::sort_key_below_projection(key, &project_exprs, &aliases, &input_schema))
@@ -5688,6 +6333,40 @@ impl<'a> Planner<'a> {
             }
             _ => key.clone(),
         }
+    }
+
+    /// Rewrite bare `SELECT` output-alias references inside a `DISTINCT ON (...)`
+    /// expression to the underlying `project_exprs` expression whenever the bare
+    /// name does not resolve against `input_schema`.
+    fn rewrite_distinct_on_below_projection(
+        expr: LogicalExpr,
+        project_exprs: &[LogicalExpr],
+        aliases: &[String],
+        input_schema: &Schema,
+    ) -> LogicalExpr {
+        crate::sql::evaluator::map_column_refs(expr, &mut |table, name| {
+            let candidate = LogicalExpr::Column {
+                table: table.clone(),
+                name: name.clone(),
+            };
+            if table.is_none() && !Self::expr_resolves_against_schema(&candidate, input_schema) {
+                let mut exact = project_exprs
+                    .iter()
+                    .zip(aliases)
+                    .filter(|(_, alias)| alias.as_str() == name.as_str());
+                if let (Some((target, _)), None) = (exact.next(), exact.next()) {
+                    return target.clone();
+                }
+                let mut icase = project_exprs
+                    .iter()
+                    .zip(aliases)
+                    .filter(|(_, alias)| alias.eq_ignore_ascii_case(&name));
+                if let (Some((target, _)), None) = (icase.next(), icase.next()) {
+                    return target.clone();
+                }
+            }
+            candidate
+        })
     }
 
     /// The key that puts NULLs where an explicit `NULLS FIRST` / `NULLS LAST`
@@ -6114,36 +6793,17 @@ impl<'a> Planner<'a> {
                 };
 
                 if let Some(fun) = aggr_fun {
+                    let fun_name_str = func.name.to_string();
                     // Extract args and distinct from FunctionArguments enum
                     let (args, distinct, order_marker) = match &func.args {
                         sqlparser::ast::FunctionArguments::List(arg_list) => {
-                            let args: Result<Vec<_>> = arg_list
-                                .args
-                                .iter()
-                                .map(|arg| {
-                                    match arg {
-                                        sqlparser::ast::FunctionArg::Unnamed(func_arg_expr) => {
-                                            match func_arg_expr {
-                                                sqlparser::ast::FunctionArgExpr::Expr(expr) => {
-                                                    self.expr_to_logical(&expr)
-                                                }
-                                                sqlparser::ast::FunctionArgExpr::Wildcard => {
-                                                    // COUNT(*) uses Wildcard
-                                                    Ok(LogicalExpr::Wildcard)
-                                                }
-                                                _ => Err(Error::query_execution("Complex function args not supported")),
-                                            }
-                                        }
-                                        _ => Err(Error::query_execution("Named function args not supported")),
-                                    }
-                                })
-                                .collect();
+                            let args = self.resolve_function_args_list(&fun_name_str, &arg_list.args, true, false)?;
                             let distinct = matches!(
                                 arg_list.duplicate_treatment,
                                 Some(sqlparser::ast::DuplicateTreatment::Distinct)
                             );
                             let order_marker = self.aggregate_order_by_marker(arg_list)?;
-                            (args?, distinct, order_marker)
+                            (args, distinct, order_marker)
                         }
                         _ => (vec![], false, None),
                     };
@@ -6262,20 +6922,10 @@ impl<'a> Planner<'a> {
     /// Parse STRING_AGG(value, delimiter) aggregate function
     fn parse_string_agg(&self, func: &sqlparser::ast::Function) -> Result<Option<LogicalExpr>> {
         // Extract args from function
+        let fun_name_str = func.name.to_string();
         let args = match &func.args {
             sqlparser::ast::FunctionArguments::List(arg_list) => {
-                let parsed_args: Result<Vec<_>> = arg_list
-                    .args
-                    .iter()
-                    .map(|arg| match arg {
-                        sqlparser::ast::FunctionArg::Unnamed(func_arg_expr) => match func_arg_expr {
-                            sqlparser::ast::FunctionArgExpr::Expr(expr) => self.expr_to_logical(&expr),
-                            _ => Err(Error::query_execution("STRING_AGG requires value expressions")),
-                        },
-                        _ => Err(Error::query_execution("Named function args not supported")),
-                    })
-                    .collect();
-                parsed_args?
+                self.resolve_function_args_list(&fun_name_str, &arg_list.args, false, false)?
             }
             _ => return Err(Error::query_execution("STRING_AGG requires arguments")),
         };
@@ -6902,6 +7552,48 @@ impl<'a> Planner<'a> {
             }
 
             Expr::BinaryOp { left, op, right } => {
+                if matches!(op, SqlBinaryOp::AtQuestion) {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "jsonb_path_exists".to_string(),
+                        args: vec![self.expr_to_logical(left)?, self.expr_to_logical(right)?],
+                    });
+                }
+                let custom_pg_sym: Option<&str> = match op {
+                    SqlBinaryOp::PGStartsWith => Some("^@"),
+                    SqlBinaryOp::HashMinus => Some("#-"),
+                    SqlBinaryOp::AtQuestion => Some("@?"),
+                    SqlBinaryOp::BitwiseAnd => Some("&"),
+                    SqlBinaryOp::BitwiseOr => Some("|"),
+                    SqlBinaryOp::BitwiseXor | SqlBinaryOp::PGBitwiseXor => Some("#"),
+                    SqlBinaryOp::PGBitwiseShiftLeft => Some("<<"),
+                    SqlBinaryOp::PGBitwiseShiftRight => Some(">>"),
+                    SqlBinaryOp::PGExp => Some("^"),
+                    SqlBinaryOp::PGOverlap => Some("&&"),
+                    SqlBinaryOp::PGCustomBinaryOperator(parts) => {
+                        let sym = parts.last().map(String::as_str).unwrap_or("");
+                        if !sym.is_empty() && !matches!(sym, "<->" | "<=>" | "<#>") {
+                            Some(sym)
+                        } else {
+                            None
+                        }
+                    }
+                    SqlBinaryOp::Custom(op_str)
+                        if !matches!(op_str.as_str(), "<->" | "<=>" | "<#>") =>
+                    {
+                        Some(op_str.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(op_sym) = custom_pg_sym {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__pg_op".to_string(),
+                        args: vec![
+                            LogicalExpr::Literal(Value::String(op_sym.to_string())),
+                            self.expr_to_logical(left)?,
+                            self.expr_to_logical(right)?,
+                        ],
+                    });
+                }
                 let logical_op = self.sql_binary_op_to_logical(op)?;
                 let is_cmp = matches!(
                     logical_op,
@@ -6943,6 +7635,36 @@ impl<'a> Planner<'a> {
 
             Expr::UnaryOp { op, expr } => {
                 let logical_expr = self.expr_to_logical(expr)?;
+                match op {
+                    SqlUnaryOp::PGSquareRoot => {
+                        return Ok(LogicalExpr::ScalarFunction {
+                            fun: "sqrt".to_string(),
+                            args: vec![logical_expr],
+                        });
+                    }
+                    SqlUnaryOp::PGCubeRoot => {
+                        return Ok(LogicalExpr::ScalarFunction {
+                            fun: "cbrt".to_string(),
+                            args: vec![logical_expr],
+                        });
+                    }
+                    SqlUnaryOp::PGAbs => {
+                        return Ok(LogicalExpr::ScalarFunction {
+                            fun: "abs".to_string(),
+                            args: vec![logical_expr],
+                        });
+                    }
+                    SqlUnaryOp::PGBitwiseNot => {
+                        return Ok(LogicalExpr::ScalarFunction {
+                            fun: "__pg_unary_op".to_string(),
+                            args: vec![
+                                LogicalExpr::Literal(Value::String("~".to_string())),
+                                logical_expr,
+                            ],
+                        });
+                    }
+                    _ => {}
+                }
                 let logical_op = self.sql_unary_op_to_logical(op)?;
 
                 Ok(LogicalExpr::UnaryExpr {
@@ -6997,6 +7719,16 @@ impl<'a> Planner<'a> {
                 right: Box::new(self.expr_to_logical(right)?),
             }),
 
+            // Parenthesized expressions: (expr) -> unwrap and recurse
+            Expr::Nested(inner) => self.expr_to_logical(inner),
+
+            _ => self.expr_to_logical_cold(expr),
+        }
+    }
+
+    #[inline(never)]
+    fn expr_to_logical_cold(&self, expr: &Expr) -> Result<LogicalExpr> {
+        match expr {
             Expr::Like {
                 negated,
                 any,
@@ -7188,6 +7920,25 @@ impl<'a> Planner<'a> {
 
                 // Otherwise treat as scalar function
                 let fn_name_norm = Self::normalize_object_name(&func.name);
+                if fn_name_norm.eq_ignore_ascii_case("row") {
+                    let args = match &func.args {
+                        sqlparser::ast::FunctionArguments::List(arg_list) => arg_list
+                            .args
+                            .iter()
+                            .map(|arg| match arg {
+                                sqlparser::ast::FunctionArg::Unnamed(
+                                    sqlparser::ast::FunctionArgExpr::Expr(expr),
+                                ) => self.expr_to_logical(expr),
+                                _ => Err(Error::query_execution("Complex ROW() argument not supported")),
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                        _ => Vec::new(),
+                    };
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__pg_row".to_string(),
+                        args,
+                    });
+                }
                 let args = match &func.args {
                     sqlparser::ast::FunctionArguments::List(arg_list) => {
                         let has_named = arg_list
@@ -7224,25 +7975,7 @@ impl<'a> Planner<'a> {
                         } else {
                             let fun_name_str = func.name.to_string();
                             let shard_own_typed = crate::shard::hash::takes_own_typed_variadic(&fun_name_str);
-                            let args: Result<Vec<_>> = arg_list
-                                .args
-                                .iter()
-                                .map(|arg| match arg {
-                                    sqlparser::ast::FunctionArg::Unnamed(func_arg_expr) => match func_arg_expr {
-                                        sqlparser::ast::FunctionArgExpr::Expr(expr) => {
-                                            if shard_own_typed {
-                                                if let Some(lit) = crate::shard::hash::lower_untyped_decimal_arg(expr) {
-                                                    return Ok(lit);
-                                                }
-                                            }
-                                            self.expr_to_logical(expr)
-                                        }
-                                        _ => Err(Error::query_execution("Complex function args not supported")),
-                                    },
-                                    _ => Err(Error::query_execution("Named function args not supported")),
-                                })
-                                .collect();
-                            args?
+                            self.resolve_function_args_list(&fun_name_str, &arg_list.args, false, shard_own_typed)?
                         }
                     }
                     _ => vec![],
@@ -7285,33 +8018,117 @@ impl<'a> Planner<'a> {
                         .collect();
                     Ok(LogicalExpr::Literal(Value::Vector(elements?)))
                 } else {
-                    // General array - convert each element to a Value
-                    let elements: Result<Vec<Value>> = elem
-                        .iter()
-                        .map(|e| match e {
+                    // General array - try literal fast-path first, fall back to runtime
+                    // `__hdb_array(...)` for expressions like `ARRAY[int4multirange(...)]`.
+                    let mut literal_elems = Vec::with_capacity(elem.len());
+                    let mut all_literals = true;
+                    for e in elem {
+                        match e {
                             Expr::Value(sqlparser::ast::Value::Number(n, _)) => {
                                 if let Ok(i) = n.parse::<i32>() {
-                                    Ok(Value::Int4(i))
+                                    literal_elems.push(Value::Int4(i));
                                 } else if let Ok(f) = n.parse::<f64>() {
-                                    Ok(Value::Float8(f))
+                                    literal_elems.push(Value::Float8(f));
                                 } else {
-                                    Err(Error::query_execution(format!("Invalid array element: {}", n)))
+                                    return Err(Error::query_execution(format!("Invalid array element: {}", n)));
                                 }
                             }
                             Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
-                                Ok(Value::String(Self::repair_sqlparser_string(s)))
+                                literal_elems.push(Value::String(Self::repair_sqlparser_string(s)));
                             }
-                            Expr::Value(sqlparser::ast::Value::Boolean(b)) => Ok(Value::Boolean(*b)),
-                            Expr::Value(sqlparser::ast::Value::Null) => Ok(Value::Null),
-                            _ => Err(Error::query_execution("Unsupported array element type")),
+                            Expr::Value(sqlparser::ast::Value::Boolean(b)) => literal_elems.push(Value::Boolean(*b)),
+                            Expr::Value(sqlparser::ast::Value::Null) => literal_elems.push(Value::Null),
+                            _ => {
+                                all_literals = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_literals {
+                        Ok(LogicalExpr::Literal(Value::Array(literal_elems)))
+                    } else {
+                        let args: Result<Vec<LogicalExpr>> = elem.iter().map(|e| self.expr_to_logical(e)).collect();
+                        Ok(LogicalExpr::ScalarFunction {
+                            fun: "__hdb_array".to_string(),
+                            args: args?,
                         })
-                        .collect();
-                    Ok(LogicalExpr::Literal(Value::Array(elements?)))
+                    }
                 }
             }
 
-            // CAST expressions: CAST(expr AS type) or expr::type
+            // Cast/TypedString for PostgreSQL 1-byte internal `"char"` type.
             Expr::Cast { expr, data_type, .. } => {
+                if let SqlDataType::Custom(name, mods) = data_type {
+                    if mods.is_empty() {
+                        let raw_name = name.to_string();
+                        if raw_name.trim().strip_prefix("pg_catalog.").unwrap_or(raw_name.trim()) == "\"char\"" {
+                            let logical_expr = self.expr_to_logical(expr)?;
+                            return Ok(LogicalExpr::ScalarFunction {
+                                fun: "__pg_internal_char".to_string(),
+                                args: vec![logical_expr],
+                            });
+                        }
+                        if let Some(fields) = self.resolve_sql_composite_fields(&raw_name) {
+                            let mut cur = expr.as_ref();
+                            while let Expr::Nested(inner) = cur {
+                                cur = inner.as_ref();
+                            }
+                            let row_items: Option<Vec<&Expr>> = match cur {
+                                Expr::Tuple(items) => Some(items.iter().collect()),
+                                Expr::Function(f)
+                                    if Self::normalize_object_name(&f.name).eq_ignore_ascii_case("row") =>
+                                {
+                                    match &f.args {
+                                        sqlparser::ast::FunctionArguments::List(arg_list) => {
+                                            let mut items = Vec::with_capacity(arg_list.args.len());
+                                            let mut all_unnamed = true;
+                                            for a in &arg_list.args {
+                                                if let sqlparser::ast::FunctionArg::Unnamed(
+                                                    sqlparser::ast::FunctionArgExpr::Expr(e),
+                                                ) = a
+                                                {
+                                                    items.push(e);
+                                                } else {
+                                                    all_unnamed = false;
+                                                    break;
+                                                }
+                                            }
+                                            all_unnamed.then_some(items)
+                                        }
+                                        _ => Some(Vec::new()),
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(items) = row_items {
+                                if items.len() != fields.len() {
+                                    return Err(Error::query_execution(format!(
+                                        "cannot cast tuple with {} elements to composite type \"{}\" with {} attributes",
+                                        items.len(),
+                                        raw_name,
+                                        fields.len()
+                                    )));
+                                }
+                                let mut lowered = Vec::with_capacity(items.len());
+                                for (item, (_, field_dt)) in items.into_iter().zip(fields.iter()) {
+                                    let le = self.expr_to_logical(item)?;
+                                    if *field_dt != DataType::Text {
+                                        lowered.push(LogicalExpr::Cast {
+                                            expr: Box::new(le),
+                                            data_type: field_dt.clone(),
+                                        });
+                                    } else {
+                                        lowered.push(le);
+                                    }
+                                }
+                                return Ok(LogicalExpr::ScalarFunction {
+                                    fun: "__pg_row".to_string(),
+                                    args: lowered,
+                                });
+                            }
+                        }
+                    }
+                }
                 let logical_expr = self.expr_to_logical(expr)?;
                 // ada-core compat: pgvector accepts the bare `'[1,2,3]'::vector`
                 // form (no dimension) and infers the dimension from the literal.
@@ -7355,6 +8172,9 @@ impl<'a> Planner<'a> {
                             data_type: target_type,
                         });
                     }
+                }
+                if let Some(wrapped) = self.wrap_domain_cast_if_registered(data_type, logical_expr.clone())? {
+                    return Ok(wrapped);
                 }
                 Ok(LogicalExpr::Cast {
                     expr: Box::new(logical_expr),
@@ -7503,9 +8323,6 @@ impl<'a> Planner<'a> {
                 })
             }
 
-            // Parenthesized expressions: (expr) → unwrap and recurse
-            Expr::Nested(inner) => self.expr_to_logical(inner),
-
             // EXTRACT(<field> FROM <expr>) — lower to a scalar function
             // call `__extract_<field>(expr)`. The evaluator has dedicated
             // handlers for each field and returns the same type as
@@ -7525,11 +8342,21 @@ impl<'a> Planner<'a> {
             // Lower to a CAST so the evaluator's existing coercion
             // machinery handles the parse.
             Expr::TypedString { data_type, value } => {
+                if matches!(data_type, sqlparser::ast::DataType::Custom(name, mods) if mods.is_empty() && name.to_string().trim().strip_prefix("pg_catalog.").unwrap_or(name.to_string().trim()) == "\"char\"") {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__pg_internal_char".to_string(),
+                        args: vec![LogicalExpr::Literal(Value::String(value.clone()))],
+                    });
+                }
                 let dt = self.sql_data_type_to_data_type(data_type)?;
-                Ok(LogicalExpr::Cast {
+                let base_cast = LogicalExpr::Cast {
                     expr: Box::new(LogicalExpr::Literal(Value::String(value.clone()))),
                     data_type: dt,
-                })
+                };
+                if let Some(wrapped) = self.wrap_domain_cast_if_registered(data_type, LogicalExpr::Literal(Value::String(value.clone())))? {
+                    return Ok(wrapped);
+                }
+                Ok(base_cast)
             }
 
             // Quirk D from the dashboard cutover: SQL-standard
@@ -7592,10 +8419,189 @@ impl<'a> Planner<'a> {
                 args: vec![self.expr_to_logical(inner)?],
             }),
 
+            Expr::Collate { expr, collation } => Ok(LogicalExpr::ScalarFunction {
+                fun: "__pg_collate".to_string(),
+                args: vec![
+                    self.expr_to_logical(expr)?,
+                    LogicalExpr::Literal(Value::String(collation.to_string())),
+                ],
+            }),
+            Expr::AtTimeZone { timestamp, time_zone } => Ok(LogicalExpr::ScalarFunction {
+                fun: "__pg_at_time_zone".to_string(),
+                args: vec![
+                    self.expr_to_logical(timestamp)?,
+                    self.expr_to_logical(time_zone)?,
+                ],
+            }),
+            Expr::Overlay {
+                expr,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                let mut args = vec![
+                    self.expr_to_logical(expr)?,
+                    self.expr_to_logical(overlay_what)?,
+                    self.expr_to_logical(overlay_from)?,
+                ];
+                if let Some(count) = overlay_for {
+                    args.push(self.expr_to_logical(count)?);
+                }
+                Ok(LogicalExpr::ScalarFunction {
+                    fun: "__pg_overlay".to_string(),
+                    args,
+                })
+            }
+            Expr::Position { expr, r#in } => Ok(LogicalExpr::ScalarFunction {
+                fun: "strpos".to_string(),
+                args: vec![self.expr_to_logical(r#in)?, self.expr_to_logical(expr)?],
+            }),
+            Expr::CompositeAccess { expr: inner, key } => {
+                let row_logical = self.expr_to_logical(inner)?;
+                let key_norm = Self::normalize_ident(key);
+                if let Some(fields) = self.infer_composite_fields_of_expr(inner) {
+                    let Some((idx, (_, field_dt))) = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (fname, _))| fname.eq_ignore_ascii_case(&key_norm))
+                    else {
+                        return Err(Error::sql_state(
+                            "42703",
+                            format!("column \"{}\" not found in composite type", key_norm),
+                        ));
+                    };
+                    let extract = LogicalExpr::ScalarFunction {
+                        fun: "__pg_composite_field_idx".to_string(),
+                        args: vec![row_logical, LogicalExpr::Literal(Value::Int8(idx as i64))],
+                    };
+                    if *field_dt != DataType::Text {
+                        Ok(LogicalExpr::Cast {
+                            expr: Box::new(extract),
+                            data_type: field_dt.clone(),
+                        })
+                    } else {
+                        Ok(extract)
+                    }
+                } else {
+                    Ok(LogicalExpr::ScalarFunction {
+                        fun: "__pg_composite_field_name".to_string(),
+                        args: vec![row_logical, LogicalExpr::Literal(Value::String(key_norm))],
+                    })
+                }
+            }
+
             _ => Err(Error::query_execution(format!(
                 "Expression not yet supported: {:?}",
                 expr
             ))),
+        }
+    }
+
+    fn resolve_sql_composite_fields(&self, raw_type_name: &str) -> Option<Vec<(String, DataType)>> {
+        let catalog = self.catalog?;
+        let cleaned = raw_type_name.trim().trim_matches('"');
+        let lookup = Self::dealias_schema(cleaned).unwrap_or_else(|| {
+            cleaned
+                .strip_prefix("public.")
+                .or_else(|| cleaned.strip_prefix("PUBLIC."))
+                .unwrap_or(cleaned)
+                .to_ascii_lowercase()
+        });
+        crate::sql::procedural::srf::resolve_composite_or_relation_columns(catalog.storage(), &lookup)
+    }
+
+    fn resolve_scoped_column_composite_type(&self, expr: &Expr) -> Option<Vec<(String, DataType)>> {
+        let catalog = self.catalog?;
+        let (qualifier, col_name) = match expr {
+            Expr::Identifier(id) => (None, Self::normalize_ident(id)),
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let col = Self::normalize_ident(parts.last()?);
+                let qual = if parts.len() == 2 {
+                    Self::normalize_ident(&parts[0])
+                } else {
+                    parts[..parts.len() - 1]
+                        .iter()
+                        .map(Self::normalize_ident)
+                        .collect::<Vec<_>>()
+                        .join(".")
+                };
+                (Some(qual), col)
+            }
+            _ => return None,
+        };
+        let scopes = self.scopes.borrow();
+        let table_key = match scopes.resolve(qualifier.as_deref(), &col_name, &[]) {
+            super::scope::Resolution::Resolved { qualifier: Some(rq) } => Some(rq),
+            super::scope::Resolution::Resolved { qualifier: None } => scopes
+                .top_entries()
+                .and_then(|entries| entries.iter().find(|e| e.has_column(&col_name)))
+                .and_then(|e| e.runtime_qualifier.clone()),
+            _ => None,
+        }?;
+        let opts = catalog.get_table_options(&table_key).ok()?;
+        let comp_type = opts
+            .column_attoptions
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&col_name))
+            .and_then(|(_, attrs)| attrs.get("__composite_type"))?;
+        self.resolve_sql_composite_fields(comp_type)
+    }
+
+    fn infer_composite_fields_of_expr(&self, expr: &Expr) -> Option<Vec<(String, DataType)>> {
+        match expr {
+            Expr::Nested(inner) => self.infer_composite_fields_of_expr(inner),
+            Expr::Cast {
+                data_type: SqlDataType::Custom(name, mods),
+                ..
+            } if mods.is_empty() => self.resolve_sql_composite_fields(&name.to_string()),
+            Expr::Subscript { expr: arr, .. } => {
+                let mut cur = arr.as_ref();
+                while let Expr::Nested(inner) = cur {
+                    cur = inner.as_ref();
+                }
+                match cur {
+                    Expr::Cast {
+                        data_type:
+                            SqlDataType::Array(
+                                sqlparser::ast::ArrayElemTypeDef::SquareBracket(inner, _)
+                                | sqlparser::ast::ArrayElemTypeDef::AngleBracket(inner)
+                                | sqlparser::ast::ArrayElemTypeDef::Parenthesis(inner),
+                            ),
+                        ..
+                    } => {
+                        if let SqlDataType::Custom(name, mods) = inner.as_ref() {
+                            if mods.is_empty() {
+                                return self.resolve_sql_composite_fields(&name.to_string());
+                            }
+                        }
+                        None
+                    }
+                    Expr::Array(sqlparser::ast::Array { elem, .. }) => {
+                        elem.first().and_then(|first| self.infer_composite_fields_of_expr(first))
+                    }
+                    Expr::Identifier(_) | Expr::CompoundIdentifier(_) => self.resolve_scoped_column_composite_type(cur),
+                    Expr::Function(f) => {
+                        let fname = Self::normalize_object_name(&f.name);
+                        let (_, meta) = crate::sql::procedural::srf::lookup_user_function(&fname)?;
+                        let elem = meta.composite_array_return.as_deref()?;
+                        self.resolve_sql_composite_fields(elem)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => self.resolve_scoped_column_composite_type(expr),
+            Expr::Function(f) => {
+                let fname = Self::normalize_object_name(&f.name);
+                let (_, meta) = crate::sql::procedural::srf::lookup_user_function(&fname)?;
+                match meta.return_shape {
+                    crate::sql::procedural::meta::RoutineReturnShape::CompositeType(ref t) => {
+                        self.resolve_sql_composite_fields(t)
+                    }
+                    crate::sql::procedural::meta::RoutineReturnShape::CompositeOut(cols) => Some(cols),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -7935,8 +8941,8 @@ impl<'a> Planner<'a> {
                     )));
                 }
             } else if let Some(catalog) = self.catalog {
-                // No explicit column list - validate against table schema
-                let table_schema = catalog.get_table_schema(&table_name)?;
+                // No explicit column list - validate against table or view schema
+                let table_schema = Self::table_or_view_schema_by_key(catalog, &table_name)?;
                 if source_col_count != table_schema.columns.len() {
                     return Err(Error::query_execution(format!(
                         "INSERT ... SELECT column count mismatch: table '{}' has {} columns but SELECT returns {} columns",
@@ -8010,6 +9016,12 @@ impl<'a> Planner<'a> {
             }
         }
 
+        if let (Some(catalog), Some(orig)) = (self.catalog, self.original_sql.as_deref()) {
+            let (_parents, merged_cols) =
+                crate::inherits_rules_exec::merge_inherits_column_defs(catalog, &name, orig, column_defs)?;
+            column_defs = merged_cols;
+        }
+
         // Convert sqlparser constraints to our TableConstraint type
         let mut constraints: Vec<_> = sql_constraints
             .iter()
@@ -8064,12 +9076,12 @@ impl<'a> Planner<'a> {
                 if let SqlDataType::Custom(object_name, _) = &col.data_type {
                     let raw_name = object_name.to_string();
                     let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
+                    let col_name = Self::normalize_ident(&col.name);
                     if let Some(labels) = catalog.get_enum_labels(&lookup_name)? {
-                        let col_name = Self::normalize_ident(&col.name);
                         let expression = LogicalExpr::InList {
                             expr: Box::new(LogicalExpr::Column {
                                 table: None,
-                                name: col_name,
+                                name: col_name.clone(),
                             }),
                             list: labels
                                 .into_iter()
@@ -8077,8 +9089,13 @@ impl<'a> Planner<'a> {
                                 .collect(),
                             negated: false,
                         };
-                        constraints.push(TableConstraint::Check { name: None, expression });
+                        let check_name = format!("__hdb_enum_check__{}__{}", lookup_name.to_ascii_lowercase(), col_name);
+                        constraints.push(TableConstraint::Check {
+                            name: Some(check_name),
+                            expression,
+                        });
                     }
+                    constraints.extend(self.domain_checks_for_column(&col.data_type, &col_name)?);
                 }
             }
         }
@@ -8771,6 +9788,17 @@ impl<'a> Planner<'a> {
                         _ => {}
                     }
                 }
+                if let Ok(domain_checks) = self.domain_checks_for_column(&column_def.data_type, &normalized_column) {
+                    for check in domain_checks {
+                        if let TableConstraint::Check { name, expression } = check {
+                            extras.push(LogicalPlan::AlterTableAddCheck {
+                                table_name: table_name.clone(),
+                                constraint_name: name,
+                                expression,
+                            });
+                        }
+                    }
+                }
                 if extras.is_empty() {
                     return Ok(add);
                 }
@@ -8935,6 +9963,52 @@ impl<'a> Planner<'a> {
                 constraint_name: name.value,
                 if_exists,
             }),
+            AlterTableOperation::EnableAlwaysRule { ref name }
+            | AlterTableOperation::EnableReplicaRule { ref name }
+            | AlterTableOperation::EnableRule { ref name }
+            | AlterTableOperation::DisableRule { ref name }
+            | AlterTableOperation::EnableAlwaysTrigger { ref name }
+            | AlterTableOperation::EnableReplicaTrigger { ref name }
+            | AlterTableOperation::EnableTrigger { ref name }
+            | AlterTableOperation::DisableTrigger { ref name } => {
+                use super::pg_frontend::stmt::{PgAlterTableOp, PgUtilityDdlPlan};
+                let target_name = Self::normalize_ident(name);
+                let pg_op = match operation {
+                    AlterTableOperation::EnableAlwaysRule { .. } => PgAlterTableOp::EnableRule {
+                        mode: 'A',
+                        rule_name: target_name,
+                    },
+                    AlterTableOperation::EnableReplicaRule { .. } => PgAlterTableOp::EnableRule {
+                        mode: 'R',
+                        rule_name: target_name,
+                    },
+                    AlterTableOperation::EnableRule { .. } => PgAlterTableOp::EnableRule {
+                        mode: 'O',
+                        rule_name: target_name,
+                    },
+                    AlterTableOperation::DisableRule { .. } => PgAlterTableOp::DisableRule(target_name),
+                    AlterTableOperation::EnableAlwaysTrigger { .. } => PgAlterTableOp::EnableTrigger {
+                        mode: 'A',
+                        target: target_name,
+                    },
+                    AlterTableOperation::EnableReplicaTrigger { .. } => PgAlterTableOp::EnableTrigger {
+                        mode: 'R',
+                        target: target_name,
+                    },
+                    AlterTableOperation::EnableTrigger { .. } => PgAlterTableOp::EnableTrigger {
+                        mode: 'O',
+                        target: target_name,
+                    },
+                    AlterTableOperation::DisableTrigger { .. } => PgAlterTableOp::DisableTrigger(target_name),
+                    _ => unreachable!(),
+                };
+                Ok(LogicalPlan::PgUtilityDdl(PgUtilityDdlPlan::AlterTablePg {
+                    table_name,
+                    if_exists: false,
+                    ops: vec![pg_op],
+                    standard_alter_sql: None,
+                }))
+            }
             // No plan: SQLSTATE 0A000, the form in SQL words.
             _ => Err(super::alter_column_plan::unsupported_operation(&operation)),
         }
@@ -8955,6 +10029,19 @@ impl<'a> Planner<'a> {
         let mut primary_key = false;
         let mut unique = false;
         let mut default = None;
+
+        if let (Some(catalog), SqlDataType::Custom(object_name, _)) = (self.catalog, &col.data_type) {
+            let raw_name = object_name.to_string();
+            let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
+            if let Ok(Some(domain)) = catalog.get_domain(&lookup_name) {
+                if domain.not_null {
+                    not_null = true;
+                }
+                if let Some(def_sql) = &domain.default_sql {
+                    default = Some(self.parse_scalar_expr_sql(def_sql)?);
+                }
+            }
+        }
         // `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY` — SQL-standard
         // equivalent of SERIAL. Treat it the same: the column is
         // auto-generated if the user omits the value at INSERT time.
@@ -9039,14 +10126,18 @@ impl<'a> Planner<'a> {
     /// Convert SQL data type to internal DataType
     pub(crate) fn sql_data_type_to_data_type(&self, data_type: &SqlDataType) -> Result<DataType> {
         match data_type {
-            SqlDataType::Boolean => Ok(DataType::Boolean),
-            SqlDataType::SmallInt(_) | SqlDataType::Int2(_) => Ok(DataType::Int2),
-            SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) => Ok(DataType::Int4),
-            SqlDataType::BigInt(_) | SqlDataType::Int8(_) => Ok(DataType::Int8),
-            SqlDataType::Real => Ok(DataType::Float4), // REAL is Float4 in PostgreSQL
+            SqlDataType::Boolean | SqlDataType::Bool => Ok(DataType::Boolean),
+            SqlDataType::SmallInt(_) | SqlDataType::Int2(_) | SqlDataType::Int16 => Ok(DataType::Int2),
+            SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) | SqlDataType::Int32 => {
+                Ok(DataType::Int4)
+            }
+            SqlDataType::BigInt(_) | SqlDataType::Int8(_) | SqlDataType::Int64 => Ok(DataType::Int8),
+            SqlDataType::Real | SqlDataType::Float32 => Ok(DataType::Float4), // REAL is Float4 in PostgreSQL
             SqlDataType::Float(_) => Ok(DataType::Float8), // FLOAT(n) defaults to Float8
             SqlDataType::Float4 => Ok(DataType::Float4),
-            SqlDataType::Float8 | SqlDataType::DoublePrecision => Ok(DataType::Float8),
+            SqlDataType::Float8 | SqlDataType::Float64 | SqlDataType::Double | SqlDataType::DoublePrecision => {
+                Ok(DataType::Float8)
+            }
             SqlDataType::Varchar(char_len) => {
                 // CharacterLength can be complex, extract simple usize if possible
                 let len = char_len.as_ref().and_then(|cl| {
@@ -9086,11 +10177,14 @@ impl<'a> Planner<'a> {
                 Ok(DataType::Varchar(len))
             }
             // Character large objects map to unbounded TEXT.
-            SqlDataType::Clob(_) | SqlDataType::CharacterLargeObject(_) | SqlDataType::CharLargeObject(_) => {
-                Ok(DataType::Text)
-            }
+            SqlDataType::Clob(_)
+            | SqlDataType::CharacterLargeObject(_)
+            | SqlDataType::CharLargeObject(_)
+            | SqlDataType::TinyText
+            | SqlDataType::MediumText
+            | SqlDataType::LongText => Ok(DataType::Text),
             SqlDataType::Text => Ok(DataType::Text),
-            SqlDataType::Bytea => Ok(DataType::Bytea),
+            SqlDataType::Bytea | SqlDataType::Bytes(_) => Ok(DataType::Bytea),
             // GH#59: SQLite / MySQL spellings (the SQLite compatibility page lists
             // them as mapped): BLOB → BYTEA, DATETIME → TIMESTAMP, TINYINT →
             // SMALLINT, MEDIUMINT → INTEGER.
@@ -9127,7 +10221,7 @@ impl<'a> Planner<'a> {
                 Ok(DataType::Array(Box::new(inner)))
             }
             // Handle NUMERIC/DECIMAL types (PostgreSQL arbitrary precision decimal)
-            SqlDataType::Numeric(_) | SqlDataType::Decimal(_) => Ok(DataType::Numeric),
+            SqlDataType::Numeric(_) | SqlDataType::Decimal(_) | SqlDataType::Dec(_) => Ok(DataType::Numeric),
             // Bit / bit-varying. sqlparser exposes these as dedicated
             // variants (not Custom). Stored as TEXT carrying the
             // canonical '0'/'1' string form -- same simplification
@@ -9142,7 +10236,9 @@ impl<'a> Planner<'a> {
                     "BIGSERIAL" => Ok(DataType::Int8),   // BIGSERIAL is Int8 with auto-increment
                     "SMALLSERIAL" => Ok(DataType::Int2), // SMALLSERIAL is Int2 with auto-increment
                     "TEXT" | "VARCHAR" | "BPCHAR" | "CHAR" => Ok(DataType::Text),
-                    "INT4" | "INTEGER" | "OID" => Ok(DataType::Int4),
+                    "\"CHAR\"" => Ok(DataType::Char(1)),
+                    "XML" | "XID" | "XID8" | "CID" | "TID" => Ok(DataType::Text),
+                    "INT4" | "INTEGER" => Ok(DataType::Int4),
                     "INT8" | "BIGINT" => Ok(DataType::Int8),
                     "INT2" | "SMALLINT" => Ok(DataType::Int2),
                     "BOOL" | "BOOLEAN" => Ok(DataType::Boolean),
@@ -9171,17 +10267,7 @@ impl<'a> Planner<'a> {
                     // this function: no 63-byte truncation enforcement in
                     // this first pass.
                     "NAME" => Ok(DataType::Text),
-                    // Geometric POINT type (and, by the same Stage-1
-                    // simplification, PATH used by fixtures like `road`).
-                    // Stage 1 (this fix): round-trip through Nano's
-                    // canonical `(x,y)` textual form as TEXT so CREATE
-                    // TABLE POINT_TBL/person/road succeed and unblock
-                    // the large set of downstream fixture-dependent
-                    // files. Stage 2 (fast-follow, not in this pass):
-                    // a real DataType::Point with (f64,f64) storage and
-                    // operator support (`<->` etc), mirroring how
-                    // DataType::Vector(usize) was added.
-                    "POINT" | "PATH" => Ok(DataType::Text),
+                    // Wave 3 geometry types (`POINT`, `PATH`, etc. handled via `parse_wave3_pg_data_type` below).
                     // `VARBIT` — the SQL-standard alias for BIT VARYING.
                     // sqlparser 0.53 dispatches `BIT VARYING` to the dedicated
                     // `SqlDataType::BitVarying` variant (mapped to Text above),
@@ -9229,6 +10315,9 @@ impl<'a> Planner<'a> {
                     // through to format_type, which is what we want.
                     "REGTYPE" | "REGCLASS" | "REGROLE" | "REGNAMESPACE" | "REGOPER" | "REGOPERATOR" | "REGPROC"
                     | "REGPROCEDURE" | "REGCONFIG" | "REGDICTIONARY" => Ok(DataType::Text),
+                    other if Self::parse_wave3_pg_data_type_inner(other).is_some() => {
+                        Ok(Self::parse_wave3_pg_data_type_inner(other).unwrap_or(DataType::Text))
+                    }
                     _ => {
                         // KanttBan #20 (v3.31.0): unknown custom type
                         // might be a user-defined enum. Check the
@@ -9242,6 +10331,18 @@ impl<'a> Planner<'a> {
                             let raw_name = object_name.to_string();
                             let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
                             if catalog.enum_type_exists(&lookup_name)? {
+                                return Ok(DataType::Text);
+                            }
+                            if let Some(domain) = catalog.get_domain(&lookup_name)? {
+                                return Ok(domain.base_type);
+                            }
+                            if let Some(ut) = catalog.get_user_type(&lookup_name)? {
+                                return Ok(match ut.kind {
+                                    crate::storage::pg_objects::UserTypeKind::Composite { .. } => DataType::Text,
+                                    _ => DataType::Text,
+                                });
+                            }
+                            if catalog.table_exists(&lookup_name)? {
                                 return Ok(DataType::Text);
                             }
                         }
@@ -9636,11 +10737,16 @@ impl<'a> Planner<'a> {
 
         // The target's generated columns follow the columns they read.
         let assignments = crate::generated_columns::finish_update_assignments(self.catalog, &table_name, assignments?)?;
+        let only = self
+            .original_sql
+            .as_deref()
+            .is_some_and(crate::sql::Parser::has_dml_only);
         Ok(LogicalPlan::Update {
             table_name,
             assignments,
             selection,
             returning,
+            only,
         })
     }
 
@@ -9658,7 +10764,7 @@ impl<'a> Planner<'a> {
         let Some(catalog) = self.catalog else {
             return Ok(LogicalExpr::DefaultValue);
         };
-        let Ok(schema) = catalog.get_table_schema(table_name) else {
+        let Ok(schema) = Self::table_or_view_schema_by_key(catalog, table_name) else {
             return Ok(LogicalExpr::DefaultValue);
         };
         let column = schema
@@ -10229,10 +11335,15 @@ impl<'a> Planner<'a> {
             None
         };
 
+        let only = self
+            .original_sql
+            .as_deref()
+            .is_some_and(crate::sql::Parser::has_dml_only);
         Ok(LogicalPlan::Delete {
             table_name,
             selection,
             returning,
+            only,
         })
     }
 
@@ -10328,12 +11439,17 @@ impl<'a> Planner<'a> {
                 // TriggerReferencing has refer_type (OLD/NEW), is_table flag, and transition_relation_name
                 // transition_relation_name is an ObjectName - use it directly or provide default
                 let alias = {
-                    let name_str = r.transition_relation_name.to_string();
+                    let name_str = r
+                        .transition_relation_name
+                        .0
+                        .last()
+                        .map(Self::normalize_ident)
+                        .unwrap_or_else(|| r.transition_relation_name.to_string().to_ascii_lowercase());
                     if name_str.is_empty() {
                         if r.refer_type == sqlparser::ast::TriggerReferencingType::OldTable {
-                            "OLD".to_string()
+                            "old".to_string()
                         } else {
-                            "NEW".to_string()
+                            "new".to_string()
                         }
                     } else {
                         name_str
@@ -10384,20 +11500,26 @@ impl<'a> Planner<'a> {
         }
 
         // Parse DEFERRABLE characteristics
-        let trigger_characteristics = characteristics
-            .as_ref()
-            .map(|c| {
-                let deferrable = c.deferrable.unwrap_or(false);
+        let trigger_characteristics = match characteristics.as_ref() {
+            Some(c) => {
                 let initially_deferred = c
                     .initially
                     .map(|i| matches!(i, sqlparser::ast::DeferrableInitial::Deferred))
                     .unwrap_or(false);
+                if c.deferrable == Some(false) && initially_deferred {
+                    return Err(Error::sql_state(
+                        "42601",
+                        "trigger cannot be NOT DEFERRABLE and INITIALLY DEFERRED",
+                    ));
+                }
+                let deferrable = c.deferrable.unwrap_or(false) || initially_deferred;
                 TriggerCharacteristics {
                     deferrable,
                     initially_deferred,
                 }
-            })
-            .unwrap_or_default();
+            }
+            None => TriggerCharacteristics::default(),
+        };
 
         // Parse trigger body
         // For now, we'll store the exec_body as a placeholder
@@ -10588,6 +11710,257 @@ fn regtype_label_to_oid(label: &str) -> i32 {
         "uuid" => 2950,
         "jsonb" => 3802,
         _ => 0,
+    }
+}
+
+impl Planner<'_> {
+    fn resolve_table_str(&self, raw: &str) -> String {
+        let on = Self::partition_object_name(raw)
+            .unwrap_or_else(|| sqlparser::ast::ObjectName(vec![sqlparser::ast::Ident::new(raw)]));
+        self.resolve_table_ref(&on)
+    }
+
+    fn plan_pg_utility_ddl(&self, mut pg_plan: super::pg_frontend::stmt::PgUtilityDdlPlan) -> Result<LogicalPlan> {
+        use super::pg_frontend::stmt::{PgAlterTableOp, PgUtilityDdlPlan as Pg};
+        match &mut pg_plan {
+            Pg::CreateRule { table_name, .. }
+            | Pg::DropRule { table_name, .. }
+            | Pg::CreateStatistics { table_name, .. } => {
+                *table_name = self.resolve_table_str(table_name);
+            }
+            Pg::CreatePublication { tables, .. } => {
+                for tbl in tables {
+                    *tbl = self.resolve_table_str(tbl);
+                }
+            }
+            Pg::AlterPublication {
+                add_tables,
+                drop_tables,
+                set_tables,
+                ..
+            } => {
+                for tbl in add_tables {
+                    *tbl = self.resolve_table_str(tbl);
+                }
+                for tbl in drop_tables {
+                    *tbl = self.resolve_table_str(tbl);
+                }
+                if let Some(st) = set_tables {
+                    for tbl in st {
+                        *tbl = self.resolve_table_str(tbl);
+                    }
+                }
+            }
+            Pg::LockTable { tables, .. } => {
+                for tbl in tables {
+                    *tbl = self.resolve_table_str(tbl);
+                }
+            }
+            Pg::Cluster {
+                table_name: Some(tbl), ..
+            } => {
+                *tbl = self.resolve_table_str(tbl);
+            }
+            Pg::AlterTablePg { table_name, ops, .. } => {
+                *table_name = self.resolve_table_str(table_name);
+                super::dict::reserved::refuse_engine_table_ddl(table_name, "ALTER TABLE")?;
+                for op in ops.iter_mut() {
+                    if let PgAlterTableOp::UnsupportedForm(label) = op {
+                        return Err(super::alter_column_plan::unsupported_form(label));
+                    }
+                    match op {
+                        PgAlterTableOp::Inherit(parent) | PgAlterTableOp::NoInherit(parent) => {
+                            *parent = self.resolve_table_str(parent);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Pg::AlterTablePg {
+                    standard_alter_sql, ..
+                } = &mut pg_plan
+                {
+                    if let Some(std_sql) = standard_alter_sql.take() {
+                        let stmt = super::Parser::new().parse_one(&std_sql)?;
+                        let std_plan = self.statement_to_plan(stmt)?;
+                        let mut combined = match std_plan {
+                            LogicalPlan::AlterTableMulti { operations } => operations,
+                            other => vec![other],
+                        };
+                        combined.push(LogicalPlan::PgUtilityDdl(pg_plan));
+                        return Ok(LogicalPlan::AlterTableMulti { operations: combined });
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(LogicalPlan::PgUtilityDdl(pg_plan))
+    }
+
+    fn parse_scalar_expr_sql(&self, expr_sql: &str) -> Result<LogicalExpr> {
+        let probe = format!("SELECT {expr_sql}");
+        let stmt = super::Parser::new().parse_one(&probe)?;
+        let Statement::Query(query) = stmt else {
+            return Err(Error::sql_parse("expected scalar expression"));
+        };
+        let SetExpr::Select(select) = *query.body else {
+            return Err(Error::sql_parse("expected scalar expression"));
+        };
+        let Some(sqlparser::ast::SelectItem::UnnamedExpr(expr)) = select.projection.into_iter().next() else {
+            return Err(Error::sql_parse("expected scalar expression"));
+        };
+        self.expr_to_logical(&expr)
+    }
+
+    fn wrap_domain_cast_if_registered(
+        &self,
+        data_type: &SqlDataType,
+        logical_expr: LogicalExpr,
+    ) -> Result<Option<LogicalExpr>> {
+        let (Some(catalog), SqlDataType::Custom(object_name, mods)) = (self.catalog, data_type) else {
+            return Ok(None);
+        };
+        if !mods.is_empty() {
+            return Ok(None);
+        }
+        let raw_name = object_name.to_string();
+        let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
+        let Some(domain) = catalog.get_domain(&lookup_name)? else {
+            return Ok(None);
+        };
+        let base_cast = LogicalExpr::Cast {
+            expr: Box::new(logical_expr),
+            data_type: domain.base_type,
+        };
+        let mut args = vec![
+            base_cast,
+            LogicalExpr::Literal(Value::String(domain.name)),
+            LogicalExpr::Literal(Value::Boolean(domain.not_null)),
+        ];
+        for (idx, check) in domain.checks.iter().enumerate() {
+            let check_logical = self.parse_scalar_expr_sql(&check.expr_sql)?;
+            let check_logical = substitute_domain_value_expr(check_logical, "value");
+            let json = serde_json::to_string(&check_logical)
+                .map_err(|e| Error::storage(format!("Domain check serialize error: {e}")))?;
+            let cname = check
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("check_{}", idx + 1));
+            args.push(LogicalExpr::Literal(Value::String(json)));
+            args.push(LogicalExpr::Literal(Value::String(cname)));
+        }
+        Ok(Some(LogicalExpr::ScalarFunction {
+            fun: "__pg_domain_enforce".to_string(),
+            args,
+        }))
+    }
+
+    fn domain_checks_for_column(&self, data_type: &SqlDataType, col_name: &str) -> Result<Vec<TableConstraint>> {
+        let (Some(catalog), SqlDataType::Custom(object_name, mods)) = (self.catalog, data_type) else {
+            return Ok(Vec::new());
+        };
+        if !mods.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw_name = object_name.to_string();
+        let lookup_name = Self::dealias_schema(&raw_name).unwrap_or(raw_name);
+        let Some(domain) = catalog.get_domain(&lookup_name)? else {
+            return Ok(Vec::new());
+        };
+        let mut constraints = Vec::with_capacity(domain.checks.len());
+        for check in domain.checks {
+            let expr = self.parse_scalar_expr_sql(&check.expr_sql)?;
+            let rewritten = substitute_domain_value_expr(expr, col_name);
+            constraints.push(TableConstraint::Check {
+                name: check.name,
+                expression: rewritten,
+            });
+        }
+        Ok(constraints)
+    }
+}
+
+fn substitute_domain_value_expr(expr: LogicalExpr, target_col: &str) -> LogicalExpr {
+    match expr {
+        LogicalExpr::Column { table: None, name } if name.eq_ignore_ascii_case("value") => LogicalExpr::Column {
+            table: None,
+            name: target_col.to_string(),
+        },
+        LogicalExpr::BinaryExpr { left, op, right } => LogicalExpr::BinaryExpr {
+            left: Box::new(substitute_domain_value_expr(*left, target_col)),
+            op,
+            right: Box::new(substitute_domain_value_expr(*right, target_col)),
+        },
+        LogicalExpr::UnaryExpr { op, expr } => LogicalExpr::UnaryExpr {
+            op,
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+        },
+        LogicalExpr::ScalarFunction { fun, args } => LogicalExpr::ScalarFunction {
+            fun,
+            args: args
+                .into_iter()
+                .map(|a| substitute_domain_value_expr(a, target_col))
+                .collect(),
+        },
+        LogicalExpr::Case {
+            expr,
+            when_then,
+            else_result,
+        } => LogicalExpr::Case {
+            expr: expr.map(|e| Box::new(substitute_domain_value_expr(*e, target_col))),
+            when_then: when_then
+                .into_iter()
+                .map(|(w, t)| {
+                    (
+                        substitute_domain_value_expr(w, target_col),
+                        substitute_domain_value_expr(t, target_col),
+                    )
+                })
+                .collect(),
+            else_result: else_result.map(|e| Box::new(substitute_domain_value_expr(*e, target_col))),
+        },
+        LogicalExpr::Cast { expr, data_type } => LogicalExpr::Cast {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            data_type,
+        },
+        LogicalExpr::IsNull { expr, is_null } => LogicalExpr::IsNull {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            is_null,
+        },
+        LogicalExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => LogicalExpr::Between {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            low: Box::new(substitute_domain_value_expr(*low, target_col)),
+            high: Box::new(substitute_domain_value_expr(*high, target_col)),
+            negated,
+        },
+        LogicalExpr::InList { expr, list, negated } => LogicalExpr::InList {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            list: list
+                .into_iter()
+                .map(|e| substitute_domain_value_expr(e, target_col))
+                .collect(),
+            negated,
+        },
+        LogicalExpr::InSet { expr, values, negated } => LogicalExpr::InSet {
+            expr: Box::new(substitute_domain_value_expr(*expr, target_col)),
+            values,
+            negated,
+        },
+        LogicalExpr::ArraySubscript { array, index } => LogicalExpr::ArraySubscript {
+            array: Box::new(substitute_domain_value_expr(*array, target_col)),
+            index: Box::new(substitute_domain_value_expr(*index, target_col)),
+        },
+        LogicalExpr::Tuple { items } => LogicalExpr::Tuple {
+            items: items
+                .into_iter()
+                .map(|i| substitute_domain_value_expr(i, target_col))
+                .collect(),
+        },
+        other => other,
     }
 }
 

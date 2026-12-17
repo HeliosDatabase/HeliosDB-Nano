@@ -157,11 +157,17 @@ fn plpgsql_out_inout_defaults_variadic_and_polymorphic_refusal() {
     assert_eq!(scalar_i64(&d, "SELECT pl5_var_sum(100, 1, 2, 3, 4)"), 110);
     assert_eq!(scalar_i64(&d, "SELECT pl5_var_sum(100)"), 100);
 
-    // 5. Polymorphic pseudotypes refused explicitly with SQLSTATE 0A000 at CREATE time.
+    // 5. Polymorphic pseudotypes work when at least one input argument is polymorphic,
+    //    and fail with SQLSTATE 42P13 when returning a polymorphic pseudotype without one.
+    d.execute("CREATE FUNCTION pl5_poly(x anyelement) RETURNS anyelement AS $$ SELECT $1 $$ LANGUAGE sql")
+        .unwrap();
+    assert_eq!(scalar_i64(&d, "SELECT pl5_poly(42)"), 42);
+    assert_eq!(scalar_str(&d, "SELECT pl5_poly('ok'::text)"), "ok");
+
     let poly_err = d
-        .execute("CREATE FUNCTION pl5_poly(x anyelement) RETURNS anyelement AS $$ SELECT $1 $$ LANGUAGE sql")
+        .execute("CREATE FUNCTION pl5_poly_bad() RETURNS anyelement AS $$ SELECT 1 $$ LANGUAGE sql")
         .unwrap_err();
-    assert_eq!(sqlstate_for_error(&poly_err), "0A000");
+    assert_eq!(sqlstate_for_error(&poly_err), "42P13");
 }
 
 #[test]

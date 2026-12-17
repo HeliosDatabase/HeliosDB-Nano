@@ -38,6 +38,7 @@ pub enum Language {
     Go,
     Markdown,
     Sql,
+    Bash,
 }
 
 impl Language {
@@ -56,6 +57,7 @@ impl Language {
             "go" => Some(Language::Go),
             "markdown" | "md" => Some(Language::Markdown),
             "sql" => Some(Language::Sql),
+            "bash" | "sh" | "zsh" => Some(Language::Bash),
             _ => None,
         }
     }
@@ -71,6 +73,7 @@ impl Language {
             Language::Go => "go",
             Language::Markdown => "markdown",
             Language::Sql => "sql",
+            Language::Bash => "bash",
         }
     }
 }
@@ -200,6 +203,7 @@ fn grammar_for(lang: Language) -> tree_sitter::Language {
         Language::Go => tree_sitter_go::LANGUAGE.into(),
         Language::Markdown => tree_sitter_md::LANGUAGE.into(),
         Language::Sql => tree_sitter_sequel::LANGUAGE.into(),
+        Language::Bash => tree_sitter_bash::LANGUAGE.into(),
     }
 }
 

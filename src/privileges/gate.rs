@@ -504,6 +504,11 @@ impl<'a> Gate<'a> {
                     _ => Ok(()),
                 }
             }
+            P::Call { name, .. }
+                if name.eq_ignore_ascii_case(crate::sql::functions::ROUTINE_ADMIN_PROCEDURE) =>
+            {
+                Ok(())
+            }
             P::Call { .. } => self.walk(plan),
             P::MergeInto { sql } => crate::merge_into::check_sql_privileges(self, sql),
             P::Explain { input, .. } => self.statement(input),
@@ -579,6 +584,23 @@ impl<'a> Gate<'a> {
                         continue;
                     }
                     self.require_relation(table_name, "TRUNCATE", &RequiredColumns::TableWide)?;
+                }
+                Ok(())
+            }
+            P::CopyFile {
+                table_name,
+                query,
+                to,
+                ..
+            } => {
+                if let Some(table_name) = table_name {
+                    if !is_temp_relation(table_name) && relation_exists(self.storage, table_name) {
+                        let priv_op = if *to { "SELECT" } else { "INSERT" };
+                        self.require_relation(table_name, priv_op, &RequiredColumns::TableWide)?;
+                    }
+                }
+                if let Some(query) = query {
+                    self.walk(query)?;
                 }
                 Ok(())
             }
@@ -683,6 +705,56 @@ impl<'a> Gate<'a> {
             // -- Types, schemas, databases, extensions --------------------------
             P::CreateEnumType { name, .. } => self.require_schema_create(name),
             P::DropEnumType { name, .. } => Err(not_owner("type", name)),
+            P::PgUtilityDdl(pg_plan) => {
+                use crate::sql::pg_frontend::stmt::PgUtilityDdlPlan as Pg;
+                match pg_plan {
+                    Pg::CreateType { name, .. } | Pg::CreateDomain { name, .. } => {
+                        self.require_schema_create(name)
+                    }
+                    Pg::CreateCollation { name, .. } => self.require_schema_create(name),
+                    Pg::CreateRule { table_name, .. }
+                    | Pg::DropRule { table_name, .. }
+                    | Pg::AlterTablePg { table_name, .. }
+                    | Pg::CreateStatistics { table_name, .. } => self.require_relation_owner(table_name),
+                    Pg::Cluster {
+                        table_name: Some(tbl), ..
+                    } => self.require_relation_owner(tbl),
+                    Pg::Cluster { table_name: None, .. } => self.require_superuser("cluster"),
+                    Pg::LockTable { .. } => Ok(()),
+                    Pg::AlterType { name, .. } | Pg::AlterDomain { name, .. } => {
+                        if self.superuser { Ok(()) } else { Err(not_owner("type", name)) }
+                    }
+                    Pg::DropTypes { names, .. } | Pg::DropDomains { names, .. } => {
+                        if self.superuser {
+                            Ok(())
+                        } else {
+                            Err(not_owner("type", names.first().map_or("", String::as_str)))
+                        }
+                    }
+                    Pg::AlterStatistics { name, .. } => {
+                        if self.superuser { Ok(()) } else { Err(not_owner("statistics", name)) }
+                    }
+                    Pg::DropStatistics { names, .. } => {
+                        if self.superuser {
+                            Ok(())
+                        } else {
+                            Err(not_owner("statistics", names.first().map_or("", String::as_str)))
+                        }
+                    }
+                    Pg::DropCollation { names, .. } => {
+                        if self.superuser {
+                            Ok(())
+                        } else {
+                            Err(not_owner("collation", names.first().map_or("", String::as_str)))
+                        }
+                    }
+                    Pg::CreatePublication { .. } => self.require_superuser("create publication"),
+                    Pg::AlterPublication { .. } => self.require_superuser("alter publication"),
+                    Pg::DropPublication { .. } => self.require_superuser("drop publication"),
+                    Pg::CreateExtension { .. } => self.require_superuser("create extension"),
+                    Pg::DropExtensions { .. } => self.require_superuser("drop extension"),
+                }
+            }
             P::CreateSchema { name, .. } => {
                 // IF NOT EXISTS on a schema the role already owns is a no-op.
                 let already_own =
@@ -1400,6 +1472,7 @@ impl<'g, 'a> Walk<'g, 'a> {
                 assignments,
                 selection,
                 returning,
+                ..
             } => {
                 let scope = self.target_scope(table_name);
                 self.require(
@@ -1420,6 +1493,7 @@ impl<'g, 'a> Walk<'g, 'a> {
                 table_name,
                 selection,
                 returning,
+                ..
             } => {
                 let scope = self.target_scope(table_name);
                 self.require(table_name, "DELETE", RequiredColumns::TableWide);

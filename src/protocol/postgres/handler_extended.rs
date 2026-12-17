@@ -2994,7 +2994,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                         ..
                     } = plan
                     {
-                        let table_schema = catalog.get_table_schema(&table_name)?;
+                        let (_, table_schema, _) = self.database.resolve_table_or_view_schema(&table_name)?;
                         Ok(Some(crate::EmbeddedDatabase::returning_schema(&table_schema, items)?))
                     } else {
                         Ok(None)
@@ -3016,7 +3016,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                         ..
                     } = plan
                     {
-                        let table_schema = catalog.get_table_schema(&table_name)?;
+                        let (_, table_schema, _) = self.database.resolve_table_or_view_schema(&table_name)?;
                         Ok(Some(crate::EmbeddedDatabase::returning_schema(&table_schema, items)?))
                     } else {
                         Ok(None)
@@ -3038,7 +3038,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                         ..
                     } = plan
                     {
-                        let table_schema = catalog.get_table_schema(&table_name)?;
+                        let (_, table_schema, _) = self.database.resolve_table_or_view_schema(&table_name)?;
                         Ok(Some(crate::EmbeddedDatabase::returning_schema(&table_schema, items)?))
                     } else {
                         Ok(None)

@@ -303,6 +303,10 @@ fn write_text_cell_default(
         Value::ColumnarRef => {
             write_binary_len_and_slice(buf, b"<columnar>");
         }
+        Value::PgScalar(s) => {
+            let text = s.0.to_pg_text();
+            write_binary_len_and_slice(buf, text.as_bytes());
+        }
     }
 }
 

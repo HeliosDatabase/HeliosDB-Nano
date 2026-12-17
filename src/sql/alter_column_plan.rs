@@ -21,28 +21,17 @@ use crate::{Error, Result};
 /// `ALTER COLUMN` forms of PostgreSQL the grammar lacks and nothing here
 /// implements: the words they start with, and their name in a refusal.
 const KNOWN_UNSUPPORTED: &[(&[&str], &str)] = &[
-    (&["SET", "COMPRESSION"], "SET COMPRESSION"),
     (&["SET", "GENERATED"], "SET GENERATED"),
     (&["SET", "EXPRESSION"], "SET EXPRESSION"),
     (&["DROP", "EXPRESSION"], "DROP EXPRESSION"),
     (&["RESTART"], "RESTART"),
-    (&["RESET"], "RESET ( … )"),
 ];
 
 /// Table-level `ALTER TABLE` forms of PostgreSQL the grammar lacks and nothing
 /// here implements: the words they start with, and their name in a refusal.
-/// `SET (`and `RESET (` are matched separately (the parenthesis is a piece).
 const KNOWN_UNSUPPORTED_TABLE: &[(&[&str], &str)] = &[
-    (&["CLUSTER", "ON"], "CLUSTER ON"),
-    (&["SET", "WITHOUT", "CLUSTER"], "SET WITHOUT CLUSTER"),
-    (&["SET", "WITHOUT", "OIDS"], "SET WITHOUT OIDS"),
-    (&["SET", "LOGGED"], "SET LOGGED"),
-    (&["SET", "UNLOGGED"], "SET UNLOGGED"),
     (&["SET", "TABLESPACE"], "SET TABLESPACE"),
     (&["SET", "ACCESS", "METHOD"], "SET ACCESS METHOD"),
-    (&["REPLICA", "IDENTITY"], "REPLICA IDENTITY"),
-    (&["NO", "INHERIT"], "NO INHERIT"),
-    (&["INHERIT"], "INHERIT"),
     (&["NOT", "OF"], "NOT OF"),
     (&["OF"], "OF"),
 ];
@@ -203,11 +192,6 @@ pub fn rewrite_unparsed_forms(sql: &str) -> Option<String> {
                 .iter()
                 .find(|(words, _)| words.iter().enumerate().all(|(offset, word)| is(form + offset, word)))
                 .map(|(_, name)| (*name).to_string())
-                .or_else(|| {
-                    // `SET ( attribute_option = value [, …] )`.
-                    (is(form, "SET") && pieces.get(form + 1).is_some_and(|piece| text(piece) == "("))
-                        .then(|| "SET ( … )".to_string())
-                })
                 .map(|name| format!("SET DEFAULT {UNSUPPORTED_MARKER}('{name}')"))
         };
         if let Some(replacement) = replacement {
@@ -262,13 +246,10 @@ fn unparsed_table_forms(sql: &str, pieces: &[Piece]) -> Vec<(usize, usize, Strin
             .skip(at)
             .find(|(_, piece)| piece.depth == 0 && !piece.word && matches!(text(piece), "," | ";"))
             .map_or(pieces.len(), |(position, _)| position);
-        let paren_after = |offset: usize| pieces.get(at + offset).is_some_and(|piece| text(piece) == "(");
         let name = KNOWN_UNSUPPORTED_TABLE
             .iter()
             .find(|(words, _)| words.iter().enumerate().all(|(offset, word)| is(at + offset, word)))
-            .map(|(_, name)| (*name).to_string())
-            .or_else(|| (is(at, "SET") && paren_after(1)).then(|| "SET ( … )".to_string()))
-            .or_else(|| (is(at, "RESET") && paren_after(1)).then(|| "RESET ( … )".to_string()));
+            .map(|(_, name)| (*name).to_string());
         if let (Some(name), Some(first), Some(last)) = (name, pieces.get(at), pieces.get(end.saturating_sub(1))) {
             edits.push((
                 first.start,
@@ -303,24 +284,13 @@ mod tests {
              DEFAULT helios_alter_column_set_statistics(-1)"
         );
         assert_eq!(
-            rewrite_unparsed_forms("ALTER TABLE t ALTER COLUMN a SET COMPRESSION lz4").unwrap(),
-            "ALTER TABLE t ALTER COLUMN a SET DEFAULT helios_alter_column_unsupported('SET COMPRESSION')"
+            rewrite_unparsed_forms("ALTER TABLE t ALTER COLUMN a SET GENERATED ALWAYS").unwrap(),
+            "ALTER TABLE t ALTER COLUMN a SET DEFAULT helios_alter_column_unsupported('SET GENERATED')"
         );
         assert_eq!(
-            rewrite_unparsed_forms("ALTER TABLE t ALTER COLUMN a SET (n_distinct = 5), ADD COLUMN b INT").unwrap(),
-            "ALTER TABLE t ALTER COLUMN a SET DEFAULT helios_alter_column_unsupported('SET ( … )'), ADD COLUMN b INT"
-        );
-        assert_eq!(
-            rewrite_unparsed_forms("ALTER TABLE IF EXISTS ONLY s.\"T\" CLUSTER ON t_idx;").unwrap(),
+            rewrite_unparsed_forms("ALTER TABLE IF EXISTS ONLY s.\"T\" SET TABLESPACE fast;").unwrap(),
             "ALTER TABLE IF EXISTS ONLY s.\"T\" ALTER COLUMN helios_table_form SET DEFAULT \
-             helios_alter_table_unsupported('CLUSTER ON');"
-        );
-        assert_eq!(
-            rewrite_unparsed_forms("ALTER TABLE t SET (fillfactor = 70), ADD COLUMN b INT, REPLICA IDENTITY FULL")
-                .unwrap(),
-            "ALTER TABLE t ALTER COLUMN helios_table_form SET DEFAULT helios_alter_table_unsupported('SET ( … )'), \
-             ADD COLUMN b INT, ALTER COLUMN helios_table_form SET DEFAULT \
-             helios_alter_table_unsupported('REPLICA IDENTITY')"
+             helios_alter_table_unsupported('SET TABLESPACE');"
         );
         assert!(rewrite_unparsed_forms("ALTER TABLE t ADD COLUMN b INT, RENAME TO u").is_none());
         assert!(rewrite_unparsed_forms("ALTER TABLE t SET TBLPROPERTIES (a = 'b')").is_none());

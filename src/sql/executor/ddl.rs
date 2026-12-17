@@ -28,7 +28,7 @@ pub fn debug_next_before_vector_backfill(
     NEXT_BEFORE_VECTOR_BACKFILL.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-pub(super) fn empty_ddl_result(executor: &Executor) -> Box<dyn PhysicalOperator> {
+pub(crate) fn empty_ddl_result(executor: &Executor) -> Box<dyn PhysicalOperator> {
     Box::new(
         ScanOperator::new(
             "".to_string(),

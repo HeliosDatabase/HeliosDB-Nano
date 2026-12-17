@@ -573,7 +573,7 @@ fn columnar_presence_enabled() -> bool {
 /// restores the pre-item-#2 per-row version writes for every COPY batch — an
 /// escape hatch if a marker interaction is ever suspected. Existing markers on
 /// disk stay correct either way (the read/backfill paths always consult them).
-fn copy_vrange_enabled() -> bool {
+pub(crate) fn copy_vrange_enabled() -> bool {
     static VRANGE_OFF: once_cell::sync::Lazy<bool> =
         once_cell::sync::Lazy::new(|| std::env::var("HELIOS_COPY_VRANGE_OFF").is_ok());
     !*VRANGE_OFF
@@ -581,7 +581,7 @@ fn copy_vrange_enabled() -> bool {
 
 /// Does the schema have at least one `STORAGE COLUMNAR` column? (Narrower
 /// than `schema_uses_column_storage`, which also covers dictionary/CAS.)
-fn schema_has_columnar_columns(schema: &crate::Schema) -> bool {
+pub(crate) fn schema_has_columnar_columns(schema: &crate::Schema) -> bool {
     schema
         .columns
         .iter()
@@ -1444,6 +1444,7 @@ struct EngineLayoutHook {
     db: std::sync::Weak<DB>,
     snapshots: std::sync::Weak<super::time_travel::SnapshotManager>,
     implicit_smfi: Arc<super::implicit_smfi::ImplicitSmfiManager>,
+    smfi_slab_cache: Arc<super::smfi_batch_agg::SmfiColumnSlabCache>,
     key_manager: Option<Arc<KeyManager>>,
     schema_cache: Arc<dashmap::DashMap<String, crate::Schema>>,
     missing_values_cache: Arc<dashmap::DashMap<String, Option<Arc<super::row_shape::MissingValues>>>>,
@@ -1481,6 +1482,7 @@ impl super::layout_epochs::LayoutHook for EngineLayoutHook {
         );
         for table in tables {
             self.implicit_smfi.invalidate_table(table);
+            self.smfi_slab_cache.invalidate_table(table);
         }
         if let Some(snapshots) = self.snapshots.upgrade() {
             for table in tables {
@@ -1590,7 +1592,7 @@ impl StorageEngine {
         }
     }
 
-    fn prefix_shard_bounds_smart(&self, prefix: &str, max_shards: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn prefix_shard_bounds_smart(&self, prefix: &str, max_shards: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         let prefix_bytes = prefix.as_bytes();
         debug_assert_eq!(prefix_bytes.last().copied(), Some(b':'));
         let mut prefix_end = prefix_bytes.to_vec();
@@ -3302,6 +3304,10 @@ pub struct StorageEngine {
     /// True when at least one materialized view exists in `meta:mv:`. Gates
     /// hot-path `mv_delta_tracker` writes to a single relaxed load when zero MVs exist.
     has_materialized_views: AtomicBool,
+    /// True when at least one `INHERITS` link exists in `meta:inherits:`.
+    has_inherits_links: AtomicBool,
+    /// True when at least one `CREATE RULE` entry exists in `meta:rule:`.
+    has_rewrite_rules: AtomicBool,
     /// Per-table MV delta filter: `(wildcard_all, lowercased_base_tables)`.
     /// When `wildcard_all == false`, only tables in `lowercased_base_tables` record MV deltas.
     mv_tracked_tables: parking_lot::RwLock<(bool, std::collections::HashSet<String>)>,
@@ -3334,6 +3340,8 @@ pub struct StorageEngine {
     speculative_filter_manager: Arc<SpeculativeFilterManager>,
     /// Self-maintaining implicit storage accelerator (SMFI 2.0)
     implicit_smfi: Arc<super::implicit_smfi::ImplicitSmfiManager>,
+    /// Bounded vectorized SMFI columnar slab cache (Wave 5B)
+    pub(crate) smfi_slab_cache: Arc<super::smfi_batch_agg::SmfiColumnSlabCache>,
     /// Parallel filter engine (SMFI Phase 4)
     parallel_filter_engine: Arc<ParallelFilterEngine>,
     /// CPU monitor for background tasks
@@ -3737,14 +3745,27 @@ impl StorageEngine {
     /// for the caller to merge. All shards read from one RocksDB snapshot so
     /// the parallel aggregate sees the same point-in-time state a single
     /// serial iterator would. See `prefix_shard_bounds` for the sharding.
-    fn par_prefix_shard_results<T, F>(&self, prefix: &str, per_shard: F) -> Result<Vec<T>>
+    pub(crate) fn par_prefix_shard_results<T, F>(&self, prefix: &str, per_shard: F) -> Result<Vec<T>>
+    where
+        T: Send,
+        F: for<'a> Fn(rocksdb::DBIteratorWithThreadMode<'a, DB>) -> Result<T> + Sync,
+    {
+        let shard_cap = rayon::current_num_threads().clamp(1, 16);
+        self.par_prefix_shard_results_with_cap(prefix, shard_cap, per_shard)
+    }
+
+    pub(crate) fn par_prefix_shard_results_with_cap<T, F>(
+        &self,
+        prefix: &str,
+        shard_cap: usize,
+        per_shard: F,
+    ) -> Result<Vec<T>>
     where
         T: Send,
         F: for<'a> Fn(rocksdb::DBIteratorWithThreadMode<'a, DB>) -> Result<T> + Sync,
     {
         use rayon::prelude::*;
         let snapshot = self.db.snapshot();
-        let shard_cap = rayon::current_num_threads().clamp(1, 16);
         self.prefix_shard_bounds_smart(prefix, shard_cap)
             .par_iter()
             .map(|(start, end)| {
@@ -5899,6 +5920,8 @@ impl StorageEngine {
             tenant_manager_ref: parking_lot::RwLock::new(None),
             commit_bus: Arc::new(super::commit_bus::CommitBus::new()),
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
+            has_inherits_links: AtomicBool::new(Self::db_has_any_prefix(&db, b"meta:inherits:")),
+            has_rewrite_rules: AtomicBool::new(Self::db_has_any_prefix(&db, b"meta:rule:")),
             mv_tracked_tables: parking_lot::RwLock::new((false, std::collections::HashSet::new())),
             branch_registry_generation,
             branch_drains,
@@ -5907,6 +5930,7 @@ impl StorageEngine {
             filter_delta_tracker,
             speculative_filter_manager,
             implicit_smfi: Arc::new(super::implicit_smfi::ImplicitSmfiManager::new()),
+            smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::new()),
             parallel_filter_engine,
             cpu_monitor,
             consolidation_worker,
@@ -6341,6 +6365,8 @@ impl StorageEngine {
             tenant_manager_ref: parking_lot::RwLock::new(None),
             commit_bus: Arc::new(super::commit_bus::CommitBus::new()),
             has_materialized_views: AtomicBool::new(Self::db_has_any_materialized_view(&db)),
+            has_inherits_links: AtomicBool::new(Self::db_has_any_prefix(&db, b"meta:inherits:")),
+            has_rewrite_rules: AtomicBool::new(Self::db_has_any_prefix(&db, b"meta:rule:")),
             mv_tracked_tables: parking_lot::RwLock::new((false, std::collections::HashSet::new())),
             branch_registry_generation,
             branch_drains,
@@ -6349,6 +6375,7 @@ impl StorageEngine {
             filter_delta_tracker,
             speculative_filter_manager,
             implicit_smfi: Arc::new(super::implicit_smfi::ImplicitSmfiManager::new()),
+            smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::new()),
             parallel_filter_engine,
             cpu_monitor,
             consolidation_worker,
@@ -6463,6 +6490,7 @@ impl StorageEngine {
     pub fn invalidate_schema_cache(&self, table_name: &str) {
         self.schema_cache.remove(table_name);
         self.invalidate_missing_values(table_name);
+        self.smfi_slab_cache.invalidate_table(table_name);
     }
 
     /// Current schema generation (W1.3). Diagnostic/test surface for the
@@ -6525,6 +6553,7 @@ impl StorageEngine {
         }
         self.write_watermarks.remove(new_table);
         self.implicit_smfi.invalidate_table(new_table);
+        self.smfi_slab_cache.invalidate_table(new_table);
     }
 
     /// W2.5: raise `table`'s committed-write watermark to `commit_ts`
@@ -6662,6 +6691,7 @@ impl StorageEngine {
     pub fn clear_schema_cache(&self) {
         self.schema_cache.clear();
         self.clear_missing_values();
+        self.smfi_slab_cache.clear();
     }
 
     /// Get cached constraints for a table
@@ -7916,6 +7946,7 @@ impl StorageEngine {
             db: Arc::downgrade(&self.db),
             snapshots: Arc::downgrade(&self.snapshot_manager),
             implicit_smfi: Arc::clone(&self.implicit_smfi),
+            smfi_slab_cache: Arc::clone(&self.smfi_slab_cache),
             key_manager: self.key_manager.clone(),
             schema_cache: Arc::clone(&self.schema_cache),
             missing_values_cache: Arc::clone(&self.missing_values_cache),
@@ -7947,6 +7978,7 @@ impl StorageEngine {
         );
         for table in tables {
             self.implicit_smfi.invalidate_table(table);
+            self.smfi_slab_cache.invalidate_table(table);
             self.snapshot_manager.invalidate_table_layout(table);
         }
     }
@@ -13504,6 +13536,28 @@ impl StorageEngine {
             return Ok(Some((vec![Tuple::new(values)], false)));
         }
 
+        if !group_by_columns.is_empty() && !aggregates.is_empty() {
+            if let Some(tuples) = self.smfi_slab_cache.try_aggregate_grouped(
+                self,
+                table_name,
+                schema,
+                group_by_columns,
+                aggregates,
+                &filter_predicates,
+            )? {
+                tracing::debug!(
+                    phase = "storage_smfi_vectorized_group_agg",
+                    table = table_name,
+                    rows = tuples.len(),
+                    columns = requested.len(),
+                    predicates = filter_predicates.len(),
+                    duration_us = scan_start.elapsed().as_micros() as u64,
+                    "Vectorized SMFI grouped aggregate complete"
+                );
+                return Ok(Some((tuples, false)));
+            }
+        }
+
         if let Some(tuples) = self.try_aggregate_row_text_group_count_sum_int(
             table_name,
             schema,
@@ -13834,7 +13888,11 @@ impl StorageEngine {
         self.decode_rowstore_column_values(raw_value, columns, total_cols, shape.missing())
     }
 
-    fn decode_rowstore_column_values_into(
+    pub(crate) fn sst_staging_dir(&self) -> &std::path::Path {
+        self.db.path()
+    }
+
+    pub(crate) fn decode_rowstore_column_values_into(
         &self,
         raw_value: &[u8],
         columns: &[usize],
@@ -19678,11 +19736,34 @@ impl StorageEngine {
     }
 
     fn db_has_any_materialized_view(db: &rocksdb::DB) -> bool {
-        let prefix = b"meta:mv:";
+        Self::db_has_any_prefix(db, b"meta:mv:")
+    }
+
+    fn db_has_any_prefix(db: &rocksdb::DB, prefix: &[u8]) -> bool {
         let mut opts = rocksdb::ReadOptions::default();
         opts.set_total_order_seek(true);
         let mut iter = db.iterator_opt(rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward), opts);
         matches!(iter.next(), Some(Ok((k, _))) if k.starts_with(prefix))
+    }
+
+    /// True when `INHERITS` table links may exist (committed or staged in current DDL journal).
+    #[inline]
+    pub fn has_any_inherits(&self) -> bool {
+        self.has_inherits_links.load(Ordering::Relaxed) || super::ddl_journal::current_non_empty().is_some()
+    }
+
+    /// True when `CREATE RULE` entries may exist (committed or staged in current DDL journal).
+    #[inline]
+    pub fn has_any_rules(&self) -> bool {
+        self.has_rewrite_rules.load(Ordering::Relaxed) || super::ddl_journal::current_non_empty().is_some()
+    }
+
+    /// Recomputes `has_inherits_links` and `has_rewrite_rules` from persisted storage.
+    pub fn refresh_inherits_and_rules_flags(&self) {
+        self.has_inherits_links
+            .store(Self::db_has_any_prefix(&self.db, b"meta:inherits:"), Ordering::Release);
+        self.has_rewrite_rules
+            .store(Self::db_has_any_prefix(&self.db, b"meta:rule:"), Ordering::Release);
     }
 
     #[inline]
@@ -22713,10 +22794,101 @@ impl StorageEngine {
             super::transaction::run_commit_stamp_hook("fast_batch", ts);
         }
         let reverse_ts = commit_ts.map(|ts| u64::MAX - ts);
+        let batch_rows = prepared.len() as u64;
+
+        // Wave 5C: Direct sorted LZ4 external SST file generation + O(1) move-ingest
+        // for large non-columnar, unencrypted batches without vector/MV/stream subscribers.
+        let sst_candidate = prepared.len() >= super::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
+            && !uses_columnar
+            && self.key_manager.is_none()
+            && !self.vector_indexes.table_has_indexes(table_name)
+            && !self.should_track_mv_deltas_for_table(table_name)
+            && !self.commit_bus.has_table_subscribers(table_name)
+            && (commit_ts.is_none() || copy_vrange_enabled());
+        if sst_candidate {
+            let final_row_id = prepared.iter().map(|(rid, _)| *rid).max().unwrap_or(0);
+            let serializable_ids = self
+                .serializable_registry
+                .should_publish()
+                .then(|| prepared.iter().map(|(rid, _)| *rid).collect::<Vec<u64>>());
+            let mut batch_claim = BatchIndexClaim::acquire(self, table_name, schema, &prepared)?;
+            let (mut sst_file, _rows_kv, vfirst, vlast) = {
+                let _cps_bb = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::BatchBuild, batch_rows);
+                super::sst_bulk_copy::build_sorted_table_sst(self.sst_staging_dir(), table_name, &prepared)?
+            };
+            drop(_rows_kv);
+
+            let mut batch = WriteBatch::default();
+            let wv = crate::write_volume::enabled();
+            let vrange = if let Some(ts) = commit_ts {
+                let marker_key = crate::storage::copy_marker::CopyMarkers::marker_key(table_name, vfirst, vlast);
+                batch.put(marker_key.as_bytes(), ts.to_be_bytes());
+                if wv {
+                    crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                }
+                Some((vfirst, vlast))
+            } else {
+                None
+            };
+
+            let counter_lock = self.gate.counter_lock(table_name);
+            let counter_guard = counter_lock.lock();
+            if final_row_id > 0 {
+                self.raise_row_counter_to(table_name, final_row_id);
+                self.stage_row_counter_into(&mut batch, table_name)?;
+            }
+            let staged_snapshot = match commit_ts {
+                Some(ts) => Some(self.snapshot_manager.stage_snapshot_record(&mut batch, ts, None)?),
+                None => None,
+            };
+
+            let _cps_cm = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Commit, batch_rows);
+            let result = {
+                let _declared = commit_ts.map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
+                self.gate.write_observed(
+                    &self.db,
+                    batch,
+                    self.memory_write_options.as_ref(),
+                    &batch_claim.attempt,
+                )
+            };
+            drop(counter_guard);
+            self.fence_uncertain_row_write(table_name, &batch_claim.attempt, &result);
+            self.row_locks.note_rows_changed(table_name);
+            self.implicit_smfi.invalidate_table(table_name);
+            self.smfi_slab_cache.invalidate_table(table_name);
+            result.map_err(|e| Error::storage(format!("Fast batch SST metadata commit failed: {}", e)))?;
+            super::sst_bulk_copy::ingest_sst_file(&self.db, &mut sst_file)?;
+            exit_after_ddl_write("row_batch", table_name);
+            batch_claim.rows_are_durable();
+            drop(_cps_cm);
+
+            if let Some(ts) = commit_ts {
+                if let Some(metadata) = staged_snapshot {
+                    self.snapshot_manager.publish_staged_snapshot(metadata);
+                }
+                if let Some((first, last)) = vrange {
+                    self.snapshot_manager.record_copy_marker(table_name, first, last, ts);
+                }
+                if let Some(row_ids) = serializable_ids {
+                    let stamp = self.serializable_registry.make_stamp(ts);
+                    self.serializable_registry.write_log().publish_rows(
+                        &stamp,
+                        super::table_locks::MAIN_LEVEL,
+                        table_name,
+                        &row_ids,
+                        self.serializable_registry.stats(),
+                    );
+                }
+            }
+            drop(inflight);
+            batch_claim.finish_vector_publication()?;
+            return Ok(batch_rows);
+        }
+
         // W3.4: time the `data:`/`v:`/`vmeta:`/columnar WriteBatch build. Inert
         // unless `copy_phase_stats` is on. Shared with multi-row INSERT — read
         // the census after a COPY-only workload (see `copy_phase_stats`).
-        let batch_rows = prepared.len() as u64;
         let _cps_bb = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::BatchBuild, batch_rows);
         let mut batch = WriteBatch::default();
         let mut indexed_rows = Vec::with_capacity(prepared.len());
@@ -22990,6 +23162,7 @@ impl StorageEngine {
         }
         self.row_locks.note_rows_changed(table_name);
         self.implicit_smfi.invalidate_table(table_name);
+        self.smfi_slab_cache.invalidate_table(table_name);
         result.map_err(|e| Error::storage(format!("Fast batch insert failed: {}", e)))?;
         // sprinter 5a78b8288153: the single WriteBatch landed — every row of the
         // batch is durable, so the claimed entries stop being phantoms and must
@@ -25216,6 +25389,26 @@ impl StorageEngine {
         drop(counter);
         self.gate.bump_counter_change_epoch(table_name);
         val
+    }
+
+    /// Atomically reserve `count` consecutive 1-based row IDs and return the first ID (`first..first+count`).
+    pub(crate) fn reserve_contiguous_row_ids(&self, table_name: &str, count: u64) -> u64 {
+        if count == 0 {
+            return 0;
+        }
+        let first = if let Some(counter) = self.row_counters.get(table_name) {
+            counter.fetch_add(count, Ordering::Relaxed) + 1
+        } else {
+            let counter = self
+                .row_counters
+                .entry(table_name.to_string())
+                .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+            let f = counter.fetch_add(count, Ordering::Relaxed) + 1;
+            drop(counter);
+            f
+        };
+        self.gate.bump_counter_change_epoch(table_name);
+        first
     }
 
     /// Carry the volatile in-memory row-id counter across a table RENAME /

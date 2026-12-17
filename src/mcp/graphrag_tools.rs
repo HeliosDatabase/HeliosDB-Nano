@@ -12,12 +12,28 @@
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
-use crate::graph_rag::{self, Direction, GraphRagOptions};
+use crate::graph_rag::{self, Direction, GraphRagOptions, GraphRagScoring};
 use crate::EmbeddedDatabase;
 
 use super::auto_register::McpExtensionTool;
 use super::progress::{self, ProgressEvent};
 use super::tools::ToolOutcome;
+
+fn with_optional_branch<F, R>(db: &EmbeddedDatabase, branch: Option<&str>, f: F) -> crate::Result<R>
+where
+    F: FnOnce(&EmbeddedDatabase) -> crate::Result<R>,
+{
+    if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        let validated = super::governed::branch_ident(b).map_err(|e| crate::Error::query_execution(e.message))?;
+        return db.with_request_branch_scope(&validated, || f(db));
+    }
+    if let Some(session) = super::principal::current() {
+        if let Some(info) = session.active_branch_info() {
+            return db.with_request_branch_scope(&info.branch, || f(db));
+        }
+    }
+    f(db)
+}
 
 #[derive(Debug, Deserialize)]
 struct SearchArgs {
@@ -32,6 +48,12 @@ struct SearchArgs {
     direction: String,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    scoring: Option<String>,
+    #[serde(default)]
+    max_chunks_per_doc: Option<usize>,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 fn default_hops() -> u32 {
@@ -65,6 +87,21 @@ fn graphrag_search_handler(db: Option<&EmbeddedDatabase>, args: JsonValue) -> To
         Ok(d) => d,
         Err(e) => return ToolOutcome::err(e),
     };
+    let scoring = match input
+        .scoring
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("substring") => GraphRagScoring::Substring,
+        Some("bm25") => GraphRagScoring::Bm25,
+        Some("hybrid_rrf") | Some("hybrid") => GraphRagScoring::HybridRrf,
+        Some(other) => {
+            return ToolOutcome::err(format!(
+                "unknown scoring '{other}' (expected substring / bm25 / hybrid_rrf)"
+            ))
+        }
+    };
     let opts = GraphRagOptions {
         seed_text: input.seed_text,
         seed_kinds: input.seed_kinds,
@@ -72,6 +109,9 @@ fn graphrag_search_handler(db: Option<&EmbeddedDatabase>, args: JsonValue) -> To
         edge_kinds: input.edge_kinds,
         direction,
         limit: input.limit,
+        scoring,
+        max_chunks_per_doc: input.max_chunks_per_doc,
+        vector_seeds: Vec::new(),
     };
 
     // Bookend the search with two progress events. We can't emit
@@ -87,7 +127,7 @@ fn graphrag_search_handler(db: Option<&EmbeddedDatabase>, args: JsonValue) -> To
             )),
     );
 
-    match graph_rag::graph_rag_search(db, &opts) {
+    match with_optional_branch(db, input.branch.as_deref(), |d| graph_rag::graph_rag_search(d, &opts)) {
         Ok(rows) => {
             progress::emit(
                 ProgressEvent::new(rows.len() as f64)
@@ -108,6 +148,8 @@ fn graphrag_search_handler(db: Option<&EmbeddedDatabase>, args: JsonValue) -> To
                         "text": r.text,
                         "source_ref": r.source_ref,
                         "hop_distance": r.hop_distance,
+                        "extra": r.extra,
+                        "score": r.score,
                     }))
                     .collect::<Vec<_>>(),
             }))
@@ -131,12 +173,15 @@ fn graphrag_search_schema() -> JsonValue {
     json!({
         "type": "object",
         "properties": {
-            "seed_text":  { "type": "string", "description": "Substring to match (case-insensitive) against title/text" },
-            "seed_kinds": { "type": "array",  "items": { "type": "string" }, "description": "Optional: restrict seeds to these node_kind values" },
-            "hops":       { "type": "integer", "default": 2 },
-            "edge_kinds": { "type": "array",  "items": { "type": "string" }, "description": "Optional: only traverse these edge_kind values" },
-            "direction":  { "type": "string", "enum": ["out", "in", "both"], "default": "both" },
-            "limit":      { "type": "integer", "default": 50 }
+            "seed_text":          { "type": "string",  "description": "Substring or BM25 query against title/text" },
+            "seed_kinds":         { "type": "array",   "items": { "type": "string" }, "description": "Optional: restrict seeds to these node_kind values" },
+            "hops":               { "type": "integer", "default": 2 },
+            "edge_kinds":         { "type": "array",   "items": { "type": "string" }, "description": "Optional: only traverse these edge_kind values" },
+            "direction":          { "type": "string",  "enum": ["out", "in", "both"], "default": "both" },
+            "limit":              { "type": "integer", "default": 50 },
+            "scoring":            { "type": "string",  "enum": ["substring", "bm25", "hybrid_rrf"], "default": "substring", "description": "Seed ranking mode" },
+            "max_chunks_per_doc": { "type": "integer", "description": "Optional per-document hit cap for diversity across docs" },
+            "branch":             { "type": "string",  "default": "main", "description": "Database branch to query (defaults to active/main)." }
         },
         "required": ["seed_text"]
     })

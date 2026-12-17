@@ -604,6 +604,12 @@ pub struct SessionScopedState {
     /// True when this session arrived over the MySQL wire protocol, which
     /// always defaults NULLs as `NULLS FIRST` ASC / `NULLS LAST` DESC.
     mysql_wire: AtomicBool,
+    /// True when this session arrived over a PostgreSQL wire listener
+    /// (`Unix`, `Tcp`, `Tls`, `Admin`). Defaults `sql_dialect` to `'postgres'`.
+    postgres_wire: AtomicBool,
+    /// Lock-free mirror of `sql_dialect` (`GUC_TRISTATE_UNSET` = unset,
+    /// `0` = `'polyglot'`, `1` = `'postgres'`, `2` = `'mysql'`, `3` = `'sqlite'`).
+    sql_dialect_code: AtomicI8,
     /// sprinter d03de7fc3b22 (the KEYSTONE): the tenant THIS connection is
     /// bound to, resolved once from the database name the client asked for (see
     /// `EmbeddedDatabase::bind_session_tenant`).
@@ -746,6 +752,8 @@ pub struct SessionScopedState {
     result_cache_override_code: AtomicU8,
     /// Lock-free login superuser classification (`0` = none, `1` = reserved non-PUBLIC role, `2` = named role/operator).
     login_superuser_code: AtomicU8,
+    /// Lock-free per-session `plpgsql.trace` mode (`0` = off, `1` = calls, `2` = all/statements).
+    plpgsql_trace_mode: AtomicU8,
 }
 
 #[derive(Default)]
@@ -816,6 +824,8 @@ impl SessionScopedState {
             active_read_only: AtomicI8::new(GUC_TRISTATE_UNSET),
             null_ordering_postgres: AtomicI8::new(GUC_TRISTATE_UNSET),
             mysql_wire: AtomicBool::new(false),
+            postgres_wire: AtomicBool::new(false),
+            sql_dialect_code: AtomicI8::new(GUC_TRISTATE_UNSET),
             gucs_saved: parking_lot::Mutex::new(None),
             tenant: parking_lot::RwLock::new(None),
             tenant_bound: AtomicBool::new(false),
@@ -861,6 +871,7 @@ impl SessionScopedState {
             durability_override_code: AtomicU8::new(0),
             result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
+            plpgsql_trace_mode: AtomicU8::new(0),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
         state
@@ -906,6 +917,8 @@ impl SessionScopedState {
             active_read_only: AtomicI8::new(GUC_TRISTATE_UNSET),
             null_ordering_postgres: AtomicI8::new(GUC_TRISTATE_UNSET),
             mysql_wire: AtomicBool::new(false),
+            postgres_wire: AtomicBool::new(false),
+            sql_dialect_code: AtomicI8::new(GUC_TRISTATE_UNSET),
             gucs_saved: parking_lot::Mutex::new(None),
             tenant: parking_lot::RwLock::new(None),
             tenant_bound: AtomicBool::new(false),
@@ -951,13 +964,19 @@ impl SessionScopedState {
             durability_override_code: AtomicU8::new(0),
             result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
+            plpgsql_trace_mode: AtomicU8::new(0),
         })
     }
 
     /// v07.3: queue a notice for the statement running on this backend.
     pub(crate) fn push_notice(&self, notice: crate::SessionNotice) {
+        let cap = if self.plpgsql_trace_mode.load(Ordering::Relaxed) != 0 {
+            4096
+        } else {
+            16
+        };
         let mut queue = self.notices.lock();
-        if queue.len() >= 16 {
+        if queue.len() >= cap {
             queue.remove(0);
         } else {
             PENDING_STATEMENT_NOTICES.fetch_add(1, Ordering::Relaxed);
@@ -1191,6 +1210,7 @@ impl SessionScopedState {
         self.default_read_only.store(false, Ordering::Relaxed);
         self.durability_override_code.store(0, Ordering::Release);
         self.result_cache_override_code.store(0, Ordering::Release);
+        self.plpgsql_trace_mode.store(0, Ordering::Release);
         self.reset_wire_format();
     }
 
@@ -1261,6 +1281,23 @@ impl SessionScopedState {
         self.mysql_wire.load(Ordering::Relaxed)
     }
 
+    /// True if this session arrived on a PostgreSQL wire listener.
+    pub fn is_postgres_wire(&self) -> bool {
+        self.postgres_wire.load(Ordering::Relaxed)
+    }
+
+    /// Explicit session `sql_dialect` override (`Some("polyglot"|"postgres"|"mysql"|"sqlite")`),
+    /// or `None` when unset so the protocol listener decides.
+    pub fn sql_dialect_override(&self) -> Option<&'static str> {
+        match self.sql_dialect_code.load(Ordering::Relaxed) {
+            0 => Some("polyglot"),
+            1 => Some("postgres"),
+            2 => Some("mysql"),
+            3 => Some("sqlite"),
+            _ => None,
+        }
+    }
+
     /// This session's `null_ordering` override (`Some(true)` = postgres,
     /// `Some(false)` = legacy, `None` = unset/default).
     pub fn null_ordering_is_postgres(&self) -> Option<bool> {
@@ -1328,6 +1365,16 @@ impl SessionScopedState {
                 };
                 self.null_ordering_postgres.store(flag, Ordering::Relaxed);
             }
+            "sql_dialect" => {
+                let code = match value.map(SettingValue::as_string) {
+                    Some(s) if s.eq_ignore_ascii_case("polyglot") => 0,
+                    Some(s) if s.eq_ignore_ascii_case("postgres") => 1,
+                    Some(s) if s.eq_ignore_ascii_case("mysql") => 2,
+                    Some(s) if s.eq_ignore_ascii_case("sqlite") => 3,
+                    _ => GUC_TRISTATE_UNSET,
+                };
+                self.sql_dialect_code.store(code, Ordering::Relaxed);
+            }
             "hdb.expected_shard_map_version" => {
                 let v = value
                     .and_then(|val| val.as_i64().or_else(|| val.as_string().trim().parse::<i64>().ok()))
@@ -1347,6 +1394,24 @@ impl SessionScopedState {
             "hdb.reference_broadcast" => {
                 let on = value.and_then(SettingValue::as_bool).unwrap_or(false);
                 self.reference_broadcast.store(on, Ordering::Relaxed);
+            }
+            "plpgsql.trace" => {
+                let mode = match value {
+                    None => 0,
+                    Some(SettingValue::Boolean(b)) => if *b { 2 } else { 0 },
+                    Some(SettingValue::Integer(i)) => match *i {
+                        1 => 1,
+                        i if i >= 2 => 2,
+                        _ => 0,
+                    },
+                    Some(SettingValue::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "calls" => 1,
+                        "all" | "statements" | "on" | "true" | "1" => 2,
+                        _ => 0,
+                    },
+                    Some(_) => 0,
+                };
+                self.plpgsql_trace_mode.store(mode, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -1526,6 +1591,15 @@ impl SessionScopedState {
     pub fn set_origin(&self, origin: crate::admin::SessionOrigin) {
         if origin.listener == crate::admin::Listener::Mysql {
             self.mysql_wire.store(true, Ordering::Relaxed);
+            self.postgres_wire.store(false, Ordering::Relaxed);
+        } else if matches!(
+            origin.listener,
+            crate::admin::Listener::Admin
+                | crate::admin::Listener::Unix
+                | crate::admin::Listener::Tcp
+                | crate::admin::Listener::Tls
+        ) {
+            self.postgres_wire.store(true, Ordering::Relaxed);
         }
         *self.origin.write() = Some(origin);
     }
@@ -1951,8 +2025,15 @@ impl SessionScopedState {
         match self.result_cache_override_code.load(Ordering::Acquire) {
             1 => Some(false),
             2 => Some(true),
+            _ if self.plpgsql_trace_mode.load(Ordering::Relaxed) != 0 => Some(false),
             _ => None,
         }
+    }
+
+    /// Per-session `plpgsql.trace` mode (`0` = off, `1` = calls, `2` = all).
+    #[inline]
+    pub fn plpgsql_trace_mode(&self) -> u8 {
+        self.plpgsql_trace_mode.load(Ordering::Relaxed)
     }
 
     /// Synchronize the backend's open/aborted transaction state for `pg_stat_activity`.

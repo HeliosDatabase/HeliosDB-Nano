@@ -328,8 +328,9 @@ fn mark() -> String {
     now
 }
 
-/// A version from before the change holds a value of the old type under a
-/// column of the new one: the read is refused, as it is across a rename.
+/// Under 5.0's default `Versioned` catalog history, reading before a type
+/// change returns the historical pre-cast value; under `NullPad`, the read is
+/// refused across `HistoryCut::TypeChanged`.
 #[test]
 fn a_read_as_of_a_time_before_a_type_change_is_refused() {
     let db = setup(&[
@@ -348,8 +349,22 @@ fn a_read_as_of_a_time_before_a_type_change_is_refused() {
         rows(&db, &format!("SELECT v FROM h AS OF TIMESTAMP '{after}'")),
         vec![vec![Value::Int4(5)]]
     );
-    let error = db
-        .query(&format!("SELECT v FROM h AS OF TIMESTAMP '{before}'"), &[])
+    assert_eq!(
+        rows(&db, &format!("SELECT v FROM h AS OF TIMESTAMP '{before}'")),
+        vec![vec![Value::String("5".into())]]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = heliosdb_nano::Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    cfg.storage.snapshot_schema_evolution = heliosdb_nano::config::SnapshotSchemaEvolution::NullPad;
+    let db_null_pad = heliosdb_nano::EmbeddedDatabase::with_config(cfg).unwrap();
+    db_null_pad.execute("CREATE TABLE h (id INT PRIMARY KEY, v TEXT)").unwrap();
+    db_null_pad.execute("INSERT INTO h VALUES (1, '5')").unwrap();
+    let before_np = mark();
+    db_null_pad.execute("ALTER TABLE h ALTER COLUMN v TYPE INT").unwrap();
+    let error = db_null_pad
+        .query(&format!("SELECT v FROM h AS OF TIMESTAMP '{before_np}'"), &[])
         .unwrap_err()
         .to_string();
     assert!(error.contains("type changed") && error.contains("\"h\""), "{error}");
@@ -525,21 +540,31 @@ fn every_form_survives_a_restart() {
 }
 
 #[test]
-fn a_form_with_no_support_is_refused_in_sql_words() {
+fn pg_column_and_rule_options_persist_and_unmodeled_forms_refuse_cleanly() {
     for family in FAMILIES {
         let db = setup(ITEMS);
+        ok(&db, family, "ALTER TABLE items ALTER COLUMN name SET COMPRESSION lz4");
+        ok(&db, family, "ALTER TABLE items ALTER COLUMN name SET (n_distinct = 5)");
+        ok(&db, family, "CREATE RULE some_rule AS ON INSERT TO items DO INSTEAD NOTHING");
+        ok(&db, family, "ALTER TABLE items ENABLE ALWAYS RULE some_rule");
+        ok(&db, family, "ALTER TABLE items DISABLE RULE some_rule");
+
+        let opts = db.storage.catalog().get_table_options("items").unwrap();
+        assert_eq!(opts.column_compression.get("name").map(String::as_str), Some("lz4"));
+        assert_eq!(
+            opts.column_attoptions
+                .get("name")
+                .and_then(|m| m.get("n_distinct"))
+                .map(String::as_str),
+            Some("5")
+        );
+        assert_eq!(db.storage.catalog().get_rule("items", "some_rule").unwrap().unwrap().enabled, 'D');
+
         for (statement, words) in [
-            (
-                "ALTER TABLE items ALTER COLUMN name SET COMPRESSION lz4",
-                "SET COMPRESSION",
-            ),
-            (
-                "ALTER TABLE items ALTER COLUMN id SET GENERATED ALWAYS",
-                "SET GENERATED",
-            ),
-            ("ALTER TABLE items ALTER COLUMN name SET (n_distinct = 5)", "SET ("),
-            ("ALTER TABLE items ENABLE ALWAYS RULE some_rule", "ENABLE ALWAYS RULE"),
-            ("ALTER TABLE items DISABLE RULE some_rule", "DISABLE RULE"),
+            ("ALTER TABLE items ALTER COLUMN id SET GENERATED ALWAYS", "SET GENERATED"),
+            ("ALTER TABLE items ALTER COLUMN name SET EXPRESSION AS ('x')", "SET EXPRESSION"),
+            ("ALTER TABLE items ALTER COLUMN name DROP EXPRESSION", "DROP EXPRESSION"),
+            ("ALTER TABLE items ALTER COLUMN id RESTART WITH 10", "RESTART"),
         ] {
             let message = refused(&db, family, statement);
             assert!(message.contains("is not supported"), "{statement}: {message}");
@@ -592,18 +617,15 @@ async fn over_the_wire() {
         vec![vec!["9000000000"]]
     );
 
-    for statement in [
-        "ALTER TABLE items ALTER COLUMN name SET COMPRESSION lz4",
-        "ALTER TABLE items DISABLE RULE some_rule",
-        "ALTER TABLE items ALTER COLUMN name ADD GENERATED ALWAYS AS IDENTITY",
-    ] {
-        let (code, message) = wire_refused(&client, statement).await;
-        assert_ne!(code, "XX000", "{statement}: {message}");
-    }
-    let (code, message) = wire_refused(&client, "ALTER TABLE items ALTER COLUMN name SET COMPRESSION lz4").await;
+    wire_ok(&client, "ALTER TABLE items ALTER COLUMN name SET COMPRESSION lz4").await;
+    wire_ok(&client, "CREATE RULE some_rule AS ON INSERT TO items DO INSTEAD NOTHING").await;
+    wire_ok(&client, "ALTER TABLE items DISABLE RULE some_rule").await;
+    let (code, message) = wire_refused(&client, "ALTER TABLE items DISABLE RULE missing_rule").await;
+    assert_eq!(code, "42704", "{message}");
+    let (code, message) = wire_refused(&client, "ALTER TABLE items ALTER COLUMN name SET GENERATED ALWAYS").await;
     assert_eq!(code, "0A000", "{message}");
-    let (code, message) = wire_refused(&client, "ALTER TABLE items DISABLE RULE some_rule").await;
-    assert_eq!(code, "0A000", "{message}");
+    let (code, message) = wire_refused(&client, "ALTER TABLE items ALTER COLUMN name ADD GENERATED ALWAYS AS IDENTITY").await;
+    assert_ne!(code, "XX000", "{message}");
     wire_ok(&client, "ALTER TABLE items ALTER COLUMN name SET STATISTICS 100").await;
     wire_ok(&client, "ALTER TABLE items ALTER COLUMN id DROP IDENTITY IF EXISTS").await;
     task.abort();

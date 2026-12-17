@@ -629,6 +629,12 @@ impl SystemViewRegistry {
                     sv_col("relforcerowsecurity", DataType::Boolean),
                     // True for a partition of a partitioned table.
                     sv_col("relispartition", DataType::Boolean),
+                    sv_col("relowner", DataType::Int4),
+                    sv_col("relam", DataType::Int4),
+                    sv_col("reltuples", DataType::Float4),
+                    sv_col("relhasindex", DataType::Boolean),
+                    sv_col("relpersistence", DataType::Text),
+                    sv_col("relhasrules", DataType::Boolean),
                 ],
             },
             description: "Catalog of tables, indexes, sequences, and views".to_string(),
@@ -2822,8 +2828,102 @@ impl SystemViewRegistry {
                     sv_col("enumlabel", DataType::Text),
                 ],
             },
-            description: "PG-compat enum-label catalogue (empty — no list accessor for CREATE TYPE … AS ENUM)"
-                .to_string(),
+            description: "PG-compat enum-label catalogue sourced from CREATE TYPE ... AS ENUM".to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
+            name: "pg_am".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("oid", DataType::Int4),
+                    sv_col("amname", DataType::Text),
+                    sv_col("amhandler", DataType::Text),
+                    sv_col("amtype", DataType::Text),
+                ],
+            },
+            description: "PG-compat access method catalogue".to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
+            name: "pg_collation".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("oid", DataType::Int4),
+                    sv_col("collname", DataType::Text),
+                    sv_col("collnamespace", DataType::Int4),
+                    sv_col("collowner", DataType::Int4),
+                    sv_col("collprovider", DataType::Text),
+                    sv_col("collisdeterministic", DataType::Boolean),
+                    sv_col("collencoding", DataType::Int4),
+                    sv_col("collcollate", DataType::Text),
+                    sv_col("collctype", DataType::Text),
+                    sv_col("colliculocale", DataType::Text),
+                ],
+            },
+            description: "PG-compat collation catalogue".to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
+            name: "pg_rewrite".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("oid", DataType::Int4),
+                    sv_col("rulename", DataType::Text),
+                    sv_col("ev_class", DataType::Int4),
+                    sv_col("ev_type", DataType::Text),
+                    sv_col("ev_enabled", DataType::Text),
+                    sv_col("is_instead", DataType::Boolean),
+                    sv_col("ev_qual", DataType::Text),
+                    sv_col("ev_action", DataType::Text),
+                ],
+            },
+            description: "PG-compat rule/rewrite catalogue".to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
+            name: "pg_depend".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("classid", DataType::Int4),
+                    sv_col("objid", DataType::Int4),
+                    sv_col("objsubid", DataType::Int4),
+                    sv_col("refclassid", DataType::Int4),
+                    sv_col("refobjid", DataType::Int4),
+                    sv_col("refobjsubid", DataType::Int4),
+                    sv_col("deptype", DataType::Text),
+                ],
+            },
+            description: "PG-compat object dependency catalogue".to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
+            name: "pg_extension".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("oid", DataType::Int4),
+                    sv_col("extname", DataType::Text),
+                    sv_col("extowner", DataType::Int4),
+                    sv_col("extnamespace", DataType::Int4),
+                    sv_col("extrelocatable", DataType::Boolean),
+                    sv_col("extversion", DataType::Text),
+                    sv_col("extconfig", DataType::Text),
+                    sv_col("extcondition", DataType::Text),
+                ],
+            },
+            description: "PG-compat installed extensions catalogue".to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
+            name: "pg_available_extensions".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("name", DataType::Text),
+                    sv_col("default_version", DataType::Text),
+                    sv_col("installed_version", DataType::Text),
+                    sv_col("comment", DataType::Text),
+                ],
+            },
+            description: "PG-compat available virtual extensions catalogue".to_string(),
         });
 
         // pg_attrdef — column-default catalogue. KanttBan #23
@@ -3028,6 +3128,7 @@ fn format_pg_type_name(dt: &DataType) -> String {
         DataType::Vector(_) => "vector".into(),
         DataType::TsVector => "tsvector".into(),
         DataType::TsQuery => "tsquery".into(),
+        dt => dt.to_string().to_ascii_lowercase(),
     }
 }
 
@@ -3635,6 +3736,146 @@ const BUILTIN_TYPES: &[BuiltinType] = &[
     // (2200) rather than `pg_catalog`, because that is where a CREATE
     // EXTENSION type lives — see `builtin_type_namespace`.
     BuiltinType {
+        name: "lseg",
+        oid: 601,
+        array_oid: 1018,
+        len: 32,
+        byval: false,
+        category: "G",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "path",
+        oid: 602,
+        array_oid: 1019,
+        len: -1,
+        byval: false,
+        category: "G",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "box",
+        oid: 603,
+        array_oid: 1020,
+        len: 32,
+        byval: false,
+        category: "G",
+        preferred: false,
+        delim: ";",
+    },
+    BuiltinType {
+        name: "polygon",
+        oid: 604,
+        array_oid: 1027,
+        len: -1,
+        byval: false,
+        category: "G",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "line",
+        oid: 628,
+        array_oid: 629,
+        len: 24,
+        byval: false,
+        category: "G",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "circle",
+        oid: 718,
+        array_oid: 719,
+        len: 24,
+        byval: false,
+        category: "G",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "macaddr8",
+        oid: 774,
+        array_oid: 775,
+        len: 8,
+        byval: false,
+        category: "U",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "pg_lsn",
+        oid: 3220,
+        array_oid: 3221,
+        len: 8,
+        byval: true,
+        category: "U",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "int4multirange",
+        oid: 4451,
+        array_oid: 6150,
+        len: -1,
+        byval: false,
+        category: "M",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "nummultirange",
+        oid: 4532,
+        array_oid: 6151,
+        len: -1,
+        byval: false,
+        category: "M",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "tsmultirange",
+        oid: 4533,
+        array_oid: 6152,
+        len: -1,
+        byval: false,
+        category: "M",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "tstzmultirange",
+        oid: 4534,
+        array_oid: 6153,
+        len: -1,
+        byval: false,
+        category: "M",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "datemultirange",
+        oid: 4535,
+        array_oid: 6155,
+        len: -1,
+        byval: false,
+        category: "M",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
+        name: "int8multirange",
+        oid: 4536,
+        array_oid: 6157,
+        len: -1,
+        byval: false,
+        category: "M",
+        preferred: false,
+        delim: ",",
+    },
+    BuiltinType {
         name: "vector",
         oid: 16385,
         array_oid: 16386,
@@ -3711,6 +3952,16 @@ fn builtin_type_io(name: &str) -> (&'static str, &'static str) {
         "tsquery" => ("tsqueryin", "tsqueryout"),
         "vector" => ("vector_in", "vector_out"),
         "int4range" | "numrange" | "tsrange" | "tstzrange" | "daterange" | "int8range" => ("range_in", "range_out"),
+        "int4multirange" | "nummultirange" | "tsmultirange" | "tstzmultirange" | "datemultirange"
+        | "int8multirange" => ("multirange_in", "multirange_out"),
+        "line" => ("line_in", "line_out"),
+        "lseg" => ("lseg_in", "lseg_out"),
+        "box" => ("box_in", "box_out"),
+        "path" => ("path_in", "path_out"),
+        "polygon" => ("poly_in", "poly_out"),
+        "circle" => ("circle_in", "circle_out"),
+        "macaddr8" => ("macaddr8_in", "macaddr8_out"),
+        "pg_lsn" => ("pg_lsn_in", "pg_lsn_out"),
         _ => ("unknownin", "unknownout"),
     }
 }
@@ -3731,6 +3982,7 @@ fn builtin_type_typtype(category: &str) -> &'static str {
     match category {
         "P" | "X" => "p",
         "R" => "r",
+        "M" => "m",
         _ => "b",
     }
 }
@@ -3742,7 +3994,8 @@ fn builtin_type_typtype(category: &str) -> &'static str {
 /// `execute_pg_type` instead.
 fn builtin_type_elem(name: &str) -> i32 {
     match name {
-        "point" => 701,
+        "point" | "line" => 701,
+        "lseg" | "box" => 600,
         _ => 0,
     }
 }
@@ -3773,6 +4026,81 @@ fn builtin_type_namespace(name: &str) -> i32 {
         "vector" | "_vector" => 2200,
         _ => 11,
     }
+}
+
+/// Canonical virtual extensions surfaced in `pg_available_extensions` and `CREATE EXTENSION`.
+pub(crate) const AVAILABLE_PG_EXTENSIONS: &[(&str, &str, &str)] = &[
+    ("plpgsql", "1.0", "PL/pgSQL procedural language"),
+    (
+        "vector",
+        "0.8.0",
+        "vector data type and HNSW/PQ approximate nearest neighbor search",
+    ),
+    ("uuid-ossp", "1.1", "generate universally unique identifiers (UUIDs)"),
+    ("pgcrypto", "1.3", "cryptographic functions"),
+    (
+        "pg_trgm",
+        "1.6",
+        "text similarity measurement and index searching based on trigrams",
+    ),
+    ("fuzzystrmatch", "1.2", "determine similarities and distance between strings"),
+    ("unaccent", "1.1", "text search dictionary that removes accents"),
+    ("citext", "1.6", "data type for case-insensitive character strings"),
+    ("hstore", "1.8", "data type for storing sets of (key, value) pairs"),
+    ("ltree", "1.3", "data type for hierarchical tree-like structures"),
+    (
+        "intarray",
+        "1.5",
+        "functions, operators, and index support for 1-D arrays of integers",
+    ),
+    ("btree_gist", "1.7", "support for indexing common datatypes in GiST"),
+    ("btree_gin", "1.3", "support for indexing common datatypes in GIN"),
+    (
+        "postgis",
+        "3.5.0",
+        "PostGIS geometry and geography spatial types and functions (pure Rust)",
+    ),
+    (
+        "postgis_core",
+        "3.5.0",
+        "PostGIS core geometry and geography spatial types and functions (pure Rust)",
+    ),
+];
+
+/// Deterministic user/object OID in `50_000..99_000`, disjoint from built-ins and `DictOids`.
+pub(crate) fn pg_user_object_oid(tag: u8, name: &str) -> i32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(tag);
+    for b in name.to_ascii_lowercase().bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    50_000 + i32::try_from(hash % 49_000).unwrap_or(0)
+}
+
+fn builtin_type_name_to_oid(name: &str) -> i32 {
+    let lower = name
+        .trim()
+        .strip_prefix("pg_catalog.")
+        .unwrap_or(name.trim())
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    let canon = match lower.as_str() {
+        "int" | "integer" | "serial" => "int4",
+        "bigint" | "bigserial" => "int8",
+        "smallint" | "smallserial" => "int2",
+        "boolean" => "bool",
+        "real" => "float4",
+        "double precision" => "float8",
+        "decimal" => "numeric",
+        "character varying" => "varchar",
+        "character" => "bpchar",
+        "timestamp without time zone" => "timestamp",
+        "timestamp with time zone" => "timestamptz",
+        "time without time zone" => "time",
+        "time with time zone" => "timetz",
+        other => other,
+    };
+    BUILTIN_TYPES.iter().find(|t| t.name == canon).map_or(25, |t| t.oid)
 }
 
 // Relation, index, sequence, view and constraint identifiers are derived
@@ -4268,7 +4596,8 @@ impl SystemViewRegistry {
             // subtypes are registered, and enum types cannot be enumerated
             // from the catalog. A driver's `LEFT OUTER JOIN pg_range` / enum
             // introspection needs the RELATION to exist, not rows in it.
-            "pg_range" | "pg_enum" => Ok(vec![]),
+            "pg_range" => Self::execute_pg_range(ctx),
+            "pg_enum" => Self::execute_pg_enum(ctx),
             "pg_index" => Self::execute_pg_index(ctx),
             "pg_constraint" => Self::execute_pg_constraint(ctx),
             "information_schema.columns" => Self::execute_information_schema_columns(ctx, None),
@@ -4314,6 +4643,12 @@ impl SystemViewRegistry {
                 .into_iter()
                 .map(Tuple::new)
                 .collect()),
+            "pg_am" => Ok(Self::execute_pg_am()),
+            "pg_collation" => Self::execute_pg_collation(ctx),
+            "pg_rewrite" => Self::execute_pg_rewrite(ctx),
+            "pg_depend" => Self::execute_pg_depend(ctx),
+            "pg_extension" => Self::execute_pg_extension(ctx),
+            "pg_available_extensions" => Self::execute_pg_available_extensions(ctx),
             "pg_tables" => crate::sql::dict::tables::pg_tables_rows(ctx),
             // A registered view without a producer is a defect, never an empty
             // answer: a view that is empty on purpose has its own arm above.
@@ -4552,9 +4887,10 @@ impl SystemViewRegistry {
         Ok(results)
     }
 
-    /// `pg_inherits`: one row per partition, pointing at its partitioned table.
+    /// `pg_inherits`: one row per partition or `INHERITS` child->parent link.
     fn execute_pg_inherits(storage: &StorageEngine) -> Result<Vec<Tuple>> {
-        let tables = storage.catalog().list_tables()?;
+        let catalog = storage.catalog();
+        let tables = catalog.list_tables()?;
         let oids = DictOids::load(storage, OidScope::Tables)?;
         let mut rows = Vec::new();
         for table in &tables {
@@ -4572,6 +4908,22 @@ impl SystemViewRegistry {
                 Value::Int4(parent_oid),
                 Value::Int4(1),
             ]));
+        }
+        for (child, parents) in catalog.list_all_inherits()? {
+            let Some(child_oid) = oids.table(&child) else {
+                continue;
+            };
+            for (idx, parent) in parents.iter().enumerate() {
+                let Some(parent_oid) = oids.table(parent) else {
+                    continue;
+                };
+                let seqno = i32::try_from(idx + 1).unwrap_or(i32::MAX);
+                rows.push(Tuple::new(vec![
+                    Value::Int4(child_oid),
+                    Value::Int4(parent_oid),
+                    Value::Int4(seqno),
+                ]));
+            }
         }
         Ok(rows)
     }
@@ -4626,6 +4978,19 @@ impl SystemViewRegistry {
         let tables = catalog.list_tables()?;
         let oids = DictOids::load(storage, OidScope::Relations)?;
         let switches = crate::rls::catalog::table_switches(storage)?;
+        let art_indexes = sorted_art_indexes(storage);
+        let vec_indexes = sorted_vector_indexes(storage);
+        let mut indexed_tables: HashSet<String> = HashSet::new();
+        for (_, tbl, _, _) in &art_indexes {
+            indexed_tables.insert(tbl.to_ascii_lowercase());
+        }
+        for meta in &vec_indexes {
+            indexed_tables.insert(meta.table_name.to_ascii_lowercase());
+        }
+        let mut rules_tables: HashSet<String> = HashSet::new();
+        for rule in catalog.list_all_rules()? {
+            rules_tables.insert(rule.table_name.to_ascii_lowercase());
+        }
         let mut results = Vec::new();
 
         for table_name in &tables {
@@ -4657,6 +5022,19 @@ impl SystemViewRegistry {
                         (schema, name, if partitioned { "p" } else { "r" })
                     }
                 };
+            let reltuples = storage
+                .art_indexes()
+                .pk_index_len(table_name)
+                .map_or(0.0_f32, |n| n as f32);
+            let tbl_lower = table_name.to_ascii_lowercase();
+            let relhasindex =
+                indexed_tables.contains(&tbl_lower) || storage.art_indexes().has_pk(table_name);
+            let relpersistence = if crate::sql::temp_tables::is_temp_key(table_name) {
+                "t"
+            } else {
+                "p"
+            };
+            let relhasrules = rules_tables.contains(&tbl_lower);
             let tuple = Tuple::new(vec![
                 Value::Int4(oid),       // oid
                 Value::String(relname), // relname
@@ -4671,11 +5049,17 @@ impl SystemViewRegistry {
                 bound.clone().map(Value::String).unwrap_or(Value::Null), // relpartbound
                 Value::Boolean(security.forced),                         // relforcerowsecurity
                 Value::Boolean(bound.is_some()),                         // relispartition
+                Value::Int4(10),                                         // relowner
+                Value::Int4(if partitioned { 0 } else { 2 }),            // relam
+                Value::Float4(reltuples),                                // reltuples
+                Value::Boolean(relhasindex),                             // relhasindex
+                Value::String(relpersistence.to_string()),               // relpersistence
+                Value::Boolean(relhasrules),                             // relhasrules
             ]);
             results.push(tuple);
         }
 
-        for (index_name, table_name, _index_type, _columns) in &sorted_art_indexes(storage) {
+        for (index_name, table_name, _index_type, _columns) in &art_indexes {
             let Some(oid) = oids.index(table_name, index_name) else {
                 continue;
             };
@@ -4687,9 +5071,15 @@ impl SystemViewRegistry {
                 Value::String("i".to_string()),
                 Value::Int4(oid),
                 Value::Boolean(false),
-                Value::Null,           // relpartbound
-                Value::Boolean(false), // relforcerowsecurity
-                Value::Boolean(false), // relispartition
+                Value::Null,                     // relpartbound
+                Value::Boolean(false),           // relforcerowsecurity
+                Value::Boolean(false),           // relispartition
+                Value::Int4(10),                 // relowner
+                Value::Int4(403),                // relam (btree/ART)
+                Value::Float4(0.0),              // reltuples
+                Value::Boolean(false),           // relhasindex
+                Value::String("p".to_string()),  // relpersistence
+                Value::Boolean(false),           // relhasrules
             ]));
         }
 
@@ -4701,7 +5091,7 @@ impl SystemViewRegistry {
         // through pg_class reported that the index did not exist. Their
         // identifiers are derived from table and index name, in a class of
         // their own, so they can never collide with an ART index's.
-        for metadata in &sorted_vector_indexes(storage) {
+        for metadata in &vec_indexes {
             let Some(oid) = oids.vector_index(&metadata.table_name, &metadata.name) else {
                 continue;
             };
@@ -4714,9 +5104,15 @@ impl SystemViewRegistry {
                 Value::String("i".to_string()),
                 Value::Int4(oid),
                 Value::Boolean(false),
-                Value::Null,           // relpartbound
-                Value::Boolean(false), // relforcerowsecurity
-                Value::Boolean(false), // relispartition
+                Value::Null,                     // relpartbound
+                Value::Boolean(false),           // relforcerowsecurity
+                Value::Boolean(false),           // relispartition
+                Value::Int4(10),                 // relowner
+                Value::Int4(783),                // relam
+                Value::Float4(0.0),              // reltuples
+                Value::Boolean(false),           // relhasindex
+                Value::String("p".to_string()),  // relpersistence
+                Value::Boolean(false),           // relhasrules
             ]));
         }
 
@@ -4743,6 +5139,12 @@ impl SystemViewRegistry {
                 Value::Null,                          // relpartbound
                 Value::Boolean(false),                // relforcerowsecurity
                 Value::Boolean(false),                // relispartition
+                Value::Int4(10),                      // relowner
+                Value::Int4(0),                       // relam
+                Value::Float4(1.0),                   // reltuples
+                Value::Boolean(false),                // relhasindex
+                Value::String("p".to_string()),       // relpersistence
+                Value::Boolean(false),                // relhasrules
             ]));
         }
         for table_name in &tables {
@@ -4762,18 +5164,19 @@ impl SystemViewRegistry {
                     Value::String("S".to_string()),
                     Value::Int4(oid),
                     Value::Boolean(false),
-                    Value::Null,           // relpartbound
-                    Value::Boolean(false), // relforcerowsecurity
-                    Value::Boolean(false), // relispartition
+                    Value::Null,                     // relpartbound
+                    Value::Boolean(false),           // relforcerowsecurity
+                    Value::Boolean(false),           // relispartition
+                    Value::Int4(10),                 // relowner
+                    Value::Int4(0),                  // relam
+                    Value::Float4(1.0),              // reltuples
+                    Value::Boolean(false),           // relhasindex
+                    Value::String("p".to_string()),  // relpersistence
+                    Value::Boolean(false),           // relhasrules
                 ]));
             }
         }
 
-        // Regular views (relkind='v'). Without these rows a client that
-        // enumerates relations through pg_class — psql `\d`, SQLAlchemy,
-        // drizzle — cannot see a single view. `sorted_views` fixes the
-        // enumeration order so the OIDs here match the `attrelid`s
-        // `execute_pg_attribute` emits for the same views.
         for (view_schema, view_name, _metadata) in sorted_views(storage)? {
             let Some(oid) = oids.view(&view_schema, &view_name) else {
                 continue;
@@ -4790,6 +5193,12 @@ impl SystemViewRegistry {
                 Value::Null,                    // relpartbound
                 Value::Boolean(false),          // relforcerowsecurity
                 Value::Boolean(false),          // relispartition
+                Value::Int4(10),                // relowner
+                Value::Int4(0),                 // relam
+                Value::Float4(0.0),             // reltuples
+                Value::Boolean(false),          // relhasindex
+                Value::String("p".to_string()), // relpersistence
+                Value::Boolean(true),           // relhasrules (_RETURN)
             ]));
         }
 
@@ -4898,8 +5307,8 @@ impl SystemViewRegistry {
     /// the `_<name>` array row for every entry that declares an array OID. The
     /// value order below MUST match the column order registered in
     /// `register_phase3_views`.
-    fn execute_pg_type(_ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
-        let mut results = Vec::with_capacity(BUILTIN_TYPES.len() * 2);
+    fn execute_pg_type(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let mut results = Vec::with_capacity(BUILTIN_TYPES.len() * 2 + 32);
         for t in BUILTIN_TYPES {
             let (typinput, typoutput) = builtin_type_io(t.name);
             let collation = builtin_type_collation(t.name);
@@ -4911,7 +5320,7 @@ impl SystemViewRegistry {
                 Value::Int4(10),                                             // typowner = postgres
                 Value::Int2(t.len),                                          // typlen
                 Value::Boolean(t.byval),                                     // typbyval
-                Value::String(builtin_type_typtype(t.category).to_string()), // typtype: b / r / p
+                Value::String(builtin_type_typtype(t.category).to_string()), // typtype: b / r / m / p
                 Value::String(t.category.to_string()),                       // typcategory
                 Value::Boolean(t.preferred),                                 // typispreferred
                 Value::Boolean(true),                                        // typisdefined
@@ -4955,7 +5364,369 @@ impl SystemViewRegistry {
                 ]));
             }
         }
+
+        let catalog = ctx.storage().catalog();
+        for (enum_name, _) in catalog.list_enum_types()? {
+            let oid = pg_user_object_oid(b'E', &enum_name);
+            results.push(Tuple::new(vec![
+                Value::Int4(oid),
+                Value::String(enum_name),
+                Value::Int4(PG_PUBLIC_NAMESPACE_OID),
+                Value::Int4(10),
+                Value::Int2(4),
+                Value::Boolean(true),
+                Value::String("e".to_string()),
+                Value::String("E".to_string()),
+                Value::Boolean(false),
+                Value::Boolean(true),
+                Value::String(",".to_string()),
+                Value::Int4(0),
+                Value::Int4(0),
+                Value::Int4(0),
+                Value::String("enum_in".to_string()),
+                Value::String("enum_out".to_string()),
+                Value::Boolean(false),
+                Value::Int4(0),
+                Value::Int4(-1),
+                Value::Int4(0),
+                Value::Int4(0),
+                Value::Null,
+            ]));
+        }
+        for dom in catalog.list_domains()? {
+            let oid = pg_user_object_oid(b'D', &dom.name);
+            let base_oid = Self::get_type_oid(&dom.base_type);
+            let coll_oid = if dom.collation.is_some() { 100 } else { 0 };
+            results.push(Tuple::new(vec![
+                Value::Int4(oid),
+                Value::String(dom.name),
+                Value::Int4(PG_PUBLIC_NAMESPACE_OID),
+                Value::Int4(10),
+                Value::Int2(-1),
+                Value::Boolean(false),
+                Value::String("d".to_string()),
+                Value::String("U".to_string()),
+                Value::Boolean(false),
+                Value::Boolean(true),
+                Value::String(",".to_string()),
+                Value::Int4(0),
+                Value::Int4(0),
+                Value::Int4(0),
+                Value::String("domain_in".to_string()),
+                Value::String("domain_out".to_string()),
+                Value::Boolean(dom.not_null),
+                Value::Int4(base_oid),
+                Value::Int4(-1),
+                Value::Int4(0),
+                Value::Int4(coll_oid),
+                dom.default_sql.map(Value::String).unwrap_or(Value::Null),
+            ]));
+        }
+        for ut in catalog.list_user_types()? {
+            let oid = pg_user_object_oid(b'U', &ut.name);
+            let mut is_defined = true;
+            let (typtype, category, typin, typout) = match &ut.kind {
+                crate::storage::pg_objects::UserTypeKind::Shell => {
+                    is_defined = false;
+                    ("p", "P", "-", "-")
+                }
+                crate::storage::pg_objects::UserTypeKind::Base { .. } => {
+                    ("b", "U", "base_in", "base_out")
+                }
+                crate::storage::pg_objects::UserTypeKind::Composite { .. } => {
+                    ("c", "C", "record_in", "record_out")
+                }
+                crate::storage::pg_objects::UserTypeKind::Range { .. } => {
+                    ("r", "R", "range_in", "range_out")
+                }
+            };
+            results.push(Tuple::new(vec![
+                Value::Int4(oid),
+                Value::String(ut.name),
+                Value::Int4(PG_PUBLIC_NAMESPACE_OID),
+                Value::Int4(10),
+                Value::Int2(-1),
+                Value::Boolean(false),
+                Value::String(typtype.to_string()),
+                Value::String(category.to_string()),
+                Value::Boolean(false),
+                Value::Boolean(is_defined),
+                Value::String(",".to_string()),
+                Value::Int4(0),
+                Value::Int4(0),
+                Value::Int4(0),
+                Value::String(typin.to_string()),
+                Value::String(typout.to_string()),
+                Value::Boolean(false),
+                Value::Int4(0),
+                Value::Int4(-1),
+                Value::Int4(0),
+                Value::Int4(0),
+                Value::Null,
+            ]));
+        }
         Ok(results)
+    }
+
+    fn execute_pg_enum(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let mut rows = Vec::new();
+        for (enum_name, labels) in ctx.storage().catalog().list_enum_types()? {
+            let enumtypid = pg_user_object_oid(b'E', &enum_name);
+            for (idx, label) in labels.iter().enumerate() {
+                let oid = pg_user_object_oid(b'e', &format!("{enum_name}:{idx}:{label}"));
+                rows.push(Tuple::new(vec![
+                    Value::Int4(oid),
+                    Value::Int4(enumtypid),
+                    Value::Float4((idx + 1) as f32),
+                    Value::String(label.clone()),
+                ]));
+            }
+        }
+        Ok(rows)
+    }
+
+    fn execute_pg_range(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        const BUILTIN_RANGES: &[(i32, i32, i32, i32, i32, i32)] = &[
+            (3904, 23, 4451, 1978, 3914, 3922),
+            (3926, 20, 4536, 3124, 3928, 3923),
+            (3906, 1700, 4532, 3125, 0, 3924),
+            (3908, 1114, 4533, 3128, 0, 3925),
+            (3910, 1184, 4534, 3127, 0, 3929),
+            (3912, 1082, 4535, 3122, 3915, 3930),
+        ];
+        let mut rows: Vec<Tuple> = BUILTIN_RANGES
+            .iter()
+            .map(|&(rngtypid, rngsubtype, rngmultitypid, rngsubopc, rngcanonical, rngsubdiff)| {
+                Tuple::new(vec![
+                    Value::Int4(rngtypid),
+                    Value::Int4(rngsubtype),
+                    Value::Int4(rngmultitypid),
+                    Value::Int4(0),
+                    Value::Int4(rngsubopc),
+                    Value::Int4(rngcanonical),
+                    Value::Int4(rngsubdiff),
+                ])
+            })
+            .collect();
+
+        for ut in ctx.storage().catalog().list_user_types()? {
+            if let crate::storage::pg_objects::UserTypeKind::Range { subtype, .. } = ut.kind {
+                let rngtypid = pg_user_object_oid(b'U', &ut.name);
+                let sub_oid = builtin_type_name_to_oid(&subtype);
+                rows.push(Tuple::new(vec![
+                    Value::Int4(rngtypid),
+                    Value::Int4(sub_oid),
+                    Value::Int4(0),
+                    Value::Int4(0),
+                    Value::Int4(0),
+                    Value::Int4(0),
+                    Value::Int4(0),
+                ]));
+            }
+        }
+        Ok(rows)
+    }
+
+    fn execute_pg_am() -> Vec<Tuple> {
+        const AMS: &[(i32, &str, &str, &str)] = &[
+            (2, "heap", "heap_tableam_handler", "t"),
+            (403, "btree", "bthandler", "i"),
+            (405, "hash", "hashhandler", "i"),
+            (783, "gist", "gisthandler", "i"),
+            (2742, "gin", "ginhandler", "i"),
+            (3580, "brin", "brinhandler", "i"),
+        ];
+        AMS.iter()
+            .map(|&(oid, name, handler, amtype)| {
+                Tuple::new(vec![
+                    Value::Int4(oid),
+                    Value::String(name.to_string()),
+                    Value::String(handler.to_string()),
+                    Value::String(amtype.to_string()),
+                ])
+            })
+            .collect()
+    }
+
+    fn execute_pg_collation(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        const BUILTINS: &[(i32, &str, i32, &str, bool, i32, &str, &str, &str)] = &[
+            (100, "default", 11, "d", true, -1, "", "", ""),
+            (950, "C", 11, "c", true, -1, "C", "C", ""),
+            (951, "POSIX", 11, "c", true, -1, "POSIX", "POSIX", ""),
+            (952, "ucs_basic", 11, "b", true, 6, "C", "C", ""),
+            (953, "C.UTF-8", 11, "c", true, 6, "C.UTF-8", "C.UTF-8", ""),
+            (954, "en_US.utf8", 11, "i", true, 6, "en_US.utf8", "en_US.utf8", "en-US"),
+        ];
+        let mut rows: Vec<Tuple> = BUILTINS
+            .iter()
+            .map(|&(oid, name, nsp, prov, det, enc, col, ctype, icu)| {
+                Tuple::new(vec![
+                    Value::Int4(oid),
+                    Value::String(name.to_string()),
+                    Value::Int4(nsp),
+                    Value::Int4(10),
+                    Value::String(prov.to_string()),
+                    Value::Boolean(det),
+                    Value::Int4(enc),
+                    Value::String(col.to_string()),
+                    Value::String(ctype.to_string()),
+                    Value::String(icu.to_string()),
+                ])
+            })
+            .collect();
+
+        for c in ctx.storage().catalog().list_collations()? {
+            let oid = pg_user_object_oid(b'O', &c.name);
+            let prov = if c.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("icu")) {
+                "i"
+            } else {
+                "c"
+            };
+            rows.push(Tuple::new(vec![
+                Value::Int4(oid),
+                Value::String(c.name),
+                Value::Int4(PG_PUBLIC_NAMESPACE_OID),
+                Value::Int4(10),
+                Value::String(prov.to_string()),
+                Value::Boolean(c.deterministic),
+                Value::Int4(6),
+                Value::String(c.lc_collate.unwrap_or_default()),
+                Value::String(c.lc_ctype.unwrap_or_default()),
+                Value::String(c.locale.unwrap_or_default()),
+            ]));
+        }
+        Ok(rows)
+    }
+
+    fn execute_pg_rewrite(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
+        let catalog = storage.catalog();
+        let table_oids = DictOids::load(storage, OidScope::Tables)?;
+        let mut rows = Vec::new();
+        for (view_schema, view_name, _meta) in sorted_views(storage)? {
+            let Some(rel_oid) = table_oids.view(&view_schema, &view_name) else {
+                continue;
+            };
+            let rule_oid = pg_user_object_oid(b'R', &format!("{view_schema}.{view_name}._RETURN"));
+            rows.push(Tuple::new(vec![
+                Value::Int4(rule_oid),
+                Value::String("_RETURN".to_string()),
+                Value::Int4(rel_oid),
+                Value::String("1".to_string()),
+                Value::String("O".to_string()),
+                Value::Boolean(true),
+                Value::String(String::new()),
+                Value::String("(SELECT)".to_string()),
+            ]));
+        }
+        for r in catalog.list_all_rules()? {
+            let ev_class = table_oids
+                .table(&r.table_name)
+                .or_else(|| {
+                    let (s, v) = crate::sql::Planner::split_schema_key(&r.table_name);
+                    table_oids.view(&s, &v)
+                })
+                .unwrap_or(0);
+            let ev_type = match r.event.to_ascii_uppercase().as_str() {
+                "SELECT" => "1",
+                "UPDATE" => "2",
+                "INSERT" => "3",
+                "DELETE" => "4",
+                _ => "1",
+            };
+            let rule_oid = pg_user_object_oid(b'R', &format!("{}.{}", r.table_name, r.name));
+            rows.push(Tuple::new(vec![
+                Value::Int4(rule_oid),
+                Value::String(r.name),
+                Value::Int4(ev_class),
+                Value::String(ev_type.to_string()),
+                Value::String(r.enabled.to_string()),
+                Value::Boolean(r.instead),
+                Value::String(r.where_sql.unwrap_or_default()),
+                Value::String(r.actions_sql.join("; ")),
+            ]));
+        }
+        Ok(rows)
+    }
+
+    fn execute_pg_depend(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let storage = ctx.storage();
+        let oids = DictOids::load(storage, OidScope::Indexes)?;
+        let mut rows = Vec::new();
+        for (index_name, table_name, _, _) in sorted_art_indexes(storage) {
+            if let (Some(idx_oid), Some(tbl_oid)) = (oids.index(&table_name, &index_name), oids.table(&table_name)) {
+                rows.push(Tuple::new(vec![
+                    Value::Int4(1259),
+                    Value::Int4(idx_oid),
+                    Value::Int4(0),
+                    Value::Int4(1259),
+                    Value::Int4(tbl_oid),
+                    Value::Int4(0),
+                    Value::String("a".to_string()),
+                ]));
+            }
+        }
+        Ok(rows)
+    }
+
+    fn execute_pg_extension(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let mut installed: std::collections::BTreeMap<String, (String, String)> = std::collections::BTreeMap::new();
+        installed.insert("plpgsql".to_string(), ("1.0".to_string(), "pg_catalog".to_string()));
+        installed.insert("vector".to_string(), ("0.8.0".to_string(), "public".to_string()));
+        for (name, ver, schema) in ctx.storage().catalog().list_extensions()? {
+            installed.insert(name, (ver, schema));
+        }
+        let rows = installed
+            .into_iter()
+            .map(|(name, (ver, schema))| {
+                let oid = match name.as_str() {
+                    "plpgsql" => 13596,
+                    "vector" => 16384,
+                    _ => pg_user_object_oid(b'X', &name),
+                };
+                let nsp_oid = if schema.eq_ignore_ascii_case("pg_catalog") {
+                    11
+                } else {
+                    crate::sql::Planner::schema_name_to_oid(&schema)
+                };
+                Tuple::new(vec![
+                    Value::Int4(oid),
+                    Value::String(name),
+                    Value::Int4(10),
+                    Value::Int4(nsp_oid),
+                    Value::Boolean(true),
+                    Value::String(ver),
+                    Value::Null,
+                    Value::Null,
+                ])
+            })
+            .collect();
+        Ok(rows)
+    }
+
+    fn execute_pg_available_extensions(ctx: &DictContext<'_>) -> Result<Vec<Tuple>> {
+        let mut installed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        installed.insert("plpgsql".to_string(), "1.0".to_string());
+        installed.insert("vector".to_string(), "0.8.0".to_string());
+        for (name, ver, _) in ctx.storage().catalog().list_extensions()? {
+            installed.insert(name.to_ascii_lowercase(), ver);
+        }
+        let rows = AVAILABLE_PG_EXTENSIONS
+            .iter()
+            .map(|&(name, default_ver, comment)| {
+                let inst_val = installed
+                    .get(name)
+                    .map(|v| Value::String(v.clone()))
+                    .unwrap_or(Value::Null);
+                Tuple::new(vec![
+                    Value::String(name.to_string()),
+                    Value::String(default_ver.to_string()),
+                    inst_val,
+                    Value::String(comment.to_string()),
+                ])
+            })
+            .collect();
+        Ok(rows)
     }
 
     /// Execute pg_namespace() system view
@@ -6143,6 +6914,36 @@ impl SystemViewRegistry {
             DataType::Vector(_) => 16385,
             DataType::TsVector => 3614,
             DataType::TsQuery => 3615,
+            DataType::Jsonpath => 4072,
+            DataType::Int4Range => 3904,
+            DataType::NumRange => 3906,
+            DataType::TsRange => 3908,
+            DataType::TstzRange => 3910,
+            DataType::DateRange => 3912,
+            DataType::Int8Range => 3926,
+            DataType::Int4Multirange => 4451,
+            DataType::NumMultirange => 4532,
+            DataType::TsMultirange => 4533,
+            DataType::TstzMultirange => 4534,
+            DataType::DateMultirange => 4535,
+            DataType::Int8Multirange => 4536,
+            DataType::Inet => 869,
+            DataType::Cidr => 650,
+            DataType::Macaddr => 829,
+            DataType::Macaddr8 => 774,
+            DataType::Point => 600,
+            DataType::Lseg => 601,
+            DataType::GeoPath => 602,
+            DataType::Box2D => 603,
+            DataType::Polygon => 604,
+            DataType::Line => 628,
+            DataType::Circle => 718,
+            DataType::Oid => 26,
+            DataType::RegClass => 2205,
+            DataType::RegType => 2206,
+            DataType::RegProc => 24,
+            DataType::Money => 790,
+            DataType::PgLsn => 3220,
         }
     }
 
@@ -7151,12 +7952,13 @@ mod tests {
                 if text(row, cat_i) == "A" {
                     assert_eq!(name, format!("_{base}"), "an array row must be named _<element>");
                 } else {
-                    // The one non-array `typelem` PostgreSQL has in this
-                    // inventory: a `point` is a pair of `float8` (review NIT-4).
-                    assert_eq!(
-                        (name.as_str(), base.as_str()),
-                        ("point", "float8"),
-                        "the only non-array typelem is point -> float8"
+                    // PostgreSQL geometric non-array `typelem`s: point/line -> float8, lseg/box -> point.
+                    assert!(
+                        matches!(
+                            (name.as_str(), base.as_str()),
+                            ("point", "float8") | ("line", "float8") | ("lseg", "point") | ("box", "point")
+                        ),
+                        "unexpected non-array typelem: {name} -> {base}"
                     );
                 }
             }

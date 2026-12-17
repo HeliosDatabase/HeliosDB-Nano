@@ -58,6 +58,7 @@ mod mv_scheduler;
 mod mv_system_views;
 mod mvcc;
 pub mod partition_catalog;
+pub mod pg_objects;
 mod prefix_decode;
 pub(crate) mod range_topk;
 pub mod rename_lineage;
@@ -99,6 +100,7 @@ mod vector_index;
 pub mod version_gc;
 mod view_catalog;
 mod wal;
+pub(crate) use wal::statement_capture::Guard as StatementWalCaptureGuard;
 pub(crate) mod wal_recovery;
 // The one decision of whether this process may write to the RocksDB store.
 mod write_gate;
@@ -109,6 +111,8 @@ pub mod bloom_filter;
 pub mod implicit_smfi;
 pub mod predicate_pushdown;
 pub mod simd_filter;
+pub(crate) mod smfi_batch_agg;
+pub(crate) mod sst_bulk_copy;
 pub mod zone_map;
 
 // Lock-free high-performance ingestion subsystem

@@ -219,6 +219,7 @@ fn walk(
             Language::Go => visit_go(node, source, scope, parent_idx, symbols, refs),
             Language::Markdown => visit_markdown(node, source, scope, parent_idx, symbols),
             Language::Sql => visit_sql(node, source, scope, parent_idx, symbols),
+            Language::Bash => visit_bash(node, source, scope, parent_idx, symbols, refs),
         };
 
         // Descend into children with the possibly-updated scope / parent.
@@ -351,6 +352,136 @@ fn emit_named_block(
         },
     );
     (true, Some(qualified), Some(idx))
+}
+
+fn is_bash_builtin(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "echo"
+            | "printf"
+            | "return"
+            | "local"
+            | "export"
+            | "declare"
+            | "typeset"
+            | "readonly"
+            | "unset"
+            | "set"
+            | "shopt"
+            | "cd"
+            | "pwd"
+            | "pushd"
+            | "popd"
+            | "exit"
+            | "trap"
+            | "test"
+            | "["
+            | "[["
+            | "true"
+            | "false"
+            | "read"
+            | "shift"
+            | "break"
+            | "continue"
+            | "eval"
+            | "exec"
+            | "source"
+            | "."
+            | "command"
+            | "builtin"
+            | "alias"
+            | "unalias"
+            | "hash"
+            | "type"
+            | "wait"
+            | "kill"
+            | "umask"
+            | "ulimit"
+            | "getopts"
+            | "let"
+            | "mapfile"
+            | "readarray"
+    )
+}
+
+fn visit_bash(
+    node: Node<'_>,
+    source: &str,
+    scope: &[String],
+    parent_idx: Option<usize>,
+    symbols: &mut Vec<Symbol>,
+    refs: &mut Vec<SymbolRef>,
+) -> (bool, Option<String>, Option<usize>) {
+    if node.kind() != "function_definition" {
+        return (false, None, None);
+    }
+    let name_node = node.child_by_field_name("name").or_else(|| {
+        let nc = node.named_child_count();
+        (0..nc)
+            .filter_map(|i| node.named_child(i))
+            .find(|c| c.kind() == "word")
+    });
+    let Some(n) = name_node else {
+        return (false, None, None);
+    };
+    let name = node_text(n, source).unwrap_or_default().trim().to_string();
+    if name.is_empty() {
+        return (false, None, None);
+    }
+    let qualified = make_qualified(scope, &name);
+    let sig = first_line(node_text(node, source).unwrap_or("")).to_string();
+    let idx = push(
+        symbols,
+        Symbol {
+            name: name.clone(),
+            qualified: qualified.clone(),
+            kind: SymbolKind::Function,
+            signature: sig,
+            visibility: Visibility::Public,
+            line_start: node.start_position().row as u32 + 1,
+            line_end: node.end_position().row as u32 + 1,
+            byte_start: node.start_byte() as u32,
+            byte_end: node.end_byte() as u32,
+            parent_idx,
+        },
+    );
+    collect_bash_call_refs(source, node, idx, &name, refs);
+    (true, Some(qualified), Some(idx))
+}
+
+fn collect_bash_call_refs(
+    source: &str,
+    owner: Node<'_>,
+    owner_idx: usize,
+    self_name: &str,
+    refs: &mut Vec<SymbolRef>,
+) {
+    let mut c = owner.walk();
+    let mut stack: Vec<Node<'_>> = vec![owner];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "command" {
+            let cmd_node = n
+                .child_by_field_name("name")
+                .or_else(|| n.named_child(0).filter(|ch| ch.kind() == "command_name"));
+            if let Some(cn) = cmd_node {
+                let raw = node_text(cn, source).unwrap_or("").trim();
+                let target = raw.trim_matches(|ch| ch == '"' || ch == '\'');
+                if !target.is_empty() && !is_bash_builtin(target) && target != self_name {
+                    refs.push(SymbolRef {
+                        from_idx: owner_idx,
+                        to_name: target.to_string(),
+                        kind: SymbolRefKind::Calls,
+                        line: n.start_position().row as u32 + 1,
+                        byte_start: n.start_byte() as u32,
+                        byte_end: n.end_byte() as u32,
+                    });
+                }
+            }
+        }
+        for child in n.named_children(&mut c) {
+            stack.push(child);
+        }
+    }
 }
 
 fn visit_typescript(
@@ -732,6 +863,7 @@ fn collect_imports(lang: Language, source: &str, tree: &Tree, refs: &mut Vec<Sym
             Language::Python => python_import(n, source, refs),
             Language::TypeScript | Language::Tsx | Language::JavaScript => ts_import(n, source, refs),
             Language::Go => go_import(n, source, refs),
+            Language::Bash => bash_import(n, source, refs),
             Language::Markdown | Language::Sql => {} // no imports modelled
         }
         // Only descend into children if the node wasn't handled as an
@@ -825,6 +957,46 @@ fn go_import(n: Node<'_>, source: &str, refs: &mut Vec<SymbolRef>) {
             byte_start: n.start_byte() as u32,
             byte_end: n.end_byte() as u32,
         });
+    }
+}
+
+fn bash_import(n: Node<'_>, source: &str, refs: &mut Vec<SymbolRef>) {
+    if n.kind() != "command" {
+        return;
+    }
+    let cmd_node = n
+        .child_by_field_name("name")
+        .or_else(|| n.named_child(0).filter(|ch| ch.kind() == "command_name"));
+    let Some(cn) = cmd_node else {
+        return;
+    };
+    let cmd = node_text(cn, source).unwrap_or("").trim();
+    if cmd != "source" && cmd != "." {
+        return;
+    }
+    let arg = n.child_by_field_name("argument").or_else(|| {
+        let nc = n.named_child_count();
+        (0..nc)
+            .filter_map(|i| n.named_child(i))
+            .find(|c| c.kind() != "command_name")
+    });
+    if let Some(a) = arg {
+        let target = node_text(a, source)
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim()
+            .to_string();
+        if !target.is_empty() {
+            refs.push(SymbolRef {
+                from_idx: 0,
+                to_name: target,
+                kind: SymbolRefKind::Imports,
+                line: n.start_position().row as u32 + 1,
+                byte_start: n.start_byte() as u32,
+                byte_end: n.end_byte() as u32,
+            });
+        }
     }
 }
 

@@ -41,7 +41,7 @@ pub use diff::{
     ast_diff, lsp_body_diff, lsp_references_diff, AsOfRef, AstDiffRow, BodyDiffLine, BodyOp, DiffChange, RefDiffRow,
 };
 #[cfg(feature = "code-embed")]
-pub use embed::FastEmbedder;
+pub use embed::{resolve_fastembed_cache_dir, EmbedModelPreset, FastEmbedder};
 pub use embed::{Embedder, HttpEmbedder, NoopEmbedder};
 pub use lsp::{
     lsp_call_hierarchy, lsp_definition, lsp_hover, lsp_references, CallDirection, CallHierarchyRow, DefinitionHint,

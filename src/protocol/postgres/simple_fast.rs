@@ -26,6 +26,18 @@ fn select_one_row_desc_bytes() -> &'static [u8] {
 }
 
 #[inline]
+fn ha_is_read_only() -> bool {
+    #[cfg(feature = "ha-tier1")]
+    {
+        crate::replication::ha_state::ha_state().is_read_only()
+    }
+    #[cfg(not(feature = "ha-tier1"))]
+    {
+        false
+    }
+}
+
+#[inline]
 fn int_to_value(v: i64) -> Value {
     match i32::try_from(v) {
         Ok(i) => Value::Int4(i),
@@ -702,7 +714,7 @@ where
                 }
             }
             b'U' | b'u' => {
-                if self.session_is_read_only() || crate::replication::ha_state::ha_state().is_read_only() {
+                if self.session_is_read_only() || ha_is_read_only() {
                     return None;
                 }
                 let sync_wait = crate::storage::replication_wait::sync_wait_active();
@@ -794,7 +806,7 @@ where
                 }
             }
             b'I' | b'i' => {
-                if self.session_is_read_only() || crate::replication::ha_state::ha_state().is_read_only() {
+                if self.session_is_read_only() || ha_is_read_only() {
                     return None;
                 }
                 let sync_wait = crate::storage::replication_wait::sync_wait_active();

@@ -352,6 +352,7 @@ impl Planner {
             | LogicalPlan::DropSequence { .. }
             | LogicalPlan::CreateEnumType { .. }
             | LogicalPlan::DropEnumType { .. }
+            | LogicalPlan::PgUtilityDdl(_)
             | LogicalPlan::CreateSchema { .. }
             | LogicalPlan::DropSchema { .. }
             | LogicalPlan::DropRole { .. }
@@ -384,6 +385,7 @@ impl Planner {
             | LogicalPlan::AlterTableDropConstraint { .. }
             | LogicalPlan::Truncate { .. }
             | LogicalPlan::TruncateTables { .. }
+            | LogicalPlan::CopyFile { .. }
             | LogicalPlan::CreateBranch { .. }
             | LogicalPlan::DropBranch { .. }
             | LogicalPlan::AlterBranch { .. }

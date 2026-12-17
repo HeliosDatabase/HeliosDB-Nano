@@ -7040,6 +7040,11 @@ where
                     self.write_buf.put_i32(10);
                     self.write_buf.put_slice(b"<columnar>");
                 }
+                Value::PgScalar(s) => {
+                    let text = s.0.to_pg_text();
+                    self.write_buf.put_i32(text.len() as i32);
+                    self.write_buf.put_slice(text.as_bytes());
+                }
             }
         }
 
@@ -7916,7 +7921,7 @@ where
         };
 
         if let Some(items) = returning_items {
-            let table_schema = catalog.get_table_schema(table_name)?;
+            let (_, table_schema, _) = self.database.resolve_table_or_view_schema(table_name)?;
             crate::EmbeddedDatabase::returning_schema(&table_schema, items)
         } else {
             Ok(Schema::new(vec![]))
@@ -8636,6 +8641,36 @@ pub(super) fn datatype_to_oid(dt: &crate::DataType) -> i32 {
         // HDB-002: the FTS types carry PostgreSQL's real OIDs.
         crate::DataType::TsVector => 3614,
         crate::DataType::TsQuery => 3615,
+        crate::DataType::Jsonpath => 4072,
+        crate::DataType::Int4Range => 3904,
+        crate::DataType::NumRange => 3906,
+        crate::DataType::TsRange => 3908,
+        crate::DataType::TstzRange => 3910,
+        crate::DataType::DateRange => 3912,
+        crate::DataType::Int8Range => 3926,
+        crate::DataType::Int4Multirange => 4451,
+        crate::DataType::NumMultirange => 4532,
+        crate::DataType::TsMultirange => 4533,
+        crate::DataType::TstzMultirange => 4534,
+        crate::DataType::DateMultirange => 4535,
+        crate::DataType::Int8Multirange => 4536,
+        crate::DataType::Inet => 869,
+        crate::DataType::Cidr => 650,
+        crate::DataType::Macaddr => 829,
+        crate::DataType::Macaddr8 => 774,
+        crate::DataType::Point => 600,
+        crate::DataType::Lseg => 601,
+        crate::DataType::GeoPath => 602,
+        crate::DataType::Box2D => 603,
+        crate::DataType::Polygon => 604,
+        crate::DataType::Line => 628,
+        crate::DataType::Circle => 718,
+        crate::DataType::Oid => 26,
+        crate::DataType::RegClass => 2205,
+        crate::DataType::RegType => 2206,
+        crate::DataType::RegProc => 24,
+        crate::DataType::Money => 790,
+        crate::DataType::PgLsn => 3220,
         // HDB-002 / sprinter 671743292162: `vector` is advertised as TEXT (25)
         // — which is what the value on the wire literally is: pgvector's text
         // form, `[0.1,0.2]`. It deliberately does NOT advertise the user-band
@@ -8755,6 +8790,7 @@ pub(super) fn tuple_to_pg_values(tuple: &Tuple) -> Vec<Option<Vec<u8>>> {
                 Value::DictRef { dict_id } => Some(itoa::Buffer::new().format(*dict_id).as_bytes().to_vec()),
                 Value::CasRef { hash } => Some(hex::encode(hash).into_bytes()),
                 Value::ColumnarRef => Some(b"<columnar>".to_vec()),
+                Value::PgScalar(s) => Some(s.0.to_pg_text().into_bytes()),
             }
         })
         .collect()
@@ -10473,6 +10509,18 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     if lower.contains("integer out of range") || lower.contains("arithmetic overflow") {
         return sqlstate::NUMERIC_VALUE_OUT_OF_RANGE; // 22003
     }
+    if lower.starts_with("cannot cast '") {
+        if lower.contains("number too large")
+            || lower.contains("number too small")
+            || lower.contains("out of range")
+        {
+            return sqlstate::NUMERIC_VALUE_OUT_OF_RANGE; // 22003
+        }
+        if lower.contains(" to date") || lower.contains(" to time") || lower.contains(" to timestamp") {
+            return sqlstate::INVALID_DATETIME_FORMAT; // 22007
+        }
+        return sqlstate::INVALID_TEXT_REPRESENTATION; // 22P02
+    }
     let not_found = lower.contains("not found") || lower.contains("does not exist") || lower.contains("doesn't exist");
 
     // GH#28: PostgreSQL's own wording for a postmaster-scoped parameter
@@ -10971,13 +11019,13 @@ pub(crate) fn detail_hint_for_error(code: &str, error: &Error) -> (Option<String
 }
 
 #[derive(Default)]
-struct StructuredErrorFields {
-    position: Option<i32>,
-    schema_name: Option<String>,
-    table_name: Option<String>,
-    column_name: Option<String>,
-    constraint_name: Option<String>,
-    detail: Option<String>,
+pub(crate) struct StructuredErrorFields {
+    pub(crate) position: Option<i32>,
+    pub(crate) schema_name: Option<String>,
+    pub(crate) table_name: Option<String>,
+    pub(crate) column_name: Option<String>,
+    pub(crate) constraint_name: Option<String>,
+    pub(crate) detail: Option<String>,
 }
 
 fn extract_quoted_after_ci(haystack: &str, needle: &str) -> Option<String> {
@@ -11093,7 +11141,7 @@ fn compute_syntax_error_position(message: &str, stmt_sql: Option<&str>) -> Optio
     None
 }
 
-fn extract_structured_error_fields(
+pub(crate) fn extract_structured_error_fields(
     code: &str,
     message: &str,
     stmt_sql: Option<&str>,

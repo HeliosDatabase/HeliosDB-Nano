@@ -636,6 +636,15 @@ pub fn is_catalog_key_class(class: KeyClass) -> bool {
             | KeyClass::MetaSchema
             | KeyClass::MetaDatabase
             | KeyClass::MetaEnumType
+            | KeyClass::MetaExtension
+            | KeyClass::MetaUserType
+            | KeyClass::MetaDomain
+            | KeyClass::MetaRule
+            | KeyClass::MetaStatObj
+            | KeyClass::MetaPublication
+            | KeyClass::MetaCollation
+            | KeyClass::MetaInherits
+            | KeyClass::MetaTableOptions
             | KeyClass::MetaIdentity
             | KeyClass::MetaColumnOptions
             | KeyClass::MetaComment
@@ -679,6 +688,8 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         "meta:history_purge:",
         "meta:identity:",
         "meta:attoptions:",
+        "meta:table_options:",
+        "meta:inherits:",
         "meta:shardkey:",
         "meta:shardclass:",
         "table_constraints:",
@@ -688,6 +699,13 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         if let Some(rest) = s.strip_prefix(prefix) {
             if !rest.is_empty() {
                 return Some(rest.to_string());
+            }
+        }
+    }
+    if let Some(rest) = s.strip_prefix("meta:rule:") {
+        if let Some((tbl, _)) = rest.split_once(':') {
+            if !tbl.is_empty() {
+                return Some(tbl.to_string());
             }
         }
     }

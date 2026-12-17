@@ -99,6 +99,7 @@ fn format_value(value: &Value) -> String {
         Value::DictRef { dict_id } => format!("<dict:{}>", dict_id).dimmed().to_string(),
         Value::CasRef { hash } => format!("<cas:{}>", hex::encode(&hash[..8])).dimmed().to_string(),
         Value::ColumnarRef => "<columnar>".dimmed().to_string(),
+        Value::PgScalar(s) => s.0.to_pg_text(),
         Value::Interval(microseconds) => {
             // Format interval as human-readable duration
             let total_secs = *microseconds / 1_000_000;
@@ -197,6 +198,7 @@ fn format_datatype(dt: &DataType) -> String {
         // HDB-002: the FTS types are declared types of their own now.
         DataType::TsVector => "TSVECTOR".to_string(),
         DataType::TsQuery => "TSQUERY".to_string(),
+        dt => dt.to_string(),
     }
 }
 

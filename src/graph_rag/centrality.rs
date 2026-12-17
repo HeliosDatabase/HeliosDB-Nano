@@ -155,6 +155,8 @@ mod tests {
             text: None,
             source_ref: None,
             hop_distance: hop,
+            extra: None,
+            score: None,
         }
     }
 

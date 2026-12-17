@@ -28,7 +28,7 @@
 //! frame or without a transaction cannot fire it and is refused (0A000)
 //! instead of writing past the trigger.
 
-use crate::sql::logical_plan::{TriggerEvent, TriggerFor, TriggerTiming, TriggerType};
+use crate::sql::logical_plan::{TransitionTable, TriggerEvent, TriggerFor, TriggerTiming, TriggerType};
 use crate::sql::procedural::ProceduralBlock;
 use crate::sql::trigger_exec::{
     self, InlineTriggerBody, NestingGuard, TriggerCall, TriggerExecInfo, TriggerOp, TriggerReturn,
@@ -38,9 +38,11 @@ use crate::sql::trigger_exec::{
 use crate::sql::trigger_syntax::{decode_drop_function, plain_or_quoted, TriggerTarget, ANY_TABLE};
 use crate::sql::triggers::{FiringTrigger, TableTriggers, TriggerDefinition, TriggerRowContext};
 use crate::{storage, EmbeddedDatabase, Error, Result, Schema, SessionNotice, Tuple, Value};
-use std::cell::RefCell;
+use parking_lot::RwLock;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 /// Marks the refusal to drop a function a trigger runs (SQLSTATE 2BP01).
 pub const TRIGGER_DEPENDS_MARKER: &str = "cannot be dropped because some objects depend on it";
@@ -79,6 +81,257 @@ struct Frame {
 
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    static TRANSITION_TABLES_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static ACTIVE_TRANSITION_TABLES: RefCell<Vec<(String, Arc<Schema>, Vec<Tuple>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Global fast-path count of queued deferred constraint triggers and active
+/// `SET CONSTRAINTS` trigger timing overrides across all engines.
+static DEFERRED_CONSTRAINT_TRIGGER_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DEFERRED_CONSTRAINT_STATES: OnceLock<RwLock<HashMap<(u64, i32), TxnConstraintTriggerState>>> =
+    OnceLock::new();
+
+fn deferred_states() -> &'static RwLock<HashMap<(u64, i32), TxnConstraintTriggerState>> {
+    DEFERRED_CONSTRAINT_STATES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[derive(Clone)]
+struct PendingConstraintTrigger {
+    trigger: FiringTrigger,
+    gate: Arc<GateInner>,
+    old: Option<Tuple>,
+    new: Option<Tuple>,
+}
+
+#[derive(Default)]
+struct TxnConstraintTriggerState {
+    txn_id: u64,
+    all_override: Option<bool>,
+    named_overrides: HashMap<String, bool>,
+    pending: Vec<PendingConstraintTrigger>,
+}
+
+fn recompute_deferred_constraint_count(map: &HashMap<(u64, i32), TxnConstraintTriggerState>) {
+    let total: usize = map
+        .values()
+        .map(|s| s.pending.len() + s.named_overrides.len() + usize::from(s.all_override.is_some()))
+        .sum();
+    DEFERRED_CONSTRAINT_TRIGGER_COUNT.store(total, AtomicOrdering::Release);
+}
+
+#[inline]
+pub(crate) fn has_pending_or_overridden_constraint_triggers() -> bool {
+    DEFERRED_CONSTRAINT_TRIGGER_COUNT.load(AtomicOrdering::Acquire) != 0
+}
+
+#[inline]
+pub(crate) fn transition_tables_active() -> bool {
+    TRANSITION_TABLES_ACTIVE.with(Cell::get)
+}
+
+pub(crate) fn active_transition_tables() -> Vec<(String, Arc<Schema>, Vec<Tuple>)> {
+    if !transition_tables_active() {
+        return Vec::new();
+    }
+    ACTIVE_TRANSITION_TABLES.with(|tables| tables.borrow().clone())
+}
+
+struct TransitionTableGuard {
+    prev_active: bool,
+    prev_tables: Vec<(String, Arc<Schema>, Vec<Tuple>)>,
+}
+
+impl TransitionTableGuard {
+    fn enter(tables: Vec<(String, Arc<Schema>, Vec<Tuple>)>) -> Self {
+        let prev_active = TRANSITION_TABLES_ACTIVE.with(|a| a.replace(!tables.is_empty()));
+        let prev_tables = ACTIVE_TRANSITION_TABLES.with(|t| std::mem::replace(&mut *t.borrow_mut(), tables));
+        Self {
+            prev_active,
+            prev_tables,
+        }
+    }
+}
+
+impl Drop for TransitionTableGuard {
+    fn drop(&mut self) {
+        let tables = std::mem::take(&mut self.prev_tables);
+        ACTIVE_TRANSITION_TABLES.with(|t| *t.borrow_mut() = tables);
+        TRANSITION_TABLES_ACTIVE.with(|a| a.set(self.prev_active));
+    }
+}
+
+pub(crate) fn clear_deferred_constraint_triggers_for_current_session(engine_id: u64) {
+    if !has_pending_or_overridden_constraint_triggers() {
+        return;
+    }
+    let pid = crate::session_backend_pid_tls();
+    let mut guard = deferred_states().write();
+    if guard.remove(&(engine_id, pid)).is_some() {
+        recompute_deferred_constraint_count(&guard);
+    }
+}
+
+pub(crate) fn unregister_deferred_engine(engine_id: u64) {
+    let Some(map) = DEFERRED_CONSTRAINT_STATES.get() else {
+        return;
+    };
+    let mut guard = map.write();
+    let before = guard.len();
+    guard.retain(|(eid, _), _| *eid != engine_id);
+    if guard.len() != before {
+        recompute_deferred_constraint_count(&guard);
+    }
+}
+
+pub(crate) fn apply_set_constraints_for_triggers(
+    db: &EmbeddedDatabase,
+    txn: Option<&storage::Transaction>,
+    names: &[String],
+    deferred: bool,
+) -> Result<usize> {
+    let engine_id = db.storage.instance_id();
+    let pid = crate::session_backend_pid_tls();
+    let key = (engine_id, pid);
+
+    let to_fire: Vec<PendingConstraintTrigger> = if names.is_empty() {
+        let Some(txn) = txn else {
+            return Ok(1);
+        };
+        let txn_id = txn.transaction_id();
+        let mut guard = deferred_states().write();
+        let state = guard.entry(key).or_default();
+        if state.txn_id != txn_id {
+            *state = TxnConstraintTriggerState {
+                txn_id,
+                ..TxnConstraintTriggerState::default()
+            };
+        }
+        state.all_override = Some(deferred);
+        state.named_overrides.clear();
+        let drained = if !deferred {
+            std::mem::take(&mut state.pending)
+        } else {
+            Vec::new()
+        };
+        recompute_deferred_constraint_count(&guard);
+        drained
+    } else {
+        let all_triggers = db.trigger_registry.list_all_triggers()?;
+        let mut matched_names = Vec::new();
+        for name in names {
+            let norm = name.trim().to_ascii_lowercase();
+            let matching: Vec<&TriggerDefinition> = all_triggers
+                .iter()
+                .filter(|t| {
+                    t.enabled
+                        && t.is_constraint_trigger()
+                        && (t.name.eq_ignore_ascii_case(&norm)
+                            || t.from_constraint.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&norm)))
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            for trig in &matching {
+                if !trig.is_deferrable() {
+                    return Err(Error::sql_state(
+                        "42809",
+                        format!("constraint trigger \"{}\" is not deferrable", trig.name),
+                    ));
+                }
+                matched_names.push(trig.name.to_ascii_lowercase());
+            }
+        }
+        if matched_names.is_empty() {
+            return Ok(0);
+        }
+        let Some(txn) = txn else {
+            return Ok(matched_names.len());
+        };
+        let txn_id = txn.transaction_id();
+        let mut guard = deferred_states().write();
+        let state = guard.entry(key).or_default();
+        if state.txn_id != txn_id {
+            *state = TxnConstraintTriggerState {
+                txn_id,
+                ..TxnConstraintTriggerState::default()
+            };
+        }
+        for m in &matched_names {
+            state.named_overrides.insert(m.clone(), deferred);
+        }
+        let drained = if !deferred && !state.pending.is_empty() {
+            let mut fire_now = Vec::new();
+            let mut keep = Vec::new();
+            for item in state.pending.drain(..) {
+                let trig_name = item.trigger.definition.name.to_ascii_lowercase();
+                if matched_names.iter().any(|m| m == &trig_name) {
+                    fire_now.push(item);
+                } else {
+                    keep.push(item);
+                }
+            }
+            state.pending = keep;
+            fire_now
+        } else {
+            Vec::new()
+        };
+        recompute_deferred_constraint_count(&guard);
+        let matched_count = matched_names.len();
+        drop(guard);
+        for item in drained {
+            if EmbeddedDatabase::trigger_when(&item.trigger, &item.gate, item.old.as_ref(), item.new.as_ref())? {
+                db.fire_trigger(&item.trigger, &item.gate, item.old.as_ref(), item.new.as_ref(), txn)?;
+            }
+        }
+        return Ok(matched_count);
+    };
+
+    if let Some(txn) = txn {
+        for item in to_fire {
+            if EmbeddedDatabase::trigger_when(&item.trigger, &item.gate, item.old.as_ref(), item.new.as_ref())? {
+                db.fire_trigger(&item.trigger, &item.gate, item.old.as_ref(), item.new.as_ref(), txn)?;
+            }
+        }
+    }
+    Ok(1)
+}
+
+pub(crate) fn fire_deferred_constraint_triggers_at_commit(
+    db: &EmbeddedDatabase,
+    txn: &storage::Transaction,
+) -> Result<()> {
+    if !has_pending_or_overridden_constraint_triggers() {
+        return Ok(());
+    }
+    let engine_id = db.storage.instance_id();
+    let pid = crate::session_backend_pid_tls();
+    let key = (engine_id, pid);
+    let txn_id = txn.transaction_id();
+    loop {
+        let batch = {
+            let mut guard = deferred_states().write();
+            let Some(state) = guard.get_mut(&key) else {
+                return Ok(());
+            };
+            if state.txn_id != txn_id || state.pending.is_empty() {
+                guard.remove(&key);
+                recompute_deferred_constraint_count(&guard);
+                return Ok(());
+            }
+            let drained = std::mem::take(&mut state.pending);
+            if state.all_override.is_none() && state.named_overrides.is_empty() {
+                guard.remove(&key);
+            }
+            recompute_deferred_constraint_count(&guard);
+            drained
+        };
+        for item in batch {
+            if EmbeddedDatabase::trigger_when(&item.trigger, &item.gate, item.old.as_ref(), item.new.as_ref())? {
+                db.fire_trigger(&item.trigger, &item.gate, item.old.as_ref(), item.new.as_ref(), txn)?;
+            }
+        }
+    }
 }
 
 /// Pops the statement's frame if the statement unwinds.
@@ -233,8 +486,16 @@ impl EmbeddedDatabase {
                 if definition.timing != TriggerTiming::After
                     || definition.for_each != TriggerFor::Row
                     || !fires(definition, row.gate.op, &row.gate.updated)
-                    || !Self::trigger_when(trigger, &row.gate, row.old.as_ref(), row.new.as_ref())?
                 {
+                    continue;
+                }
+                if definition.trigger_type == TriggerType::Constraint
+                    && self.is_constraint_trigger_deferred(definition, txn.transaction_id())
+                {
+                    self.queue_deferred_constraint_trigger(trigger, &row.gate, &row.old, &row.new, txn.transaction_id());
+                    continue;
+                }
+                if !Self::trigger_when(trigger, &row.gate, row.old.as_ref(), row.new.as_ref())? {
                     continue;
                 }
                 self.fire_trigger(trigger, &row.gate, row.old.as_ref(), row.new.as_ref(), txn)?;
@@ -247,7 +508,35 @@ impl EmbeddedDatabase {
                     && definition.for_each == TriggerFor::Statement
                     && fires(definition, gate.op, &gate.updated)
                 {
-                    self.fire_trigger(trigger, gate, None, None, txn)?;
+                    if definition.referencing.is_empty() {
+                        self.fire_trigger(trigger, gate, None, None, txn)?;
+                    } else {
+                        let mut bindings = Vec::with_capacity(definition.referencing.len());
+                        for tt in &definition.referencing {
+                            match tt {
+                                TransitionTable::OldTable { alias } => {
+                                    let tuples: Vec<Tuple> = frame
+                                        .after_rows
+                                        .iter()
+                                        .filter(|r| Arc::ptr_eq(&r.gate, gate))
+                                        .filter_map(|r| r.old.clone())
+                                        .collect();
+                                    bindings.push((alias.to_ascii_lowercase(), Arc::clone(&gate.schema), tuples));
+                                }
+                                TransitionTable::NewTable { alias } => {
+                                    let tuples: Vec<Tuple> = frame
+                                        .after_rows
+                                        .iter()
+                                        .filter(|r| Arc::ptr_eq(&r.gate, gate))
+                                        .filter_map(|r| r.new.clone())
+                                        .collect();
+                                    bindings.push((alias.to_ascii_lowercase(), Arc::clone(&gate.schema), tuples));
+                                }
+                            }
+                        }
+                        let _tt_guard = TransitionTableGuard::enter(bindings);
+                        self.fire_trigger(trigger, gate, None, None, txn)?;
+                    }
                 }
             }
         }
@@ -281,7 +570,12 @@ impl EmbeddedDatabase {
                 (TriggerTiming::Before, TriggerFor::Row) => before_row = true,
                 (TriggerTiming::After, TriggerFor::Row) => after_row = true,
                 (TriggerTiming::Before, TriggerFor::Statement) => before_statement = true,
-                (TriggerTiming::After, TriggerFor::Statement) => after_statement = true,
+                (TriggerTiming::After, TriggerFor::Statement) => {
+                    after_statement = true;
+                    if !definition.referencing.is_empty() {
+                        after_row = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -558,17 +852,31 @@ impl EmbeddedDatabase {
         let block = self.trigger_block(&trigger.exec, &definition.name)?;
         let (table_schema, table_name) = crate::sql::Planner::split_schema_key(&gate.table);
         let row_level = definition.for_each == TriggerFor::Row;
+        let when_str = match definition.timing {
+            TriggerTiming::Before => "BEFORE",
+            TriggerTiming::After => "AFTER",
+            TriggerTiming::InsteadOf => "INSTEAD OF",
+        };
+        let level_str = if row_level { "ROW" } else { "STATEMENT" };
+        let fn_target = trigger.exec.function.as_deref().unwrap_or("<inline>");
+        let span = crate::sql::procedural::trace::TraceSpanGuard::enter(|| {
+            format!(
+                "-> FIRE TRIGGER {} ({} {} FOR EACH {} ON {}) -> {}()",
+                definition.name,
+                when_str,
+                gate.op.as_str(),
+                level_str,
+                gate.table,
+                fn_target
+            )
+        });
         let call = TriggerCall {
             trigger_name: &definition.name,
             table_name: &table_name,
             table_schema: &table_schema,
             op: gate.op,
-            when: match definition.timing {
-                TriggerTiming::Before => "BEFORE",
-                TriggerTiming::After => "AFTER",
-                TriggerTiming::InsteadOf => "INSTEAD OF",
-            },
-            level: if row_level { "ROW" } else { "STATEMENT" },
+            when: when_str,
+            level: level_str,
             args: &trigger.exec.args,
             schema: &gate.schema,
             new: new.filter(|_| row_level).map(|t| t.values.clone()),
@@ -580,6 +888,7 @@ impl EmbeddedDatabase {
         // the function runs: its statements run on `txn` and must not go for
         // the slot again.
         let _slot_held = self.global_txn_visible().then(crate::GlobalTxnLockMarker::set);
+        let _forbid_txn = crate::sql::procedural::runtime::forbid_txn_control();
         // Spec R5.6: a trigger function may run anything a procedure body may.
         storage::layout_epochs::note_side_effect("a trigger function ran");
         let mut run_sql = |sql: &str| self.execute_routine_body_in_transaction(sql, txn);
@@ -599,7 +908,7 @@ impl EmbeddedDatabase {
                 }
             }
         };
-        trigger_exec::run_trigger_function(
+        let res = trigger_exec::run_trigger_function(
             &block,
             call,
             self.function_registry.procedural_limits(),
@@ -612,7 +921,18 @@ impl EmbeddedDatabase {
                 definition.name, gate.table
             )),
             other => other,
-        })
+        });
+        if let Some(s) = span {
+            s.finish(|us| match &res {
+                Ok(ret) => format!(
+                    "<- EXIT TRIGGER {} => {} ({us} us)",
+                    definition.name,
+                    crate::sql::procedural::trace::summarize_trigger_return(ret, &gate.schema)
+                ),
+                Err(err) => format!("!! ERROR TRIGGER {}: {err} ({us} us)", definition.name),
+            });
+        }
+        res
     }
 
     /// The parsed body a trigger runs: its inline body, or its function's as
@@ -651,6 +971,366 @@ impl EmbeddedDatabase {
 
     /// `CREATE [OR REPLACE] TRIGGER` for a statement that went through
     /// `trigger_syntax::preprocess` (every statement the parser sees does).
+    fn is_constraint_trigger_deferred(&self, definition: &TriggerDefinition, txn_id: u64) -> bool {
+        if !definition.is_deferrable() {
+            return false;
+        }
+        if !has_pending_or_overridden_constraint_triggers() {
+            return definition.is_initially_deferred();
+        }
+        let key = (self.storage.instance_id(), crate::session_backend_pid_tls());
+        let guard = deferred_states().read();
+        if let Some(state) = guard.get(&key) {
+            if state.txn_id == txn_id {
+                return state
+                    .named_overrides
+                    .get(&definition.name.to_ascii_lowercase())
+                    .copied()
+                    .or(state.all_override)
+                    .unwrap_or(definition.is_initially_deferred());
+            }
+        }
+        definition.is_initially_deferred()
+    }
+
+    fn queue_deferred_constraint_trigger(
+        &self,
+        trigger: &FiringTrigger,
+        gate: &Arc<GateInner>,
+        old: &Option<Tuple>,
+        new: &Option<Tuple>,
+        txn_id: u64,
+    ) {
+        let key = (self.storage.instance_id(), crate::session_backend_pid_tls());
+        let mut guard = deferred_states().write();
+        let state = guard.entry(key).or_default();
+        if state.txn_id != txn_id {
+            *state = TxnConstraintTriggerState {
+                txn_id,
+                ..TxnConstraintTriggerState::default()
+            };
+        }
+        state.pending.push(PendingConstraintTrigger {
+            trigger: trigger.clone(),
+            gate: Arc::clone(gate),
+            old: old.clone(),
+            new: new.clone(),
+        });
+        recompute_deferred_constraint_count(&guard);
+    }
+
+    pub(crate) fn resolve_table_or_view_schema(&self, target_name: &str) -> Result<(String, Schema, bool)> {
+        let catalog = self.storage.catalog();
+        if let Ok(schema) = catalog.get_table_schema(target_name) {
+            return Ok((target_name.to_string(), schema, false));
+        }
+        let view_catalog = self.storage.view_catalog();
+        if let Ok(view) = view_catalog.get_view(target_name) {
+            return Ok((target_name.to_string(), view.schema, true));
+        }
+        if let Some((_, bare)) = target_name.rsplit_once('.') {
+            if let Ok(view) = view_catalog.get_view(bare) {
+                return Ok((bare.to_string(), view.schema, true));
+            }
+        }
+        let schema = catalog.get_table_schema(target_name)?;
+        Ok((target_name.to_string(), schema, false))
+    }
+
+    pub(crate) fn execute_view_instead_of_dml(
+        &self,
+        plan: &crate::sql::LogicalPlan,
+        params: &[Value],
+        txn: &storage::Transaction,
+    ) -> Result<(u64, Option<(Arc<Schema>, Vec<Tuple>)>)> {
+        use crate::sql::logical_plan::LogicalPlan;
+
+        let (raw_target, op, updated) = match plan {
+            LogicalPlan::Insert { table_name, .. } | LogicalPlan::InsertSelect { table_name, .. } => {
+                (table_name.as_str(), TriggerOp::Insert, Vec::new())
+            }
+            LogicalPlan::Update {
+                table_name,
+                assignments,
+                ..
+            } => (
+                table_name.as_str(),
+                TriggerOp::Update,
+                assignments.iter().map(|(c, _)| c.clone()).collect(),
+            ),
+            LogicalPlan::Delete { table_name, .. } => (table_name.as_str(), TriggerOp::Delete, Vec::new()),
+            other => {
+                return Err(Error::internal(format!(
+                    "execute_view_instead_of_dml called with non-DML plan: {other:?}"
+                )));
+            }
+        };
+
+        let (view_key, view_schema, is_view) = self.resolve_table_or_view_schema(raw_target)?;
+        if !is_view {
+            return Err(Error::internal(format!(
+                "execute_view_instead_of_dml called on base table \"{view_key}\""
+            )));
+        }
+
+        let op_verb = match op {
+            TriggerOp::Insert => "insert into",
+            TriggerOp::Update => "update",
+            TriggerOp::Delete => "delete from",
+            TriggerOp::Truncate => "truncate",
+        };
+        let set = self
+            .trigger_registry
+            .firing_triggers(&view_key)
+            .filter(|s| {
+                s.triggers.iter().any(|t| {
+                    t.definition.timing == TriggerTiming::InsteadOf
+                        && t.definition.for_each == TriggerFor::Row
+                        && fires(&t.definition, op, &updated)
+                })
+            })
+            .ok_or_else(|| Error::sql_state("55000", format!("cannot {op_verb} view \"{view_key}\"")))?;
+
+        let returning_items = match plan {
+            LogicalPlan::Insert { returning, .. }
+            | LogicalPlan::InsertSelect { returning, .. }
+            | LogicalPlan::Update { returning, .. }
+            | LogicalPlan::Delete { returning, .. } => returning,
+            _ => unreachable!(),
+        };
+        let returning_proj = returning_items
+            .as_ref()
+            .map(|items| crate::sql::returning::ReturningProjection::bind_with_parameters(&view_schema, items, params))
+            .transpose()?;
+
+        let framed = FRAMES.with(|frames| frames.borrow().last().map(|f| f.armed));
+        let _frame_guard = match framed {
+            Some(true) => None,
+            _ => Some(FrameGuard::open(true)),
+        };
+
+        let inner = Arc::new(GateInner {
+            table: view_key.clone(),
+            schema: Arc::new(view_schema.clone()),
+            op,
+            updated: updated.clone(),
+            set: Arc::clone(&set),
+        });
+
+        for trigger in &set.triggers {
+            let d = &trigger.definition;
+            if d.timing == TriggerTiming::Before
+                && d.for_each == TriggerFor::Statement
+                && fires(d, op, &updated)
+            {
+                self.fire_trigger(trigger, &inner, None, None, txn)?;
+            }
+        }
+
+        let coerce_row = |mut vals: Vec<Value>| -> Vec<Value> {
+            for (idx, col) in view_schema.columns.iter().enumerate() {
+                if let Some(slot) = vals.get_mut(idx) {
+                    if !matches!(slot, Value::Null) {
+                        if let Some(coerced) =
+                            crate::sql::executor::coerce_literal_to_column_type(slot.clone(), &col.data_type)
+                        {
+                            *slot = coerced;
+                        }
+                    }
+                }
+            }
+            vals
+        };
+
+        let mut candidates: Vec<(Option<Tuple>, Option<Tuple>)> = Vec::new();
+        match plan {
+            LogicalPlan::Insert { columns, values, .. } => {
+                let eval = crate::sql::Evaluator::with_parameters(
+                    Arc::new(Schema { columns: Vec::new() }),
+                    params.to_vec(),
+                );
+                let empty = Tuple::new(Vec::new());
+                let target_indices: Vec<usize> = match columns {
+                    Some(cols) => cols
+                        .iter()
+                        .map(|c| {
+                            view_schema
+                                .get_column_index(c)
+                                .ok_or_else(|| Error::sql_state("42703", format!("column \"{c}\" of relation \"{view_key}\" does not exist")))
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    None => (0..view_schema.columns.len()).collect(),
+                };
+                for expr_row in values {
+                    let mut row_vals = vec![Value::Null; view_schema.columns.len()];
+                    for (pos, expr) in expr_row.iter().enumerate() {
+                        let Some(&col_idx) = target_indices.get(pos) else {
+                            return Err(Error::sql_state("42601", "INSERT has more expressions than target columns"));
+                        };
+                        let val = if matches!(expr, crate::sql::LogicalExpr::DefaultValue) {
+                            Value::Null
+                        } else {
+                            eval.evaluate(expr, &empty)?
+                        };
+                        row_vals[col_idx] = val;
+                    }
+                    candidates.push((None, Some(Tuple::new(coerce_row(row_vals)))));
+                }
+            }
+            LogicalPlan::InsertSelect { columns, source, .. } => {
+                let source_rows = crate::sql::Executor::with_storage(&self.storage)
+                    .with_transaction(txn)
+                    .with_parameters(params.to_vec())
+                    .execute(source)?;
+                let target_indices: Vec<usize> = match columns {
+                    Some(cols) => cols
+                        .iter()
+                        .map(|c| {
+                            view_schema
+                                .get_column_index(c)
+                                .ok_or_else(|| Error::sql_state("42703", format!("column \"{c}\" of relation \"{view_key}\" does not exist")))
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    None => (0..view_schema.columns.len()).collect(),
+                };
+                for src in source_rows {
+                    let mut row_vals = vec![Value::Null; view_schema.columns.len()];
+                    for (pos, val) in src.values.into_iter().enumerate() {
+                        if let Some(&col_idx) = target_indices.get(pos) {
+                            row_vals[col_idx] = val;
+                        }
+                    }
+                    candidates.push((None, Some(Tuple::new(coerce_row(row_vals)))));
+                }
+            }
+            LogicalPlan::Update {
+                assignments, selection, ..
+            } => {
+                let scan_sql = format!("SELECT * FROM \"{}\"", view_key.replace('"', "\"\""));
+                let stmt = crate::sql::Parser::new().parse_one(&scan_sql)?;
+                let view_plan = crate::sql::Planner::with_catalog(&self.storage.catalog())
+                    .with_sql(scan_sql)
+                    .statement_to_plan_unchecked(stmt)?;
+                let view_rows = crate::sql::Executor::with_storage(&self.storage)
+                    .with_transaction(txn)
+                    .execute(&view_plan)?;
+                let eval_schema = Arc::new(view_schema.clone().with_source_table_name(&view_key));
+                let eval = crate::sql::Evaluator::with_parameters(eval_schema, params.to_vec());
+                let col_indices: Vec<(usize, &crate::sql::LogicalExpr)> = assignments
+                    .iter()
+                    .map(|(col_name, expr)| {
+                        let bare = col_name.rsplit('.').next().unwrap_or(col_name);
+                        let idx = view_schema
+                            .get_column_index(bare)
+                            .ok_or_else(|| Error::sql_state("42703", format!("column \"{col_name}\" of relation \"{view_key}\" does not exist")))?;
+                        Ok((idx, expr))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for old_tuple in view_rows {
+                    if let Some(pred) = selection {
+                        if !matches!(eval.evaluate(pred, &old_tuple)?, Value::Boolean(true)) {
+                            continue;
+                        }
+                    }
+                    let mut new_vals = old_tuple.values.clone();
+                    for &(col_idx, expr) in &col_indices {
+                        let val = if matches!(expr, crate::sql::LogicalExpr::DefaultValue) {
+                            Value::Null
+                        } else {
+                            eval.evaluate(expr, &old_tuple)?
+                        };
+                        new_vals[col_idx] = val;
+                    }
+                    candidates.push((Some(old_tuple), Some(Tuple::new(coerce_row(new_vals)))));
+                }
+            }
+            LogicalPlan::Delete { selection, .. } => {
+                let scan_sql = format!("SELECT * FROM \"{}\"", view_key.replace('"', "\"\""));
+                let stmt = crate::sql::Parser::new().parse_one(&scan_sql)?;
+                let view_plan = crate::sql::Planner::with_catalog(&self.storage.catalog())
+                    .with_sql(scan_sql)
+                    .statement_to_plan_unchecked(stmt)?;
+                let view_rows = crate::sql::Executor::with_storage(&self.storage)
+                    .with_transaction(txn)
+                    .execute(&view_plan)?;
+                let eval_schema = Arc::new(view_schema.clone().with_source_table_name(&view_key));
+                let eval = crate::sql::Evaluator::with_parameters(eval_schema, params.to_vec());
+                for old_tuple in view_rows {
+                    if let Some(pred) = selection {
+                        if !matches!(eval.evaluate(pred, &old_tuple)?, Value::Boolean(true)) {
+                            continue;
+                        }
+                    }
+                    candidates.push((Some(old_tuple), None));
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        let mut affected: u64 = 0;
+        let mut projected_rows: Vec<Tuple> = Vec::new();
+        for (old_opt, mut new_opt) in candidates {
+            let mut proceed = true;
+            for trigger in &set.triggers {
+                let d = &trigger.definition;
+                if d.timing != TriggerTiming::InsteadOf
+                    || d.for_each != TriggerFor::Row
+                    || !fires(d, op, &updated)
+                {
+                    continue;
+                }
+                match self.fire_trigger(trigger, &inner, old_opt.as_ref(), new_opt.as_ref(), txn)? {
+                    TriggerReturn::Null => {
+                        proceed = false;
+                        break;
+                    }
+                    TriggerReturn::New(mut values, _) => {
+                        if let Some(row) = new_opt.as_mut() {
+                            values.truncate(inner.schema.columns.len());
+                            while values.len() < inner.schema.columns.len() {
+                                values.push(Value::Null);
+                            }
+                            row.values = values;
+                        }
+                    }
+                    TriggerReturn::Old => {
+                        if op == TriggerOp::Update {
+                            if let (Some(old), Some(row)) = (&old_opt, new_opt.as_mut()) {
+                                row.values = old.values.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            if !proceed {
+                continue;
+            }
+            affected += 1;
+            if let Some(ref proj) = returning_proj {
+                let src_tuple = new_opt
+                    .as_ref()
+                    .or(old_opt.as_ref())
+                    .ok_or_else(|| Error::internal("missing RETURNING tuple on view INSTEAD OF DML"))?;
+                projected_rows.push(proj.project(src_tuple)?);
+            }
+        }
+
+        for trigger in &set.triggers {
+            let d = &trigger.definition;
+            if d.timing == TriggerTiming::After
+                && d.for_each == TriggerFor::Statement
+                && fires(d, op, &updated)
+            {
+                self.fire_trigger(trigger, &inner, None, None, txn)?;
+            }
+        }
+
+        Ok((
+            affected,
+            returning_proj.map(|proj| (Arc::new(proj.schema()), projected_rows)),
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_trigger_with_target(
         &self,
@@ -666,31 +1346,121 @@ impl EmbeddedDatabase {
         from_constraint: &Option<String>,
         target: TriggerTarget,
     ) -> Result<u64> {
-        let refuse = |what: &str| -> Result<u64> {
-            Err(Error::query_execution(format!(
-                "CREATE TRIGGER \"{name}\": {what}: this {TRIGGER_UNSUPPORTED_MARKER}, and a trigger that would \
-                 never fire is not created"
-            )))
-        };
-        if matches!(timing, TriggerTiming::InsteadOf) {
-            return refuse("INSTEAD OF triggers (on views)");
+        let (canonical_table, schema, is_view) = self.resolve_table_or_view_schema(table_name)?;
+        let table_name = canonical_table.as_str();
+
+        if characteristics.initially_deferred && !characteristics.deferrable {
+            return Err(Error::sql_state(
+                "42601",
+                format!("CREATE TRIGGER \"{name}\": trigger cannot be NOT DEFERRABLE and INITIALLY DEFERRED"),
+            ));
         }
-        if matches!(trigger_type, TriggerType::Constraint)
-            || characteristics.deferrable
-            || characteristics.initially_deferred
+        if (characteristics.deferrable || characteristics.initially_deferred)
+            && !matches!(trigger_type, TriggerType::Constraint)
         {
-            return refuse("constraint and deferrable triggers");
+            return Err(Error::sql_state(
+                "42601",
+                format!("CREATE TRIGGER \"{name}\": non-constraint trigger cannot be DEFERRABLE"),
+            ));
+        }
+        if matches!(timing, TriggerTiming::InsteadOf) {
+            if !is_view {
+                return Err(Error::sql_state(
+                    "42809",
+                    format!("\"{table_name}\" is a table — cannot have INSTEAD OF triggers"),
+                ));
+            }
+            if !matches!(for_each, TriggerFor::Row) {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("INSTEAD OF trigger \"{name}\" must be FOR EACH ROW"),
+                ));
+            }
+            if when_condition.is_some() {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("INSTEAD OF trigger \"{name}\" cannot have a WHEN condition"),
+                ));
+            }
+            if !referencing.is_empty() {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("INSTEAD OF trigger \"{name}\" cannot have transition tables"),
+                ));
+            }
+            if matches!(trigger_type, TriggerType::Constraint) {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("CONSTRAINT trigger \"{name}\" cannot be INSTEAD OF"),
+                ));
+            }
+            if events.iter().any(|e| matches!(e, TriggerEvent::Truncate)) {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("views cannot have TRUNCATE triggers"),
+                ));
+            }
+        } else if is_view {
+            if matches!(for_each, TriggerFor::Row) {
+                return Err(Error::sql_state(
+                    "42809",
+                    format!("\"{table_name}\" is a view — BEFORE/AFTER FOR EACH ROW triggers are not allowed on views"),
+                ));
+            }
+            if !referencing.is_empty() {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("triggers on views cannot have transition tables"),
+                ));
+            }
+            if matches!(trigger_type, TriggerType::Constraint) {
+                return Err(Error::sql_state(
+                    "42809",
+                    format!("\"{table_name}\" is a view — constraint triggers are only valid on tables"),
+                ));
+            }
+            if events.iter().any(|e| matches!(e, TriggerEvent::Truncate)) {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("views cannot have TRUNCATE triggers"),
+                ));
+            }
+        }
+        if matches!(trigger_type, TriggerType::Constraint) {
+            if !matches!(timing, TriggerTiming::After) || !matches!(for_each, TriggerFor::Row) {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("CONSTRAINT trigger \"{name}\" must be AFTER ... FOR EACH ROW"),
+                ));
+            }
+            if !referencing.is_empty() {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("CONSTRAINT trigger \"{name}\" cannot have transition tables"),
+                ));
+            }
         }
         if !referencing.is_empty() {
-            return refuse("REFERENCING transition tables");
+            if !matches!(timing, TriggerTiming::After) || !matches!(for_each, TriggerFor::Statement) {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("REFERENCING transition tables are only valid for AFTER ... FOR EACH STATEMENT triggers"),
+                ));
+            }
+            if events.iter().any(|e| matches!(e, TriggerEvent::Truncate)) {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("TRUNCATE triggers cannot have transition tables"),
+                ));
+            }
         }
-        // The table must exist (a view has no row to fire for).
-        let schema = self.storage.catalog().get_table_schema(table_name)?;
         if let Some(condition) = when_condition {
             if matches!(for_each, TriggerFor::Statement) {
                 let text = format!("{condition:?}");
                 if text.contains("NEW") || text.contains("OLD") || text.contains("Column") {
-                    return refuse("a WHEN condition that reads the row on a statement-level trigger");
+                    return Err(Error::query_execution(format!(
+                        "CREATE TRIGGER \"{name}\": a WHEN condition that reads the row on a statement-level trigger: this {TRIGGER_UNSUPPORTED_MARKER}, and a trigger that would never fire is not created"
+                    )));
                 }
             }
         }
@@ -778,7 +1548,7 @@ impl EmbeddedDatabase {
             body: Vec::new(),
             enabled: true,
             created_at: Self::routine_created_at_millis(),
-            referencing: Vec::new(),
+            referencing: referencing.to_vec(),
             characteristics: characteristics.clone(),
             trigger_type: trigger_type.clone(),
             from_constraint: from_constraint.clone(),
@@ -900,13 +1670,11 @@ impl EmbeddedDatabase {
             }
         };
         let (action, given_table, name, to) = (text(0), text(1), text(2), text(3));
-        let catalog = self.storage.catalog();
-        let bare = given_table.strip_prefix("public.").unwrap_or(&given_table).to_string();
-        let table = [given_table.clone(), bare]
-            .into_iter()
-            .find(|candidate| catalog.get_table_schema(candidate).is_ok())
-            .ok_or_else(|| Error::query_execution(format!("relation \"{given_table}\" does not exist")))?;
+        let (table, _, _) = self
+            .resolve_table_or_view_schema(&given_table)
+            .map_err(|_| Error::query_execution(format!("relation \"{given_table}\" does not exist")))?;
         let registry = &self.trigger_registry;
+        let catalog = self.storage.catalog();
         let missing =
             |name: &str| Error::query_execution(format!("trigger \"{name}\" for table \"{table}\" does not exist"));
         match action.as_str() {

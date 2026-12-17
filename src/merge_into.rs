@@ -1565,6 +1565,7 @@ impl EmbeddedDatabase {
                         assignments,
                         selection: Self::merge_row_selection(m, target),
                         returning,
+                        only: false,
                     },
                     "UPDATE",
                 )
@@ -1574,6 +1575,7 @@ impl EmbeddedDatabase {
                     table_name: m.target.clone(),
                     selection: Self::merge_row_selection(m, target),
                     returning,
+                    only: false,
                 },
                 "DELETE",
             ),

@@ -294,13 +294,193 @@ fn rewrite_vec(
 ///   cast rejected the identical value with "trailing input"). Every
 ///   offset-bearing form drops the zone uniformly (rfc3339 must NOT
 ///   UTC-convert here, or `+05:30` would shift while `-08` would not).
+fn scale_numeric_decimal(d: Decimal, precision: i32, round: bool) -> Decimal {
+    if precision >= 0 {
+        let p = (precision as u32).min(28);
+        let mut res = if round {
+            d.round_dp_with_strategy(p, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+        } else {
+            d.trunc_with_scale(p)
+        };
+        if p > 0 && res.scale() < p {
+            let diff = p - res.scale();
+            if let Some(factor) = 10_i128.checked_pow(diff) {
+                if let Some(m) = res.mantissa().checked_mul(factor) {
+                    if let Ok(scaled) = Decimal::try_from_i128_with_scale(m, p) {
+                        res = scaled;
+                    }
+                }
+            }
+        }
+        res
+    } else {
+        let shift = ((-precision) as u32).min(28);
+        if let Some(pow_int) = 10_i128.checked_pow(shift) {
+            let pow = Decimal::from_i128_with_scale(pow_int, 0);
+            if !pow.is_zero() {
+                let q = d / pow;
+                let whole = if round {
+                    q.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+                } else {
+                    q.trunc()
+                };
+                return (whole * pow).normalize();
+            }
+        }
+        Decimal::ZERO
+    }
+}
+
+fn contains_ascii_tag(haystack: &str, tag: &[u8]) -> bool {
+    haystack.as_bytes().windows(tag.len()).any(|w| w.eq_ignore_ascii_case(tag))
+}
+
+fn session_prefers_dmy() -> bool {
+    let Some(scoped) = crate::session_scoped_state_tls() else {
+        return false;
+    };
+    if let Some(wf) = scoped.wire_format_if_nondefault() {
+        if contains_ascii_tag(&wf.datestyle, b"DMY") {
+            return true;
+        }
+        if contains_ascii_tag(&wf.datestyle, b"MDY") {
+            return false;
+        }
+    }
+    if let Some(crate::sql::settings::SettingValue::String(ds)) = scoped.guc("datestyle") {
+        if contains_ascii_tag(&ds, b"DMY") {
+            return true;
+        }
+    }
+    false
+}
+
+fn ordered_non_iso_date_formats() -> &'static [&'static str] {
+    if session_prefers_dmy() {
+        &["%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%m-%d-%Y", "%m/%d/%Y"]
+    } else {
+        &["%m-%d-%Y", "%m/%d/%Y", "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y"]
+    }
+}
+
+fn parse_non_iso_date_fallback(trimmed: &str) -> Option<chrono::NaiveDate> {
+    for fmt in ordered_non_iso_date_formats() {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, fmt) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn parse_non_iso_timestamp_fallback(trimmed: &str, honour_offset: bool) -> Option<chrono::DateTime<Utc>> {
+    for df in ordered_non_iso_date_formats() {
+        for tz_tail in ["%H:%M:%S%.f%#z", "%H:%M:%S%#z"] {
+            let fmt = format!("{df} {tz_tail}");
+            if let Ok(dt) = chrono::DateTime::parse_from_str(trimmed, &fmt) {
+                return Some(if honour_offset {
+                    dt.with_timezone(&Utc)
+                } else {
+                    chrono::DateTime::from_naive_utc_and_offset(dt.naive_local(), Utc)
+                });
+            }
+        }
+        for naive_tail in ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M"] {
+            let fmt = format!("{df} {naive_tail}");
+            if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, &fmt) {
+                return Some(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+            }
+        }
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, df) {
+            if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
+                return Some(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+            }
+        }
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y/%m/%d") {
+        if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
+            return Some(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    None
+}
+
+fn parse_pg_date_literal(s: &str) -> Result<chrono::NaiveDate> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("today") || trimmed.eq_ignore_ascii_case("now") {
+        return Ok(Utc::now().date_naive());
+    }
+    if trimmed.eq_ignore_ascii_case("tomorrow") {
+        return Ok((Utc::now() + chrono::Duration::days(1)).date_naive());
+    }
+    if trimmed.eq_ignore_ascii_case("yesterday") {
+        return Ok((Utc::now() - chrono::Duration::days(1)).date_naive());
+    }
+    if trimmed.eq_ignore_ascii_case("epoch") {
+        return Ok(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or(chrono::NaiveDate::MIN));
+    }
+    if trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("+infinity") {
+        return Ok(chrono::NaiveDate::MAX);
+    }
+    if trimmed.eq_ignore_ascii_case("-infinity") {
+        return Ok(chrono::NaiveDate::MIN);
+    }
+    chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        .or_else(|_| chrono::NaiveDate::parse_from_str(trimmed, "%Y/%m/%d"))
+        .or_else(|e| parse_non_iso_date_fallback(trimmed).ok_or(e))
+        .or_else(|_| parse_timestamp_literal(trimmed, false).map(|dt| dt.date_naive()))
+        .map_err(|e| Error::sql_state("22007", format!("Cannot cast '{}' to DATE: {}", s, e)))
+}
+
+fn parse_pg_time_literal(s: &str) -> Result<chrono::NaiveTime> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("allballs") {
+        return chrono::NaiveTime::from_hms_opt(0, 0, 0)
+            .ok_or_else(|| Error::sql_state("22007", "Invalid time allballs"));
+    }
+    if trimmed.eq_ignore_ascii_case("now") {
+        return Ok(Utc::now().time());
+    }
+    chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S")
+        .or_else(|_| chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S%.f"))
+        .or_else(|_| chrono::NaiveTime::parse_from_str(trimmed, "%H:%M"))
+        .map_err(|e| Error::sql_state("22007", format!("Cannot cast '{}' to TIME: {}", s, e)))
+}
+
 fn parse_timestamp_literal(
     s: &str,
     honour_offset: bool,
 ) -> std::result::Result<chrono::DateTime<Utc>, chrono::ParseError> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z"))
-        .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%#z"))
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("now") {
+        return Ok(Utc::now());
+    }
+    if trimmed.eq_ignore_ascii_case("today") {
+        if let Some(ndt) = Utc::now().date_naive().and_hms_opt(0, 0, 0) {
+            return Ok(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    if trimmed.eq_ignore_ascii_case("tomorrow") {
+        if let Some(ndt) = (Utc::now().date_naive() + chrono::Duration::days(1)).and_hms_opt(0, 0, 0) {
+            return Ok(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    if trimmed.eq_ignore_ascii_case("yesterday") {
+        if let Some(ndt) = (Utc::now().date_naive() - chrono::Duration::days(1)).and_hms_opt(0, 0, 0) {
+            return Ok(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    if trimmed.eq_ignore_ascii_case("epoch") {
+        return Ok(chrono::DateTime::<Utc>::UNIX_EPOCH);
+    }
+    if trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("+infinity") {
+        return Ok(chrono::DateTime::<Utc>::MAX_UTC);
+    }
+    if trimmed.eq_ignore_ascii_case("-infinity") {
+        return Ok(chrono::DateTime::<Utc>::MIN_UTC);
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f%#z"))
+        .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%#z"))
         .map(|dt| {
             if honour_offset {
                 // The instant the literal denotes.
@@ -311,19 +491,26 @@ fn parse_timestamp_literal(
             }
         })
         .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
                 .map(|ndt| chrono::DateTime::from_naive_utc_and_offset(ndt, Utc))
         })
         .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f")
+                .map(|ndt| chrono::DateTime::from_naive_utc_and_offset(ndt, Utc))
+        })
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M")
                 .map(|ndt| chrono::DateTime::from_naive_utc_and_offset(ndt, Utc))
         })
         .or_else(|e| {
             // Date-only format: treat as midnight UTC
-            if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
                 if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
                     return Ok(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
                 }
+            }
+            if let Some(dt) = parse_non_iso_timestamp_fallback(trimmed, honour_offset) {
+                return Ok(dt);
             }
             Err(e)
         })
@@ -447,8 +634,45 @@ impl Evaluator {
                 {
                     return self.evaluate_tuple_compare(l_items, op, r_items, tuple);
                 }
+                let explicit_collation = if matches!(
+                    op,
+                    super::BinaryOperator::Eq
+                        | super::BinaryOperator::NotEq
+                        | super::BinaryOperator::Lt
+                        | super::BinaryOperator::LtEq
+                        | super::BinaryOperator::Gt
+                        | super::BinaryOperator::GtEq
+                ) {
+                    crate::sql::collation::resolve_binary_expr_collation(
+                        crate::sql::collation::extract_explicit_collation(left),
+                        crate::sql::collation::extract_explicit_collation(right),
+                    )?
+                } else {
+                    None
+                };
                 let left_val = self.evaluate(left, tuple)?;
                 let right_val = self.evaluate(right, tuple)?;
+                if let Some(coll_name) = explicit_collation {
+                    if matches!(left_val, Value::Null) || matches!(right_val, Value::Null) {
+                        let _ = crate::sql::collation::resolve_collation_spec(coll_name)?;
+                        return Ok(Value::Null);
+                    }
+                    if let Some(ord) =
+                        crate::sql::collation::compare_values_collated(&left_val, &right_val, coll_name)?
+                    {
+                        use std::cmp::Ordering;
+                        let matched = match op {
+                            super::BinaryOperator::Eq => ord == Ordering::Equal,
+                            super::BinaryOperator::NotEq => ord != Ordering::Equal,
+                            super::BinaryOperator::Lt => ord == Ordering::Less,
+                            super::BinaryOperator::LtEq => ord != Ordering::Greater,
+                            super::BinaryOperator::Gt => ord == Ordering::Greater,
+                            super::BinaryOperator::GtEq => ord != Ordering::Less,
+                            _ => false,
+                        };
+                        return Ok(Value::Boolean(matched));
+                    }
+                }
                 self.evaluate_binary_op(&left_val, op, &right_val)
             }
 
@@ -872,6 +1096,94 @@ impl Evaluator {
             // JSON validity predicate — the lowering target for `<expr> IS
             // [NOT] JSON` (BUG H), also directly callable.
             "json_valid" | "jsonb_valid" => self.func_json_valid(&arg_values),
+            "__pg_internal_char" => {
+                let Some(arg) = arg_values.first() else {
+                    return Ok(Value::Null);
+                };
+                match arg {
+                    Value::Null => Ok(Value::Null),
+                    Value::Int2(n) => Ok(Value::String(
+                        u8::try_from(*n).ok().filter(|&b| b > 0).map(|b| (b as char).to_string()).unwrap_or_default(),
+                    )),
+                    Value::Int4(n) => Ok(Value::String(
+                        u8::try_from(*n).ok().filter(|&b| b > 0).map(|b| (b as char).to_string()).unwrap_or_default(),
+                    )),
+                    Value::Int8(n) => Ok(Value::String(
+                        u8::try_from(*n).ok().filter(|&b| b > 0).map(|b| (b as char).to_string()).unwrap_or_default(),
+                    )),
+                    Value::Boolean(true) => Ok(Value::String("t".to_string())),
+                    Value::Boolean(false) => Ok(Value::String("f".to_string())),
+                    other => {
+                        let s = Self::cast_text_repr(other.clone());
+                        Ok(Value::String(s.chars().next().map(|c| c.to_string()).unwrap_or_default()))
+                    }
+                }
+            }
+            "__pg_collate" => arg_values
+                .first()
+                .cloned()
+                .ok_or_else(|| Error::query_execution("__pg_collate requires an expression")),
+            "__pg_is_json" => crate::sql::pg_eval_helpers::eval_pg_is_json(&arg_values),
+            "__pg_overlay" => crate::sql::pg_eval_helpers::eval_pg_overlay(&arg_values),
+            "__pg_op" => crate::sql::pg_eval_helpers::eval_pg_custom_op(&arg_values),
+            "__hdb_array" => Ok(Value::Array(arg_values)),
+            "__pg_unary_op" => crate::sql::pg_eval_helpers::eval_pg_unary_op(&arg_values),
+            "__pg_at_time_zone" => {
+                let ts_static_type = args.first().and_then(|e| self.static_type_of(e));
+                crate::sql::pg_eval_helpers::eval_pg_at_time_zone(ts_static_type.as_ref(), &arg_values)
+            }
+            "__pg_domain_enforce" => crate::sql::pg_ddl_exec::eval_pg_domain_enforce(&arg_values),
+            "__pg_row" => Ok(crate::sql::functions::format_composite_row(
+                &arg_values,
+                arg_values.len(),
+            )),
+            "__pg_composite_field_idx" => {
+                let [row_val, idx_val] = arg_values.as_slice() else {
+                    return Ok(Value::Null);
+                };
+                if matches!(row_val, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                let idx = match idx_val {
+                    Value::Int2(n) => usize::try_from(*n).ok(),
+                    Value::Int4(n) => usize::try_from(*n).ok(),
+                    Value::Int8(n) => usize::try_from(*n).ok(),
+                    _ => None,
+                };
+                let Some(idx) = idx else {
+                    return Ok(Value::Null);
+                };
+                let Value::String(raw) = row_val else {
+                    return Ok(Value::Null);
+                };
+                let fields = crate::sql::functions::parse_composite_row(raw, idx + 1);
+                Ok(fields.get(idx).cloned().unwrap_or(Value::Null))
+            }
+            "__pg_composite_field_name" => {
+                let [row_val, name_val] = arg_values.as_slice() else {
+                    return Ok(Value::Null);
+                };
+                let (Value::String(raw), Value::String(field_name)) = (row_val, name_val) else {
+                    return Ok(Value::Null);
+                };
+                if let Some(num) = field_name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()) {
+                    if num > 0 {
+                        let fields = crate::sql::functions::parse_composite_row(raw, num);
+                        return Ok(fields.get(num - 1).cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Ok(Value::Null)
+            }
+            "cbrt" => {
+                let [arg] = arg_values.as_slice() else {
+                    return Err(Error::query_execution("CBRT requires exactly one argument"));
+                };
+                if matches!(arg, Value::Null) {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Float8(self.value_to_f64(arg)?.cbrt()))
+                }
+            }
 
             // JSONB path query (basic support)
             "jsonb_path_query" => self.jsonb_path_query(&arg_values),
@@ -959,9 +1271,23 @@ impl Evaluator {
             "array_position" => self.array_position(&arg_values),
             "cardinality" => self.array_cardinality(&arg_values),
 
-            // String functions
-            "upper" => self.func_upper(&arg_values),
-            "lower" => self.func_lower(&arg_values),
+            // String functions (with PgScalar range/network overrides)
+            "upper" => {
+                if matches!(arg_values.first(), Some(Value::PgScalar(_))) {
+                    if let Some(v) = crate::pg_scalar::eval_scalar_function("upper", &arg_values)? {
+                        return Ok(v);
+                    }
+                }
+                self.func_upper(&arg_values)
+            }
+            "lower" => {
+                if matches!(arg_values.first(), Some(Value::PgScalar(_))) {
+                    if let Some(v) = crate::pg_scalar::eval_scalar_function("lower", &arg_values)? {
+                        return Ok(v);
+                    }
+                }
+                self.func_lower(&arg_values)
+            }
             "length" | "char_length" | "character_length" => self.func_length(&arg_values),
             "substr" | "substring" => self.func_substr(&arg_values),
             "trim" => self.func_trim(&arg_values, None),
@@ -986,7 +1312,14 @@ impl Evaluator {
             "round" => self.func_round(&arg_values),
             "ceil" | "ceiling" => self.func_ceil(&arg_values),
             "floor" => self.func_floor(&arg_values),
-            "trunc" | "truncate" => self.func_trunc(&arg_values),
+            "trunc" | "truncate" => {
+                if matches!(arg_values.first(), Some(Value::PgScalar(_))) {
+                    if let Some(v) = crate::pg_scalar::eval_scalar_function("trunc", &arg_values)? {
+                        return Ok(v);
+                    }
+                }
+                self.func_trunc(&arg_values)
+            }
             "sqrt" => self.func_sqrt(&arg_values),
             "power" | "pow" => self.func_power(&arg_values),
             "mod" => self.func_mod(&arg_values),
@@ -1631,16 +1964,20 @@ impl Evaluator {
                 if let Some(res) = crate::sql::pg_compat_funcs::eval_pg_compat_function(fun_dispatch, &arg_values) {
                     return res;
                 }
-                // Registry keys are bare lowercase names with no schema and no
-                // signature (`FunctionRegistry::register_function`). Accept the
-                // `public.` qualification because that is the schema every UDF
-                // is created in; any OTHER qualifier keeps erroring rather than
-                // silently resolving to a different schema's name.
+                if let Some(res) = crate::sql::extensions::try_eval(fun_dispatch, &arg_values)? {
+                    return Ok(res);
+                }
+                if let Some(res) = crate::pg_scalar::eval_scalar_function(
+                    fun_dispatch.strip_prefix("pg_catalog.").unwrap_or(fun_dispatch),
+                    &arg_values,
+                )? {
+                    return Ok(res);
+                }
+                // Resolve user-defined scalar functions via UdfBridge (which delegates
+                // schema/search_path and overload resolution to FunctionRegistry).
                 let base = fun_dispatch.strip_prefix("public.").unwrap_or(fun_dispatch);
-                if !base.contains('.') {
-                    if let Some(bridge) = crate::sql::udf_bridge::resolve_owned(base)? {
-                        return crate::sql::udf_bridge::call_scalar(&bridge, base, &arg_values);
-                    }
+                if let Some(bridge) = crate::sql::udf_bridge::resolve_owned(base)? {
+                    return crate::sql::udf_bridge::call_scalar(&bridge, base, &arg_values);
                 }
                 Err(Error::query_execution(format!("Unknown scalar function: {}", fun)))
             }
@@ -2040,6 +2377,41 @@ impl Evaluator {
             Value::Null => Err(Error::query_execution("NULL date")),
             _ => Err(Error::query_execution(format!("Cannot convert {:?} to date", val))),
         }
+    }
+
+    pub(crate) fn evaluate_ts_or_jsonpath_match(left: &Value, right: &Value) -> Result<Value> {
+        let eval = Evaluator::new(Arc::new(Schema { columns: vec![] }));
+        eval.eval_ts_or_jsonpath_match_instance(left, right)
+    }
+
+    fn eval_ts_or_jsonpath_match_instance(&self, left: &Value, right: &Value) -> Result<Value> {
+        let is_rhs_jsonpath_scalar = matches!(
+            right,
+            Value::PgScalar(sc) if matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Jsonpath(_))
+        );
+        let is_fts_right = match right {
+            Value::Json(s) => {
+                let t = s.trim_start();
+                t.starts_with('[') || t.contains("\"tsq\"") || t.contains("\"t\"")
+            }
+            _ => false,
+        };
+        let is_rhs_jsonpath_text = matches!(right, Value::String(s) if {
+            let t = s.trim_start();
+            t.starts_with('$') || t.starts_with("strict ") || t.starts_with("lax ")
+        });
+        if is_rhs_jsonpath_scalar
+            || (matches!(left, Value::Json(_)) && !is_fts_right && is_rhs_jsonpath_text)
+        {
+            return self.jsonb_path_match(&[left.clone(), right.clone()]);
+        }
+        // Commutative tsquery @@ tsvector
+        if matches!(left, Value::Json(s) if s.contains("\"tsq\""))
+            && !matches!(right, Value::Json(s) if s.contains("\"tsq\""))
+        {
+            return Self::evaluate_ts_match(right, left);
+        }
+        Self::evaluate_ts_match(left, right)
     }
 
     /// Convert MySQL format specifiers to chrono format specifiers.
@@ -2963,14 +3335,14 @@ impl Evaluator {
             .ok_or_else(|| Error::query_execution("jsonb_extract_path requires at least one argument"))?;
 
         let json_str = match first {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(None),
             _ => return Err(Error::query_execution("First argument must be JSON")),
         };
 
         // Parse the JSON string
         let root: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         json_path_extract(root, rest)
     }
@@ -3003,14 +3375,14 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         // Parse JSON string to serde_json::Value
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         if let Some(arr) = json_val.as_array() {
             if let Some(first) = arr.first() {
@@ -3052,14 +3424,14 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         // Parse JSON string to serde_json::Value
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         if let Some(obj) = json_val.as_object() {
             let keys: Vec<Value> = obj.keys().map(|k| Value::String(k.clone())).collect();
@@ -3079,14 +3451,14 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         // Parse JSON string to serde_json::Value
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         if let Some(arr) = json_val.as_array() {
             Ok(Value::Int4(arr.len() as i32))
@@ -3103,14 +3475,14 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::String("null".to_string())),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         // Parse JSON string to serde_json::Value
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         let type_name = match json_val {
             serde_json::Value::Null => "null",
@@ -3197,13 +3569,13 @@ impl Evaluator {
             .ok_or_else(|| Error::query_execution("jsonb_pretty requires an argument"))?;
 
         let json_str = match first {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         let json: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         let pretty = serde_json::to_string_pretty(&json)
             .map_err(|e| Error::query_execution(format!("Failed to format JSON: {}", e)))?;
@@ -3219,13 +3591,13 @@ impl Evaluator {
             .ok_or_else(|| Error::query_execution("jsonb_strip_nulls requires an argument"))?;
 
         let json_str = match first {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         let json: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         fn strip_nulls(val: serde_json::Value) -> serde_json::Value {
             match val {
@@ -3340,6 +3712,7 @@ impl Evaluator {
                 Value::DictRef { dict_id } => serde_json::json!(format!("dict:{}", dict_id)),
                 Value::CasRef { hash } => serde_json::json!(format!("cas:{}", hex::encode(hash))),
                 Value::ColumnarRef => serde_json::json!("columnar_ref"),
+                Value::PgScalar(s) => serde_json::json!(s.0.to_pg_text()),
                 Value::Interval(iv) => serde_json::json!(format!("{} microseconds", iv)),
             };
 
@@ -3413,6 +3786,7 @@ impl Evaluator {
                 Value::DictRef { dict_id } => serde_json::json!(format!("dict:{}", dict_id)),
                 Value::CasRef { hash } => serde_json::json!(format!("cas:{}", hex::encode(hash))),
                 Value::ColumnarRef => serde_json::json!("columnar_ref"),
+                Value::PgScalar(s) => serde_json::json!(s.0.to_pg_text()),
                 Value::Interval(iv) => serde_json::json!(format!("{} microseconds", iv)),
             };
 
@@ -3442,7 +3816,7 @@ impl Evaluator {
             .ok_or_else(|| Error::query_execution("jsonb_set: missing new_value"))?;
 
         let json_str = match arg0 {
-            Value::Json(j) => j.clone(),
+            Value::Json(j) | Value::String(j) => j.clone(),
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("First argument must be JSON")),
         };
@@ -3522,13 +3896,13 @@ impl Evaluator {
         };
 
         let json1_str = match first {
-            Value::Json(j) => j.clone(),
+            Value::Json(j) | Value::String(j) => j.clone(),
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("First argument must be JSON")),
         };
 
         let json2_str = match second {
-            Value::Json(j) => j.clone(),
+            Value::Json(j) | Value::String(j) => j.clone(),
             Value::Null => return Ok(Value::Json(json1_str)),
             _ => return Err(Error::query_execution("Second argument must be JSON")),
         };
@@ -3566,7 +3940,7 @@ impl Evaluator {
         };
 
         let json_str = match first {
-            Value::Json(j) => j.clone(),
+            Value::Json(j) | Value::String(j) => j.clone(),
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("First argument must be JSON")),
         };
@@ -3611,13 +3985,13 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         // For MVP, return array of key-value pairs flattened
         let mut result = Vec::new();
@@ -3639,13 +4013,13 @@ impl Evaluator {
         };
 
         let json_str = match arg {
-            Value::Json(j) => j,
+            Value::Json(j) | Value::String(j) => j,
             Value::Null => return Ok(Value::Null),
             _ => return Err(Error::query_execution("Argument must be JSON")),
         };
 
         let json_val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| Error::query_execution(format!("Invalid JSON: {}", e)))?;
+            serde_json::from_str(json_str).map_err(|e| Error::sql_state("22P02", format!("Invalid JSON: {}", e)))?;
 
         // For MVP, return array of key-value pairs as text
         let mut result = Vec::new();
@@ -3686,13 +4060,48 @@ impl Evaluator {
             BinaryOperator::Or => Self::three_valued_or(left, right),
 
             // Arithmetic operators
-            BinaryOperator::Plus => self.arithmetic_add(left, right),
-            BinaryOperator::Minus => self.arithmetic_subtract(left, right),
-            BinaryOperator::Multiply => self.arithmetic_multiply(left, right),
+            BinaryOperator::Plus => {
+                if matches!(left, Value::Null) || matches!(right, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(v) = crate::pg_scalar::eval_arith('+', left, right)? {
+                        return Ok(v);
+                    }
+                }
+                self.arithmetic_add(left, right)
+            }
+            BinaryOperator::Minus => {
+                if matches!(left, Value::Null) || matches!(right, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(v) = crate::pg_scalar::eval_arith('-', left, right)? {
+                        return Ok(v);
+                    }
+                }
+                self.arithmetic_subtract(left, right)
+            }
+            BinaryOperator::Multiply => {
+                if matches!(left, Value::Null) || matches!(right, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(v) = crate::pg_scalar::eval_arith('*', left, right)? {
+                        return Ok(v);
+                    }
+                }
+                self.arithmetic_multiply(left, right)
+            }
             BinaryOperator::Divide => {
                 // SQL standard: NULL / x or x / NULL = NULL
                 if matches!(left, Value::Null) || matches!(right, Value::Null) {
                     return Ok(Value::Null);
+                }
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(v) = crate::pg_scalar::eval_arith('/', left, right)? {
+                        return Ok(v);
+                    }
                 }
                 // Check for division by zero
                 if self.is_zero(right) {
@@ -3701,8 +4110,24 @@ impl Evaluator {
                 self.arithmetic_divide(left, right)
             }
 
-            // Vector similarity operators
-            BinaryOperator::VectorL2Distance => self.vector_distance_op(left, right, crate::vector::l2_distance),
+            // Vector & geometry distance operators
+            BinaryOperator::VectorL2Distance => {
+                if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+                    if let Some(d) = crate::pg_scalar::eval_distance_op(left, right)? {
+                        return Ok(d);
+                    }
+                }
+                match self.vector_distance_op(left, right, crate::vector::l2_distance) {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        if let (Value::String(a), Value::String(b)) = (left, right) {
+                            Ok(Value::Float8(crate::sql::extensions::trigram_distance(a, b)))
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            }
             BinaryOperator::VectorCosineDistance => {
                 self.vector_distance_op(left, right, crate::vector::cosine_distance)
             }
@@ -3710,11 +4135,21 @@ impl Evaluator {
                 self.vector_distance_op(left, right, crate::vector::inner_product_distance)
             }
 
-            // JSONB operators
+            // JSONB / Range / Network / Geometry operators
             BinaryOperator::JsonGet => self.json_get_op(left, right, false),
             BinaryOperator::JsonGetText => self.json_get_op(left, right, true),
-            BinaryOperator::JsonContains => self.json_contains_op(left, right),
-            BinaryOperator::JsonContainedBy => self.json_contains_op(right, left),
+            BinaryOperator::JsonContains => {
+                if let Some(v) = crate::pg_scalar::eval_contains(left, right)? {
+                    return Ok(v);
+                }
+                self.json_contains_op(left, right)
+            }
+            BinaryOperator::JsonContainedBy => {
+                if let Some(v) = crate::pg_scalar::eval_contains(right, left)? {
+                    return Ok(v);
+                }
+                self.json_contains_op(right, left)
+            }
             BinaryOperator::JsonExists => self.json_exists_op(left, right, false),
             BinaryOperator::JsonExistsAny => self.json_exists_op(left, right, true),
             BinaryOperator::JsonExistsAll => self.json_exists_all_op(left, right),
@@ -3727,8 +4162,8 @@ impl Evaluator {
             // String concatenation: ||
             BinaryOperator::StringConcat => self.string_concat_op(left, right),
 
-            // Full-text search match: tsvector @@ tsquery
-            BinaryOperator::TsMatch => Self::evaluate_ts_match(left, right),
+            // Full-text search match (tsvector @@ tsquery) or JSONB path match (jsonb @@ jsonpath)
+            BinaryOperator::TsMatch => self.eval_ts_or_jsonpath_match_instance(left, right),
 
             // String pattern matching (LIKE)
             BinaryOperator::Like => self.like_op(left, right, false),
@@ -3955,6 +4390,11 @@ impl Evaluator {
         // (NaN greatest, `NaN = NaN` true, ±Infinity vs finite). Fires only when
         // a special Numeric participates; finite comparisons fall through.
         if let Some(ord) = crate::sql::numeric_special::special_operator_cmp(left, right) {
+            return Ok(Value::Boolean(cmp(ord)));
+        }
+
+        if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+            let ord = crate::pg_scalar::cmp_pg_scalar_values(left, right)?;
             return Ok(Value::Boolean(cmp(ord)));
         }
 
@@ -4296,6 +4736,8 @@ impl Evaluator {
                     None => a.as_bytes().cmp(b.as_slice()),
                 }
             }
+
+            (Value::Interval(a), Value::Interval(b)) => a.cmp(b),
 
             _ => {
                 return Err(Error::query_execution(format!(
@@ -5792,6 +6234,12 @@ impl Evaluator {
             return Ok(Value::Null);
         }
 
+        if target_type.is_pg_scalar_type() || matches!(value, Value::PgScalar(_)) {
+            if let Some(converted) = crate::pg_scalar::cast_pg_scalar(&value, target_type)? {
+                return Ok(converted);
+            }
+        }
+
         match target_type {
             DataType::Boolean => match value {
                 Value::Boolean(b) => Ok(Value::Boolean(b)),
@@ -6176,19 +6624,14 @@ impl Evaluator {
             DataType::Date => match value {
                 Value::Date(d) => Ok(Value::Date(d)),
                 Value::Timestamp(ts) => Ok(Value::Date(ts.date_naive())),
-                Value::String(s) => chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d")
-                    .map(Value::Date)
-                    .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to DATE: {}", s, e))),
+                Value::String(s) => parse_pg_date_literal(&s).map(Value::Date),
                 _ => Err(Error::query_execution(format!("Cannot cast {:?} to DATE", value))),
             },
 
             DataType::Time => match value {
                 Value::Time(t) => Ok(Value::Time(t)),
                 Value::Timestamp(ts) => Ok(Value::Time(ts.time())),
-                Value::String(s) => chrono::NaiveTime::parse_from_str(&s, "%H:%M:%S")
-                    .or_else(|_| chrono::NaiveTime::parse_from_str(&s, "%H:%M:%S%.f"))
-                    .map(Value::Time)
-                    .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to TIME: {}", s, e))),
+                Value::String(s) => parse_pg_time_literal(&s).map(Value::Time),
                 _ => Err(Error::query_execution(format!("Cannot cast {:?} to TIME", value))),
             },
 
@@ -6268,6 +6711,17 @@ impl Evaluator {
                     value, target_type
                 ))),
             },
+            other if other.is_pg_scalar_type() => crate::pg_scalar::cast_pg_scalar(&value, other)?
+                .ok_or_else(|| {
+                    Error::sql_state(
+                        "42846",
+                        format!("cannot cast type {} to {}", value.data_type(), other),
+                    )
+                }),
+            other => Err(Error::query_execution(format!(
+                "Cannot cast {:?} to {:?}",
+                value, other
+            ))),
         }
     }
 
@@ -6479,6 +6933,10 @@ impl Evaluator {
         if let Some(ord) = crate::sql::numeric_special::special_operator_cmp(left, right) {
             return ord == std::cmp::Ordering::Equal;
         }
+        if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+            return crate::pg_scalar::cmp_pg_scalar_values(left, right)
+                .is_ok_and(|ord| ord == std::cmp::Ordering::Equal);
+        }
         match (left, right) {
             // Exact matches
             (Value::Int2(a), Value::Int2(b)) => a == b,
@@ -6656,6 +7114,7 @@ impl Evaluator {
             Value::DictRef { dict_id } => format!("<dict:{}>", dict_id),
             Value::CasRef { hash } => format!("<cas:{}>", hex::encode(&hash[..8])),
             Value::ColumnarRef => "<columnar>".to_string(),
+            Value::PgScalar(s) => s.0.to_pg_text(),
         }
     }
 
@@ -7049,6 +7508,9 @@ impl Evaluator {
                     .map(Value::Int8)
                     .ok_or_else(|| Error::query_execution("integer overflow: BIGINT modulo"))
             }
+            (Value::String(a), Value::String(b)) => Ok(Value::Boolean(
+                crate::sql::extensions::trigram_match(a, b),
+            )),
             _ => Err(Error::query_execution(format!(
                 "Modulo requires integer operands, got {:?} % {:?}",
                 left, right
@@ -7607,7 +8069,7 @@ impl Evaluator {
                     // ROUND(NaN)=NaN, ROUND(±Infinity)=±Infinity
                     Ok(sp.to_value())
                 } else if let Ok(d) = s.parse::<Decimal>() {
-                    Ok(Value::Numeric(d.round_dp(precision as u32).to_string()))
+                    Ok(Value::Numeric(scale_numeric_decimal(d, precision, true).to_string()))
                 } else {
                     Err(Error::query_execution("Invalid numeric value"))
                 }
@@ -7708,7 +8170,7 @@ impl Evaluator {
                     // TRUNC(NaN)=NaN, TRUNC(±Infinity)=±Infinity
                     Ok(sp.to_value())
                 } else if let Ok(d) = s.parse::<Decimal>() {
-                    Ok(Value::Numeric(d.trunc_with_scale(precision as u32).to_string()))
+                    Ok(Value::Numeric(scale_numeric_decimal(d, precision, false).to_string()))
                 } else {
                     Err(Error::query_execution("Invalid numeric value"))
                 }
@@ -8644,6 +9106,7 @@ pub(crate) fn pg_type_name_of_datatype(data_type: &DataType) -> String {
         DataType::Vector(_) => "vector".to_string(),
         DataType::TsVector => "tsvector".to_string(),
         DataType::TsQuery => "tsquery".to_string(),
+        dt => dt.to_string().to_ascii_lowercase(),
     }
 }
 
@@ -8696,6 +9159,7 @@ pub(crate) fn pg_type_name_of_value(value: &Value) -> Option<String> {
             format!("{elem}[]")
         }
         Value::Vector(_) => "vector".to_string(),
+        Value::PgScalar(s) => s.0.data_type().to_string().to_ascii_lowercase(),
         Value::DictRef { .. } | Value::CasRef { .. } | Value::ColumnarRef => return None,
     };
     Some(name)

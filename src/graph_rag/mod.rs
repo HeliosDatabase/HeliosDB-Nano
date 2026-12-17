@@ -31,6 +31,6 @@ pub use linker::{link_exact_qualified, link_vector_similar, LinkerStats, SymbolE
 pub use schema::{ensure_tables, project_code_symbols, GraphRagStats};
 pub use search::{
     graph_rag_search, search_statement_count, search_statement_count_this_thread, Direction, GraphRagHit,
-    GraphRagOptions,
+    GraphRagOptions, GraphRagScoring,
 };
 pub use with_context::{detect_with_context, graph_rag_expand_with_context, WithContextOptions};

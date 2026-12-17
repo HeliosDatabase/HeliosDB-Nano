@@ -100,7 +100,8 @@ impl EmbeddedDatabase {
     }
 
     /// Run one statement of a routine body inside the transaction the routine
-    /// was called in.
+    /// was called in (or the active intra-`CALL` rotated transaction when
+    /// `COMMIT`/`ROLLBACK` rotation is active).
     pub(crate) fn run_routine_body_statement(
         &self,
         body_sql: &str,
@@ -108,6 +109,40 @@ impl EmbeddedDatabase {
     ) -> Result<Vec<Vec<Value>>> {
         let params = channel::take_params();
         let trimmed = body_sql.trim();
+        if let Some(ctrl) = crate::sql::procedural::meta::classify_routine_txn_control(trimmed) {
+            if crate::sql::procedural::runtime::is_txn_control_forbidden()
+                || !self.rotate_active_call_txn(ctrl)?
+            {
+                return Err(Error::sql_state("2D000", "invalid transaction termination"));
+            }
+            channel::report(0, Vec::new());
+            return Ok(Vec::new());
+        }
+        // Nested CALL/DO statements must not hold an immutable borrow across
+        // execution so child CALLs can rotate the thread's active transaction.
+        let stripped = sql_scan::statement_text(trimmed);
+        let is_nested_routine = starts_with_icase(stripped, "CALL") || starts_with_icase(stripped, "DO");
+        if is_nested_routine {
+            if !params.is_empty() {
+                return Err(cannot_bind());
+            }
+            let count = self.execute_in_transaction_no_fast_path(trimmed, txn)?;
+            channel::report(count, Vec::new());
+            return Ok(Vec::new());
+        }
+        self.with_effective_call_txn(txn, |effective_txn| {
+            self.run_routine_body_statement_with_txn(trimmed, params, effective_txn)
+        })
+    }
+
+    fn run_routine_body_statement_with_txn(
+        &self,
+        trimmed: &str,
+        params: Vec<Value>,
+        txn: &storage::Transaction,
+    ) -> Result<Vec<Vec<Value>>> {
+        let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, trimmed)?;
+        let trimmed = rewritten_wco.as_deref().unwrap_or(trimmed);
         if let Some((verb, name)) = block_savepoint(trimmed) {
             match verb {
                 "SAVEPOINT" => self.savepoint_establish(txn, &name),
@@ -163,7 +198,9 @@ impl EmbeddedDatabase {
     /// outside any transaction this path can borrow: the statement is its own.
     pub(crate) fn run_routine_body_statement_autocommit(&self, body_sql: &str) -> Result<Vec<Vec<Value>>> {
         let params = channel::take_params();
-        let trimmed = body_sql.trim();
+        let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, body_sql.trim())?;
+        let effective_sql = rewritten_wco.as_deref().unwrap_or(body_sql);
+        let trimmed = effective_sql.trim();
         if block_savepoint(trimmed).is_some() {
             return Err(Error::sql_state(
                 "25P01",
@@ -182,22 +219,22 @@ impl EmbeddedDatabase {
         match kind_of(trimmed) {
             Kind::Query => {
                 let (rows, schema) = if params.is_empty() {
-                    self.query_with_schema(body_sql)?
+                    self.query_with_schema(effective_sql)?
                 } else {
-                    self.query_params_with_schema(body_sql, &params)?
+                    self.query_params_with_schema(effective_sql, &params)?
                 };
                 let columns = schema.columns.iter().map(|c| c.name.clone()).collect();
                 channel::report(rows.len() as u64, columns);
                 Ok(values_of(rows))
             }
             Kind::Dml if !params.is_empty() || has_returning(trimmed) => {
-                let (count, rows) = self.execute_params_returning(body_sql, &params)?;
+                let (count, rows) = self.execute_params_returning(effective_sql, &params)?;
                 channel::report(count, Vec::new());
                 Ok(values_of(rows))
             }
             _ if !params.is_empty() => Err(cannot_bind()),
             _ => {
-                let count = self.execute(body_sql)?;
+                let count = self.execute(effective_sql)?;
                 channel::report(count, Vec::new());
                 Ok(Vec::new())
             }

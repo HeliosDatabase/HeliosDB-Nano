@@ -72,6 +72,7 @@ pub struct PgState {
     /// Statements that may have changed data, counted.
     writes: u64,
     records: HashMap<String, Record>,
+    rowtype_columns: HashMap<String, Vec<String>>,
     handling: Vec<Caught>,
     last_raised_extra: Option<RaisedExtra>,
     table_columns: HashMap<String, Vec<String>>,
@@ -80,6 +81,12 @@ pub struct PgState {
     continue_frames: Vec<(Vec<ExceptionHandler>, bool)>,
     /// The routine's cursor variables.
     pub(super) cursors: super::cursor_vars::CursorVars,
+    /// Last SQL statement text sent to host (for `GET STACKED DIAGNOSTICS`).
+    pub(super) last_sql: Option<String>,
+    /// Composite array variables/parameters: declared name -> element composite type name.
+    pub(super) composite_array_types: HashMap<String, String>,
+    /// Declared rowtype/composite variable type names: declared name -> type/table name.
+    rowtype_type_names: HashMap<String, String>,
 }
 
 fn unsupported(message: impl Into<String>) -> Error {
@@ -118,6 +125,21 @@ pub(super) fn begin_routine(ctx: &mut ExecutionContext<'_>) {
             },
         );
     }
+    if let Some((ev, tag)) = crate::event_triggers::current_event_context() {
+        for (name, val) in [("tg_event", ev), ("tg_tag", tag)] {
+            if ctx.scope.find(name, true).is_none() {
+                let _ = ctx.scope.declare(
+                    name.to_string(),
+                    Variable {
+                        value: Value::String(val),
+                        data_type: Some(crate::DataType::Text),
+                        is_constant: false,
+                        not_null: false,
+                    },
+                );
+            }
+        }
+    }
 }
 
 pub(super) fn set_found(ctx: &mut ExecutionContext<'_>, found: bool) {
@@ -150,21 +172,85 @@ pub(super) fn leave_label(ctx: &mut ExecutionContext<'_>, entered: bool) {
     }
 }
 
-/// A variable was declared or given a plain value: it holds no row any more.
-pub(super) fn forget_record(ctx: &mut ExecutionContext<'_>, name: &str) {
+/// Clear any dynamic or rowtype record state when a non-rowtype variable is declared.
+pub(super) fn clear_declared_record(ctx: &mut ExecutionContext<'_>, name: &str) {
+    ctx.pg.rowtype_columns.remove(name);
+    ctx.pg.rowtype_type_names.remove(name);
+    ctx.pg.composite_array_types.remove(name);
     ctx.pg.records.remove(name);
 }
 
-/// Pre-populate a `table%ROWTYPE` variable with `table`'s columns initialized to NULL.
-pub(super) fn init_rowtype(ctx: &mut ExecutionContext<'_>, name: &str, table: &str) {
-    let bare = table.rsplit('.').next().unwrap_or(table);
-    let cols = table_columns(ctx, bare);
-    if !cols.is_empty() {
+/// A variable was given a plain/NULL value: dynamic `RECORD` variables drop their row,
+/// whereas declared `%ROWTYPE` / composite variables retain their fixed column order
+/// with every field reset to `NULL` (PostgreSQL semantics for `r := NULL;`).
+pub(super) fn forget_record(ctx: &mut ExecutionContext<'_>, name: &str) {
+    if let Some(cols) = ctx.pg.rowtype_columns.get(name).cloned() {
         let values = vec![Value::Null; cols.len()];
         ctx.pg
             .records
             .insert(name.to_string(), Record { columns: cols, values });
+    } else {
+        ctx.pg.records.remove(name);
     }
+}
+
+/// Pre-populate a `table%ROWTYPE` (or composite type) variable with `table`'s columns initialized to NULL.
+pub(super) fn init_rowtype(ctx: &mut ExecutionContext<'_>, name: &str, table: &str) {
+    let cols = table_columns(ctx, table);
+    if !cols.is_empty() {
+        let values = vec![Value::Null; cols.len()];
+        ctx.pg.rowtype_columns.insert(name.to_string(), cols.clone());
+        ctx.pg.rowtype_type_names.insert(name.to_string(), table.to_string());
+        ctx.pg
+            .records
+            .insert(name.to_string(), Record { columns: cols, values });
+    }
+}
+
+pub(super) fn init_composite_array(ctx: &mut ExecutionContext<'_>, name: &str, elem_type: &str) {
+    ctx.pg
+        .composite_array_types
+        .insert(name.to_string(), elem_type.to_string());
+}
+
+pub(super) fn assign_rowtype_or_forget(ctx: &mut ExecutionContext<'_>, declared: &str, value: &Value) {
+    let Some(cols) = ctx.pg.rowtype_columns.get(declared).cloned() else {
+        ctx.pg.records.remove(declared);
+        return;
+    };
+    let raw = match value {
+        Value::Null => {
+            let values = vec![Value::Null; cols.len()];
+            ctx.pg
+                .records
+                .insert(declared.to_string(), Record { columns: cols, values });
+            return;
+        }
+        Value::String(s) => s.as_str(),
+        _ => {
+            forget_record(ctx, declared);
+            return;
+        }
+    };
+    let mut values = crate::sql::functions::parse_composite_row(raw, cols.len());
+    if let Some(type_name) = ctx.pg.rowtype_type_names.get(declared) {
+        if let Some(engine) = crate::sql::sequences::current_engine() {
+            if let Some(typed_cols) =
+                crate::sql::procedural::srf::resolve_composite_or_relation_columns(&engine, type_name)
+            {
+                for (slot, (_, dt)) in values.iter_mut().zip(typed_cols.iter()) {
+                    if !matches!(slot, Value::Null) && *dt != crate::DataType::Text {
+                        if let Ok(casted) = ctx.evaluator.cast_value(slot.clone(), dt) {
+                            *slot = casted;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ctx.pg
+        .records
+        .insert(declared.to_string(), Record { columns: cols, values });
 }
 
 /// Look up the declared SQL `DataType` of `table.column` for `%TYPE` declarations.
@@ -173,6 +259,15 @@ pub(super) fn resolve_copied_type(
     table: &str,
     column: &str,
 ) -> Option<crate::DataType> {
+    if !table.is_empty() {
+        if let Some(engine) = crate::sql::sequences::current_engine() {
+            if let Some(cols) = crate::sql::procedural::srf::resolve_composite_or_relation_columns(&engine, table) {
+                if let Some((_, dt)) = cols.into_iter().find(|(n, _)| n.eq_ignore_ascii_case(column)) {
+                    return Some(dt);
+                }
+            }
+        }
+    }
     let bare = table.rsplit('.').next().unwrap_or(table);
     let sql = format!(
         "SELECT data_type FROM information_schema.columns WHERE table_name = '{}' AND column_name = '{}'",
@@ -236,6 +331,12 @@ pub(super) fn set_record_field(
             i
         }
         None => {
+            if ctx.pg.rowtype_columns.contains_key(&declared) {
+                return Err(Error::sql_state(
+                    "42703",
+                    format!("record \"{rec_name}\" has no field \"{field_name}\""),
+                ));
+            }
             rec.columns.push(field_name.to_lowercase());
             rec.values.push(value.clone());
             rec.values.len().saturating_sub(1)
@@ -314,6 +415,7 @@ pub(super) fn run_host(ctx: &mut ExecutionContext<'_>, sql: &str, params: Vec<Va
     if bound {
         host_channel::offer_params(params);
     }
+    ctx.pg.last_sql = Some(sql.to_string());
     let result = (ctx.sql_executor)(sql);
     let untaken = host_channel::params_pending();
     let report = host_channel::take_report();
@@ -399,11 +501,59 @@ fn reads_only(sql: &str) -> bool {
         .is_some_and(|t| t.is_word(sql, "SELECT") || t.is_word(sql, "VALUES") || t.is_word(sql, "TABLE"))
 }
 
+const WCO_SENTINEL: &str = "\"__hdb_wco_cursor\" = '__hdb_wco_cursor'";
+
+fn mask_where_current_of(ctx: &ExecutionContext<'_>, sql: &str) -> Option<(String, String)> {
+    let trimmed = sql.trim_start();
+    let &first = trimmed.as_bytes().first()?;
+    if !matches!(first, b'U' | b'u' | b'D' | b'd')
+        || trimmed.len() < 18
+        || !trimmed.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"current"))
+    {
+        return None;
+    }
+    let toks = sql_scan::tokens(sql);
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i + 3 < toks.len() {
+        if toks[i].is_punct(sql, '(') {
+            depth += 1;
+        } else if toks[i].is_punct(sql, ')') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0
+            && toks[i].is_word(sql, "WHERE")
+            && toks[i + 1].is_word(sql, "CURRENT")
+            && toks[i + 2].is_word(sql, "OF")
+        {
+            if matches!(toks[i + 3].kind, TokKind::Word | TokKind::Quoted) {
+                let cur_ident = sql_scan::ident_value(&toks[i + 3], sql);
+                let portal = super::cursor_vars::open_portal_if_known(ctx, &cur_ident).unwrap_or(cur_ident);
+                let quoted_portal = format!("\"{}\"", portal.replace('"', "\"\""));
+                let masked = format!(
+                    "{}{}{}",
+                    &sql[..toks[i + 1].start],
+                    WCO_SENTINEL,
+                    &sql[toks[i + 3].end..]
+                );
+                return Some((masked, quoted_portal));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// A statement of the routine as it goes to the engine: `$name` the older
 /// way, then bare names as parameters. The text and the values of its `$n`.
 pub(super) fn bind_statement(ctx: &mut ExecutionContext<'_>, sql: &str) -> Result<(String, Vec<Value>)> {
     let interpolated = ctx.interpolate(sql);
     let uses_sigil = interpolated != sql;
+    if let Some((masked, quoted_portal)) = mask_where_current_of(ctx, &interpolated) {
+        let (mut bound_sql, params) = bind_bare_names(ctx, &masked, uses_sigil)?;
+        let replacement = format!("CURRENT OF {quoted_portal}");
+        bound_sql = bound_sql.replacen(WCO_SENTINEL, &replacement, 1);
+        return Ok((bound_sql, params));
+    }
     bind_bare_names(ctx, &interpolated, uses_sigil)
 }
 
@@ -420,14 +570,18 @@ pub(super) fn run_sql(ctx: &mut ExecutionContext<'_>, sql: &str) -> Result<SqlOu
     if bound {
         host_channel::offer_params(params);
     }
+    ctx.pg.last_sql = Some(text.clone());
     let result = (ctx.sql_executor)(&text);
     let untaken = host_channel::params_pending();
     let report = host_channel::take_report();
     let call_outs = host_channel::take_call_outs();
     host_channel::clear();
     let rows = result?;
-    if is_call && !call_outs.is_empty() {
-        apply_call_out_writebacks(ctx, sql, &call_outs)?;
+    if is_call {
+        if !call_outs.is_empty() {
+            apply_call_out_writebacks(ctx, sql, &call_outs)?;
+        }
+        ctx.scope.refresh_mysql_user_vars();
     }
     if bound && untaken {
         return Err(unsupported(
@@ -453,15 +607,25 @@ pub(super) fn run_dynamic(ctx: &mut ExecutionContext<'_>, sql: &str, params: Vec
     run_host(ctx, sql, params)
 }
 
-/// The column names of a table the statement names, asked of the engine once
-/// per routine call.
+/// The column names of a table, view, or composite type the statement names,
+/// cached per routine call.
 fn table_columns(ctx: &mut ExecutionContext<'_>, table: &str) -> Vec<String> {
     if let Some(known) = ctx.pg.table_columns.get(table) {
         return known.clone();
     }
+    if let Some(engine) = crate::sql::sequences::current_engine() {
+        if let Some(cols) = crate::sql::procedural::srf::resolve_composite_or_relation_columns(&engine, table) {
+            if !cols.is_empty() {
+                let names: Vec<String> = cols.into_iter().map(|(n, _)| n.to_lowercase()).collect();
+                ctx.pg.table_columns.insert(table.to_string(), names.clone());
+                return names;
+            }
+        }
+    }
+    let bare = table.rsplit('.').next().unwrap_or(table);
     let sql = format!(
         "SELECT column_name FROM information_schema.columns WHERE table_name = '{}'",
-        table.replace('\'', "''")
+        bare.replace('\'', "''")
     );
     host_channel::clear();
     let rows = (ctx.sql_executor)(&sql).unwrap_or_default();
@@ -477,7 +641,7 @@ fn table_columns(ctx: &mut ExecutionContext<'_>, table: &str) -> Vec<String> {
     // the statement that reads it.
     let columns = if columns.is_empty() {
         host_channel::clear();
-        let probe = format!("SELECT * FROM \"{}\" LIMIT 0", table.replace('"', "\"\""));
+        let probe = format!("SELECT * FROM \"{}\" LIMIT 0", bare.replace('"', "\"\""));
         let probed = (ctx.sql_executor)(&probe)
             .ok()
             .and_then(|_| host_channel::take_report());
@@ -609,6 +773,7 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
         TokKind::Word => {
             let word = tok.text(sql).to_lowercase();
             ctx.scope.find(&word, false).is_some()
+                || ctx.pg.composite_array_types.keys().any(|k| k.eq_ignore_ascii_case(&word))
                 || ctx.pg.labels.contains(&word)
                 || ctx.pg.routine_name.as_deref() == Some(word.as_str())
         }
@@ -649,6 +814,7 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
 
     let mut params: Vec<Value> = Vec::new();
     let mut slots: HashMap<String, usize> = HashMap::new();
+    let mut slot_composite_elem: HashMap<String, String> = HashMap::new();
     let mut problem: Option<Error> = None;
     let mut bind = |key: String, value: Value, params: &mut Vec<Value>| -> Expr {
         let slot = *slots.entry(key).or_insert_with(|| {
@@ -660,6 +826,40 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
     let _ = ast::visit_expressions_mut(&mut statement, |expr: &mut Expr| {
         if problem.is_some() {
             return ControlFlow::<()>::Continue(());
+        }
+        if let Expr::CompositeAccess { expr: inner, .. } = expr {
+            let inner_unwrapped = {
+                let mut cur = inner.as_ref();
+                while let Expr::Nested(n) = cur {
+                    cur = n.as_ref();
+                }
+                cur
+            };
+            if let Expr::Subscript { expr: arr_expr, .. } = inner_unwrapped {
+                let elem_type = match arr_expr.as_ref() {
+                    Expr::Value(ast::Value::Placeholder(ph)) => slot_composite_elem.get(ph).cloned(),
+                    Expr::Identifier(arr_ident) => {
+                        let (aname, aquoted) = ident_name(arr_ident);
+                        ctx.scope
+                            .find(&aname, aquoted)
+                            .and_then(|(declared, _)| ctx.pg.composite_array_types.get(declared).cloned())
+                    }
+                    _ => None,
+                };
+                if let Some(elem_type) = elem_type {
+                    let idents: Vec<ast::Ident> = elem_type
+                        .split('.')
+                        .map(|p| ast::Ident::new(p.trim_matches('"')))
+                        .collect();
+                    let cast = Expr::Cast {
+                        kind: ast::CastKind::DoubleColon,
+                        expr: Box::new((**inner).clone()),
+                        data_type: ast::DataType::Custom(ast::ObjectName(idents), Vec::new()),
+                        format: None,
+                    };
+                    *inner = Box::new(Expr::Nested(Box::new(cast)));
+                }
+            }
         }
         let replacement = match expr {
             Expr::Identifier(ident) => {
@@ -687,13 +887,26 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
                                     });
                                 }
                                 None
-                            } else if ctx.pg.records.get(declared).is_some_and(|r| r.columns.len() != 1) {
-                                problem = Some(unsupported(format!(
-                                    "record variable \"{name}\" cannot be used as one value; name its fields"
-                                )));
-                                None
+                            } else if let Some(rec) = ctx.pg.records.get(declared) {
+                                if rec.columns.len() == 1 && !ctx.pg.rowtype_columns.contains_key(declared) {
+                                    Some(bind(declared.to_string(), variable.value.clone(), &mut params))
+                                } else {
+                                    let formatted = if rec.columns.is_empty() {
+                                        Value::Null
+                                    } else {
+                                        crate::sql::functions::format_composite_row(&rec.values, rec.columns.len())
+                                    };
+                                    Some(bind(format!("__recval_{declared}"), formatted, &mut params))
+                                }
                             } else {
-                                Some(bind(declared.to_string(), variable.value.clone(), &mut params))
+                                let comp_elem = ctx.pg.composite_array_types.get(declared).cloned();
+                                let ph_expr = bind(declared.to_string(), variable.value.clone(), &mut params);
+                                if let (Some(elem_type), Expr::Value(ast::Value::Placeholder(ref ph))) =
+                                    (comp_elem, &ph_expr)
+                                {
+                                    slot_composite_elem.insert(ph.clone(), elem_type);
+                                }
+                                Some(ph_expr)
                             }
                         }
                     }
@@ -821,8 +1034,22 @@ pub(super) fn assign_into(
         );
     }
     let width = row.as_ref().map_or(columns.len(), Vec::len);
-    // One untyped target takes the whole row: it is a record.
+    // One untyped or declared %ROWTYPE / composite target takes the whole row.
     if let [only] = names.as_slice() {
+        if let Some(fixed_cols) = ctx.pg.rowtype_columns.get(only).cloned() {
+            let mut vals = row.unwrap_or_default();
+            vals.resize(fixed_cols.len(), Value::Null);
+            let first = vals.first().cloned().unwrap_or(Value::Null);
+            ctx.pg.records.insert(
+                only.clone(),
+                Record {
+                    columns: fixed_cols,
+                    values: vals,
+                },
+            );
+            ctx.scope.set(only, first)?;
+            return Ok(found);
+        }
         let untyped = ctx.scope.find(only, true).is_some_and(|(_, v)| v.data_type.is_none());
         if untyped && (width > 1 || !columns.is_empty()) {
             let values = row.unwrap_or_else(|| vec![Value::Null; width]);
@@ -836,21 +1063,12 @@ pub(super) fn assign_into(
             return Ok(found);
         }
     }
-    if row.as_ref().is_some_and(|r| r.len() < names.len()) {
-        return Err(Error::sql_state(
-            "42601",
-            format!(
-                "INTO has {} targets but the query returns {width} column(s)",
-                names.len()
-            ),
-        ));
-    }
     let mut values = row.unwrap_or_default().into_iter();
     for name in &names {
         let value = values.next().unwrap_or(Value::Null);
         let declared = ctx.scope.find(name, true).and_then(|(_, v)| v.data_type.clone());
         let value = ProceduralExecutor::cast_to_declared(ctx, value, declared.as_ref(), name)?;
-        ctx.pg.records.remove(name);
+        forget_record(ctx, name);
         ctx.scope.set(name, value)?;
     }
     Ok(found)
@@ -866,7 +1084,17 @@ pub(super) fn set_loop_row(
 ) -> Result<()> {
     let first = row.first().cloned().unwrap_or(Value::Null);
     let first = ProceduralExecutor::cast_to_declared(ctx, first, typed, variable)?;
-    if typed.is_none() && columns.len() == row.len() && !columns.is_empty() {
+    if let Some(fixed_cols) = ctx.pg.rowtype_columns.get(variable).cloned() {
+        let mut vals = row;
+        vals.resize(fixed_cols.len(), Value::Null);
+        ctx.pg.records.insert(
+            variable.to_string(),
+            Record {
+                columns: fixed_cols,
+                values: vals,
+            },
+        );
+    } else if typed.is_none() && columns.len() == row.len() && !columns.is_empty() {
         ctx.pg.records.insert(
             variable.to_string(),
             Record {
@@ -875,7 +1103,7 @@ pub(super) fn set_loop_row(
             },
         );
     } else {
-        ctx.pg.records.remove(variable);
+        forget_record(ctx, variable);
     }
     ctx.scope.set(variable, first)
 }
@@ -1168,14 +1396,36 @@ pub(super) fn run_handler(
             hint: Some("Call the routine inside a transaction, or with CALL.".to_string()),
         });
     }
-    let (detail, hint) = match error {
+    let (mut detail, hint) = match error {
         Error::Raised { detail, hint, .. } => (detail.clone(), hint.clone()),
         _ => (None, None),
     };
-    let extra = ctx.pg.last_raised_extra.take().unwrap_or_default();
+    let sqlstate = sqlstate_of(error);
+    let message = error.to_string();
+    let extra = match ctx.pg.last_raised_extra.take() {
+        Some(extra) => extra,
+        None => {
+            let fields = crate::protocol::postgres::handler::extract_structured_error_fields(
+                &sqlstate,
+                &message,
+                ctx.pg.last_sql.as_deref(),
+                "public",
+            );
+            if detail.is_none() {
+                detail = fields.detail;
+            }
+            RaisedExtra {
+                column: fields.column_name,
+                constraint: fields.constraint_name,
+                datatype: infer_error_datatype(&sqlstate, &message, ctx.pg.last_sql.as_deref()),
+                table: fields.table_name,
+                schema: fields.schema_name,
+            }
+        }
+    };
     let caught = Caught {
-        sqlstate: sqlstate_of(error),
-        message: error.to_string(),
+        sqlstate,
+        message,
         detail,
         hint,
         extra,
@@ -1197,4 +1447,42 @@ pub(super) fn run_handler(
     ctx.pg.handling.pop();
     ctx.pop_scope();
     result
+}
+
+fn infer_error_datatype(sqlstate: &str, message: &str, sql: Option<&str>) -> Option<String> {
+    if !matches!(sqlstate, "22P02" | "22003" | "42804" | "22001") {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    for needle in ["for type ", "to type ", "of type ", "type "] {
+        if let Some(pos) = lower.find(needle) {
+            let rest = &lower[pos + needle.len()..];
+            let token: String = rest
+                .trim_start_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace())
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    for kw in ["integer", "bigint", "smallint", "numeric", "boolean", "date", "timestamp", "uuid"] {
+        if lower.contains(kw) {
+            return Some(kw.to_string());
+        }
+    }
+    if let Some(raw_sql) = sql {
+        if let Some(idx) = raw_sql.rfind("::") {
+            let token: String = raw_sql[idx + 2..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            if !token.is_empty() {
+                return Some(token.to_ascii_lowercase());
+            }
+        }
+    }
+    None
 }

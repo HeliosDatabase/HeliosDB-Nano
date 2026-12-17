@@ -35,6 +35,7 @@ const OBJECT_KINDS: &[&str] = &[
     "DATABASE",
     "POLICY",
     "RULE",
+    "STATISTICS",
     "AGGREGATE",
     "COLLATION",
     "OPERATOR",

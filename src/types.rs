@@ -177,6 +177,66 @@ pub enum DataType {
     /// `&`, `|`, `!`, `<->` and parentheses treated as term separators — what
     /// `to_tsquery` already does. Advertised on the PG wire as OID 3615.
     TsQuery,
+    /// PostgreSQL `jsonpath` compiled/validated path expression (OID 4072).
+    Jsonpath,
+    /// PostgreSQL `int4range` (OID 3904).
+    Int4Range,
+    /// PostgreSQL `int8range` (OID 3926).
+    Int8Range,
+    /// PostgreSQL `numrange` (OID 3906).
+    NumRange,
+    /// PostgreSQL `tsrange` (OID 3908).
+    TsRange,
+    /// PostgreSQL `tstzrange` (OID 3910).
+    TstzRange,
+    /// PostgreSQL `daterange` (OID 3912).
+    DateRange,
+    /// PostgreSQL `int4multirange` (OID 4451).
+    Int4Multirange,
+    /// PostgreSQL `int8multirange` (OID 4536).
+    Int8Multirange,
+    /// PostgreSQL `nummultirange` (OID 4532).
+    NumMultirange,
+    /// PostgreSQL `tsmultirange` (OID 4533).
+    TsMultirange,
+    /// PostgreSQL `tstzmultirange` (OID 4534).
+    TstzMultirange,
+    /// PostgreSQL `datemultirange` (OID 4535).
+    DateMultirange,
+    /// PostgreSQL `inet` host/network address (OID 869).
+    Inet,
+    /// PostgreSQL `cidr` network address (OID 650).
+    Cidr,
+    /// PostgreSQL `macaddr` 6-byte MAC address (OID 829).
+    Macaddr,
+    /// PostgreSQL `macaddr8` 8-byte MAC address (OID 774).
+    Macaddr8,
+    /// PostgreSQL 2D `point` `(x,y)` (OID 600).
+    Point,
+    /// PostgreSQL 2D `line` `{A,B,C}` (OID 628).
+    Line,
+    /// PostgreSQL 2D `lseg` `[(x1,y1),(x2,y2)]` (OID 601).
+    Lseg,
+    /// PostgreSQL 2D `box` `(x1,y1),(x2,y2)` (OID 603).
+    Box2D,
+    /// PostgreSQL 2D `path` (OID 602).
+    GeoPath,
+    /// PostgreSQL 2D `polygon` (OID 604).
+    Polygon,
+    /// PostgreSQL 2D `circle` `<(x,y),r>` (OID 718).
+    Circle,
+    /// PostgreSQL `oid` unsigned 32-bit object identifier (OID 26).
+    Oid,
+    /// PostgreSQL `regclass` object identifier (OID 2205).
+    RegClass,
+    /// PostgreSQL `regtype` object identifier (OID 2206).
+    RegType,
+    /// PostgreSQL `regproc` object identifier (OID 24).
+    RegProc,
+    /// PostgreSQL `money` fixed-point currency (OID 790).
+    Money,
+    /// PostgreSQL `pg_lsn` WAL log sequence number (OID 3220).
+    PgLsn,
 }
 
 impl fmt::Display for DataType {
@@ -206,6 +266,36 @@ impl fmt::Display for DataType {
             DataType::Vector(dim) => write!(f, "VECTOR({})", dim),
             DataType::TsVector => write!(f, "TSVECTOR"),
             DataType::TsQuery => write!(f, "TSQUERY"),
+            DataType::Jsonpath => write!(f, "JSONPATH"),
+            DataType::Int4Range => write!(f, "INT4RANGE"),
+            DataType::Int8Range => write!(f, "INT8RANGE"),
+            DataType::NumRange => write!(f, "NUMRANGE"),
+            DataType::TsRange => write!(f, "TSRANGE"),
+            DataType::TstzRange => write!(f, "TSTZRANGE"),
+            DataType::DateRange => write!(f, "DATERANGE"),
+            DataType::Int4Multirange => write!(f, "INT4MULTIRANGE"),
+            DataType::Int8Multirange => write!(f, "INT8MULTIRANGE"),
+            DataType::NumMultirange => write!(f, "NUMMULTIRANGE"),
+            DataType::TsMultirange => write!(f, "TSMULTIRANGE"),
+            DataType::TstzMultirange => write!(f, "TSTZMULTIRANGE"),
+            DataType::DateMultirange => write!(f, "DATEMULTIRANGE"),
+            DataType::Inet => write!(f, "INET"),
+            DataType::Cidr => write!(f, "CIDR"),
+            DataType::Macaddr => write!(f, "MACADDR"),
+            DataType::Macaddr8 => write!(f, "MACADDR8"),
+            DataType::Point => write!(f, "POINT"),
+            DataType::Line => write!(f, "LINE"),
+            DataType::Lseg => write!(f, "LSEG"),
+            DataType::Box2D => write!(f, "BOX"),
+            DataType::GeoPath => write!(f, "PATH"),
+            DataType::Polygon => write!(f, "POLYGON"),
+            DataType::Circle => write!(f, "CIRCLE"),
+            DataType::Oid => write!(f, "OID"),
+            DataType::RegClass => write!(f, "REGCLASS"),
+            DataType::RegType => write!(f, "REGTYPE"),
+            DataType::RegProc => write!(f, "REGPROC"),
+            DataType::Money => write!(f, "MONEY"),
+            DataType::PgLsn => write!(f, "PG_LSN"),
         }
     }
 }
@@ -280,7 +370,11 @@ pub enum Value {
     /// Columnar reference - placeholder indicating value is in columnar storage
     /// The actual value is retrieved from column-grouped batch storage
     ColumnarRef,
+    /// Pure-Rust PostgreSQL 18 extended scalar (ranges, multiranges, network, 2D geometry, oid/reg*, money, pg_lsn, jsonpath).
+    PgScalar(crate::pg_scalar::SharedPgScalar),
 }
+
+const _: () = assert!(std::mem::size_of::<Value>() == 40);
 
 impl Value {
     /// Get the data type of this value
@@ -316,6 +410,7 @@ impl Value {
             Value::DictRef { .. } => DataType::Text,
             Value::CasRef { .. } => DataType::Text,
             Value::ColumnarRef => DataType::Text,
+            Value::PgScalar(s) => s.0.data_type(),
         }
     }
 }
@@ -406,6 +501,7 @@ impl fmt::Display for Value {
             Value::DictRef { dict_id } => write!(f, "<dict:{}>", dict_id),
             Value::CasRef { hash } => write!(f, "<cas:{}>", hex::encode(&hash[..8])),
             Value::ColumnarRef => write!(f, "<columnar>"),
+            Value::PgScalar(s) => write!(f, "'{}'", s.0.to_pg_text()),
         }
     }
 }
@@ -903,6 +999,10 @@ impl Hash for Value {
                 // Columnar references hash to a constant
                 // since the actual value is stored elsewhere
                 255u8.hash(state);
+            }
+            Value::PgScalar(s) => {
+                21u8.hash(state);
+                s.hash(state);
             }
             Value::Interval(microseconds) => {
                 microseconds.hash(state);

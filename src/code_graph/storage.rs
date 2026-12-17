@@ -41,6 +41,7 @@ pub enum SupportedLanguage {
     Go,
     Markdown,
     Sql,
+    Bash,
 }
 
 impl SupportedLanguage {
@@ -60,6 +61,7 @@ impl SupportedLanguage {
             SupportedLanguage::Go,
             SupportedLanguage::Markdown,
             SupportedLanguage::Sql,
+            SupportedLanguage::Bash,
         ]
     }
 }
@@ -75,6 +77,7 @@ impl From<SupportedLanguage> for Language {
             SupportedLanguage::Go => Language::Go,
             SupportedLanguage::Markdown => Language::Markdown,
             SupportedLanguage::Sql => Language::Sql,
+            SupportedLanguage::Bash => Language::Bash,
         }
     }
 }
@@ -90,6 +93,7 @@ impl From<Language> for SupportedLanguage {
             Language::Go => SupportedLanguage::Go,
             Language::Markdown => SupportedLanguage::Markdown,
             Language::Sql => SupportedLanguage::Sql,
+            Language::Bash => SupportedLanguage::Bash,
         }
     }
 }
@@ -394,6 +398,18 @@ pub fn code_index_with_embedder(
 
     bootstrap_tables(db)?;
     mark_extension_installed();
+    if !db.in_transaction() && db.current_branch() == "main" {
+        if let Some(dim) = embedder.dimension().filter(|&d| d > 0) {
+            let has_col = db
+                .storage
+                .catalog()
+                .get_table_schema("_hdb_code_symbols")
+                .is_ok_and(|s| s.columns.iter().any(|c| c.name == "body_vec"));
+            if !has_col {
+                ensure_body_vec_column(db, dim)?;
+            }
+        }
+    }
 
     let triage_started = std::time::Instant::now();
     let only: Option<&[String]> = opts.only_paths.as_deref();
@@ -438,7 +454,7 @@ pub fn code_index_with_embedder(
             // about the count, only that it succeeded. If a table
             // doesn't exist (legacy KB without ast_nodes), swallow
             // the error and keep going.
-            let _ = db.execute(&format!("TRUNCATE {tbl}"));
+            let _ = db.execute(&format!("TRUNCATE {tbl} CASCADE"));
         }
         stored.clear();
         tracing::debug!("force_reparse + populated KB: truncated _hdb_code_* tables");
@@ -1095,7 +1111,14 @@ fn bulk_insert_symbols_batched(
         if dim == 0 {
             return Err(Error::query_execution("embedder returned a zero-length vector"));
         }
-        ensure_body_vec_column(db, dim)?;
+        let has_col = db
+            .storage
+            .catalog()
+            .get_table_schema("_hdb_code_symbols")
+            .is_ok_and(|s| s.columns.iter().any(|c| c.name == "body_vec"));
+        if !has_col {
+            ensure_body_vec_column(db, dim)?;
+        }
         for v in &vectors {
             if let Some(vec) = v {
                 if vec.len() != dim {

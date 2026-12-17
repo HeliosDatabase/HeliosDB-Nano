@@ -8,11 +8,20 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{EmbeddedDatabase, Error, Result, Value};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphRagScoring {
+    /// Legacy case-insensitive substring seed match (preserved default).
+    #[default]
+    Substring,
+    /// Tokenized BM25 ranking over `_hdb_graph_nodes.{title, text}` via `crate::search::Bm25Index`.
+    Bm25,
+    /// Reciprocal Rank Fusion over BM25 + caller-supplied dense vector seeds (`vector_seeds`).
+    HybridRrf,
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphRagOptions {
-    /// Seed text to match against `_hdb_graph_nodes.title` /
-    /// `.text`. Case-insensitive substring match for phase 3 MVP;
-    /// phase 3.1 promotes to vector + BM25 hybrid.
+    /// Seed text to match against `_hdb_graph_nodes.title` / `.text`.
     pub seed_text: String,
     /// Restrict seeds to these node kinds. Empty = all kinds.
     pub seed_kinds: Vec<String>,
@@ -24,6 +33,12 @@ pub struct GraphRagOptions {
     pub direction: Direction,
     /// Cap the returned subgraph (seeds + expanded) at this many rows.
     pub limit: usize,
+    /// Seed scoring / ranking mode (`Substring`, `Bm25`, or `HybridRrf`).
+    pub scoring: GraphRagScoring,
+    /// Optional per-document diversity cap grouping by `doc:<id>` prefix in `source_ref`.
+    pub max_chunks_per_doc: Option<usize>,
+    /// Optional pre-computed dense vector seeds `(node_id, score)` for `HybridRrf`.
+    pub vector_seeds: Vec<(i64, f32)>,
 }
 
 impl Default for GraphRagOptions {
@@ -35,6 +50,9 @@ impl Default for GraphRagOptions {
             edge_kinds: Vec::new(),
             direction: Direction::Both,
             limit: 50,
+            scoring: GraphRagScoring::default(),
+            max_chunks_per_doc: None,
+            vector_seeds: Vec::new(),
         }
     }
 }
@@ -54,6 +72,8 @@ pub struct GraphRagHit {
     pub text: Option<String>,
     pub source_ref: Option<String>,
     pub hop_distance: u32,
+    pub extra: Option<String>,
+    pub score: Option<f64>,
 }
 
 static SEARCH_STATEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -93,10 +113,10 @@ pub fn graph_rag_search(db: &EmbeddedDatabase, opts: &GraphRagOptions) -> Result
         ));
     }
 
-    // 1. Seed collection: substring match on title/text (case-insensitive).
-    let needle = opts.seed_text.to_lowercase();
-    let mut seed_sql =
-        String::from("SELECT node_id, node_kind, title, text, source_ref FROM _hdb_graph_nodes WHERE 1 = 1");
+    // 1. Seed collection: substring (default), BM25, or Hybrid RRF.
+    let mut seed_sql = String::from(
+        "SELECT node_id, node_kind, title, text, source_ref, extra FROM _hdb_graph_nodes WHERE 1 = 1",
+    );
     if !opts.seed_kinds.is_empty() {
         seed_sql.push_str(" AND node_kind IN (");
         for (i, k) in opts.seed_kinds.iter().enumerate() {
@@ -110,25 +130,138 @@ pub fn graph_rag_search(db: &EmbeddedDatabase, opts: &GraphRagOptions) -> Result
     count_search_statement();
     let rows = db.query(&seed_sql, &[])?;
 
-    let mut seeds: Vec<GraphRagHit> = Vec::new();
-    for row in rows {
-        let title = as_string(row.values.get(2)).unwrap_or_default();
-        let text = as_string(row.values.get(3)).unwrap_or_default();
-        if !title.to_lowercase().contains(&needle) && !text.to_lowercase().contains(&needle) {
-            continue;
+    let seeds: Vec<GraphRagHit> = match opts.scoring {
+        GraphRagScoring::Substring => {
+            let needle = opts.seed_text.to_lowercase();
+            let mut matched: Vec<GraphRagHit> = Vec::new();
+            let mut doc_counts: HashMap<String, usize> = HashMap::new();
+            for row in rows {
+                let Some(node_id) = as_int(row.values.first()) else {
+                    continue;
+                };
+                let title = as_string(row.values.get(2)).unwrap_or_default();
+                let text = as_string(row.values.get(3)).unwrap_or_default();
+                if !title.to_lowercase().contains(&needle) && !text.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let src_ref = as_string(row.values.get(4));
+                if let Some(cap) = opts.max_chunks_per_doc.filter(|&c| c > 0) {
+                    let gkey = doc_group_key(src_ref.as_deref(), node_id);
+                    let cnt = doc_counts.entry(gkey).or_insert(0);
+                    if *cnt >= cap {
+                        continue;
+                    }
+                    *cnt += 1;
+                }
+                matched.push(GraphRagHit {
+                    node_id,
+                    node_kind: as_string(row.values.get(1)).unwrap_or_default(),
+                    title: Some(title),
+                    text: Some(text),
+                    source_ref: src_ref,
+                    hop_distance: 0,
+                    extra: as_string(row.values.get(5)),
+                    score: None,
+                });
+                if matched.len() >= opts.limit {
+                    break;
+                }
+            }
+            matched
         }
-        seeds.push(GraphRagHit {
-            node_id: as_int(row.values.first()).unwrap_or(0),
-            node_kind: as_string(row.values.get(1)).unwrap_or_default(),
-            title: Some(title),
-            text: Some(text),
-            source_ref: as_string(row.values.get(4)),
-            hop_distance: 0,
-        });
-        if seeds.len() >= opts.limit {
-            break;
+        GraphRagScoring::Bm25 | GraphRagScoring::HybridRrf => {
+            use crate::search::{hybrid_search, Bm25Index, FusionMethod, ScoredHit};
+
+            let mut by_id: HashMap<i64, GraphRagHit> = HashMap::with_capacity(rows.len());
+            let bm25 = Bm25Index::new();
+            for row in rows {
+                let Some(node_id) = as_int(row.values.first()) else {
+                    continue;
+                };
+                let title = as_string(row.values.get(2));
+                let text = as_string(row.values.get(3));
+                let combined = match (&title, &text) {
+                    (Some(ti), Some(te)) => format!("{ti}\n{te}"),
+                    (Some(ti), None) => ti.clone(),
+                    (None, Some(te)) => te.clone(),
+                    (None, None) => String::new(),
+                };
+                if let Ok(doc_u64) = u64::try_from(node_id) {
+                    bm25.add_document(doc_u64, &combined);
+                }
+                by_id.insert(
+                    node_id,
+                    GraphRagHit {
+                        node_id,
+                        node_kind: as_string(row.values.get(1)).unwrap_or_default(),
+                        title,
+                        text,
+                        source_ref: as_string(row.values.get(4)),
+                        hop_distance: 0,
+                        extra: as_string(row.values.get(5)),
+                        score: None,
+                    },
+                );
+            }
+            let bm25_raw = bm25.score(&opts.seed_text, None);
+            let ranked: Vec<(i64, f64)> = if matches!(opts.scoring, GraphRagScoring::Bm25) {
+                bm25_raw
+                    .into_iter()
+                    .filter(|s| s.score > 0.0)
+                    .filter_map(|s| i64::try_from(s.doc_id).ok().map(|id| (id, s.score)))
+                    .collect()
+            } else {
+                let bm25_hits: Vec<ScoredHit> = bm25_raw
+                    .into_iter()
+                    .filter(|s| s.score > 0.0)
+                    .map(|s| ScoredHit {
+                        doc_id: s.doc_id,
+                        score: s.score,
+                        vector: None,
+                    })
+                    .collect();
+                let mut vec_sorted = opts.vector_seeds.clone();
+                vec_sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let vec_hits: Vec<ScoredHit> = vec_sorted
+                    .into_iter()
+                    .filter_map(|(id, sc)| {
+                        u64::try_from(id).ok().map(|doc_id| ScoredHit {
+                            doc_id,
+                            score: f64::from(sc),
+                            vector: None,
+                        })
+                    })
+                    .collect();
+                let pool_cap = by_id.len().max(opts.limit).max(1);
+                hybrid_search(&bm25_hits, &vec_hits, FusionMethod::Rrf, 0.5, pool_cap)
+                    .into_iter()
+                    .filter_map(|h| i64::try_from(h.doc_id).ok().map(|id| (id, h.score)))
+                    .collect()
+            };
+
+            let mut matched = Vec::new();
+            let mut doc_counts: HashMap<String, usize> = HashMap::new();
+            for (nid, sc) in ranked {
+                let Some(mut hit) = by_id.remove(&nid) else {
+                    continue;
+                };
+                if let Some(cap) = opts.max_chunks_per_doc.filter(|&c| c > 0) {
+                    let gkey = doc_group_key(hit.source_ref.as_deref(), nid);
+                    let cnt = doc_counts.entry(gkey).or_insert(0);
+                    if *cnt >= cap {
+                        continue;
+                    }
+                    *cnt += 1;
+                }
+                hit.score = Some(sc);
+                matched.push(hit);
+                if matched.len() >= opts.limit {
+                    break;
+                }
+            }
+            matched
         }
-    }
+    };
 
     if seeds.is_empty() {
         return Ok(seeds);
@@ -152,12 +285,31 @@ pub fn graph_rag_search(db: &EmbeddedDatabase, opts: &GraphRagOptions) -> Result
     )?;
 
     let mut out: Vec<GraphRagHit> = visited.into_values().collect();
-    // Deterministic order: hop_distance ascending, then node_id.
+    // Deterministic order: hop_distance ascending, score descending (if scored), then node_id.
     out.sort_by(|a, b| {
         a.hop_distance
             .cmp(&b.hop_distance)
+            .then_with(|| match (a.score, b.score) {
+                (Some(sa), Some(sb)) => sb.total_cmp(&sa),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
             .then_with(|| a.node_id.cmp(&b.node_id))
     });
+    if let Some(cap) = opts.max_chunks_per_doc.filter(|&c| c > 0) {
+        let mut doc_counts: HashMap<String, usize> = HashMap::new();
+        out.retain(|h| {
+            let gkey = doc_group_key(h.source_ref.as_deref(), h.node_id);
+            let cnt = doc_counts.entry(gkey).or_insert(0);
+            if *cnt >= cap {
+                false
+            } else {
+                *cnt += 1;
+                true
+            }
+        });
+    }
     out.truncate(opts.limit);
     Ok(out)
 }
@@ -224,7 +376,7 @@ pub(crate) fn load_nodes(db: &EmbeddedDatabase, ids: &[i64]) -> Result<HashMap<i
         count_search_statement();
         for row in db.query(
             &format!(
-                "SELECT node_id, node_kind, title, text, source_ref FROM _hdb_graph_nodes WHERE node_id IN ({csv})"
+                "SELECT node_id, node_kind, title, text, source_ref, extra FROM _hdb_graph_nodes WHERE node_id IN ({csv})"
             ),
             &[],
         )? {
@@ -240,6 +392,8 @@ pub(crate) fn load_nodes(db: &EmbeddedDatabase, ids: &[i64]) -> Result<HashMap<i
                     text: as_string(row.values.get(3)),
                     source_ref: as_string(row.values.get(4)),
                     hop_distance: 0,
+                    extra: as_string(row.values.get(5)),
+                    score: None,
                 },
             );
         }
@@ -316,6 +470,22 @@ pub(crate) fn expand_hops(
         }
     }
     Ok(())
+}
+
+fn doc_group_key(source_ref: Option<&str>, fallback_node_id: i64) -> String {
+    match source_ref {
+        Some(sr) if sr.starts_with("doc:") => {
+            let rest = sr.strip_prefix("doc:").unwrap_or(sr);
+            let doc_id = rest
+                .split_once(":section:")
+                .or_else(|| rest.split_once(":chunk:"))
+                .or_else(|| rest.split_once(":meta"))
+                .map_or(rest, |(id, _)| id);
+            format!("doc:{doc_id}")
+        }
+        Some(sr) => format!("ref:{sr}"),
+        None => format!("node:{fallback_node_id}"),
+    }
 }
 
 fn sql_text(s: &str) -> String {

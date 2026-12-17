@@ -56,6 +56,7 @@ pub fn all_privileges_for(object_type: &str) -> Option<&'static [&'static str]> 
     match object_type {
         "table" => Some(&TABLE_PRIVILEGES[..]),
         "sequence" => Some(&SEQUENCE_PRIVILEGES[..]),
+        "schema" => Some(&["USAGE", "CREATE"]),
         _ => None,
     }
 }
@@ -420,8 +421,9 @@ mod tests {
     fn all_privileges_expansion_is_object_type_aware() {
         assert_eq!(all_privileges_for("table"), Some(&TABLE_PRIVILEGES[..]));
         assert_eq!(all_privileges_for("sequence"), Some(&SEQUENCE_PRIVILEGES[..]));
+        assert_eq!(all_privileges_for("schema"), Some(&["USAGE", "CREATE"][..]));
         assert_eq!(
-            all_privileges_for("schema"),
+            all_privileges_for("tablespace"),
             None,
             "an unmodelled object type must be None so the caller errors loudly"
         );

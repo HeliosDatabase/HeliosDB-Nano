@@ -222,6 +222,7 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "mv_max_cpu_percent",
     "null_ordering",
     "optimizer",
+    "plpgsql.trace",
     "query_timeout",
     "row_security",
     "server_encoding",
@@ -235,6 +236,7 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "smfi_parallel_enabled",
     "smfi_parallel_threshold",
     "smfi_tracking_enabled",
+    "sql_dialect",
     "statement_timeout",
     "time_travel_enabled",
     "timezone",
@@ -406,10 +408,15 @@ impl SessionSettings {
             "null_ordering".to_string(),
             SettingValue::String("postgres".to_string()),
         );
+        settings.insert(
+            "sql_dialect".to_string(),
+            SettingValue::String("polyglot".to_string()),
+        );
         settings.insert("hdb.allow_foreign_slots".to_string(), SettingValue::Boolean(false));
         settings.insert("hdb.expected_authority_epoch".to_string(), SettingValue::Integer(0));
         settings.insert("hdb.expected_shard_map_version".to_string(), SettingValue::Integer(0));
         settings.insert("hdb.reference_broadcast".to_string(), SettingValue::Boolean(false));
+        settings.insert("plpgsql.trace".to_string(), SettingValue::String("off".to_string()));
 
         Self {
             settings: Arc::new(RwLock::new(settings)),
@@ -521,6 +528,26 @@ impl SessionSettings {
                     )));
                 }
             }
+            "plpgsql.trace" => {
+                let valid = match value {
+                    SettingValue::Boolean(_) => true,
+                    SettingValue::Integer(i) => matches!(i, 0..=2),
+                    SettingValue::String(s) => matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "off" | "false" | "0" | "calls" | "on" | "true" | "1" | "all" | "statements"
+                    ),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"plpgsql.trace\": \"{}\" (expected 'off', 'calls', or 'all')",
+                            value.as_string()
+                        ),
+                    ));
+                }
+            }
             "hdb.allow_foreign_slots" | "hdb.reference_broadcast" => {
                 if value.as_bool().is_none() || matches!(value, SettingValue::Integer(i) if !(0..=1).contains(i)) {
                     return Err(Error::sql_state(
@@ -584,6 +611,32 @@ impl SessionSettings {
                     return Err(Error::query_execution(format!(
                         "invalid value for parameter \"null_ordering\": \"{raw}\" (expected 'postgres' or 'legacy')"
                     )));
+                }
+            }
+            "sql_dialect" => {
+                let raw = match value {
+                    SettingValue::String(s) => s.as_str(),
+                    other => {
+                        return Err(Error::sql_state(
+                            "22023",
+                            format!(
+                                "invalid value for parameter \"sql_dialect\": \"{}\" (expected 'polyglot', 'postgres', 'mysql', or 'sqlite')",
+                                other.as_string()
+                            ),
+                        ));
+                    }
+                };
+                if !raw.eq_ignore_ascii_case("polyglot")
+                    && !raw.eq_ignore_ascii_case("postgres")
+                    && !raw.eq_ignore_ascii_case("mysql")
+                    && !raw.eq_ignore_ascii_case("sqlite")
+                {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"sql_dialect\": \"{raw}\" (expected 'polyglot', 'postgres', 'mysql', or 'sqlite')"
+                        ),
+                    ));
                 }
             }
             "transaction_isolation" => {

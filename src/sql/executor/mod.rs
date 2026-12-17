@@ -247,6 +247,7 @@ impl RecursiveTupleDedup {
             Value::DictRef { dict_id } => Self::fx_mix(Self::fx_mix(h, 18), u64::from(*dict_id)),
             Value::CasRef { hash } => Self::fx_bytes(Self::fx_mix(h, 19), hash),
             Value::ColumnarRef => Self::fx_mix(h, 20),
+            Value::PgScalar(s) => Self::fx_bytes(Self::fx_mix(h, 21), s.0.to_pg_text().as_bytes()),
         }
     }
 
@@ -599,6 +600,15 @@ pub(crate) fn coerce_literal_to_column_type(v: crate::Value, col_type: &crate::D
         // HDB-002: stored as the JSON token array, same as json/jsonb above.
         DataType::TsVector | DataType::TsQuery => matches!(v, Value::Json(_)).then_some(v),
         DataType::Array(_) => matches!(v, Value::Array(_)).then_some(v),
+        dt => match v {
+            Value::PgScalar(ref sc) if sc.0.data_type() == *dt => Some(v),
+            Value::String(ref s) if dt.is_pg_scalar_type() => {
+                crate::pg_scalar::PgScalar::parse_for_data_type(dt, s)
+                    .ok()
+                    .map(|sc| Value::PgScalar(crate::pg_scalar::SharedPgScalar::new(sc)))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -1163,12 +1173,25 @@ pub struct Executor<'a> {
 impl<'a> Executor<'a> {
     /// Create a new executor without storage (for testing/placeholder)
     pub fn new() -> Self {
+        let mut cte_context = std::collections::HashMap::new();
+        if crate::trigger_runtime::transition_tables_active() {
+            for (name, schema, tuples) in crate::trigger_runtime::active_transition_tables() {
+                cte_context.insert(
+                    name.clone(),
+                    CteData {
+                        name,
+                        tuples: std::sync::Arc::new(tuples),
+                        schema,
+                    },
+                );
+            }
+        }
         Self {
             storage: None,
             timeout_ctx: None,
             parameters: Vec::new(),
             transaction: None,
-            cte_context: std::collections::HashMap::new(),
+            cte_context,
             scan_decode_hints: Vec::new(),
             recursive_base_scan_cache: std::cell::RefCell::new(None),
         }
@@ -1176,15 +1199,32 @@ impl<'a> Executor<'a> {
 
     /// Create a new executor with storage
     pub fn with_storage(storage: &'a StorageEngine) -> Self {
+        let mut cte_context = std::collections::HashMap::new();
+        if crate::trigger_runtime::transition_tables_active() {
+            for (name, schema, tuples) in crate::trigger_runtime::active_transition_tables() {
+                cte_context.insert(
+                    name.clone(),
+                    CteData {
+                        name,
+                        tuples: std::sync::Arc::new(tuples),
+                        schema,
+                    },
+                );
+            }
+        }
         Self {
             storage: Some(storage),
             timeout_ctx: None,
             parameters: Vec::new(),
             transaction: None,
-            cte_context: std::collections::HashMap::new(),
+            cte_context,
             scan_decode_hints: Vec::new(),
             recursive_base_scan_cache: std::cell::RefCell::new(None),
         }
+    }
+
+    pub(crate) fn storage_ref(&self) -> Option<&'a StorageEngine> {
+        self.storage
     }
 
     pub(crate) fn recursive_scan_cache_active(&self) -> bool {
@@ -7921,11 +7961,7 @@ impl<'a> Executor<'a> {
                 let storage = self
                     .storage
                     .ok_or_else(|| Error::query_execution("DROP TYPE requires storage context".to_string()))?;
-                let catalog = storage.catalog();
-                if !*if_exists && !catalog.enum_type_exists(name)? {
-                    return Err(Error::query_execution(format!("type \"{name}\" does not exist")));
-                }
-                catalog.drop_enum_type(name)?;
+                storage.catalog().drop_pg_type(name, *if_exists)?;
                 Ok(Box::new(
                     ScanOperator::new(
                         String::new(),
@@ -7937,11 +7973,10 @@ impl<'a> Executor<'a> {
                     .with_timeout(self.timeout_ctx()),
                 ))
             }
+            LogicalPlan::PgUtilityDdl(plan) => crate::sql::pg_ddl_exec::execute(self, plan),
             LogicalPlan::CreateExtension { name, if_not_exists } => handle_create_extension(self, name, *if_not_exists),
-            LogicalPlan::DropExtension { .. } => {
-                // Not reachable from SQL today (sqlparser 0.53 doesn't
-                // expose DROP EXTENSION); kept as a no-op DDL node for
-                // forward compatibility.
+            LogicalPlan::DropExtension { name, if_exists } => {
+                crate::sql::pg_ddl_exec::drop_pg_extension(self.storage_ref(), name, *if_exists)?;
                 Ok(Box::new(
                     ScanOperator::new(
                         String::new(),
@@ -8356,6 +8391,9 @@ impl<'a> Executor<'a> {
                      through execute() or execute_params() (DO returns no rows, so it is not a query).",
                 ))
             }
+            LogicalPlan::CopyFile { .. } => Err(Error::query_execution(
+                "COPY file plans must be executed through EmbeddedDatabase::execute() or execute_params()",
+            )),
 
             // HA Operations (ha-tier1 feature)
             #[cfg(feature = "ha-tier1")]
@@ -8691,6 +8729,7 @@ pub(crate) fn compare_values(a: &crate::Value, b: &crate::Value) -> std::cmp::Or
                     Value::CasRef { .. } => 18,
                     Value::ColumnarRef => 19,
                     Value::Interval(_) => 20, // Interval type
+                    Value::PgScalar(_) => 21,
                 }
             }
             type_priority(a).cmp(&type_priority(b))
@@ -8710,54 +8749,13 @@ fn handle_create_extension<'a>(
     name: &str,
     if_not_exists: bool,
 ) -> Result<Box<dyn PhysicalOperator>> {
-    let known = matches!(name, "hdb_code");
-    if !known {
-        return if if_not_exists {
-            Ok(Box::new(MaterializedOperator::new(
-                vec![],
-                Arc::new(Schema { columns: vec![] }),
-            )))
-        } else {
-            Err(Error::query_execution(format!(
-                "unknown extension: '{name}' (known: hdb_code)"
-            )))
-        };
-    }
-
-    // `hdb_code` install: bootstrap the code-graph tables. Behind a
-    // runtime feature check so the same dispatch compiles cleanly
-    // when `code-graph` is off (the caller's only observable effect
-    // is a NoOp result set plus a clear error).
-    #[cfg(feature = "code-graph")]
-    {
-        if let Some(storage) = executor.storage() {
-            // Route through the public EmbeddedDatabase surface by
-            // re-using the catalog directly — we don't have an
-            // EmbeddedDatabase handle inside the executor, so run the
-            // table-bootstrap as raw catalog writes via storage-level
-            // DDL execution. Falls through to the generic no-op
-            // result set below.
-            let _ = storage;
-            // Real bootstrap path: emit the three CREATE TABLE IF NOT
-            // EXISTS statements through the executor's own storage,
-            // wrapped in a transient sub-executor. Simplest stable
-            // route: fail over to the `EmbeddedDatabase::code_index`
-            // entry point at first-call time, which lazily creates
-            // the tables. Flagging the install here means the rest of
-            // the track (future `register_grammar`, `pause/resume`)
-            // has a natural hook.
-            crate::code_graph::storage::mark_extension_installed();
-        }
-    }
-    #[cfg(not(feature = "code-graph"))]
-    {
-        let _ = executor;
-        return Err(Error::query_execution(
-            "CREATE EXTENSION hdb_code requires the `code-graph` feature flag at build time",
-        ));
-    }
-
-    #[cfg(feature = "code-graph")]
+    crate::sql::pg_ddl_exec::install_pg_extension(
+        executor.storage_ref(),
+        name,
+        if_not_exists,
+        None,
+        None,
+    )?;
     Ok(Box::new(MaterializedOperator::new(
         vec![],
         Arc::new(Schema { columns: vec![] }),

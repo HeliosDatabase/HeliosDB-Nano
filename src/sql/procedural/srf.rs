@@ -536,14 +536,33 @@ pub fn is_user_table_function(func_name: &str) -> bool {
     lookup_user_function(func_name).is_some()
 }
 
-/// Declared scalar return type for a user-defined scalar function in the active engine.
-pub fn user_scalar_function_return_type(func_name: &str) -> Option<DataType> {
-    let (func, meta) = lookup_user_function(func_name)?;
+/// Declared scalar return type for a user-defined scalar function in the active engine,
+/// disambiguating overloads when `arg_types` are known.
+pub fn user_scalar_function_return_type_for_args(
+    func_name: &str,
+    arg_types: &[Option<DataType>],
+) -> Option<DataType> {
+    let key = crate::sql::functions::canonical_routine_key(func_name);
+    let resolved = if let Ok(Some(bridge)) = udf_bridge::resolve_owned(&key) {
+        bridge.registry.resolve_function_for_arg_types(&key, arg_types)
+    } else if let Some(engine) = crate::sql::sequences::current_engine() {
+        DictContext::for_engine(&engine)
+            .functions()
+            .and_then(|reg| reg.resolve_function_for_arg_types(&key, arg_types))
+    } else {
+        None
+    };
+    let (func, meta) = resolved?;
     if matches!(meta.return_shape, RoutineReturnShape::Scalar) {
         func.return_type
     } else {
         None
     }
+}
+
+/// Declared scalar return type for a user-defined scalar function in the active engine.
+pub fn user_scalar_function_return_type(func_name: &str) -> Option<DataType> {
+    user_scalar_function_return_type_for_args(func_name, &[])
 }
 
 /// Declared positional `IN` / `INOUT` parameter types for a user-defined function.
@@ -560,14 +579,14 @@ pub fn user_function_in_param_types(func_name: &str) -> Option<Vec<DataType>> {
 
 /// Look up `(StoredFunction, RoutineMeta)` for `func_name` in the active engine.
 pub fn lookup_user_function(func_name: &str) -> Option<(StoredFunction, RoutineMeta)> {
-    let bare = strip_public_prefix(func_name);
-    if let Ok(Some(bridge)) = udf_bridge::resolve_owned(bare) {
-        return bridge.registry.get_function_with_meta(bare);
+    let key = crate::sql::functions::canonical_routine_key(func_name);
+    if let Ok(Some(bridge)) = udf_bridge::resolve_owned(&key) {
+        return bridge.registry.get_function_with_meta(&key);
     }
     if let Some(engine) = crate::sql::sequences::current_engine() {
         let ctx = DictContext::for_engine(&engine);
         if let Some(reg) = ctx.functions() {
-            return reg.get_function_with_meta(bare);
+            return reg.get_function_with_meta(&key);
         }
     }
     None
@@ -575,14 +594,14 @@ pub fn lookup_user_function(func_name: &str) -> Option<(StoredFunction, RoutineM
 
 /// Look up `(StoredProcedure, RoutineMeta)` for `proc_name` in the active engine.
 pub fn lookup_user_procedure(proc_name: &str) -> Option<(StoredProcedure, RoutineMeta)> {
-    let bare = strip_public_prefix(proc_name);
+    let key = crate::sql::functions::canonical_routine_key(proc_name);
     if let Some(engine) = crate::sql::sequences::current_engine() {
         let ctx = DictContext::for_engine(&engine);
         if let Some(reg) = ctx.functions() {
-            return reg.get_procedure_with_meta(bare);
+            return reg.get_procedure_with_meta(&key);
         }
         if let Some(bridge) = udf_bridge::bridge_for_engine(&engine) {
-            return bridge.registry.get_procedure_with_meta(bare);
+            return bridge.registry.get_procedure_with_meta(&key);
         }
     }
     None
@@ -627,10 +646,14 @@ pub fn resolve_srf_columns(
     if !decoded_alias.typed_cols.is_empty() {
         return Ok(decoded_alias.typed_cols.clone());
     }
+    let default_col_name = || -> String {
+        let base = crate::sql::functions::routine_key_base(&func.name);
+        base.rsplit('.').next().unwrap_or(base).to_string()
+    };
     let cols = match &meta.return_shape {
         RoutineReturnShape::Table(cols) | RoutineReturnShape::CompositeOut(cols) => cols.clone(),
         RoutineReturnShape::SetOfScalar(dt) => {
-            let col_name = decoded_alias.single_alias.clone().unwrap_or_else(|| func.name.clone());
+            let col_name = decoded_alias.single_alias.clone().unwrap_or_else(default_col_name);
             vec![(col_name, dt.clone())]
         }
         RoutineReturnShape::SetOfTable(tbl_name) => {
@@ -640,15 +663,19 @@ pub fn resolve_srf_columns(
                     func.name
                 ))
             })?;
-            let tbl_schema = engine
-                .catalog()
-                .get_table_schema(tbl_name)
-                .map_err(|_| Error::sql_state("42P01", format!("relation \"{tbl_name}\" does not exist")))?;
-            tbl_schema
-                .columns
-                .iter()
-                .map(|c| (c.name.clone(), c.data_type.clone()))
-                .collect()
+            resolve_composite_or_relation_columns(&engine, tbl_name)
+                .ok_or_else(|| Error::sql_state("42P01", format!("relation \"{tbl_name}\" does not exist")))?
+        }
+        RoutineReturnShape::CompositeType(tbl_name) => {
+            if let Some(resolved) = crate::sql::sequences::current_engine()
+                .and_then(|engine| resolve_composite_or_relation_columns(&engine, tbl_name))
+            {
+                resolved
+            } else {
+                let dt = func.return_type.clone().unwrap_or(DataType::Text);
+                let col_name = decoded_alias.single_alias.clone().unwrap_or_else(default_col_name);
+                vec![(col_name, dt)]
+            }
         }
         RoutineReturnShape::SetOfRecord => {
             let out_cols: Vec<(String, DataType)> = func
@@ -657,7 +684,7 @@ pub fn resolve_srf_columns(
                 .filter(|p| matches!(p.mode, ParamMode::Out | ParamMode::InOut))
                 .map(|p| {
                     let nm = if p.name.is_empty() {
-                        func.name.clone()
+                        default_col_name()
                     } else {
                         p.name.clone()
                     };
@@ -677,11 +704,11 @@ pub fn resolve_srf_columns(
         }
         RoutineReturnShape::Scalar | RoutineReturnShape::RefCursor => {
             let dt = func.return_type.clone().unwrap_or(DataType::Text);
-            let col_name = decoded_alias.single_alias.clone().unwrap_or_else(|| func.name.clone());
+            let col_name = decoded_alias.single_alias.clone().unwrap_or_else(default_col_name);
             vec![(col_name, dt)]
         }
         RoutineReturnShape::Void => {
-            let col_name = decoded_alias.single_alias.clone().unwrap_or_else(|| func.name.clone());
+            let col_name = decoded_alias.single_alias.clone().unwrap_or_else(default_col_name);
             vec![(col_name, DataType::Text)]
         }
     };
@@ -951,6 +978,88 @@ where
     }
 }
 
+/// Resolve columns of a table, composite `CREATE TYPE`, regular view, or materialized view
+/// using exact, `search_path`-prefixed, and bare candidates.
+pub(crate) fn resolve_composite_or_relation_columns(
+    engine: &crate::storage::StorageEngine,
+    raw_name: &str,
+) -> Option<Vec<(String, DataType)>> {
+    let norm = crate::sql::functions::canonical_routine_key(raw_name);
+    let mut candidates = Vec::new();
+    if norm.contains('.') {
+        candidates.push(norm.clone());
+        if let Some((_, bare)) = norm.rsplit_once('.') {
+            candidates.push(bare.to_string());
+        }
+    } else {
+        for s in crate::sql::functions::active_search_path_schemas() {
+            if s == "public" || s == "pg_catalog" {
+                candidates.push(norm.clone());
+            } else {
+                candidates.push(format!("{s}.{norm}"));
+            }
+        }
+        if !candidates.contains(&norm) {
+            candidates.push(norm.clone());
+        }
+    }
+    // Also try suffix match across existing schemas if bare didn't hit active search_path.
+    let catalog = engine.catalog();
+    for cand in &candidates {
+        if let Ok(tbl) = catalog.get_table_schema(cand) {
+            return Some(tbl.columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect());
+        }
+    }
+    for cand in &candidates {
+        if let Ok(Some(ut)) = catalog.get_user_type(cand) {
+            if let crate::storage::pg_objects::UserTypeKind::Composite { fields } = ut.kind {
+                return Some(fields.into_iter().map(|f| (f.name, f.data_type)).collect());
+            }
+        }
+    }
+    for cand in &candidates {
+        if let Ok(view) = engine.view_catalog().get_view(cand) {
+            return Some(
+                view.schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
+                    .collect(),
+            );
+        }
+    }
+    for cand in &candidates {
+        if let Ok(mv) = engine.mv_catalog().get_view(cand) {
+            return Some(
+                mv.schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
+                    .collect(),
+            );
+        }
+    }
+    if !norm.contains('.') {
+        let suffix = format!(".{norm}");
+        if let Ok(uts) = catalog.list_user_types() {
+            let mut found: Vec<_> = uts
+                .into_iter()
+                .filter(|u| u.name.eq_ignore_ascii_case(&norm) || u.name.to_ascii_lowercase().ends_with(&suffix))
+                .filter_map(|u| match u.kind {
+                    crate::storage::pg_objects::UserTypeKind::Composite { fields } => {
+                        Some(fields.into_iter().map(|f| (f.name, f.data_type)).collect::<Vec<_>>())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if found.len() == 1 {
+                return found.pop();
+            }
+        }
+    }
+    None
+}
+
 /// Execute a user-defined function as a `TableFunction` scan operator, returning
 /// `(rows, schema)` with optional `WITH ORDINALITY` column appended.
 pub fn execute_user_table_function(
@@ -960,15 +1069,9 @@ pub fn execute_user_table_function(
     alias: Option<&str>,
     decoded_alias: &DecodedColumnAlias,
 ) -> Result<(Vec<Tuple>, Schema)> {
-    let bare = strip_public_prefix(func_name);
-    let bridge = udf_bridge::resolve_owned(bare)?
+    let bare = crate::sql::functions::canonical_routine_key(func_name);
+    let bridge = udf_bridge::resolve_owned(&bare)?
         .ok_or_else(|| Error::sql_state("42883", format!("Unknown table function: {func_name}")))?;
-    let (func, meta) = bridge
-        .registry
-        .get_function_with_meta(bare)
-        .ok_or_else(|| Error::sql_state("42883", format!("Function '{func_name}' does not exist")))?;
-
-    let cols = resolve_srf_columns(&func, &meta, decoded_alias)?;
 
     let empty_schema = Arc::new(Schema { columns: vec![] });
     let eval = Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());
@@ -978,13 +1081,38 @@ pub fn execute_user_table_function(
         arg_values.push(eval.evaluate(arg, &empty_tuple)?);
     }
 
-    let raw_rows =
-        if meta.return_shape.is_set_returning() || matches!(meta.return_shape, RoutineReturnShape::CompositeOut(_)) {
-            udf_bridge::call_set(&bridge, bare, &arg_values, Some(&cols))?
-        } else {
-            let single = udf_bridge::call_scalar(&bridge, bare, &arg_values)?;
-            vec![vec![single]]
-        };
+    let (func, meta) = bridge
+        .registry
+        .resolve_function_for_args(&bare, &arg_values)?
+        .ok_or_else(|| Error::sql_state("42883", format!("Function '{func_name}' does not exist")))?;
+
+    let mut cols = resolve_srf_columns(&func, &meta, decoded_alias)?;
+    if let Some(poly_dt) =
+        crate::sql::functions::resolve_polymorphic_return_type(&meta, &func.params, &arg_values)
+    {
+        if cols.len() == 1 {
+            if let Some(first_col) = cols.first_mut() {
+                first_col.1 = poly_dt;
+            }
+        }
+    }
+
+    let is_composite_type = matches!(
+        meta.return_shape,
+        RoutineReturnShape::CompositeType(ref tbl)
+            if cols.len() > 1
+                || crate::sql::sequences::current_engine()
+                    .is_some_and(|eng| resolve_composite_or_relation_columns(&eng, tbl).is_some())
+    );
+    let raw_rows = if meta.return_shape.is_set_returning()
+        || matches!(meta.return_shape, RoutineReturnShape::CompositeOut(_))
+        || is_composite_type
+    {
+        udf_bridge::call_set(&bridge, &bare, &arg_values, Some(&cols))?
+    } else {
+        let single = udf_bridge::call_scalar(&bridge, &bare, &arg_values)?;
+        vec![vec![single]]
+    };
 
     let mut tuples = Vec::with_capacity(raw_rows.len());
     for raw in raw_rows {

@@ -806,7 +806,25 @@ fn parse_alter(cursor: &mut Cursor, resolver: &dyn Resolver) -> Result<Option<Ac
 /// Parse `sql` if it is one of the access-control statements. `Ok(None)` for
 /// anything else, which is then parsed as before.
 pub(crate) fn parse(sql: &str, resolver: &dyn Resolver) -> Result<Option<AccessStatement>> {
-    let head = sql.trim_start();
+    let trimmed_raw = sql.trim_start();
+    if !trimmed_raw.starts_with("--")
+        && !trimmed_raw.starts_with("/*")
+        && !["GRANT", "REVOKE", "SET", "RESET", "ALTER"]
+            .iter()
+            .any(|kw| {
+                trimmed_raw
+                    .get(..kw.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(kw))
+                    && !trimmed_raw
+                        .as_bytes()
+                        .get(kw.len())
+                        .is_some_and(u8::is_ascii_alphabetic)
+            })
+    {
+        return Ok(None);
+    }
+    let stripped = crate::sql::Parser::strip_sql_comments(sql);
+    let head = stripped.trim_start();
     let first: String = head
         .chars()
         .take_while(|c| c.is_ascii_alphabetic())
@@ -815,7 +833,6 @@ pub(crate) fn parse(sql: &str, resolver: &dyn Resolver) -> Result<Option<AccessS
     if !matches!(first.as_str(), "GRANT" | "REVOKE" | "SET" | "RESET" | "ALTER") {
         return Ok(None);
     }
-    let stripped = crate::sql::Parser::strip_sql_comments(sql);
     let Some(tokens) = tokenize(&stripped) else {
         return Ok(None);
     };
@@ -981,15 +998,19 @@ fn expand_target(storage: &StorageEngine, target: &GrantTarget) -> Result<Vec<St
                             .filter(|key| in_schema(key)),
                     ),
                     _ => {
-                        if schema == PUBLIC {
-                            for prefix in ["meta:function:", "meta:procedure:"] {
-                                objects.extend(
-                                    storage
-                                        .meta_blobs_with_prefix(prefix)?
-                                        .into_iter()
-                                        .map(|(name, _)| name.to_ascii_lowercase()),
-                                );
-                            }
+                        for prefix in ["meta:function:", "meta:procedure:"] {
+                            objects.extend(
+                                storage
+                                    .meta_blobs_with_prefix(prefix)?
+                                    .into_iter()
+                                    .map(|(name, _)| {
+                                        name.split_once("@@")
+                                            .map(|(b, _)| b)
+                                            .unwrap_or(&name)
+                                            .to_ascii_lowercase()
+                                    })
+                                    .filter(|key| in_schema(key)),
+                            );
                         }
                     }
                 }

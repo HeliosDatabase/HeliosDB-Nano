@@ -1076,6 +1076,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::DropMulti { .. }
             | sql::LogicalPlan::Truncate { .. }
             | sql::LogicalPlan::TruncateTables { .. }
+            | sql::LogicalPlan::CopyFile { .. }
             | sql::LogicalPlan::Update { .. }
             | sql::LogicalPlan::Delete { .. }
             | sql::LogicalPlan::CreateIndex { .. }
@@ -1084,6 +1085,7 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::AlterSequence(_)
             | sql::LogicalPlan::CreateEnumType { .. }
             | sql::LogicalPlan::DropEnumType { .. }
+            | sql::LogicalPlan::PgUtilityDdl(_)
             | sql::LogicalPlan::CreateSchema { .. }
             | sql::LogicalPlan::DropSchema { .. }
             | sql::LogicalPlan::CreateExtension { .. }

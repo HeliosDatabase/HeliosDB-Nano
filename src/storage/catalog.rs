@@ -3313,6 +3313,7 @@ impl<'a> Catalog<'a> {
             storage.invalidate_table_constraints_cache(&table);
             storage.forget_table_dictionaries(&table);
             storage.row_cache().invalidate_table(&table);
+            storage.refresh_inherits_and_rules_flags();
         });
         Ok(children)
     }
@@ -3480,6 +3481,7 @@ impl<'a> Catalog<'a> {
             format!("meta:col_storage:{}:", table_name),
             Self::attmissing_prefix(table_name),
             format!("meta:acl:table:{}:", table_name),
+            format!("meta:rule:{}:", table_name.to_ascii_lowercase()),
         ] {
             if let Err(e) = self.stage_prefix_delete(&prefix, batch) {
                 tracing::warn!(
@@ -3490,6 +3492,7 @@ impl<'a> Catalog<'a> {
                 );
             }
         }
+        batch.delete(format!("meta:inherits:{}", table_name.to_ascii_lowercase()).into_bytes());
 
         // Partition registry. (1) `table_name` is itself a child: detach it
         // from its parent's list, so a later DROP of the parent never touches
@@ -7192,6 +7195,103 @@ impl<'a> Catalog<'a> {
         ddl.on_commit_engine(|s| s.bump_schema_generation());
         ddl.commit()?.wait_replicated();
         Ok(())
+    }
+
+    /// List all registered `(name, labels)` enum types sorted by name.
+    pub fn list_enum_types(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let mut out = Vec::new();
+        for (name, value) in self.storage.meta_blobs_with_prefix("meta:enum_type:")? {
+            let labels: Vec<String> = bincode::deserialize(&value)
+                .map_err(|e| Error::query_execution(format!("enum deserialize: {e}")))?;
+            out.push((name, labels));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Compute transitive descendant table names for a parent table (`INHERITS`).
+    /// Cycle-safe BFS over `list_all_inherits()`; returns an empty `Vec` immediately
+    /// when `has_any_inherits` is false or no table inherits from `parent`.
+    pub fn get_inherits_descendants(&self, parent: &str) -> Result<Vec<String>> {
+        let links = self.list_all_inherits()?;
+        if links.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target = parent.to_ascii_lowercase();
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        visited.insert(target.clone());
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        queue.push_back(target);
+        let mut descendants = Vec::new();
+        while let Some(cur) = queue.pop_front() {
+            for (child, parents) in &links {
+                if parents.iter().any(|p| p.eq_ignore_ascii_case(&cur)) {
+                    let child_lower = child.to_ascii_lowercase();
+                    if visited.insert(child_lower) {
+                        descendants.push(child.clone());
+                        queue.push_back(child.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        descendants.sort();
+        Ok(descendants)
+    }
+
+    /// Installed virtual extension record (`meta:ext:<name>`).
+    fn extension_key(name: &str) -> Vec<u8> {
+        format!("meta:ext:{}", name.to_ascii_lowercase()).into_bytes()
+    }
+
+    /// Register or update an installed virtual extension (`name`, `version`, `schema`).
+    pub fn register_extension(&self, name: &str, version: &str, schema: &str) -> Result<()> {
+        let key = Self::extension_key(name);
+        let payload = (name.to_ascii_lowercase(), version.to_string(), schema.to_string());
+        let bytes = bincode::serialize(&payload)
+            .map_err(|e| Error::query_execution(format!("extension serialize: {e}")))?;
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.put(key, &bytes)?;
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
+        Ok(())
+    }
+
+    /// Look up an installed extension `(name, version, schema)`.
+    pub fn get_extension(&self, name: &str) -> Result<Option<(String, String, String)>> {
+        let key = Self::extension_key(name);
+        match self.storage.get(&key)? {
+            Some(bytes) => {
+                let decoded: (String, String, String) = bincode::deserialize(&bytes)
+                    .map_err(|e| Error::query_execution(format!("extension deserialize: {e}")))?;
+                Ok(Some(decoded))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Drop an installed extension record. Returns `true` if one existed.
+    pub fn drop_extension(&self, name: &str) -> Result<bool> {
+        let existed = self.get_extension(name)?.is_some();
+        if existed {
+            let key = Self::extension_key(name);
+            let mut ddl = super::DdlBatch::new(self.storage);
+            ddl.delete(key);
+            ddl.on_commit_engine(|s| s.bump_schema_generation());
+            ddl.commit()?.wait_replicated();
+        }
+        Ok(existed)
+    }
+
+    /// List all installed extensions `(name, version, schema)` sorted by name.
+    pub fn list_extensions(&self) -> Result<Vec<(String, String, String)>> {
+        let mut out = Vec::new();
+        for (_, value) in self.storage.meta_blobs_with_prefix("meta:ext:")? {
+            let decoded: (String, String, String) = bincode::deserialize(&value)
+                .map_err(|e| Error::query_execution(format!("extension deserialize: {e}")))?;
+            out.push(decoded);
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
 
     // -------------------------------------------------------------------

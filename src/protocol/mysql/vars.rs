@@ -535,6 +535,11 @@ impl SessionVars {
         self.user.insert(name.to_ascii_lowercase(), value);
     }
 
+    /// Clone all user variables for syncing into a stored procedure invocation.
+    pub(crate) fn export_user_vars(&self) -> HashMap<String, Value> {
+        self.user.clone()
+    }
+
     /// Forget everything (`COM_RESET_CONNECTION`, `COM_CHANGE_USER`).
     pub(crate) fn reset(&mut self) {
         self.values.clear();

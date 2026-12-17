@@ -190,6 +190,7 @@ impl From<&crate::Value> for serde_json::Value {
             crate::Value::DictRef { dict_id } => serde_json::Value::String(format!("dict:{}", dict_id)),
             crate::Value::CasRef { hash } => serde_json::Value::String(format!("cas:{}", hex::encode(hash))),
             crate::Value::ColumnarRef => serde_json::Value::Null,
+            crate::Value::PgScalar(s) => serde_json::Value::String(s.0.to_pg_text()),
             crate::Value::Interval(microseconds) => {
                 // Return interval as microseconds number
                 serde_json::Value::Number((*microseconds).into())

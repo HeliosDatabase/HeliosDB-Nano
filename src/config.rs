@@ -158,9 +158,21 @@ pub struct Config {
     /// Shard-node identity, `NSHRD001` range moves, and automatic rebalancer (`[shard]`)
     #[serde(default)]
     pub shard: ShardConfig,
+    /// Security & filesystem sandbox settings (`[security]`)
+    #[serde(default)]
+    pub security: SecurityConfig,
     /// Dotted `"section.key"` paths explicitly set in the loaded TOML document.
     #[serde(skip)]
     pub explicit_config_paths: Vec<String>,
+}
+
+/// Security & filesystem sandbox configuration (`[security]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Allowed directories for server-side `COPY ... FROM '/path'` and `COPY ... TO '/path'`.
+    /// Empty (default) refuses all server-side file `COPY` statements with SQLSTATE `42501`.
+    pub copy_server_allowed_dirs: Vec<PathBuf>,
 }
 
 /// Known peer primary endpoint for automatic shard rebalancing (`[[shard.peers]]`).
@@ -451,6 +463,7 @@ impl Default for Config {
             repl: ReplSectionConfig::default(),
             ai: crate::ai::AiConfig::default(),
             shard: ShardConfig::default(),
+            security: SecurityConfig::default(),
             explicit_config_paths: Vec::new(),
         }
     }
@@ -504,6 +517,7 @@ const KNOWN_SECTIONS: &[&str] = &[
     "repl",
     "ai",
     "shard",
+    "security",
 ];
 
 /// Keys that the configuration file accepts and that no code acts on, with

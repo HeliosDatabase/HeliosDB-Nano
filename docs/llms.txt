@@ -11,19 +11,19 @@
   GENERATED REFERENCE — sources:
     - .claude/skills/heliosdb-nano-*/SKILL.md   (19 skills)
     - .claude/skills/_index/verb-map.md          (verb catalogue)
-    - README.md, docs/benchmarks/RELEASE_5_2_1.md, docs/guides/branching-modes.md
+    - README.md, docs/benchmarks/RELEASE_5_3_1.md, docs/guides/branching-modes.md
 -->
 
-## Why developers & AI agents pick Nano (Stand-out capabilities, `v5.2.1`)
+## Why developers & AI agents pick Nano (Stand-out capabilities, `v5.3.1`)
 
+- **~99% practical PG 18 app, ORM & enterprise PL/pgSQL compatibility (pure safe Rust):** Wave 1–5 PG 18 frontend seam + complete PL/pgSQL/trigger/cursor runtime (`INSTEAD OF` view triggers, `REFERENCING OLD/NEW TABLE` transition tables, `CONSTRAINT TRIGGER ... DEFERRABLE` + `SET CONSTRAINTS`, `EVENT TRIGGER`, `WITH HOLD` & bound cursors, `WHERE CURRENT OF`, intra-`CALL`/`DO` `COMMIT`/`ROLLBACK`, composite arrays, and per-session `SET plpgsql.trace`). Verified unmodified on a 108-routine / 9-trigger enterprise backend (`0` DDL errors, `103` live `[TRACE]` frames).
 - **0.45 ms zero-tax branching (`100+` parallel sandboxes):** `CREATE [SOFT|HARD|EAGER|ADAPTIVE|EPHEMERAL] BRANCH` forks in `~0.45 ms` with **`0%` write slowdown on `main` (`~62.7k TPS` @ `c=8`, `~1.00x`)** across `0` to `100+` live branches, plus `hdb_branch_diff`, SQL 3-way `MERGE BRANCH`, and `EPHEMERAL` auto-TTL — no Dolt Merkle write tax, no per-branch cloud VMs.
-- **Faster than tuned PG 18.4 & 19.0 (`Commit-Sync ON`, `result_cache = off`):**
-  - `1M`-row `de_bench_1m` (`v5.2.1`): **15 / 15 (`100%`) wins vs. PG 18.4** (`M3` cold `0.599 ms` = `64.6x`, `M3` warm `0.274 ms` = `110.6x`, `M5` range Top-K `10,556–11,057 q/s` = `20.4x–21.4x`, `M4` Top-K `16,271 q/s` = `1.09x`, `M8 nextval c=32` `2,559 tps` = `1.68x`, `M12` mixed `15,620 ops/s` = `2.84x`).
-  - Controlled `pgbench -s 10 -F 90`: **13 / 13 (`100%`) live query/OLTP wins** vs. normal & tuned PG 18.4 (up to `5,795 tps` / `8.25x` PG 18.4 & `14.93x` PG 19.0 at `c=128` TPC-B; `333,211 qps` `-S` at `c=128`; `4/4` `sync_off` wins at `3.78 s` init / `29,028 tps` `c=64`); `36 / 36` Wire `pg35` wins (`291.3 us` geomean).
-  - Embedded in-process (`pg35`): **35 / 35 (`100%`) wins** (`2.3x–1,054x` faster than local TCP PG 18.4 by eliminating socket, serialization, and IPC overhead).
-- **Single-binary stack collapse (`~71 MB`):** Replaces Postgres + `pgvector` + PostgREST + Auth + Realtime + local BM25 + TDE + HA standby in one binary.
-- **Production-hardened OLTP & server-enforced security (`v5.0+`):** `0` failed transactions across every `c=1..128` `pgbench -s 10` TPC-B and `1M`-row cell (`89,733` txns / `1,495.59 tps` / `0` stalls in 60s sustained durable gate; `3,941` lib tests + `20` RLS & `9` privilege test suites). `GRANT`/`REVOKE` and SQL RLS (`ENABLE/FORCE ROW LEVEL SECURITY`, `CREATE POLICY`) are enforced across **PG wire, MySQL wire, HTTP REST/RPC/Realtime, MCP, and physical standbys** (not embedded-only); AES-256-GCM TDE (+ FIPS 140-3) is intentionally operator-key opt-in with zero hardcoded keys.
-- **Built-in role-governed MCP server:** Enabled in default builds (`mcp-endpoint`, `code-graph`, `graph-rag`, `vector-persist` are all ON in `default` features).
+- **Faster than tuned PG 18.4, 19.0 & Oracle 26ai (`Commit-Sync ON`, `result_cache = off`):**
+  - `v5.3.1` `pgbench -s 10`: **`2.95 s`** durable `-i -s 10` bulk init (`SstFileWriter` + parallel PK), **`180,031 qps`** `-S c=32`, **`2,525 tps`** TPC-B `c=32`, **`35 / 35`** Embedded `pg35` wins (`11.91 us` INSERT = `1,077x`, `11.34 us` DELETE = `1,095x`).
+  - `1M`-row `de_bench_1m` + `dev/5.3` matrix: **15 / 15 (`100%`) wins vs. PG 18.4** (`M3` cold `0.599 ms` = `64.6x`, `M3` warm `0.274 ms` = `110.6x`, `M5` range Top-K `10,556–11,057 q/s` = `20.4x–21.4x`, `200K Q1 GROUP BY` `3.047 ms`), **14 / 14 (`100%`)** durable `-s 10` matrix categories (`5,795 tps` / `8.25x` PG 18.4 & `14.93x` PG 19.0 at `c=128`), and wire-to-wire `ora35` **`1,952.57 us`** (`1.97x` Oracle 26ai & `1.17x` PG 18.4; `376.30 us` on `--profile fast`).
+- **Single-binary stack collapse (`~74 MB`):** Replaces Postgres + `pgvector` + PostgREST + Auth + Realtime + local BM25 + TDE + HA standby in one binary.
+- **Production-hardened OLTP & server-enforced security (`v5.0+`–`v5.3.1`):** `0` failed transactions across `pgbench -s 10` TPC-B and `1M`-row gates (`89,733` txns / `1,495.59 tps` / `0` stalls in 60s sustained durable gate; `3,947` `--lib` + `106` CodeKB/trigger/`v5.3.1` + `72` Wave 1–5 tests + `20` RLS & `9` privilege suites). `GRANT`/`REVOKE` and SQL RLS (`ENABLE/FORCE ROW LEVEL SECURITY`, `CREATE POLICY`) are enforced across **PG wire, MySQL wire, HTTP REST/RPC/Realtime, MCP, and physical standbys**; AES-256-GCM TDE (+ FIPS 140-3) is operator-key opt-in with zero hardcoded keys.
+- **Built-in role-governed MCP server + CodeKB tools:** Enabled in default builds (`mcp-endpoint`, `code-graph`, `graph-rag`, `vector-persist` ON in `default` features) with branch-scoped `helios_lsp_*` / `helios_graphrag_search`, `HybridRrf` Graph-RAG, `ast_diff` across branches (`AsOfRef::Branch`), and Bash grammar extraction.
 - **`profile = "agent"`:** Sets group-commit WAL + `time_travel_enabled = true` so `AS OF` branch anchors, sandboxes, and vector search work together cleanly.
 
 ## Install

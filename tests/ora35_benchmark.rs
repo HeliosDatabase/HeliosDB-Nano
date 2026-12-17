@@ -9,15 +9,24 @@
 //! Run with:
 //!   cargo test --release --test ora35_benchmark -- --nocapture --ignored
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cast_precision_loss
+)]
+
 // Legacy import included Value even though the benchmark does not use it:
 // use heliosdb_nano::{EmbeddedDatabase, Value};
-use heliosdb_nano::EmbeddedDatabase;
-use serde::Deserialize;
+use heliosdb_nano::{EmbeddedDatabase, Value};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 // --- Result types ---
 
@@ -31,6 +40,7 @@ struct CategoryResult {
     avg_per_iter: Duration,
 }
 
+#[derive(Serialize)]
 struct ComparisonRow {
     name: String,
     helios_avg_us: f64,
@@ -40,6 +50,185 @@ struct ComparisonRow {
     winner: String,
     helios_na: bool,
     ora_na: bool,
+}
+
+// --- Target client (PG-Wire TCP or EmbeddedDatabase) ---
+
+struct PgWireClient {
+    rt: tokio::runtime::Runtime,
+    client: Client,
+    _handle: tokio::task::JoinHandle<()>,
+    is_pg_ref: bool,
+    settings_summary: String,
+}
+
+impl PgWireClient {
+    fn connect(connstr: &str) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let (client, connection) = rt.block_on(tokio_postgres::connect(connstr, NoTls))?;
+        let handle = rt.spawn(async move {
+            if let Err(e) = connection.await {
+                eprintln!("PG-Wire connection error: {e}");
+            }
+        });
+        let read_show = |param: &str| -> Option<String> {
+            let msgs = rt.block_on(client.simple_query(&format!("SHOW {param}"))).ok()?;
+            msgs.into_iter().find_map(|m| match m {
+                SimpleQueryMessage::Row(row) => row.get(0).map(ToString::to_string),
+                _ => None,
+            })
+        };
+        let (is_pg_ref, settings_summary) = read_show("durable_commit").map_or_else(
+            || {
+                let sc = read_show("synchronous_commit").unwrap_or_else(|| "unknown".to_string());
+                let fs = read_show("fsync").unwrap_or_else(|| "unknown".to_string());
+                (true, format!("synchronous_commit={sc}, fsync={fs}"))
+            },
+            |durable| {
+                let rc = read_show("result_cache").unwrap_or_else(|| "unknown".to_string());
+                (false, format!("durable_commit={durable}, result_cache={rc}"))
+            },
+        );
+        Ok(Self {
+            rt,
+            client,
+            _handle: handle,
+            is_pg_ref,
+            settings_summary,
+        })
+    }
+
+    fn is_batch_command(sql: &str) -> bool {
+        let s = sql.trim_start();
+        let head: String = s.chars().take(12).collect::<String>().to_ascii_uppercase();
+        head.starts_with("CREATE ")
+            || head.starts_with("DROP ")
+            || head.starts_with("ALTER ")
+            || head.starts_with("REFRESH ")
+            || head.starts_with("TRUNCATE ")
+            || head == "BEGIN"
+            || head.starts_with("BEGIN ")
+            || head.starts_with("BEGIN;")
+            || head == "COMMIT"
+            || head.starts_with("COMMIT ")
+            || head.starts_with("COMMIT;")
+            || head == "ROLLBACK"
+            || head.starts_with("ROLLBACK ")
+            || head.starts_with("ROLLBACK;")
+            || head.starts_with("SAVEPOINT ")
+            || head.starts_with("RELEASE ")
+    }
+
+    fn is_simple_query_command(sql: &str) -> bool {
+        let s = sql.trim_start();
+        let head: String = s.chars().take(12).collect::<String>().to_ascii_uppercase();
+        head.starts_with("PREPARE ")
+            || head.starts_with("EXECUTE ")
+            || head.starts_with("DEALLOCATE ")
+            || head.starts_with("SET ")
+            || head.starts_with("SHOW ")
+            || head.starts_with("RESET ")
+    }
+
+    fn execute_sql(&self, sql: &str) -> std::result::Result<u64, String> {
+        if Self::is_batch_command(sql) {
+            self.rt
+                .block_on(self.client.batch_execute(sql))
+                .map(|()| 0)
+                .map_err(|e| e.to_string())
+        } else {
+            self.rt
+                .block_on(self.client.execute(sql, &[]))
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn query_sql(&self, sql: &str) -> std::result::Result<usize, String> {
+        if Self::is_simple_query_command(sql) {
+            let msgs = self
+                .rt
+                .block_on(self.client.simple_query(sql))
+                .map_err(|e| e.to_string())?;
+            Ok(msgs
+                .iter()
+                .filter(|m| matches!(m, SimpleQueryMessage::Row(_)))
+                .count())
+        } else {
+            let rows = self
+                .rt
+                .block_on(self.client.query(sql, &[]))
+                .map_err(|e| e.to_string())?;
+            Ok(rows.len())
+        }
+    }
+}
+
+enum NanoTarget {
+    PgWire(PgWireClient),
+    Embedded(Box<EmbeddedDatabase>),
+}
+
+impl NanoTarget {
+    fn is_pg_wire(&self) -> bool {
+        matches!(self, Self::PgWire(_))
+    }
+
+    fn is_pg_ref(&self) -> bool {
+        matches!(self, Self::PgWire(pg) if pg.is_pg_ref)
+    }
+
+    fn mode_name(&self) -> &'static str {
+        match self {
+            Self::PgWire(_) => "pgwire",
+            Self::Embedded(_) => "embedded",
+        }
+    }
+
+    fn settings_summary(&self) -> String {
+        match self {
+            Self::PgWire(pg) => pg.settings_summary.clone(),
+            Self::Embedded(_) => "embedded=in_memory".to_string(),
+        }
+    }
+
+    fn execute(&self, sql: &str) -> std::result::Result<u64, String> {
+        match self {
+            Self::PgWire(pg) => pg.execute_sql(sql),
+            Self::Embedded(db) => db.execute(sql).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn query(&self, sql: &str, _params: &[Value]) -> std::result::Result<usize, String> {
+        match self {
+            Self::PgWire(pg) => pg.query_sql(sql),
+            Self::Embedded(db) => db.query(sql, &[]).map(|r| r.len()).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn customer_count_display(&self) -> String {
+        match self {
+            Self::PgWire(pg) => match pg.rt.block_on(pg.client.simple_query("SELECT COUNT(*) FROM customers")) {
+                Ok(msgs) => msgs
+                    .into_iter()
+                    .find_map(|m| match m {
+                        SimpleQueryMessage::Row(row) => row.get(0).map(ToString::to_string),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "0".to_string()),
+                Err(e) => format!("err({e})"),
+            },
+            Self::Embedded(db) => db.query("SELECT COUNT(*) FROM customers", &[]).map_or_else(
+                |e| format!("err({e})"),
+                |r| {
+                    if r.is_empty() {
+                        "0".to_string()
+                    } else {
+                        format!("{:?}", r[0].values[0])
+                    }
+                },
+            ),
+        }
+    }
 }
 
 // --- Oracle client (persistent python-oracledb thin helper) ---
@@ -71,6 +260,7 @@ impl OracleClient {
         });
         let helper = std::env::var("ORA35_HELPER").unwrap_or_else(|_| "tests/support/ora35_client.py".to_string());
         let mut child = Command::new(python)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .arg(helper)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -78,7 +268,7 @@ impl OracleClient {
             .spawn()?;
         let stdin = child.stdin.take().ok_or("oracle helper stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("oracle helper stdout unavailable")?;
-        let mut client = OracleClient {
+        let mut client = Self {
             child,
             stdin,
             stdout: BufReader::new(stdout),
@@ -146,9 +336,9 @@ impl Drop for OracleClient {
 
 // --- Benchmark runner ---
 
-fn bench_helios<F>(db: &EmbeddedDatabase, name: &str, iters: usize, f: F) -> CategoryResult
+fn bench_helios<F>(db: &NanoTarget, name: &str, iters: usize, f: F) -> CategoryResult
 where
-    F: Fn(&EmbeddedDatabase, usize),
+    F: Fn(&NanoTarget, usize),
 {
     // Warmup (2 iterations, not timed)
     for i in 0..2 {
@@ -169,9 +359,9 @@ where
     }
 }
 
-fn bench_helios_safe<F>(db: &EmbeddedDatabase, name: &str, iters: usize, f: F) -> Option<CategoryResult>
+fn bench_helios_safe<F>(db: &NanoTarget, name: &str, iters: usize, f: F) -> Option<CategoryResult>
 where
-    F: Fn(&EmbeddedDatabase, usize) -> std::result::Result<(), String>,
+    F: Fn(&NanoTarget, usize) -> std::result::Result<(), String>,
 {
     // Test if the feature works at all
     match f(db, 99999) {
@@ -310,7 +500,26 @@ fn schema_ddl_ora() -> Vec<String> {
     ]
 }
 
-fn setup_helios_schema(db: &EmbeddedDatabase) {
+fn setup_helios_schema(db: &NanoTarget) {
+    if db.is_pg_wire() {
+        let _ = db.execute("DROP MATERIALIZED VIEW IF EXISTS bench_mv");
+        for tbl in [
+            "order_items",
+            "orders",
+            "products",
+            "customers",
+            "categories",
+            "bench_alt",
+            "bench_trunc",
+            "bench_ins",
+            "bench_ins_m",
+            "bench_ins_s",
+            "bench_del",
+            "bench_ups",
+        ] {
+            let _ = db.execute(&format!("DROP TABLE IF EXISTS {tbl} CASCADE"));
+        }
+    }
     let stmts = schema_ddl();
     for sql in &stmts {
         db.execute(sql)
@@ -351,7 +560,7 @@ fn setup_ora_schema(ora: &mut OracleClient) {
 
 // --- Data population ---
 
-fn populate_helios(db: &EmbeddedDatabase) {
+fn populate_helios(db: &NanoTarget) {
     let regions = ["East", "West", "North", "South", "Central"];
     let statuses = ["pending", "shipped", "delivered", "cancelled"];
 
@@ -558,7 +767,7 @@ fn populate_ora(ora: &mut OracleClient) {
 
 // --- 35 benchmark categories ---
 
-fn run_all_categories(db: &EmbeddedDatabase, ora: &mut OracleClient, iters: usize) -> Vec<ComparisonRow> {
+fn run_all_categories(db: &NanoTarget, ora: &mut OracleClient, iters: usize) -> Vec<ComparisonRow> {
     let mut results = Vec::new();
 
     // Helper tables for DDL benchmarks
@@ -1245,17 +1454,21 @@ fn run_all_categories(db: &EmbeddedDatabase, ora: &mut OracleClient, iters: usiz
 
     // 34. PREPARE / EXECUTE / DEALLOCATE
     {
+        let is_pg_ref = db.is_pg_ref();
         let h = bench_helios_safe(db, "Prepared stmts", iters, |db, i| {
             let name = format!("bench_s_{}", i);
-            db.query(
-                &format!("PREPARE {} AS SELECT * FROM customers WHERE id = $1", name),
-                &[],
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())?;
-            db.query(&format!("EXECUTE {}(42)", name), &[])
-                .map(|_| ())
-                .map_err(|e| e.to_string())?;
+            let prep_sql = if is_pg_ref {
+                format!("PREPARE {} (int) AS SELECT * FROM customers WHERE id = $1", name)
+            } else {
+                format!("PREPARE {} AS SELECT * FROM customers WHERE id = $1", name)
+            };
+            db.query(&prep_sql, &[]).map(|_| ()).map_err(|e| e.to_string())?;
+            let exec_sql = if is_pg_ref {
+                format!("EXECUTE {} (42)", name)
+            } else {
+                format!("EXECUTE {}(42)", name)
+            };
+            db.query(&exec_sql, &[]).map(|_| ()).map_err(|e| e.to_string())?;
             db.query(&format!("DEALLOCATE {}", name), &[])
                 .map(|_| ())
                 .map_err(|e| e.to_string())
@@ -1268,8 +1481,13 @@ fn run_all_categories(db: &EmbeddedDatabase, ora: &mut OracleClient, iters: usiz
 
     // 35. SET/SHOW/RESET
     {
+        let set_sql = if db.is_pg_ref() {
+            "SET work_mem = '8MB'"
+        } else {
+            "SET work_mem = '8192'"
+        };
         let h = bench_helios_safe(db, "SET/SHOW/RESET", iters, |db, _| {
-            db.query("SET work_mem = '8192'", &[])
+            db.query(set_sql, &[])
                 .map(|_| ())
                 .map_err(|e| e.to_string())?;
             db.query("SHOW work_mem", &[]).map(|_| ()).map_err(|e| e.to_string())?;
@@ -1550,35 +1768,37 @@ fn print_analysis(results: &[ComparisonRow]) {
 #[ignore] // Requires Docker Oracle on port 21521
 fn ora35_benchmark() {
     let ora_label = ora35_label();
+    let connstr = std::env::var("ORA35_NANO_CONNSTR").unwrap_or_default();
+    let requested_mode = std::env::var("ORA35_NANO_MODE").unwrap_or_default();
+    let use_pgwire = !connstr.trim().is_empty() && !requested_mode.eq_ignore_ascii_case("embedded");
+    let nano_label = std::env::var("ORA35_NANO_LABEL").unwrap_or_else(|_| {
+        if use_pgwire {
+            "HeliosDB-Nano (PG-Wire TCP)".to_string()
+        } else {
+            "HeliosDB-Nano (Embedded/In-Memory)".to_string()
+        }
+    });
 
     println!("\n{}", "=".repeat(105));
-    // Legacy fixed label:
-    // println!("  HELIOSDB-NANO vs POSTGRESQL 16 -- COMPREHENSIVE 35-CATEGORY BENCHMARK");
-    // println!("  HeliosDB-Nano v3.7.0 (Embedded/In-Memory) vs Oracle 16 (Docker/25433)");
     println!(
-        "  HELIOSDB-NANO vs {} -- COMPREHENSIVE 35-CATEGORY BENCHMARK",
-        ora_label
+        "  {} vs {} -- COMPREHENSIVE 35-CATEGORY BENCHMARK",
+        nano_label, ora_label
     );
     println!(
-        "  HeliosDB-Nano v3.57.0 (Embedded/In-Memory) vs {} (Docker/21521)",
-        ora_label
+        "  Mode: {} | Oracle DSN: {}",
+        if use_pgwire { "Wire-to-Wire TCP" } else { "Embedded/In-Memory vs Docker/21521" },
+        std::env::var("ORA35_DSN").unwrap_or_else(|_| "127.0.0.1:21521/FREEPDB1".to_string())
     );
     println!("{}\n", "=".repeat(105));
 
     // Connect to Oracle
-    // Legacy hard-coded connection:
-    // let ora = match OracleClient::connect("host=127.0.0.1 port=25433 user=bench password=benchpass dbname=benchdb") {
     let mut ora = match OracleClient::connect() {
         Ok(ora) => {
-            // Legacy fixed label:
-            // println!("  [OK] Connected to Oracle 16 on port 25433");
             println!("  [OK] Connected to {} on configured DSN", ora_label);
             ora
         }
         Err(e) => {
             println!("  [SKIP] Cannot connect to Oracle: {}", e);
-            // Legacy start command:
-            // println!("  Start with: docker run -d --name pg_bench_nano -e POSTGRES_USER=bench -e POSTGRES_PASSWORD=benchpass -e POSTGRES_DB=benchdb -p 25433:5432 postgres:16-alpine");
             println!("  Start with: docker run -d --name ora26ai_bench_nano -e ORACLE_PWD=oracle -p 21521:1521 container-registry.oracle.com/database/free:latest");
             println!(
                 "  Expected env defaults: ORA35_USER=system ORA35_PASSWORD=oracle ORA35_DSN=127.0.0.1:21521/FREEPDB1"
@@ -1587,9 +1807,19 @@ fn ora35_benchmark() {
         }
     };
 
-    // Set up HeliosDB-Nano
-    let db = EmbeddedDatabase::new_in_memory().expect("Failed to create HeliosDB-Nano");
-    println!("  [OK] HeliosDB-Nano in-memory instance created");
+    // Connect to or create HeliosDB-Nano (PG-Wire TCP or Embedded)
+    let db = if use_pgwire {
+        let client = PgWireClient::connect(connstr.trim()).expect("Failed to connect to PG-Wire target");
+        println!(
+            "  [OK] Connected to {} ({})",
+            nano_label, client.settings_summary
+        );
+        NanoTarget::PgWire(client)
+    } else {
+        let emb = EmbeddedDatabase::new_in_memory().expect("Failed to create HeliosDB-Nano");
+        println!("  [OK] HeliosDB-Nano in-memory instance created");
+        NanoTarget::Embedded(Box::new(emb))
+    };
 
     // Schema + Data
     println!("\n  Setting up schemas...");
@@ -1603,22 +1833,11 @@ fn ora35_benchmark() {
     println!("  [OK] Data populated in both engines");
 
     // Verify row counts
-    let h_count = db
-        .query("SELECT COUNT(*) FROM customers", &[])
-        .map(|r| {
-            if r.is_empty() {
-                "0".to_string()
-            } else {
-                format!("{:?}", r[0].values[0])
-            }
-        })
-        .unwrap_or_else(|_| "err".to_string());
+    let h_count = db.customer_count_display();
     let p_count = ora.query_count("SELECT * FROM customers").unwrap_or(0);
-    println!("  [OK] Customers: Nano={} Oracle={}", h_count, p_count);
+    println!("  [OK] Customers: {}={} | {}={}", nano_label, h_count, ora_label, p_count);
 
     // Run benchmarks
-    // Legacy fixed iteration count:
-    // let iters = 20;
     let iters = ora35_iters();
     println!("\n  Running 35 categories x {} iterations each x 2 engines...\n", iters);
 
@@ -1627,11 +1846,31 @@ fn ora35_benchmark() {
     let total_time = start.elapsed();
 
     // Output
-    // Legacy fixed-label call:
-    // print_comparison_table(&results);
     print_comparison_table(&results, &ora_label);
     print_trace_breakdown(&results);
     print_analysis(&results);
+
+    if let Ok(json_out) = std::env::var("ORA35_JSON_OUT") {
+        if !json_out.trim().is_empty() {
+            let payload = json!({
+                "nano_label": nano_label,
+                "ora_label": ora_label,
+                "mode": db.mode_name(),
+                "server_config": db.settings_summary(),
+                "iters": iters,
+                "total_wall_secs": total_time.as_secs_f64(),
+                "results": &results,
+            });
+            if let Some(parent) = std::path::Path::new(&json_out).parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            std::fs::write(&json_out, serde_json::to_string_pretty(&payload).expect("serialize ora35 json"))
+                .expect("write ORA35_JSON_OUT");
+            println!("  [OK] Wrote JSON receipt: {}", json_out);
+        }
+    }
 
     println!("\n{}", "=".repeat(105));
     println!("  BENCHMARK COMPLETE -- Total time: {:.1?}", total_time);

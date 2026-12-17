@@ -998,6 +998,9 @@ fn decimal_parts_to_numeric_string(parts: &DecimalParts) -> String {
 enum DtKind {
     Year4,
     IsoYear4,
+    IsoYear3,
+    IsoYear2,
+    IsoYear1,
     Year3,
     Year2,
     Year1,
@@ -1017,6 +1020,7 @@ enum DtKind {
     DayAbbrCap,
     DayAbbrLower,
     DayOfWeek,
+    IsoDayOfWeek,
     Hour24,
     Hour12,
     Minute,
@@ -1053,6 +1057,13 @@ fn tokenize_datetime_template(fmt: &str) -> Result<Vec<DtItem>> {
         ("Month", DtKind::MonthFullCap),
         ("month", DtKind::MonthFullLower),
         ("IYYY", DtKind::IsoYear4),
+        ("iyyy", DtKind::IsoYear4),
+        ("IYY", DtKind::IsoYear3),
+        ("iyy", DtKind::IsoYear3),
+        ("IY", DtKind::IsoYear2),
+        ("iy", DtKind::IsoYear2),
+        ("ID", DtKind::IsoDayOfWeek),
+        ("id", DtKind::IsoDayOfWeek),
         ("YYYY", DtKind::Year4),
         ("HH24", DtKind::Hour24),
         ("HH12", DtKind::Hour12),
@@ -1084,10 +1095,13 @@ fn tokenize_datetime_template(fmt: &str) -> Result<Vec<DtItem>> {
         ("am", DtKind::AmPmLower),
         ("pm", DtKind::AmPmLower),
         ("IW", DtKind::IsoWeek),
+        ("iw", DtKind::IsoWeek),
         ("WW", DtKind::WeekOfYear),
         ("TZ", DtKind::TimeZone),
         ("OF", DtKind::TzOffset),
         ("Y", DtKind::Year1),
+        ("I", DtKind::IsoYear1),
+        ("i", DtKind::IsoYear1),
         ("D", DtKind::DayOfWeek),
         ("Q", DtKind::Quarter),
         ("W", DtKind::WeekOfMonth),
@@ -1236,6 +1250,20 @@ pub fn format_pg_datetime(ndt: NaiveDateTime, fmt: &str) -> Result<String> {
                         let s = if fm { format!("{y}") } else { format!("{y:04}") };
                         (s, Some(y))
                     }
+                    DtKind::IsoYear3 => {
+                        let y = i128::from(ndt.iso_week().year().rem_euclid(1000));
+                        let s = if fm { format!("{y}") } else { format!("{y:03}") };
+                        (s, Some(y))
+                    }
+                    DtKind::IsoYear2 => {
+                        let y = i128::from(ndt.iso_week().year().rem_euclid(100));
+                        let s = if fm { format!("{y}") } else { format!("{y:02}") };
+                        (s, Some(y))
+                    }
+                    DtKind::IsoYear1 => {
+                        let y = i128::from(ndt.iso_week().year().rem_euclid(10));
+                        (format!("{y}"), Some(y))
+                    }
                     DtKind::Year3 => {
                         let y = i128::from(ndt.year().rem_euclid(1000));
                         let s = if fm { format!("{y}") } else { format!("{y:03}") };
@@ -1267,6 +1295,10 @@ pub fn format_pg_datetime(ndt: NaiveDateTime, fmt: &str) -> Result<String> {
                     }
                     DtKind::DayOfWeek => {
                         let d = i128::from(ndt.weekday().number_from_sunday());
+                        (format!("{d}"), Some(d))
+                    }
+                    DtKind::IsoDayOfWeek => {
+                        let d = i128::from(ndt.weekday().number_from_monday());
                         (format!("{d}"), Some(d))
                     }
                     DtKind::Hour24 => {

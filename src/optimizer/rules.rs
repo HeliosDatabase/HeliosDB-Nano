@@ -384,6 +384,7 @@ impl SelectionPushdownRule {
 
             let mut left_preds = Vec::new();
             let mut right_preds = Vec::new();
+            let mut on_preds = Vec::new();
             let mut remaining_preds = Vec::new();
 
             for conjunct in conjuncts {
@@ -413,8 +414,11 @@ impl SelectionPushdownRule {
                 match (touches_left, touches_right) {
                     (true, false) => {
                         // For RIGHT/FULL joins, filtering the left input before matching alters
-                        // outer-join NULL-extended rows; push left predicates only for INNER/LEFT.
-                        if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left) {
+                        // outer-join NULL-extended rows; push left predicates only for INNER/LEFT/CROSS.
+                        if matches!(
+                            join_type,
+                            crate::sql::JoinType::Inner | crate::sql::JoinType::Left | crate::sql::JoinType::Cross
+                        ) {
                             left_preds.push(conjunct);
                         } else {
                             remaining_preds.push(conjunct);
@@ -422,18 +426,35 @@ impl SelectionPushdownRule {
                     }
                     (false, true) => {
                         // For LEFT/FULL joins, pushing filters to the right side changes semantics
-                        if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Right) {
+                        if matches!(
+                            join_type,
+                            crate::sql::JoinType::Inner | crate::sql::JoinType::Right | crate::sql::JoinType::Cross
+                        ) {
                             right_preds.push(conjunct);
                         } else {
                             remaining_preds.push(conjunct);
                         }
                     }
-                    _ => remaining_preds.push(conjunct), // Cross-table or ambiguous
+                    (true, true)
+                        if !lateral
+                            && matches!(
+                                join_type,
+                                crate::sql::JoinType::Cross | crate::sql::JoinType::Inner
+                            )
+                            && refs
+                                .iter()
+                                .all(|r| left_tables.contains(r) || right_tables.contains(r)) =>
+                    {
+                        // Comma-join (`CROSS` + `WHERE a.k = b.k`) or extra inner-join predicate:
+                        // promote into join `ON` so PhysicalPlanner selects HashJoin instead of O(N*M) NLJ.
+                        on_preds.push(conjunct);
+                    }
+                    _ => remaining_preds.push(conjunct), // Outer join or unresolved table ref
                 }
             }
 
-            // Only proceed if we can push at least one predicate down
-            if left_preds.is_empty() && right_preds.is_empty() {
+            // Only proceed if we can push at least one predicate down or into ON
+            if left_preds.is_empty() && right_preds.is_empty() && on_preds.is_empty() {
                 return Ok(None);
             }
 
@@ -459,12 +480,29 @@ impl SelectionPushdownRule {
                 })
             };
 
+            let (new_join_type, new_on) = if on_preds.is_empty() {
+                (join_type, on)
+            } else {
+                let mut all_on = Vec::new();
+                if let Some(existing) = on {
+                    all_on.push(existing);
+                }
+                all_on.extend(on_preds);
+                let combined_on = Self::combine_conjuncts(all_on);
+                let upgraded = if matches!(join_type, crate::sql::JoinType::Cross) {
+                    crate::sql::JoinType::Inner
+                } else {
+                    join_type
+                };
+                (upgraded, Some(combined_on))
+            };
+
             // Reconstruct join
             let new_join = LogicalPlan::Join {
                 left: new_left,
                 right: new_right,
-                join_type,
-                on,
+                join_type: new_join_type,
+                on: new_on,
                 lateral,
             };
 
@@ -594,6 +632,15 @@ impl SelectionPushdownRule {
                     Self::has_unqualified_column_ref_inner(arg, found);
                 }
             }
+            LogicalExpr::ArraySubscript { array, index } => {
+                Self::has_unqualified_column_ref_inner(array, found);
+                Self::has_unqualified_column_ref_inner(index, found);
+            }
+            LogicalExpr::Tuple { items } => {
+                for item in items {
+                    Self::has_unqualified_column_ref_inner(item, found);
+                }
+            }
             _ => {} // Literals, parameters, subqueries, row markers…
         }
     }
@@ -643,6 +690,18 @@ impl SelectionPushdownRule {
             LogicalExpr::ScalarFunction { args, .. } | LogicalExpr::AggregateFunction { args, .. } => {
                 for arg in args {
                     Self::extract_column_table_refs_inner(arg, refs);
+                }
+            }
+            LogicalExpr::Cast { expr, .. } | LogicalExpr::InSet { expr, .. } => {
+                Self::extract_column_table_refs_inner(expr, refs);
+            }
+            LogicalExpr::ArraySubscript { array, index } => {
+                Self::extract_column_table_refs_inner(array, refs);
+                Self::extract_column_table_refs_inner(index, refs);
+            }
+            LogicalExpr::Tuple { items } => {
+                for item in items {
+                    Self::extract_column_table_refs_inner(item, refs);
                 }
             }
             _ => {} // Literals, parameters, wildcards, etc.
@@ -2781,5 +2840,92 @@ mod tests {
 
         assert!(!rule.is_applicable(&plan));
         assert!(rule.apply(plan, &estimator).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_selection_pushdown_cast_wrapped_three_way_comma_join() -> crate::Result<()> {
+        use crate::optimizer::{Optimizer, OptimizerConfig};
+
+        let make_aliased_scan = |table: &str, alias: &str| LogicalPlan::Scan {
+            table_name: table.to_string(),
+            alias: Some(alias.to_string()),
+            schema: create_test_schema(),
+            projection: None,
+            as_of: None,
+        };
+        let cast_text = |expr: LogicalExpr| LogicalExpr::Cast {
+            expr: Box::new(expr),
+            data_type: DataType::Text,
+        };
+
+        let inner_join = LogicalPlan::Join {
+            left: Box::new(make_aliased_scan("server_cpuinfo", "s")),
+            right: Box::new(make_aliased_scan("fmw", "f")),
+            join_type: JoinType::Cross,
+            on: None,
+            lateral: false,
+        };
+        let outer_join = LogicalPlan::Join {
+            left: Box::new(inner_join),
+            right: Box::new(make_aliased_scan("oracle_price_list", "l")),
+            join_type: JoinType::Cross,
+            on: None,
+            lateral: false,
+        };
+        let predicate = binary(
+            binary(
+                cast_text(col("s", "name")),
+                BinaryOperator::Eq,
+                cast_text(col("f", "name")),
+            ),
+            BinaryOperator::And,
+            binary(
+                cast_text(col("f", "name")),
+                BinaryOperator::Eq,
+                cast_text(col("l", "name")),
+            ),
+        );
+        let plan = LogicalPlan::Filter {
+            input: Box::new(outer_join),
+            predicate,
+        };
+
+        let mut stats = StatsCatalog::new();
+        for (tbl, rows) in [("server_cpuinfo", 128), ("fmw", 10_589), ("oracle_price_list", 16_638)] {
+            stats.add_table_stats(TableStats::new(tbl.to_string()).with_row_count(rows));
+        }
+        let rules: Vec<Box<dyn OptimizationRule>> = vec![
+            Box::new(ConstantFoldingRule::new()),
+            Box::new(SelectionPushdownRule::new()),
+            Box::new(JoinPredicatePushdownRule::new()),
+            Box::new(ProjectionPruningRule::new()),
+            Box::new(StorageFilterPushdownRule::new()),
+        ];
+        let opt = Optimizer::with_rules(stats, rules, OptimizerConfig::default());
+        let optimized = opt.optimize_recursive(plan)?;
+
+        let LogicalPlan::Join {
+            left,
+            join_type: outer_type,
+            on: outer_on,
+            ..
+        } = optimized
+        else {
+            return Err(crate::Error::query_execution("expected outer Join"));
+        };
+        assert_eq!(outer_type, JoinType::Inner);
+        assert!(outer_on.is_some());
+
+        let LogicalPlan::Join {
+            join_type: inner_type,
+            on: inner_on,
+            ..
+        } = *left
+        else {
+            return Err(crate::Error::query_execution("expected inner Join under outer Join"));
+        };
+        assert_eq!(inner_type, JoinType::Inner);
+        assert!(inner_on.is_some());
+        Ok(())
     }
 }

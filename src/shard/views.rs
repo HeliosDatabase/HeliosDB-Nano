@@ -291,6 +291,7 @@ fn approx_tuple_bytes(tuple: &Tuple) -> i64 {
             Value::Array(items) => 4 + items.len().saturating_mul(16),
             Value::DictRef { .. } => 8,
             Value::CasRef { .. } => 32,
+            Value::PgScalar(s) => 16 + s.0.to_pg_text().len(),
         });
     }
     total as i64

@@ -33,6 +33,7 @@ fn ingest_docs_headings() -> Result<()> {
         text_col: "body".into(),
         title_col: None,
         chunk_by: ChunkStrategy::Headings,
+        ..Default::default()
     })?;
     assert!(stats.nodes_added >= 2, "{stats:?}");
     // DocSection + DocChunk node kinds present.
@@ -64,6 +65,7 @@ fn ingest_docs_row_strategy() -> Result<()> {
         text_col: "body".into(),
         title_col: None,
         chunk_by: ChunkStrategy::Row,
+        ..Default::default()
     })?;
     assert_eq!(stats.nodes_added, 1);
     Ok(())

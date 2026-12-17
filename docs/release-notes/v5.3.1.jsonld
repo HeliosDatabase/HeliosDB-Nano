@@ -1,0 +1,56 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software",
+      "name": "HeliosDB-Nano",
+      "applicationCategory": "DatabaseApplication",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64)",
+      "softwareVersion": "5.3.1",
+      "datePublished": "2026-12-17",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.3.1.md",
+      "description": "Single-binary (~74 MB) or embeddable Rust ACID database unifying PostgreSQL 18 (~99% practical PG app and PL/pgSQL compatibility), MySQL, and HTTP BaaS (/auth/v1, /rest/v1, /realtime/v1) with 0.45 ms zero-tax branching across 5 online modes, faster-than-PostgreSQL durable OLTP (2.95 s -s 10 init, 180k qps -S c=32, 8.25x PG 18.4 at c=128), wire-to-wire ora35 superiority over Oracle 26ai (1.97x), persistent PQ-HNSW vector search (0 B RAM), BM25/Hybrid-RRF Graph-RAG, Code-Graph LSP/diff tools across branches, AES-256-GCM TDE, physical HA standbys, 16,384-slot sharding, and a built-in role-governed MCP server."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.3.1.md",
+      "headline": "HeliosDB-Nano 5.3.1 release notes, PG 18 PL/pgSQL parity, CodeKB consolidation, and benchmarks",
+      "datePublished": "2026-12-17",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/benchmarks/RELEASE_5_3_1.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/benchmarks/ORA35_BENCHMARK.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/comparisons/nano-vs-pgrust.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/PERFORMANCE.md"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is new in HeliosDB-Nano v5.3.1?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosDB-Nano v5.3.1 adds a pure-Rust PostgreSQL 18 frontend seam (Waves 1-5: Pratt expression and DDL parser, extended range/net/xml scalars, RFC-9535 jsonpath, pure-Rust collations, 1:1 pg_catalog projections, SstFileWriter bulk COPY, and vectorized SMFI GROUP BY), enterprise PL/pgSQL and trigger completeness (INSTEAD OF view triggers, REFERENCING transition tables, CONSTRAINT DEFERRABLE triggers, EVENT TRIGGER, WITH HOLD and parameterized cursors, WHERE CURRENT OF, intra-CALL COMMIT/ROLLBACK, composite arrays, and SET plpgsql.trace), plus upstream CodeKB-MCP Graph-RAG, EmbedModelPreset, Bash AST parsing, and branch-scoped MCP LSP/ast_diff support."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does HeliosDB-Nano v5.3.1 preserve OLTP and embedded speed alongside PG 18 compatibility?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. v5.3.1 passes 35/35 embedded pg35 categories faster than PG 18.4 (11.91 us single INSERT, 11.34 us single DELETE), completes durable pgbench -i -s 10 in 2.95 seconds, sustains 180,031 qps (-S c=32) and 2,525 tps durable TPC-B (c=32) with 0 failed transactions, and beats Oracle 26ai by 1.97x and PG 18.4 by 1.17x over PG-wire TCP on the 34/35-category ora35 benchmark."
+          }
+        }
+      ]
+    }
+  ]
+}

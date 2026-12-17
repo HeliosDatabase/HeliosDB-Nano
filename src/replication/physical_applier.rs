@@ -2415,6 +2415,15 @@ impl Touched {
             KeyClass::MetaSchema
             | KeyClass::MetaDatabase
             | KeyClass::MetaEnumType
+            | KeyClass::MetaExtension
+            | KeyClass::MetaUserType
+            | KeyClass::MetaDomain
+            | KeyClass::MetaRule
+            | KeyClass::MetaStatObj
+            | KeyClass::MetaPublication
+            | KeyClass::MetaCollation
+            | KeyClass::MetaInherits
+            | KeyClass::MetaTableOptions
             | KeyClass::MetaIdentity
             | KeyClass::MetaColumnOptions
             | KeyClass::MetaComment

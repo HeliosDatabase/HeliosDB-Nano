@@ -351,18 +351,16 @@ fn review_unique_over_inserted_rows_then_rollback_or_commit() {
             "{message}"
         );
         let _ = run(&db, family, "ROLLBACK");
-        // The constraint stays (DDL is not transactional); the keys 2 and 3 went.
+        // Transactional DDL rolls back both the rows (2, 3) and the constraint `q_v_key`.
         ok(&db, family, "INSERT INTO q VALUES (2, 2)");
         ok(&db, family, "INSERT INTO q VALUES (3, 3)");
         assert_eq!(text_rows(&db, "SELECT id FROM q WHERE v = 3"), vec![vec!["3"]]);
-        let message = refused(&db, family, "INSERT INTO q VALUES (9, 1)");
-        assert!(
-            message.to_lowercase().contains("unique") || message.contains("uplicate"),
-            "{message}"
-        );
+        ok(&db, family, "INSERT INTO q VALUES (9, 1)");
+        ok(&db, family, "DELETE FROM q WHERE id = 9");
 
         ok(&db, family, "BEGIN");
         ok(&db, family, "INSERT INTO q VALUES (5, 5)");
+        ok(&db, family, "ALTER TABLE q ADD CONSTRAINT q_v_key UNIQUE (v)");
         ok(&db, family, "ALTER TABLE q ADD CONSTRAINT q_v_chk CHECK (v > 0)");
         ok(&db, family, "COMMIT");
         let message = refused(&db, family, "INSERT INTO q VALUES (6, 5)");

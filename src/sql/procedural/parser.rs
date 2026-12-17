@@ -421,6 +421,7 @@ impl ProceduralParser {
                 rowtype_table: None,
                 copied_type: None,
                 alias_for: Some(target),
+                composite_array_elem: None,
             }));
         }
 
@@ -440,13 +441,36 @@ impl ProceduralParser {
                 rowtype_table: None,
                 copied_type: None,
                 alias_for: None,
+                composite_array_elem: None,
             }));
         }
 
-        // Parse data type (RECORD, %ROWTYPE and %TYPE name no fixed scalar type)
-        let (data_type, rowtype_table, copied_type) = match self.parse_special_declaration_type() {
-            Some((rowtype, copied)) => (None, rowtype, copied),
-            None => (self.try_parse_data_type(), None, None),
+        // Parse data type (RECORD, %ROWTYPE, %TYPE, composite rowtype, or composite[])
+        let (data_type, rowtype_table, copied_type, composite_array_elem) = match self.parse_special_declaration_type() {
+            Some((rowtype, copied)) => (None, rowtype, copied, None),
+            None => match self.try_parse_data_type() {
+                Some(dt) => {
+                    // Optional COLLATE [schema.]"name" clause on character declarations
+                    if self.try_keyword("COLLATE") {
+                        self.skip_whitespace();
+                        if self.try_parse_identifier().is_some() && self.rest().starts_with('.') {
+                            self.advance();
+                            let _ = self.try_parse_identifier();
+                        }
+                    }
+                    (Some(dt), None, None, None)
+                }
+                None => match self.try_parse_custom_rowtype_name() {
+                    Some((full, true)) => (
+                        Some(DataType::Array(Box::new(DataType::Text))),
+                        None,
+                        None,
+                        Some(full.to_ascii_lowercase()),
+                    ),
+                    Some((full, false)) => (None, Some(full), None, None),
+                    None => (None, None, None, None),
+                },
+            },
         };
 
         // Check for NOT NULL
@@ -477,6 +501,7 @@ impl ProceduralParser {
             rowtype_table,
             copied_type,
             alias_for: None,
+            composite_array_elem,
         }))
     }
 
@@ -1619,6 +1644,78 @@ impl ProceduralParser {
         self.source.get(start..self.pos).unwrap_or("").trim().to_string()
     }
 
+    fn try_parse_custom_rowtype_name(&mut self) -> Option<(String, bool)> {
+        self.skip_whitespace();
+        let saved = (self.pos, self.line, self.col);
+        let first = self.try_parse_identifier()?;
+        if first.eq_ignore_ascii_case("NOT")
+            || first.eq_ignore_ascii_case("DEFAULT")
+            || first.eq_ignore_ascii_case("CONSTANT")
+            || first.eq_ignore_ascii_case("COLLATE")
+        {
+            (self.pos, self.line, self.col) = saved;
+            return None;
+        }
+        self.skip_whitespace();
+        let full = if self.peek_char() == Some('.') {
+            let dot_saved = (self.pos, self.line, self.col);
+            self.advance();
+            if let Some(second) = self.try_parse_identifier() {
+                format!("{first}.{second}")
+            } else {
+                (self.pos, self.line, self.col) = dot_saved;
+                first
+            }
+        } else {
+            first
+        };
+        self.skip_whitespace();
+        let is_array = self.rest().starts_with("[]");
+        if is_array {
+            self.advance_bytes(2);
+        }
+        Some((full, is_array))
+    }
+
+    fn try_parse_type_len(&mut self) -> Option<usize> {
+        self.skip_whitespace();
+        if self.peek_char() != Some('(') {
+            return None;
+        }
+        self.advance();
+        let len = self.parse_number().map(|n| n.max(0) as usize);
+        if let Some(close) = self.rest().find(')') {
+            self.advance_bytes(close + 1);
+        }
+        len
+    }
+
+    fn skip_optional_type_parens(&mut self) {
+        self.skip_whitespace();
+        if self.rest().starts_with('(') {
+            if let Some(close) = self.rest().find(')') {
+                self.advance_bytes(close + 1);
+            }
+        }
+    }
+
+    fn try_skip_time_zone_clause(&mut self) -> Option<bool> {
+        let saved = (self.pos, self.line, self.col);
+        let with_tz = if self.try_keyword("WITH") {
+            true
+        } else if self.try_keyword("WITHOUT") {
+            false
+        } else {
+            return None;
+        };
+        if self.try_keyword("TIME") && self.try_keyword("ZONE") {
+            Some(with_tz)
+        } else {
+            (self.pos, self.line, self.col) = saved;
+            None
+        }
+    }
+
     fn parse_data_type(&mut self) -> Result<DataType> {
         self.try_parse_data_type()
             .ok_or_else(|| Error::sql_parse("Expected data type"))
@@ -1626,59 +1723,108 @@ impl ProceduralParser {
 
     fn try_parse_data_type(&mut self) -> Option<DataType> {
         self.skip_whitespace();
+        let saved = (self.pos, self.line, self.col);
 
         // Parse type name
         let type_name = self.try_parse_identifier()?.to_uppercase();
 
-        // Handle array suffix
+        // Handle array suffix written directly after the base keyword (`INT[]`)
         self.skip_whitespace();
-        let is_array = self.source[self.pos..].starts_with("[]");
+        let mut is_array = self.rest().starts_with("[]");
         if is_array {
-            self.pos += 2;
+            self.advance_bytes(2);
         }
 
         let base_type = match type_name.as_str() {
-            "INT" | "INTEGER" | "INT4" => DataType::Int4,
-            "BIGINT" | "INT8" => DataType::Int8,
-            "SMALLINT" | "INT2" => DataType::Int2,
+            "INT" | "INTEGER" | "INT4" | "SERIAL" | "SERIAL4" => DataType::Int4,
+            "BIGINT" | "INT8" | "BIGSERIAL" | "SERIAL8" => DataType::Int8,
+            "SMALLINT" | "INT2" | "SMALLSERIAL" | "SERIAL2" => DataType::Int2,
             "FLOAT" | "REAL" | "FLOAT4" => DataType::Float4,
             "DOUBLE" | "FLOAT8" => {
                 self.try_keyword("PRECISION");
                 DataType::Float8
             }
-            "TEXT" | "STRING" => DataType::Text,
-            "VARCHAR" => {
-                self.skip_whitespace();
-                if self.peek_char() == Some('(') {
-                    self.advance();
-                    let len = self.parse_number().unwrap_or(255) as usize;
-                    self.skip_whitespace();
-                    if self.peek_char() == Some(')') {
-                        self.advance();
-                    }
-                    DataType::Varchar(Some(len))
+            "TEXT" | "STRING" | "NAME" => DataType::Text,
+            "CHARACTER" => {
+                let is_varying = self.try_keyword("VARYING");
+                let opt_len = self.try_parse_type_len();
+                if is_varying {
+                    DataType::Varchar(opt_len)
                 } else {
-                    DataType::Varchar(None)
+                    DataType::Char(opt_len.unwrap_or(1))
                 }
             }
+            "VARCHAR" | "VARYING" => DataType::Varchar(self.try_parse_type_len()),
+            "CHAR" | "NCHAR" => DataType::Char(self.try_parse_type_len().unwrap_or(1)),
+            "BPCHAR" => match self.try_parse_type_len() {
+                Some(len) => DataType::Char(len),
+                None => DataType::Text,
+            },
             "BOOLEAN" | "BOOL" => DataType::Boolean,
             "DATE" => DataType::Date,
-            "TIME" => DataType::Time,
-            "TIMESTAMP" | "TIMESTAMPTZ" => DataType::Timestamp,
+            "TIME" | "TIMETZ" => {
+                self.skip_optional_type_parens();
+                self.try_skip_time_zone_clause();
+                DataType::Time
+            }
+            "TIMESTAMPTZ" => {
+                self.skip_optional_type_parens();
+                DataType::Timestamptz
+            }
+            "TIMESTAMP" => {
+                self.skip_optional_type_parens();
+                if self.try_skip_time_zone_clause() == Some(true) {
+                    DataType::Timestamptz
+                } else {
+                    DataType::Timestamp
+                }
+            }
+            "INTERVAL" => DataType::Interval,
             "JSON" => DataType::Json,
             "JSONB" => DataType::Jsonb,
             "BYTEA" | "BLOB" => DataType::Bytea,
             "UUID" => DataType::Uuid,
             "NUMERIC" | "DECIMAL" => DataType::Numeric,
-            _ => return None,
+            "TSVECTOR" => DataType::TsVector,
+            "TSQUERY" => DataType::TsQuery,
+            "JSONPATH" => DataType::Jsonpath,
+            "INT4RANGE" => DataType::Int4Range,
+            "INT8RANGE" => DataType::Int8Range,
+            "NUMRANGE" => DataType::NumRange,
+            "TSRANGE" => DataType::TsRange,
+            "TSTZRANGE" => DataType::TstzRange,
+            "DATERANGE" => DataType::DateRange,
+            "INT4MULTIRANGE" => DataType::Int4Multirange,
+            "INT8MULTIRANGE" => DataType::Int8Multirange,
+            "NUMMULTIRANGE" => DataType::NumMultirange,
+            "TSMULTIRANGE" => DataType::TsMultirange,
+            "TSTZMULTIRANGE" => DataType::TstzMultirange,
+            "DATEMULTIRANGE" => DataType::DateMultirange,
+            "INET" => DataType::Inet,
+            "CIDR" => DataType::Cidr,
+            "MACADDR" => DataType::Macaddr,
+            "MACADDR8" => DataType::Macaddr8,
+            "OID" => DataType::Oid,
+            "REGCLASS" => DataType::RegClass,
+            "REGTYPE" => DataType::RegType,
+            "REGPROC" => DataType::RegProc,
+            "MONEY" => DataType::Money,
+            "PG_LSN" => DataType::PgLsn,
+            _ => {
+                (self.pos, self.line, self.col) = saved;
+                return None;
+            }
         };
 
         // A type modifier the engine does not model (`NUMERIC(10, 2)`,
         // `TIMESTAMP(3)`) is consumed whole, so it is not read as a default.
-        if self.rest().starts_with('(') {
-            if let Some(close) = self.rest().find(')') {
-                self.advance_bytes(close + 1);
-            }
+        self.skip_optional_type_parens();
+
+        // Trailing array suffix (`VARCHAR(64)[]`, `CHARACTER VARYING[]`, `DOUBLE PRECISION[]`)
+        self.skip_whitespace();
+        if self.rest().starts_with("[]") {
+            self.advance_bytes(2);
+            is_array = true;
         }
 
         // Handle array

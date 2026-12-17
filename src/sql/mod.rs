@@ -11,6 +11,7 @@ pub(crate) mod ai_fold;
 pub(crate) mod alter_column_plan; // ALTER TABLE … ALTER COLUMN forms and the 0A000 of forms with no plan
 pub mod branch_diff_functions; // hdb_branch_diff / _summary and MERGE BRANCH strategies
 pub mod classifier; // Single-pass zero-alloc SQL head keyword classifier
+pub mod collation; // Pure-Rust PG 18 / icu4x multi-level collations
 pub mod compiled; // RAG-native compiled query plan cache (idea 4)
 pub mod constraints;
 pub(crate) mod default_volatility; // Spec R5.2: a column DEFAULT's volatility, and its one evaluation rule
@@ -18,6 +19,7 @@ pub mod dict; // The system dictionary's foundation: producer context, identifie
 pub mod do_block; // `DO $$ … $$` pre-parse (both executor families)
 pub mod evaluator;
 pub mod executor;
+pub mod extensions;
 pub mod features;
 pub mod fts_eval;
 pub mod functions;
@@ -26,6 +28,7 @@ pub mod hybrid_search_fn;
 pub(crate) mod index_form_plan; // CREATE INDEX: multi-column keys, partial predicates, expression keys
 pub mod interpolate; // Shared `$`-placeholder scanner + SQL-literal renderer for routine bodies
 pub mod json_sql_std; // SQL:2023 / PG 18 SQL/JSON syntax & JSON_TABLE
+pub mod jsonpath; // RFC 9535 / SQL:2023 JSONPath extensions & syntax validation
 pub mod like_match; // v01.7: the one LIKE matcher of every route
 pub mod logical_plan;
 pub(crate) mod mv_destamp; // Materialized-view plans: derived-alias stamps rewritten away before persistence (GH#29 c3)
@@ -127,3 +130,6 @@ pub use explain_storage::{
     ColumnStorageReport, ColumnarReport, CompressionReport, IndexReport, StatisticsReport, StorageFeatureCollector,
     StorageFeatureReport, StorageModeDetails, ZoneMapEffectiveness, ZoneMapReport,
 };
+pub mod pg_ddl_exec;
+pub mod pg_eval_helpers;
+pub mod pg_frontend;

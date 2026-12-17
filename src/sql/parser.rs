@@ -486,6 +486,7 @@ impl Parser {
         // `trigger_syntax`. First, so no later rewrite reads a trigger body.
         let sql_triggers = crate::sql::trigger_syntax::preprocess(&sql_pipe_expanded)?;
         let sql_compat = crate::sql::sqlite_compat::translate(&sql_triggers)?;
+        let sql_pg_norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(&sql_compat);
 
         // HC4: `CREATE/ALTER/DROP USER` → `CREATE/ALTER/DROP ROLE`. sqlparser
         // 0.53 has no USER grammar in its CREATE/ALTER/DROP dispatch at all, so
@@ -493,7 +494,7 @@ impl Parser {
         // ("Expected: an object type after CREATE, found: USER") before the
         // planner ever saw it. PostgreSQL defines CREATE USER as CREATE ROLE …
         // LOGIN, which is exactly what this produces.
-        let sql_compat = Self::preprocess_user_to_role(sql_compat);
+        let sql_compat = Self::preprocess_user_to_role(sql_pg_norm.into_owned());
 
         // Preprocess to remove time-travel syntax for parsing
         let mut processed_sql = self.preprocess_time_travel_sql(&sql_compat);
@@ -574,6 +575,8 @@ impl Parser {
         // this pass; stripping the clause lets the child table create with
         // its own explicitly-listed columns, the pragmatic compatibility win.
         processed_sql = Self::preprocess_strip_inherits(&processed_sql);
+        let (stripped_dml_only, _) = Self::strip_dml_only_clause(&processed_sql);
+        processed_sql = stripped_dml_only;
 
         // Move a TRAILING `CREATE MATERIALIZED VIEW … AS <query> WITH (opts)` clause
         // to the pre-`AS` position sqlparser reads. Without this the documented
@@ -586,7 +589,40 @@ impl Parser {
         // sqlparser 0.53 has no grammar for it, so the documented PostgreSQL
         // spelling is a hard parse error otherwise. The planner recovers the
         // intent from the ORIGINAL text (`extract_ctas_with_no_data`).
-        processed_sql = Self::preprocess_ctas_with_data(&processed_sql);
+        let trimmed_end = processed_sql.trim();
+        let bytes = trimmed_end.as_bytes();
+        let b0 = bytes.first().map(u8::to_ascii_uppercase);
+        let is_drop = crate::starts_with_icase(trimmed_end, "DROP");
+        let may_wrap = bytes.starts_with(b"--")
+            || bytes.starts_with(b"/*")
+            || trimmed_end.strip_suffix(';').unwrap_or(trimmed_end).contains(';');
+        if may_wrap || matches!(b0, Some(b'C')) {
+            processed_sql = Self::preprocess_ctas_with_data(&processed_sql);
+            if let std::borrow::Cow::Owned(rewritten) =
+                Self::preprocess_create_database_with(&processed_sql)
+            {
+                processed_sql = rewritten;
+            }
+        }
+        if may_wrap || matches!(b0, Some(b'C' | b'A')) {
+            if let std::borrow::Cow::Owned(rewritten) =
+                Self::preprocess_role_connection_limit(&processed_sql)
+            {
+                processed_sql = rewritten;
+            }
+            if let std::borrow::Cow::Owned(rewritten) =
+                Self::preprocess_fk_match_clause(&processed_sql)
+            {
+                processed_sql = rewritten;
+            }
+        }
+        if may_wrap || is_drop {
+            if let std::borrow::Cow::Owned(rewritten) =
+                Self::preprocess_drop_routine(&processed_sql)
+            {
+                processed_sql = rewritten;
+            }
+        }
 
         // `FROM ONLY t` / `JOIN ONLY t`: the grammar reads `ONLY` as the table
         // and `t` as its alias. Take the `ONLY` out and mark the reference, so
@@ -615,13 +651,46 @@ impl Parser {
         // masked. That link is also the only one that injects a placeholder
         // into the text, so it is flagged and the placeholder is erased from
         // the AST right here, before anything outside `parse` can see it.
+        #[cfg(feature = "pg18-parser")]
+        if super::pg_frontend::ddl::is_eager_pg_ddl(&processed_sql) {
+            if let Some(statements) = super::pg_frontend::ddl::try_parse_pg_ddl(&processed_sql)? {
+                return Ok(statements);
+            }
+        }
+
+        // Work around sqlparser-0.53's PostgreSqlDialect `?` tokenizer bug
+        // (consume_and_return eats the trailing `-`/`#`/`|` of `?-`, `?#`, `?||`).
+        #[cfg(feature = "pg18-parser")]
+        let processed_sql = if processed_sql.contains("?-")
+            || processed_sql.contains("?#")
+            || processed_sql.contains("?||")
+        {
+            super::pg_frontend::pratt::rewrite_pg_syntax_for_compat(&processed_sql).unwrap_or(processed_sql)
+        } else {
+            processed_sql
+        };
+
         let mut statements = match SqlParser::parse_sql(&self.dialect, &processed_sql) {
             Ok(statements) => statements,
             Err(orig_err) => {
                 if let (_, Some(Err(shard_err))) = crate::shard::ddl::extract_create_shard_clause(&processed_sql) {
                     return Err(shard_err);
                 }
+                #[cfg(feature = "pg18-parser")]
+                if let Some(statements) = super::pg_frontend::ddl::try_parse_pg_ddl(&processed_sql)? {
+                    return Ok(statements);
+                }
                 let orig_msg = format!("Failed to parse SQL: {}", orig_err);
+                let pg_pratt_rewrite = || -> Option<String> {
+                    #[cfg(feature = "pg18-parser")]
+                    {
+                        super::pg_frontend::pratt::rewrite_pg_syntax_for_compat(&processed_sql)
+                    }
+                    #[cfg(not(feature = "pg18-parser"))]
+                    {
+                        None
+                    }
+                };
                 let rewritten = Self::rewrite_partition_syntax(&processed_sql)
                     .or_else(|| Self::rewrite_delete_returning(&processed_sql))
                     .or_else(|| Self::rewrite_drop_index_on(&processed_sql))
@@ -632,6 +701,7 @@ impl Parser {
                     .or_else(|| crate::generated_columns::rewrite_virtual(&processed_sql))
                     .or_else(|| super::quantified::rewrite_like_all(&processed_sql))
                     .or_else(|| super::table_func_args::rewrite_colon_assign_named_args(&processed_sql))
+                    .or_else(pg_pratt_rewrite)
                     .map(|s| (s, false))
                     .or_else(|| Self::rewrite_fk_default_referenced_columns(&processed_sql).map(|s| (s, true)));
                 match rewritten {
@@ -2186,41 +2256,49 @@ impl Parser {
         if raw_name.is_empty() {
             return Err(Error::query_execution("ALTER SEQUENCE requires a sequence name"));
         }
-        let name = crate::sql::Planner::normalize_dotted_name(&raw_name);
+        let normalized = crate::sql::Planner::normalize_dotted_name(&raw_name);
+        let name = if let Some((schema, bare)) = normalized.split_once('.') {
+            if schema != "information_schema" {
+                bare.to_string()
+            } else {
+                normalized
+            }
+        } else {
+            normalized
+        };
 
         // Scan the action tail. Each entry: (kind, whole-clause matcher).
         // RESTART/START/AS/OWNED BY/CACHE/INCREMENT/MIN/MAX/CYCLE.
         static CLAUSES: OnceLock<Vec<(SeqClauseKind, Regex)>> = OnceLock::new();
-        let clauses =
-            CLAUSES.get_or_init(|| {
-                use SeqClauseKind::*;
-                vec![
+        let clauses = CLAUSES.get_or_init(|| {
+            use SeqClauseKind::*;
+            [
                 // RESTART must be tried before START so "RESTART" isn't seen as
                 // a bare token; the `RESTART\b` alternative (no value) is last
                 // in the alternation so `RESTART WITH n` wins greedily.
                 (
                     Restart,
-                    Regex::new(r"(?i)\bRESTART(?:\s+WITH)?\s+[+-]?\d+|\bRESTART\b").unwrap(),
+                    r"(?i)\bRESTART(?:\s+WITH)?\s+[+-]?\d+|\bRESTART\b",
                 ),
-                (Increment, Regex::new(r"(?i)\bINCREMENT(?:\s+BY)?\s+[+-]?\d+").unwrap()),
-                (MinValue, Regex::new(r"(?i)\bNO\s+MINVALUE|\bMINVALUE\s+[+-]?\d+").unwrap()),
-                (MaxValue, Regex::new(r"(?i)\bNO\s+MAXVALUE|\bMAXVALUE\s+[+-]?\d+").unwrap()),
-                (Cache, Regex::new(r"(?i)\bCACHE\s+[+-]?\d+").unwrap()),
-                (Cycle, Regex::new(r"(?i)\bNO\s+CYCLE|\bCYCLE\b").unwrap()),
-                (Start, Regex::new(r"(?i)\bSTART(?:\s+WITH)?\s+[+-]?\d+").unwrap()),
+                (Increment, r"(?i)\bINCREMENT(?:\s+BY)?\s+[+-]?\d+"),
+                (MinValue, r"(?i)\bNO\s+MINVALUE|\bMINVALUE\s+[+-]?\d+"),
+                (MaxValue, r"(?i)\bNO\s+MAXVALUE|\bMAXVALUE\s+[+-]?\d+"),
+                (Cache, r"(?i)\bCACHE\s+[+-]?\d+"),
+                (Cycle, r"(?i)\bNO\s+CYCLE|\bCYCLE\b"),
+                (Start, r"(?i)\bSTART(?:\s+WITH)?\s+[+-]?\d+"),
                 (
                     As,
-                    Regex::new(r"(?i)\bAS\s+(?:SMALLINT|INTEGER|INT|BIGINT|INT2|INT4|INT8)\b").unwrap(),
+                    r"(?i)\bAS\s+(?:SMALLINT|INTEGER|INT|BIGINT|INT2|INT4|INT8)\b",
                 ),
                 (
                     OwnedBy,
-                    Regex::new(
-                        r#"(?i)\bOWNED\s+BY\s+(?:NONE|(?:"[^"]+"|[A-Za-z_][\w$]*)(?:\.(?:"[^"]+"|[A-Za-z_][\w$]*))*)"#,
-                    )
-                    .unwrap(),
+                    r#"(?i)\bOWNED\s+BY\s+(?:NONE|(?:"[^"]+"|[A-Za-z_][\w$]*)(?:\.(?:"[^"]+"|[A-Za-z_][\w$]*))*)"#,
                 ),
             ]
-            });
+            .into_iter()
+            .filter_map(|(kind, pat)| Regex::new(pat).ok().map(|re| (kind, re)))
+            .collect()
+        });
 
         let mut remaining = after_name.to_string();
         let mut action = AlterSequenceAction {
@@ -2548,25 +2626,25 @@ impl Parser {
         // owned_by AST fields.
         static CLAUSES: OnceLock<Vec<(usize, Regex)>> = OnceLock::new();
         let clauses = CLAUSES.get_or_init(|| {
-            vec![
+            [
                 (
                     0usize,
-                    Regex::new(r"(?i)\bAS\s+(?:SMALLINT|INTEGER|INT|BIGINT|INT2|INT4|INT8)\b").unwrap(),
+                    r"(?i)\bAS\s+(?:SMALLINT|INTEGER|INT|BIGINT|INT2|INT4|INT8)\b",
                 ),
-                (1, Regex::new(r"(?i)\bINCREMENT(?:\s+BY)?\s+[+-]?\d+").unwrap()),
-                (2, Regex::new(r"(?i)\b(?:NO\s+MINVALUE|MINVALUE\s+[+-]?\d+)").unwrap()),
-                (3, Regex::new(r"(?i)\b(?:NO\s+MAXVALUE|MAXVALUE\s+[+-]?\d+)").unwrap()),
-                (4, Regex::new(r"(?i)\bSTART(?:\s+WITH)?\s+[+-]?\d+").unwrap()),
-                (5, Regex::new(r"(?i)\bCACHE\s+[+-]?\d+").unwrap()),
-                (6, Regex::new(r"(?i)\b(?:NO\s+CYCLE|CYCLE)\b").unwrap()),
+                (1, r"(?i)\bINCREMENT(?:\s+BY)?\s+[+-]?\d+"),
+                (2, r"(?i)\b(?:NO\s+MINVALUE|MINVALUE\s+[+-]?\d+)"),
+                (3, r"(?i)\b(?:NO\s+MAXVALUE|MAXVALUE\s+[+-]?\d+)"),
+                (4, r"(?i)\bSTART(?:\s+WITH)?\s+[+-]?\d+"),
+                (5, r"(?i)\bCACHE\s+[+-]?\d+"),
+                (6, r"(?i)\b(?:NO\s+CYCLE|CYCLE)\b"),
                 (
                     7,
-                    Regex::new(
-                        r#"(?i)\bOWNED\s+BY\s+(?:NONE|(?:"[^"]+"|[A-Za-z_][\w$]*)(?:\.(?:"[^"]+"|[A-Za-z_][\w$]*))*)"#,
-                    )
-                    .unwrap(),
+                    r#"(?i)\bOWNED\s+BY\s+(?:NONE|(?:"[^"]+"|[A-Za-z_][\w$]*)(?:\.(?:"[^"]+"|[A-Za-z_][\w$]*))*)"#,
                 ),
             ]
+            .into_iter()
+            .filter_map(|(rank, pat)| Regex::new(pat).ok().map(|re| (rank, re)))
+            .collect()
         });
 
         let mut remaining = tail.to_string();
@@ -3150,6 +3228,24 @@ impl Parser {
 
         let rewrite_unquoted = |span: &str, out: &mut String| {
             let replaced = re.replace_all(span, |caps: &regex::Captures<'_>| {
+                let whole = caps.get(0).map_or("", |m| m.as_str());
+                let tail = caps
+                    .get(0)
+                    .and_then(|m| span.get(m.end()..))
+                    .unwrap_or("")
+                    .trim_start();
+                let tail_word = tail
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or("");
+                if whole.to_ascii_uppercase().contains("UNIQUE")
+                    || matches!(
+                        tail_word.to_ascii_uppercase().as_str(),
+                        "VALUE" | "ARRAY" | "OBJECT" | "SCALAR"
+                    )
+                {
+                    return whole.to_string();
+                }
                 let operand = &caps[1];
                 if caps.get(2).is_some() {
                     format!("(NOT json_valid({operand}))")
@@ -3297,36 +3393,119 @@ impl Parser {
     /// statement that actually contains those letters does any byte-walk
     /// work. This runs only at parse time (once per statement, alongside the
     /// sibling preprocessors).
-    pub fn preprocess_strip_inherits(sql: &str) -> String {
-        // Gate strictly to `CREATE TABLE`, matching the sibling
-        // preprocess_strip_trailing_commas. This is where INHERITS lives and
-        // -- critically -- it excludes CREATE FUNCTION / PROCEDURE / TRIGGER,
-        // whose dollar-quoted bodies this ' / "-only quote walk does not
-        // track. UNLOGGED / TEMP table variants are not covered (the same
-        // deliberate tradeoff the sibling makes); the corpus INHERITS cases
-        // are all plain CREATE TABLE.
+    /// Scans `CREATE TABLE ... INHERITS (parent, ...)` and returns byte offsets
+    /// `(left_ws_start, close_paren_idx, open_paren_idx)` if present.
+    fn find_inherits_paren_span(sql: &str) -> Option<(usize, usize, usize)> {
         if !crate::starts_with_icase(sql.trim_start(), "CREATE TABLE") {
-            return sql.to_string();
+            return None;
         }
-        // The keyword must be literally present before any byte walk.
         if !sql.to_ascii_uppercase().contains("INHERITS") {
-            return sql.to_string();
+            return None;
         }
 
         let bytes = sql.as_bytes();
-        let n = bytes.len();
+        let len = bytes.len();
+        let mut idx = 0usize;
+        while idx < len {
+            let cur_byte = *bytes.get(idx)?;
+            if cur_byte == b'\'' || cur_byte == b'"' {
+                let quote = cur_byte;
+                idx += 1;
+                while idx < len {
+                    if bytes.get(idx).copied() == Some(quote) {
+                        idx += 1;
+                        if bytes.get(idx).copied() == Some(quote) {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+
+            if (cur_byte == b'I' || cur_byte == b'i')
+                && bytes
+                    .get(idx..idx.saturating_add(8))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"INHERITS"))
+                && (idx == 0
+                    || !bytes
+                        .get(idx - 1)
+                        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_'))
+            {
+                let after = idx + 8;
+                let right_boundary_ok = !bytes
+                    .get(after)
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
+                if right_boundary_ok {
+                    let mut open_pos = after;
+                    while bytes.get(open_pos).is_some_and(u8::is_ascii_whitespace) {
+                        open_pos += 1;
+                    }
+                    if bytes.get(open_pos) == Some(&b'(') {
+                        let mut depth = 0usize;
+                        let mut scan = open_pos;
+                        while let Some(&ck) = bytes.get(scan) {
+                            if ck == b'\'' || ck == b'"' {
+                                let inner_quote = ck;
+                                scan += 1;
+                                while let Some(&qb) = bytes.get(scan) {
+                                    if qb == inner_quote {
+                                        scan += 1;
+                                        if bytes.get(scan) == Some(&inner_quote) {
+                                            scan += 1;
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                    scan += 1;
+                                }
+                                continue;
+                            }
+                            if ck == b'(' {
+                                depth += 1;
+                            } else if ck == b')' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    let mut left = idx;
+                                    while left > 0 && bytes.get(left - 1).is_some_and(u8::is_ascii_whitespace) {
+                                        left -= 1;
+                                    }
+                                    return Some((left, scan, open_pos));
+                                }
+                            }
+                            scan += 1;
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Extract normalized parent table names from a PostgreSQL `INHERITS (p1, ...)`
+    /// clause on a `CREATE TABLE` statement, preserving schema qualifiers.
+    pub fn extract_inherits_parents(sql: &str) -> Vec<String> {
+        let Some((_, close, open)) = Self::find_inherits_paren_span(sql) else {
+            return Vec::new();
+        };
+        let Some(inner) = sql.get(open + 1..close) else {
+            return Vec::new();
+        };
+        let mut parents = Vec::new();
+        let bytes = inner.as_bytes();
+        let mut start = 0usize;
         let mut i = 0usize;
-        while i < n {
-            let c = bytes[i];
-            // Copy single-quoted string literals / double-quoted identifiers
-            // verbatim (a doubled quote is an escape: stay in the literal).
-            if c == b'\'' || c == b'"' {
-                let quote = c;
+        while i <= bytes.len() {
+            let at_end = i == bytes.len();
+            if !at_end && bytes.get(i) == Some(&b'"') {
                 i += 1;
-                while i < n {
-                    if bytes[i] == quote {
+                while i < bytes.len() {
+                    if bytes.get(i) == Some(&b'"') {
                         i += 1;
-                        if i < n && bytes[i] == quote {
+                        if bytes.get(i) == Some(&b'"') {
                             i += 1;
                             continue;
                         }
@@ -3336,84 +3515,193 @@ impl Parser {
                 }
                 continue;
             }
-
-            // A standalone INHERITS keyword (case-insensitive) with a left
-            // word boundary, immediately followed (after optional whitespace)
-            // by '('.
-            if (c == b'I' || c == b'i')
-                && bytes
-                    .get(i..i.saturating_add(8))
-                    .is_some_and(|s| s.eq_ignore_ascii_case(b"INHERITS"))
-                && (i == 0
-                    || !bytes
-                        .get(i - 1)
-                        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_'))
-            {
-                let after = i + 8;
-                let right_boundary_ok = !bytes
-                    .get(after)
-                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
-                if right_boundary_ok {
-                    let mut j = after;
-                    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-                        j += 1;
-                    }
-                    if bytes.get(j) == Some(&b'(') {
-                        // Balance to the matching ')', skipping quoted spans.
-                        // depth is 0 only before the opening paren is counted,
-                        // which is the first byte examined here, so the ')'
-                        // decrement can never underflow.
-                        let mut depth = 0usize;
-                        let mut k = j;
-                        let mut close = None;
-                        while let Some(&ck) = bytes.get(k) {
-                            if ck == b'\'' || ck == b'"' {
-                                let q = ck;
-                                k += 1;
-                                while let Some(&qb) = bytes.get(k) {
-                                    if qb == q {
-                                        k += 1;
-                                        if bytes.get(k) == Some(&q) {
-                                            k += 1;
-                                            continue;
-                                        }
-                                        break;
-                                    }
-                                    k += 1;
-                                }
-                                continue;
+            if at_end || bytes.get(i) == Some(&b',') {
+                let raw = inner.get(start..i).unwrap_or_default().trim();
+                if !raw.is_empty() {
+                    let norm = raw
+                        .split('.')
+                        .map(|seg| {
+                            let seg = seg.trim();
+                            if seg.starts_with('"') && seg.ends_with('"') && seg.len() >= 2 {
+                                seg.get(1..seg.len() - 1)
+                                    .unwrap_or_default()
+                                    .replace("\"\"", "\"")
+                            } else {
+                                seg.to_ascii_lowercase()
                             }
-                            if ck == b'(' {
-                                depth += 1;
-                            } else if ck == b')' {
-                                depth -= 1;
-                                if depth == 0 {
-                                    close = Some(k);
-                                    break;
-                                }
-                            }
-                            k += 1;
-                        }
-                        if let Some(close) = close {
-                            // Also drop the whitespace run immediately before
-                            // INHERITS so `) INHERITS (p)` collapses to `)`.
-                            let mut left = i;
-                            while left > 0 && bytes.get(left - 1).is_some_and(u8::is_ascii_whitespace) {
-                                left -= 1;
-                            }
-                            if let (Some(prefix), Some(suffix)) = (sql.get(..left), sql.get(close + 1..)) {
-                                let mut out = String::with_capacity(n);
-                                out.push_str(prefix);
-                                out.push_str(suffix);
-                                return out;
-                            }
-                        }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    if !norm.is_empty() {
+                        parents.push(norm);
                     }
                 }
+                start = i + 1;
             }
             i += 1;
         }
+        parents
+    }
+
+    pub fn preprocess_strip_inherits(sql: &str) -> String {
+        let Some((left, close, _)) = Self::find_inherits_paren_span(sql) else {
+            return sql.to_string();
+        };
+        if let (Some(prefix), Some(suffix)) = (sql.get(..left), sql.get(close + 1..)) {
+            let mut out = String::with_capacity(sql.len());
+            out.push_str(prefix);
+            out.push_str(suffix);
+            return out;
+        }
         sql.to_string()
+    }
+
+    fn skip_ws_and_comments(bytes: &[u8], mut idx: usize) -> usize {
+        while let Some(&byte) = bytes.get(idx) {
+            if byte.is_ascii_whitespace() {
+                idx += 1;
+                continue;
+            }
+            if byte == b'-' && bytes.get(idx + 1) == Some(&b'-') {
+                idx += 2;
+                while bytes.get(idx).is_some_and(|&cur| cur != b'\n') {
+                    idx += 1;
+                }
+                continue;
+            }
+            if byte == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+                idx += 2;
+                while let Some(&cur) = bytes.get(idx) {
+                    if cur == b'*' && bytes.get(idx + 1) == Some(&b'/') {
+                        idx += 2;
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        idx
+    }
+
+    fn match_keyword_ci(bytes: &[u8], pos: usize, kw: &[u8]) -> Option<usize> {
+        let end = pos + kw.len();
+        let slice = bytes.get(pos..end)?;
+        if !slice.eq_ignore_ascii_case(kw) {
+            return None;
+        }
+        if let Some(prev_pos) = pos.checked_sub(1) {
+            if let Some(&prev) = bytes.get(prev_pos) {
+                if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
+                    return None;
+                }
+            }
+        }
+        if let Some(&next) = bytes.get(end) {
+            if next.is_ascii_alphanumeric() || next == b'_' || next == b'$' {
+                return None;
+            }
+        }
+        Some(end)
+    }
+
+    /// Strips a PostgreSQL `ONLY` target modifier from top-level `UPDATE ONLY <table>`
+    /// or `DELETE FROM ONLY <table>` statements so `sqlparser` accepts them while the
+    /// planner still records `only = true` from `original_sql`. Returns `(rewritten, had_only)`.
+    pub fn strip_dml_only_clause(sql: &str) -> (String, bool) {
+        let bytes = sql.as_bytes();
+        let mut idx = Self::skip_ws_and_comments(bytes, 0);
+        if let Some(after_explain) = Self::match_keyword_ci(bytes, idx, b"EXPLAIN") {
+            idx = Self::skip_ws_and_comments(bytes, after_explain);
+            if bytes.get(idx) == Some(&b'(') {
+                let mut depth = 1usize;
+                idx += 1;
+                while depth > 0 {
+                    let Some(&byte) = bytes.get(idx) else {
+                        break;
+                    };
+                    match byte {
+                        b'\'' => {
+                            idx += 1;
+                            while let Some(&qbyte) = bytes.get(idx) {
+                                idx += 1;
+                                if qbyte == b'\'' {
+                                    if bytes.get(idx) == Some(&b'\'') {
+                                        idx += 1;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        b'(' => {
+                            depth += 1;
+                            idx += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            idx += 1;
+                        }
+                        _ => idx += 1,
+                    }
+                }
+                idx = Self::skip_ws_and_comments(bytes, idx);
+            } else {
+                while let Some(next_idx) = Self::match_keyword_ci(bytes, idx, b"ANALYZE")
+                    .or_else(|| Self::match_keyword_ci(bytes, idx, b"ANALYSE"))
+                    .or_else(|| Self::match_keyword_ci(bytes, idx, b"VERBOSE"))
+                {
+                    idx = Self::skip_ws_and_comments(bytes, next_idx);
+                }
+            }
+        }
+
+        let after_head = if let Some(after_upd) = Self::match_keyword_ci(bytes, idx, b"UPDATE") {
+            Self::skip_ws_and_comments(bytes, after_upd)
+        } else if let Some(after_del) = Self::match_keyword_ci(bytes, idx, b"DELETE") {
+            let after_ws = Self::skip_ws_and_comments(bytes, after_del);
+            if let Some(after_from) = Self::match_keyword_ci(bytes, after_ws, b"FROM") {
+                Self::skip_ws_and_comments(bytes, after_from)
+            } else {
+                return (sql.to_string(), false);
+            }
+        } else {
+            return (sql.to_string(), false);
+        };
+
+        let Some(after_only) = Self::match_keyword_ci(bytes, after_head, b"ONLY") else {
+            return (sql.to_string(), false);
+        };
+        let target_start = Self::skip_ws_and_comments(bytes, after_only);
+        if target_start == after_only {
+            return (sql.to_string(), false);
+        }
+        // Refuse stripping if ONLY was actually a table named "only" followed by SET/WHERE/USING/RETURNING.
+        if Self::match_keyword_ci(bytes, target_start, b"SET").is_some()
+            || Self::match_keyword_ci(bytes, target_start, b"WHERE").is_some()
+            || Self::match_keyword_ci(bytes, target_start, b"USING").is_some()
+            || Self::match_keyword_ci(bytes, target_start, b"RETURNING").is_some()
+            || Self::match_keyword_ci(bytes, target_start, b"AS").is_some()
+        {
+            return (sql.to_string(), false);
+        }
+
+        if let (Some(prefix), Some(suffix)) = (sql.get(..after_head), sql.get(target_start..)) {
+            let mut out = String::with_capacity(sql.len());
+            out.push_str(prefix);
+            if !prefix.bytes().last().is_some_and(|b| b.is_ascii_whitespace()) {
+                out.push(' ');
+            }
+            out.push_str(suffix);
+            return (out, true);
+        }
+        (sql.to_string(), false)
+    }
+
+    /// Returns true if top-level `UPDATE ONLY <table>` or `DELETE FROM ONLY <table>` is present.
+    pub fn has_dml_only(sql: &str) -> bool {
+        Self::strip_dml_only_clause(sql).1
     }
 
     /// Stage-0 partitioning fallback (invoked by [`Parser::parse`] ONLY after
@@ -5159,6 +5447,376 @@ impl Parser {
         }
 
         Ok((node_id, alias))
+    }
+
+    fn contains_kw_icase(sql: &str, kw: &[u8]) -> bool {
+        if kw.is_empty() || sql.len() < kw.len() {
+            return false;
+        }
+        sql.as_bytes().windows(kw.len()).any(|w| w.eq_ignore_ascii_case(kw))
+    }
+
+    /// Rewrite `CONNECTION LIMIT [=] -1` on `CREATE`/`ALTER` `ROLE`/`USER` to
+    /// `CONNECTION LIMIT 99999999999999999999` because `sqlparser 0.53` requires
+    /// an unsigned numeric literal token on `CONNECTION LIMIT`.
+    #[allow(clippy::indexing_slicing)]
+    fn preprocess_role_connection_limit(sql: &str) -> std::borrow::Cow<'_, str> {
+        if !sql.contains('-')
+            || !(Self::contains_kw_icase(sql, b"ROLE") || Self::contains_kw_icase(sql, b"USER"))
+            || !Self::contains_kw_phrase(sql, b"CONNECTION LIMIT")
+        {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        let bytes = sql.as_bytes();
+        let n = bytes.len();
+        let skip_ws = |mut k: usize| {
+            while k < n && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            k
+        };
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+        let mut out = String::with_capacity(n + 16);
+        let mut copied = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            let b = bytes[i];
+            if b == b'\'' || b == b'"' {
+                i = Self::skip_quoted_span(bytes, i);
+                continue;
+            }
+            if b == b'$' {
+                if let Some(after) = Self::skip_dollar_quoted(bytes, i) {
+                    i = after;
+                    continue;
+                }
+            }
+            if Self::kw_at(bytes, i, b"CONNECTION") {
+                let k1 = skip_ws(i + b"CONNECTION".len());
+                if Self::kw_at(bytes, k1, b"LIMIT") {
+                    let mut k2 = skip_ws(k1 + b"LIMIT".len());
+                    if k2 < n && bytes[k2] == b'=' {
+                        k2 = skip_ws(k2 + 1);
+                    }
+                    if k2 + 1 < n
+                        && bytes[k2] == b'-'
+                        && bytes[k2 + 1] == b'1'
+                        && (k2 + 2 >= n || !is_ident(bytes[k2 + 2]))
+                    {
+                        out.push_str(&sql[copied..i]);
+                        out.push_str("CONNECTION LIMIT 99999999999999999999");
+                        copied = k2 + 2;
+                        i = copied;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if copied == 0 {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        out.push_str(&sql[copied..]);
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Map PostgreSQL `DROP ROUTINE [IF EXISTS] ...` to `DROP FUNCTION ...`.
+    #[allow(clippy::indexing_slicing)]
+    fn preprocess_drop_routine(sql: &str) -> std::borrow::Cow<'_, str> {
+        if !Self::contains_kw_phrase(sql, b"DROP ROUTINE") {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        let bytes = sql.as_bytes();
+        let n = bytes.len();
+        let mut out = String::with_capacity(n);
+        let mut copied = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            let b = bytes[i];
+            if b == b'\'' || b == b'"' {
+                i = Self::skip_quoted_span(bytes, i);
+                continue;
+            }
+            if b == b'$' {
+                if let Some(after) = Self::skip_dollar_quoted(bytes, i) {
+                    i = after;
+                    continue;
+                }
+            }
+            if Self::kw_at(bytes, i, b"DROP") {
+                let mut k = i + b"DROP".len();
+                while k < n && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k > i + b"DROP".len() && Self::kw_at(bytes, k, b"ROUTINE") {
+                    out.push_str(&sql[copied..k]);
+                    out.push_str("FUNCTION");
+                    copied = k + b"ROUTINE".len();
+                    i = copied;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if copied == 0 {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        out.push_str(&sql[copied..]);
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Strip PostgreSQL FK `MATCH FULL | MATCH SIMPLE | MATCH PARTIAL` after
+    /// `REFERENCES <table>[(cols)]` in `CREATE TABLE` / `ALTER TABLE`.
+    #[allow(clippy::indexing_slicing)]
+    fn preprocess_fk_match_clause(sql: &str) -> std::borrow::Cow<'_, str> {
+        if !Self::contains_kw_icase(sql, b"REFERENCES") || !Self::contains_kw_icase(sql, b"MATCH") {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        if !(Self::contains_kw_icase(sql, b"CREATE") || Self::contains_kw_icase(sql, b"ALTER")) {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        let bytes = sql.as_bytes();
+        let n = bytes.len();
+        let skip_ws = |mut k: usize| {
+            while k < n && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            k
+        };
+        let mut out = String::with_capacity(n);
+        let mut copied = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            let b = bytes[i];
+            if b == b'\'' || b == b'"' {
+                i = Self::skip_quoted_span(bytes, i);
+                continue;
+            }
+            if b == b'$' {
+                if let Some(after) = Self::skip_dollar_quoted(bytes, i) {
+                    i = after;
+                    continue;
+                }
+            }
+            if Self::kw_at(bytes, i, b"REFERENCES") {
+                let name_start = skip_ws(i + b"REFERENCES".len());
+                if name_start > i + b"REFERENCES".len() {
+                    if let Some(name_end) = Self::object_name_end(bytes, name_start) {
+                        let mut after_ref = skip_ws(name_end);
+                        if after_ref < n && bytes[after_ref] == b'(' {
+                            if let Some(close) = Self::matching_paren_bytes(bytes, after_ref) {
+                                after_ref = skip_ws(close + 1);
+                            }
+                        }
+                        if Self::kw_at(bytes, after_ref, b"MATCH") {
+                            let mode_start = skip_ws(after_ref + b"MATCH".len());
+                            let mode_len = if Self::kw_at(bytes, mode_start, b"FULL") {
+                                Some(4)
+                            } else if Self::kw_at(bytes, mode_start, b"SIMPLE") {
+                                Some(6)
+                            } else if Self::kw_at(bytes, mode_start, b"PARTIAL") {
+                                Some(7)
+                            } else {
+                                None
+                            };
+                            if let Some(mlen) = mode_len {
+                                out.push_str(&sql[copied..after_ref]);
+                                // Ensure whitespace separation if MATCH wasn't preceded by whitespace.
+                                if !sql[..after_ref].ends_with(char::is_whitespace) {
+                                    out.push(' ');
+                                }
+                                copied = mode_start + mlen;
+                                i = copied;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if copied == 0 {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        out.push_str(&sql[copied..]);
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Normalize PostgreSQL `CREATE DATABASE <name> WITH OWNER ... ENCODING ...
+    /// TABLESPACE ... CONNECTION LIMIT ...` into `CREATE DATABASE <name>` when all
+    /// trailing clauses are recognized PostgreSQL CREATE DATABASE options.
+    #[allow(clippy::indexing_slicing)]
+    fn preprocess_create_database_with(sql: &str) -> std::borrow::Cow<'_, str> {
+        if !Self::contains_kw_phrase(sql, b"CREATE DATABASE") {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        let toks = crate::sql::sql_scan::tokens(sql);
+        let mut stmts = Vec::new();
+        let mut start = 0usize;
+        for tok in &toks {
+            if tok.depth == 0 && tok.is_punct(sql, ';') {
+                if let Some(piece) = sql.get(start..tok.start) {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        stmts.push(trimmed);
+                    }
+                }
+                start = tok.end;
+            }
+        }
+        if let Some(tail) = sql.get(start..) {
+            let trimmed = tail.trim();
+            if !trimmed.is_empty() {
+                stmts.push(trimmed);
+            }
+        }
+        if stmts.is_empty() {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        let mut changed = false;
+        let mut rebuilt = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            if let Some(simplified) = Self::simplify_create_database_stmt(stmt) {
+                changed = true;
+                rebuilt.push(simplified);
+            } else {
+                rebuilt.push(stmt.to_string());
+            }
+        }
+        if changed {
+            std::borrow::Cow::Owned(rebuilt.join("; "))
+        } else {
+            std::borrow::Cow::Borrowed(sql)
+        }
+    }
+
+    #[allow(clippy::indexing_slicing)]
+    fn simplify_create_database_stmt(stmt: &str) -> Option<String> {
+        let trimmed = stmt.trim();
+        let bytes = trimmed.as_bytes();
+        let n = bytes.len();
+        let skip_ws = |mut k: usize| {
+            while k < n && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            k
+        };
+        if !Self::kw_at(bytes, 0, b"CREATE") {
+            return None;
+        }
+        let mut k = skip_ws(b"CREATE".len());
+        if !Self::kw_at(bytes, k, b"DATABASE") {
+            return None;
+        }
+        k = skip_ws(k + b"DATABASE".len());
+        if Self::kw_at(bytes, k, b"BRANCH") {
+            return None;
+        }
+        let mut prefix = String::from("CREATE DATABASE ");
+        if Self::kw_at(bytes, k, b"IF") {
+            let k_not = skip_ws(k + 2);
+            if Self::kw_at(bytes, k_not, b"NOT") {
+                let k_ex = skip_ws(k_not + 3);
+                if Self::kw_at(bytes, k_ex, b"EXISTS") {
+                    prefix.push_str("IF NOT EXISTS ");
+                    k = skip_ws(k_ex + 6);
+                }
+            }
+        }
+        let name_end = Self::object_name_end(bytes, k)?;
+        let db_name = &trimmed[k..name_end];
+        if db_name.eq_ignore_ascii_case("BRANCH") {
+            return None;
+        }
+        let tail = trimmed[name_end..].trim();
+        if tail.is_empty() {
+            return None;
+        }
+        // Validate every trailing option is a legitimate PG CREATE DATABASE clause.
+        let mut pos = skip_ws(name_end);
+        if Self::kw_at(bytes, pos, b"WITH") {
+            pos = skip_ws(pos + 4);
+        }
+        const VALID_DB_OPTS: &[&[u8]] = &[
+            b"OWNER",
+            b"TEMPLATE",
+            b"ENCODING",
+            b"STRATEGY",
+            b"LC_COLLATE",
+            b"LC_CTYPE",
+            b"BUILTIN_LOCALE",
+            b"ICU_LOCALE",
+            b"ICU_RULES",
+            b"LOCALE_PROVIDER",
+            b"LOCALE",
+            b"TABLESPACE",
+            b"ALLOW_CONNECTIONS",
+            b"IS_TEMPLATE",
+            b"OID",
+        ];
+        while pos < n {
+            if Self::kw_at(bytes, pos, b"CONNECTION") {
+                pos = skip_ws(pos + b"CONNECTION".len());
+                if !Self::kw_at(bytes, pos, b"LIMIT") {
+                    return None;
+                }
+                pos = skip_ws(pos + b"LIMIT".len());
+            } else {
+                let kw = VALID_DB_OPTS.iter().find(|kw| Self::kw_at(bytes, pos, kw))?;
+                pos = skip_ws(pos + kw.len());
+            }
+            if pos < n && bytes[pos] == b'=' {
+                pos = skip_ws(pos + 1);
+            }
+            if pos >= n {
+                return None;
+            }
+            if bytes[pos] == b'\'' || bytes[pos] == b'"' {
+                pos = Self::skip_quoted_span(bytes, pos);
+            } else {
+                if bytes[pos] == b'-' {
+                    pos += 1;
+                }
+                let start_v = pos;
+                while pos < n && !bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos == start_v {
+                    return None;
+                }
+            }
+            pos = skip_ws(pos);
+        }
+        prefix.push_str(db_name);
+        Some(prefix)
+    }
+
+    /// Skip a `$tag$...$tag$` literal starting at `bytes[start] == b'$'`.
+    #[allow(clippy::indexing_slicing)]
+    fn skip_dollar_quoted(bytes: &[u8], start: usize) -> Option<usize> {
+        let n = bytes.len();
+        if start >= n || bytes[start] != b'$' {
+            return None;
+        }
+        let mut k = start + 1;
+        if k < n && bytes[k].is_ascii_digit() {
+            return None; // positional parameter like $1
+        }
+        while k < n && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+            k += 1;
+        }
+        if k >= n || bytes[k] != b'$' {
+            return None;
+        }
+        let tag = &bytes[start..=k];
+        let mut scan = k + 1;
+        while scan + tag.len() <= n {
+            if &bytes[scan..scan + tag.len()] == tag {
+                return Some(scan + tag.len());
+            }
+            scan += 1;
+        }
+        Some(n)
     }
 }
 

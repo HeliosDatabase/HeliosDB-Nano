@@ -542,6 +542,7 @@ impl FilterIndexDeltaTracker {
             Value::DictRef { dict_id } => dict_id.hash(&mut hasher1),
             Value::CasRef { hash } => hash.hash(&mut hasher1),
             Value::ColumnarRef => 0u64.hash(&mut hasher1),
+            Value::PgScalar(s) => s.0.to_pg_text().hash(&mut hasher1),
             Value::Interval(iv) => iv.hash(&mut hasher1), // Hash interval microseconds
         }
 

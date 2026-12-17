@@ -21,8 +21,8 @@ use std::collections::HashMap;
 pub struct CursorVars {
     /// Bound cursor variables by their declared name.
     bound: HashMap<String, CursorDeclaration>,
-    /// The session cursors this call opened and has not closed.
-    open: Vec<String>,
+    /// The session cursors this call opened and has not closed: `(portal_name, holdable, in_declaring_txn)`.
+    open: Vec<(String, bool, bool)>,
 }
 
 fn quoted(name: &str) -> String {
@@ -39,7 +39,7 @@ pub(super) fn declare(ctx: &mut ExecutionContext<'_>, name: &str, declaration: &
 }
 
 /// The session cursor an open cursor variable names.
-fn portal_of(ctx: &ExecutionContext<'_>, name: &str) -> Result<String> {
+pub(super) fn portal_of(ctx: &ExecutionContext<'_>, name: &str) -> Result<String> {
     match ctx.scope.find(name, false) {
         None => Err(not_a_variable(name)),
         Some((
@@ -50,6 +50,70 @@ fn portal_of(ctx: &ExecutionContext<'_>, name: &str) -> Result<String> {
             },
         )) => Ok(portal.clone()),
         Some(_) => Err(Error::sql_state("22004", format!("cursor variable \"{name}\" is null"))),
+    }
+}
+
+/// Look up an active cursor variable's open portal name without raising errors (for `WHERE CURRENT OF`).
+pub(super) fn open_portal_if_known(ctx: &ExecutionContext<'_>, name: &str) -> Option<String> {
+    let declared = pg_ext::declared_name(ctx, name)?;
+    if !ctx.pg.cursors.bound.contains_key(&declared)
+        && !ctx
+            .pg
+            .cursors
+            .open
+            .iter()
+            .any(|(portal, ..)| portal.eq_ignore_ascii_case(&declared) || portal.eq_ignore_ascii_case(name))
+    {
+        // Also check refcursor variables whose current string value matches an open portal.
+        let val = match ctx.scope.find(&declared, true) {
+            Some((
+                _,
+                Variable {
+                    value: Value::String(p),
+                    ..
+                },
+            )) => p.clone(),
+            _ => return None,
+        };
+        return ctx
+            .pg
+            .cursors
+            .open
+            .iter()
+            .any(|(portal, ..)| portal == &val)
+            .then_some(val);
+    }
+    match ctx.scope.find(&declared, true) {
+        Some((
+            _,
+            Variable {
+                value: Value::String(p),
+                ..
+            },
+        )) if !p.is_empty() => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// Synchronize cursor variables with session cursors after an intra-routine `COMMIT`/`ROLLBACK`.
+pub(crate) fn on_transaction_end(ctx: &mut ExecutionContext<'_>, committed: bool) {
+    if ctx.pg.cursors.open.is_empty() {
+        return;
+    }
+    if let Some(scoped) = crate::session_scoped_state_tls() {
+        scoped.cursors().at_transaction_end(committed);
+        ctx.pg.cursors.open.retain(|(portal, ..)| scoped.cursors().exists(portal));
+    } else {
+        ctx.pg.cursors.open.retain_mut(|(_, holdable, in_decl_txn)| {
+            if !*in_decl_txn {
+                return true;
+            }
+            if *holdable && committed {
+                *in_decl_txn = false;
+                return true;
+            }
+            false
+        });
     }
 }
 
@@ -104,12 +168,12 @@ pub(super) fn open(
             &format!("DECLARE {} SCROLL CURSOR FOR {cmd}", quoted(&portal)),
             params,
         )?;
-        ctx.pg.cursors.open.push(portal.clone());
+        ctx.pg.cursors.open.push((portal.clone(), false, true));
         return ctx.scope.set(&declared, Value::String(portal));
     }
     let mut argument_values = Vec::new();
-    let (query, argument_names) = match (query, bound) {
-        (Some(query), None) => (query.to_string(), Vec::new()),
+    let (query, argument_names, with_hold) = match (query, bound) {
+        (Some(query), None) => (query.to_string(), Vec::new(), false),
         (Some(_), Some(_)) => {
             return Err(Error::sql_state(
                 "42601",
@@ -136,7 +200,7 @@ pub(super) fn open(
             for argument in arguments {
                 argument_values.push(ProceduralExecutor::eval_expr(argument, ctx, "cursor argument")?);
             }
-            (declaration.query, declaration.arguments)
+            (declaration.query, declaration.arguments, declaration.with_hold)
         }
     };
     // The portal is named by the variable's value when it has one (a
@@ -169,12 +233,13 @@ pub(super) fn open(
     })();
     ctx.pop_scope();
     let (text, params) = bound_query?;
+    let hold_clause = if with_hold { " WITH HOLD" } else { "" };
     pg_ext::run_host(
         ctx,
-        &format!("DECLARE {} SCROLL CURSOR FOR {text}", quoted(&portal)),
+        &format!("DECLARE {} SCROLL CURSOR{} FOR {text}", quoted(&portal), hold_clause),
         params,
     )?;
-    ctx.pg.cursors.open.push(portal.clone());
+    ctx.pg.cursors.open.push((portal.clone(), with_hold, true));
     ctx.scope.set(&declared, Value::String(portal))
 }
 
@@ -221,7 +286,7 @@ pub(super) fn fetch(
 pub(super) fn close(ctx: &mut ExecutionContext<'_>, name: &str) -> Result<()> {
     let portal = portal_of(ctx, name)?;
     pg_ext::run_host(ctx, &format!("CLOSE {}", quoted(&portal)), Vec::new())?;
-    ctx.pg.cursors.open.retain(|open| *open != portal);
+    ctx.pg.cursors.open.retain(|(open, ..)| *open != portal);
     Ok(())
 }
 
@@ -235,7 +300,7 @@ pub(super) fn close_all(ctx: &mut ExecutionContext<'_>) {
     } else {
         None
     };
-    for portal in std::mem::take(&mut ctx.pg.cursors.open) {
+    for (portal, ..) in std::mem::take(&mut ctx.pg.cursors.open) {
         if keep.as_deref() == Some(portal.as_str()) {
             continue;
         }
@@ -243,10 +308,11 @@ pub(super) fn close_all(ctx: &mut ExecutionContext<'_>) {
     }
 }
 
-/// `FOR r IN cursor [(arguments)] LOOP`: the rows of a bound cursor variable,
-/// which is opened, read to its end and closed. `None` when `source` is not a
-/// bound cursor variable (it is a query, then).
-pub(super) fn loop_rows(ctx: &mut ExecutionContext<'_>, source: &str) -> Result<Option<SqlOutcome>> {
+/// If `source` in `FOR r IN <source> LOOP` names a bound cursor variable `(args)`,
+/// open its portal and return `Some((declared_var_name, portal_name))` so the loop
+/// can step row-by-row via `FETCH NEXT` while keeping the cursor positioned for
+/// `WHERE CURRENT OF`. Returns `Ok(None)` when `source` is a SQL query.
+pub(super) fn try_open_for_loop(ctx: &mut ExecutionContext<'_>, source: &str) -> Result<Option<(String, String)>> {
     let toks = sql_scan::tokens(source);
     let Some(first) = toks.first() else {
         return Ok(None);
@@ -286,9 +352,17 @@ pub(super) fn loop_rows(ctx: &mut ExecutionContext<'_>, source: &str) -> Result<
     }
     open(ctx, &declared, None, None, &arguments)?;
     let portal = portal_of(ctx, &declared)?;
-    let rows = pg_ext::run_host(ctx, &format!("FETCH ALL FROM {}", quoted(&portal)), Vec::new());
-    let closed = close(ctx, &declared);
-    let rows = rows?;
-    closed?;
-    Ok(Some(rows))
+    Ok(Some((declared, portal)))
+}
+
+/// Fetch the next row for a streaming `FOR r IN cursor LOOP`.
+pub(super) fn fetch_next_for_loop(ctx: &mut ExecutionContext<'_>, portal: &str) -> Result<SqlOutcome> {
+    pg_ext::run_host(ctx, &format!("FETCH NEXT FROM {}", quoted(portal)), Vec::new())
+}
+
+/// Close a `FOR r IN cursor LOOP` portal silently if it is still open.
+pub(super) fn close_for_loop(ctx: &mut ExecutionContext<'_>, declared: &str, portal: &str) {
+    if ctx.pg.cursors.open.iter().any(|(open, ..)| open == portal) {
+        let _ = close(ctx, declared);
+    }
 }

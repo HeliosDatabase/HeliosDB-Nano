@@ -3591,7 +3591,6 @@ async fn start_server(
     let standby_config = guarded_standby.then(|| db_config.clone());
     // Spec R3b: what a switchover's demotion (or a promoted standby's
     // switchover back) reopens the store with (taken before it is moved).
-    #[cfg(feature = "ha-tier1")]
     let node_config = db_config.clone();
 
     // The audit log's and the monitoring key's settings (taken before the

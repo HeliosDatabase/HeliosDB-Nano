@@ -313,6 +313,21 @@ impl SessionCursors {
         self.map.lock().contains_key(name)
     }
 
+    /// Snapshot the currently positioned row (`24000` if unpositioned, `34000` if unknown).
+    pub(crate) fn positioned_row(&self, name: &str) -> Result<(String, Arc<Schema>, Tuple)> {
+        let map = self.map.lock();
+        let Some(cursor) = map.get(name) else {
+            return Err(no_such_cursor(name));
+        };
+        let row = cursor
+            .position
+            .checked_sub(1)
+            .and_then(|idx| cursor.rows.get(idx))
+            .cloned()
+            .ok_or_else(|| Error::sql_state("24000", format!("cursor \"{name}\" is not positioned on a row")))?;
+        Ok((cursor.statement.clone(), Arc::clone(&cursor.schema), row))
+    }
+
     /// Move the cursor; the rows a `FETCH` returns (a `MOVE` counts them).
     pub(crate) fn fetch(
         &self,
@@ -1029,6 +1044,204 @@ impl EmbeddedDatabase {
             scoped.cursors().close_all();
         }
     }
+}
+
+fn quote_sql_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn column_eq_sql(col: &str, value: &Value) -> String {
+    let qcol = quote_sql_ident(col);
+    if matches!(value, Value::Null) {
+        format!("{qcol} IS NULL")
+    } else {
+        format!("{qcol} = {}", crate::sql::interpolate::value_to_sql_literal(value))
+    }
+}
+
+fn cursor_source_single_table(query_sql: &str) -> Result<sqlparser::ast::ObjectName> {
+    let stmt = crate::sql::Parser::new().parse_one(query_sql)?;
+    let sqlparser::ast::Statement::Query(query) = stmt else {
+        return Err(Error::sql_state(
+            "0A000",
+            "cursor is not simply updatable for WHERE CURRENT OF",
+        ));
+    };
+    let sqlparser::ast::SetExpr::Select(select) = *query.body else {
+        return Err(Error::sql_state(
+            "0A000",
+            "cursor is not simply updatable for WHERE CURRENT OF",
+        ));
+    };
+    if select.distinct.is_some()
+        || !matches!(select.group_by, sqlparser::ast::GroupByExpr::Expressions(ref e, _) if e.is_empty())
+        || select.from.len() != 1
+    {
+        return Err(Error::sql_state(
+            "0A000",
+            "cursor is not simply updatable for WHERE CURRENT OF",
+        ));
+    }
+    let from = &select.from[0];
+    if !from.joins.is_empty() {
+        return Err(Error::sql_state(
+            "0A000",
+            "cursor with JOIN is not updatable for WHERE CURRENT OF",
+        ));
+    }
+    let sqlparser::ast::TableFactor::Table { name, .. } = &from.relation else {
+        return Err(Error::sql_state(
+            "0A000",
+            "cursor is not simply updatable for WHERE CURRENT OF",
+        ));
+    };
+    Ok(name.clone())
+}
+
+/// Fast-path detector and SQL rewriter for positioned `UPDATE ... WHERE CURRENT OF <cur>`
+/// and `DELETE FROM ... WHERE CURRENT OF <cur>`. Returns `Ok(None)` in ~1 byte check on
+/// non-matching statements so ordinary DML pays near-zero overhead.
+pub(crate) fn try_rewrite_where_current_of(db: &EmbeddedDatabase, sql: &str) -> Result<Option<String>> {
+    let trimmed = sql.trim_start();
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return Ok(None);
+    };
+    if !matches!(first, b'U' | b'u' | b'D' | b'd') {
+        return Ok(None);
+    }
+    if trimmed.len() < 18
+        || !trimmed.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"current"))
+    {
+        return Ok(None);
+    }
+
+    let body = sql_scan::statement_text(trimmed);
+    let toks = sql_scan::tokens(body);
+    let mut depth = 0i32;
+    let mut matched: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i + 3 < toks.len() {
+        if toks[i].is_punct(body, '(') {
+            depth += 1;
+        } else if toks[i].is_punct(body, ')') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0
+            && toks[i].is_word(body, "WHERE")
+            && toks[i + 1].is_word(body, "CURRENT")
+            && toks[i + 2].is_word(body, "OF")
+        {
+            if !matches!(toks[i + 3].kind, TokKind::Word | TokKind::Quoted) {
+                return Err(syntax("WHERE CURRENT OF: expected cursor name"));
+            }
+            matched = Some((i, i + 3));
+            break;
+        }
+        i += 1;
+    }
+    let Some((where_idx, cur_idx)) = matched else {
+        return Ok(None);
+    };
+
+    let head_sql = body[..toks[where_idx].start].trim_end();
+    let tail_sql = body[toks[cur_idx].end..].trim();
+    let probe_sql = if tail_sql.is_empty() {
+        format!("{head_sql} WHERE TRUE")
+    } else {
+        format!("{head_sql} WHERE TRUE {tail_sql}")
+    };
+    let probe_stmt = crate::sql::Parser::new().parse_one(&probe_sql)?;
+    let target_obj = match &probe_stmt {
+        sqlparser::ast::Statement::Update { table, from, .. } if table.joins.is_empty() && from.is_none() => {
+            match &table.relation {
+                sqlparser::ast::TableFactor::Table { name, .. } => name.clone(),
+                _ => return Err(Error::sql_state("0A000", "complex target in WHERE CURRENT OF")),
+            }
+        }
+        sqlparser::ast::Statement::Delete(del) => {
+            let from_tbls = match &del.from {
+                sqlparser::ast::FromTable::WithFromKeyword(tables)
+                | sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
+            };
+            if from_tbls.len() != 1 || !from_tbls[0].joins.is_empty() {
+                return Err(Error::sql_state(
+                    "0A000",
+                    "multi-table or JOIN DELETE not supported for WHERE CURRENT OF",
+                ));
+            }
+            match &from_tbls[0].relation {
+                sqlparser::ast::TableFactor::Table { name, .. } => name.clone(),
+                _ => return Err(Error::sql_state("0A000", "complex target in WHERE CURRENT OF")),
+            }
+        }
+        _ => {
+            return Err(Error::sql_state(
+                "0A000",
+                "WHERE CURRENT OF requires a single-table UPDATE or DELETE",
+            ))
+        }
+    };
+
+    let cursor_name = sql_scan::ident_value(&toks[cur_idx], body);
+    let scoped = crate::session_scoped_state_tls().unwrap_or_else(|| db.embedded_scoped_arc());
+    let (cursor_stmt, cursor_schema, cursor_row) = scoped.cursors().positioned_row(&cursor_name)?;
+    let cursor_obj = cursor_source_single_table(&cursor_stmt)?;
+
+    let catalog = db.storage.catalog();
+    let planner = crate::sql::Planner::with_catalog(&catalog)
+        .with_current_schema(db.current_schema())
+        .with_search_path(db.current_search_path());
+    let target_table = planner.resolve_table_ref(&target_obj);
+    let cursor_table = planner.resolve_table_ref(&cursor_obj);
+    if !target_table.eq_ignore_ascii_case(&cursor_table) {
+        return Err(Error::sql_state(
+            "42P10",
+            format!("cursor \"{cursor_name}\" is not a query on table \"{target_table}\""),
+        ));
+    }
+
+    let table_schema = catalog.get_table_schema(&target_table)?;
+    let pk_cols: Vec<usize> = table_schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.primary_key)
+        .filter_map(|(_, c)| cursor_schema.get_column_index(&c.name))
+        .collect();
+    let total_pks = table_schema.columns.iter().filter(|c| c.primary_key).count();
+
+    let mut preds = Vec::new();
+    if total_pks > 0 && pk_cols.len() == total_pks {
+        for (_, col) in table_schema.columns.iter().enumerate().filter(|(_, c)| c.primary_key) {
+            if let Some(cidx) = cursor_schema.get_column_index(&col.name) {
+                if let Some(val) = cursor_row.values.get(cidx) {
+                    preds.push(column_eq_sql(&col.name, val));
+                }
+            }
+        }
+    } else {
+        for col in &table_schema.columns {
+            if let Some(cidx) = cursor_schema.get_column_index(&col.name) {
+                if let Some(val) = cursor_row.values.get(cidx) {
+                    preds.push(column_eq_sql(&col.name, val));
+                }
+            }
+        }
+    }
+
+    if preds.is_empty() {
+        return Err(Error::sql_state(
+            "0A000",
+            format!("cursor \"{cursor_name}\" projects no identifiable columns for table \"{target_table}\""),
+        ));
+    }
+
+    let pred = preds.join(" AND ");
+    let rewritten = if tail_sql.is_empty() {
+        format!("{head_sql} WHERE {pred}")
+    } else {
+        format!("{head_sql} WHERE {pred} {tail_sql}")
+    };
+    Ok(Some(rewritten))
 }
 
 #[cfg(test)]

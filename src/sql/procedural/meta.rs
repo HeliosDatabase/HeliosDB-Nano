@@ -38,6 +38,8 @@ pub enum RoutineReturnShape {
     Table(Vec<(String, DataType)>),
     /// Non-set composite return synthesized from 2+ `OUT`/`INOUT` parameters or `RETURNS RECORD`.
     CompositeOut(Vec<(String, DataType)>),
+    /// Non-set named composite/table return (`RETURNS <type_name>`).
+    CompositeType(String),
     /// `RETURNS refcursor`: keep the returned portal open when the function exits.
     RefCursor,
 }
@@ -88,6 +90,18 @@ pub struct RoutineMeta {
     /// Present when the routine was created in MySQL stored-program dialect.
     #[serde(default)]
     pub mysql: Option<MysqlRoutineMeta>,
+    /// Positional `(param_index, lowercase_poly_type)` for PG polymorphic parameters (`anyelement`, `anyarray`, ...).
+    #[serde(default)]
+    pub polymorphic_params: Vec<(usize, String)>,
+    /// Declared polymorphic return type (`anyelement`, `anyarray`, ...), if any.
+    #[serde(default)]
+    pub polymorphic_return: Option<String>,
+    /// Positional `(param_index, lowercase_composite_type)` for composite-array parameters (`comp_t[]`).
+    #[serde(default)]
+    pub composite_array_params: Vec<(usize, String)>,
+    /// Element composite type name when the routine `RETURNS comp_t[]`.
+    #[serde(default)]
+    pub composite_array_return: Option<String>,
 }
 
 impl RoutineMeta {
@@ -308,6 +322,112 @@ fn block_uses_srf_return(stmts: &[ProceduralStatement]) -> Option<&'static str> 
     None
 }
 
+/// SQL transaction-control boundary inside a routine body (`COMMIT` or full `ROLLBACK`, excluding `ROLLBACK TO [SAVEPOINT]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineTxnControl {
+    Commit,
+    Rollback,
+}
+
+/// Classify a routine body statement as an intra-routine transaction boundary (`COMMIT`/`ROLLBACK`).
+/// Returns `None` for ordinary statements and savepoint rollbacks (`ROLLBACK TO [SAVEPOINT]`).
+pub fn classify_routine_txn_control(sql: &str) -> Option<RoutineTxnControl> {
+    let body = crate::sql::sql_scan::statement_text(sql);
+    let toks = crate::sql::sql_scan::tokens(body);
+    let first = toks.first()?;
+    if first.is_word(body, "COMMIT") {
+        let mut idx = 1usize;
+        if toks
+            .get(idx)
+            .is_some_and(|t| t.is_word(body, "WORK") || t.is_word(body, "TRANSACTION"))
+        {
+            idx += 1;
+        }
+        if toks.get(idx).is_some_and(|t| t.is_word(body, "AND")) {
+            idx += 1;
+            if toks.get(idx).is_some_and(|t| t.is_word(body, "NO")) {
+                idx += 1;
+            }
+            if !toks.get(idx).is_some_and(|t| t.is_word(body, "CHAIN")) {
+                return None;
+            }
+            idx += 1;
+        }
+        return (idx == toks.len()).then_some(RoutineTxnControl::Commit);
+    }
+    if first.is_word(body, "ROLLBACK") {
+        let mut idx = 1usize;
+        if toks
+            .get(idx)
+            .is_some_and(|t| t.is_word(body, "WORK") || t.is_word(body, "TRANSACTION"))
+        {
+            idx += 1;
+        }
+        if toks.get(idx).is_some_and(|t| t.is_word(body, "TO")) {
+            return None;
+        }
+        if toks.get(idx).is_some_and(|t| t.is_word(body, "AND")) {
+            idx += 1;
+            if toks.get(idx).is_some_and(|t| t.is_word(body, "NO")) {
+                idx += 1;
+            }
+            if !toks.get(idx).is_some_and(|t| t.is_word(body, "CHAIN")) {
+                return None;
+            }
+            idx += 1;
+        }
+        return (idx == toks.len()).then_some(RoutineTxnControl::Rollback);
+    }
+    None
+}
+
+/// Does a procedural block possibly invoke transaction control (`COMMIT`/`ROLLBACK`, dynamic `EXECUTE`, or nested `CALL`)?
+pub fn block_may_perform_txn_control(block: &ProceduralBlock) -> bool {
+    stmts_may_perform_txn_control(&block.statements)
+}
+
+fn stmts_may_perform_txn_control(stmts: &[ProceduralStatement]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        ProceduralStatement::Execute { sql, .. } => classify_routine_txn_control(sql).is_some(),
+        ProceduralStatement::ExecuteDynamic { .. } | ProceduralStatement::Call { .. } => true,
+        ProceduralStatement::Block(b) => block_may_perform_txn_control(b),
+        ProceduralStatement::If {
+            then_block,
+            elsif_branches,
+            else_block,
+            ..
+        } => {
+            stmts_may_perform_txn_control(then_block)
+                || elsif_branches
+                    .iter()
+                    .any(|(_, b)| stmts_may_perform_txn_control(b))
+                || else_block.as_deref().is_some_and(stmts_may_perform_txn_control)
+        }
+        ProceduralStatement::Case {
+            when_branches,
+            else_block,
+        }
+        | ProceduralStatement::SimpleCase {
+            when_branches,
+            else_block,
+            ..
+        } => {
+            when_branches
+                .iter()
+                .any(|(_, b)| stmts_may_perform_txn_control(b))
+                || else_block.as_deref().is_some_and(stmts_may_perform_txn_control)
+        }
+        ProceduralStatement::Loop { body, .. }
+        | ProceduralStatement::While { body, .. }
+        | ProceduralStatement::Repeat { body, .. }
+        | ProceduralStatement::ForNumeric { body, .. }
+        | ProceduralStatement::ForQuery { body, .. }
+        | ProceduralStatement::ForExecute { body, .. }
+        | ProceduralStatement::ForEachArray { body, .. } => stmts_may_perform_txn_control(body),
+        _ => false,
+    })
+}
+
 /// Does a procedural block perform DML, dynamic SQL, or exception savepoints,
 /// meaning an autocommit UDF invocation should bind a statement-scoped transaction?
 pub fn block_needs_statement_txn(block: &ProceduralBlock) -> bool {
@@ -391,6 +511,10 @@ mod tests {
                 raw_body: "RETURN 1".to_string(),
                 create_sql: "CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1".to_string(),
             }),
+            polymorphic_params: Vec::new(),
+            polymorphic_return: None,
+            composite_array_params: Vec::new(),
+            composite_array_return: None,
         };
         let packed = pack_body("BEGIN RETURN NEXT; END", &meta);
         let (clean, decoded) = unpack_body(&packed);

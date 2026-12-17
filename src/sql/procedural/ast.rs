@@ -179,6 +179,9 @@ pub struct VariableDeclaration {
     /// `name ALIAS FOR target`: binds `name` directly to `$n` or another variable.
     #[serde(default)]
     pub alias_for: Option<String>,
+    /// `name composite_type[]`: PL/pgSQL array whose element type is a user-defined composite or table rowtype.
+    #[serde(default)]
+    pub composite_array_elem: Option<String>,
 }
 
 impl VariableDeclaration {
@@ -186,17 +189,21 @@ impl VariableDeclaration {
         self.cursor.is_none()
             && self.rowtype_table.is_none()
             && self.copied_type.is_none()
+            && self.composite_array_elem.is_none()
             && self.default.as_ref().is_none_or(is_pure_pl_expr)
     }
 }
 
-/// A bound cursor variable's declaration: `CURSOR [(arguments)] FOR query`.
+/// A bound cursor variable's declaration: `CURSOR [(arguments)] [WITH | WITHOUT HOLD] FOR query`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CursorDeclaration {
     /// The names of the cursor's arguments, in order.
     pub arguments: Vec<String>,
     /// The query, as written.
     pub query: String,
+    /// `WITH HOLD`: survive intra-routine `COMMIT` (still closes at routine exit unless returned `refcursor`).
+    #[serde(default)]
+    pub with_hold: bool,
 }
 
 /// Procedural statement
@@ -632,6 +639,7 @@ mod tests {
             rowtype_table: None,
             copied_type: None,
             alias_for: None,
+            composite_array_elem: None,
         });
         block.statements.push(ProceduralStatement::Null);
 
@@ -660,6 +668,7 @@ mod tests {
             rowtype_table: None,
             copied_type: None,
             alias_for: None,
+            composite_array_elem: None,
         };
 
         assert!(decl.is_constant);
@@ -678,6 +687,7 @@ mod tests {
             rowtype_table: None,
             copied_type: None,
             alias_for: None,
+            composite_array_elem: None,
         };
 
         let mut pure_block = ProceduralBlock::new();

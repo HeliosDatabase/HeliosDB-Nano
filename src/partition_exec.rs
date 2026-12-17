@@ -1165,6 +1165,7 @@ impl EmbeddedDatabase {
             table_name: name.to_string(),
             selection: None,
             returning: None,
+            only: false,
         };
         REDISTRIBUTE.with(|r| r.set(true));
         let moved = self.execute_plan_with_params_checked(&plan, &[], None, None, None);
@@ -1306,7 +1307,9 @@ impl EmbeddedDatabase {
             })
             .transpose()?;
         Ok(Some(match plan {
-            LogicalPlan::Update { table_name, .. } => LogicalPlan::Update {
+            LogicalPlan::Update {
+                table_name, only, ..
+            } => LogicalPlan::Update {
                 table_name: table_name.clone(),
                 assignments: assignments
                     .iter()
@@ -1314,11 +1317,15 @@ impl EmbeddedDatabase {
                     .collect::<Result<Vec<_>>>()?,
                 selection,
                 returning,
+                only: *only,
             },
-            LogicalPlan::Delete { table_name, .. } => LogicalPlan::Delete {
+            LogicalPlan::Delete {
+                table_name, only, ..
+            } => LogicalPlan::Delete {
                 table_name: table_name.clone(),
                 selection,
                 returning,
+                only: *only,
             },
             _ => return Ok(None),
         }))
@@ -1450,6 +1457,15 @@ impl EmbeddedDatabase {
                 }
                 if REDISTRIBUTE.with(|r| r.replace(false)) {
                     return self.partition_move_own_rows(&table, params, txn).map(Some);
+                }
+                if matches!(
+                    plan,
+                    LogicalPlan::Update { only: true, .. } | LogicalPlan::Delete { only: true, .. }
+                ) {
+                    return Err(partition::unsupported(format!(
+                        "{operation} ONLY on partitioned table \"{}\"",
+                        display_name(table_name)
+                    )));
                 }
                 match plan {
                     LogicalPlan::Insert {
@@ -1684,6 +1700,7 @@ impl EmbeddedDatabase {
             table_name: table.name.clone(),
             selection: selection.clone(),
             returning: Some(new_row),
+            only: false,
         };
         let sources = self.partition_sources(table, selection.as_ref(), params);
         let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -1717,6 +1734,7 @@ impl EmbeddedDatabase {
             table_name: table.name.clone(),
             selection: None,
             returning: Some(vec![ReturningItem::Wildcard]),
+            only: false,
         };
         self.partition_atomic(txn, || {
             let (_, rows) = self.partition_run_on(table, &take, &table.name, true, params, txn)?;

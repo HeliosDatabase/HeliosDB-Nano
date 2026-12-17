@@ -94,6 +94,24 @@ pub enum KeyClass {
     MetaDatabase,
     /// `meta:enum_type:{type}` — enum type labels.
     MetaEnumType,
+    /// `meta:ext:{name}` — installed virtual extension metadata.
+    MetaExtension,
+    /// `meta:user_type:{type}` — shell, base, composite, and range types.
+    MetaUserType,
+    /// `meta:domain:{domain}` — domain type definitions (`CREATE DOMAIN`).
+    MetaDomain,
+    /// `meta:rule:{table}:{rule}` — rewrite rules (`CREATE RULE`).
+    MetaRule,
+    /// `meta:stat_obj:{name}` — extended statistics objects (`CREATE STATISTICS`).
+    MetaStatObj,
+    /// `meta:publication:{name}` — logical replication publications.
+    MetaPublication,
+    /// `meta:collation:{name}` — user collations (`CREATE COLLATION`).
+    MetaCollation,
+    /// `meta:inherits:{child}` — table inheritance parents (`INHERITS`).
+    MetaInherits,
+    /// `meta:table_options:{table}` — table/column PG catalog options.
+    MetaTableOptions,
     /// `meta:identity:{table}` — identity-column list.
     MetaIdentity,
     /// `meta:attoptions:{table}` — per-column options (`SET STATISTICS`).
@@ -327,6 +345,17 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:database:", KeyClass::MetaDatabase),
     // storage/catalog.rs:4125 `enum_type_key`
     (b"meta:enum_type:", KeyClass::MetaEnumType),
+    // storage/catalog.rs `extension_key`
+    (b"meta:ext:", KeyClass::MetaExtension),
+    // storage/pg_objects.rs
+    (b"meta:user_type:", KeyClass::MetaUserType),
+    (b"meta:domain:", KeyClass::MetaDomain),
+    (b"meta:rule:", KeyClass::MetaRule),
+    (b"meta:stat_obj:", KeyClass::MetaStatObj),
+    (b"meta:publication:", KeyClass::MetaPublication),
+    (b"meta:collation:", KeyClass::MetaCollation),
+    (b"meta:inherits:", KeyClass::MetaInherits),
+    (b"meta:table_options:", KeyClass::MetaTableOptions),
     // storage/catalog.rs:4175 `identity_key`
     (b"meta:identity:", KeyClass::MetaIdentity),
     // storage/catalog_column_options.rs `column_options_key`
@@ -652,6 +681,15 @@ mod tests {
         (b"meta:schema:app", KeyClass::MetaSchema, None),
         (b"meta:database:app_db", KeyClass::MetaDatabase, None),
         (b"meta:enum_type:mood", KeyClass::MetaEnumType, None),
+        (b"meta:ext:pg_trgm", KeyClass::MetaExtension, None),
+        (b"meta:user_type:status", KeyClass::MetaUserType, None),
+        (b"meta:domain:posint", KeyClass::MetaDomain, None),
+        (b"meta:rule:users:log_ins", KeyClass::MetaRule, None),
+        (b"meta:stat_obj:users_stats", KeyClass::MetaStatObj, None),
+        (b"meta:publication:pub_all", KeyClass::MetaPublication, None),
+        (b"meta:collation:en_custom", KeyClass::MetaCollation, None),
+        (b"meta:inherits:child_users", KeyClass::MetaInherits, None),
+        (b"meta:table_options:users", KeyClass::MetaTableOptions, None),
         (b"meta:identity:users", KeyClass::MetaIdentity, None),
         (b"meta:attoptions:users", KeyClass::MetaColumnOptions, None),
         (b"meta:comment:table:users", KeyClass::MetaComment, None),
